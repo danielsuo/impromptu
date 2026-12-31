@@ -1038,7 +1038,7 @@ fn target_is_protected_file(raw: &str) -> bool {
     let lc = norm.to_ascii_lowercase();
     const PROTECTED_PREFIXES: &[&str] = &[
         "core/",
-        "packages/store/",
+        "state/store/",
         "imp/",
         ".git/",
         "/etc/",

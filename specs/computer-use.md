@@ -10,7 +10,7 @@ updated: 2026-12-30
 > **Architecture note (2026-12-30):** Following the Option B cutover
 > ([`service-topology.md`](service-topology.md)), `clients/web/src/` is now a stateless
 > static PWA host (`clients/web/src/static_host.rs`, `ui_plugin_dep_count = 0`) and
-> Store HTTP/SSE lives in `packages/store_http/src/` (wired by
+> Store HTTP/SSE lives in `state/http/src/` (wired by
 > `imp/src/store_server.rs`); all LOC caps/ratchets (including
 > `ui_domain_api_loc`) are removed. Citations below to
 > `clients/web/src/{server,sse,api*,mvp_*,*_rpc}.rs` reflect the pre-cutover snapshot.
@@ -243,7 +243,7 @@ Every seam below was verified directly against source files at `HEAD`:
         `impromptu_store` (`default = []`, `RpcStoreBackend` + `TableQuery`,
         zero SQLite, zero duplicate ORM schema), keeping `packages/services` the
         sole writer. Because `tool_grants` is in `human_only_tables`
-        (`packages/store/src/policy.rs:104`) rather than
+        (`state/store/src/policy.rs:104`) rather than
         `is_reserved_core_table`
         (`core/src/plugin/validate.rs:11-37`) and has no manifest `[[tables]]`
         owner, `packages/computer/plugin.toml` `MUST NOT` set
@@ -254,7 +254,7 @@ Every seam below was verified directly against source files at `HEAD`:
         `state/get` for `node:<id>` only when `Capability::Tables` is granted
         (`core/src/plugin/supervisor.rs:646-648`), and `inbox` is not in
         `host_protected_writes_rules().protected_node_tags`
-        (`packages/store/src/policy.rs:86-89`). At `HEAD`,
+        (`state/store/src/policy.rs:86-89`). At `HEAD`,
         `resolve_decision_inbox_node` (`inbox.rs:915-1017`) is already wired on
         human-only `POST /api/inbox/{id}/respond`
         (`clients/web/src/api_inbox.rs:1472-1479, 1860-1862`) and emits
@@ -268,9 +268,9 @@ Every seam below was verified directly against source files at `HEAD`:
         (never on `read`/`two_way` `computer_*` tools and without an
         `approval_id`). Reserved `STORE_PRINCIPAL` (`"store"`) cannot be used
         over Store RPC because `Caller::new("store")` demotes to `"agent:store"`
-        (`packages/store/src/backend.rs:361-377`, `inbox.rs:1297`),
+        (`state/store/src/backend.rs:361-377`, `inbox.rs:1297`),
         `authorize_commit` / `ops_claim_reserved_store`
-        (`packages/store/src/rpc_server/auth.rs:442-447, 478-483, 1487-1504`,
+        (`state/store/src/rpc_server/auth.rs:442-447, 478-483, 1487-1504`,
         reached by `RpcStoreOpener` in `clients/web/src/server.rs:723-740` and
         `packages/services/src/services.rs:484-488`) rejects `caller`/`owner`/
         `actor == "store"` even for `Admin`/`Unarmed` sessions, `proc://` child
@@ -292,7 +292,7 @@ Every seam below was verified directly against source files at `HEAD`:
         `decision.resolved` via read-only `RpcStoreBackend` (`head_seq` +
         filtered-page-safe `events_since` + `node_get`, `store.rs:762-763`,
         `sqlite.rs:64, 752-763, 2238-2240`, `rpc_server/auth.rs:1022-1030,
-        1048-1059`) plus Store-enforced `check_op_actor` (`packages/store/src/
+        1048-1059`) plus Store-enforced `check_op_actor` (`state/store/src/
         policy.rs:1009-1010, 1222-1231`), without weakening `STORE_PRINCIPAL`,
         requesting `Capability::Tables`, or depending on `packages/services`.
     -   *Verified `HEAD` gap for multi-step tainted loops:* Because `ToolPolicy`
@@ -631,7 +631,7 @@ over an owner-only per-session Unix domain socket (mirroring
     `HelloParams.host.store_target` (`core/src/plugin/lifecycle.rs:58`,
     `imp/src/wiring/oop.rs:91`) and UI `cfg.store_path`
     (`clients/web/src/server.rs:725`, canonicalized like `canonical_store_path_str` in
-    `packages/store/src/daemon.rs:34-59, 68-70`; `"nostore"` when unset) with a
+    `state/store/src/daemon.rs:34-59, 68-70`; `"nostore"` when unset) with a
     fixed 25-byte interior suffix `/cs-<12-hex>/ctl.sock`:
     -   If optional `$XDG_RUNTIME_DIR` (preserved across `proc://` spawns by
         `packages/swarm/src/process.rs:81`, avoiding a new cross-crate `IMP_*`
@@ -1528,7 +1528,7 @@ model-supplied boolean, agent-authored `inbox` node, or `get_input`
             including legacy `role:human` or omitted-`handles` cards;
             `clients/web/src/api_inbox.rs:1472-1479, 1860-1862`, permitted on
             `agent:*`- and `human:*`-owned cards by
-            `packages/store/src/policy.rs:599-613`, also called by the watch
+            `state/store/src/policy.rs:599-613`, also called by the watch
             pane's host-sealed `computer.approve`), emitting
             `DECISION_RESOLVED_EVENT` (`"decision.resolved"`).
 3.  **Fail-closed single-use verification in `computer_policy`:** Direct
@@ -1546,7 +1546,7 @@ model-supplied boolean, agent-authored `inbox` node, or `get_input`
     `status:suspended` / `role:revoked` / `rbac:denied`, never `human:owner`)
     and `node.version == 2` (tamper-evident across any intervening `PutNode`,
     `PatchNode`, or `DeleteNode`+re-insert between `v1` creation and `v2`
-    resolution, `packages/store/src/sqlite.rs:2503-2510, 2607`); (b) `node.body`
+    resolution, `state/store/src/sqlite.rs:2503-2510, 2607`); (b) `node.body`
     contains the **closed 17-key (+ `handles`) set** emitted by
     `create_decision_inbox_node` (`inbox.rs:413-419, 851-878`, with `context =
     None`, `subject = None`) + `resolve_decision_inbox_node`

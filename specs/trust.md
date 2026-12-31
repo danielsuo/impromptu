@@ -320,7 +320,7 @@ harness unforgeable sink-mediation permits)*
 
 -   Persist time-boxed `(principal, action, target_prefix, expires_at)`
     `ToolGrant` rows in a policy-owned `store_table!` (keeping
-    `packages/store/src/` strictly domain-free), wire `request_tool_access`
+    `state/store/src/` strictly domain-free), wire `request_tool_access`
     asynchronously through `Inbox`, and add 1-click *"Allow `<scope>` for 1h"*
     inside `<imp-confirm-gate>` after repeated identical approvals.
 -   Pair `@imp/doors` (`clients/web/core/doors.ts`) `TwoWay` instant optimistic apply +

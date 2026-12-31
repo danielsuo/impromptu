@@ -4893,13 +4893,13 @@ async fn fast_path_disjoint_direct_submit_skips_verify_and_falls_back_fail_close
         ),
         (
             "cl_shared_boundary",
-            "packages/store/src/lib.rs",
+            "state/store/src/lib.rs",
             json!({
                 "passed": true,
                 "verified_receipt_sha": valid_sha,
                 "base_rev": 495,
                 "verified_at_ms": now_ok - 30_000,
-                "changed_files": ["packages/store/src/lib.rs"],
+                "changed_files": ["state/store/src/lib.rs"],
             }),
             json!({}),
             Some(vec![]),
@@ -8512,7 +8512,7 @@ fn select_fast_path_or_batch_aged_trailing_slot_guards_thresholds_scopes_and_ran
 
         // Prefix already containing a shared-boundary path: older 10h tools/verify/ P3 wins.
         let mut boundary_prefix = fresh_p2s(6);
-        boundary_prefix[0].body["file_scopes"] = json!(["packages/store/src/lib.rs"]);
+        boundary_prefix[0].body["file_scopes"] = json!(["state/store/src/lib.rs"]);
         boundary_prefix.push(mk(
             "p3-nonboundary-5h",
             3,

@@ -41,6 +41,7 @@ const RESERVED_TOP_LEVEL_DIRS: &[&str] = &[
     "packages",
     "skills",
     "specs",
+    "state",
     "target",
     "todo",
     "tools",
@@ -727,23 +728,25 @@ fn collect_layer_roots(
     };
     push_root_if_dir(map, repo_root, &join_rel("skills"), InstructionDocKind::Skill, downstream);
     push_root_if_dir(map, repo_root, &join_rel("agents"), InstructionDocKind::Agent, downstream);
-    let plug_sub = if downstream { "plugins" } else { "packages" };
-    let plugins_dir = repo_root.join(join_rel(plug_sub));
-    for (pname, _) in sorted_subdirs(&plugins_dir) {
-        push_root_if_dir(
-            map,
-            repo_root,
-            &join_rel(&format!("{plug_sub}/{pname}/skills")),
-            InstructionDocKind::Skill,
-            downstream,
-        );
-        push_root_if_dir(
-            map,
-            repo_root,
-            &join_rel(&format!("{plug_sub}/{pname}/agents")),
-            InstructionDocKind::Agent,
-            downstream,
-        );
+    let plug_subs: &[&str] = if downstream { &["plugins"] } else { &["packages", "state"] };
+    for plug_sub in plug_subs {
+        let plugins_dir = repo_root.join(join_rel(plug_sub));
+        for (pname, _) in sorted_subdirs(&plugins_dir) {
+            push_root_if_dir(
+                map,
+                repo_root,
+                &join_rel(&format!("{plug_sub}/{pname}/skills")),
+                InstructionDocKind::Skill,
+                downstream,
+            );
+            push_root_if_dir(
+                map,
+                repo_root,
+                &join_rel(&format!("{plug_sub}/{pname}/agents")),
+                InstructionDocKind::Agent,
+                downstream,
+            );
+        }
     }
 }
 

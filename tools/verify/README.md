@@ -33,7 +33,7 @@ subdirectory using its path to `tools/verify/<stage>.sh`):
     -   Verifies required tools (`cargo`, `python3`) and non-empty stage
         scripts.
     -   Enforces `core/` purity (`core/src/` zero plugin imports;
-        `core/Cargo.toml` dependency allowlist), `packages/store/` domain
+        `core/Cargo.toml` dependency allowlist), `state/store/` domain
         neutrality, and `packages/*` cross-plugin isolation (only leaf helper
         `store` may be shared across non-app plugins).
     -   Enforces fail-closed protected-directory edit gating (`core/`, `imp/` —
@@ -87,7 +87,7 @@ subdirectory using its path to `tools/verify/<stage>.sh`):
    - `--changed-only` (worker inner loop) maps changed files to affected
      `-p <crate>` packages on the primary toolchain (`1.101.0` when installed),
      conservatively falling back to `--workspace` when root
-     `Cargo.toml`/`Cargo.lock`, `core/`, `packages/store/`, or `tools/verify/`
+     `Cargo.toml`/`Cargo.lock`, `core/`, `state/store/`, or `tools/verify/`
      change (or when diff metadata is unavailable).
    - `--full` runs full-workspace clippy across configured toolchains
      (`IMP_CLIPPY_TOOLCHAINS`, default `1.93.0 1.101.0` when installed).

@@ -1,7 +1,7 @@
 //! Offline `DeviceAuthStore` integration tests (pairing, scope separation, refresh rotation,
 //! `0600` permissions, `push_subscriptions` round-trip & revocation pruning, and `auth_dir`
 //! isolation). Live `/api/auth/*` HTTP & SSE revocation are tested in
-//! `packages/store_http/tests/device_auth_test.rs`.
+//! `state/http/tests/device_auth_test.rs`.
 
 use impromptu_ui::device_auth::{
     DeviceAuthStore, DeviceScope, PairExchangeInput, PairStartInput,

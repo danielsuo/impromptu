@@ -92,7 +92,7 @@ import, hardcode paths for, or delegate trust decisions to outer rings.
         `emit`, `Plugin`), `core::rpc` v1 wire/schema,
         `TrustRing`, `CapabilitySet`, `DoorClass`, `ToolPolicy`,
         `PluginPolicyConfig`, `ProtectedWritesRules` (folding `ProtectedWrites`
-        from `packages/store/src/policy.rs`), and the single `Assembly` resolver
+        from `state/store/src/policy.rs`), and the single `Assembly` resolver
         trait/engine.
     -   Zero domain logic, zero built-in plugin lists, zero hardcoded user or
         vendor paths.

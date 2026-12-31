@@ -229,7 +229,7 @@ fn zero_native_plugin_anywhere() {
     let root = workspace_root();
     assert!(!root.join("host").exists(), "retired host/ directory must remain deleted");
     let mut files = Vec::new();
-    for dir in ["core", "plugins", "imp", "google", "clients/web", "tools/eval"] {
+    for dir in ["core", "state", "plugins", "imp", "google", "clients/web", "tools/eval"] {
         let p = root.join(dir);
         if p.exists() {
             collect_rs_files(&p, &mut files);
@@ -894,14 +894,16 @@ fn workspace_crate_dag_is_acyclic_and_host_is_deleted() {
             manifests.push(p);
         }
     }
-    let plugins_dir = root.join("packages");
-    assert!(plugins_dir.is_dir(), "expected plugins/ directory in test workspace");
     let mut plugin_count = 0usize;
-    for entry in fs::read_dir(&plugins_dir).unwrap().flatten() {
-        let p = entry.path().join("Cargo.toml");
-        if p.is_file() {
-            plugin_count += 1;
-            manifests.push(p);
+    for container in ["packages", "state"] {
+        let dir = root.join(container);
+        assert!(dir.is_dir(), "expected {container}/ directory in test workspace");
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let p = entry.path().join("Cargo.toml");
+            if p.is_file() {
+                plugin_count += 1;
+                manifests.push(p);
+            }
         }
     }
     assert!(plugin_count >= 15, "expected all plugins/*/Cargo.toml, found {plugin_count}");

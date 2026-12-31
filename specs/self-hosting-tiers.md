@@ -84,7 +84,7 @@ config file, and SQLite `Store` serve both experimentation and live daily work:
 2.  **Disjoint Runtime Boundaries per Tier**: Every tier owns separate binary
     roots, `IMP_STATE_DIR`, `store.path`, `traces.db`, `telemetry.jsonl`,
     `<store>.sock`/`.pid`/`.lock`, `.ui.json` discovery descriptors, and HTTP
-    ports (`clients/web/src/bin/impromptu_ui.rs`, `packages/store/src/daemon.rs`).
+    ports (`clients/web/src/bin/impromptu_ui.rs`, `state/store/src/daemon.rs`).
 3.  **Health-Gated Promotion Before Live Swap**: Candidate executables must pass
     header/CLI smoke (`--help`, `--build-info`), isolated ephemeral canary
     probes (`/healthz`, `/readyz`, `/api/state`, `/api/models`, `/`), optional
@@ -249,7 +249,7 @@ and Ring 1 free of tier hacks while enforcing strict isolation:
         `store.path` parent directory so trace and blob writes stay isolated.
 -   **`N-1` Additive Schema Compatibility Window**:
     -   Record `schema_version` inside `store_meta` (alongside `after_cursor` in
-        `packages/store/src/sqlite.rs`), and apply the same per-DB
+        `state/store/src/sqlite.rs`), and apply the same per-DB
         `schema_version` tracking to plugin-owned sibling SQLite DBs
         (`traces.db`, telemetry, and catalog DBs under `store.path`'s parent
         directory).
@@ -355,7 +355,7 @@ after owner sign-off:
     -   Shrink downstream deploy wrappers to thin adapters calling the shared
         OSS pipeline.
 2.  **Slice 2 — `TierProfile` Overlay & Collision Guard (`core/src/config.rs`,
-    `imp/src/wiring.rs`, `packages/store/`)**:
+    `imp/src/wiring.rs`, `state/store/`)**:
     -   Add `TierProfile` (`Dev | Daily | Deployed`), `tiers/<tier>.toml` sparse
         overlay loading, and fail-closed startup validation rejecting
         overlapping `store.path`, `<store>.sock`, or `ui.port` across active
@@ -363,7 +363,7 @@ after owner sign-off:
     -   Add a reusable `SQLITE_OPEN_READ_ONLY` + `VACUUM INTO` snapshot/scrub
         helper (shared with `flywheel.md` Pillar 2).
 3.  **Slice 3 — Store Schema Versioning & Pre-Migration Snapshots
-    (`packages/store/`, `packages/tape/`)**:
+    (`state/store/`, `packages/tape/`)**:
     -   Add `schema_version` tracking in `store_meta` (and `traces.db`), take
         automatic pre-migration `VACUUM INTO` backups before version bumps, and
         add a regression test verifying an `N-1` binary boots cleanly against an

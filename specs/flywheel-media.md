@@ -57,7 +57,7 @@ GitHub issues, pull requests, and external changes.
     hard daily issue cap (`max_issues_per_day = 3`) and open-backlog
     backpressure ceiling (`max_open_unaccepted_issues = 10`).
 3.  **Zero kernel bloat, zero duplicate plumbing.**
-    -   `core/`, `imp/`, `packages/store/`, `packages/swarm/`,
+    -   `core/`, `imp/`, `state/store/`, `packages/swarm/`,
         `packages/tasks/`,
         and `clients/web/src/` require **zero** edits.
     -   Lives as an opt-in module `packages/flywheel/src/media/`
@@ -102,7 +102,7 @@ GitHub issues, pull requests, and external changes.
 :                              : built-in plugins wired only in            :                                            :
 :                              : `imp/src/builtins.rs`                     :                                            :
 :                              : (`imp/tests/architecture_test.rs`).       :                                            :
-| `packages/store/`             | Domain-free `Node`, `Edge`, `NodePutReq`, | **Zero edits.** Persists feed cursors,     |
+| `state/store/`             | Domain-free `Node`, `Edge`, `NodePutReq`, | **Zero edits.** Persists feed cursors,     |
 :                              : `NodeQuery`, `CommitOp`, `Precondition`,  : seen items, clusters, proposals, daily     :
 :                              : `Caller` (`is_human()` / `is_agent()` /   : budget counters, and calibration stats as  :
 :                              : `is_store()`), `normalize_tags`,          : tagged `Node`s +                           :
@@ -523,7 +523,7 @@ single LLM token:
             first.
         -   `non_adopts`: `Vec<NonAdopt>` capturing tempting ideas explicitly
             rejected and why (e.g. violates kernel freeze, adds speculative
-            config, conflicts with domain-free `packages/store`, or unverified
+            config, conflicts with domain-free `state/store`, or unverified
             hype).
         -   `proposals`: `0..=max_proposals_per_cluster` (default max `2`)
             `DistilledProposal` entries, each requiring:
@@ -1137,6 +1137,7 @@ auto_pause_noisy_sources = false # recommend-only; never silently disables feeds
 repo_root = "."
 allow_globs = [
   "ARCHITECTURE.md", "README.md", "specs/**/*.md",
+  "state/README.md", "state/*/plugin.toml", "state/*/README.md",
   "packages/README.md", "packages/*/plugin.toml", "packages/*/README.md",
 ]
 deny_globs = [".*", "**/*.secret*", "**/target/**", "**/node_modules/**"]
@@ -1266,7 +1267,7 @@ assembled strictly from validated struct fields:
 
 ### Considered & Not Proposed (from same source)
 - **Already in Impromptu:** Per-task git worktree isolation (`packages/flywheel` `workspace.mode = "worktree"`).
-- **Not adopted:** Embedding-indexed transcript recall inside the runtime store (violates domain-free `packages/store` boundary).
+- **Not adopted:** Embedding-indexed transcript recall inside the runtime store (violates domain-free `state/store` boundary).
 
 <!-- impromptu:media v=1 cluster=9f3c1a2b4e7d8012 proposal=0 feeds=latent-space,hn-agentic -->
 <!-- impromptu:key=flywheel-media:9f3c1a2b4e7d8012:0 -->
@@ -1716,7 +1717,7 @@ across `impromptu_net`, `impromptu_github`, and `impromptu_flywheel` (mock HTTP
 -   **No vector database, embedding daemon, or self-modifying prompts.** Dedup
     uses canonical URLs + SHA-256 + 64-bit SimHash; clustering uses subject
     keys + bigram Jaccard; calibration uses closed-form `Beta(2, 2)` counts.
--   **No edits to `core/`, `imp/`, `packages/store/`, or `packages/swarm/`.**
+-   **No edits to `core/`, `imp/`, `state/store/`, or `packages/swarm/`.**
 
 --------------------------------------------------------------------------------
 

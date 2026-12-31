@@ -773,7 +773,7 @@ async fn task_organize_hybrid_clustering_respects_parent_lock_dry_run_and_accept
                 id: Some(format!("g-auto-{idx}")),
                 title: format!("Fix cache bug {idx}"),
                 tags: vec!["area:cache".into(), "perf".into()],
-                file_scopes: vec!["packages/store/src/cache.rs".into()],
+                file_scopes: vec!["state/store/src/cache.rs".into()],
                 ..Default::default()
             },
         )

@@ -355,7 +355,7 @@ fi
 # 14. Non-stack, OSS, hidden, and symlinked dirs/helpers are ignored.
 IGN_FIX="${TMP_ROOT}/ignore_repo"
 make_fixture "${IGN_FIX}"
-for rel in "nostack" "agents" "packages" "node_modules" ".hidden"; do
+for rel in "nostack" "agents" "packages" "state" "node_modules" ".hidden"; do
   mkdir -p "${IGN_FIX}/${rel}/deploy"
   [[ "${rel}" != "nostack" ]] && mkdir -p "${IGN_FIX}/${rel}/plugins"
   cp "${STACK_FIX}/acme/deploy/frontend_toolchain.sh" "${IGN_FIX}/${rel}/deploy/frontend_toolchain.sh"

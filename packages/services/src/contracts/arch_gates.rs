@@ -228,7 +228,7 @@ pub(super) fn check_g2_manifests(
             .and_then(|m| m.name.as_deref())
             .unwrap_or(&p.dir_name);
         // `store_http` is the in-process HTTP/SSE transport library half of
-        // `packages/store` (no OOP `cmd`, linked by default in `imp/Cargo.toml`).
+        // `state/store` (no OOP `cmd`, linked by default in `imp/Cargo.toml`).
         let inproc_store_http = store_http_linked
             && manifest_name == "store_http"
             && p.cargo_name.as_deref() == Some("impromptu_store_http")
@@ -472,6 +472,10 @@ pub(super) fn check_g3_tools_and_groups(
     // Run ContractGraph duplicate/contract checks over workspace PluginSpecs without touching user config.
     let no_cfg = root.join("__arch_no_user_config__.toml");
     let mut plugin_roots: Vec<PathBuf> = vec![root.join("packages")];
+    let state_root = root.join("state");
+    if state_root.is_dir() {
+        plugin_roots.push(state_root);
+    }
     if plugins.iter().any(|p| p.layer == "stack") {
         for sdir in discover_stack_dirs(root) {
             let sp = sdir.join("plugins");
@@ -879,7 +883,9 @@ pub(super) fn check_g5_g6_isolation_and_schemas(
             .unwrap_or(&p.dir_name)
             .to_string();
         plugin_names.insert(pname.clone());
-        plugin_names.insert(p.dir_name.clone());
+        if !p.rel_dir.starts_with("state/") {
+            plugin_names.insert(p.dir_name.clone());
+        }
 
         if let Some(raw) = &p.raw_toml {
             if let Some(cs) = raw.get("config_schema") {
@@ -1134,7 +1140,7 @@ pub(super) fn check_g7_orm_tables(
             .and_then(|m| m.name.as_deref())
             .unwrap_or(&p.dir_name);
         for (rel, body) in &p.prod_rs {
-            if rel.starts_with("packages/store/src/") {
+            if rel.starts_with("state/store/src/") {
                 continue;
             }
             for (line_no, table_name) in extract_orm_table_defs(body) {
@@ -1252,7 +1258,15 @@ pub(super) fn check_g7_orm_tables(
         for q in extract_quoted_strings(body) {
             if let Some(&tbl) = owned_set.get(q.as_str()) {
                 if let Some(owner) = owned_tables.get(tbl) {
-                    if rel.starts_with(&format!("packages/{owner}/")) {
+                    let is_owner_file = plugins.iter().any(|p| {
+                        p.manifest
+                            .as_ref()
+                            .and_then(|m| m.name.as_deref())
+                            .unwrap_or(&p.dir_name)
+                            == owner
+                            && rel.starts_with(&format!("{}/", p.rel_dir))
+                    });
+                    if is_owner_file {
                         *table_owner_hits.entry(tbl).or_default() += 1;
                     } else {
                         *table_ext_hits.entry(tbl).or_default() += 1;
@@ -1271,7 +1285,13 @@ pub(super) fn check_g7_orm_tables(
         let owner_code_hits = table_owner_hits.get(table.as_str()).copied().unwrap_or(0);
         if ext_readers == 0 && ext_code_hits == 0 && owner_code_hits <= 1 {
             let _ = &has_table_exports;
-            if let Some(p) = plugins.iter().find(|p| p.dir_name == *owner) {
+            if let Some(p) = plugins.iter().find(|p| {
+                p.manifest
+                    .as_ref()
+                    .and_then(|m| m.name.as_deref())
+                    .unwrap_or(&p.dir_name)
+                    == *owner
+            }) {
                 let mpath = format!("{}/plugin.toml", p.rel_dir);
                 let line = find_line_in_file(root, &mpath, &format!("\"{table}\""));
                 inc(counts, "undeclared_orm_tables");
@@ -2338,11 +2358,14 @@ pub(super) fn check_g11_doc_sync(
 ) {
     let arch_md = fs::read_to_string(root.join("ARCHITECTURE.md")).unwrap_or_default();
     let plugins_readme = fs::read_to_string(root.join("packages/README.md")).unwrap_or_default();
+    let state_readme = fs::read_to_string(root.join("state/README.md")).unwrap_or_default();
     for p in plugins {
         if p.layer != "oss" {
             continue;
         }
-        if !arch_md.is_empty() && !arch_md.contains(&p.dir_name) {
+        let is_state = p.rel_dir.starts_with("state/");
+        let doc_needle = if is_state { &p.rel_dir } else { &p.dir_name };
+        if !arch_md.is_empty() && !arch_md.contains(doc_needle) {
             inc(counts, "arch_doc_drift");
             push_violation(
                 violations,
@@ -2353,22 +2376,27 @@ pub(super) fn check_g11_doc_sync(
                     line: None,
                     subject: &format!("missing_in_arch_md:{}", p.dir_name),
                     summary: format!("plugin `{}` missing from ARCHITECTURE.md", p.dir_name),
-                    detail: "Document every packages/<p>/ crate in ARCHITECTURE.md.",
+                    detail: "Document every packages/<p>/ and state/<p>/ crate in ARCHITECTURE.md.",
                 },
             );
         }
-        if !plugins_readme.is_empty() && !plugins_readme.contains(&p.dir_name) {
+        let (readme_path, readme_txt, readme_detail) = if is_state {
+            ("state/README.md", &state_readme, "Document every state/<p>/ crate in state/README.md.")
+        } else {
+            ("packages/README.md", &plugins_readme, "Document every packages/<p>/ crate in packages/README.md.")
+        };
+        if !readme_txt.is_empty() && !readme_txt.contains(doc_needle) {
             inc(counts, "arch_doc_drift");
             push_violation(
                 violations,
                 ViolationInput {
                     gate_id: "G11",
                     severity: HealthSeverity::Warning,
-                    path: "packages/README.md".to_string(),
+                    path: readme_path.to_string(),
                     line: None,
                     subject: &format!("missing_in_plugins_readme:{}", p.dir_name),
-                    summary: format!("plugin `{}` missing from packages/README.md", p.dir_name),
-                    detail: "Document every packages/<p>/ crate in packages/README.md.",
+                    summary: format!("plugin `{}` missing from {readme_path}", p.dir_name),
+                    detail: readme_detail,
                 },
             );
         }

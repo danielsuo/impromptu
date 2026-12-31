@@ -1479,10 +1479,10 @@ fn g1_promotes_reqwest_free_models_to_l1_and_rejects_reqwest_telemetry_or_contra
     let shttp_manifest =
         "name = \"store_http\"\n[[groups]]\nname = \"store_http\"\nkind = \"capability\"\n";
     write(
-        &shttp_root.join("packages/store_http/Cargo.toml"),
+        &shttp_root.join("state/http/Cargo.toml"),
         "[package]\nname = \"impromptu_store_http\"\nversion = \"0.1.0\"\n[dependencies]\nimpromptu_core = \"0.1\"\nimpromptu_store = \"0.1\"\n",
     );
-    write(&shttp_root.join("packages/store_http/plugin.toml"), shttp_manifest);
+    write(&shttp_root.join("state/http/plugin.toml"), shttp_manifest);
     let shttp_unlinked = check(shttp_root);
     assert_eq!(
         metric(&shttp_unlinked, "missing_manifests_or_unbundled"),
@@ -1494,7 +1494,7 @@ fn g1_promotes_reqwest_free_models_to_l1_and_rejects_reqwest_telemetry_or_contra
     write(
         &shttp_root.join("imp/Cargo.toml"),
         &format!(
-            "{imp_cargo_base}impromptu_store_http = {{ path = \"../packages/store_http\", optional = true }}\n"
+            "{imp_cargo_base}impromptu_store_http = {{ path = \"../state/http\", optional = true }}\n"
         ),
     );
     let shttp_optional = check(shttp_root);
@@ -1508,7 +1508,7 @@ fn g1_promotes_reqwest_free_models_to_l1_and_rejects_reqwest_telemetry_or_contra
     write(
         &shttp_root.join("imp/Cargo.toml"),
         &format!(
-            "{imp_cargo_base}impromptu_store_http = {{ path = \"../packages/store_http\", optional = true }}\n\
+            "{imp_cargo_base}impromptu_store_http = {{ path = \"../state/http\", optional = true }}\n\
              [features]\ndefault = [\"weak\"]\nweak = [\"impromptu_store_http?/extra\"]\npkg-store-http = [\"dep:impromptu_store_http\"]\n"
         ),
     );
@@ -1523,7 +1523,7 @@ fn g1_promotes_reqwest_free_models_to_l1_and_rejects_reqwest_telemetry_or_contra
     write(
         &shttp_root.join("imp/Cargo.toml"),
         &format!(
-            "{imp_cargo_base}impromptu_store_http = {{ path = \"../packages/store_http\", optional = true }}\n\
+            "{imp_cargo_base}impromptu_store_http = {{ path = \"../state/http\", optional = true }}\n\
              [features]\ndefault = [\"pkg-store-http\"]\npkg-store-http = [\"dep:impromptu_store_http\"]\n"
         ),
     );
@@ -1567,7 +1567,7 @@ fn g1_promotes_reqwest_free_models_to_l1_and_rejects_reqwest_telemetry_or_contra
     );
 
     let imp_cargo_linked =
-        format!("{imp_cargo_base}impromptu_store_http = {{ path = \"../packages/store_http\" }}\n");
+        format!("{imp_cargo_base}impromptu_store_http = {{ path = \"../state/http\" }}\n");
     write(&shttp_root.join("imp/Cargo.toml"), &imp_cargo_linked);
     let shttp_clean = check(shttp_root);
     assert_eq!(
@@ -1584,7 +1584,7 @@ fn g1_promotes_reqwest_free_models_to_l1_and_rejects_reqwest_telemetry_or_contra
     );
 
     write(
-        &shttp_root.join("packages/store_http/plugin.toml"),
+        &shttp_root.join("state/http/plugin.toml"),
         "name = \"store_http\"\ncmd = [\"impromptu-store-http\"]\n[[groups]]\nname = \"store_http\"\nkind = \"capability\"\n",
     );
     let shttp_oop = check(shttp_root);
@@ -1594,7 +1594,7 @@ fn g1_promotes_reqwest_free_models_to_l1_and_rejects_reqwest_telemetry_or_contra
         "OOP store_http with cmd must still register in builtins.rs: {:?}",
         shttp_oop.violations
     );
-    write(&shttp_root.join("packages/store_http/plugin.toml"), shttp_manifest);
+    write(&shttp_root.join("state/http/plugin.toml"), shttp_manifest);
 
     write(
         &shttp_root.join("packages/gamma/Cargo.toml"),
@@ -1619,7 +1619,7 @@ fn g1_promotes_reqwest_free_models_to_l1_and_rejects_reqwest_telemetry_or_contra
     write(&shttp_root.join("imp/Cargo.toml"), &imp_cargo_linked);
 
     write(
-        &shttp_root.join("packages/store_http/Cargo.toml"),
+        &shttp_root.join("state/http/Cargo.toml"),
         "[package]\nname = \"impromptu_store_http\"\nversion = \"0.1.0\"\n[dependencies]\nimpromptu_core = \"0.1\"\nimpromptu_store = \"0.1\"\nimpromptu_alpha = \"0.1\"\n",
     );
     let shttp_bad = check(shttp_root);

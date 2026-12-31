@@ -587,7 +587,7 @@ fn evaluate_fast_track_denylist_modes_renames_and_spoofed_ids() {
         "clients/web/dist/dist/a.js",
         "tools/verify/README.md",
         "tools/verify/check.sh",
-        "packages/store/verifiers/README.md",
+        "state/store/verifiers/README.md",
         "systemd/unit.service",
         "clients/web/scripts/gen_cem.ts",
         "core/README.md",

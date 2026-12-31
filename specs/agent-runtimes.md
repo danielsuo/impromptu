@@ -89,9 +89,9 @@ in `tools/verify/arch_ratchet.toml`), and
 2. **L1 Substrate Plugins (`L1_SUBSTRATE_CRATES`):** Foundational plugins that
    higher plugins may import directly, strictly acyclic among themselves and
    free of HTTP transport crates (`reqwest`) and vendor policy:
-   - `packages/store` (`impromptu_store`): coordination graph, `TypedNode` /
-     `GraphSchemaRegistry` (`packages/store/src/orm.rs:1834,2291`), and
-     delegated HMAC capability tokens (`packages/store/src/policy.rs:1475`).
+   - `state/store` (`impromptu_store`): coordination graph, `TypedNode` /
+     `GraphSchemaRegistry` (`state/store/src/orm.rs:1834,2291`), and
+     delegated HMAC capability tokens (`state/store/src/policy.rs:1475`).
    - `packages/turn` (`impromptu_turn`): native turn engine, `Model`,
      `ToolSpec`, and `DoorClass` (`packages/turn/src/turn/model.rs:229,312`),
      with quota/window wire modules removed after moving home to
@@ -655,7 +655,7 @@ cross-agent, and governance-critical capabilities selected in
 | **REPL loop, prompt & compaction** | Turn loop, base prompt, prompt caching, native compaction, retries | Optional additive prompt append (`system_prompt_append`) | `packages/turn` + `packages/compaction` run only for `runtime = "imp"` | Exposed: turn/step/compaction events & context usage. Opaque: vendor prompt bytes & cache heuristics |
 | **Coding tools (`fs`, `shell`, LSP, web)** | Native Read/Edit/Write/Bash/Grep/LSP/web tools | Omitted from MCP bridge (saves tokens & preserves native ergonomics) | `DoorClass` + `RoleToolPolicyConfig` gates approvals before execution | Exposed: tool name, args, outputs, exit code, diffs, duration -> `TraceDb` |
 | **Scheduling & watches (`cron`)** | Ephemeral in-process timers (e.g. Claude `CronCreate`/`CronList`/`CronDelete`/`ScheduleWakeup`/`/loop`/`Monitor`, active only while child lives; disabled via `CLAUDE_CODE_DISABLE_CRON=1` when `disable_native_cron = true`) | Durable `packages/cron` (`cron_trigger_upsert` & sibling tools at `packages/cron/plugin.toml:46`) + Store-event triggers when `"cron"` is in `mcp_plugins` | Fires across child exit, `idle_ttl_ms` reap, quota pauses, and `imp` restarts; wakes via `OpenMode::Resume { native_id }` + `turn_start` | Exposed: native timer calls in `TraceDb`; durable schedules persisted in `Store` |
-| **Memory, tasks, threads & `swarm`** | Ephemeral local plan/todo state | `store_*`, `task_*`, `knowledge_*`, and `swarm` tools attenuated by `mint_delegated_tag_token` (`packages/store/src/policy.rs:1475`) | `packages/{store,tasks,knowledge,swarm}` coordinate mixed-runtime agent teams | Exposed: 100% in `Store` + live `PlanUpdated` events |
+| **Memory, tasks, threads & `swarm`** | Ephemeral local plan/todo state | `store_*`, `task_*`, `knowledge_*`, and `swarm` tools attenuated by `mint_delegated_tag_token` (`state/store/src/policy.rs:1475`) | `state/store` + `packages/{tasks,knowledge,swarm}` coordinate mixed-runtime agent teams | Exposed: 100% in `Store` + live `PlanUpdated` events |
 | **Skills, repo docs & user MCPs** | `CLAUDE.md` / `AGENTS.md` / `GEMINI.md`, native skills, slash commands, user MCP servers | Shared `packages/skills` exposed without mutating dotfiles | `Preserve` vs `Isolated` session mode enforcement | Exposed: loaded-instruction & MCP init metadata, elicitations |
 | **Subagents** | Native in-CLI subagents for local fan-out | Cross-runtime spawns via `swarm` MCP bounded by `SpawnLimits` (`packages/swarm/src/limits.rs:39`) | Child trace lanes (`<actor>/sub/<subagent_id>`) + per-model usage attribution | Exposed: start/stop, forwarded text, `parent_tool_call_id`, per-model tokens |
 | **Workspaces, checkpoints & diff** | Operates inside assigned `cwd` | `workspace_*`, `diff_*`, and worktree-lifecycle hook delegation to `packages/workspace` | `WorkspaceBackend` (`packages/workspace/src/backend.rs:351`), pre-turn checkpoints, `packages/diff` inline comments -> `turn_start`/`turn_steer` | Exposed: full file diffs, `DiffUpdated`, paired code+chat `session_revert` |
@@ -694,7 +694,7 @@ cross-agent, and governance-critical capabilities selected in
 
 `packages/agents` hosts a loopback Streamable-HTTP (plus stdio shim) MCP server
 per active session, authenticated by a 256-bit random session bearer token,
-`mint_delegated_tag_token` (`packages/store/src/policy.rs:1475`), and
+`mint_delegated_tag_token` (`state/store/src/policy.rs:1475`), and
 `RoleToolPolicyConfig` (`packages/services/src/policy/config.rs:121`). It
 exposes strictly the tools owned by `[agents.<id>].mcp_plugins` with
 `caps(mcp) <= caps(agent)` and enforces four structural guards:
@@ -717,7 +717,7 @@ exposes strictly the tools owned by `[agents.<id>].mcp_plugins` with
 
 1. **Durable `agent_session` node & zero second transcript store:**
    `packages/agents` registers `agent_session` (`TypedNode` on
-   `GraphSchemaRegistry`, `packages/store/src/orm.rs:1834,2291`) linked via
+   `GraphSchemaRegistry`, `state/store/src/orm.rs:1834,2291`) linked via
    canonical edges `assigned_to`, `working_on`, `derived_from`, and
    `relates_to` (`packages/services/src/contracts/arch.rs:294`). Live
    `AgentEvent`s project into `TraceDb` (`packages/tape/src/trace_db.rs:214`),

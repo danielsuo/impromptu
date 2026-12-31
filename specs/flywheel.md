@@ -10,7 +10,7 @@ updated: 2026-12-30
 > **Architecture note (2026-12-30):** Following the Option B cutover
 > ([`service-topology.md`](service-topology.md)), `clients/web/src/` is now a stateless
 > static PWA host (`clients/web/src/static_host.rs`, `ui_plugin_dep_count = 0`) and
-> Store HTTP/SSE lives in `packages/store_http/src/` (wired by
+> Store HTTP/SSE lives in `state/http/src/` (wired by
 > `imp/src/store_server.rs`); all LOC caps/ratchets (including
 > `ui_domain_api_loc`) are removed. Citations below to
 > `clients/web/src/{server,sse,api*,mvp_*,*_rpc}.rs` reflect the pre-cutover snapshot.
@@ -171,7 +171,7 @@ Three structural approaches were evaluated:
 -   **Non-Goals:** Replacing `Tasks` for general task authoring or workstream
     planning; embedding a full multi-file diff editor inside Flywheel (link to
     Diff Mode, [`diff-mode.md`](diff-mode.md)); introducing custom rule/trigger
-    engines in `core/` or `packages/store/`; bypassing `ReviewGate`,
+    engines in `core/` or `state/store/`; bypassing `ReviewGate`,
     `LandingGate`, or `DoorClass::OneWay` confirmation; or auto-granting agent
     principals authority over human triage or fleet circuit-breaker resets.
 
@@ -1133,7 +1133,7 @@ store enforces three boundaries:
     demo-specific fixture overlays before atomically swapping the demo DB and
     restarting the demo server cleanly.
 -   **Store Boundary Discipline**: Snapshot and scrub tooling lives outside
-    `packages/store/` (treating `Store` purely as a domain-free SQLite/file
+    `state/store/` (treating `Store` purely as a domain-free SQLite/file
     substrate); plugin-owned sibling tables follow the same read-only snapshot +
     scrub contract.
 
@@ -1146,7 +1146,7 @@ store enforces three boundaries:
 | Domain | Tier A: Frequent / Deterministic | Tier B: Periodic / Holistic + Agentic |
 |---|---|---|
 | **Runtime UI & Store** *(after demo sync / snapshot)* | **DOM, CDP, Network & API Truth**: Cold load, `api_truth_consistency`, console/HTTP `>= 400`, SSE health, CLS (`<= 0.02`), idle mutation churn, contrast floor, clipped labels, overlapping controls, wrapped toolbars, zero horizontal overflow, stuck spinners, plus UI transitions measured against `<= 100 ms` RAIL response and `<= 16.7 ms` (60 fps) frame pacing (excluding harness settle sleeps). | **Multimodal Visual & Walkthrough Audit**: Inspect captured desktop (`dark`/`light`, `1440x900` & `1280x800`), tablet, mobile (`375x812`–`430x932`), and drawer/sheet screenshots and walkthrough captures for layout clarity, unpopulated states, and visible errors, with strict filename grounding and deterministic-first suppression. |
-| **Code & Coordination Health** *(path + cron cadence)* | **Per-Component & Coordination Sweeps** (`core/`, `imp/`, `packages/*`, `clients/web/*`, `clients/mobile/`, `coordination-axioms`, `runtime-efficiency`): Intra-crate duplication, oversized modules, `#[allow(dead_code)]` / `#[allow(clippy::...)]`, `tools/verify/doctor.sh --strict` boundary caps, pre-commit hook budgets, typed Store/DAG edge hygiene, prompt/skill budgets, and zero-LLM token/cache/landing efficiency. | **Whole-System Sweeps** *(periodic, lower frequency)*: Cross-crate coupling, Concentric Trust Ring inward-only DAG ([`concentric-trust-rings.md`](concentric-trust-rings.md)), single composition root parity, `packages/store/` domain-freedom, capability-vs-policy separation, monotonic `tools/verify/arch_ratchet.toml` ceilings, and OSS purity (`tools/verify/pre_push_audit.sh`). |
+| **Code & Coordination Health** *(path + cron cadence)* | **Per-Component & Coordination Sweeps** (`core/`, `imp/`, `packages/*`, `clients/web/*`, `clients/mobile/`, `coordination-axioms`, `runtime-efficiency`): Intra-crate duplication, oversized modules, `#[allow(dead_code)]` / `#[allow(clippy::...)]`, `tools/verify/doctor.sh --strict` boundary caps, pre-commit hook budgets, typed Store/DAG edge hygiene, prompt/skill budgets, and zero-LLM token/cache/landing efficiency. | **Whole-System Sweeps** *(periodic, lower frequency)*: Cross-crate coupling, Concentric Trust Ring inward-only DAG ([`concentric-trust-rings.md`](concentric-trust-rings.md)), single composition root parity, `state/store/` domain-freedom, capability-vs-policy separation, monotonic `tools/verify/arch_ratchet.toml` ceilings, and OSS purity (`tools/verify/pre_push_audit.sh`). |
 
 <!-- mdformat on -->
 
@@ -1282,7 +1282,7 @@ native sink, or triaged by `@lead`) enforces
 and [`visual-style.md`](visual-style.md): (1) single-concern disjoint file
 slices serialized via typed `depends_on` edges (never prose-only `parked_reason`
 task references); (2) protected `core/` and `imp/` untouched without explicit
-owner approval, `packages/store/` domain-free, and zero sibling plugin imports
+owner approval, `state/store/` domain-free, and zero sibling plugin imports
 or
 custom rule/guard frameworks; (3) bare domain-noun `Plugin` names, subtraction
 of replaced legacy code, and zero `#[allow(dead_code)]`,

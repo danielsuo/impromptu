@@ -293,13 +293,13 @@ for case_spec in \
   "packages/insights/ui/index.ts|true|ui-only|" \
   "packages/insights/assets/icon.svg|true|ui-only|" \
   "packages/feed/src/lib.rs|false|none|" \
-  "packages/store/src/lib.rs|true|native-ios|ios" \
-  "packages/store/Cargo.toml|true|native-ios|ios" \
-  "packages/store/plugin.toml|true|native-ios|ios" \
-  "packages/store/src/bin/impromptu_store.rs|false|none|" \
-  "packages/store/package.toml|false|none|" \
-  "packages/store/BUILD|false|none|" \
-  "packages/store/ui/dist/index.js|true|ui-only|" \
+  "state/store/src/lib.rs|true|native-ios|ios" \
+  "state/store/Cargo.toml|true|native-ios|ios" \
+  "state/store/plugin.toml|true|native-ios|ios" \
+  "state/store/src/bin/impromptu_store.rs|false|none|" \
+  "state/store/package.toml|false|none|" \
+  "state/store/BUILD|false|none|" \
+  "state/store/ui/dist/index.js|false|none|" \
   "store/src/lib.rs|false|none|" \
   "packages/workbench/ui/topbar.ts|true|ui-only|" \
   "packages/workbench/plugin.toml|true|ui-only|" \
@@ -405,7 +405,7 @@ assert_eq "ui-only 1 keeps ota_min_app_version at last native version" "${nat1_v
 assert_eq "ota-min-version CLI matches detect-changes" "${nat1_ver}" \
   "$("${PYTHON_BIN}" "${RELEASE_META}" ota-min-version --root "${STAMP_DIR}" --rev "${c_ui1}")"
 
-printf 'store schema change\n' > "${STAMP_DIR}/packages/store/src/lib.rs"
+printf 'store schema change\n' > "${STAMP_DIR}/state/store/src/lib.rs"
 res_nat2="$("${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${STAMP_DIR}" --base HEAD)"
 nat2_ver="$(json_get "${res_nat2}" version)"
 assert_eq "store change triggers both ios TestFlight + OTA" "ios" "$(json_get "${res_nat2}" mobile_targets)"

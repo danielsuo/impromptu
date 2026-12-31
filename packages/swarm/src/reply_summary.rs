@@ -2,7 +2,7 @@
 //!
 //! `impromptu_core::state::IncomingSummary` tracks only edge-timestamped aggregates
 //! (`count`, `last_created_at`, `last_id`, `owners`). This module enriches those
-//! page-scoped summaries in `packages/swarm` (keeping `packages/store` policy-free)
+//! page-scoped summaries in `packages/swarm` (keeping `state/store` policy-free)
 //! using immutable node commit timestamps, effective `body.author`/`node.owner`,
 //! and a compact per-reply ledger (`id`, `seq`, `author`, `mentions`) so clients
 //! compute exact `N new` and `@M` chips even after replies fall outside the live

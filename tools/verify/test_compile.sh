@@ -55,7 +55,7 @@ assert_not_contains() {
 
 # Build isolated stub toolchain + fake workspace.
 WS="${TMP_ROOT}/ws"
-mkdir -p "${WS}/tools/verify" "${WS}/core/src" "${WS}/packages/store/src" "${WS}/packages/alpha/src" "${WS}/packages/beta/src"
+mkdir -p "${WS}/tools/verify" "${WS}/core/src" "${WS}/state/store/src" "${WS}/packages/alpha/src" "${WS}/packages/beta/src"
 cp "${CARGO_ENV_SH}" "${WS}/tools/verify/_cargo_env.sh"
 cp "${COMPILE_SH}" "${WS}/tools/verify/compile.sh"
 chmod +x "${WS}/tools/verify/compile.sh"
@@ -63,7 +63,7 @@ chmod +x "${WS}/tools/verify/compile.sh"
 cat > "${WS}/Cargo.toml" <<'EOF'
 [workspace]
 resolver = "2"
-members = ["core", "packages/store", "packages/alpha", "packages/beta"]
+members = ["core", "state/store", "packages/alpha", "packages/beta"]
 EOF
 touch "${WS}/Cargo.lock"
 cat > "${WS}/core/Cargo.toml" <<'EOF'
@@ -72,7 +72,7 @@ name = "impromptu_core"
 version = "0.0.1"
 edition = "2021"
 EOF
-cat > "${WS}/packages/store/Cargo.toml" <<'EOF'
+cat > "${WS}/state/store/Cargo.toml" <<'EOF'
 [package]
 name = "impromptu_store"
 version = "0.0.1"
@@ -93,7 +93,7 @@ EOF
 printf 'pub fn a() {}\n' > "${WS}/packages/alpha/src/lib.rs"
 printf 'pub fn b() {}\n' > "${WS}/packages/beta/src/lib.rs"
 printf 'pub fn c() {}\n' > "${WS}/core/src/lib.rs"
-printf 'pub fn s() {}\n' > "${WS}/packages/store/src/lib.rs"
+printf 'pub fn s() {}\n' > "${WS}/state/store/src/lib.rs"
 printf '# Readme\n' > "${WS}/README.md"
 
 SHARED_HOME="${TMP_ROOT}/home"
@@ -226,8 +226,8 @@ assert_contains "scoped clippy selects primary 1.101.0" "tc=1.101.0|" "${SCOPED_
 assert_contains "scoped clippy uses sccache wrapper" "wrapper=${STUB_BIN_OK}/sccache|" "${SCOPED_OUT}"
 assert_not_contains "scoped clippy does not pass --workspace" "--workspace" "${SCOPED_OUT}"
 
-# 5. Conservative --workspace fallback when Cargo.toml, Cargo.lock, core/, or packages/store/ change.
-for shared_path in "Cargo.toml" "Cargo.lock" "core/src/lib.rs" "packages/store/src/lib.rs"; do
+# 5. Conservative --workspace fallback when Cargo.toml, Cargo.lock, core/, or state/store/ change.
+for shared_path in "Cargo.toml" "Cargo.lock" "core/src/lib.rs" "state/store/src/lib.rs"; do
   LOG_FB="${TMP_ROOT}/cargo_fb.log"
   rm -f "${LOG_FB}"
   env -u RUSTC_WRAPPER -u CARGO_TARGET_DIR -u RUSTUP_TOOLCHAIN \

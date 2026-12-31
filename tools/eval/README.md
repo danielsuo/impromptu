@@ -326,7 +326,7 @@ recurring review-caught specification-vs-contract defects (`red` 0/4, `naive`
     `packages/*/plugin.toml` schema-parity registration, and line-wrapped
     zero-LOC `imp/` claims against exhaustive `imp/src/` structs and retired
     constants with brace-aware citations (paired with `tools/verify/doctor.sh`
-    `#16a` `packages/store/Cargo.toml` transport-dep and
+    `#16a` `state/store/Cargo.toml` transport-dep and
     `settings_schema_parity_test.rs` disk-parity guards).
 
 ```bash

@@ -2204,7 +2204,7 @@ fn doctor_cursor_parse_fail_open_guard_rejects_swallowed_parse_errors() {
     write_doctor_fixture_file(
         &ws,
         "Cargo.toml",
-        "[workspace]\nresolver = \"2\"\nmembers = [\"core\", \"imp\", \"packages/*\"]\n\n\
+        "[workspace]\nresolver = \"2\"\nmembers = [\"core\", \"imp\", \"state/*\", \"packages/*\"]\n\n\
          [workspace.lints.rust]\nunsafe_op_in_unsafe_fn = \"deny\"\n\n\
          [workspace.lints.clippy]\ntodo = \"deny\"\n\n\
          [workspace.dependencies]\nimpromptu_core = { path = \"core\" }\nserde = \"1.0\"\n",
@@ -2238,17 +2238,17 @@ fn doctor_cursor_parse_fail_open_guard_rejects_swallowed_parse_errors() {
     );
     write_doctor_fixture_file(
         &ws,
-        "packages/store/Cargo.toml",
+        "state/store/Cargo.toml",
         "[package]\nname = \"impromptu_store\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
          [features]\ndefault = []\n\n[lints]\nworkspace = true\n\n[dependencies]\nserde = { workspace = true }\n",
     );
-    write_doctor_fixture_file(&ws, "packages/store/src/lib.rs", "pub fn store_ok() {}\n");
+    write_doctor_fixture_file(&ws, "state/store/src/lib.rs", "pub fn store_ok() {}\n");
     write_doctor_fixture_file(
         &ws,
-        "packages/store/tests/smoke_test.rs",
+        "state/store/tests/smoke_test.rs",
         "#[test]\nfn ok() { let cursor = Some(\"bad\"); let _ = cursor.and_then(|c| c.parse::<usize>().ok()).unwrap_or(0); }\n",
     );
-    write_doctor_fixture_file(&ws, "packages/store/README.md", "# store\n");
+    write_doctor_fixture_file(&ws, "state/store/README.md", "# store\n");
     write_doctor_fixture_file(
         &ws,
         "packages/demo/Cargo.toml",
@@ -2269,7 +2269,7 @@ fn doctor_cursor_parse_fail_open_guard_rejects_swallowed_parse_errors() {
          Skills Console Telemetry Tracing Tape\n\n\
          ## 4. Current Plugin Catalog\n\n\
          -   **`demo`** (`packages/demo/`): Fixture demo plugin.\n\
-         -   **`store`** (`packages/store/`): Fixture store plugin.\n",
+         -   **`store`** (`state/store/`): Fixture store plugin.\n",
     );
     write_doctor_fixture_file(
         &ws,
@@ -2278,14 +2278,14 @@ fn doctor_cursor_parse_fail_open_guard_rejects_swallowed_parse_errors() {
          -   `core/` (`impromptu_core`): Kernel.\n\
          -   `imp/` (`impromptu`): CLI.\n\
          -   `packages/demo/` (`impromptu_demo`): Demo.\n\
-         -   `packages/store/` (`impromptu_store`): Store.\n",
+         -   `state/store/` (`impromptu_store`): Store.\n",
     );
     write_doctor_fixture_file(&ws, "README.md", "# Fixture\nSee `specs/README.md`.\n");
     write_doctor_fixture_file(
         &ws,
         "AGENTS.md",
         "# AGENTS\nContext Event Func Source emit Plugin Node Edge StoreEvent\n\
-         `core/` `imp/` `packages/store/` `tools/verify/`\n\
+         `core/` `imp/` `state/store/` `tools/verify/`\n\
          IMPROMPTU_OWNER_APPROVED_CORE impromptu_core impromptu_store *Plugin\n\
          packages/flywheel/skills/flywheel/SKILL.md tools/verify/doctor.sh tools/verify/pre_push_audit.sh\n",
     );
@@ -2294,7 +2294,7 @@ fn doctor_cursor_parse_fail_open_guard_rejects_swallowed_parse_errors() {
         "packages/flywheel/skills/flywheel/SKILL.md",
         "---\nname: flywheel\ndescription: Fixture skill.\n---\n\
          Context Event Func Source emit Plugin Node Edge StoreEvent\n\
-         `core/` `imp/` `packages/store/` `tools/verify/`\n",
+         `core/` `imp/` `state/store/` `tools/verify/`\n",
     );
     write_doctor_fixture_file(
         &ws,
@@ -3260,12 +3260,12 @@ fn doctor_review_gate_quorum_compat_guard_enforces_parity_and_fixtures() {
         &ws,
         "Cargo.toml",
         concat!(
-            "[workspace]\nresolver = \"2\"\nmembers = [\"core\", \"imp\", \"packages/*\"]\n\n",
+            "[workspace]\nresolver = \"2\"\nmembers = [\"core\", \"imp\", \"state/*\", \"packages/*\"]\n\n",
             "[workspace.lints.rust]\nunsafe_op_in_unsafe_fn = \"deny\"\n\n",
             "[workspace.lints.clippy]\ntodo = \"deny\"\n\n",
             "[workspace.dependencies]\n",
             "impromptu_core = { path = \"core\" }\n",
-            "impromptu_store = { path = \"packages/store\" }\n",
+            "impromptu_store = { path = \"state/store\" }\n",
             "serde = \"1.0\"\n",
         ),
     );
@@ -3298,12 +3298,12 @@ fn doctor_review_gate_quorum_compat_guard_enforces_parity_and_fixtures() {
     );
     write(
         &ws,
-        "packages/store/Cargo.toml",
+        "state/store/Cargo.toml",
         "[package]\nname = \"impromptu_store\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\ndefault = []\n\n[lints]\nworkspace = true\n\n[dependencies]\nserde = { workspace = true }\n",
     );
-    write(&ws, "packages/store/src/lib.rs", "pub fn store_ok() {}\n");
-    write(&ws, "packages/store/tests/smoke_test.rs", "#[test]\nfn store_smoke() {}\n");
-    write(&ws, "packages/store/README.md", "# store\n");
+    write(&ws, "state/store/src/lib.rs", "pub fn store_ok() {}\n");
+    write(&ws, "state/store/tests/smoke_test.rs", "#[test]\nfn store_smoke() {}\n");
+    write(&ws, "state/store/README.md", "# store\n");
     write(
         &ws,
         "packages/swarm/Cargo.toml",
@@ -3329,7 +3329,7 @@ fn doctor_review_gate_quorum_compat_guard_enforces_parity_and_fixtures() {
             "Shell Fs Turn Cron NetEvents CompactionRuntime LoopBreaker ",
             "Skills Console Telemetry Tracing Tape\n\n",
             "## 4. Current Plugin Catalog\n\n",
-            "-   **`store`** (`packages/store/`): Fixture store plugin.\n",
+            "-   **`store`** (`state/store/`): Fixture store plugin.\n",
             "-   **`swarm`** (`packages/swarm/`): Fixture swarm plugin.\n",
             "-   **`tasks`** (`packages/tasks/`): Fixture tasks plugin.\n",
         ),
@@ -3342,7 +3342,7 @@ fn doctor_review_gate_quorum_compat_guard_enforces_parity_and_fixtures() {
             "### Crate Inventory & Direct Workspace Dependencies\n\n",
             "-   `core/` (`impromptu_core`): Kernel.\n",
             "-   `imp/` (`impromptu`): CLI.\n",
-            "-   `packages/store/` (`impromptu_store`): Store.\n",
+            "-   `state/store/` (`impromptu_store`): Store.\n",
             "-   `packages/swarm/` (`impromptu_swarm`): Swarm.\n",
             "-   `packages/tasks/` (`impromptu_tasks`): Tasks.\n",
         ),
@@ -3354,7 +3354,7 @@ fn doctor_review_gate_quorum_compat_guard_enforces_parity_and_fixtures() {
         concat!(
             "# AGENTS\n",
             "Context Event Func Source emit Plugin Node Edge StoreEvent\n",
-            "`core/` `imp/` `packages/store/` `tools/verify/`\n",
+            "`core/` `imp/` `state/store/` `tools/verify/`\n",
             "IMPROMPTU_OWNER_APPROVED_CORE impromptu_core impromptu_store *Plugin\n",
             "packages/flywheel/skills/flywheel/SKILL.md tools/verify/doctor.sh tools/verify/pre_push_audit.sh\n",
         ),
@@ -3362,7 +3362,7 @@ fn doctor_review_gate_quorum_compat_guard_enforces_parity_and_fixtures() {
     write(
         &ws,
         "packages/flywheel/skills/flywheel/SKILL.md",
-        "---\nname: flywheel\ndescription: Fixture skill.\n---\nContext Event Func Source emit Plugin Node Edge StoreEvent\n`core/` `imp/` `packages/store/` `tools/verify/`\n",
+        "---\nname: flywheel\ndescription: Fixture skill.\n---\nContext Event Func Source emit Plugin Node Edge StoreEvent\n`core/` `imp/` `state/store/` `tools/verify/`\n",
     );
     write(
         &ws,
@@ -3679,7 +3679,7 @@ fn stage_minimal_doctor_ws(
     write_doctor_fixture_file(
         &ws,
         "Cargo.toml",
-        "[workspace]\nresolver = \"2\"\nmembers = [\"core\", \"imp\", \"packages/*\"]\n\n\
+        "[workspace]\nresolver = \"2\"\nmembers = [\"core\", \"imp\", \"state/*\", \"packages/*\"]\n\n\
          [workspace.lints.rust]\nunsafe_op_in_unsafe_fn = \"deny\"\n\n\
          [workspace.lints.clippy]\ntodo = \"deny\"\n\n\
          [workspace.dependencies]\nimpromptu_core = { path = \"core\" }\nserde = \"1.0\"\n",
@@ -3715,20 +3715,20 @@ fn stage_minimal_doctor_ws(
     );
     write_doctor_fixture_file(
         &ws,
-        "packages/store/Cargo.toml",
+        "state/store/Cargo.toml",
         "[package]\nname = \"impromptu_store\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
          [features]\ndefault = []\n\n[lints]\nworkspace = true\n\n\
          [dependencies]\nserde = { workspace = true }\n",
     );
-    write_doctor_fixture_file(&ws, "packages/store/src/lib.rs", "pub fn store_ok() {}\n");
+    write_doctor_fixture_file(&ws, "state/store/src/lib.rs", "pub fn store_ok() {}\n");
     write_doctor_fixture_file(
         &ws,
-        "packages/store/tests/smoke_test.rs",
+        "state/store/tests/smoke_test.rs",
         "#[test]\nfn store_smoke_ok() {}\n",
     );
-    write_doctor_fixture_file(&ws, "packages/store/README.md", "# store\n");
+    write_doctor_fixture_file(&ws, "state/store/README.md", "# store\n");
 
-    let mut all_plugins = vec!["store"];
+    let mut all_plugins: Vec<&str> = Vec::new();
     for &p in extra_plugins {
         all_plugins.push(p);
         write_doctor_fixture_file(
@@ -3776,7 +3776,8 @@ fn stage_minimal_doctor_ws(
         &format!(
             "# Architecture\n\n### Crate Inventory & Direct Workspace Dependencies\n\n\
              -   `core/` (`impromptu_core`): Kernel.\n\
-             -   `imp/` (`impromptu`): CLI.\n{arch_rows}"
+             -   `imp/` (`impromptu`): CLI.\n\
+             -   `state/store/` (`impromptu_store`): Fixture store.\n{arch_rows}"
         ),
     );
     write_doctor_fixture_file(&ws, "README.md", "# Fixture\nSee `specs/README.md`.\n");
@@ -3784,7 +3785,7 @@ fn stage_minimal_doctor_ws(
         &ws,
         "AGENTS.md",
         "# AGENTS\nContext Event Func Source emit Plugin Node Edge StoreEvent\n\
-         `core/` `imp/` `packages/store/` `tools/verify/`\n\
+         `core/` `imp/` `state/store/` `tools/verify/`\n\
          IMPROMPTU_OWNER_APPROVED_CORE impromptu_core impromptu_store *Plugin\n\
          packages/flywheel/skills/flywheel/SKILL.md tools/verify/doctor.sh tools/verify/pre_push_audit.sh\n",
     );
@@ -3793,7 +3794,7 @@ fn stage_minimal_doctor_ws(
         "packages/flywheel/skills/flywheel/SKILL.md",
         "---\nname: flywheel\ndescription: Fixture skill.\n---\n\
          Context Event Func Source emit Plugin Node Edge StoreEvent\n\
-         `core/` `imp/` `packages/store/` `tools/verify/`\n",
+         `core/` `imp/` `state/store/` `tools/verify/`\n",
     );
     write_doctor_fixture_file(
         &ws,

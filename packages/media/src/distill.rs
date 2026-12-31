@@ -20,7 +20,7 @@ use std::time::Duration;
 
 const MAX_DISTILL_TRANSCRIPT_CHARS: usize = 24_000;
 const MIN_EVIDENCE_QUOTE_LEN: usize = 12;
-const PROTECTED_ROOT_DIRS: &[&str] = &["core", "packages/store", "packages/turn", "packages/net"];
+const PROTECTED_ROOT_DIRS: &[&str] = &["core", "state/store", "packages/turn", "packages/net"];
 
 /// Public-only summary of the target repository fed to Stage-2 distillation.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,9 +229,12 @@ pub fn build_repo_brief(
             .collect();
     }
 
-    let plugins_dir = root.join("packages");
-    if let Ok(entries) = std::fs::read_dir(&plugins_dir) {
-        let mut pairs = Vec::new();
+    let mut pairs = Vec::new();
+    for container in ["packages", "state"] {
+        let plugins_dir = root.join(container);
+        let Ok(entries) = std::fs::read_dir(&plugins_dir) else {
+            continue;
+        };
         for ent in entries.flatten() {
             let p = ent.path();
             if !p.is_dir() {
@@ -240,7 +243,7 @@ pub fn build_repo_brief(
             let Some(dir_name) = p.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let rel = format!("packages/{dir_name}/plugin.toml");
+            let rel = format!("{container}/{dir_name}/plugin.toml");
             if !path_allowed_by_brief(&rel, brief_cfg) {
                 continue;
             }
@@ -253,9 +256,9 @@ pub fn build_repo_brief(
                 pairs.push((name, desc));
             }
         }
-        pairs.sort();
-        brief.plugin_descriptions = pairs;
     }
+    pairs.sort();
+    brief.plugin_descriptions = pairs;
 
     // Bound overall brief character budget (~4 chars/token).
     let max_brief_chars = (brief_cfg.max_brief_tokens as usize).saturating_mul(4).max(512);

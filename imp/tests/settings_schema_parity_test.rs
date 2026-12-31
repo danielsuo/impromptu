@@ -84,14 +84,11 @@ const ALL_18_BUILTIN_PLUGIN_DIRS: &[&str] = &[
     "mcp",
     "models",
     "net",
-    "postgres_store",
     "services",
     "shell",
     "skills",
     "slack",
     "speech2text",
-    "store",
-    "store_http",
     "swarm",
     "tape",
     "tasks",
@@ -102,12 +99,14 @@ const ALL_18_BUILTIN_PLUGIN_DIRS: &[&str] = &[
     "workspace",
 ];
 
+const ALL_BUILTIN_STATE_DIRS: &[&str] = &["http", "postgres", "store"];
+
 fn find_plugins_runfile_dir(dir: &std::path::Path, depth: usize) -> Option<PathBuf> {
     if depth == 0 {
         return None;
     }
     let candidate = dir.join("packages");
-    if candidate.join("store/plugin.toml").is_file() {
+    if candidate.is_dir() && dir.join("state/store/plugin.toml").is_file() {
         return Some(candidate);
     }
     let entries = fs::read_dir(dir).ok()?;
@@ -125,7 +124,7 @@ fn find_plugins_runfile_dir(dir: &std::path::Path, depth: usize) -> Option<PathB
 fn workspace_plugins_dir() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let direct = manifest_dir.join("../packages");
-    if direct.join("store/plugin.toml").is_file() {
+    if direct.is_dir() && manifest_dir.join("../state/store/plugin.toml").is_file() {
         return direct;
     }
     if let Ok(srcdir) = std::env::var("TEST_SRCDIR") {
@@ -172,8 +171,29 @@ fn load_all_builtin_specs() -> Vec<PluginSpec> {
         assert!(report.issues.is_empty(), "{label}: {:?}", report.issues);
         report.plugins.into_iter().map(|(s, _, _)| s).collect()
     };
+    let state_root = root.parent().unwrap().join("state");
+    let mut state_dirs: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(&state_root).expect("read state/") {
+        let entry = entry.expect("dir entry");
+        let p = entry.path();
+        if p.is_dir() && p.join("plugin.toml").is_file() {
+            state_dirs.push(p);
+        }
+    }
+    state_dirs.sort();
+    let discovered_state: Vec<String> = state_dirs
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    let expected_state: Vec<String> =
+        ALL_BUILTIN_STATE_DIRS.iter().map(|s| (*s).to_string()).collect();
+    assert_eq!(
+        discovered_state, expected_state,
+        "built-in state/ directory set changed; keep schema parity test exhaustive"
+    );
+    dirs.extend(state_dirs);
     let mut specs = load_hermetic_specs(&dirs, "parse all builtin plugin.toml");
-    assert_eq!(specs.len(), ALL_18_BUILTIN_PLUGIN_DIRS.len());
+    assert_eq!(specs.len(), ALL_18_BUILTIN_PLUGIN_DIRS.len() + ALL_BUILTIN_STATE_DIRS.len());
     // Also include extracted v2 `packages/*` agent-slot manifests so group schemas (such as
     // `packages/insights/agent/insights/plugin.toml` -> `lightbulb` + `skill_prune_audit`) stay
     // continuously parity-checked against their Rust defaults.

@@ -738,7 +738,7 @@ async fn validate_rules_inner(
 // ── Fail-closed pure `core::state` principal read-visibility fallback ───────────────────────────
 
 /// Error fragment emitted by `Store::file_action` / `HookedStoreBackend::file_action` before path
-/// validation on scope-bound handles (pinned by `packages/store` and unit tests below).
+/// validation on scope-bound handles (pinned by `state/store` and unit tests below).
 const SCOPE_BOUND_FILE_ACTION_ERR: &str = "file_action is unavailable on a scope-bound Store";
 
 /// Zero-I/O check for whether `backend` is an in-process scope-bound `Store` handle.

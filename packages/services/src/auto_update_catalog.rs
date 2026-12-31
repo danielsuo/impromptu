@@ -611,9 +611,9 @@ pub fn classify_change_path_area(path: &str) -> Option<&'static str> {
     if low.starts_with("packages/cos/") {
         return Some("CoS");
     }
-    if low.starts_with("packages/store/")
-        || low.starts_with("packages/store_http/")
-        || low.starts_with("packages/postgres_store/")
+    if low.starts_with("state/store/")
+        || low.starts_with("state/http/")
+        || low.starts_with("state/postgres/")
     {
         return Some("Store");
     }

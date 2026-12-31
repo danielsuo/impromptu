@@ -57,7 +57,7 @@ assert_fail_contains() {
 make_fixture() {
   local dest="$1"
   mkdir -p "${dest}/core/src" "${dest}/core/tests" "${dest}/imp/src" \
-    "${dest}/packages/store/src" "${dest}/packages/store/tests" \
+    "${dest}/state/store/src" "${dest}/state/store/tests" \
     "${dest}/clients/web/dist" "${dest}/clients/web/components/dist" "${dest}/clients/web/core" \
     "${dest}/clients/web/theme" "${dest}/clients/web/static" "${dest}/clients/web/tests" \
     "${dest}/packages/flywheel/skills/flywheel/references" \
@@ -72,7 +72,7 @@ make_fixture() {
 
 ### Crate Inventory & Direct Workspace Dependencies
 
--   `packages/store/` (`impromptu_store`): Minimal fixture store crate.
+-   `state/store/` (`impromptu_store`): Minimal fixture store crate.
 EOF
   mkdir -p "${dest}/specs"
   cat > "${dest}/specs/sample.md" <<'EOF'
@@ -121,8 +121,8 @@ EOF
 
 *None yet.*
 EOF
-  cp -a "${ROOT}/packages/store/Cargo.toml" "${dest}/packages/store/Cargo.toml"
-  cp -a "${ROOT}/packages/store/plugin.toml" "${dest}/packages/store/plugin.toml"
+  cp -a "${ROOT}/state/store/Cargo.toml" "${dest}/state/store/Cargo.toml"
+  cp -a "${ROOT}/state/store/plugin.toml" "${dest}/state/store/plugin.toml"
   cp -a "${ROOT}/clients/web/theme/tokens.css" "${dest}/clients/web/theme/tokens.css"
   for f in theme.css boot.css boot.js index.html asset_manifest.json embedded_assets.in; do
     [[ -f "${ROOT}/clients/web/dist/${f}" ]] && cp -a "${ROOT}/clients/web/dist/${f}" "${dest}/clients/web/dist/${f}"
@@ -144,17 +144,18 @@ Shell Fs Turn Cron NetEvents CompactionRuntime LoopBreaker Skills Console Teleme
 
 ## 4. Current Plugin Catalog
 
--   **`store`** (`packages/store/`): Minimal fixture store crate.
+-   **`store`** (`state/store/`): Minimal fixture store crate.
 EOF
-  printf '# store\n' > "${dest}/packages/store/README.md"
+  printf '# store\n' > "${dest}/state/store/README.md"
+  printf '# state\n\n- `state/store/`\n' > "${dest}/state/README.md"
   printf '# imp\ncore/README.md packages/README.md imp/src/lib.rs imp/src/lifecycle.rs imp/src/bin/imp.rs\n' > "${dest}/imp/README.md"
-  printf '#[test] fn store_smoke() {}\n' > "${dest}/packages/store/tests/s_test.rs"
+  printf '#[test] fn store_smoke() {}\n' > "${dest}/state/store/tests/s_test.rs"
   printf 'pub fn ok() {}\n' > "${dest}/core/src/lib.rs"
   mkdir -p "${dest}/core/src/plugin"
   printf 'pub struct ToolDecl;\npub struct EmitMsg;\n' > "${dest}/core/src/plugin/protocol.rs"
-  printf '# Minimal AGENTS\nContext Event Func Source emit Plugin Node Edge StoreEvent\n`core/` `imp/` `packages/store/` `tools/verify/`\nIMPROMPTU_OWNER_APPROVED_CORE impromptu_core impromptu_store *Plugin\npackages/flywheel/skills/flywheel/SKILL.md tools/verify/doctor.sh tools/verify/pre_push_audit.sh\n' \
+  printf '# Minimal AGENTS\nContext Event Func Source emit Plugin Node Edge StoreEvent\n`core/` `imp/` `state/store/` `tools/verify/`\nIMPROMPTU_OWNER_APPROVED_CORE impromptu_core impromptu_store *Plugin\npackages/flywheel/skills/flywheel/SKILL.md tools/verify/doctor.sh tools/verify/pre_push_audit.sh\n' \
     > "${dest}/AGENTS.md"
-  printf '# Minimal Flywheel Skill\nContext Event Func Source emit Plugin Node Edge StoreEvent\n`core/` `imp/` `packages/store/` `tools/verify/`\n' \
+  printf '# Minimal Flywheel Skill\nContext Event Func Source emit Plugin Node Edge StoreEvent\n`core/` `imp/` `state/store/` `tools/verify/`\n' \
     > "${dest}/packages/flywheel/skills/flywheel/SKILL.md"
   printf '# Minimal UI Architecture\n' > "${dest}/packages/flywheel/skills/flywheel/references/ui-architecture.md"
   printf '# Feature Map\nclients/web/theme/ clients/web/core/ clients/web/components/ clients/web/static/ clients/web/skills/\n' > "${dest}/packages/flywheel/skills/flywheel/references/ui-feature-map.md"
@@ -168,7 +169,7 @@ jobs:
       - run: |
           ./tools/verify/doctor.sh --strict
           ./tools/verify/pre_push_audit.sh --skip-tests
-          for manifest in packages/*/plugin.toml; do
+          for manifest in state/*/plugin.toml; do
             echo "${manifest}"
           done
           find clients/web/dist clients/web/components/dist clients/web/core packages -type f
@@ -295,7 +296,7 @@ cp "${TMP_ROOT}/release.yml.bak" "${FIX}/.github/workflows/release.yml"
 python3 - "${FIX}/.github/workflows/release.yml" <<'PY'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
-p.write_text(p.read_text(encoding="utf-8").replace("packages/*/plugin.toml", "packages/*/missing.toml"), encoding="utf-8")
+p.write_text(p.read_text(encoding="utf-8").replace("state/*/plugin.toml", "packages/*/missing.toml"), encoding="utf-8")
 PY
 assert_fail_contains \
   "G1-OSS doctor.sh catches unmatched glob in .github/workflows/release.yml" \

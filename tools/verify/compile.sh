@@ -23,7 +23,7 @@ Stage 1 compile/lint verification:
   --changed-only, --diff
                         Scope `cargo clippy` to affected `-p <crate>` packages on the primary
                         toolchain (conservatively falling back to `--workspace` when root
-                        `Cargo.toml`/`Cargo.lock`, `core/`, `packages/store/`, or `tools/verify/`
+                        `Cargo.toml`/`Cargo.lock`, `core/`, `state/store/`, or `tools/verify/`
                         change, or when diff metadata is unavailable).
   --files <LIST>        Explicit comma/semicolon/newline-separated paths (repeatable;
                         implies `--changed-only`).
@@ -195,7 +195,7 @@ for rel in files:
         )
         or rel == ".cargo" or rel.startswith(".cargo/")
         or rel == "core" or rel.startswith("core/")
-        or rel == "packages/store" or rel.startswith("packages/store/")
+        or rel == "state/store" or rel.startswith("state/store/")
         or rel == "tools/verify" or rel.startswith("tools/verify/")
     ):
         workspace_fallback = True

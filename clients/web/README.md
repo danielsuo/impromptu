@@ -2,7 +2,7 @@
 
 Stateless, loopback-first static PWA host and Workbench UI crate over
 `impromptu_core` and `impromptu_ui_manifest` (zero normal `packages/*` crate
-dependencies; Store HTTP/SSE lives in `packages/store_http/`) paired with the
+dependencies; Store HTTP/SSE lives in `state/http/`) paired with the
 3-folder `@imp/{theme,core,components}` ES2022 frontend engine (`clients/web/SPEC.md`),
 wired into `imp ui` via `imp/src/ui_bridge.rs` (`UiBackend`) and
 `imp/src/ui_static.rs`.
@@ -104,7 +104,7 @@ Pairing Mode work out of the box. Embedded agent UI startup is controlled by
     `src/shortcuts.rs`: bundled `construct-view` skill registration, UI config,
     RPC helpers, settings helpers, and `[ui.shortcuts]` validation/loading.
     Store HTTP/SSE, CAS commits, queries, blobs, leases, traces, and
-    device-auth/pairing endpoints live in `packages/store_http/src/` (wired by
+    device-auth/pairing endpoints live in `state/http/src/` (wired by
     `imp/src/store_server.rs`), and plugin UI manifest contracts live in
     `clients/web/manifest/`.
 

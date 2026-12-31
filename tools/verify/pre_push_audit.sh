@@ -597,7 +597,7 @@ fi
 # Ratcheted legacy OSS test files that pre-date the cl/<digits> gate (0 new allowed).
 PAT_TEST_CL='(^|[^A-Za-z0-9_./-])[c]l/[0-9]{6,}([^0-9]|$)'
 TEST_CL_DIRS=()
-for top in core imp packages clients/web tools/eval clients/mobile/push-relay skills; do
+for top in core imp state packages clients/web tools/eval clients/mobile/push-relay skills; do
   [[ -d "${ROOT}/${top}" ]] && TEST_CL_DIRS+=("${ROOT}/${top}")
 done
 if [[ "${#TEST_CL_DIRS[@]}" -gt 0 ]]; then
@@ -625,7 +625,7 @@ if [[ "${#TEST_CL_DIRS[@]}" -gt 0 ]]; then
     fi
   done < <(
     cd "${ROOT}" && cat "${TMP_SCAN_LIST}" "${TMP_SCAN_MD_LIST}" \
-      | LC_ALL=C grep -zE '^\./(core|imp|packages|clients/web|tools/eval|clients/mobile/push-relay|skills)/' \
+      | LC_ALL=C grep -zE '^\./(core|imp|state|packages|clients/web|tools/eval|clients/mobile/push-relay|skills)/' \
       | LC_ALL=C grep -zvE '/(dist|node_modules)/' \
       | LC_ALL=C grep -zE '(/tests/|_(test|tests)\.rs$)' \
       | LC_ALL=C grep -zE '\.(rs|ts|py|sh|toml|md)$' \
@@ -965,7 +965,7 @@ if [[ -d "${ROOT}/imp/src" || -d "${ROOT}/core/src" ]]; then
   done
   NO_NATIVE_PLUGIN_RE='(^|[^A-Za-z0-9_])(trait[[:space:]]+NativePlugin|impl([^;]*[[:space:]]+)?NativePlugin[[:space:]]+for)([^A-Za-z0-9_]|$)'
   NP_DIRS=()
-  for np_root in core packages imp clients/web tools/eval; do
+  for np_root in core state packages imp clients/web tools/eval; do
     [[ -d "${ROOT}/${np_root}" ]] && NP_DIRS+=("${ROOT}/${np_root}")
   done
   if [[ "${#NP_DIRS[@]}" -gt 0 ]]; then
@@ -980,7 +980,7 @@ if [[ -d "${ROOT}/imp/src" || -d "${ROOT}/core/src" ]]; then
         ARCH_FAIL=1
       fi
     done < <(
-      cd "${ROOT}" && LC_ALL=C grep -zE '^\./(core|packages|imp|clients/web|tools/eval)/.*\.rs$' "${TMP_SCAN_LIST}" \
+      cd "${ROOT}" && LC_ALL=C grep -zE '^\./(core|state|packages|imp|clients/web|tools/eval)/.*\.rs$' "${TMP_SCAN_LIST}" \
         | xargs -0 -r -n 128 -P 8 sh -c '
             LC_ALL=C grep -lFZ -- "NativePlugin" "$@" || true
           ' _ \
@@ -1345,7 +1345,7 @@ elif [[ -f "${ROOT}/Cargo.toml" ]]; then
         (cd "${ROOT}" && cargo clippy "${OFFLINE_ARGS[@]}" --manifest-path clients/mobile/push-relay/Cargo.toml --target-dir "${PUSH_RELAY_TARGET}" --all-targets -- -D warnings)
       fi
     fi
-    if [[ -f "${ROOT}/packages/store/Cargo.toml" ]]; then
+    if [[ -f "${ROOT}/state/store/Cargo.toml" ]]; then
       echo "  [audit] Building impromptu-store (sqlite) + impromptu-swarm (store) + impromptu-rbac and running cargo test ${CARGO_ARGS[*]}"
       (
         cd "${ROOT}" \

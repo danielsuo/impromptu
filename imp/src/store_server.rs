@@ -1904,7 +1904,7 @@ const COLOCATED_AUTH_COOKIES: [&str; 4] = [
 ];
 /// Forwarded / reverse-proxy identity headers stripped from untrusted peers before
 /// `StaticUiHost` forwards a request over `127.0.0.1` to a colocated `store_http` server
-/// (matching `packages/store_http/src/auth.rs` `PROXY_USER_HEADERS` + `x-real-ip` + `forwarded`).
+/// (matching `state/http/src/auth.rs` `PROXY_USER_HEADERS` + `x-real-ip` + `forwarded`).
 const UNTRUSTED_PROXY_IDENTITY_HEADERS: &[&str] = &[
     "x-real-ip",
     "forwarded",

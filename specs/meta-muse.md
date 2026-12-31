@@ -10,7 +10,7 @@ updated: 2026-12-30
 > **Architecture note (2026-12-30):** Following the Option B cutover
 > ([`service-topology.md`](service-topology.md)), `clients/web/src/` is now a stateless
 > static PWA host (`clients/web/src/static_host.rs`, `ui_plugin_dep_count = 0`) and
-> Store HTTP/SSE lives in `packages/store_http/src/` (wired by
+> Store HTTP/SSE lives in `state/http/src/` (wired by
 > `imp/src/store_server.rs`); all LOC caps/ratchets (including
 > `ui_domain_api_loc`) are removed. Citations below to
 > `clients/web/src/{server,sse,api*,mvp_*,*_rpc}.rs` reflect the pre-cutover snapshot.
@@ -21,7 +21,7 @@ selectively share context with a self-hosted open-source Impromptu (`imp`)
 swarm. Every server-side surface stays **vendor-neutral** (scoped REST/SSE,
 Streamable-HTTP MCP, and an optional Poppy 1.0 bridge) with **zero edits or
 vendor coupling in `core/` or `imp/`** and **zero Meta-specific policy in
-`packages/store/`, `packages/swarm/`, or `clients/web/`**.
+`state/store/`, `packages/swarm/`, or `clients/web/`**.
 
 Status: **Draft** — design specification only; all new endpoints, config keys,
 plugins, and companion bundle files below are **proposed** (no runtime code
@@ -131,7 +131,7 @@ multi-store SSE cursor-vector `id:` formatting had landed, while **M1.2** and
 | **Auth, CSRF & caller binding (`clients/web/src/auth.rs`, `clients/web/src/api.rs`)** | `ensure_auth_dir_and_instance_id` + `validate_auth_dir_outside_stores` enforce a `0700` `[ui].auth_dir` (default `${XDG_CONFIG_HOME:-~/.config}/impromptu/auth`) strictly outside every mounted `store.db` parent tree, persisting `0600` `instance_id` (`inst_<32 lowercase hex>`). `trusted_proxy_middleware` gates forwarded headers by `trusted_proxies`. `auth_middleware` checks one static `auth_token` (`Bearer` or cookie, plus `GET /?token=` `303`). `csrf_origin_middleware` checks `Origin` only when present. `is_http_untrusted` checks `x-impromptu-provenance` / `x-impromptu-tainted`. | **No `devices.db` or scoped tokens yet.** `resolve_http_caller` defaults to `human_caller()` and trusts caller-supplied `x-impromptu-principal` (blocking only `"store"`), so a static-token holder can impersonate `human:owner` or any `agent:*`. `resolve_ui_trusted_context` (`clients/web/src/api.rs`) sets `initiating = owner` (default `human:owner`) whenever `!caller.is_human()`. |
 | **REST routes & hardcoded `human_caller()` (`clients/web/src/api*.rs`)** | `clients/web/src/api.rs` mounts `/api/{read,commit,reply,steer,event,feed,channels,artifacts,inbox,blobs,agents,threads,settings,config,plugins,store,restart,upgrade}` and `GET /api/ops/{client_op_id}` (`clients/web/src/api_ops.rs`). `POST /api/commit` accepts `client_op_id` (`validate_client_op_id`, `commit_with_meta`). `POST /api/reply` blocks `is_http_untrusted` (`403`) and accepts `send_dedupe` / `idempotency_key` / `Idempotency-Key` via `SendDedupeRecord` (`ui_send_dedupe`, `clients/web/src/api_presence.rs`). | **No** typed `/api/tasks`, `/api/goals`, or `/api/knowledge` routes. `handle_post_read` (`POST /api/read`) does not inspect caller headers or filter rows. `api_inbox.rs` (`handle_post_inbox_respond`), `api_artifacts.rs` (POST/PATCH/DELETE; also lacks `visibility:owner_only` filtering), `api_blobs.rs` (also emits `Cache-Control: public, max-age=31536000, immutable`), `api_threads.rs`, `api_feedback.rs`, and `api_inspect.rs` hardcode `human_caller()`. `POST /api/reply` records `send_dedupe` *after* `reply_in_store` (non-atomic), keys `scoped_dedupe_pk` by `"{store_id}:{key}"` (not caller), omits `channel` from `reply_payload_hash`, and ignores `client_op_id`. |
 | **SSE & `imp serve` `/events` (`clients/web/src/sse.rs`, `packages/net/src/server.rs`)** | `GET /api/events` (`handle_get_events`) supports `?cursors=`, `?since=`/`?since_seq=`, and `Last-Event-ID` (`parse_sse_cursors_and_since`), `DEFAULT_SSE_RESYNC_MAX_GAP = 2_000`, `SSE_REPLAY_BATCH_CAP = 256`, `classify_resync_reason` (`store_changed`, `schema_changed`, `cursor_ahead`, `gap_exceeded`), and `format_sse_event_id` (scalar single-store, `<store_id>.<uid>.<seq>@<schema>` multi-store). Separately, `packages/net/src/server.rs` serves `POST /{op}` (`METHOD_EVENT_EMIT`, `METHOD_AGENT_PING`) for `imp serve`. | `GET /api/events` emits unfiltered `store_event` and `ui_construct` frames across channels and `visibility:owner_only` nodes; it cannot be exposed directly to a scoped connector. `imp serve`'s `packages/net` `/events` endpoint is raw kernel event ingress and must **not** be exposed to external personal agents. |
-| **Store & principals (`packages/store/src/`)** | `Caller` (`from_external`, `human`, `agent`, `store`, `is_human`, `is_agent`, `is_store`), `validate_canonical_principal`, `canonical_agent_principal`, `StoreEvent` (includes `seq`, `kind`, `actor`, `target`, `payload`, `created_at`, `client_op_id`), `Handle` (`Human`, `Agent`, `Role`, `Node`), `StoreSyncMeta`, `ProtectedWrites`, `MAX_CLIENT_OP_ID_LEN = 128` (`[A-Za-z0-9._:-]`), `op_dedupe` (`OP_DEDUPE_TTL_MS` = 7 days, `OP_DEDUPE_MAX_ROWS` = 50,000, `OP_DEDUPE_MAX_OUTCOME_BYTES` = 64 KiB, `reserve_op`/`complete_op`/`op_status`). | `is_agent_principal` / `canonical_agent_principal` forbid `:` inside `<id>` (only `human:<id>`, `agent:<id>`, or `store` are valid — `connector:muse` and `agent:ext:muse` are rejected). `METHOD_STORE_READ`, `METHOD_STORE_TRY_READ_TABLE`, `METHOD_STORE_OPEN_SIBLING`, and `METHOD_STORE_FILE_ACTION` keep auth secrets strictly out of `store.db` and its parent directory tree. |
+| **Store & principals (`state/store/src/`)** | `Caller` (`from_external`, `human`, `agent`, `store`, `is_human`, `is_agent`, `is_store`), `validate_canonical_principal`, `canonical_agent_principal`, `StoreEvent` (includes `seq`, `kind`, `actor`, `target`, `payload`, `created_at`, `client_op_id`), `Handle` (`Human`, `Agent`, `Role`, `Node`), `StoreSyncMeta`, `ProtectedWrites`, `MAX_CLIENT_OP_ID_LEN = 128` (`[A-Za-z0-9._:-]`), `op_dedupe` (`OP_DEDUPE_TTL_MS` = 7 days, `OP_DEDUPE_MAX_ROWS` = 50,000, `OP_DEDUPE_MAX_OUTCOME_BYTES` = 64 KiB, `reserve_op`/`complete_op`/`op_status`). | `is_agent_principal` / `canonical_agent_principal` forbid `:` inside `<id>` (only `human:<id>`, `agent:<id>`, or `store` are valid — `connector:muse` and `agent:ext:muse` are rejected). `METHOD_STORE_READ`, `METHOD_STORE_TRY_READ_TABLE`, `METHOD_STORE_OPEN_SIBLING`, and `METHOD_STORE_FILE_ACTION` keep auth secrets strictly out of `store.db` and its parent directory tree. |
 | **Swarm & `cos` (`packages/swarm/src/`, `agents/cos/AGENT.md`)** | `SWARM_DOMAIN_TOOL_NAMES` & `swarm_domain_tool_door` (`Read` vs. `TwoWay`), `ReplyReq`/`reply_in_store`, `query_conversation`, `SteerReq`/`steer_in_store`, `TaskStatus`, `ReviewVerdict`, `GoalStatus`, `GoalSync` (`goal_upsert`, `EDGE_KIND_STEP_OF`), `EDGE_KIND_{APPROVES,REQUESTS_CHANGES,DERIVED_FROM}`, `ChannelPolicy`, `ReviewGate`, `WakeRouter`, `TaskDispatcher`, and `agents/cos/AGENT.md` (Chief of Staff). | `WakeRouter` only auto-routes unmentioned posts to channel leads when `is_human_principal(&ev.actor)` is `true`; `agent:muse` posts need explicit `to` handles. `task_review` is `DoorClass::TwoWay` for internal reviewers, so external connectors must not receive unrestricted `approve` access (which could advance `ReviewGate` quorum toward `TaskDispatcher` submit). |
 | **Doors, RBAC & Inbox (`packages/turn/src/`, `packages/services/src/`)** | `DoorClass::{Read, TwoWay, OneWay}` (`turn/model.rs`), `ToolAuthorizer`, `DefaultTaintAuthorizer`, `Rbac`, `TrustedContext`, `TenancyMode`, `DEFAULT_MAX_BLOB_BYTES` (2 MiB), `INBOX_NODE_KIND = "inbox"`, `INBOX_KIND_{INPUT_REQUEST,TOOL_ACCESS_REQUEST,REVIEW_REQUEST,DIGEST}`, `AoDDecision`, `resolve_{review,tool_access}_inbox_node`, `acknowledge_digest_inbox_node`. `core/src/redact.rs` provides `redact_secrets`, `redact_json`, `redact_json_with_extra_keys`. | No `context_request` inbox kind for outbound `imp` -> external-agent questions, and no staged `connector_confirmation` inbox item binding a `DoorClass::OneWay` request to an immutable `terms_hash` for direct `human:owner` approval. |
 | **Knowledge (`packages/knowledge/src/`)** | `Knowledge::with_caller`, `KnowledgeEngine`, `KnowledgeKind` (9 variants incl. `note`, `snapshot`, `doc`, `decision`), `KnowledgeId` (`[A-Za-z0-9_-]{1..64}`, `aux://`), `KnowledgeScope` (`[a-z0-9._:-]{1..64}`), `MAX_BODY_BYTES = 256 KiB`, `MAX_REVISIONS = 20`, `DEFAULT_READ_MAX_CHARS = 4000`, `MAX_READ_MAX_CHARS = 64_000`, `METHOD_KNOWLEDGE_{CREATE,UPDATE,READ,SEARCH,DELETE}`, `VISIBILITY_OWNER_ONLY_TAG` (`is_node_owner_only`, `is_owner_caller` is `false` for all `agent:*`), `memory.rs` (`OWNER_APPROVED_PROVENANCE_PREFIX = "provenance:owner-approved:"`, `KB_PAGE_TAGS`, `KB_FENCE_OPEN`/`KB_FENCE_CLOSE`, `KB_PROVENANCE_BANNER`). | `KnowledgeEngine` does not currently block non-owner callers from passing `provenance:owner-approved:*` tags (`OWNER_APPROVED_PROVENANCE_PREFIX` is checked only in `memory.rs` hydration). `visibility:owner_only` hides items from *all* `agent:*` callers including `agent:cos`, so synced context meant for `cos` must use a dedicated `KnowledgeScope` (or private `cos` Store). |
@@ -243,7 +243,7 @@ endpoint with strict auth:
 | Layer | Contains | Meta-Specific Code? | Touches `core/` or `imp/`? |
 |---|---|---|---|
 | `core/`, `imp/` | Untouched kernel (`redact_secrets`, `plugin.toml` loader) and CLI assembly. | **No** | **No** (0 edits) |
-| `packages/store/`, `packages/swarm/` | Existing `Caller`, `op_dedupe`, `StoreEvent`, `ReplyReq`, `task_*`, `goal_upsert`, `WakeRouter`, `ChannelPolicy`, `ReviewGate`. | **No** | **No** (0 edits) |
+| `state/store/`, `packages/swarm/` | Existing `Caller`, `op_dedupe`, `StoreEvent`, `ReplyReq`, `task_*`, `goal_upsert`, `WakeRouter`, `ChannelPolicy`, `ReviewGate`. | **No** | **No** (0 edits) |
 | `clients/web/src/`, `packages/workbench/ui/` | Generic `kind = "connector"` scoped tokens in `devices.db` (extending `specs/mobile-native.md` M1.2), default-deny connector gate, `/api/v1/connector/*`, `/mcp` mount, Settings "Connectors" UI. | **No** | **No** |
 | `packages/mcp/` | Generic Streamable-HTTP MCP server module (`2025-06-18`+ / `2026-07-28`) alongside existing MCP client. | **No** | **No** |
 | `packages/services/`, `packages/knowledge/` | Generic `context_request` & `connector_confirmation` inbox kinds; owner-only guard on `provenance:owner-approved:*` tags. | **No** | **No** |
@@ -276,7 +276,7 @@ defined in `specs/mobile-native.md` §4.1–§4.2, stored inside the `0700`
 256-bit CSPRNG opaque tokens are persisted; raw tokens are displayed once on
 mint/exchange and never written to `store.db`, logs, or `StoreEvent` payloads.
 
--   **Canonical principal format:** `packages/store/src/backend.rs`
+-   **Canonical principal format:** `state/store/src/backend.rs`
     (`validate_canonical_principal`, `canonical_agent_principal`) allows only
     `human:<id>`, `agent:<id>`, and `store`, and **forbids `:` inside `<id>`**.
     Every connector therefore binds to `agent:<slug>` where `<slug>` matches
@@ -667,7 +667,7 @@ All endpoints require `Authorization: Bearer <imp_conn_...>`, return
 `application/json; charset=utf-8` with `Cache-Control: no-store`, accept
 optional `?store_id=<alias>` (matching `extract_store_id_param` in
 `clients/web/src/multistore.rs`; defaults to `DEFAULT_STORE_ALIAS = "default"` in
-`packages/store/src/adapter.rs`, verified against `grant.stores`), and wrap data
+`state/store/src/adapter.rs`, verified against `grant.stores`), and wrap data
 payloads with `"trust": "untrusted_data"`.
 
 <!-- disableFinding(LINE_OVER_80) -->
@@ -1211,7 +1211,7 @@ zero access to a user's `muse.ai` data:
 
 If Meta later opens Muse Network to third-party federated peers, or if Poppy 1.x
 adds inbound push/peer-agent notifications, Impromptu should plug it in without
-touching `core/`, `imp/`, `packages/store/`, or `packages/swarm/`:
+touching `core/`, `imp/`, `state/store/`, or `packages/swarm/`:
 
 -   **Keep domain state transport-agnostic:** `context_request` and
     `connector_confirmation` are ordinary `Store` `inbox` nodes, digests derive
@@ -1275,7 +1275,7 @@ not landed yet, land it first rather than creating a second auth database.
 | **Existing** | `clients/web/src/server.rs` | `handle_hello`, `HelloResponse`, `DISCOVERY_PROTOCOL_VERSION`, `DISCOVERY_CAPABILITIES`, `validate_bind_and_auth` |
 | **Existing** | `clients/web/src/auth.rs` | `auth_middleware`, `csrf_origin_middleware`, `trusted_proxy_middleware`, `validate_auth_dir_outside_stores`, `ensure_auth_dir_and_instance_id`, `resolve_http_caller`, `is_http_untrusted`, `is_public_auth_exempt_path` |
 | **Existing** | `clients/web/src/{api,api_ops,api_presence,api_inbox,api_artifacts,api_blobs,sse}.rs` | `handle_post_read`, `handle_post_commit`, `handle_post_reply_route`, `resolve_ui_trusted_context`, `handle_get_op_status`, `SendDedupeRecord`, `handle_post_inbox_respond`, `handle_get_events`, `DEFAULT_SSE_RESYNC_MAX_GAP`, `format_sse_event_id`, `classify_resync_reason` |
-| **Existing** | `packages/store/src/{backend,store,policy,rpc}.rs` | `Caller`, `validate_canonical_principal`, `canonical_agent_principal`, `is_human_principal`, `human_caller`, `StoreEvent`, `StoreSyncMeta`, `validate_client_op_id`, `OP_DEDUPE_TTL_MS`, `reserve_op`, `complete_op`, `op_status`, `ProtectedWrites` |
+| **Existing** | `state/store/src/{backend,store,policy,rpc}.rs` | `Caller`, `validate_canonical_principal`, `canonical_agent_principal`, `is_human_principal`, `human_caller`, `StoreEvent`, `StoreSyncMeta`, `validate_client_op_id`, `OP_DEDUPE_TTL_MS`, `reserve_op`, `complete_op`, `op_status`, `ProtectedWrites` |
 | **Existing** | `packages/swarm/src/{tools,conversation,edges,workflow,goal_sync,wake_router,channel_policy,review_gate,task_dispatch}.rs` | `SWARM_DOMAIN_TOOL_NAMES`, `swarm_domain_tool_door`, `ReplyReq`, `reply_in_store`, `query_conversation`, `SteerReq`, `steer_in_store`, `TaskStatus`, `ReviewVerdict`, `GoalStatus`, `GoalSync`, `goal_upsert`, `WakeRouter`, `ChannelPolicy`, `ReviewGate`, `TaskDispatcher` |
 | **Existing** | `packages/services/src/{inbox,tool_access_aod,blobs}.rs`, `packages/turn/src/` | `INBOX_NODE_KIND`, `INBOX_KIND_{INPUT_REQUEST,TOOL_ACCESS_REQUEST,REVIEW_REQUEST,DIGEST}`, `AoDDecision`, `DEFAULT_MAX_BLOB_BYTES`, `DoorClass`, `ToolAuthorizer`, `DefaultTaintAuthorizer` |
 | **Existing** | `packages/knowledge/src/{lib,tools,index,memory}.rs` | `Knowledge::with_caller`, `KnowledgeEngine`, `KnowledgeId`, `KnowledgeScope`, `KnowledgeKind`, `MAX_BODY_BYTES`, `MAX_REVISIONS`, `VISIBILITY_OWNER_ONLY_TAG`, `is_owner_caller`, `OWNER_APPROVED_PROVENANCE_PREFIX`, `KB_PAGE_TAGS`, `KB_FENCE_OPEN`, `KB_PROVENANCE_BANNER` |
@@ -1306,7 +1306,7 @@ not landed yet, land it first rather than creating a second auth database.
 -   **No `core/` or `imp/` edits:** Zero changes to protected roots `core/` or
     `imp/` in this spec or in M0–M3 (thin `imp pair` CLI wiring, if desired,
     belongs exclusively to `specs/mobile-native.md` M1.3).
--   **No Meta-specific logic in `packages/store/`, `packages/swarm/`, or
+-   **No Meta-specific logic in `state/store/`, `packages/swarm/`, or
     `clients/web/`:**
     All server endpoints, token schemas, inbox kinds, MCP tools, and Poppy
     support remain strictly vendor-neutral.

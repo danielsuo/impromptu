@@ -809,7 +809,7 @@ describe('packages/tasks/ui markdown rendering & uniform typography contract', (
       store_id: 'default',
       task: {
         id: 'task-168',
-        title: 'P0: Split `packages/store/src/rpc_server.rs` (<2500 LOC) to restore `@HEAD` G10 `prod_rs_files_over_2500_loc`',
+        title: 'P0: Split `state/store/src/rpc_server.rs` (<2500 LOC) to restore `@HEAD` G10 `prod_rs_files_over_2500_loc`',
         summary: 'Short **summary** with `token` and *note*.',
         description:
           'Intro for `@HEAD` and @HEAD (skip `user@example.com`, @role:lead, @system):\\n\\n```text\\nprod_rs_files_over_2500_loc: 20 [REGRESSED]\\n```\\n\\n### Scope\\n- Extract `auth.rs`\\n- See [guide](https://example.com/guide) and @reviewer-1\\n\\n> Quoted **line**\\n\\n| File | LOC |\\n| --- | ---: |\\n| `auth.rs` | 1502 |\\n\\nTag `to=[\\"role:reviewer\\", \\"role:lead\\"]`.',
@@ -876,7 +876,7 @@ describe('packages/tasks/ui markdown rendering & uniform typography contract', (
     assert.ok(title.classList.contains('imp-tasks-md-inline'));
     assert.deepEqual(
       title.querySelectorAll('code').map((c) => c.textContent),
-      ['packages/store/src/rpc_server.rs', '@HEAD', 'prod_rs_files_over_2500_loc'],
+      ['state/store/src/rpc_server.rs', '@HEAD', 'prod_rs_files_over_2500_loc'],
     );
     assert.equal(title.textContent.includes('`'), false);
 

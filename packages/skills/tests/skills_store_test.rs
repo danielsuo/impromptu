@@ -600,7 +600,7 @@ async fn oop_skills_does_not_read_store_decisions_and_enforces_plugin_state_guar
                 body: json!({
                     "title": "Store Path Guard",
                     "description": "Owned by packages/knowledge.",
-                    "body": "Always run store tests before modifying packages/store/.",
+                    "body": "Always run store tests before modifying state/store/.",
                 }),
                 expected_version: None,
             },
@@ -672,9 +672,9 @@ async fn oop_skills_does_not_read_store_decisions_and_enforces_plugin_state_guar
                 id: "store-guard".into(),
                 title: "Store Path Guard".into(),
                 description: "Restrict dangerous commands on store changes.".into(),
-                body: "Always run store tests before modifying packages/store/.".into(),
+                body: "Always run store tests before modifying state/store/.".into(),
                 roles: vec!["worker".into()],
-                paths: vec!["packages/store/**".into()],
+                paths: vec!["state/store/**".into()],
                 tasks: vec!["task-4658".into()],
                 deny_tools: vec!["danger_store_tool".into()],
                 deny_arg_patterns: vec!["DROP TABLE".into()],
@@ -693,7 +693,7 @@ async fn oop_skills_does_not_read_store_decisions_and_enforces_plugin_state_guar
             &EventParams {
                 kind: "turn.start".into(),
                 turn: 1,
-                payload: json!({"user_input": "check packages/store/src/lib.rs"}),
+                payload: json!({"user_input": "check state/store/src/lib.rs"}),
                 state: Some(json!({ "plugin_state": plugin_state })),
                 ..Default::default()
             },
@@ -710,14 +710,14 @@ async fn oop_skills_does_not_read_store_decisions_and_enforces_plugin_state_guar
         .iter()
         .any(|m| m.content.contains("decision-store-guard")));
 
-    // With role=worker, path=packages/store/src/lib.rs, and task-4658, all 3 gates match.
+    // With role=worker, path=state/store/src/lib.rs, and task-4658, all 3 gates match.
     let t1: EventHandleResult = peer
         .call_typed(
             METHOD_EVENT_HANDLE,
             &EventParams {
                 kind: "turn.start".into(),
                 turn: 1,
-                payload: json!({"user_input": "check packages/store/src/lib.rs", "task_id": "task-4658"}),
+                payload: json!({"user_input": "check state/store/src/lib.rs", "task_id": "task-4658"}),
                 state: Some(json!({ "plugin_state": plugin_state })),
                 ..Default::default()
             },

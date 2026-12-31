@@ -5,7 +5,7 @@ Standalone, opt-in out-of-process computer-use plugin (`impromptu-computer`,
 external browsers, isolated Linux virtual desktops, and (via the separately
 gated, default-off `computer_host` group) native local macOS and Linux desktop
 apps over `core::rpc` v1 with zero edits to `core/` or `imp/`. Impromptu's own
-UI stays on WebMCP (`packages/store_http/src/server.rs` `/api/v1/relay/*`).
+UI stays on WebMCP (`state/http/src/server.rs` `/api/v1/relay/*`).
 
 ## Groups & Architecture
 

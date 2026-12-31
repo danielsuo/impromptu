@@ -3385,7 +3385,7 @@ async fn m1_3_schedule_and_path_freshness_cron_path_hybrid_weekday_and_lifecycle
     // Retire `to-retire` from config while preserving its persisted snapshot.
     cfg.health.suites.retain(|s| s.id != "to-retire");
 
-    // Promote 20 unrelated tasks (@101..=@120) touching only `packages/store/**` and doc-only paths.
+    // Promote 20 unrelated tasks (@101..=@120) touching only `state/store/**` and doc-only paths.
     for i in 1..=20u64 {
         let rev = 100 + i;
         let tid = format!("task-unrel-{i}");
@@ -3400,7 +3400,7 @@ async fn m1_3_schedule_and_path_freshness_cron_path_hybrid_weekday_and_lifecycle
                         "status": "done",
                         "dev_verified_cl": rev,
                         "promoted_at_ms": ts,
-                        "changed_paths": ["packages/store/src/lib.rs", "docs/readme.md"]
+                        "changed_paths": ["state/store/src/lib.rs", "docs/readme.md"]
                     }),
                     expected_version: None,
                 },

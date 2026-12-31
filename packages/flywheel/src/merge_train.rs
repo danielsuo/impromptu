@@ -4871,9 +4871,9 @@ pub(crate) fn is_fast_path_shared_boundary_path(raw: &str, scope_repos: &[String
         "packages/agents",
         "packages/models",
         "packages/services",
-        "packages/store",
-        "packages/store_http",
         "packages/turn",
+        "state/http",
+        "state/store",
         "tools/verify",
     ];
     BOUNDARY_PREFIXES.iter().any(|pfx| {

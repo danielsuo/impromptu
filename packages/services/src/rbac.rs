@@ -1,7 +1,7 @@
 //! Multi-tenant RBAC, instruction provenance (`single_user` / `multi_user`), persisted channel
 //! ACLs (`channel_acls`), and higher-layer scoped `Store` access policies (`ScopedStoreGuard`).
 //!
-//! Keeps `packages/store/` strictly focused on generic coordination graph + ORM primitives while
+//! Keeps `state/store/` strictly focused on generic coordination graph + ORM primitives while
 //! enforcing per-turn and initiating-principal access control above the substrate.
 
 pub(crate) mod commit_checks;
@@ -598,7 +598,7 @@ impl AccessDecision {
     }
 }
 
-/// Higher-layer RBAC & elevation policy evaluator sitting above `packages/store/`.
+/// Higher-layer RBAC & elevation policy evaluator sitting above `state/store/`.
 #[derive(Clone, Copy)]
 pub struct ScopedStoreGuard<'a> {
     store: &'a dyn StoreBackend,
@@ -2239,7 +2239,7 @@ fn resolve_oop_rbac_config(
 
 /// Builds the standalone out-of-process `impromptu-rbac` (`scope = "store"`) plugin enforcing
 /// [`Rbac`] on authoritative `store.commit.before` across `impromptu-store` and
-/// external store RPC daemons with zero domain coupling inside `packages/store/`.
+/// external store RPC daemons with zero domain coupling inside `state/store/`.
 pub fn build_rbac_oop_plugin() -> impromptu_core::plugin::PluginBuilder {
     use impromptu_core::plugin::{
         CallbackDecl,

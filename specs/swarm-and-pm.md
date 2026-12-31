@@ -9,7 +9,7 @@ updated: 2026-12-30
 
 Normative coordination axioms and human-gated roadmap items covering multi-agent
 `Store` coordination, single-owner task lifecycle, maintenance flywheels,
-proactive pulse loops, and project-management boundaries (`packages/store/`,
+proactive pulse loops, and project-management boundaries (`state/store/`,
 `packages/tasks/`, `packages/swarm/`, `packages/flywheel/`,
 `packages/workspace/`,
 `packages/cron/`, `packages/services/`, `clients/web/`).
@@ -19,9 +19,9 @@ proactive pulse loops, and project-management boundaries (`packages/store/`,
 ## Coordination Axioms & Structural Contracts
 
 All coordination across
-`packages/{store,tasks,swarm,flywheel,feedback,services}`,
+`state/store`, `packages/{tasks,swarm,flywheel,feedback,services}`,
 `agents/*/AGENT.md`, and skills obeys five structural axioms (`0 LOC` in `core/`
-and `imp/`, keeping `packages/store` 100% domain-free; see
+and `imp/`, keeping `state/store` 100% domain-free; see
 [`store.md`](store.md)
 and [`tasks.md`](tasks.md)):
 
@@ -109,11 +109,11 @@ and [`tasks.md`](tasks.md)):
 ## Project Management (`Requires human thinking`)
 
 -   **`[P0]` Goal/epic lifecycle & step-DAG binding over a domain-free `Store`
-    (`packages/swarm/`, `packages/store/`)**: Decide how multi-task goals and
+    (`packages/swarm/`, `state/store/`)**: Decide how multi-task goals and
     ordered steps (`goal -> step -> task`) bind onto `Store` `Node`s and `Edge`s
     (`EDGE_KIND_CHILD_OF`, `EDGE_KIND_DEPENDS_ON`, `EDGE_KIND_BLOCKS`) via
     atomic `Precondition` / `CommitOp` CAS (and optional plugin-owned
-    `TableSchema` records) while keeping `packages/store/` strictly domain-free.
+    `TableSchema` records) while keeping `state/store/` strictly domain-free.
     Settle the boundary between deterministic `TaskDag` step-readiness
     projection vs. LLM-assisted goal synthesis, splitting, and progress rollups
     — and whether goal lifecycle policy lives in a thin `packages/swarm/` plugin
@@ -173,7 +173,7 @@ and [`tasks.md`](tasks.md)):
     storage backend specifics) — while deliberately preserving durable tasks,
     goals, review verdicts, nested threads, and Aux Artifacts over flat chat +
     ephemeral plan files.
--   **`[P2]` Multi-human user model (`packages/swarm/`, `packages/store/`,
+-   **`[P2]` Multi-human user model (`packages/swarm/`, `state/store/`,
     `clients/web/`)**: Decide how multi-human user support should work past single-owner
     sessions and the channel ACLs above — covering `human:<id>` identity and
     attribution, shared vs. per-human ownership, approvals, trust/permissions,
@@ -202,7 +202,8 @@ and [`tasks.md`](tasks.md)):
 ## Proactive Pulse Loop (`Requires human thinking`)
 
 -   **`[P1]` Ambient proactive Pulse design learnings & composition over
-    `packages/{cron,store,services,swarm}`** *(Source: proactive agent & pulse
+    `state/store`, `packages/{cron,services,swarm}`** *(Source: proactive agent
+    & pulse
     landscape survey; extends shipped `Inbox`, deterministic digest triggers,
     and `SourceWatchdog`)*:
     -   *Two-tier triggering & adaptive backoff*: Pair a zero-LLM parallel delta

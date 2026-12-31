@@ -285,7 +285,7 @@ kept synchronized with disk via `tools/verify/doctor.sh` (`#10f`, `#11i`).
 -   `clients/web/src/surface_verify.rs` & `clients/web/src/widget_sandbox.d.ts` — Pre-mount Tier-2
     `ViewSpec` schema validator and Tier-3 `WidgetSpec` v2 static + bounded
     `tsc --strict` validator with capability/taint clamping.
--   `packages/store_http/src/server.rs` & `clients/web/src/bundled_skills.rs` —
+-   `state/http/src/server.rs` & `clients/web/src/bundled_skills.rs` —
     Direct-Store `/api/v1/*`, `/api/auth/*`, `/api/push/*`, SSE, and relay
     HTTP endpoints (proxied under `/stores/{store_id}` by
     `clients/web/src/static_host/proxy.rs`), plus bundled UI skill registration.
@@ -303,10 +303,10 @@ Channel & thread conversations (`packages/swarm/ui/feed.ts`,
 `packages/swarm/ui/thread.ts`, `packages/workbench/ui/omnibox.ts`) rely on
 end-to-end coordination across UI, Store, and agent lifecycle:
 
-1.  **Targeted Wake Routing**: Posts sent via `packages/store_http/src/server.rs`
+1.  **Targeted Wake Routing**: Posts sent via `state/http/src/server.rs`
     target `role:lead` by default or explicit `@mention` handles (`role:chat`,
     `agent:<id>`), and
-    `packages/store/src/watcher.rs` wakes only matching role subscribers.
+    `state/store/src/watcher.rs` wakes only matching role subscribers.
 2.  **Live Working Feedback (`active_turn`)**: While an agent executes,
     `packages/swarm/ui/agents.ts` and `packages/swarm/ui/feed.ts` render live
     thinking/tool progress from `agent.meta.active_turn` and trajectory SSE

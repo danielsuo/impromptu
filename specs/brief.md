@@ -17,7 +17,7 @@ me`) or needs intervention (`Needs attention`).
     the `/api/brief` and `/api/brief/actions` contract documented below.
     However, after W5 reduced `clients/web/` to a bare host shell, the former
     `clients/web/src/{brief_rpc,chrome_summary,sse,boot_seed}.rs` backend modules were
-    removed, and `packages/store_http/src/push.rs` currently passes
+    removed, and `state/http/src/push.rs` currently passes
     `brief: &[]`. In addition, `packages/swarm/src/brief_policy.rs` retired
     per-viewer `swarm.brief.*` `snoozed`/`dismissed` overlays
     (`MAX_BRIEF_SNOOZED_ITEMS = 0`, `MAX_BRIEF_DISMISSED_ITEMS = 0`, allowing

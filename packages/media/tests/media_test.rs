@@ -1896,7 +1896,7 @@ async fn r2_security_backlog_and_hardening_regressions() {
     );
     assert!(matches!(res_trav[0], ValidatedProposalKind::Dropped { .. }));
 
-    out_p12.proposals[0].target_paths = vec!["packages/flywheel/../store/src/lib.rs".to_string()];
+    out_p12.proposals[0].target_paths = vec!["packages/flywheel/../../state/store/src/lib.rs".to_string()];
     let res_prot = validate_and_finalize_proposals(
         &cl_ok,
         std::slice::from_ref(&item_ok),

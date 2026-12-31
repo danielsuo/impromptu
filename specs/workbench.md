@@ -10,7 +10,7 @@ updated: 2026-12-30
 > **Architecture note (2026-12-30):** Following the Option B cutover
 > ([`service-topology.md`](service-topology.md)), `clients/web/src/` is now a stateless
 > static PWA host (`clients/web/src/static_host.rs`, `ui_plugin_dep_count = 0`) and
-> Store HTTP/SSE lives in `packages/store_http/src/` (wired by
+> Store HTTP/SSE lives in `state/http/src/` (wired by
 > `imp/src/store_server.rs`); all LOC caps/ratchets (including
 > `ui_domain_api_loc`) are removed. Citations below to
 > `clients/web/src/{server,sse,api*,mvp_*,*_rpc}.rs` reflect the pre-cutover snapshot.
@@ -2306,7 +2306,7 @@ additions):
     (`<imp-reasoning>`, `<imp-tool-card>`, `<imp-diff-view>`), and deterministic
     tape replay.
 5.  **Store Explorer, Skills Manager & Workbench Studio
-    (`packages/store/ui/explorer`, `packages/skills/ui/manager`,
+    (`state/store/ui/explorer`, `packages/skills/ui/manager`,
     `packages/workbench/ui/{inspector,gallery,studio}`):** Tag/edge/table
     browser, skill toggle & `SKILL.md` viewer, live plugin/hook/WebMCP/outbox
     DAG inspector (`<imp-graph>`), `*scratch*` dry-run console, 122-component

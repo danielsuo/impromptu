@@ -10,7 +10,7 @@ updated: 2026-12-30
 > **Architecture note (2026-12-30):** Following the Option B cutover
 > ([`service-topology.md`](service-topology.md)), `clients/web/src/` is now a stateless
 > static PWA host (`clients/web/src/static_host.rs`, `ui_plugin_dep_count = 0`) and
-> Store HTTP/SSE lives in `packages/store_http/src/` (wired by
+> Store HTTP/SSE lives in `state/http/src/` (wired by
 > `imp/src/store_server.rs`); all LOC caps/ratchets (including
 > `ui_domain_api_loc`) are removed. Citations below to
 > `clients/web/src/{server,sse,api*,mvp_*,*_rpc}.rs` reflect the pre-cutover snapshot.
@@ -156,7 +156,7 @@ Pair with `clients/web/SPEC.md`, [`blocks.md`](blocks.md),
 | **Live construction chrome** | `clients/web/src/ui_construct.rs` (`UI_CONSTRUCT_TOOL_NAME`, `UI_CONSTRUCT_NODE_KIND = "ui_construction"`, `UI_CONSTRUCT_EVENT_KIND = "ui.construct"`, 4 stages + `error`, atomic save to `<ui_dir>/widgets/<id>.view.json`) + `clients/web/src/sse.rs` | Graduates `ui_construct` from one-off widget creation into the live authoring front-end for versioned `ViewClass` + `ViewInstance` creation and live editing. |
 | **Sandboxed escape hatch** | `clients/web/src/frame.rs` (`/api/frame` + single-use 128-bit `/api/frame/{cap}`, `FrameProtocol::{Imp, McpApps}`, `FrameAssetScope`) + `clients/web/components/frame.ts` + `clients/web/src/widget_sandbox.d.ts` (`window.impFrame`) | Defines the exact progressive escalation ladder from `imp.view@1` -> `imp.doc@1` -> `imp.frame@1` -> full `Plugin`, with Ring 3b taint clamping (`0` JS). |
 | **Blocks, Pages & Trust Rings** | `packages/services/src/blocks.rs` (`TrustRing`, `BrowserTrust`, `BlockKindDecl`, `StageAFilter`, `clamp_tainted_manifest`) + `clients/web/src/mvp_pages.rs` (`[[ui.pages]]`) + `clients/web/src/standalone_assets.rs` | Maps View Classes onto `[[ui.blocks]]`, supports dynamic promotion/deregistration of View pages, and guarantees clean Workbench omission when `packages/views` is disabled. |
-| **Store schemas & multi-store** | `packages/store/src/{orm,policy,backend}.rs` (`TypedNode`, `TypedEdge`, `GraphSchemaRegistry`, `GraphSchemaProvider`, `TableSchema`, `ProtectedWrites`) + `clients/web/src/multistore.rs` | Registers `ViewsSchemaProvider` inside `ProtectedWrites` (`0` new `store.commit.before` hooks); formalizes the 6-path data-modeling framework and `store_id` scoping. |
+| **Store schemas & multi-store** | `state/store/src/{orm,policy,backend}.rs` (`TypedNode`, `TypedEdge`, `GraphSchemaRegistry`, `GraphSchemaProvider`, `TableSchema`, `ProtectedWrites`) + `clients/web/src/multistore.rs` | Registers `ViewsSchemaProvider` inside `ProtectedWrites` (`0` new `store.commit.before` hooks); formalizes the 6-path data-modeling framework and `store_id` scoping. |
 | **Authoring skills** | `clients/web/skills/construct-view/SKILL.md` (sole bundled UI skill), `clients/web/skills/design-ui/SKILL.md` (disk-discovered authoring & craft), `clients/web/src/api_skills.rs` (`BUNDLED_UI_SKILLS`) | Specifies the unified MECE `clients/web/skills/construct-view/` skill (declarative schema, data-modeling/lifecycle `references/`, 4-stage `ui_construct` SSE protocol, and deterministic validation/scaffolding `scripts/`), paired with `clients/web/skills/design-ui/`. |
 
 <!-- mdformat on -->
@@ -174,7 +174,7 @@ Pair with `clients/web/SPEC.md`, [`blocks.md`](blocks.md),
     chart or grid packages, and never nest `<imp-frame>` inside `<imp-frame>` or
     embed nested window managers inside a View.
 -   **No bespoke SQL/query engine:** Views query `Store` strictly through
-    canonical `StoreRead` (`packages/store/src/backend.rs`), typed
+    canonical `StoreRead` (`state/store/src/backend.rs`), typed
     `GraphSchemaRegistry` schemas, plugin-owned `[[tables]]`, and bounded
     read-only RPC/MCP ingestion.
 -   **No cross-plugin UI imports or hardcoded Workbench branches:**
@@ -557,7 +557,7 @@ the entity shape, cardinality, concurrency, and lifecycle:
 
 | Modeling Path | Concrete Store / File Mechanism | Choose When | Reject / Avoid When | Ownership & Deletion Semantics |
 |---|---|---|---|---|
-| **Path A: Read-Only Store Projection** | `StoreRead::{Nodes, NodeTagEntries, Edges, TableQuery, TagCounts, EventsSince}` (`packages/store/src/backend.rs`) | Source entities already live in Store (`task`, `message`, `actor`, `knowledge`, `models`, `quota_snapshots`, `diff_*`). | Never copy existing Store entities into a new view-owned table just to "reshape" them — use transforms/rollups instead. | `shared_read_only`: **untouched** on both instance and class deletion. |
+| **Path A: Read-Only Store Projection** | `StoreRead::{Nodes, NodeTagEntries, Edges, TableQuery, TagCounts, EventsSince}` (`state/store/src/backend.rs`) | Source entities already live in Store (`task`, `message`, `actor`, `knowledge`, `models`, `quota_snapshots`, `diff_*`). | Never copy existing Store entities into a new view-owned table just to "reshape" them — use transforms/rollups instead. | `shared_read_only`: **untouched** on both instance and class deletion. |
 | **Path B: Single Table / Flat Collection** | Ring 3a user views: typed `view_record` `TypedNode`s (schema-validated via `OwnedCollectionSpec`, `<= 5,000` rows). Ring 1/2 plugins or `> 5,000` rows / heavy SQL range queries: single plugin `[[tables]]` (`TableSchema`, `ColType::{Text, Int, Real, Bool, Blob, Json}`). | One homogeneous entity with fixed scalar attributes (e.g., personal habit log, lightweight inventory, single metric series) and simple filtering/sorting. | Entities have repeating parent groups (denormalization bloat), hierarchical containment, or links to tasks/messages/actors. | `view_owned`: governed by explicit `data_policy` (`retain` default) on class deletion; untouched on instance removal. |
 | **Path C: Multiple Normalized Tables vs. Typed Graph (`Node` + `Edge`)** | **Multi-table** (`[[tables]]` in owning plugin): rigid high-volume 1:N relational data (parent runs + dense metric samples). **Typed Graph** (`TypedNode` + `TypedEdge` registered via `GraphSchemaProvider` in `GraphSchemaRegistry`, `0` new `store.commit.before` hooks): polymorphic entities, DAGs, tags, comments, provenance, cross-plugin references. | Multiple distinct entity types with 1:N or M:N relationships, lifecycle states (`status:*`), ownership, or links to existing Store actors/messages/tasks. | Do not invent a 5-table relational schema for 30 simple records, and do not jam multi-entity JSON blobs into one untyped `Node.body` array (causes CAS write contention). | Plugin-owned `[[tables]]` / domain `NodeKind`s are `shared_read_only` to views; class-scoped `view_record` multi-collections are `view_owned`. |
 | **Path D: View-Owned Store Overlays** | `view_annotation` (`annotates` edge -> target node), `view_saved_filter`, `view_rollup` (each linked via `owned_by_class` -> `view_class`, with rollup source query/grain recorded in body) — all registered in `ViewsSchemaProvider`. | View needs bookmarks, triage notes, comparison baselines, saved filter chips, or precomputed rollups *on top of* existing read-only domain data. | Do not write view-only UI flags (like "starred in my dashboard") onto core domain nodes (`task`, `message`), polluting upstream schemas. | `view_owned`: cleanly isolated from upstream domain nodes; governed by `data_policy` on class deletion. |
@@ -897,7 +897,7 @@ export interface ViewInstanceBody {             // TypedNode: NodeKind = 'view_i
 ### 5.3 Registered Store Graph Schemas (`0` New `store.commit.before` Hooks)
 
 `ViewsSchemaProvider` implements `GraphSchemaProvider`
-(`packages/store/src/orm.rs`) and registers all `TypedNode`s and `TypedEdge`s
+(`state/store/src/orm.rs`) and registers all `TypedNode`s and `TypedEdge`s
 into `GraphSchemaRegistry` inside `ProtectedWrites`:
 
 -   **`TypedNode` kinds** (all matching `GRAPH_KIND_PATTERN`, `1..=64` bytes,

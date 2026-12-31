@@ -25,7 +25,7 @@ tools (`DoorClass`, `ToolSpec`, `ToolAuthorizer`), six-primitive `Store`
 contracts, `Protocol`, and six-slot packages live in `core::{agent, tool,
 state, protocol, pkg}` so `packages/*` stay decoupled; the turn loop and
 `Turn` runtime live in `packages/turn/` (`impromptu_turn`), `Store` backends
-live in `packages/store/` (`impromptu_store`), and `PluginHost`/settings/policy
+live in `state/store/` (`impromptu_store`), and `PluginHost`/settings/policy
 services live in `packages/services/` (`impromptu_services`).
 
 -   **Batteries-included open-source plugins (`packages/`)**: See

@@ -252,7 +252,8 @@ physical devices; `--simulator` builds unsigned with zero signing secrets.
   to the app-bundled UI and one-tap **Pin / Reset to Bundled UI**—no TestFlight
   rebuild required.
 - **Native / Store / server pushes (`clients/mobile/ios/**`, `clients/mobile/rust/**`,
-  `clients/mobile/src/**`, `store/**`, `packages/store/src/**`, `clients/web/src/**`):**
+  `clients/mobile/src/**`, `store/**`, `state/store/src/**`,
+  `clients/web/src/**`):**
   `.github/workflows/ios.yml` cross-compiles `libimpromptu_mobile.a`, embeds the
   fresh `ui-bundle/` + Sudoku `demo.sqlite`, archives, and uploads to
   TestFlight, while `.github/workflows/ui-bundle.yml` advances `min_app_version`

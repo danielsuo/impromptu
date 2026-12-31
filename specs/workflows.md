@@ -88,7 +88,7 @@ impromptu::spawn_target::<In, Out>(&target, input, ctx?) -> Result<Out, String>
 > (`packages/turn/src/lib.rs`), `Spawn` (`packages/swarm/src/lib.rs`), `Shell`
 > and `LoopBreaker` (`packages/shell/src/lib.rs`), `Skills`
 > (`packages/skills/src/lib.rs`), `NetEvents` (`packages/net/src/lib.rs`),
-> `StoreAdapter` / `StoreRouter` (`packages/store/src/lib.rs`),
+> `StoreAdapter` / `StoreRouter` (`state/store/src/lib.rs`),
 > `CompactionRuntime` (`packages/compaction/src/lib.rs`), and `Tape` /
 > `impromptu_tape::replay` (`packages/tape/src/lib.rs`); and `imp/` exposes the
 > top-level `imp {state, ui, agent}` services plus hidden

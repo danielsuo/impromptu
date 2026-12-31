@@ -31,7 +31,7 @@ boundaries:
 |---|---|---|
 | **Agent Execution** | `impromptu_turn::run_single_turn_prompt`, `imp agent`, `imp run` (hidden) | One bounded turn/session per call or persistent `keep_alive` actor; host owns durable workflow state. |
 | **Plugin & Tool Extensions** | `plugin.toml` / `package.toml` + `core::rpc` v1 NDJSON (`[plugins].paths`) | Supervised child processes; default-deny `[capabilities]` and explicit table ACLs. |
-| **Shared State & HTTP+SSE** | `packages/store/`, `packages/store_http/`, `imp state`, `imp ui`, `/api/v1/*` | Host reads/commits `nodes`, `edges`, `events`, `tables`, `leases`, `blobs`; `Tape` stays separate for traces. |
+| **Shared State & HTTP+SSE** | `state/store/`, `state/http/`, `imp state`, `imp ui`, `/api/v1/*` | Host reads/commits `nodes`, `edges`, `events`, `tables`, `leases`, `blobs`; `Tape` stays separate for traces. |
 | **UI Extensions (Tiers 1–3)** | `[windows].paths`, `ViewSpec`, `ui_construct`, `<imp-frame>` (`/api/frame`), `@imp/*` | Declarative Tier 1/2 surfaces require zero JS; Tier 3 iframes run under strict CSP (`default-src 'none'`). |
 
 <!-- mdformat on -->
@@ -103,12 +103,12 @@ containing `plugin.toml` under `[plugins].paths` or `[plugins].roots`
 
 --------------------------------------------------------------------------------
 
-## 4. Store, Trace & HTTP+SSE Substrate (`packages/store/`, `clients/web/`)
+## 4. Store, Trace & HTTP+SSE Substrate (`state/store/`, `clients/web/`)
 
 When hosting a UI or coordinating multi-agent state (`imp ui` / `imp --ui`):
 
 -   **`Store` vs. `Tape` Separation**:
-    -   `Store` (`packages/store/`) owns durable coordination state (`nodes`,
+    -   `Store` (`state/store/`) owns durable coordination state (`nodes`,
         `edges`, `events`, `agents`, `windows`, `blobs`, `artifacts`, `inbox`)
         with optimistic CAS
         (`Precondition::{NodeVersion, EdgeExists, TableVersion}`).
@@ -117,7 +117,7 @@ When hosting a UI or coordinating multi-agent state (`imp ui` / `imp --ui`):
         `impromptu-tape` `core::rpc` (`tape/latest_seq`, `tape/since_seq`,
         `tape/rewind`). Hosts never mix raw trace streams into user-facing Store
         conversation nodes.
--   **Key HTTP+SSE Endpoints (`packages/store_http/src/server.rs`,
+-   **Key HTTP+SSE Endpoints (`state/http/src/server.rs`,
     `clients/web/src/static_host.rs`; legacy `/api/*` paths below predate Option B
     `/api/v1/*` cutover)**:
     -   Health & live stream: `GET /healthz`, `GET /readyz`, `GET /api/events`

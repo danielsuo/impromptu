@@ -1,4 +1,4 @@
-# Example standing-worker swarm configuration over `packages/store` + `packages/swarm` +
+# Example standing-worker swarm configuration over `state/store` + `packages/swarm` +
 # `[agents.<id>]` / `[deploy.<name>]`.
 # Usage:
 #   imp --config imp/recipes/store_swarm.toml run --state /tmp/store.db --principal worker-1 --role worker --keep-alive

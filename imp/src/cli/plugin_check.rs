@@ -66,16 +66,18 @@ pub(super) fn collect_manifest_dirs(
 
     if all {
         let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
-        let local_plugins = cwd.join("packages");
-        if local_plugins.is_dir() {
-            let mut entries: Vec<_> = std::fs::read_dir(&local_plugins)
-                .map_err(|e| format!("read {}: {e}", local_plugins.display()))?
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .collect();
-            entries.sort();
-            for p in entries {
-                push_dir(&mut dirs, &mut seen, p);
+        for container in ["packages", "state"] {
+            let local_plugins = cwd.join(container);
+            if local_plugins.is_dir() {
+                let mut entries: Vec<_> = std::fs::read_dir(&local_plugins)
+                    .map_err(|e| format!("read {}: {e}", local_plugins.display()))?
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .collect();
+                entries.sort();
+                for p in entries {
+                    push_dir(&mut dirs, &mut seen, p);
+                }
             }
         }
         let cfg_path = target_config_path(cfg);

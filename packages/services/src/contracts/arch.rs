@@ -319,6 +319,7 @@ const OSS_TOP_LEVEL_DIRS: &[&str] = &[
     "core",
     "imp",
     "packages",
+    "state",
     "ui",
     "eval",
     "mobile",
@@ -787,6 +788,7 @@ fn inc(counts: &mut BTreeMap<&'static str, u64>, key: &'static str) {
 fn discover_workspace_plugins(root: &Path, stack: bool) -> Result<Vec<LoadedPlugin>, String> {
     let mut dirs: Vec<(&'static str, PathBuf)> = Vec::new();
     collect_plugin_dirs(&root.join("packages"), "oss", &mut dirs);
+    collect_plugin_dirs(&root.join("state"), "oss", &mut dirs);
     if stack {
         for sdir in discover_stack_dirs(root) {
             let stack_plugins = sdir.join("plugins");

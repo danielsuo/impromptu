@@ -1,6 +1,6 @@
 //! Store-backed tool catalog projection (`kind = "tool"`), `plugin`-seeded tags with
 //! `human` override preservation, immutable `DoorClass` / Tier 3 baselines, and [`ToolGrant`]
-//! persistence outside `packages/store/src/`.
+//! persistence outside `state/store/src/`.
 
 use crate::elevations::{
     eval_rbac_runtime_allow_at, Elevation, PowerGroup, RuntimeAllowDenialKind, RuntimeAllowEval,

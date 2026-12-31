@@ -111,7 +111,12 @@ pub fn find_imp_binary() -> PathBuf {
 }
 
 pub fn find_plugin_manifest(name: &str) -> PathBuf {
-    let rel = PathBuf::from("packages").join(name).join("plugin.toml");
+    let rel = match name {
+        "store" => PathBuf::from("state/store/plugin.toml"),
+        "store_http" => PathBuf::from("state/http/plugin.toml"),
+        "postgres_store" => PathBuf::from("state/postgres/plugin.toml"),
+        _ => PathBuf::from("packages").join(name).join("plugin.toml"),
+    };
     let md = option_env!("CARGO_MANIFEST_DIR").map(PathBuf::from);
     let cwd = std::env::current_dir().ok();
     for base in md.iter().chain(cwd.iter()) {

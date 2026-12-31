@@ -70,6 +70,7 @@ const RESERVED_TOP_LEVEL_DIRS: &[&str] = &[
     "packages",
     "skills",
     "specs",
+    "state",
     "target",
     "todo",
     "tools",
@@ -896,15 +897,17 @@ fn push_layer_skill_roots(roots: &mut Vec<PathBuf>, base: &Path, downstream: boo
     if s.is_dir() {
         roots.push(s);
     }
-    let container = if downstream { "plugins" } else { "packages" };
-    if let Ok(rd) = fs::read_dir(base.join(container)) {
-        let mut names: Vec<PathBuf> =
-            rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-        names.sort();
-        for pd in names {
-            let ps = pd.join("skills");
-            if ps.is_dir() {
-                roots.push(ps);
+    let containers: &[&str] = if downstream { &["plugins"] } else { &["packages", "state"] };
+    for container in containers {
+        if let Ok(rd) = fs::read_dir(base.join(container)) {
+            let mut names: Vec<PathBuf> =
+                rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            names.sort();
+            for pd in names {
+                let ps = pd.join("skills");
+                if ps.is_dir() {
+                    roots.push(ps);
+                }
             }
         }
     }
@@ -1976,7 +1979,8 @@ mod tests {
         let root = dir.path();
         fs::create_dir_all(root.join("skills/alpha")).unwrap();
         fs::create_dir_all(root.join("clients/web/skills/beta")).unwrap();
-        fs::create_dir_all(root.join("packages/store/skills/store")).unwrap();
+        fs::create_dir_all(root.join("packages/flywheel/skills/flywheel")).unwrap();
+        fs::create_dir_all(root.join("state/store/skills/store")).unwrap();
         // `packages/skills` is the Rust package crate, never a downstream layer skill root.
         fs::create_dir_all(root.join("packages/skills/src")).unwrap();
         fs::create_dir_all(root.join("vendor/skills/gamma")).unwrap();
@@ -1990,7 +1994,8 @@ mod tests {
             rels,
             vec![
                 "skills",
-                "packages/store/skills",
+                "packages/flywheel/skills",
+                "state/store/skills",
                 "clients/web/skills",
                 "vendor/skills",
                 "vendor/plugins/ext/skills",

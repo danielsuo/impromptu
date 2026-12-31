@@ -17,8 +17,8 @@ trust model in [`multi-user.md`](./multi-user.md).
 `policy:*` extensions, state machines, security invariants, and a 6-card
 file-disjoint parallel implementation plan for `Steps 2-7`). \
 **Conventions:** `MUST`, `MUST NOT`, `SHOULD`, and `MAY` follow RFC 2119. All
-existing file/symbol references reflect `HEAD` (`packages/store/src/policy/`,
-`packages/store_http/src/`, `packages/agents/src/`, `packages/swarm/src/`,
+existing file/symbol references reflect `HEAD` (`state/store/src/policy/`,
+`state/http/src/`, `packages/agents/src/`, `packages/swarm/src/`,
 `packages/turn/src/`, `packages/tape/src/`, `packages/compaction/src/`,
 `packages/services/src/`, `packages/views/src/`, and `clients/web/`). All `[planned]`
 items
@@ -170,7 +170,7 @@ projection:
 
 To keep Steps 2–7 100% file-disjoint, overlays are split cleanly into:
 
--   **Validatable immediately on `HEAD` `packages/store/src/policy/model.rs`:**
+-   **Validatable immediately on `HEAD` `state/store/src/policy/model.rs`:**
     1.  `policy:tag_rules`: `prefix = "audience:"`,
         `syntax_regex = "^audience:(people|agent)$"` (full-tag match per
         `engine_rules.rs`), `max_per_node = 1`,
@@ -393,7 +393,7 @@ volatile browser-only memory:
 
 1.  **Sender-only isolation (`visibility:private` + `policy:rbac`):**
     -   Built-in `SessionReadPolicy`
-        (`packages/store/src/rpc_server/read_policy.rs`) enforces that any node
+        (`state/store/src/rpc_server/read_policy.rs`) enforces that any node
         carrying `visibility:private` is readable (and its `StoreEvent`s
         observable) **strictly** when `node.owner == caller_principal`. Not even
         another `Owner` on a `MultiUser` Shared Store can read `human:alice`'s
@@ -517,7 +517,7 @@ explicit `ToolReplaySafety` (`Safe` | `Unsafe`):
             `current_replay`.
         -   If `client_op_id` was reserved via `op_dedupe`, probe
             `GET /api/v1/ops/{client_op_id}` first (`OpStatusKind` in
-            `packages/store/src/backend.rs`):
+            `state/store/src/backend.rs`):
             -   `"committed"`: adopt stored `outcome` without re-running!
             -   `"pending"`: wait/poll boundedly until resolved or leased TTL
                 expires; never double-execute while in-flight.
@@ -722,8 +722,8 @@ In `packages/compaction/src/lib.rs` + `runtime.rs` + `strategies.rs`:
 
 ### 5.1 Upward-Cap Scope Inheritance & Separate Party Rungs (`policy:rbac`)
 
-Extends `PolicyRbacDoc` (`packages/store/src/policy/model.rs`) and
-`DeclarativePolicyEngine` (`packages/store/src/policy/engine.rs`,
+Extends `PolicyRbacDoc` (`state/store/src/policy/model.rs`) and
+`DeclarativePolicyEngine` (`state/store/src/policy/engine.rs`,
 `engine_rules.rs`, plus new `scope_rbac.rs`):
 
 1.  **Upward-Cap Hierarchical Scope Inheritance (`INV-MP-11`):**
@@ -805,7 +805,7 @@ Extends `PolicyRbacDoc` (`packages/store/src/policy/model.rs`) and
 
 ### 5.2 Uniform No-Existence-Oracle Denials (`INV-MP-12`)
 
--   In `DeclarativePolicyEngine` and `packages/store_http/src/handlers.rs`:
+-   In `DeclarativePolicyEngine` and `state/http/src/handlers.rs`:
     -   Unauthorized scope/node reads (`POST /api/v1/read` `Node`, `Edges`,
         `TableGet`) and unauthorized `Commit` precondition probes
         (`Precondition::NodeVersion`, `Precondition::EdgeExists`, or create-only
@@ -814,7 +814,7 @@ Extends `PolicyRbacDoc` (`packages/store/src/policy/model.rs`) and
         **exact same** opaque `CommitError::PermissionDenied("permission denied:
         resource unavailable")` / HTTP `403` JSON payload
         (`code = "E_PERMISSION_DENIED"`, `ErrorCode::PermissionDenied` in
-        `packages/store_http/src/config.rs`, never leaking whether the node
+        `state/http/src/config.rs`, never leaking whether the node
         exists, is deleted, is `owner_only`, or has version `v > 0`).
     -   For normal reads inside an **authorized** scope where an unguessable
         UUIDv7 ID simply does not exist, `POST /api/v1/read` (`Node`) continues
@@ -843,7 +843,7 @@ Extends `InboxNode` (`packages/services/src/inbox.rs`), `command_approval.rs`
         (`src = human:<id> -> dst = node:<approval_or_inbox_id>`), enforced by
         existing `EdgePolicyRule` (`src_must_equal_caller = true`,
         `mutually_exclusive_with`, `check_controller_conflict = true` in
-        `packages/store/src/policy/model.rs:648-653`).
+        `state/store/src/policy/model.rs:648-653`).
     -   `ApprovalVoteNode.body`:
 
         ```json
@@ -972,11 +972,11 @@ Preserves Impromptu's opaque-origin, blob-free, zero-external-network
 ### 6.2 Zero-Lease Ephemeral Presence over `/api/v1/traces` (`INV-TOPO-13`, `INV-MP-14`)
 
 Uses `store_http`'s existing bounded ring buffer
-(`packages/store_http/src/traces.rs`) so ephemeral presence/cursor ticks
+(`state/http/src/traces.rs`) so ephemeral presence/cursor ticks
 **never** increment Store `events.seq` or bloat SQLite/Postgres/distributed SQL
 WAL:
 
-1.  **Additive `TraceAppendItem` fields (`packages/store_http/src/traces.rs`):**
+1.  **Additive `TraceAppendItem` fields (`state/http/src/traces.rs`):**
     -   Optional `ttl_ms: Option<i64>`: clamped to `1_000 ..= cfg.ttl_ms`
         (defaults to `cfg.ttl_ms`; presence heartbeats set `ttl_ms = 30_000` so
         disconnected peers vanish automatically within 30s without a
@@ -1065,11 +1065,11 @@ strictly file-disjoint cards**. Zero two cards may touch the same `.rs`, `.ts`,
 `BUILD`, `Cargo.toml`, `lib.rs`, or `dist/` file.
 
 To guarantee **zero shared-file collisions on `imp/src/store_seed.rs` and
-`packages/store/src/policy/`**:
+`state/store/src/policy/`**:
 
 -   Each card shipping additive `policy:*` node/table/tag rules
     (`Steps 2, 3, 4, 7`) places a self-contained overlay JSON using **only
-    `HEAD`-supported `packages/store/src/policy/model.rs` fields** inside its
+    `HEAD`-supported `state/store/src/policy/model.rs` fields** inside its
     own
     owned directory (`policy_overlay_*.json`) and validates it directly against
     `CompiledPolicyBundle::from_raw_docs` + `imp state seed --extra-policy-file`
@@ -1077,7 +1077,7 @@ To guarantee **zero shared-file collisions on `imp/src/store_seed.rs` and
     `packages/agents/tests/` so `packages/turn` remains 100%
     `impromptu_store`-free!).
 -   Any rule requiring **new** `model.rs` / `engine_rules.rs` fields (`§5.1(3)`)
-    is implemented in **Step 6** (`packages/store/src/policy/**`), while runtime
+    is implemented in **Step 6** (`state/store/src/policy/**`), while runtime
     plugin logic in Steps 2/3/4/7 enforces those invariants directly in their
     own crates so Steps 2-7 remain order-independent and parallel.
 -   A tiny sequential **Step 8 (Post-Wave Policy Seed Consolidation)** folds all
@@ -1094,8 +1094,8 @@ To guarantee **zero shared-file collisions on `imp/src/store_seed.rs` and
 | **Step 3** | Per-sender queued draft return + partial-output preservation on Stop/abort | `packages/agents/src/queued_inputs.rs` `[new]`, `packages/agents/src/lib.rs`, `packages/agents/src/session_commands.rs`, `packages/agents/policy_overlay_queued_inputs.json` `[new]`, `packages/agents/tests/draft_return_test.rs` `[new]`, `packages/agents/Cargo.toml`, `packages/agents/BUILD`, `packages/workbench/ui/drafts.ts`, `packages/workbench/ui/omnibox.ts`, `packages/workbench/ui/dist/{drafts,omnibox}.js`, `packages/swarm/ui/outbox.ts`, `packages/swarm/ui/thread.ts`, `packages/swarm/ui/dist/{outbox,thread}.js`, `packages/swarm/ui/tests/draft_return.test.ts` `[new]` | `Stop` / `steer` atomically commits streamed partial as `status:aborted` `message`, seals `on_abort: "return"` inputs as `status:returned` + `visibility:private` (zero cross-user reads even by foreign `Owner`), handles dead-agent fallback without leaking across humans, keeps `on_abort: "keep"` inputs, and lets at most one sender device claim into `<imp-composer>` via `NodeVersion` CAS. | `cargo test -p impromptu_agents --test draft_return_test`; `packages/swarm/ui` + `packages/workbench/ui` `draft_return.test.ts`; `doctor.sh --strict --changed-only`. |
 | **Step 4** | Safe/unsafe tool checkpoints + durable turn journal (`lease:turn:<id>`) + buffered wake signals | `packages/turn/src/contract.rs`, `packages/turn/src/engine.rs`, `packages/turn/src/step.rs`, `packages/turn/src/tools.rs`, `packages/turn/src/durable_journal.rs` `[new]`, `packages/turn/src/lib.rs`, `packages/turn/tests/durable_turn_journal_test.rs` `[new]`, `packages/turn/Cargo.toml`, `packages/turn/BUILD`, `packages/agents/src/command_loop.rs`, `packages/agents/policy_overlay_durable_turns.json` `[new]`, `packages/agents/tests/command_loop_test.rs` | Store-free `TurnJournal` trait in `packages/turn` + `StoreTurnJournal` inside existing `packages/agents/src/command_loop.rs`; pre-exec `tool_intent` fenced by `lease:turn:<id>`; dual-checked `replay: safe \| unsafe` + `op_dedupe` `"committed"`/`"pending"`/`"rejected"` handling; `SIGKILL` recovery synthesizes `E_EXECUTION_UNKNOWN` on `unsafe` tools; `crash_restarts` cap (`3`) ignores clean hibernations; atomic `Precondition::NodeVersion(expected=0)` `turn_signal` buffering. | `cargo test -p impromptu_turn --test durable_turn_journal_test`; `cargo test -p impromptu_agents --test command_loop_test`; `doctor.sh --strict --changed-only`. |
 | **Step 5** | Background compaction & non-destructive context deltas (`SystemDelta` + `ContextEdit`) | `packages/tape/src/lib.rs`, `packages/tape/src/branch_ops.rs`, `packages/tape/src/compact.rs`, `packages/tape/src/context_deltas.rs` `[new]`, `packages/tape/tests/context_deltas_test.rs` `[new]`, `packages/tape/Cargo.toml`, `packages/tape/BUILD`, `packages/compaction/src/lib.rs`, `packages/compaction/src/runtime.rs`, `packages/compaction/src/strategies.rs`, `packages/compaction/tests/background_compaction_test.rs` `[new]`, `packages/compaction/Cargo.toml`, `packages/compaction/BUILD` | Immutable `TapeRecord` history; `CompactionCheckpointRecord` `head` (persisted via `compaction.done` without adding `impromptu_tape` dep to `packages/compaction`) + branch-relative `ContextEditRecord` (`omit`/`replace`); positional `SystemDeltaRecord`s + UUIDv7 `provider_cache_uuid` preserving leading KV prefix; two-threshold non-blocking background compaction checking concurrent boundary progress & `tool_pairing_is_valid()`. | `cargo test -p impromptu_tape --test context_deltas_test`; `cargo test -p impromptu_compaction --test background_compaction_test`; `doctor.sh --strict --changed-only`. |
-| **Step 6** | Upward-cap RBAC, separate human/agent rungs, no-existence-oracle denials & quorum `OneWay` approvals | `packages/store/src/policy.rs`, `packages/store/src/policy/model.rs`, `packages/store/src/policy/engine.rs`, `packages/store/src/policy/engine_rules.rs`, `packages/store/src/policy/scope_rbac.rs` `[new]`, `packages/store/tests/scope_rbac_test.rs` `[new]`, `packages/store/Cargo.toml`, `packages/store/BUILD`, `packages/store_http/src/handlers.rs`, `packages/services/src/rbac.rs`, `packages/services/src/rbac/read_auth.rs`, `packages/services/src/inbox.rs`, `packages/agents/src/command_approval.rs`, `packages/workbench/ui/approvals.ts`, `packages/workbench/ui/dist/approvals.js` | Upward-cap `Option<PolicyRole>` scope inheritance + restricted child opt-out & `Guest` default-deny precedence; `{ human, agent }` `PartyThresholds`; uniform `403` `E_PERMISSION_DENIED` no-existence-oracle denials on unauthorized reads & probes; `first \| quorum \| majority \| everyone` `InboxNode`/`ApprovalNode` voting via immutable per-voter `ApprovalVoteNode`s (`op`, `params_sha256` pinned) + controller self-approval veto (`eligible_count >= 1`). | `cargo test -p impromptu_store --test scope_rbac_test`; `cargo test -p impromptu_store_http`; `cargo test -p impromptu_services rbac inbox`; `cargo test -p impromptu_agents command_approval`; `doctor.sh --strict --changed-only`. |
-| **Step 7** | Live shared widget state (`widget_state:*`) & ephemeral presence (`/api/v1/traces`) in strict-CSP `<imp-frame>` | `packages/store_http/src/traces.rs`, `packages/store_http/tests/presence_traces_test.rs` `[new]`, `packages/store_http/Cargo.toml`, `packages/store_http/BUILD`, `packages/views/src/model.rs`, `packages/views/src/schema.rs`, `packages/views/policy_overlay_widget_state.json` `[new]`, `clients/web/core/transports/frame.ts`, `clients/web/components/frame.ts`, `clients/web/tests/frame_presence.test.ts` `[new]`, `clients/web/dist/**`, `clients/web/embedded_assets/src/**`, `packages/workbench/ui/frame_host.ts`, `packages/workbench/ui/dist/frame_host.js` | Short-TTL `widget.presence` / `session.here` over `/api/v1/traces` (`ttl_ms` clamp, `kinds` filter, `0` `events.seq` writes, strict ACL & unconditional `agent_id == caller` anti-spoof); CAS-patched `widget_state:*` (`<= 256 KiB`, zero proto keys); host-mediated `frame.send` (sole `widget.send` cap + user gesture) & `frame.download` (HTML/JS/SVG MIME + mismatching-ext blocked); zero relaxation of `<imp-frame>` strict HTTP-CSP. | `cargo test -p impromptu_store_http --test presence_traces_test`; `cargo test -p impromptu_views`; `clients/web/scripts/build_frontend.sh --check`; `frame_presence.test.ts`; `doctor.sh --strict --changed-only`. |
+| **Step 6** | Upward-cap RBAC, separate human/agent rungs, no-existence-oracle denials & quorum `OneWay` approvals | `state/store/src/policy.rs`, `state/store/src/policy/model.rs`, `state/store/src/policy/engine.rs`, `state/store/src/policy/engine_rules.rs`, `state/store/src/policy/scope_rbac.rs` `[new]`, `state/store/tests/scope_rbac_test.rs` `[new]`, `state/store/Cargo.toml`, `state/store/BUILD`, `state/http/src/handlers.rs`, `packages/services/src/rbac.rs`, `packages/services/src/rbac/read_auth.rs`, `packages/services/src/inbox.rs`, `packages/agents/src/command_approval.rs`, `packages/workbench/ui/approvals.ts`, `packages/workbench/ui/dist/approvals.js` | Upward-cap `Option<PolicyRole>` scope inheritance + restricted child opt-out & `Guest` default-deny precedence; `{ human, agent }` `PartyThresholds`; uniform `403` `E_PERMISSION_DENIED` no-existence-oracle denials on unauthorized reads & probes; `first \| quorum \| majority \| everyone` `InboxNode`/`ApprovalNode` voting via immutable per-voter `ApprovalVoteNode`s (`op`, `params_sha256` pinned) + controller self-approval veto (`eligible_count >= 1`). | `cargo test -p impromptu_store --test scope_rbac_test`; `cargo test -p impromptu_store_http`; `cargo test -p impromptu_services rbac inbox`; `cargo test -p impromptu_agents command_approval`; `doctor.sh --strict --changed-only`. |
+| **Step 7** | Live shared widget state (`widget_state:*`) & ephemeral presence (`/api/v1/traces`) in strict-CSP `<imp-frame>` | `state/http/src/traces.rs`, `state/http/tests/presence_traces_test.rs` `[new]`, `state/http/Cargo.toml`, `state/http/BUILD`, `packages/views/src/model.rs`, `packages/views/src/schema.rs`, `packages/views/policy_overlay_widget_state.json` `[new]`, `clients/web/core/transports/frame.ts`, `clients/web/components/frame.ts`, `clients/web/tests/frame_presence.test.ts` `[new]`, `clients/web/dist/**`, `clients/web/embedded_assets/src/**`, `packages/workbench/ui/frame_host.ts`, `packages/workbench/ui/dist/frame_host.js` | Short-TTL `widget.presence` / `session.here` over `/api/v1/traces` (`ttl_ms` clamp, `kinds` filter, `0` `events.seq` writes, strict ACL & unconditional `agent_id == caller` anti-spoof); CAS-patched `widget_state:*` (`<= 256 KiB`, zero proto keys); host-mediated `frame.send` (sole `widget.send` cap + user gesture) & `frame.download` (HTML/JS/SVG MIME + mismatching-ext blocked); zero relaxation of `<imp-frame>` strict HTTP-CSP. | `cargo test -p impromptu_store_http --test presence_traces_test`; `cargo test -p impromptu_views`; `clients/web/scripts/build_frontend.sh --check`; `frame_presence.test.ts`; `doctor.sh --strict --changed-only`. |
 | **Step 8** *(sequential post-wave)* | Fold validated `policy_overlay_*.json` + Step 6 declarative policy extensions into `imp/src/store_seed.rs` | `imp/src/store_seed.rs`, `imp/tests/store_seed_e2e_test.rs` (remove temporary overlay JSONs once subsumed) | Default `imp state seed --profile oss` includes all 6 multiplayer/durability schemas, `Step 6` `policy:node_rules`/`edge_rules` primitives, and RBAC rules out of the box with zero `--extra-policy-file` flags needed. | `cargo test -p impromptu --test store_seed_e2e_test`; `tools/verify/doctor.sh --strict`. |
 
 <!-- mdformat on -->

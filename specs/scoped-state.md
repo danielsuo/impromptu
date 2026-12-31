@@ -10,7 +10,7 @@ updated: 2026-12-30
 Impromptu coordinates around three top-level concepts: **Actors**, **Scoped
 State**, and **Protocols**. Policies are owner-protected metadata stored inside
 a Scope rather than a fourth pillar, and Scoped State lives strictly above
-`core/` inside `packages/store/` and `packages/store_http/` with zero `core/`
+`core/` inside `state/store/` and `state/http/` with zero `core/`
 changes.
 
 ## 1. Ontology: Actors · Scoped State · Protocols
@@ -19,7 +19,7 @@ changes.
     (priority event queues) acting with explicit canonical identity
     (`human:<id>` or `agent:<id>`) and bounded capabilities.
 -   **Scoped State** — externalized, domain-free state in the Store
-    (`packages/store/`) partitioned by Scopes over nodes, edges, events, and
+    (`state/store/`) partitioned by Scopes over nodes, edges, events, and
     typed ORM tables. Projects, channels and rooms, 1:1 DMs, private agent
     homes, shared read-only knowledge, and disposable scratch turns are all
     Scopes, with no extra container types.
@@ -28,7 +28,7 @@ changes.
     that subscribe to events and act through a scoped Store handle with disjoint
     write ownership and deny-wins composition.
 
-## 2. Minimal Four-Piece Store Primitive (`packages/store/`)
+## 2. Minimal Four-Piece Store Primitive (`state/store/`)
 
 The Store remains completely domain-free and owns only four primitives:
 
@@ -94,7 +94,7 @@ at `policy:scope:<scope_id>:<pkg>` (for example,
     missing, unreadable, or invalid policy inputs fail closed, and multiple
     attached policies compose deny-wins.
 
-## 4. HTTP/SSE Transport & Control Plane (`packages/store_http/`)
+## 4. HTTP/SSE Transport & Control Plane (`state/http/`)
 
 Servers advertise `store.scoped_state_v1` in `/api/hello` and configure the
 32-byte signing key via `StoreHttpServerBuilder::scope_token_secret` (defaulting

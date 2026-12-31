@@ -148,7 +148,7 @@ tables = ["litmus_notes"]
     );
 
     // 2. Zero edits to protected/shared kernel, host, build, store, or UI monolith files.
-    let shared_prefixes = ["core/", "imp/", "Cargo.toml", "packages/store/", "clients/web/src/", "clients/web/assets/"];
+    let shared_prefixes = ["core/", "imp/", "Cargo.toml", "state/store/", "clients/web/src/", "clients/web/assets/"];
     for rel in files_a.iter().chain(files_b.iter()).chain(files_c.iter()) {
         for forbidden in shared_prefixes {
             assert!(

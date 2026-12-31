@@ -63,15 +63,15 @@ SHARED_MOBILE_FILES = frozenset({
 IOS_EMBEDDED_RUST_PREFIXES = (
     "core/src/",
     "packages/insights/src/",
-    "packages/store/src/",
+    "state/store/src/",
     "clients/web/src/",
     "clients/web/embedded_assets/src/",
 )
 IOS_EMBEDDED_RUST_FILES = frozenset({
     "core/Cargo.toml",
     "packages/insights/Cargo.toml",
-    "packages/store/Cargo.toml",
-    "packages/store/plugin.toml",
+    "state/store/Cargo.toml",
+    "state/store/plugin.toml",
     "clients/web/Cargo.toml",
     "clients/web/embedded_assets/Cargo.toml",
 })
@@ -452,7 +452,6 @@ def _is_ui_only_path(clean: str) -> bool:
       len(segs) == 3
       and segs[0] == "packages"
       and _PLUGIN_ID_RE.fullmatch(segs[1])
-      and segs[1] != "store"
       and segs[2] == "plugin.toml"
   ):
     return True
@@ -1456,16 +1455,21 @@ def compute_rust_cache_key(root: pathlib.Path, scope: str) -> str:
     ):
       if (root / opt).is_file():
         rels.add(opt)
-    pkg_root = root / "packages"
-    pkg_names: list[str] = []
-    if pkg_root.is_dir():
-      pkg_names = sorted(
-          p.name
-          for p in pkg_root.iterdir()
-          if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")
-      )
-    for pname in pkg_names:
-      cargo_rel = f"packages/{pname}/Cargo.toml"
+    pkg_dirs: list[str] = []
+    for container in ("packages", "state"):
+      pkg_root = root / container
+      if pkg_root.is_dir():
+        pkg_dirs.extend(
+            sorted(
+                f"{container}/{p.name}"
+                for p in pkg_root.iterdir()
+                if p.is_dir()
+                and not p.is_symlink()
+                and not p.name.startswith(".")
+            )
+        )
+    for pdir in pkg_dirs:
+      cargo_rel = f"{pdir}/Cargo.toml"
       if (root / cargo_rel).is_file():
         rels.add(cargo_rel)
     if scope == "demo-tool":
@@ -1479,11 +1483,11 @@ def compute_rust_cache_key(root: pathlib.Path, scope: str) -> str:
         _collect_runtime_files(root, src_dir, rels)
       if (root / "clients/web/static/manifest.webmanifest").is_file():
         rels.add("clients/web/static/manifest.webmanifest")
-      for pname in pkg_names:
-        _collect_runtime_files(root, f"packages/{pname}/src", rels)
-        _collect_runtime_files(root, f"packages/{pname}/agent", rels)
+      for pdir in pkg_dirs:
+        _collect_runtime_files(root, f"{pdir}/src", rels)
+        _collect_runtime_files(root, f"{pdir}/agent", rels)
         for meta_name in ("plugin.toml", "package.toml"):
-          meta_rel = f"packages/{pname}/{meta_name}"
+          meta_rel = f"{pdir}/{meta_name}"
           if (root / meta_rel).is_file():
             rels.add(meta_rel)
 

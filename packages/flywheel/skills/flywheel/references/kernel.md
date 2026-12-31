@@ -148,7 +148,7 @@ The former `host/` crate is dissolved into three clean, acyclic layers:
     step.
 -   `imp/` links all 19 first-party OSS plugins in `base` strictly through
     `imp/src/builtins.rs` (registered in `core/src/plugin/inproc.rs` and served
-    over `tokio::io::duplex` `core::rpc`), keeping `packages/store` on
+    over `tokio::io::duplex` `core::rpc`), keeping `state/store` on
     `default = []` (in Cargo `imp/Cargo.toml` enables `impromptu_store`'s
     `sqlite` feature, while non-unifying build graphs pass
     `--cfg=split_store_sqlite` with `impromptu_store_sqlite`; SQLite symbols
@@ -183,7 +183,7 @@ Crate | Capability `Plugin` (`kind = "capability"`) | Decoupled Default-On Polic
 `packages/tape/` | `Tape` (`tape`: JSONL trajectory, opt-in `TraceDb`, replay, `tape/*` RPC) | `Lightbulb` (`lightbulb`, `packages/insights/src/lightbulb.rs`) | `agent` · `on = [turn.done, tool.done, turn.error]`, r/w `lightbulb.signals`, emits `insights.idea_proposed`, silent `idea` `Node`s (never mutates prompt/messages)
 `packages/skills/` | `Skills` (`skills`: `SKILL.md` discovery & `turn.start` delta sync, `skills.loaded`) | `SkillGuards` (`skill_guards`, `packages/skills/src/guards.rs`) | `agent` · `on = [turn.start, tool.call, tool.done]`, reads `skills.loaded`, r/w `skills.guard`
 `packages/services/` | Shared `PluginHost`, `AgentServices` / `StorePluginBridge`, tool dispatch | `ToolPolicy` (`tool_policy`, `packages/services/src/policy/mod.rs`) · `Rbac` (`rbac`, `packages/services/src/rbac.rs`) | `ToolPolicy` (`agent`): `on = [turn.start, tool.call, tool.done]`, `policy.taint` · `Rbac` (`store`): `on = [store.commit.before]`, reads `node:*`, `table:*`
-`packages/store/` | `Store` (`store`: graph/ORM/CAS, `StateFn`, `store://`, `StoreWatcher`) | `ProtectedWrites` (`protected_writes`, `packages/store/src/policy.rs`) | `store` · `on = [store.commit.before]` (priority `-100`), reads `node:*`, `tag_entries:*`, `table:*`
+`state/store/` | `Store` (`store`: graph/ORM/CAS, `StateFn`, `store://`, `StoreWatcher`) | `ProtectedWrites` (`protected_writes`, `state/store/src/policy.rs`) | `store` · `on = [store.commit.before]` (priority `-100`), reads `node:*`, `tag_entries:*`, `table:*`
 `packages/swarm/` | `Spawn` (`spawn`: child lifecycle + `agent://`) | `SpawnLimits` (`spawn_limits`, `agent`) + 7 Store-scope groups (`references/swarm.md` §4) | `SpawnLimits` (`agent`): `on = [spawn.{before,started,exited}]`, r/w `spawn.counts`, `spawn.restart.*`, emits `trace.spawn_circuit_open`
 
 Additional single-purpose capability plugins (`packages/compaction/`,
@@ -366,4 +366,4 @@ Class | Failure Mode to Spot | Canonical Replacement
     `waiting:*` solely owned by `packages/swarm/` (typed target +
     `store.commit.before` validation, fed by sibling events), and move remaining
     plugin-specific table/tag/config defaults out of `core/` and
-    `packages/store/` into owning plugin registrations.
+    `state/store/` into owning plugin registrations.

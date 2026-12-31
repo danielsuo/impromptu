@@ -443,7 +443,7 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
         BuiltinEntry::new(
             "postgres_store",
             "impromptu-postgres-store",
-            Some(include_str!("../../packages/postgres_store/plugin.toml")),
+            Some(include_str!("../../state/postgres/plugin.toml")),
             |launch, r, w| async move {
                 let cfg = launch.config_path();
                 #[cfg(feature = "pkg-store")]
@@ -481,7 +481,7 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
         BuiltinEntry::new(
             "store",
             "impromptu-store",
-            Some(include_str!("../../packages/store/plugin.toml")),
+            Some(include_str!("../../state/store/plugin.toml")),
             |launch, r, w| async move {
                 let opener = Arc::new(store_sqlite_rpc::SharedStoreOpener::new(
                     store_sqlite_rpc::SqliteStoreOpener,

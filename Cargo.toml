@@ -4,6 +4,7 @@ members = [
     "core",
     "imp",
     "imp/tests/common",
+    "state/*",
     "tools/eval",
     "clients/web",
     "clients/web/embedded_assets",
@@ -13,7 +14,7 @@ members = [
 exclude = ["packages/imp"]
 
 [workspace.package]
-version = "0.0.2645"
+version = "0.0.2646"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/danielsuo/impromptu"
@@ -60,12 +61,12 @@ impromptu_mcp = { path = "packages/mcp" }
 impromptu_media = { path = "packages/media" }
 impromptu_models = { path = "packages/models" }
 impromptu_net = { path = "packages/net" }
-impromptu_postgres_store = { path = "packages/postgres_store" }
+impromptu_postgres_store = { path = "state/postgres" }
 impromptu_services = { path = "packages/services" }
 impromptu_skills = { path = "packages/skills" }
 impromptu_slack = { path = "packages/slack" }
-impromptu_store = { path = "packages/store" }
-impromptu_store_http = { path = "packages/store_http" }
+impromptu_store = { path = "state/store" }
+impromptu_store_http = { path = "state/http" }
 impromptu_swarm = { path = "packages/swarm" }
 impromptu_tasks = { path = "packages/tasks" }
 impromptu_tape = { path = "packages/tape" }

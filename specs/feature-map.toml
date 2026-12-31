@@ -383,10 +383,10 @@ category = "package"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["packages/postgres_store", "packages/postgres_store/plugin.toml"]
-owner_ref = "packages/postgres_store"
+paths = ["state/postgres", "state/postgres/plugin.toml"]
+owner_ref = "state/postgres"
 [feature.test_layers]
-l1_unit = ["packages/postgres_store/tests/backend_parity_test.rs", "packages/postgres_store/tests/backup_test.rs", "packages/postgres_store/tests/conformance_test.rs"]
+l1_unit = ["state/postgres/tests/backend_parity_test.rs", "state/postgres/tests/backup_test.rs", "state/postgres/tests/conformance_test.rs"]
 l2_ui = "na"
 l3_e2e = "na"
 
@@ -473,10 +473,10 @@ category = "package"
 tier = "core_keep"
 status = "implemented"
 priority = 0
-paths = ["packages/store", "packages/store/plugin.toml"]
-owner_ref = "packages/store"
+paths = ["state/store", "state/store/plugin.toml"]
+owner_ref = "state/store"
 [feature.test_layers]
-l1_unit = ["packages/store/tests/conformance_test.rs", "packages/store/tests/backend_parity_test.rs", "packages/store/tests/scoped_state_test.rs"]
+l1_unit = ["state/store/tests/conformance_test.rs", "state/store/tests/backend_parity_test.rs", "state/store/tests/scoped_state_test.rs"]
 l2_ui = "na"
 l3_e2e = ["imp/tests/store_seed_e2e_test.rs", "imp/tests/triad_e2e_test.rs"]
 
@@ -488,10 +488,10 @@ category = "package"
 tier = "core_keep"
 status = "implemented"
 priority = 0
-paths = ["packages/store_http", "packages/store_http/plugin.toml"]
-owner_ref = "packages/store_http"
+paths = ["state/http", "state/http/plugin.toml"]
+owner_ref = "state/http"
 [feature.test_layers]
-l1_unit = ["packages/store_http/tests/auth_test.rs", "packages/store_http/tests/device_auth_test.rs", "packages/store_http/tests/scoped_state_http_test.rs"]
+l1_unit = ["state/http/tests/auth_test.rs", "state/http/tests/device_auth_test.rs", "state/http/tests/scoped_state_http_test.rs"]
 l2_ui = "na"
 l3_e2e = ["imp/tests/triad_e2e_test.rs"]
 

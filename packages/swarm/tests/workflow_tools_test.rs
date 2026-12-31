@@ -3469,7 +3469,7 @@ fn task_create_ids_stay_monotonic_after_soft_delete_and_compaction() {
     // Soft-delete task-6, prune all historical events, and rebuild a fresh backend retaining only
     // live (non-deleted) nodes with zero tombstones, orphan edges, or events (matching SQLite
     // compaction with purge_deleted_nodes + purge_orphan_edges + event pruning, since
-    // `impromptu_store_sqlite` is private to `packages/store`).
+    // `impromptu_store_sqlite` is private to `state/store`).
     let hwm_node = store.node_get(TASKS_SEQ_NODE_ID).unwrap().expect("hwm node");
     assert_eq!(hwm_node.owner, "human:owner");
     assert!(is_non_post_node(&hwm_node));

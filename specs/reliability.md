@@ -93,7 +93,7 @@ cannot pass on broken logic.
     Require Two-Edit behavioral tests (fail when behavior breaks, pass when
     internals refactor) and run `cargo mutants --in-diff`
     (`tools/verify/mutants.sh`) across `core/`, `packages/services/src/policy/`,
-    `packages/store/`, `packages/turn/`, and `packages/swarm/` so tautological
+    `state/store/`, `packages/turn/`, and `packages/swarm/` so tautological
     tests cannot pass on mutated logic.
 -   **`[P0]` Enforce fail-closed canary & pre-swap promotion gates:** Require
     candidate `--build-info` smoke, isolated ephemeral `/healthz` + `/readyz` +
@@ -115,7 +115,7 @@ workers and background jobs.
 
 -   **Live at HEAD:** `Store` CAS `Precondition` / `CommitOp`, PGID process
     reaping (`packages/swarm/src/process.rs`), `StructuredModelError`
-    (`packages/turn/src/policy.rs`), `ProtectedWrites` (`packages/store/`), and
+    (`packages/turn/src/policy.rs`), `ProtectedWrites` (`state/store/`), and
     `packages/workspace/` (`GitWorktree`, `TempDir`).
 -   **`[P0]` Codify a transient-vs-permanent error taxonomy:** Separate
     retryable transient faults (rate limits, timeouts, transport drops, and lock

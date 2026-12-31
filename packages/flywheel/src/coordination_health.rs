@@ -225,6 +225,9 @@ pub fn coordination_axioms_suite_config(
             "packages/*/skills/**/SKILL.md".to_string(),
             "packages/*/plugin.toml".to_string(),
             "packages/*/src/**".to_string(),
+            "state/*/skills/**/SKILL.md".to_string(),
+            "state/*/plugin.toml".to_string(),
+            "state/*/src/**".to_string(),
         ],
         timeout_secs: Some(30),
         working_dir,
@@ -525,8 +528,12 @@ fn scan_workspace_axioms_and_skills(
     let mut m = WorkspaceMetrics::default();
     let mut rule_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
 
-    // (a1 + a3) Scan `packages/*` manifests + Rust `store.commit.before` hook registrations.
-    let plugin_dirs = sorted_child_dirs(&root.join("packages"), MAX_PLUGIN_DIRS);
+    // (a1 + a3) Scan `packages/*` and `state/*` manifests + Rust `store.commit.before` hook registrations.
+    let mut plugin_dirs = sorted_child_dirs(&root.join("packages"), MAX_PLUGIN_DIRS);
+    let rem = MAX_PLUGIN_DIRS.saturating_sub(plugin_dirs.len());
+    if rem > 0 {
+        plugin_dirs.extend(sorted_child_dirs(&root.join("state"), rem));
+    }
     let mut hook_locations: Vec<String> = Vec::new();
     let mut ns_tracker = ManifestNamespaceTracker::default();
 
@@ -1496,7 +1503,7 @@ fn scan_store_graph_and_dag(
                     "untyped Store edge '{}' -> '{}' (kind == \"\") requires typed backfill",
                     edge.src, dst
                 ),
-                path: "packages/store".to_string(),
+                path: "state/store".to_string(),
                 line: None,
                 detail: String::new(),
             },
@@ -1520,7 +1527,7 @@ fn scan_store_graph_and_dag(
                         "retired Store edge '{}' --[{legacy_kind}]--> '{}' (migrate to '{canonical_kind}')",
                         edge.src, dst
                     ),
-                    path: "packages/store".to_string(),
+                    path: "state/store".to_string(),
                     line: None,
                     detail: String::new(),
                 },

@@ -1,6 +1,6 @@
 //! Offline Tailscale pairing/QR helpers and `StaticUiHost` `/pair` page tests.
 //! Live `/api/auth/pair/*`, funnel middleware, and `Tailscale-User-*` header tests live in
-//! `packages/store_http/tests/tailscale_test.rs`.
+//! `state/http/tests/tailscale_test.rs`.
 
 use agent_test_common::http::raw_http;
 use impromptu_ui::device_auth::DeviceScope;

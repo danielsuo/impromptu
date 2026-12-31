@@ -885,7 +885,7 @@ pub struct StoreExportParams {
     pub req: StoreExportRequest,
 }
 
-/// Typed `contract:store@1` [`MethodSpec`] catalog shared by `packages/store` and external
+/// Typed `contract:store@1` [`MethodSpec`] catalog shared by `state/store` and external
 /// `StoreBackend` packages.
 pub fn store_methods() -> Vec<MethodSpec> {
     vec![

@@ -103,7 +103,7 @@ discover_stack_toolchain() {
   while IFS= read -r -d '' sdir; do
     name="${sdir##*/}"
     case "${name}" in
-      agents|clients|core|imp|packages|ui|eval|specs|tools|verifiers|scripts|docs|skills|target|node_modules)
+      agents|clients|core|imp|packages|state|ui|eval|specs|tools|verifiers|scripts|docs|skills|target|node_modules)
         continue
         ;;
     esac

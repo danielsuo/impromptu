@@ -3,7 +3,7 @@
 //! `policy:edge_rules`, `policy:state_machine`).
 //!
 //! Runtime policy compilation (`CompiledPolicyBundle`, `CompiledRegex`) lives
-//! outside `core/` in `packages/store`.
+//! outside `core/` in `state/store`.
 
 use super::orm::{EdgeSchema, FieldType, NodeKind, NodeSchema, SqlVal};
 use super::wire::CommitProvenance;

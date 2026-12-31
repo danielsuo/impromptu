@@ -201,7 +201,7 @@ sweeps):
 
 -   **Primitives & Protected Roots**: `core/` (`impromptu_core`, `<= 16,000`
     LOC, 0 workspace deps) provides six non-LLM primitives: `Context`, `Event`,
-    `Func`, `Source`, `emit`, and `Plugin`. `packages/store/` (`impromptu_store`,
+    `Func`, `Source`, `emit`, and `Plugin`. `state/store/` (`impromptu_store`,
     zero-SQLite leaf `default = []`) provides `Node`, `Edge`, and `StoreEvent`.
     `imp/` only wires CLI/config over `core/` + `packages/*` (zero baked-in
     models, policies, supervisor, `nix`, or direct `rusqlite`). Never edit

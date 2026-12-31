@@ -207,7 +207,7 @@ class DoctorGatesTest(unittest.TestCase):
         (
             "[workspace]\n"
             'resolver = "2"\n'
-            'members = ["core", "imp", "packages/*"]\n\n'
+            'members = ["core", "imp", "state/*", "packages/*"]\n\n'
             "[workspace.lints.rust]\n"
             'unsafe_op_in_unsafe_fn = "deny"\n\n'
             "[workspace.lints.clippy]\n"
@@ -243,7 +243,7 @@ class DoctorGatesTest(unittest.TestCase):
         "imp/src/lifecycle.rs imp/src/bin/imp.rs\n",
     )
     _write(
-        ws / "packages/store/Cargo.toml",
+        ws / "state/store/Cargo.toml",
         (
             '[package]\nname = "impromptu_store"\nversion = "0.1.0"\n'
             'edition = "2021"\n\n'
@@ -252,9 +252,10 @@ class DoctorGatesTest(unittest.TestCase):
             "[dependencies]\nserde = { workspace = true }\n"
         ),
     )
-    _write(ws / "packages/store/src/lib.rs", "pub fn store_ok() {}\n")
-    _write(ws / "packages/store/tests/smoke_test.rs", "#[test]\nfn ok() {}\n")
-    _write(ws / "packages/store/README.md", "# store\n")
+    _write(ws / "state/store/src/lib.rs", "pub fn store_ok() {}\n")
+    _write(ws / "state/store/tests/smoke_test.rs", "#[test]\nfn ok() {}\n")
+    _write(ws / "state/store/README.md", "# store\n")
+    _write(ws / "state/README.md", "# state\n\n- `state/store/`\n")
     _write(
         ws / "packages/README.md",
         (
@@ -262,7 +263,7 @@ class DoctorGatesTest(unittest.TestCase):
             "Context Event Func Source emit Plugin core::child\n"
             f"{_PLUGIN_SYMS}\n\n"
             "## 4. Current Plugin Catalog\n\n"
-            "-   **`store`** (`packages/store/`): Fixture store plugin.\n"
+            "-   **`store`** (`state/store/`): Fixture store plugin.\n"
         ),
     )
     _write(
@@ -272,7 +273,7 @@ class DoctorGatesTest(unittest.TestCase):
             "### Crate Inventory & Direct Workspace Dependencies\n\n"
             "-   `core/` (`impromptu_core`): Kernel.\n"
             "-   `imp/` (`impromptu`): CLI.\n"
-            "-   `packages/store/` (`impromptu_store`): Store.\n"
+            "-   `state/store/` (`impromptu_store`): Store.\n"
         ),
     )
     _write(ws / "README.md", "# Fixture\nSee `specs/README.md`.\n")
@@ -281,7 +282,7 @@ class DoctorGatesTest(unittest.TestCase):
         (
             "# AGENTS\n"
             "Context Event Func Source emit Plugin Node Edge StoreEvent\n"
-            "`core/` `imp/` `packages/store/` `tools/verify/`\n"
+            "`core/` `imp/` `state/store/` `tools/verify/`\n"
             "IMPROMPTU_OWNER_APPROVED_CORE impromptu_core impromptu_store "
             "*Plugin\n"
             "packages/flywheel/skills/flywheel/SKILL.md "
@@ -293,7 +294,7 @@ class DoctorGatesTest(unittest.TestCase):
         (
             "---\nname: flywheel\ndescription: Fixture skill.\n---\n"
             "Context Event Func Source emit Plugin Node Edge StoreEvent\n"
-            "`core/` `imp/` `packages/store/` `tools/verify/`\n"
+            "`core/` `imp/` `state/store/` `tools/verify/`\n"
         ),
     )
     _write(
@@ -780,7 +781,7 @@ class DoctorGatesTest(unittest.TestCase):
             path_override=jj_path,
             extra_env={
                 "FAKE_JJ_OUT": (
-                    "R sub/repo/{imp/src/old.rs => packages/store/src/new.rs}\\n"
+                    "R sub/repo/{imp/src/old.rs => state/store/src/new.rs}\\n"
                 )
             },
         ),
@@ -790,7 +791,7 @@ class DoctorGatesTest(unittest.TestCase):
     # mixed core/+imp/, non-"1" values, or failing jj exits).
     for imp_out in (
         "M imp/src/lib.rs\\n",
-        "R sub/repo/{imp/src/old.rs => packages/store/src/new.rs}\\n",
+        "R sub/repo/{imp/src/old.rs => state/store/src/new.rs}\\n",
     ):
       imp_ok = self._run_doctor(
           root=nested,
@@ -878,7 +879,7 @@ class DoctorGatesTest(unittest.TestCase):
         self._run_doctor(
             root=nested,
             path_override=jj_path,
-            extra_env={"FAKE_JJ_OUT": "M packages/store/src/lib.rs\\n"},
+            extra_env={"FAKE_JJ_OUT": "M state/store/src/lib.rs\\n"},
         )
     )
 
@@ -918,9 +919,9 @@ class DoctorGatesTest(unittest.TestCase):
     # Clean working copy passes even when only root() is immutable.
     self._assert_pass(self._run_doctor())
 
-    # Plugin edit passes without touching plugins/ or packages/store/ README.md.
+    # Plugin edit passes without touching plugins/ or state/store/ README.md.
     _write(
-        self.ws / "packages/store/src/lib.rs", "pub fn store_ok() -> u8 { 1 }\n"
+        self.ws / "state/store/src/lib.rs", "pub fn store_ok() -> u8 { 1 }\n"
     )
     self._assert_pass(self._run_doctor())
 
@@ -1006,7 +1007,7 @@ class DoctorGatesTest(unittest.TestCase):
     )
 
     _write(
-        self.ws / "packages/store/src/lib.rs", "pub fn store_ok() -> u8 { 1 }\n"
+        self.ws / "state/store/src/lib.rs", "pub fn store_ok() -> u8 { 1 }\n"
     )
     self._assert_pass(self._run_doctor())
 
@@ -1042,7 +1043,7 @@ class DoctorGatesTest(unittest.TestCase):
     )
     _write(self.ws / "skills/demo/references/guide.md", "# Guide\n")
     _write(self.ws / "skills/README.md", "# Skills\n\n- `demo/`: Demo.\n")
-    _write(self.ws / "packages/store/SPEC.md", "# Store Spec\n")
+    _write(self.ws / "state/store/SPEC.md", "# Store Spec\n")
     _write(
         self.ws / "clients/mobile/README.md",
         "# Mobile\n\nOutputs: `clients/mobile/dist/` and `clients/mobile/www/`.\n",
@@ -1053,7 +1054,7 @@ class DoctorGatesTest(unittest.TestCase):
 
     for bad in (
         "NOTES.md",
-        "packages/store/NOTES.md",
+        "state/store/NOTES.md",
         "specs/Bad_Name.md",
         "clients/web/scratch.markdown",
         "clients/mobile/NOTES.md",
@@ -1078,7 +1079,7 @@ class DoctorGatesTest(unittest.TestCase):
     for npm_rel in (
         "package.json",
         "clients/web/package.json",
-        "packages/store/ui/package.json",
+        "packages/demo/ui/package.json",
         "clients/web/pnpm-lock.yaml",
     ):
       p = self.ws / npm_rel
@@ -1088,7 +1089,7 @@ class DoctorGatesTest(unittest.TestCase):
           self._run_doctor(extra_args=("--ui-only",)), "[dep-budget]"
       )
       p.unlink()
-    shutil.rmtree(self.ws / "packages/store/ui", ignore_errors=True)
+    shutil.rmtree(self.ws / "packages/demo/ui", ignore_errors=True)
 
     nm = self.ws / "clients/web/node_modules"
     nm.mkdir(parents=True)
@@ -1134,55 +1135,55 @@ class DoctorGatesTest(unittest.TestCase):
     self._assert_fail(self._run_doctor(), "`git` source")
     _write(self.ws / "Cargo.toml", orig_cargo)
 
-    orig_store = (self.ws / "packages/store/Cargo.toml").read_text(
+    orig_store = (self.ws / "state/store/Cargo.toml").read_text(
         encoding="utf-8"
     )
-    _write(self.ws / "packages/store/Cargo.toml", orig_store + 'rand = "0.8"\n')
+    _write(self.ws / "state/store/Cargo.toml", orig_store + 'rand = "0.8"\n')
     self._assert_fail(
         self._run_doctor(), "unaudited direct non-workspace dependency `rand`"
     )
-    _write(self.ws / "packages/store/Cargo.toml", orig_store)
+    _write(self.ws / "state/store/Cargo.toml", orig_store)
 
   def test_raw_native_select_forbidden_outside_imp_select(self) -> None:
     fmap = (
         self.ws
         / "packages/flywheel/skills/flywheel/references/ui-feature-map.md"
     )
-    _write(fmap, fmap.read_text(encoding="utf-8") + "packages/store/ui/\n")
+    _write(fmap, fmap.read_text(encoding="utf-8") + "packages/demo/ui/\n")
     # Allowed: <imp-select>, comments mentioning <select>, and test files.
     _write(
-        self.ws / "packages/store/ui/ok.ts",
+        self.ws / "packages/demo/ui/ok.ts",
         "// never use <select>\n/* createElement('select') */\n"
         "export type Option = { value: string };\n"
         "export type Opts = Array<Option>;\n"
         "export const mk = (d: Document) => d.createElement('imp-select');\n",
     )
     _write(
-        self.ws / "packages/store/ui/tests/ok_cdp.test.ts",
+        self.ws / "packages/demo/ui/tests/ok_cdp.test.ts",
         "export const s = document.createElement('select');\n",
     )
     self._assert_pass(self._run_doctor())
 
     for rel, snippet in (
         (
-            "packages/store/ui/bad.ts",
+            "packages/demo/ui/bad.ts",
             "export const s = doc.createElement('select');\n",
         ),
         (
-            "packages/store/ui/bad.ts",
+            "packages/demo/ui/bad.ts",
             "export const o = doc.createElement('option');\n",
         ),
         (
-            "packages/store/ui/bad.ts",
+            "packages/demo/ui/bad.ts",
             "export const s = el(doc, 'select', 'cls');\n",
         ),
-        ("packages/store/ui/bad.ts", "export const o = new Option('A', 'a');\n"),
+        ("packages/demo/ui/bad.ts", "export const o = new Option('A', 'a');\n"),
         (
             "clients/web/components/bad.ts",
             'export const h = `<select name="x"></select>`;\n',
         ),
         (
-            "packages/store/ui/bad.html",
+            "packages/demo/ui/bad.html",
             "<div><select><option>A</option></select></div>\n",
         ),
     ):
@@ -1204,7 +1205,7 @@ class DoctorGatesTest(unittest.TestCase):
     _write(
         fmap,
         fmap.read_text(encoding="utf-8")
-        + "packages/store/ui/\npackages/workbench/ui/\n",
+        + "packages/demo/ui/\npackages/workbench/ui/\n",
     )
     good_frame = (
         'pub(crate) const HOST_CORE_PREFIX: &str = "ui/core/host/";\n'
@@ -1246,7 +1247,7 @@ class DoctorGatesTest(unittest.TestCase):
         "export const ok = true;\n",
     )
     _write(
-        self.ws / "packages/store/ui/tests/ok_cdp.test.ts",
+        self.ws / "packages/demo/ui/tests/ok_cdp.test.ts",
         "export const ok = true;\n",
     )
     _write(
@@ -1282,17 +1283,17 @@ class DoctorGatesTest(unittest.TestCase):
             "window.IMP_WIDGET",
         ),
         (
-            "packages/store/src/bad.rs",
+            "state/store/src/bad.rs",
             'pub const P: &str = "/widget_frame/foo";\n',
             "/widget_frame",
         ),
         (
-            "packages/store/src/bad.rs",
+            "state/store/src/bad.rs",
             "pub fn handle_widget_frame() {}\n",
             "handle_widget_frame",
         ),
         (
-            "packages/store/ui/bad.ts",
+            "packages/demo/ui/bad.ts",
             "export const w = (window as unknown) && 'window.IMP_WIDGET';\n",
             "window.IMP_WIDGET",
         ),
@@ -1354,7 +1355,7 @@ class DoctorGatesTest(unittest.TestCase):
     _write(
         fmap,
         fmap.read_text(encoding="utf-8")
-        + "packages/store/ui/\npackages/workbench/ui/\n",
+        + "packages/demo/ui/\npackages/workbench/ui/\n",
     )
     _write(
         self.ws / "packages/workbench/ui/tests/ok_cdp.test.ts",
@@ -1362,7 +1363,7 @@ class DoctorGatesTest(unittest.TestCase):
         "export const W = 'swarm.feed';\n",
     )
     _write(
-        self.ws / "packages/store/ui/tests/ok_cdp.test.ts",
+        self.ws / "packages/demo/ui/tests/ok_cdp.test.ts",
         "export const ok = true;\n",
     )
     _write(
@@ -1422,17 +1423,17 @@ class DoctorGatesTest(unittest.TestCase):
         " `workbench.view.${p}` === 'workbench.view.settings';\n",
     )
     _write(
-        self.ws / "packages/store/ui/page.ts",
+        self.ws / "packages/demo/ui/page.ts",
         "export function mount(): void {}\n",
     )
     _write(
-        self.ws / "packages/store/ui/dist/page.js",
-        "// Code generated by tsc from packages/store/ui/page.ts. DO NOT EDIT.\n"
+        self.ws / "packages/demo/ui/dist/page.js",
+        "// Code generated by tsc from packages/demo/ui/page.ts. DO NOT EDIT.\n"
         "// @generated\n"
         "export function mount() {}\n",
     )
     store_ok = (
-        'name = "store"\n'
+        'name = "demo"\n'
         'version = "0.1.0"\n'
         "rpc_version = 1\n"
         '[capabilities]\nallow = ["widgets"]\n'
@@ -1441,7 +1442,7 @@ class DoctorGatesTest(unittest.TestCase):
         'mode = "frame"\nframe_entry = "ui/dist/page.js"\nparams = ["q"]\n'
         'filter_params = ["q"]\nslash = "ledger"\nslash_arg_param = "q"\n'
     )
-    _write(self.ws / "packages/store/plugin.toml", store_ok)
+    _write(self.ws / "packages/demo/plugin.toml", store_ok)
     self._assert_pass(self._run_doctor(extra_args=("--ui-only",)))
 
     cases = (
@@ -1510,28 +1511,28 @@ class DoctorGatesTest(unittest.TestCase):
             "sibling page node `chat`",
         ),
         (
-            "packages/store/plugin.toml",
+            "packages/demo/plugin.toml",
             store_ok
             + '\n[[ui.layouts]]\nid = "x"\nrequires_plugin = "tasks"\n',
             'requires_plugin = "tasks"',
         ),
         (
-            "packages/store/plugin.toml",
+            "packages/demo/plugin.toml",
             store_ok + 'requires_plugin = "tasks"\n',
             'requires_plugin = "tasks"',
         ),
         (
-            "packages/store/plugin.toml",
+            "packages/demo/plugin.toml",
             store_ok.replace('id = "ledger"', 'id = "BadSlug"'),
             "invalid or missing `id`",
         ),
         (
-            "packages/store/plugin.toml",
+            "packages/demo/plugin.toml",
             store_ok.replace('icon = "file"\n', ""),
             "requires valid `icon` slug",
         ),
         (
-            "packages/store/plugin.toml",
+            "packages/demo/plugin.toml",
             store_ok.replace(
                 'mode = "frame"\nframe_entry = "ui/dist/page.js"',
                 'mode = "module"\nwidget = "swarm.feed"',
@@ -1539,7 +1540,7 @@ class DoctorGatesTest(unittest.TestCase):
             "must use owning plugin prefix",
         ),
         (
-            "packages/store/plugin.toml",
+            "packages/demo/plugin.toml",
             store_ok
             + '\n[[ui.pages]]\nid = "ledger"\ntitle = "Dup"\nicon = "file"\n'
             'mode = "frame"\nframe_entry = "ui/dist/page.js"\n',
@@ -1578,12 +1579,12 @@ class DoctorGatesTest(unittest.TestCase):
         self.ws
         / "packages/flywheel/skills/flywheel/references/ui-feature-map.md"
     )
-    _write(fmap, fmap.read_text(encoding="utf-8") + "packages/store/ui/\n")
+    _write(fmap, fmap.read_text(encoding="utf-8") + "packages/demo/ui/\n")
     _write(
-        self.ws / "packages/store/ui/tests/ok_cdp.test.ts",
+        self.ws / "packages/demo/ui/tests/ok_cdp.test.ts",
         "export const ok = true;\n",
     )
-    css = self.ws / "packages/store/ui/store.css"
+    css = self.ws / "packages/demo/ui/store.css"
     # Large selector + declaration block without will-change stays fast (no
     # O(selector * body) regex backtracking) and allows transient/auto rules.
     big_sel = ", ".join(f".tok-{i}" for i in range(400))
@@ -1617,12 +1618,12 @@ class DoctorGatesTest(unittest.TestCase):
         self.ws
         / "packages/flywheel/skills/flywheel/references/ui-feature-map.md"
     )
-    _write(fmap, fmap.read_text(encoding="utf-8") + "packages/store/ui/\n")
+    _write(fmap, fmap.read_text(encoding="utf-8") + "packages/demo/ui/\n")
     _write(
-        self.ws / "packages/store/ui/tests/ok_cdp.test.ts",
+        self.ws / "packages/demo/ui/tests/ok_cdp.test.ts",
         "export const ok = true;\n",
     )
-    css = self.ws / "packages/store/ui/store.css"
+    css = self.ws / "packages/demo/ui/store.css"
     ok_css = (
         ".st-row { min-block-size: var(--imp-control-md); font-size: 11px; }\n"
         ".st-badge { block-size: 22px; }\n"
@@ -1680,12 +1681,12 @@ class DoctorGatesTest(unittest.TestCase):
         self.ws
         / "packages/flywheel/skills/flywheel/references/ui-feature-map.md"
     )
-    _write(fmap, fmap.read_text(encoding="utf-8") + "packages/store/ui/\n")
+    _write(fmap, fmap.read_text(encoding="utf-8") + "packages/demo/ui/\n")
     _write(
-        self.ws / "packages/store/ui/tests/ok_cdp.test.ts",
+        self.ws / "packages/demo/ui/tests/ok_cdp.test.ts",
         "export const ok = true;\n",
     )
-    css = self.ws / "packages/store/ui/store.css"
+    css = self.ws / "packages/demo/ui/store.css"
     ok_css = (
         "@layer widgets {\n"
         "  .st-scroll { overflow-y: auto; overflow-x: hidden;"
@@ -1857,9 +1858,9 @@ class DoctorGatesTest(unittest.TestCase):
     _write(
         fmap,
         fmap.read_text(encoding="utf-8")
-        + "packages/store/ui/\npackages/swarm/ui/\npackages/workbench/ui/\n",
+        + "packages/demo/ui/\npackages/swarm/ui/\npackages/workbench/ui/\n",
     )
-    for plug in ("store", "swarm", "workbench"):
+    for plug in ("demo", "swarm", "workbench"):
       _write(
           self.ws / f"packages/{plug}/ui/tests/ok_cdp.test.ts",
           "export const s = document.createElement('select');\n"
@@ -1886,13 +1887,13 @@ class DoctorGatesTest(unittest.TestCase):
         ".imp-dialog { position: fixed; inset: 0; }\n",
     )
     _write(
-        self.ws / "packages/store/ui/dist/ignored.js",
-        "// Code generated by tsc from packages/store/ui/ok.ts. DO NOT EDIT.\n"
+        self.ws / "packages/demo/ui/dist/ignored.js",
+        "// Code generated by tsc from packages/demo/ui/ok.ts. DO NOT EDIT.\n"
         "// @generated\n"
         "export const ok = () => window.confirm('ignored dist');\n",
     )
     _write(
-        self.ws / "packages/store/ui/dist/ignored.css",
+        self.ws / "packages/demo/ui/dist/ignored.css",
         ".ignored-dist { position: fixed; inset: 0; }\n",
     )
     ok_ts = (
@@ -1932,8 +1933,8 @@ class DoctorGatesTest(unittest.TestCase):
         "@keyframes st-pulse { from { opacity: 0.5; } to { opacity: 1; } }\n"
         ".st-dot { animation: st-pulse 1.4s ease-in-out infinite; }\n"
     )
-    ts_path = self.ws / "packages/store/ui/ok.ts"
-    css_path = self.ws / "packages/store/ui/store.css"
+    ts_path = self.ws / "packages/demo/ui/ok.ts"
+    css_path = self.ws / "packages/demo/ui/store.css"
     _write(ts_path, ok_ts)
     _write(css_path, ok_css)
     for args in (
@@ -2037,7 +2038,7 @@ class DoctorGatesTest(unittest.TestCase):
             "> 250ms",
         ),
     )
-    bad_ts = self.ws / "packages/store/ui/drift.ts"
+    bad_ts = self.ws / "packages/demo/ui/drift.ts"
     for snippet, needle in ts_bad_cases:
       with self.subTest(ts_needle=needle, snippet=snippet.splitlines()[0]):
         _write(bad_ts, snippet)
@@ -2225,11 +2226,11 @@ class DoctorGatesTest(unittest.TestCase):
     _write(
         fmap,
         fmap.read_text(encoding="utf-8")
-        + "packages/store/ui/\npackages/swarm/ui/\n",
+        + "packages/demo/ui/\npackages/swarm/ui/\n",
     )
     # Tests, dist, and clients/web/components internals are ignored.
     _write(
-        self.ws / "packages/store/ui/tests/ok_cdp.test.ts",
+        self.ws / "packages/demo/ui/tests/ok_cdp.test.ts",
         "export function t(d: Document, a: HTMLElement): void {\n"
         "  const m = d.createElement('imp-menu');\n"
         "  (m as unknown as { show(x: HTMLElement): void }).show(a);\n"
@@ -2241,8 +2242,8 @@ class DoctorGatesTest(unittest.TestCase):
         "export const ok = true;\n",
     )
     _write(
-        self.ws / "packages/store/ui/dist/ignored.js",
-        "// Code generated by tsc from packages/store/ui/ok.ts. DO NOT EDIT.\n"
+        self.ws / "packages/demo/ui/dist/ignored.js",
+        "// Code generated by tsc from packages/demo/ui/ok.ts. DO NOT EDIT.\n"
         "// @generated\n"
         "export const f = (d, a) => { const m = d.createElement('imp-menu');"
         " m.show(a); };\n",
@@ -2287,7 +2288,7 @@ class DoctorGatesTest(unittest.TestCase):
         "  btn.setAttribute('aria-expanded', 'false');\n"
         "}\n"
     )
-    ts_path = self.ws / "packages/store/ui/ok.ts"
+    ts_path = self.ws / "packages/demo/ui/ok.ts"
     _write(ts_path, ok_ts)
     for args in (
         ("--ui-only", "--skip-build-fe"),
@@ -2418,9 +2419,9 @@ class DoctorGatesTest(unittest.TestCase):
     _write(
         fmap,
         fmap.read_text(encoding="utf-8")
-        + "packages/store/ui/\npackages/swarm/ui/\npackages/flywheel/ui/\npackages/tasks/ui/\n",
+        + "packages/demo/ui/\npackages/swarm/ui/\npackages/flywheel/ui/\npackages/tasks/ui/\n",
     )
-    for plug in ("store", "swarm", "flywheel", "tasks"):
+    for plug in ("demo", "swarm", "flywheel", "tasks"):
       _write(
           self.ws / f"packages/{plug}/ui/tests/ok_cdp.test.ts",
           "export const ok = true;\n",
@@ -2517,8 +2518,8 @@ class DoctorGatesTest(unittest.TestCase):
     tasks_p = self.ws / "packages/tasks/ui/index.ts"
     fw_css = self.ws / "packages/flywheel/ui/flywheel.css"
     tasks_css = self.ws / "packages/tasks/ui/tasks.css"
-    other_css = self.ws / "packages/store/ui/store.css"
-    other_ts = self.ws / "packages/store/ui/other.ts"
+    other_css = self.ws / "packages/demo/ui/store.css"
+    other_ts = self.ws / "packages/demo/ui/other.ts"
     _write(brief_p, ok_brief)
     _write(detail_p, ok_detail)
     _write(fw_p, ok_fw)
@@ -2684,11 +2685,11 @@ class DoctorGatesTest(unittest.TestCase):
     _write(
         self.ws / "ARCHITECTURE.md",
         orig_arch.replace(
-            "-   `packages/store/` (`impromptu_store`): Store.\n", ""
+            "-   `state/store/` (`impromptu_store`): Store.\n", ""
         ),
     )
     self._assert_fail(
-        self._run_doctor(), "missing workspace crate `packages/store/`"
+        self._run_doctor(), "missing workspace crate `state/store/`"
     )
     _write(self.ws / "ARCHITECTURE.md", orig_arch)
 
@@ -2699,45 +2700,70 @@ class DoctorGatesTest(unittest.TestCase):
     )
     self._assert_fail(self._run_doctor(), "stale plugin crate `packages/ghost/`")
     _write(
+        self.ws / "packages/demo/Cargo.toml",
+        '[package]\nname = "impromptu_demo"\nversion = "0.1.0"\n'
+        'edition = "2021"\n\n[lints]\nworkspace = true\n',
+    )
+    _write(self.ws / "packages/demo/src/lib.rs", "pub fn demo() {}\n")
+    _write(
+        self.ws / "packages/demo/tests/d_test.rs",
+        "#[test]\nfn demo_ok() {}\n",
+    )
+    _write(self.ws / "packages/demo/README.md", "# demo\n")
+    _write(
         self.ws / "packages/README.md",
-        orig_prm.replace(
-            "-   **`store`** (`packages/store/`): Fixture store plugin.\n",
-            "Mentions packages/store/ in prose only.\n",
-        ),
+        orig_prm + "Mentions packages/demo/ in prose only.\n",
     )
     self._assert_fail(
-        self._run_doctor(), "missing plugin crate `packages/store/`"
+        self._run_doctor(), "missing plugin crate `packages/demo/`"
     )
+    shutil.rmtree(self.ws / "packages/demo")
+    ratchet_p = self.ws / "tools/verify/arch_ratchet.toml"
+    _write(ratchet_p, "[ratchet]\n")
+    for old_name, new_rel in (
+        ("store", "state/store"),
+        ("store_http", "state/http"),
+        ("postgres_store", "state/postgres"),
+    ):
+      old_dir = self.ws / f"packages/{old_name}"
+      old_dir.mkdir(parents=True)
+      self._assert_fail(
+          self._run_doctor(),
+          f"retired packages/{old_name}/ directory exists; relocate into"
+          f" {new_rel}/",
+      )
+      old_dir.rmdir()
+    ratchet_p.unlink()
     _write(self.ws / "packages/README.md", orig_prm + "\nUses 4 primitives.\n")
     self._assert_fail(self._run_doctor(), "stale kernel claim")
     _write(self.ws / "packages/README.md", orig_prm)
 
     _write(
-        self.ws / "packages/store/src/lib.rs",
+        self.ws / "state/store/src/lib.rs",
         "// See host/src/plugin/manifest\npub fn store_ok() {}\n",
     )
     self._assert_fail(
         self._run_doctor(), "dead reference to deleted `host/src/`"
     )
     _write(
-        self.ws / "packages/store/src/lib.rs",
+        self.ws / "state/store/src/lib.rs",
         "// See todo/OLD.md\npub fn store_ok() {}\n",
     )
     self._assert_fail(
         self._run_doctor(), "reference to retired path `todo/OLD.md`"
     )
     _write(
-        self.ws / "packages/store/src/lib.rs",
+        self.ws / "state/store/src/lib.rs",
         "// See specs/nope.md\npub fn store_ok() {}\n",
     )
     self._assert_fail(
         self._run_doctor(), "broken spec reference `specs/nope.md`"
     )
-    _write(self.ws / "packages/store/src/lib.rs", "pub fn store_ok() {}\n")
+    _write(self.ws / "state/store/src/lib.rs", "pub fn store_ok() {}\n")
 
     _write(
         self.ws / "README.md",
-        "# Fixture\nSee `packages/store/src/missing.rs`.\n",
+        "# Fixture\nSee `state/store/src/missing.rs`.\n",
     )
     self._assert_fail(self._run_doctor(), "does not exist on disk")
     _write(self.ws / "README.md", "# Fixture\nSee [bad](missing.md).\n")
@@ -3082,7 +3108,7 @@ class DoctorGatesTest(unittest.TestCase):
             "import { ok } from '../../clients/mobile/src/ok';\nexport { ok };\n",
         ),
         (
-            "packages/store/ui/leak.ts",
+            "packages/demo/ui/leak.ts",
             "import { ok } from '../../../clients/mobile/src/ok';\nexport { ok };\n",
         ),
         (
@@ -3155,7 +3181,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         ("imp/src/leak.rs", "use impromptu_push_relay::OK;\n"),
         (
-            "packages/store/src/leak.rs",
+            "state/store/src/leak.rs",
             "pub fn f() -> bool { impromptu_push_relay::OK }\n",
         ),
         (
@@ -3197,7 +3223,7 @@ class DoctorGatesTest(unittest.TestCase):
       self._assert_fail(self._run_doctor(), "[push-relay-boundary]")
     _write(root_cargo, orig_root)
 
-    store_cargo = self.ws / "packages/store/Cargo.toml"
+    store_cargo = self.ws / "state/store/Cargo.toml"
     orig_store = store_cargo.read_text(encoding="utf-8")
     _write(
         store_cargo,
@@ -3261,7 +3287,7 @@ class DoctorGatesTest(unittest.TestCase):
     # Subtraction is always rewarded: 0 hooks or a strict subset of approved
     # hooks (e.g. after removing goal_sync / channel_policy) passes cleanly.
     _write(
-        self.ws / "packages/store/src/policy.rs",
+        self.ws / "state/store/src/policy.rs",
         (
             '// Func::on("comment", ["store.commit.before"], h)\n'
             "pub fn reg(ctx: &mut Context) {\n"
@@ -3280,7 +3306,7 @@ class DoctorGatesTest(unittest.TestCase):
 
     # Adding a second before-commit hook even in an approved file fails.
     _write(
-        self.ws / "packages/store/src/policy.rs",
+        self.ws / "state/store/src/policy.rs",
         (
             "pub fn reg(ctx: &mut Context) {\n"
             '    ctx.func(Func::on("protected_writes", '
@@ -3292,20 +3318,27 @@ class DoctorGatesTest(unittest.TestCase):
     self._assert_fail(self._run_doctor(), "[commit-before-ratchet]")
     pg = _load_path_guards_module(self.vdir / "_path_guards.py")
     cb_findings, cb_count = pg.scan_commit_before_hooks_with_stats(
-        self.ws, [self.ws / "packages"]
+        self.ws, [self.ws / "state", self.ws / "packages"]
     )
     self.assertEqual(cb_count, 2)
     self.assertEqual(
-        cb_findings, pg.scan_commit_before_hooks(self.ws, [self.ws / "packages"])
+        cb_findings,
+        pg.scan_commit_before_hooks(
+            self.ws, [self.ws / "state", self.ws / "packages"]
+        ),
     )
     self.assertEqual(
         cb_count,
-        len(pg.collect_commit_before_hooks(self.ws, [self.ws / "packages"])[0]),
+        len(
+            pg.collect_commit_before_hooks(
+                self.ws, [self.ws / "state", self.ws / "packages"]
+            )[0]
+        ),
     )
 
     # Adding a subprocess inside a before-commit gate module fails (Axiom 2).
     _write(
-        self.ws / "packages/store/src/policy.rs",
+        self.ws / "state/store/src/policy.rs",
         (
             "pub fn reg(ctx: &mut Context) {\n"
             '    ctx.func(Func::on("protected_writes", '
@@ -3315,7 +3348,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     self._assert_fail(self._run_doctor(), "[commit-before-ratchet]")
-    (self.ws / "packages/store/src/policy.rs").unlink()
+    (self.ws / "state/store/src/policy.rs").unlink()
 
     # Unapproved new before-commit hook (direct, const alias, wildcard) fails.
     for body in (
@@ -3342,7 +3375,7 @@ class DoctorGatesTest(unittest.TestCase):
             "}\n"
         ),
     ):
-      p = self.ws / "packages/store/src/rogue_gate.rs"
+      p = self.ws / "state/store/src/rogue_gate.rs"
       _write(p, body)
       self._assert_fail(self._run_doctor(), "[commit-before-ratchet]")
       p.unlink()
@@ -3350,7 +3383,7 @@ class DoctorGatesTest(unittest.TestCase):
     # Observe-only wildcard callback in plugin.toml is allowed, while a new
     # blocking `store.commit.before` callback or group is rejected.
     _write(
-        self.ws / "packages/store/plugin.toml",
+        self.ws / "state/store/plugin.toml",
         (
             'name = "store"\nversion = "0.1.0"\nrpc_version = 1\n'
             '[[callbacks]]\npattern = "*"\nmode = "observe"\n'
@@ -3360,7 +3393,7 @@ class DoctorGatesTest(unittest.TestCase):
     self._assert_pass(self._run_doctor())
 
     _write(
-        self.ws / "packages/store/plugin.toml",
+        self.ws / "state/store/plugin.toml",
         (
             'name = "store"\nversion = "0.1.0"\nrpc_version = 1\n'
             '[[callbacks]]\npattern = "store.commit.before"\n'
@@ -3368,15 +3401,15 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     self._assert_fail(self._run_doctor(), "[commit-before-ratchet]")
-    (self.ws / "packages/store/plugin.toml").unlink()
+    (self.ws / "state/store/plugin.toml").unlink()
 
   def test_coordination_axiom_typed_edge_writes_vs_read_compat(self) -> None:
     # Read-compat constants, match arms, DeleteEdge cleanups, message body
     # `"reply_to"` fields, canonical `"replies_to"` writes, and #[cfg(test)]
     # fixtures all pass with zero false positives.
-    orig_store_lib = (self.ws / "packages/store/src/lib.rs").read_text()
+    orig_store_lib = (self.ws / "state/store/src/lib.rs").read_text()
     _write(
-        self.ws / "packages/store/src/lib.rs",
+        self.ws / "state/store/src/lib.rs",
         (
             'const LEGACY_READ_REPLY_TO: &str = "reply_to";\n'
             "const REPLY_READ_KINDS: &[&str] = "
@@ -3419,7 +3452,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     self._assert_pass(self._run_doctor())
-    _write(self.ws / "packages/store/src/lib.rs", orig_store_lib)
+    _write(self.ws / "state/store/src/lib.rs", orig_store_lib)
     (self.ws / "clients/web/core/edges_ok.ts").unlink()
 
     # Production untyped (`None` / `""`) and retired `"reply_to"` edge writes
@@ -3468,7 +3501,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     for rel, restore in (
-        ("packages/store/src/lib.rs", orig_store_lib),
+        ("state/store/src/lib.rs", orig_store_lib),
         ("clients/web/src/bad_edge.rs", None),
     ):
       p = self.ws / rel
@@ -3535,7 +3568,7 @@ class DoctorGatesTest(unittest.TestCase):
         " readonly kind: CanonicalWriteEdgeKind } };\nexport type CommitOp = {"
         " readonly DeleteNode: { readonly id: string } } | PutEdgeOp;\n"
     )
-    rs_schema_p = self.ws / "packages/store/src/lib.rs"
+    rs_schema_p = self.ws / "state/store/src/lib.rs"
     rs_schema_orig = orig_store_lib + (
         "\nimpl TypedEdge for RepliesToEdge { const KIND: &'static str ="
         ' "replies_to"; }\nimpl TypedEdge for AboutEdge { const KIND: &\'static'
@@ -3847,11 +3880,11 @@ class DoctorGatesTest(unittest.TestCase):
     # Cross-file exported const alias hard-fails doctor.sh even with
     # STRICT_ARCH=0, and --ui-only scans clients/mobile/ production TS.
     _write(
-        self.ws / "packages/store/src/legacy_const.rs",
+        self.ws / "state/store/src/legacy_const.rs",
         'pub(crate) const OLD_REPLY: &str = "reply_to";\n',
     )
     _write(
-        self.ws / "packages/store/src/legacy_writer.rs",
+        self.ws / "state/store/src/legacy_writer.rs",
         (
             "use crate::legacy_const::OLD_REPLY as R;\n"
             "fn w() { CommitOp::PutEdge { actor, src, dst, "
@@ -3862,8 +3895,8 @@ class DoctorGatesTest(unittest.TestCase):
         self._run_doctor(extra_env={"STRICT_ARCH": "0"}),
         "[typed-edge-writes]",
     )
-    (self.ws / "packages/store/src/legacy_writer.rs").unlink()
-    (self.ws / "packages/store/src/legacy_const.rs").unlink()
+    (self.ws / "state/store/src/legacy_writer.rs").unlink()
+    (self.ws / "state/store/src/legacy_const.rs").unlink()
 
     _write(
         self.ws / "clients/mobile/src/bad_edge.ts",
@@ -4396,7 +4429,7 @@ class DoctorGatesTest(unittest.TestCase):
 
     # Rust crate DAG: renamed alias in [target.*.dependencies] & downstream.
     (self.ws / "acme/plugins").mkdir(parents=True, exist_ok=True)
-    store_cargo = self.ws / "packages/store/Cargo.toml"
+    store_cargo = self.ws / "state/store/Cargo.toml"
     orig_store = store_cargo.read_text(encoding="utf-8")
     _write(
         store_cargo,
@@ -4844,7 +4877,7 @@ class DoctorGatesTest(unittest.TestCase):
     )
     bad_gallery.unlink()
     bad_frame.unlink()
-    bad_plugin_frame = self.ws / "packages/store/ui/frames/bad.ts"
+    bad_plugin_frame = self.ws / "packages/demo/ui/frames/bad.ts"
     _write(bad_plugin_frame, "import 'clients/web/shell/webmcp_server.js';\n")
     self._assert_fail(
         self._run_doctor(
@@ -4852,7 +4885,7 @@ class DoctorGatesTest(unittest.TestCase):
                 "--changed-only",
                 "--skip-build-fe",
                 "--files",
-                "packages/store/ui/frames/bad.ts",
+                "packages/demo/ui/frames/bad.ts",
             )
         ),
         (
@@ -4860,7 +4893,7 @@ class DoctorGatesTest(unittest.TestCase):
             " `clients/web/shell/webmcp_server.js`"
         ),
     )
-    shutil.rmtree(self.ws / "packages/store/ui")
+    shutil.rmtree(self.ws / "packages/demo/ui")
     self._assert_pass(
         self._run_doctor(
             extra_args=(
@@ -5194,11 +5227,11 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "packages/store/src/backend.rs",
+        ws / "state/store/src/backend.rs",
         "pub use impromptu_core::state::StoreBackend;\n",
     )
     _write(
-        ws / "packages/store/src/conformance.rs",
+        ws / "state/store/src/conformance.rs",
         (
             "#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n"
             "pub struct BackendCapabilities {\n"
@@ -5212,7 +5245,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "packages/store/src/memory.rs",
+        ws / "state/store/src/memory.rs",
         (
             "pub struct MemoryBackend;\n"
             "impl MemoryBackend { pub fn new() -> Self { Self } }\n"
@@ -5228,7 +5261,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "packages/store/src/sqlite.rs",
+        ws / "state/store/src/sqlite.rs",
         (
             "pub struct SqliteBackend;\n"
             "impl StoreBackend for SqliteBackend {\n"
@@ -5238,7 +5271,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "packages/store/src/store.rs",
+        ws / "state/store/src/store.rs",
         (
             "pub struct NoopBackend;\n"
             "impl StoreBackend for NoopBackend {\n"
@@ -5247,7 +5280,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "packages/store/src/rpc.rs",
+        ws / "state/store/src/rpc.rs",
         (
             'pub const METHOD_STORE_READ: &str = "store/read";\n'
             'pub const METHOD_STORE_TABLE_GET: &str = "store/table_get";\n'
@@ -5260,7 +5293,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "packages/store/src/rpc_server.rs",
+        ws / "state/store/src/rpc_server.rs",
         (
             "pub fn register() {\n"
             "    reg.register_rpc(METHOD_STORE_READ, || {\n"
@@ -5270,7 +5303,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "packages/store/src/rpc_backend.rs",
+        ws / "state/store/src/rpc_backend.rs",
         (
             "use crate::rpc::METHOD_STORE_READ;\n"
             "pub struct RpcStoreBackend;\n"
@@ -5281,7 +5314,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "packages/store/src/rpc_server/auth.rs",
+        ws / "state/store/src/rpc_server/auth.rs",
         (
             "pub const STORE_METHOD_AUTH_TIERS: &[(&str, StoreMethodAuthTier)]"
             " = &[\n"
@@ -5296,7 +5329,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "packages/store/src/tools.rs",
+        ws / "state/store/src/tools.rs",
         (
             "fn store_tool_description(name: &'static str) -> &'static str {\n"
             "    match name {\n"
@@ -5323,7 +5356,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "packages/store/plugin.toml",
+        ws / "state/store/plugin.toml",
         (
             'name = "store"\nversion = "0.1.0"\nrpc_version = 1\n'
             'cmd = ["impromptu-store"]\nhandshake = true\n'
@@ -5346,31 +5379,36 @@ class DoctorGatesTest(unittest.TestCase):
         "}\n"
     )
     _write(
-        ws / "packages/store/tests/conformance_test.rs",
+        ws / "state/store/tests/conformance_test.rs",
         conf_test.replace("fn ok()", "fn store_conf_ok()"),
     )
     _write(
-        ws / "packages/postgres_store/Cargo.toml",
+        ws / "state/postgres/Cargo.toml",
         (
             '[package]\nname = "impromptu_postgres_store"\nversion = "0.1.0"\n'
             'edition = "2021"\n\n[lints]\nworkspace = true\n'
         ),
     )
-    _write(ws / "packages/postgres_store/README.md", "# postgres_store\n")
+    _write(ws / "state/postgres/README.md", "# postgres_store\n")
+    sreadme = ws / "state/README.md"
+    _write(
+        sreadme,
+        sreadme.read_text(encoding="utf-8") + "- `state/postgres/`\n",
+    )
     preadme = ws / "packages/README.md"
     _write(
         preadme,
         preadme.read_text(encoding="utf-8")
-        + "-   **`postgres_store`** (`packages/postgres_store/`): Fixture PG.\n",
+        + "-   **`postgres_store`** (`state/postgres/`): Fixture PG.\n",
     )
     arch = ws / "ARCHITECTURE.md"
     _write(
         arch,
         arch.read_text(encoding="utf-8")
-        + "-   `packages/postgres_store/` (`impromptu_postgres_store`): PG.\n",
+        + "-   `state/postgres/` (`impromptu_postgres_store`): PG.\n",
     )
     _write(
-        ws / "packages/postgres_store/plugin.toml",
+        ws / "state/postgres/plugin.toml",
         (
             'name = "postgres_store"\nversion = "0.1.0"\nrpc_version = 1\n'
             'cmd = ["impromptu-postgres-store"]\nhandshake = true\n'
@@ -5378,7 +5416,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "packages/postgres_store/src/backend.rs",
+        ws / "state/postgres/src/backend.rs",
         (
             "pub struct PostgresBackend;\n"
             "impl StoreBackend for PostgresBackend {\n"
@@ -5387,11 +5425,11 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "packages/postgres_store/tests/conformance_test.rs",
+        ws / "state/postgres/tests/conformance_test.rs",
         conf_test.replace("fn ok()", "fn pg_conf_ok()"),
     )
     _write(
-        ws / "packages/store/verifiers/contract_matrix.toml",
+        ws / "state/store/verifiers/contract_matrix.toml",
         (
             "schema_version = 1\n\n"
             "[rpc_methods]\n"
@@ -5401,31 +5439,31 @@ class DoctorGatesTest(unittest.TestCase):
             ' surface = "host_bridge", auth = "host_bridge",'
             ' api = "plugin_bridge::exec_store_table_rpc" }\n\n'
             "[backends.MemoryBackend]\n"
-            'file = "packages/store/src/memory.rs"\nrole = "reference"\n'
+            'file = "state/store/src/memory.rs"\nrole = "reference"\n'
             "[backends.MemoryBackend.defaults]\n"
             "[backends.MemoryBackend.pub_fns]\n"
             'new = { category = "constructor",'
             ' reason = "Constructs empty in-memory reference backend." }\n\n'
             "[backends.SqliteBackend]\n"
-            'file = "packages/store/src/sqlite.rs"\nrole = "reference"\n'
+            'file = "state/store/src/sqlite.rs"\nrole = "reference"\n'
             "[backends.SqliteBackend.defaults]\n"
             "[backends.SqliteBackend.pub_fns]\n\n"
             "[backends.RpcStoreBackend]\n"
-            'file = "packages/store/src/rpc_backend.rs"\nrole = "proxy"\n'
+            'file = "state/store/src/rpc_backend.rs"\nrole = "proxy"\n'
             "[backends.RpcStoreBackend.defaults]\n"
             "[backends.RpcStoreBackend.pub_fns]\n\n"
             "[backends.SessionScopedBackend]\n"
-            'file = "packages/store/src/rpc_server/auth.rs"\nrole = "wrapper"\n'
+            'file = "state/store/src/rpc_server/auth.rs"\nrole = "wrapper"\n'
             "[backends.SessionScopedBackend.defaults]\n"
             "[backends.SessionScopedBackend.pub_fns]\n\n"
             "[backends.NoopBackend]\n"
-            'file = "packages/store/src/store.rs"\nrole = "sink"\n'
+            'file = "state/store/src/store.rs"\nrole = "sink"\n'
             "[backends.NoopBackend.defaults]\n"
             'open_sibling = { kind = "na",'
             ' reason = "Stateless sink has no sibling stores." }\n'
             "[backends.NoopBackend.pub_fns]\n\n"
             "[backends.PostgresBackend]\n"
-            'file = "packages/postgres_store/src/backend.rs"\nrole = "primary"\n'
+            'file = "state/postgres/src/backend.rs"\nrole = "primary"\n'
             "[backends.PostgresBackend.defaults]\n"
             'open_sibling = { kind = "na",'
             ' reason = "Single-namespace SQL store returns Ok(None)." }\n'
@@ -5433,7 +5471,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "packages/store/skills/store/SKILL.md",
+        ws / "state/store/skills/store/SKILL.md",
         (
             "---\nname: store\ndescription: Fixture store skill.\n"
             "tags: [store, sqlite, postgres]\n---\n\n"
@@ -5445,23 +5483,23 @@ class DoctorGatesTest(unittest.TestCase):
             "StoreRouter::tool_decls\n"
             "`MemoryBackend` `SqliteBackend` `RpcStoreBackend`\n"
             "`SessionScopedBackend` `NoopBackend` `PostgresBackend`\n"
-            "`packages/store/verifiers/contract_matrix.toml`\n"
-            "`packages/store/src/conformance.rs`\n"
-            "`packages/store/src/backend.rs` `packages/store/src/rpc.rs`\n"
-            "`packages/store/src/rpc_server.rs`\n"
-            "`packages/store/src/rpc_backend.rs`\n"
-            "`packages/store/src/rpc_server/auth.rs`\n"
-            "`packages/store/src/tools.rs` `packages/store/plugin.toml`\n"
+            "`state/store/verifiers/contract_matrix.toml`\n"
+            "`state/store/src/conformance.rs`\n"
+            "`state/store/src/backend.rs` `state/store/src/rpc.rs`\n"
+            "`state/store/src/rpc_server.rs`\n"
+            "`state/store/src/rpc_backend.rs`\n"
+            "`state/store/src/rpc_server/auth.rs`\n"
+            "`state/store/src/tools.rs` `state/store/plugin.toml`\n"
             "`specs/store.md`\n"
         ),
     )
     _write(
-        ws / "packages/store/skills/store/references/contract-surface.md",
+        ws / "state/store/skills/store/references/contract-surface.md",
         (
             "# Surface\n\n"
-            "`packages/store/src/memory.rs` `packages/store/src/sqlite.rs`\n"
-            "`packages/store/src/store.rs`\n"
-            "`packages/postgres_store/src/backend.rs`\n"
+            "`state/store/src/memory.rs` `state/store/src/sqlite.rs`\n"
+            "`state/store/src/store.rs`\n"
+            "`state/postgres/src/backend.rs`\n"
             "`read` `open_sibling`\n"
             "`METHOD_STORE_READ` `METHOD_STORE_TABLE_GET`\n"
         ),
@@ -5503,7 +5541,7 @@ class DoctorGatesTest(unittest.TestCase):
                 ),
             ),
             (
-                "packages/store/verifiers/contract_matrix.toml",
+                "state/store/verifiers/contract_matrix.toml",
                 lambda s: s.replace(
                     "Stateless sink has no sibling stores.", "short"
                 ).replace(
@@ -5514,14 +5552,14 @@ class DoctorGatesTest(unittest.TestCase):
                 ),
             ),
             (
-                "packages/postgres_store/src/backend.rs",
+                "state/postgres/src/backend.rs",
                 lambda s: s
                 + "impl PostgresBackend { pub fn sneaky_scan(&self) {} }\n"
                 + "pub struct Rogue;\n"
                 + "impl StoreBackend for Rogue { fn read(&self) {} }\n",
             ),
             (
-                "packages/store/src/conformance.rs",
+                "state/store/src/conformance.rs",
                 lambda s: s.replace(
                     "#[derive(Debug, Clone, Copy, PartialEq, Eq)]",
                     "#[derive(\n    Debug,\n    Default,\n)]\n"
@@ -5567,10 +5605,10 @@ class DoctorGatesTest(unittest.TestCase):
       _expect_batch(
           [
               (
-                  "packages/store/verifiers/contract_matrix.toml",
+                  "state/store/verifiers/contract_matrix.toml",
                   lambda s: s.replace(
                       "[backends.SqliteBackend]\n"
-                      'file = "packages/store/src/sqlite.rs"\n'
+                      'file = "state/store/src/sqlite.rs"\n'
                       'role = "reference"\n'
                       "[backends.SqliteBackend.defaults]\n"
                       "[backends.SqliteBackend.pub_fns]\n\n",
@@ -5578,7 +5616,7 @@ class DoctorGatesTest(unittest.TestCase):
                   ),
               ),
               (
-                  "packages/store/src/rpc.rs",
+                  "state/store/src/rpc.rs",
                   lambda s: (
                       'pub const METHOD_STORE_PING: &str = "store/ping";\n'
                       + s.replace(
@@ -5588,15 +5626,15 @@ class DoctorGatesTest(unittest.TestCase):
                   ),
               ),
               (
-                  "packages/store/src/rpc_server/auth.rs",
+                  "state/store/src/rpc_server/auth.rs",
                   lambda s: s.replace("ScopedRead", "AdminOnly"),
               ),
               (
-                  "packages/store/src/rpc_backend.rs",
+                  "state/store/src/rpc_backend.rs",
                   lambda s: s.replace("call(METHOD_STORE_READ);", ""),
               ),
               (
-                  "packages/store/src/tools.rs",
+                  "state/store/src/tools.rs",
                   lambda s: s.replace(
                       'store_tool_routed(ctx, &self, "node_get");',
                       'store_tool_routed(ctx, &self, "node_get");\n'
@@ -5604,22 +5642,22 @@ class DoctorGatesTest(unittest.TestCase):
                   ).replace("DoorClass::Read", "DoorClass::TwoWay"),
               ),
               (
-                  "packages/store/plugin.toml",
+                  "state/store/plugin.toml",
                   lambda s: s.replace(
                       'allow = ["tools", "skills"]', 'allow = ["tools"]'
                   ).replace('tools = ["node_get"]', "tools = []"),
               ),
               (
-                  "packages/postgres_store/tests/conformance_test.rs",
+                  "state/postgres/tests/conformance_test.rs",
                   lambda _: "#[test]\nfn smoke_only() {}\n",
               ),
               (
-                  "packages/store/skills/store/SKILL.md",
+                  "state/store/skills/store/SKILL.md",
                   lambda s: s.replace(
                       "`PostgresBackend`", "`METHOD_STORE_GONE`"
                   )
                   + ("x" * 81)
-                  + "\n`packages/store/src/does_not_exist.rs`\n",
+                  + "\n`state/store/src/does_not_exist.rs`\n",
               ),
           ],
           (
@@ -5648,7 +5686,7 @@ class DoctorGatesTest(unittest.TestCase):
               "tool `node_get` door `two_way` != plugin.toml `read`",
               "`[capabilities].allow` must include `skills`",
               "`store_client.tools` drifts from `[[tools]]`",
-              "packages/postgres_store/plugin.toml: `[contracts] store = 1`",
+              "state/postgres/plugin.toml: `[contracts] store = 1`",
               "packages/custom_store/plugin.toml: `[contracts] store = 1`",
               "packages/custom_store` has no registered backend",
               "missing registered backend `PostgresBackend`",
@@ -5685,25 +5723,25 @@ class DoctorGatesTest(unittest.TestCase):
             + "impl StoreBackend for UiSubTestsBackend { fn read(&self) {} }\n",
         ),
         (
-            "packages/postgres_store/src/backend_test.rs",
+            "state/postgres/src/backend_test.rs",
             "pub struct PgTestBackend;\n"
             + "impl StoreBackend for PgTestBackend { fn read(&self) {} }\n"
             + "impl PostgresBackend { pub fn pg_test_fn(&self) {} }\n",
         ),
         (
-            "packages/postgres_store/src/backend_tests.rs",
+            "state/postgres/src/backend_tests.rs",
             "pub struct PgTestsBackend;\n"
             + "impl StoreBackend for PgTestsBackend { fn read(&self) {} }\n"
             + "impl PostgresBackend { pub fn pg_tests_fn(&self) {} }\n",
         ),
         (
-            "packages/postgres_store/src/tests.rs",
+            "state/postgres/src/tests.rs",
             "pub struct PgModTestsBackend;\n"
             + "impl StoreBackend for PgModTestsBackend { fn read(&self) {} }\n"
             + "impl PostgresBackend { pub fn pg_mod_tests_fn(&self) {} }\n",
         ),
         (
-            "packages/postgres_store/src/tests/sub.rs",
+            "state/postgres/src/tests/sub.rs",
             "pub struct PgSubTestsBackend;\n"
             + "impl StoreBackend for PgSubTestsBackend { fn read(&self) {} }\n"
             + "impl PostgresBackend { pub fn pg_sub_tests_fn(&self) {} }\n",
@@ -5721,7 +5759,7 @@ class DoctorGatesTest(unittest.TestCase):
             + "impl StoreBackend for ProdHelperBackend { fn read(&self) {} }\n",
         ),
         (
-            "packages/postgres_store/src/backend_test_helper.rs",
+            "state/postgres/src/backend_test_helper.rs",
             "impl PostgresBackend { pub fn helper_pub_fn(&self) {} }\n",
         ),
     )
@@ -5752,7 +5790,7 @@ class DoctorGatesTest(unittest.TestCase):
       # `--changed-only` triggers on touched non-test `.rs` files containing
       # `StoreBackend` under `{packages/*,clients/web,imp,tools/eval}/src/`, stays skipped on
       # unrelated/test diffs, and handles deleted paths safely.
-      sqlite_path = self.ws / "packages/store/src/sqlite.rs"
+      sqlite_path = self.ws / "state/store/src/sqlite.rs"
       orig_sqlite = sqlite_path.read_text(encoding="utf-8")
       _write(
           sqlite_path,
@@ -5808,8 +5846,8 @@ class DoctorGatesTest(unittest.TestCase):
 
     # Hard-fails even under STRICT_ARCH=0 (AUDIT mode).
     _write(
-        self.ws / "packages/store/src/sqlite.rs",
-        (self.ws / "packages/store/src/sqlite.rs").read_text(encoding="utf-8")
+        self.ws / "state/store/src/sqlite.rs",
+        (self.ws / "state/store/src/sqlite.rs").read_text(encoding="utf-8")
         + "impl SqliteBackend { pub fn bypass_api(&self) {} }\n",
     )
     env = dict(os.environ)
@@ -6041,7 +6079,7 @@ class DoctorGatesTest(unittest.TestCase):
         'pub const URL: &str = "https://example.com/docs/v1";\n'
     )
     self.assertEqual(
-        pg.scan_comment_hygiene("packages/store/src/ok.rs", clean_rs), []
+        pg.scan_comment_hygiene("state/store/src/ok.rs", clean_rs), []
     )
 
     clean_ts = (
@@ -6079,28 +6117,28 @@ class DoctorGatesTest(unittest.TestCase):
     # Negative cases: bare/untracked markers, trailing // outside strings,
     # dead paths, volatile §X.Y, and downstream-only b/<id> in OSS mode.
     for label, rel, snippet, needle in (
-        ("bare_todo", "packages/store/src/a.rs", "// TODO: clean up\n", "TODO"),
+        ("bare_todo", "state/store/src/a.rs", "// TODO: clean up\n", "TODO"),
         (
             "spaceless_todo",
-            "packages/store/src/a.rs",
+            "state/store/src/a.rs",
             "//TODO: clean up\n",
             "TODO",
         ),
         (
             "untracked_owner_todo",
-            "packages/store/src/a.rs",
+            "state/store/src/a.rs",
             "// TODO(alice): clean up\n",
             "TODO",
         ),
         (
             "oss_rejects_unconfigured_prefix_ref",
-            "packages/store/src/a.rs",
+            "state/store/src/a.rs",
             "// TODO(ext/123456): non-default ref prefix rejected in OSS\n",
             "TODO",
         ),
         (
             "trailing_after_url_string",
-            "packages/store/src/a.rs",
+            "state/store/src/a.rs",
             'let u = "https://example.com"; // TODO fix\n',
             "TODO",
         ),
@@ -6112,17 +6150,17 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         ("bare_hack", "clients/web/core/a.ts", "// HACK workaround\n", "HACK"),
         ("bare_xxx", "clients/mobile/ios/App/A.swift", "// XXX revisit\n", "XXX"),
-        ("four_slash", "packages/store/src/a.rs", "//// TODO banner\n", "TODO"),
+        ("four_slash", "state/store/src/a.rs", "//// TODO banner\n", "TODO"),
         (
             "dead_todo_dir",
-            "packages/store/src/a.rs",
+            "state/store/src/a.rs",
             "// See todo/OLD.md\n",
             "todo/",
         ),
         ("dead_docs_dir", "clients/web/core/a.ts", "// See docs/OLD.md\n", "docs/"),
         (
             "dead_host_src",
-            "packages/store/src/a.rs",
+            "state/store/src/a.rs",
             "// Moved from host/src/mod.rs\n",
             "host/src/",
         ),
@@ -6135,7 +6173,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "sec_list",
-            "packages/store/src/a.rs",
+            "state/store/src/a.rs",
             "// Per specs/sample.md §§3, 7.2.\n",
             "§§3, 7.2",
         ),
@@ -6166,11 +6204,11 @@ class DoctorGatesTest(unittest.TestCase):
     # even under STRICT_ARCH=0 and --ui-only, and the 1-entry frozen cap for
     # imp/src/cli/setup_tailscale.rs allows 1 preexisting hit but rejects any
     # additional violation in core/ or imp/.
-    orig_store_lib = (self.ws / "packages/store/src/lib.rs").read_text(
+    orig_store_lib = (self.ws / "state/store/src/lib.rs").read_text(
         encoding="utf-8"
     )
     _write(
-        self.ws / "packages/store/src/lib.rs",
+        self.ws / "state/store/src/lib.rs",
         "//! Module doc §1.2\n"
         "/// Item doc §2.3 and TODO\n"
         "// SAFETY: invariant holds.\n"
@@ -6188,7 +6226,7 @@ class DoctorGatesTest(unittest.TestCase):
 
     # Violations hard-fail even in AUDIT mode (STRICT_ARCH=0) and --ui-only.
     _write(
-        self.ws / "packages/store/src/lib.rs",
+        self.ws / "state/store/src/lib.rs",
         "pub fn bad() {} // TODO fix\n// See specs/sample.md §4.2\n",
     )
     _write(
@@ -6214,8 +6252,8 @@ class DoctorGatesTest(unittest.TestCase):
         check=False,
     )
     self._assert_fail(res_audit, "[comment-hygiene]")
-    self._assert_fail(res_audit, "packages/store/src/lib.rs:1:")
-    self._assert_fail(res_audit, "packages/store/src/lib.rs:2:")
+    self._assert_fail(res_audit, "state/store/src/lib.rs:1:")
+    self._assert_fail(res_audit, "state/store/src/lib.rs:2:")
     self._assert_fail(res_audit, "clients/mobile/src/bad_comment.ts:1:")
     self._assert_fail(res_audit, "clients/mobile/src/bad_comment.ts:2:")
 
@@ -6223,7 +6261,7 @@ class DoctorGatesTest(unittest.TestCase):
     self._assert_fail(res_ui, "[comment-hygiene]")
     self._assert_fail(res_ui, "clients/mobile/src/bad_comment.ts:1:")
 
-    _write(self.ws / "packages/store/src/lib.rs", orig_store_lib)
+    _write(self.ws / "state/store/src/lib.rs", orig_store_lib)
     (self.ws / "clients/mobile/src/bad_comment.ts").unlink()
 
     # Protected roots: a 2nd hit in setup_tailscale.rs or any core/ hit fails.
@@ -6783,11 +6821,11 @@ class DoctorGatesTest(unittest.TestCase):
   ) -> None:
     pg = _load_path_guards_module(self.vdir / "_path_guards.py")
     _write(
-        self.ws / "packages/store/src/consts.rs",
+        self.ws / "state/store/src/consts.rs",
         'pub const EDGE_CUSTOM /* note */ : &str = "custom_link";\n',
     )
     _write(
-        self.ws / "packages/store/src/edge.rs",
+        self.ws / "state/store/src/edge.rs",
         (
             "impl TypedEdge for CustomEdge {\n"
             "  const KIND: &'static str = EDGE_CUSTOM;\n"
@@ -6821,7 +6859,7 @@ class DoctorGatesTest(unittest.TestCase):
         "fn unix_test_only() {}\n"
     )
     self.assertEqual(
-        pg.scan_rust_prod_allows("packages/store/src/ok.rs", clean_rs), []
+        pg.scan_rust_prod_allows("state/store/src/ok.rs", clean_rs), []
     )
 
     # Negative Rust cases: single/multi-line, inner, expect, non-test cfg.
@@ -6857,43 +6895,43 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     ):
       with self.subTest(rust_allow=label):
-        hits = pg.scan_rust_prod_allows("packages/store/src/bad.rs", snippet)
+        hits = pg.scan_rust_prod_allows("state/store/src/bad.rs", snippet)
         self.assertEqual(len(hits), 1, (label, hits))
         self.assertEqual(hits[0][0], "hygiene-rust-allow")
 
     # End-to-end through doctor.sh: test files may keep #[allow], while prod
     # Rust suppressions hard-fail even under STRICT_ARCH=0.
     _write(
-        self.ws / "packages/store/tests/allow_ok_test.rs",
+        self.ws / "state/store/tests/allow_ok_test.rs",
         "#[allow(dead_code)]\nfn unused_helper() {}\n#[test]\nfn t_ok() {}\n",
     )
     self._assert_pass(self._run_doctor())
 
-    orig_store_lib = (self.ws / "packages/store/src/lib.rs").read_text(
+    orig_store_lib = (self.ws / "state/store/src/lib.rs").read_text(
         encoding="utf-8"
     )
     _write(
-        self.ws / "packages/store/src/lib.rs",
+        self.ws / "state/store/src/lib.rs",
         "#[\n  allow(unused)\n]\npub fn bad() {}\n",
     )
     res_audit = self._run_doctor(strict=False, extra_env={"STRICT_ARCH": "0"})
     self._assert_fail(res_audit, "hygiene-rust-allow")
-    _write(self.ws / "packages/store/src/lib.rs", orig_store_lib)
+    _write(self.ws / "state/store/src/lib.rs", orig_store_lib)
 
     # Compiler-lint parity: missing member [lints] fails closed even with
     # STRICT_ARCH=0.
-    orig_store = (self.ws / "packages/store/Cargo.toml").read_text(
+    orig_store = (self.ws / "state/store/Cargo.toml").read_text(
         encoding="utf-8"
     )
     _write(
-        self.ws / "packages/store/Cargo.toml",
+        self.ws / "state/store/Cargo.toml",
         orig_store.replace("[lints]\nworkspace = true\n\n", ""),
     )
     self._assert_fail(
         self._run_doctor(strict=False, extra_env={"STRICT_ARCH": "0"}),
         "compiler-lint-parity",
     )
-    _write(self.ws / "packages/store/Cargo.toml", orig_store)
+    _write(self.ws / "state/store/Cargo.toml", orig_store)
 
     # Frozen protected-root manifests (core/Cargo.toml, imp/Cargo.toml, and
     # imp/tests/common/Cargo.toml) may temporarily omit `[lints] workspace =
@@ -6929,8 +6967,9 @@ class DoctorGatesTest(unittest.TestCase):
     _write(
         self.ws / "Cargo.toml",
         orig_root.replace(
-            'members = ["core", "imp", "packages/*"]',
-            'members = ["core", "imp", "imp/tests/common", "packages/*"]',
+            'members = ["core", "imp", "state/*", "packages/*"]',
+            'members = ["core", "imp", "imp/tests/common", "state/*",'
+            ' "packages/*"]',
         ),
     )
     _write(
@@ -7017,9 +7056,9 @@ class DoctorGatesTest(unittest.TestCase):
     _write(
         self.ws / "Cargo.toml",
         orig_root.replace(
-            'members = ["core", "imp", "packages/*"]',
+            'members = ["core", "imp", "state/*", "packages/*"]',
             'members = ["core", "imp", "imp/tests/common", "imp/extra",'
-            ' "tools/eval", "packages/*"]',
+            ' "tools/eval", "state/*", "packages/*"]',
         ),
     )
     _write(
@@ -7924,7 +7963,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     res_rust = self._run_doctor(
-        extra_args=("--changed-only", "--files", "packages/store/src/lib.rs")
+        extra_args=("--changed-only", "--files", "state/store/src/lib.rs")
     )
     self._assert_pass(res_rust)
     self.assertIn("ui=0 rust=1", res_rust.stdout)

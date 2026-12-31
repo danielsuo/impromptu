@@ -1,7 +1,7 @@
 # `impromptu_services` (`packages/services/`)
 
 Shared Layer-3 runtime services crate used by both `imp` and `ui`, keeping
-`packages/store` strictly focused on generic coordination graph + ORM primitives.
+`state/store` strictly focused on generic coordination graph + ORM primitives.
 
 ## Modules
 
@@ -43,7 +43,7 @@ Shared Layer-3 runtime services crate used by both `imp` and `ui`, keeping
 - **`rbac`** (`src/rbac.rs`): Multi-tenant RBAC & provenance (`TenancyMode`,
   `PrincipalRole`, `InstructionProvenance`, `TrustedContext`), persisted
   per-channel ACLs (`ChannelAcl` `"channel_acls"`), and higher-layer
-  `ScopedStoreGuard` gating Store operations outside `packages/store/`.
+  `ScopedStoreGuard` gating Store operations outside `state/store/`.
 - **`contracts`** (`src/contracts/mod.rs`, `src/contracts/check.rs`,
   `src/contracts/arch.rs`, `src/contracts/arch_gates.rs`): Static plugin
   contract graph (`ContractGraph`) and monotonic architecture health ratchet

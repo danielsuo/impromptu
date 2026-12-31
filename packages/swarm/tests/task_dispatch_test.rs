@@ -4830,7 +4830,7 @@ async fn dispatch_disambiguates_preexisting_workspaces_without_failure_or_clobbe
     let pre_t8_a1 = precreate("dev-task-8-a1").await;
 
     put_task(&store, "task-7", "todo", 0, &["scope:ui"], json!({}));
-    put_task(&store, "task-8", "todo", 1, &["scope:packages/store"], json!({}));
+    put_task(&store, "task-8", "todo", 1, &["scope:state/store"], json!({}));
     let cfg = TaskDispatchConfig {
         enabled: true,
         max_concurrent_tasks: 4,
@@ -5011,7 +5011,7 @@ async fn dispatch_disambiguates_prefixed_backend_collision_for_long_task_id_and_
 
     let long_id = format!("task-{}", "very-long-segment-".repeat(5));
     put_task(&store, &long_id, "todo", 0, &["scope:ui"], json!({}));
-    put_task(&store, "t-perm", "todo", 1, &["scope:packages/store"], json!({}));
+    put_task(&store, "t-perm", "todo", 1, &["scope:state/store"], json!({}));
     put_task(&store, "t-branch", "todo", 2, &[], json!({ "file_scopes": ["branch.rs"] }));
     put_task(&store, "t-post", "todo", 3, &[], json!({ "file_scopes": ["post.rs"] }));
 
@@ -5470,7 +5470,7 @@ async fn stage_cleanup_cmd_runs_once_on_blocked_cancelled_and_circuit_open_only(
     // Undispatched task already in `blocked` must never trigger cleanup.
     put_task(&store, "t-never", "blocked", 1, &["scope:docs"], json!({}));
     put_task(&store, "t-block", "todo", 1, &["scope:ui"], json!({}));
-    put_task(&store, "t-cancel", "todo", 1, &["scope:packages/store"], json!({}));
+    put_task(&store, "t-cancel", "todo", 1, &["scope:state/store"], json!({}));
     put_task(&store, "t-ok", "todo", 1, &["scope:packages/tape"], json!({ "required_approvals": 0 }));
 
     let cfg = TaskDispatchConfig {
@@ -5497,7 +5497,7 @@ async fn stage_cleanup_cmd_runs_once_on_blocked_cancelled_and_circuit_open_only(
 
     // Move t-block -> blocked, t-cancel -> cancelled, t-ok -> approved (promotes to done).
     put_task(&store, "t-block", "blocked", 1, &["scope:ui"], json!({}));
-    put_task(&store, "t-cancel", "cancelled", 1, &["scope:packages/store"], json!({}));
+    put_task(&store, "t-cancel", "cancelled", 1, &["scope:state/store"], json!({}));
     put_task(&store, "t-ok", "approved", 1, &["scope:packages/tape"], json!({ "required_approvals": 0 }));
 
     let r2 = dispatcher.run_once().await.unwrap();
@@ -7192,7 +7192,7 @@ async fn circuit_reset_at_ms_unparks_ledger_once_without_clearing_later_failures
         }),
     );
     // 2. `t-no-reset`: parked only in ledger without `circuit_reset_at_ms` -> must stay parked.
-    put_task(&store, "t-no-reset", "todo", 1, &["scope:packages/store"], json!({ "title": "Veto parked" }));
+    put_task(&store, "t-no-reset", "todo", 1, &["scope:state/store"], json!({ "title": "Veto parked" }));
     // 3. `t-pre-reset`: carries a pre-existing `circuit_reset_at_ms = 5_000` with NO prior ledger
     //    entry, then gets vetoed twice -> stale 5_000 must NOT wipe the new failure/park.
     put_task(
@@ -7344,7 +7344,7 @@ fn plan_dispatch_cycle_skips_todo_and_redispatch_with_live_claim_worker() {
         "t-live-slot",
         "in_progress",
         1,
-        &["scope:packages/store"],
+        &["scope:state/store"],
         json!({ "title": "Live claim slot", "auto_dispatched": true, "needs_redispatch": true }),
     );
     put_task(&store, "t-free", "todo", 1, &["scope:packages/swarm"], json!({ "title": "Ready task" }));

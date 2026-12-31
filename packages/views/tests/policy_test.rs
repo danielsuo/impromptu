@@ -2,7 +2,7 @@
 //! `views_protected_writes_rules()` across `Memory`, `Sqlite` (OOP `impromptu-store`),
 //! `Postgres` (`FakePgDriver`), and optional live PostgreSQL (`IMP_TEST_POSTGRES_URL`).
 
-#[path = "../../postgres_store/tests/support/mod.rs"]
+#[path = "../../../state/postgres/tests/support/mod.rs"]
 mod pg_support;
 
 use impromptu_core::matches_event;

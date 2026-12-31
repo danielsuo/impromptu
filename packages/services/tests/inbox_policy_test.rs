@@ -2,7 +2,7 @@
 //! `Memory`, `Sqlite` (via `impromptu-store`), and `Postgres` (hermetic `FakePgDriver` + optional
 //! live `IMP_TEST_POSTGRES_URL`).
 
-#[path = "../../postgres_store/tests/support/mod.rs"]
+#[path = "../../../state/postgres/tests/support/mod.rs"]
 mod pg_support;
 
 use std::collections::BTreeMap;
@@ -47,7 +47,7 @@ struct BackendHarness {
 /// Restores `OMITTED_ACTOR` on live-node `PutNode` updates (forwarding the stamped caller via
 /// `commit_as_caller`) when local `StoreHooks` runs `InboxResponseValidator` ahead of OOP
 /// `impromptu-store` + `impromptu-rbac`, avoiding double-stamping `PutNode.owner` while keeping
-/// `impromptu_store_sqlite` private to `packages/store` and `imp`.
+/// `impromptu_store_sqlite` private to `state/store` and `imp`.
 struct SqliteRpcPutOwnerBridge(Arc<dyn StoreBackend>);
 
 impl StoreBackend for SqliteRpcPutOwnerBridge {

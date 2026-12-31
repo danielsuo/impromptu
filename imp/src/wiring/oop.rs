@@ -423,7 +423,7 @@ pub(crate) async fn prepare_oop_plugins(
     if ctx.funcs.iter().any(|f| f.is_tool() && f.name == "node_get") {
         if let Ok(store_spec) = plugin_spec_from_manifest_toml(
             "store",
-            include_str!("../../../packages/store/plugin.toml"),
+            include_str!("../../../state/store/plugin.toml"),
             std::path::PathBuf::new(),
             &ambient_policy,
         ) {

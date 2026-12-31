@@ -64,7 +64,7 @@ axioms:
 
 ## 2. Architecture, Primitives & Trust-Ring Boundaries
 
-### 2.1 Kernel (`core/`) & Storage (`packages/store/`) Primitives
+### 2.1 Kernel (`core/`) & Storage (`state/store/`) Primitives
 
 <!-- disableFinding(LINE_OVER_80) -->
 
@@ -75,7 +75,7 @@ axioms:
 | **Ring 0: `core/` (`impromptu_core`)** | Six flat primitives (`Context` + CoW `Extensions`, `Event` + `EventQueue`, `Func`, `Source`, `emit`, `Plugin`) + domain-free substrate (`child`, `config`, `contracts`, `plugin` + `RuntimeBridge`, `redact`, `rpc`, `stack`, `watch`) + pure zero-I/O slot ABI contracts (`agent`, `pkg`, `protocol`, `state`, `tool`) | `<= 128` `.rs` files (no LOC caps), 0 workspace deps, allowlisted `core/Cargo.toml` deps. **Zero** SQL/storage-engine implementations, domain policy, UI, or vendor-specific code. |
 | **Ring 1 Leaf: `packages/turn/` (`impromptu_turn`)** | Turn state machine (`Turn` `RunDriver`, `TurnConfig`, `run_turn_loop`, `run_single_turn_prompt`, `TurnDirective`), `TurnRuntimeBridge`, `model/complete` RPC over `core::{agent,tool}` | `impromptu_core` is the sole workspace dependency; zero `impromptu_store`, sibling plugin, or UI imports; NDJSON strictly on `stdout` (`fd 1`), diagnostics on `stderr`. |
 | **Ring 0 Assembly: `imp/`** | Thin `core + packages/*` wiring, 10-command CLI, and `imp up` triad supervisor (`base` plugins + `[[stack]]` layers) | No LOC caps; zero `impl Model\|Plugin\|Func\|Source` or inline `.on`/`.observe`/`.source`/`.tool` in `imp/src/{lib,wiring,bin/imp}.rs`; zero direct `rusqlite`. |
-| **Ring 1 Leaf: `packages/store/` (`impromptu_store`)** | Typed, tag-native `Node` (non-empty registered kinds), typed `Edge` (`Handle::{Human, Agent, Role, Node}`), append-only `StoreEvent`, CAS `Precondition`/`CommitOp`, `state:<actor>:<key>` `StateFn` adapter, `store_table!` ORM | `default = []` (zero `rusqlite`/`clap`); `features = ["sqlite"]` opt-in; strictly domain-free (`FROZEN_STORE_SRC_FILES`); **never** add UI, telemetry, blob, or product schemas/helpers to `packages/store/src/` — owning plugins own their schemas/files and use Store only for generic graph/table/event ops. |
+| **Ring 1 Leaf: `state/store/` (`impromptu_store`)** | Typed, tag-native `Node` (non-empty registered kinds), typed `Edge` (`Handle::{Human, Agent, Role, Node}`), append-only `StoreEvent`, CAS `Precondition`/`CommitOp`, `state:<actor>:<key>` `StateFn` adapter, `store_table!` ORM | `default = []` (zero `rusqlite`/`clap`); `features = ["sqlite"]` opt-in; strictly domain-free (`FROZEN_STORE_SRC_FILES`); **never** add UI, telemetry, blob, or product schemas/helpers to `state/store/src/` — owning plugins own their schemas/files and use Store only for generic graph/table/event ops. |
 
 <!-- mdformat on -->
 
@@ -256,7 +256,7 @@ discipline below.
 | Severity | Code / Architecture Defect Class | Concrete Trigger Examples | Required Action |
 |---|---|---|---|
 | **`P0` (Blocker)** | Correctness, concurrency/data loss, trust-boundary hole, fake/mock prod data, failing verifier | Secrets in `argv`; Ring 2/3b privilege escalation; raw `Mock*`/synthetic payload in prod; hollow test masking a bug; failing `doctor.sh`/`clippy`/CDP/unit test; bypassed required review or missing proof receipt. | **Block (`CHANGES REQUESTED`)** immediately; file urgent alert in watchers. |
-| **`P1` (High)** | Architectural boundary breach, capability/policy entanglement, incomplete migration, silent config swallow, brittle test | `*Plugin`/`Guard`/`RulePack` types; logic baked into `imp/`; sibling plugin imports; domain schema in `packages/store/`; `ui -> imp` coupling; silent `.unwrap_or_default()` on config; twin legacy + new code/tests left behind; implementation-pinned test; missing disabled-path test for new toggle. | **Block (`CHANGES REQUESTED`)**; require structural subtraction or boundary fix. |
+| **`P1` (High)** | Architectural boundary breach, capability/policy entanglement, incomplete migration, silent config swallow, brittle test | `*Plugin`/`Guard`/`RulePack` types; logic baked into `imp/`; sibling plugin imports; domain schema in `state/store/`; `ui -> imp` coupling; silent `.unwrap_or_default()` on config; twin legacy + new code/tests left behind; implementation-pinned test; missing disabled-path test for new toggle. | **Block (`CHANGES REQUESTED`)**; require structural subtraction or boundary fix. |
 | **`P2` (Medium)** | Unnecessary complexity, duplicated helpers, primitive soup, tangled responsibilities | Hand-rolled helper duplicating workspace crate; duplicated logic across files; tangled/overlapping module responsibilities impeding parallel work; new `#[allow(dead_code)]`/`too_many_arguments`; raw magic strings for cross-crate events/keys; unnecessary `pub`; unexplained benchmark number. | **Non-blocking fold-note** on passing PRs unless compounding; **tracked health item** in watchers. |
 | **`P3` (Low)** | Localized simplification or doc/comment sharpness | Minor variable naming clarity; redundant prose once structurally enforced. | Fold if touched; **never** block approval or page watchers. |
 
@@ -275,7 +275,7 @@ discipline below.
 2.  **Whole-System Cadence (Periodic)**:
     -   Audit cross-crate coupling (`Cargo.toml` DAG, concentric trust rings in
         `specs/concentric-trust-rings.md`, zero non-`store` sibling plugin
-        edges, zero `packages/store/` domain leakage), cross-crate duplicated
+        edges, zero `state/store/` domain leakage), cross-crate duplicated
         codecs/transports/runners, raw cross-crate magic strings, and
         `tools/verify/doctor.sh --strict` + `tools/verify/pre_push_audit.sh`
         parity.

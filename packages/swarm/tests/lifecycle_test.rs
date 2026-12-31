@@ -2087,7 +2087,7 @@ async fn interrupted_wake_preserves_consumed_seq_and_bounds_crash_loop() {
     assert!(exhausted, "expected {EVENT_WAKE_RETRY_EXHAUSTED} for seq={}", poison.seq);
 }
 
-// --- Relocated from packages/store/tests/ (task-5120 Store domain-freedom) ---
+// --- Relocated from state/store/tests/ (task-5120 Store domain-freedom) ---
 mod relocated_store_domain {
     use super::*;
     use async_trait::async_trait;

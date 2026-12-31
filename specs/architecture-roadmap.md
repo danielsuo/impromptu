@@ -40,7 +40,7 @@ Cargo workspace roots (`core/`, `packages/`, `imp/`, `clients/web/`, and
     out-of-process binaries over `core::rpc`. `Turn` (`packages/turn/`) executes
     the LLM step loop via `core::RunDriver`, and `packages/services/` owns
     `PluginHost`, `ToolPolicy`, `Rbac`, `settings_patch`, and `auto_update`.
--   `packages/store/`: Unified coordination graph and generic ORM `Store`
+-   `state/store/`: Unified coordination graph and generic ORM `Store`
     (`impl core::Plugin`; tag-native `Node.tags` replacing `Node.kind` and
     absorbing the retired `plugins/tags/` crate, directed `Edge`s, append-only
     `StoreEvent`s, content-addressed blobs, and plugin-owned typed tables via
@@ -78,7 +78,7 @@ Cargo workspace roots (`core/`, `packages/`, `imp/`, `clients/web/`, and
     `window.impFrame`, remote `--auth-token-env` gating, `[ui].device_auth =
     true` loopback default, and default-on hot reload), serving the canonical
     Workbench shell (`packages/workbench/ui/`) and peer `packages/*/ui/`
-    bundles against `packages/store_http/`.
+    bundles against `state/http/`.
 -   `tools/eval/`: Generic isolated `tasks × candidates × trials` sparse-grid
     runner
     (`impromptu_eval` + `eval`). *(Downstream adapters live outside the OSS
@@ -156,8 +156,8 @@ leaks into `core/`; capabilities and policies stay decoupled in owning crates).*
         and jittered `quota.cleared` recovery; add spare-quota backlog
         scheduling near quota reset windows in `packages/swarm/`.
 2.  **URI-inferred `EmitRouter` actor topology, configurable warm `inproc://`
-    forks, ephemeral `Store` & domain-free `packages/store/` (`core::emit`,
-    `packages/swarm/`, `packages/store/`, `packages/net/`, `packages/tape/`,
+    forks, ephemeral `Store` & domain-free `state/store/` (`core::emit`,
+    `packages/swarm/`, `state/store/`, `packages/net/`, `packages/tape/`,
     `imp/`, `clients/web/`)**:
     -   Collapse `ActorEndpoint` (`packages/swarm/src/actors.rs`) and
         `SpawnMode`
@@ -166,7 +166,8 @@ leaks into `core/`; capabilities and policies stay decoupled in owning crates).*
         `store://`, `agent://`). Owning plugins register scheme handlers on
         `core::EmitRouter` (`packages/net/` for `http(s)://`, `packages/swarm/`
         for `inproc://`, `proc://`, `stdio://`, `unix://`, and `agent://`,
-        `packages/store/` for `store://`, and `clients/web/` for `ui://`), while `Spawn`
+        `state/store/` for `store://`, and `clients/web/` for `ui://`), while
+        `Spawn`
         executes spawnable schemes (`inproc://`, `proc://`) without mode enums
         and external actors join the same `Store` with zero local process
         supervision.
@@ -180,7 +181,7 @@ leaks into `core/`; capabilities and policies stay decoupled in owning crates).*
     -   Default to a zero-setup ephemeral `Store` (`:memory:` or auto-temp
         `store.db`) when unconfigured, and ignore `@mention` tokens inside
         Markdown code blocks in `WakeRouter`.
-    -   Relocate remaining domain modules and defaults out of `packages/store/`
+    -   Relocate remaining domain modules and defaults out of `state/store/`
         (actors, conversation and steer helpers, dependency-cycle and readiness
         rules, external source connectors, UI widget and plugin-registry
         schemas, node/tag dedup merges, and domain-specific `ProtectedWrites` /
@@ -277,13 +278,13 @@ leaks into `core/`; capabilities and policies stay decoupled in owning crates).*
     `Store::commit` runs `Precondition`s and multi-op `CommitOp` batches
     atomically with `store.commit.before` read-recording / write-overlay
     `StateFn` checks and post-commit `store.commit.after` replay
-    (`packages/store/src/hooks.rs`), whereas `core/` pops one `Event` at a time
+    (`state/store/src/hooks.rs`), whereas `core/` pops one `Event` at a time
     from `EventQueue` (`BTreeMap` priority/sequence order) and
     `Context::dispatch_event` eagerly calls `apply_output` after each matching
     `Func` — allowing partial single-event mutation if a later `Func` errors,
     interleaving across separate queued events, and no multi-event rollback:
     -   *Case A — Shared durable multi-mutation (`Store::commit`)*: Shipped in
-        `packages/store/src/hooks.rs` (atomic CAS `Precondition`s, multi-op
+        `state/store/src/hooks.rs` (atomic CAS `Precondition`s, multi-op
         `CommitOp`s, `store.commit.before` read-recorded CAS checks and folded
         `state_patch` writes, and monotonic post-commit `store.commit.after`
         outbox with `store.commit.apply` follow-up commits).

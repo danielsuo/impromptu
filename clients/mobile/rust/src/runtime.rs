@@ -238,7 +238,7 @@ fn embedded_mobile_builtin_entries() -> Vec<BuiltinEntry> {
         BuiltinEntry::new(
             "store",
             "impromptu-store",
-            Some(include_str!("../../../../packages/store/plugin.toml")),
+            Some(include_str!("../../../../state/store/plugin.toml")),
             |launch, r, w| async move {
                 let opener = Arc::new(store_sqlite_rpc::SharedStoreOpener::new(
                     store_sqlite_rpc::SqliteStoreOpener,

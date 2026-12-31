@@ -3,7 +3,7 @@
 //! (via `impromptu-store`), and `Postgres` (hermetic `FakePgDriver` + optional live
 //! `IMP_TEST_POSTGRES_URL`).
 
-#[path = "../../postgres_store/tests/support/mod.rs"]
+#[path = "../../../state/postgres/tests/support/mod.rs"]
 mod pg_support;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

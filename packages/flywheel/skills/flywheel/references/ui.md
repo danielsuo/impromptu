@@ -167,9 +167,9 @@ must be updated in the same change when contracts move.
     joins discovered `PluginSpec`s (`plugin.toml` `[[tools]]`, `[[callbacks]]`,
     `[[tables]]`, `[[widgets]]`, `[[layouts]]`, `[[models]]`, `skills`,
     `[capabilities]`, `[[groups]]`) with Store `"plugins"` `PluginRecord` rows
-    (`packages/store/src/plugin_bridge.rs`) into `PluginGraphPayload`
+    (`state/store/src/plugin_bridge.rs`) into `PluginGraphPayload`
     (`PluginDetails`, `PluginImpact`, `GraphNode`, `GraphEdge`, `GraphStats`).
--   **HTTP endpoints (`packages/store_http/src/server.rs`)**:
+-   **HTTP endpoints (`state/http/src/server.rs`)**:
     `GET /api/plugins`, `POST /api/plugins` (add),
     `POST /api/plugins/{name}/toggle`, `POST /api/plugins/{name}/restart`,
     `DELETE /api/plugins/{name}`, and sandboxed plugin widget routes under
@@ -212,7 +212,7 @@ every Agent-scope and Store-scope `core::Plugin` group and `core::Func`:
     6.  `simulate_group_toggle(scope, group, enabled) -> ToggleImpact`: computes
         broken edges and the minimal fixed-point `connected_group` required to
         keep contracts whole.
--   **Atomic group toggle & config HTTP API (`packages/store_http/src/server.rs`,
+-   **Atomic group toggle & config HTTP API (`state/http/src/server.rs`,
     `packages/services/src/contracts/`)**:
     -   `GET /api/plugins?scope=all|agent|store` filters graph and details by
         entity scope.
@@ -265,7 +265,7 @@ every Agent-scope and Store-scope `core::Plugin` group and `core::Func`:
     `ui://<surface-or-human>` endpoint URIs (`references/swarm.md` §7).
 -   **UI-owned widget/layout table schemas**: Own `oop_widgets` and
     `oop_layouts` table definitions between `packages/services/` and `clients/web/` as
-    `packages/store/` drops UI-specific schemas and helpers
+    `state/store/` drops UI-specific schemas and helpers
     (`references/store.md` §6).
 
 --------------------------------------------------------------------------------

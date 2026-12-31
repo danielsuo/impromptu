@@ -9,8 +9,8 @@ Impromptu's top-level model is strictly three concepts (**Actors · Scoped State
 
 -   **Actors** — humans (via the UI) and agents (priority event queues) acting
     with explicit `human:<id>` / `agent:<id>` identity and capabilities.
--   **Scoped State** — domain-free state in `packages/store/` (and transported
-    over HTTP/SSE by `packages/store_http/`) bounded strictly above `core/` by
+-   **Scoped State** — domain-free state in `state/store/` (and transported
+    over HTTP/SSE by `state/http/`) bounded strictly above `core/` by
     four primitives: `scope_id` envelopes (default `default`), HMAC-signed
     `ScopeToken`s (`st1.*`, `read_scopes`/`write_scopes` + strict child
     attenuation), monotonic per-Scope `epoch` counters for instant revocation,
@@ -43,7 +43,7 @@ Layer 4  [imp (bin + Agent)] ◄── [ui (HTTP+SSE, AgentServices, trace_rpc)]
 Layer 3  [packages/services] [packages/skills] [packages/models] [packages/swarm]
                   │                            │
                   ▼                            ▼
-Layer 2  [packages/store (default=[])] [packages/shell] [packages/fs] [packages/cron] [packages/net] [tools/eval]
+Layer 2  [state/store (default=[])] [packages/shell] [packages/fs] [packages/cron] [packages/net] [tools/eval]
                   │               │
                   └───────┬───────┘
                           ▼
@@ -125,7 +125,7 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
         `/events` + `/spawn` transport) and `SafeNet` policy.
     -   `packages/speech2text/` (`impromptu_speech2text`): Streaming voice
         dictation plugin and pluggable `TranscribeBackend` contract.
-    -   `packages/store/` (`impromptu_store`, `default = []` zero-SQLite leaf
+    -   `state/store/` (`impromptu_store`, `default = []` zero-SQLite leaf
         with opt-in `sqlite` feature): Tag-native `Node`/`Edge`/`StoreEvent`
         graph, CAS, typed ORM (`store_table!`), `StoreRouter`, `StoreWatcher`,
         `ProtectedWrites`, and the domain-free Scoped State primitive
@@ -170,7 +170,7 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
         `packages/flywheel/skills/flywheel/` development skill.
     -   `packages/github/` (`impromptu_github`): Opt-in incremental Store-backed
         GitHub Issues/comment sync, commit landing checks, and leak guards.
-    -   `packages/postgres_store/` (`impromptu_postgres_store`): Opt-in
+    -   `state/postgres/` (`impromptu_postgres_store`): Opt-in
         pure-Rust PostgreSQL `StoreBackend` plugin (`[contracts] store = 1`)
         with multi-tenant `scope` isolation, atomic CAS, `JSONB`+GIN graph &
         ORM storage, advisory-locked migrations, and `LISTEN`/`NOTIFY` push.
@@ -195,7 +195,7 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
     -   `packages/skills/` (`impromptu_skills`): `SKILL.md` discovery,
         prefix-stable `Skills` sync (`turn.start` coalesced deltas), and
         `SkillGuards`.
-    -   `packages/store_http/` (`impromptu_store_http`): Opt-in external-only,
+    -   `state/http/` (`impromptu_store_http`): Opt-in external-only,
         domain-free versioned HTTP/SSE Store server and outbound client
         (`StoreHttpServer`, `HttpStoreBackend`, `AuthBackend`, signed
         `ScopeToken` HTTP/SSE transport and owner Scope control endpoints,

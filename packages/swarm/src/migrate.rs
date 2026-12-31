@@ -3,7 +3,7 @@
 //!
 //! Coordinates cleanly with `packages/tasks`'s `task_migrate` (which remains sole owner of legacy
 //! `goal` conversion, `step_of`/`blocks` DAG edge normalization, and `pending_cl`/`submitted_cl`
-//! canonicalization) while keeping `packages/store` domain-free and zero-SQLite.
+//! canonicalization) while keeping `state/store` domain-free and zero-SQLite.
 
 use crate::activity::normalize_node_ref;
 use crate::conversation::{
@@ -43,7 +43,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// `CommitMeta::client_op_id` prefix stamped on every `store_migrate` commit so `WakeRouter` and
 /// `ActorBridge`'s `StoreWatcher` wrapper suppress spurious backfill notifications without altering
-/// `packages/store` or `isolated_edge_kinds`.
+/// `state/store` or `isolated_edge_kinds`.
 pub const MIGRATION_CLIENT_OP_PREFIX: &str = "swarm.migrate:";
 
 const TAG_TASK: &str = "task";

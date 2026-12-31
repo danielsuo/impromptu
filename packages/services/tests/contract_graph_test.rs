@@ -340,12 +340,16 @@ fn workspace_root() -> PathBuf {
 
 fn load_workspace_specs(root: &Path) -> Vec<PluginSpec> {
     let mut specs = Vec::new();
-    let plugins_dir = root.join("packages");
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(&plugins_dir)
-        .expect("read plugins/")
-        .filter_map(|e| e.ok().map(|d| d.path()))
-        .filter(|p| p.join("plugin.toml").is_file())
-        .collect();
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for container in ["packages", "state"] {
+        let dir = root.join(container);
+        entries.extend(
+            std::fs::read_dir(&dir)
+                .unwrap_or_else(|e| panic!("read {container}/: {e}"))
+                .filter_map(|e| e.ok().map(|d| d.path()))
+                .filter(|p| p.join("plugin.toml").is_file()),
+        );
+    }
     entries.sort();
     for dir in entries {
         let spec = load_spec_from_path_with_default_grant(&dir, None, true)
@@ -1494,12 +1498,12 @@ fn store_client_relay_exec_plugins_suppression_and_scoped_undeclared_emits() {
     use impromptu_services::ContractSource;
     use std::path::Path;
 
-    // 1. `packages/store/plugin.toml` merges cleanly with an Agent `Context` declaring `store_client`
+    // 1. `state/store/plugin.toml` merges cleanly with an Agent `Context` declaring `store_client`
     //    (zero DuplicateOwner errors) AND satisfies incoming `store.event` relays in single-scope
     //    Agent graphs via `via_group = "store_client"`.
     let root = workspace_root();
     let store_spec =
-        load_spec_from_path_with_default_grant(&root.join("packages/store"), None, true).unwrap();
+        load_spec_from_path_with_default_grant(&root.join("state/store"), None, true).unwrap();
     let mut agent_ctx = Context::new();
     agent_ctx.declare_plugin_contract(
         PluginContractMeta::new("store_client", EntityScope::Agent)

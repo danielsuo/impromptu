@@ -250,7 +250,7 @@ const OSS_PLUGINS: &[DefaultPluginEntry] = &[
     #[cfg(feature = "pkg-postgres-store")]
     DefaultPluginEntry {
         name: "postgres_store",
-        embedded_manifest: include_str!("../../packages/postgres_store/plugin.toml"),
+        embedded_manifest: include_str!("../../state/postgres/plugin.toml"),
         oop_toml: "",
     },
     #[cfg(feature = "pkg-compaction")]
@@ -268,7 +268,7 @@ const OSS_PLUGINS: &[DefaultPluginEntry] = &[
     #[cfg(feature = "pkg-store")]
     DefaultPluginEntry {
         name: "store",
-        embedded_manifest: include_str!("../../packages/store/plugin.toml"),
+        embedded_manifest: include_str!("../../state/store/plugin.toml"),
         oop_toml: "",
     },
     DefaultPluginEntry {

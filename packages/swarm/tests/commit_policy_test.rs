@@ -10,7 +10,7 @@ use support::configure_swarm_store;
 use support::apply_swarm_mutable_tag_prefixes;
 #[allow(unused_imports)]
 use impromptu_core::state::StoreBackendExt;
-#[path = "../../postgres_store/tests/support/mod.rs"]
+#[path = "../../../state/postgres/tests/support/mod.rs"]
 mod pg_support;
 
 use impromptu_core::{matches_event, Context, Event, Input, Plugin, StateFn};

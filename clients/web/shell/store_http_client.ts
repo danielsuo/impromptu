@@ -1,7 +1,7 @@
 // Zero-dependency browser/Node HTTP+SSE client SDK for direct Store access
-// matching packages/store_http (specs/service-topology.md).
+// matching state/http (specs/service-topology.md).
 
-/** Machine-readable error codes emitted by `packages/store_http`. */
+/** Machine-readable error codes emitted by `state/http`. */
 export type StoreErrorCode =
   | 'E_UNAUTHORIZED'
   | 'E_PERMISSION_DENIED'

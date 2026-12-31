@@ -48,7 +48,7 @@ workspace = true
 resolver = "2"
 
 [workspace.package]
-version = "0.0.2645"
+version = "0.0.2646"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/danielsuo/impromptu"
@@ -82,8 +82,8 @@ impromptu_models = { path = "../../../packages/models" }
 impromptu_services = { path = "../../../packages/services" }
 impromptu_skills = { path = "../../../packages/skills" }
 impromptu_speech2text = { path = "../../../packages/speech2text" }
-impromptu_store = { path = "../../../packages/store" }
-impromptu_store_http = { path = "../../../packages/store_http" }
+impromptu_store = { path = "../../../state/store" }
+impromptu_store_http = { path = "../../../state/http" }
 impromptu_swarm = { path = "../../../packages/swarm" }
 impromptu_tape = { path = "../../../packages/tape" }
 impromptu_tasks = { path = "../../../packages/tasks" }

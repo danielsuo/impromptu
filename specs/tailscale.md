@@ -302,7 +302,7 @@ Checked directly against the repository on `2026-12-22`:
 
 -   **Already shipped:**
     -   `clients/web/src/lib.rs`, `clients/web/src/static_host.rs` &
-        `packages/store_http/src/server.rs`: Defaults to `bind = "127.0.0.1"`,
+        `state/http/src/server.rs`: Defaults to `bind = "127.0.0.1"`,
         `port = 7700`, `device_auth = true` (on loopback, so `imp pair` and
         Settings Pairing Mode work out of the box), `trusted_proxies = []`;
         serves

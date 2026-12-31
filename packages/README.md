@@ -28,7 +28,7 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     directory, and reads its own `config.toml` section via
     `impromptu_core::config::try_load_config_section` (plus `config_schema`):
     -   *L1 substrate plugins* (`L1_SUBSTRATE_CRATES` in
-        `packages/services/src/contracts/arch.rs`): `packages/store/`,
+        `packages/services/src/contracts/arch.rs`): `state/store/`,
         `packages/turn/`, `packages/workspace/`, plus promoted `reqwest`-free
         `packages/models/` (`impromptu_models::wire` catalog/usage/quota types,
         with direct Gemini HTTP extracted into a peer `gemini` plugin) and thin
@@ -71,9 +71,10 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     `unix://` and `http(s)://` outbound `Func` transport routes.
 -   **Bundled skills (`BundledSkills`)**: Inject inline or on-disk `SKILL.md`
     entries via `impromptu_skills::BundledSkills`.
--   **Store tables (`packages/store/src/orm.rs`)**: Typed Store tables using
+-   **Store tables (`state/store/src/orm.rs`)**: Typed Store tables using
     `TableSchema` / `store_table!`.
--   **Conversation vs. Tape boundary (`packages/store/`, `clients/web/`)**: Internal
+-   **Conversation vs. Tape boundary (`state/store/`, `clients/web/`)**:
+    Internal
     `model.thought`, `model.chunk`, and `tool.*` deltas stay in `Tape` /
     `TraceDb` (`packages/tape/src/trace_db.rs`, queried by `clients/web/` over
     `impromptu-tape` `core::rpc`); user-facing replies go through `Store`
@@ -108,6 +109,9 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     `skills/create-package/SKILL.md` (`specs/plugin-setup.md`).
 
 ## 4. Current Plugin Catalog (`packages/*`)
+
+State server crates (`state/store/`, `state/http/`, `state/postgres/`) live
+under top-level `state/`; see `state/README.md`.
 
 -   **`acp`** (`packages/acp/`): Universal Agent Client Protocol (ACP) v1 peer
     agent runtime (`impromptu-acp`, `inproc` + `oop`, `reqwest`-free,
@@ -212,15 +216,6 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
 -   **`net`** (`packages/net/`): Non-native `impromptu-net` (`plugin.toml`,
     `src/bin/net.rs`) inbound `/events` source + `NetEvents` (`wire_client`,
     `EventRouter`).
--   **`postgres_store`** (`packages/postgres_store/`): Opt-in pure-Rust
-    PostgreSQL `StoreBackend` plugin (`impromptu-postgres-store` /
-    `impromptu_postgres_store`, `[contracts] store = 1`, `default_enabled =
-    false`) — multi-tenant `scope`-isolated nodes/edges/events/blobs/ORM
-    tables (`JSONB` + GIN containment, atomic single-transaction CAS, keyset
-    pagination, advisory-locked idempotent migrations, and live
-    `LISTEN`/`NOTIFY` push with poll catch-up). Activated via `[store] backend
-    = "postgres"`, `postgres://` / `postgresql://` URLs, or `imp state
-    --backend postgres --database-url <url>`.
 -   **`services`** (`packages/services/`): Shared headless runtime bootstrap
     (`AgentServices`, `StartupDiagnostic`), `PluginHost`, `plugin_config`,
     `ToolPolicy` (`packages/services/src/policy/mod.rs`), `get_input`
@@ -243,27 +238,6 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     streaming voice dictation (non-clobbering Web Speech + `stopOnSend`),
     hot-reloaded `[plugins.speech2text]` config schema, and the pluggable
     `TranscribeBackend` contract (`OssTranscribeBackend` + server fallback).
--   **`store`** (`packages/store/`): Unified tag-native coordination graph &
-    `core::Plugin` (`default = []` zero-`rusqlite`/zero-`clap` client +
-    `MemoryBackend`; opt-in `sqlite` feature enabling SQLite WAL
-    `SqliteBackend`, `impromptu-store`, and `store_cli`), canonical
-    human/agent principal helpers (`src/backend.rs`; `Actor` nodes live in
-    `packages/swarm/src/actors.rs`), first-class `Node.tags` +
-    `AddTags`/`RemoveTags` + structural node/tag merge (`src/tags.rs`),
-    `store.commit.before` / `store.commit.after` hook pipeline + `StateFn`
-    adapter + `StoreMeta.after_cursor` (`src/hooks.rs`), `ProtectedWrites` +
-    HMAC capability-token OOP auth (`src/policy.rs`, `src/rpc_server.rs`),
-    `*scratch*` snapshot simulation, and `StoreAdapter` / `StoreRouter` /
-    `StoreWatcher`.
--   **`store_http`** (`packages/store_http/`): Opt-in
-    (`default_enabled = false`,
-    `distribution = "external-only"`) domain-free versioned HTTP/SSE Store
-    server (`impromptu_store_http`, `StoreHttpServer`, `AuthBackend`,
-    `ProjectionRegistry`, `SseEventRing`) over `impromptu_core` and
-    `impromptu_store` with `HelloResponse` v2, atomic CAS commits, bounded
-    reads/queries/`table_revs`, 6-part weak `ETag` `304`, fenced leases,
-    content-addressed blobs, and ACL-filtered SSE with `Last-Event-ID` resume
-    and `resync`.
 -   **`swarm`** (`packages/swarm/`): Store-free `Spawn` + `SpawnLimits`
     (`default = []`; `agent_spawn`/`agent_send`/`agent_stop`/`agent_list`,
     `InProc`/`Process`/`Remote`, `spawn.*` lifecycle) plus opt-in `store`

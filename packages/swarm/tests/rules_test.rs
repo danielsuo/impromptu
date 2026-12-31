@@ -2046,7 +2046,7 @@ async fn whitespace_padded_edges_and_disabled_actor_liveness_cannot_bypass_swarm
             &w1,
             "lock-1",
             &["lock"],
-            json!({ "paths": ["packages/store/**"], "mode": "exclusive" }),
+            json!({ "paths": ["state/store/**"], "mode": "exclusive" }),
         )
         .unwrap();
         put_node(
@@ -2054,7 +2054,7 @@ async fn whitespace_padded_edges_and_disabled_actor_liveness_cannot_bypass_swarm
             &w2,
             "lock-2",
             &["lock"],
-            json!({ "paths": ["packages/store/src/lib.rs"], "mode": "exclusive" }),
+            json!({ "paths": ["state/store/src/lib.rs"], "mode": "exclusive" }),
         )
         .unwrap();
         s.edge_put_kind(&w1, "agent:w1", &Handle::Node("lock-1".into()), "claims").unwrap();

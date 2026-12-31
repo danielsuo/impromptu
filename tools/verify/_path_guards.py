@@ -1330,7 +1330,7 @@ MAX_OSS_COMMIT_BEFORE_HOOKS = 8  # target: <= 4 pure O(1) commit gates
 TARGET_OSS_COMMIT_BEFORE_HOOKS = 4
 
 OSS_APPROVED_COMMIT_BEFORE_RS: Mapping[str, int] = types.MappingProxyType({
-    "packages/store/src/policy.rs": 1,
+    "state/store/src/policy.rs": 1,
     "packages/services/src/rbac.rs": 1,
     "packages/tasks/src/dag.rs": 1,
     "packages/flywheel/src/landing_gate.rs": 1,
@@ -1356,7 +1356,7 @@ OSS_APPROVED_COMMIT_BEFORE_SUBPROCESS_RS: Mapping[str, int] = (
 )
 
 OSS_APPROVED_COMMIT_BEFORE_GROUPS: frozenset[tuple[str, str]] = frozenset({
-    ("packages/store/plugin.toml", "protected_writes"),
+    ("state/store/plugin.toml", "protected_writes"),
     ("packages/services/plugin.toml", "rbac"),
     ("packages/tasks/plugin.toml", "task_dag"),
     ("packages/flywheel/plugin.toml", "landing_gate"),
@@ -1382,11 +1382,11 @@ OSS_APPROVED_COMMIT_BEFORE_CONSUMES_MANIFESTS: frozenset[str] = frozenset(
 # pass-throughs (kept until strict `GraphSchemaRegistry` flips on). Zero
 # grandfathered retired `reply_to` edge writes remain in OSS.
 OSS_ALLOWED_UNTYPED_PUT_EDGE_RS: Mapping[str, int] = {
-    "packages/store/src/store.rs": 1,
+    "state/store/src/store.rs": 1,
 }
 OSS_ALLOWED_UNTYPED_EDGE_PUT_RS: Mapping[str, int] = {
-    "packages/store/src/tools.rs": 2,
-    "packages/store/src/bin/store.rs": 1,
+    "state/store/src/tools.rs": 2,
+    "state/store/src/bin/store.rs": 1,
 }
 OSS_ALLOWED_LEGACY_EDGE_PUT_KIND_RS: Mapping[str, int] = {}
 OSS_ALLOWED_LEGACY_PUT_EDGE_TS: Mapping[str, int] = {}
@@ -2886,7 +2886,7 @@ def scan_typed_edge_writes_with_stats(
           masked=cached.get(rel),
       )
       out.extend(rs_findings)
-      if not rel.startswith("packages/store/"):
+      if not rel.startswith("state/store/"):
         grandfathered_domain += gf
     else:
       ts_findings, gf_ts = _scan_ts_typed_edge_writes_file(
@@ -2902,9 +2902,9 @@ def scan_typed_edge_writes_with_stats(
 
 
 def _collect_rust_registered_typed_edge_kinds(root: pathlib.Path) -> set[str]:
-  """Collects every `TypedEdge::KIND` string registered across `packages/*/src/**/*.rs`."""
-  plugins_dir = root / "packages"
-  if not plugins_dir.is_dir():
+  """Collects every `TypedEdge::KIND` string registered across `{packages,state}/*/src/**/*.rs`."""
+  scan_roots = [d for d in (root / "packages", root / "state") if d.is_dir()]
+  if not scan_roots:
     return set()
   raw_entries: list[tuple[str, str | None]] = []
   impl_re = re.compile(
@@ -2914,32 +2914,33 @@ def _collect_rust_registered_typed_edge_kinds(root: pathlib.Path) -> set[str]:
   kind_re = re.compile(r"\bconst\s+KIND\s*:\s*&\s*'static\s+str\s*=\s*([^;]+);")
   kinds: set[str] = set()
   needed_tails: list[str] = []
-  for dirpath, dirnames, filenames in os.walk(plugins_dir):
-    dirnames[:] = sorted(d for d in dirnames if d not in _EDGE_SKIP_DIRS)
-    dp = pathlib.Path(dirpath)
-    if dp.name == "tests":
-      continue
-    for fn in sorted(filenames):
-      if not fn.endswith(".rs") or fn.endswith("_test.rs"):
+  for plugins_dir in scan_roots:
+    for dirpath, dirnames, filenames in os.walk(plugins_dir):
+      dirnames[:] = sorted(d for d in dirnames if d not in _EDGE_SKIP_DIRS)
+      dp = pathlib.Path(dirpath)
+      if dp.name == "tests":
         continue
-      fpath = dp / fn
-      if "src" not in fpath.relative_to(plugins_dir).parts:
-        continue
-      raw = fpath.read_text(encoding="utf-8", errors="ignore")
-      prod_str: str | None = None
-      if "TypedEdge" in raw:
-        _, prod_str = mask_rust_prod_pair(raw)
-        for im in impl_re.finditer(prod_str):
-          km = kind_re.search(im.group(1))
-          if not km:
-            continue
-          rhs = km.group(1).strip()
-          lit = _decode_rust_str_literal(rhs)
-          if lit is not None:
-            kinds.add(lit)
-          else:
-            needed_tails.append(rhs.split("::")[-1].strip())
-      raw_entries.append((raw, prod_str))
+      for fn in sorted(filenames):
+        if not fn.endswith(".rs") or fn.endswith("_test.rs"):
+          continue
+        fpath = dp / fn
+        if "src" not in fpath.relative_to(plugins_dir).parts:
+          continue
+        raw = fpath.read_text(encoding="utf-8", errors="ignore")
+        prod_str: str | None = None
+        if "TypedEdge" in raw:
+          _, prod_str = mask_rust_prod_pair(raw)
+          for im in impl_re.finditer(prod_str):
+            km = kind_re.search(im.group(1))
+            if not km:
+              continue
+            rhs = km.group(1).strip()
+            lit = _decode_rust_str_literal(rhs)
+            if lit is not None:
+              kinds.add(lit)
+            else:
+              needed_tails.append(rhs.split("::")[-1].strip())
+        raw_entries.append((raw, prod_str))
   if needed_tails:
     tail_set = set(needed_tails)
     tail_decl_re = re.compile(

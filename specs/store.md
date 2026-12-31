@@ -5,27 +5,27 @@ summary: Typed nodes, typed edges, O(1) schema registry, and edge backfill.
 updated: 2026-12-30
 ---
 
-# Domain-Agnostic Typed Graph Store (`packages/store/`)
+# Domain-Agnostic Typed Graph Store (`state/store/`)
 
 Canonical contract for `impromptu_store`'s typed coordination graph substrate.
-`packages/store/` stays strictly domain-free (zero `core/` changes, zero
+`state/store/` stays strictly domain-free (zero `core/` changes, zero
 task/swarm/flywheel/service types or hardcoded domain edge names); owning
 plugins define their concrete Rust node/edge types and register their schemas on
 `StoreHooks` / `ProtectedWrites`.
 
 For crate dependency boundaries, see `ARCHITECTURE.md`. For package structure,
-see `packages/store/README.md`. `StoreBackend` and the typed `store/*` RPC
+see `state/store/README.md`. `StoreBackend` and the typed `store/*` RPC
 catalog are the primary Store contract; `SqliteBackend` and `MemoryBackend` are
 strictly zero-config reference implementations. For the bidirectional worker
 and reviewer propagation checklist across `StoreBackend`, `store/*` RPC/auth,
 tools, CLI, shared conformance, and every `[contracts] store = 1` backend, see
-`packages/store/skills/store/SKILL.md`.
+`state/store/skills/store/SKILL.md`.
 
 --------------------------------------------------------------------------------
 
 ## 1. Canonical Kind Newtypes (`NodeKind` and `EdgeKind`)
 
-`NodeKind` and `EdgeKind` (`packages/store/src/orm.rs`) wrap validated canonical
+`NodeKind` and `EdgeKind` (`state/store/src/orm.rs`) wrap validated canonical
 ASCII identifiers:
 
 -   **Grammar**: `^[a-z]([a-z0-9_.:-]*[a-z0-9_.])?$` (`GRAPH_KIND_PATTERN`),
@@ -75,7 +75,7 @@ structs and enums instead of ad-hoc JSON maps and raw strings:
         (`ActorHandleKind::{Human, Agent, Role}`).
 -   `TypedEdgeRecord<E>`: validated `(src, dst: Handle, kind: EdgeKind,
     created_at)` view checked against `E::KIND`.
--   `Store` client helpers (`packages/store/src/store.rs`):
+-   `Store` client helpers (`state/store/src/store.rs`):
     -   `put_typed<T>`, `put_typed_cas<T>`, `get_typed<T>`, `query_typed<T>`.
     -   `link_typed<E>`, `unlink_typed<E>`, `edges_typed<E>`, `edge_put_typed`.
 
@@ -162,7 +162,7 @@ caller-supplied `&[EdgeBackfillRule]` slice:
 ## 5. SQLite WAL Reader Pool & Connection PRAGMAs (`features = ["sqlite"]`)
 
 `impromptu_store` keeps `default = []` strictly zero-`rusqlite`. When built with
-the opt-in `sqlite` feature (`packages/store/src/{sqlite,sqlite_util}.rs`):
+the opt-in `sqlite` feature (`state/store/src/{sqlite,sqlite_util}.rs`):
 
 -   **Bounded read-only pool + serialized writer**: File-backed WAL stores pair
     one serialized read-write connection (`commit`, `ensure_table`,
@@ -208,7 +208,7 @@ the opt-in `sqlite` feature (`packages/store/src/{sqlite,sqlite_util}.rs`):
 ## 6. Remote Endpoints, URI Redaction & Streaming Export (`store/export`)
 
 -   **Environment-first plugin target resolution**
-    (`packages/store/src/{adapter,rpc_backend}.rs`):
+    (`state/store/src/{adapter,rpc_backend}.rs`):
     `CoreStoreSection::resolve_primary_target_with_env` (and
     `resolve_primary_target_with_env_lookup`) resolves `[store] backend =
     "<name>"` targets from `IMP_<BACKEND>_URL`, `IMP_<BACKEND>_DATABASE`, and
@@ -237,8 +237,8 @@ the opt-in `sqlite` feature (`packages/store/src/{sqlite,sqlite_util}.rs`):
     `[store].path` and `[[stores]]` defaults, and rejects unresolved
     `<redacted>` placeholders.
 -   **Bounded read-only `store/export` RPC**
-    (`packages/store/src/{rpc,memory,sqlite_orm,rpc_server}.rs`,
-    `packages/postgres_store/src/export.rs`):
+    (`state/store/src/{rpc,memory,sqlite_orm,rpc_server}.rs`,
+    `state/postgres/src/export.rs`):
     Admin/unarmed-gated `METHOD_STORE_EXPORT` (`store/export`, rejecting scoped
     or unauthenticated sessions with `Forbidden`) returns cursor-paginated pages
     (`limit` clamped to `1..=5000`, `<= 8 MiB` soft byte cap per SQLite and
@@ -257,9 +257,9 @@ the opt-in `sqlite` feature (`packages/store/src/{sqlite,sqlite_util}.rs`):
     `read_only = true` (`SQLITE_OPEN_READ_ONLY`) and a fresh admin token,
     bypassing `IMP_STORE_SOCKET` and live shared daemon sockets.
 -   **O(1) table revision counters (`store/table_revs`)**
-    (`packages/store/src/{backend,rpc,memory,sqlite,sqlite_orm}.rs` and
-    `packages/store/src/{rpc_backend,rpc_server}.rs`,
-    `packages/postgres_store/src/{backend,orm,queries,mirror_tables}.rs`):
+    (`state/store/src/{backend,rpc,memory,sqlite,sqlite_orm}.rs` and
+    `state/store/src/{rpc_backend,rpc_server}.rs`,
+    `state/postgres/src/{backend,orm,queries,mirror_tables}.rs`):
     `StoreBackend::table_revs` (exposed on `Store` and `scoped_read`
     `METHOD_STORE_TABLE_REVS` = `store/table_revs`) validates up to
     `MAX_SNAPSHOT_READS` (`64`) non-core dynamic ORM table names and returns
@@ -281,7 +281,7 @@ the opt-in `sqlite` feature (`packages/store/src/{sqlite,sqlite_util}.rs`):
     bumped counter across `drop_table` + recreate. Node/edge-only, absent-row
     delete, rolled-back, and `client_op_id`-deduplicated commits leave counters
     unchanged.
--   **PostgreSQL backend & streaming mirror** (`packages/postgres_store/`):
+-   **PostgreSQL backend & streaming mirror** (`state/postgres/`):
     Pure-Rust (`0` `rusqlite`/`openssl`/`pq-sys`; optional `postgres-client`
     feature enabled by default in Cargo, disabled for driverless builds).
     Supports TCP, IPv6, Unix sockets (`?host=/path`, defaulting to
@@ -319,7 +319,7 @@ the opt-in `sqlite` feature (`packages/store/src/{sqlite,sqlite_util}.rs`):
     `migrate_legacy_usage_cursors_from_primary`) leaves single-namespace remote
     and distributed stores' live `quota_profiles`, `quota_snapshots`, and
     `usage_source_cursors` tables intact.
-    `packages/postgres_store/scripts/postgres_store_ctl.sh` provides an
+    `state/postgres/scripts/postgres_store_ctl.sh` provides an
     idempotent, credential-hygienic bootstrap, read-only mirror, isolated
     launch, 1-line `IMP_POSTGRES_URL` endpoint-switching, and cutover/rollback
     helper for both arbitrary remote/TLS/pooled endpoints and optional rootless
@@ -344,30 +344,30 @@ the opt-in `sqlite` feature (`packages/store/src/{sqlite,sqlite_util}.rs`):
     switch, `0400` SQLite freeze, smoke gate, auto-rollback) and 1-command
     lossless rollback.
 -   **Multi-backend conformance & parity gates**
-    (`packages/store/src/conformance.rs`,
-    `packages/store/verifiers/contract_matrix.toml`):
+    (`state/store/src/conformance.rs`,
+    `state/store/verifiers/contract_matrix.toml`):
     `impromptu_store::conformance` (`default = []`, zero `rusqlite`) exposes
     `run_conformance`, `run_conformance_with_clock`,
     `run_op_dedupe_limits_conformance`, `assert_snapshot_parity`, and a
     non-defaulted `BackendCapabilities` struct (asserting deterministic
     non-support and zero partial mutation whenever a flag is `false`).
-    `STORE_METHOD_AUTH_TIERS` (`packages/store/src/rpc_server/auth.rs`) and
+    `STORE_METHOD_AUTH_TIERS` (`state/store/src/rpc_server/auth.rs`) and
     `tools/verify/doctor.sh` (`store-contract-parity`, hard-fail) enforce 1:1
     parity across `StoreBackend` overrides/defaults, classified inherent
     `pub fn`s, `METHOD_STORE_*` RPC/auth/client wiring,
-    `StoreRouter::tool_decls()` vs `packages/store/plugin.toml`,
+    `StoreRouter::tool_decls()` vs `state/store/plugin.toml`,
     `[contracts] store = 1` conformance coverage, and
-    `packages/store/skills/store/SKILL.md`.
+    `state/store/skills/store/SKILL.md`.
 
 --------------------------------------------------------------------------------
 
 ## 7. Composable Pipeline, Read Auth, Delete Visibility & Single-Hook RPC
 
--   **Bridgeable pipeline traits** (`packages/store/src/pipeline.rs`):
+-   **Bridgeable pipeline traits** (`state/store/src/pipeline.rs`):
     `CommitNormalizer`, `CommitValidator`, and `ReadAuthorizer` (plus
     `CommitNormalizeContext`, `CommitValidateContext`, `ReadAuthContext`,
     `ReadAuthorizerHandle`, `PipelineFut`, and `StoreReadFn`) keep
-    `packages/store` `default = []` and domain-free. All inputs and outputs
+    `state/store` `default = []` and domain-free. All inputs and outputs
     (including `CommitCallerAuth` and `ProtectedWritesRules`) implement
     `Serialize + Deserialize` alongside `impromptu_core::StateFn` or
     `StoreReadFn` (never `&Store` or `&dyn StoreBackend`), allowing hosts to
@@ -375,7 +375,7 @@ the opt-in `sqlite` feature (`packages/store/src/{sqlite,sqlite_util}.rs`):
     `CommitMeta::wake_verified` `#[serde(skip)]` (copied explicitly only by
     in-process bridges).
 -   **`CommitNormalizer` ordering & retry purity**
-    (`packages/store/src/hooks.rs`): Runs after `prepare_commit_caller_and_ops`,
+    (`state/store/src/hooks.rs`): Runs after `prepare_commit_caller_and_ops`,
     `compute_commit_request_hash`, and `lookup_commit_dedupe`, and before
     `store.commit.before` hooks (including when zero `.before` hooks are
     registered, retaining recorded preconditions). Each distributed CAS retry
@@ -385,7 +385,7 @@ the opt-in `sqlite` feature (`packages/store/src/{sqlite,sqlite_util}.rs`):
     `validate_multi_user_commit` (reading `store:meta` only on strict failure)
     while preserving server-stamped `CommitMeta` and `event.meta` provenance.
 -   **`CommitValidator` inside `ProtectedWrites`**
-    (`packages/store/src/policy.rs`, `packages/store/plugin.toml`): Stored in a
+    (`state/store/src/policy.rs`, `state/store/plugin.toml`): Stored in a
     `#[serde(skip)]` shared handle mirroring `GraphSchemaHandle`, preserved
     across `update_protected_writes`, `shared_clone`, and
     `clone_live_protected_writes` (`with_protected_writes` also preserves
@@ -395,7 +395,7 @@ the opt-in `sqlite` feature (`packages/store/src/{sqlite,sqlite_util}.rs`):
     "table:*"]`) and must stay pure/idempotent under strict-first human
     `PermissionDenied` retry.
 -   **Bounded `TableVersion` recording**
-    (`packages/store/src/hooks/state_query.rs`): `table:<table>?pk=<val>`
+    (`state/store/src/hooks/state_query.rs`): `table:<table>?pk=<val>`
     (percent-decoded, calling `StoreRead::TableGet`) records
     `Precondition::TableVersion { table, pk, expected }` (`row.version` when
     `Some(v)`, `0` when absent) on primary-backend reads only. It skips
@@ -404,9 +404,9 @@ the opt-in `sqlite` feature (`packages/store/src/{sqlite,sqlite_util}.rs`):
     explicit caller `TableVersion` (and `NodeVersion`) preconditions stay first,
     exact matches deduplicate, and conflicting recorded pins are retained.
 -   **`ReadAuthorizer`, session seams & `*_with_auth` runners**
-    (`packages/store/src/rpc_server/auth.rs`,
-    `packages/store/src/rpc_server/read_policy.rs`,
-    `packages/store/src/rpc_server/runners.rs`):
+    (`state/store/src/rpc_server/auth.rs`,
+    `state/store/src/rpc_server/read_policy.rs`,
+    `state/store/src/rpc_server/runners.rs`):
     `StoreServerAuth::with_read_authorizer` attaches a monotonic
     `ReadAuthorizer` evaluated alongside `SessionReadPolicy` across
     `is_node_visible`, `is_table_readable`, `authorize_scratch_request`,
@@ -429,7 +429,7 @@ the opt-in `sqlite` feature (`packages/store/src/{sqlite,sqlite_util}.rs`):
     `run_unix_store_server_with_auth`, and
     `run_unix_store_server_with_opts_and_auth` inject custom `StoreServerAuth`
     configuration while preserving `for_unix_socket` sidecar token cleanup.
--   **Deleted-node visibility** (`packages/store/src/backend.rs`):
+-   **Deleted-node visibility** (`state/store/src/backend.rs`):
     `node_deleted_payload` stamps pre-delete `owner`, normalized `visibility`
     markers (`[]` when unrestricted), and optional `channel` alongside `id` and
     `tags` across every backend. `SessionReadPolicy::is_event_visible` fails
@@ -446,8 +446,8 @@ the opt-in `sqlite` feature (`packages/store/src/{sqlite,sqlite_util}.rs`):
     stalled cursors; direct `store/read` calls hitting the scan budget with zero
     visible events fail with an explicit error naming `store/events_page`.
 -   **Single-hook remote RPC & `mutable_tag_prefixes`**
-    (`packages/store/src/rpc.rs`, `packages/store/src/rpc_server.rs`,
-    `packages/store/src/rpc_backend.rs`): When `backend.is_remote_rpc()` is
+    (`state/store/src/rpc.rs`, `state/store/src/rpc_server.rs`,
+    `state/store/src/rpc_backend.rs`): When `backend.is_remote_rpc()` is
     `true`, authoritative opens and `store/open_sibling` skip `ensure_hooks`,
     `run_initializer_once`, `attach_auth_resolver`, `load_oop_store_plugins`,
     `replay_after_cursor`, and `start_periodic_cron_tick`, and read-verify
@@ -460,8 +460,8 @@ the opt-in `sqlite` feature (`packages/store/src/{sqlite,sqlite_util}.rs`):
     empty/omitted) while `update_protected_writes` remains `Err` on remote
     clients.
 -   **Server-clock leased 2-phase `op_dedupe` (`store/renew_op`)**
-    (`packages/store/src/{backend,memory,sqlite,rpc,rpc_backend,rpc_server}.rs`,
-    `packages/postgres_store/src/{backend,op_dedupe,queries,schema}.rs`):
+    (`state/store/src/{backend,memory,sqlite,rpc,rpc_backend,rpc_server}.rs`,
+    `state/postgres/src/{backend,op_dedupe,queries,schema}.rs`):
     `reserve_op` stamps `lease_expires_at_ms = now_ms + OP_DEDUPE_LEASE_TTL_MS`
     (`60_000` ms) and binds `renew_op` (`METHOD_STORE_RENEW_OP` =
     `store/renew_op`, `scoped_write`, gated via `authorize_commit_for_store`),
@@ -476,8 +476,8 @@ the opt-in `sqlite` feature (`packages/store/src/{sqlite,sqlite_util}.rs`):
     via idempotent migration `0002_op_dedupe_lease_expires_at_ms` while keeping
     `POSTGRES_SCHEMA_VERSION = 1` and `OopPgDriver` wire JSON unchanged.
 -   **Distributed fenced `.after` & `cron.tick` tailer**
-    (`packages/store/src/{backend,hooks,hooks/after_loop,policy}.rs`,
-    `packages/postgres_store/src/op_dedupe.rs`): `ProtectedWrites` restricts
+    (`state/store/src/{backend,hooks,hooks/after_loop,policy}.rs`,
+    `state/postgres/src/op_dedupe.rs`): `ProtectedWrites` restricts
     `lease:store:*` mutations to `STORE_PRINCIPAL` and exempts
     `lease:store:<key>` (`"lease"` tag) from `enforce_registered_schemas` only
     when no `"lease"` `NodeSchema` is registered.

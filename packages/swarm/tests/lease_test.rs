@@ -7,7 +7,7 @@ mod support;
 use support::register_swarm_schemas_on_store;
 #[allow(unused_imports)]
 use impromptu_core::state::StoreBackendExt;
-#[path = "../../postgres_store/tests/support/mod.rs"]
+#[path = "../../../state/postgres/tests/support/mod.rs"]
 mod pg_support;
 
 use impromptu_core::matches_event;

@@ -67,7 +67,7 @@ pub struct PolicySeedReport {
     pub view_classes_seeded: usize,
 }
 
-/// Fail-closed Store policy/protocol/view seeding hook implemented by `packages/store`
+/// Fail-closed Store policy/protocol/view seeding hook implemented by `state/store`
 /// and wired into `imp/src/pkg/` (`specs/packages.md` §§2.7, 4.5.4, `FB-3`).
 pub trait PolicyAndStoreSeeder: Send + Sync {
     fn apply_policy_overlays<'a>(

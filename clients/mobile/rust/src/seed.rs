@@ -1163,7 +1163,7 @@ fn normalize_seeded_timestamps(db_path: &Path) -> Result<(), String> {
         }
     }
 
-    // Normalize the `models` ORM table (`packages/store` names ORM tables `spec.name` directly
+    // Normalize the `models` ORM table (`state/store` names ORM tables `spec.name` directly
     // with JSON metadata column `meta`) so zero live build-clock epochs remain in `demo.sqlite`.
     let has_models_table: bool = conn
         .query_row(

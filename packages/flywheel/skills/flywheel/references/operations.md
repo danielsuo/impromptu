@@ -74,9 +74,9 @@ Runs on `store.commit.after` at `status:done` and via `flywheel_cleanup`
 Primitive (`core/`)       | Contract                                                                                                                            | Pairing
 ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | -------
 `Context` + `Extensions`  | `funcs`, `sources`, CoW `Extensions`, `StateFn`/`StatePutFn`, `RunDriver`, `ForkHook`, `fork()`, transactional `install()`, `run()` | `packages/turn/` (`Turn`, `Model`), `core/src/watch.rs` (`ConfigWatch<T>`)
-`Event` + `EventQueue`    | `{ kind, payload, priority, meta }`, priority-then-FIFO, single-event write-before-emit dispatch                                    | `packages/store_http/src/server.rs`, `clients/web/core/motion.ts`
+`Event` + `EventQueue`    | `{ kind, payload, priority, meta }`, priority-then-FIFO, single-event write-before-emit dispatch                                    | `state/http/src/server.rs`, `clients/web/core/motion.ts`
 `Func` (`on` + `StateFn`) | `(Input, Option<StateFn>) -> BoxFut<Result<Output, String>>`, `OR` dispatch, `state_patch`                                          | `DoorClass` (`packages/turn/`), `clients/web/core/doors.ts`
-`Source`                  | Async producer pushing `Event`s until `CancellationToken`                                                                           | `packages/store/src/watcher.rs`, `packages/cron/`, `clients/web/core/host/store.ts`
+`Source`                  | Async producer pushing `Event`s until `CancellationToken`                                                                           | `state/store/src/watcher.rs`, `packages/cron/`, `clients/web/core/host/store.ts`
 `emit` (`EmitRouter`)     | Depth-bounded (`16`) local + `<scheme>://` routing via `Func` handlers                                                              | Cross-actor wakes & UI/net delivery
 `Plugin` (`core::Plugin`) | Atomic install/toggle group bridged to `plugin.toml` `[[groups]]` (`rpc_version = 1`, `config/reload`)                              | `packages/services/src/plugin_host/`, `clients/web/components/`, `packages/services/src/contracts/`
 
@@ -102,7 +102,7 @@ Primitive (`core/`)       | Contract                                            
     `./tools/verify/compile.sh --changed-only` (scoped
     `-p <crate> --all-targets`
     on the primary toolchain with conservative `--workspace` fallback on
-    root/`core/`/`packages/store/`/`tools/verify/` edits) or
+    root/`core/`/`state/store/`/`tools/verify/` edits) or
     `./tools/verify/compile.sh --full` (workspace + dual-toolchain `1.93.0` &
     `1.101.0` clippy + `./clients/web/scripts/build_frontend.sh --check`); for direct
     `cargo` calls, set `RUSTUP_TOOLCHAIN=1.101.0` as the primary toolchain when
@@ -177,8 +177,8 @@ Primitive (`core/`)       | Contract                                            
 
 Touch **X**                                                                                  | Update / Verify **Y**                                                                                                            | Gate
 -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ----
-`core/`, `imp/`, `packages/{turn,services,store,tasks,swarm,tape,flywheel}/`, `clients/web/` contracts | Sync `references/{kernel,store,swarm,ui}.md` status tags                                                                         | Review + `doctor.sh` `#11h`
-`packages/store/`, `packages/postgres_store/`, or any `[contracts] store = 1` backend          | Follow `packages/store/skills/store/SKILL.md`: sync API/RPC/auth/tools, `conformance.rs`, `contract_matrix.toml`, sibling impls   | `doctor.sh` `store-contract-parity`
+`core/`, `imp/`, `state/store/`, `packages/{turn,services,tasks,swarm,tape,flywheel}/`, `clients/web/` contracts | Sync `references/{kernel,store,swarm,ui}.md` status tags                                                                         | Review + `doctor.sh` `#11h`
+`state/store/`, `state/postgres/`, or any `[contracts] store = 1` backend          | Follow `state/store/skills/store/SKILL.md`: sync API/RPC/auth/tools, `conformance.rs`, `contract_matrix.toml`, sibling impls   | `doctor.sh` `store-contract-parity`
 `.ts` / `.tsx` (`clients/web/`, `packages/*/ui/`)                                                      | `./clients/web/scripts/build_frontend.sh`, sync `references/ui-feature-map.md`, `test.sh --ui` (`--full-ui` for shared core)              | `doctor.sh` `#10f/#10h/#11i`
 `packages/*/plugin.toml`, `[[groups]]`, `Func.meta`, node/edge/event kinds                    | Single owner + registered typed kind, `annotate_contract`, enabled + disabled tests                                              | `doctor.sh`, contracts
 Crate deps/files (`core/`, `imp/`, `clients/web/`, `tools/eval/`, `tools/verify/`, `packages/*`)                | Sync owning `Cargo.toml` (+ co-located build file) and `README.md` (`packages/README.md` for `packages/*`)                         | `doctor.sh`, `compile.sh`

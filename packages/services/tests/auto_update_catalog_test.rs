@@ -232,7 +232,7 @@ async fn source_checkout_detector_distinguishes_clean_commit_dirty_and_ui_only()
     for i in 2..=25 {
         let (rel, msg) = match i % 4 {
             0 => ("packages/tasks/ui/index.ts", format!("tasks/ui: refine stage row {i}")),
-            1 => ("packages/store/src/lib.rs", format!("store: tighten index check {i}")),
+            1 => ("state/store/src/lib.rs", format!("store: tighten index check {i}")),
             2 => ("packages/flywheel/src/lib.rs", format!("flywheel: guard bridge {i}")),
             _ => ("packages/workbench/ui/app.ts", format!("ui: polish toolbar {i}")),
         };

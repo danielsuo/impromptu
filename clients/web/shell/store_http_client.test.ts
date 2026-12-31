@@ -1,6 +1,6 @@
 /**
  * Hermetic unit and wire-parity suite for `clients/web/shell/store_http_client.ts`
- * against a local `node:http` server mirroring `packages/store_http`.
+ * against a local `node:http` server mirroring `state/http`.
  */
 
 import assert from 'node:assert/strict';
@@ -24,7 +24,7 @@ import {
   parseStoreConfigJson,
 } from './store_http_client.ts';
 
-// Exact CORS_ALLOW_HEADERS from packages/store_http/src/auth.rs.
+// Exact CORS_ALLOW_HEADERS from state/http/src/auth.rs.
 const CORS_ALLOW_HEADERS = new Set([
   'authorization',
   'content-type',
@@ -37,7 +37,7 @@ const CORS_ALLOW_HEADERS = new Set([
   'x-imp-protocol-version',
 ]);
 
-// Exact CommitRequest fields (deny_unknown_fields) from packages/store_http/src/handlers.rs.
+// Exact CommitRequest fields (deny_unknown_fields) from state/http/src/handlers.rs.
 const COMMIT_FIELDS = new Set([
   'caller',
   'preconditions',

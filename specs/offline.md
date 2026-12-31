@@ -19,7 +19,8 @@ Pair with `clients/web/SPEC.md`, [`mobile-native.md`](mobile-native.md), and
 
 The server `store.db` stays the single source of truth. Rather than adding a
 parallel cache or sync engine, this spec wires and minimally extends the
-primitives already in `clients/web/core/`, `clients/web/src/`, and `packages/store/`, and removes
+primitives already in `clients/web/core/`, `clients/web/src/`, and
+`state/store/`, and removes
 duplicate Workbench-only persistence:
 
 1.  **Three-layer read-through cache:** (a) atomic `ui_version`-pinned app-shell
@@ -160,7 +161,7 @@ by M1–M3.
 -   **`clients/web/core/dispatch.ts` & `format.ts`:** `mintClientOpId` and
     `formatRelativeTime` / `formatBytes` already exist and are reused directly.
 
-### 2.2 `clients/web/src/` & `packages/store/`
+### 2.2 `clients/web/src/` & `state/store/`
 
 -   **Shell, assets & `/sw.js` (`asset_pack.rs`, `server.rs`):** `handle_hello`
     (`GET /.well-known/impromptu`, `GET /api/hello`, auth-exempt) exposes
@@ -206,7 +207,7 @@ by M1–M3.
     `private, max-age=31536000, immutable` per
     [`mobile-native.md`](mobile-native.md) §3.2.
 -   **Commits, dedup & op probing (`api.rs`, `api_ops.rs`, `sse.rs`,
-    `packages/store/src/{backend,store}.rs`):** `POST /api/commit`
+    `state/store/src/{backend,store}.rs`):** `POST /api/commit`
     (`handle_post_commit`) checks `Store::lookup_commit_dedupe` and commits via
     `Store::commit_with_meta`, returning `409 E_IDEMPOTENCY_MISMATCH` on payload
     mismatch and `409 E_CAS_CONFLICT`

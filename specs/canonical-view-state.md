@@ -17,7 +17,7 @@ consistently across every view.
 This contract splits cross-view consistency into two cases, strictly inside the
 **Actors · Scoped State · Protocols** ontology
 ([`scoped-state.md`](scoped-state.md)), with **zero `core/` LOC** and zero
-domain logic added to `packages/store/`:
+domain logic added to `state/store/`:
 
 1.  **Case 1 — Same entity, different presentation:** One canonical Store node,
     zero copied lifecycle state. User- or LLM-massaged views attach a read-only
@@ -39,7 +39,7 @@ domain logic added to `packages/store/`:
 
 | Layer | Owns | Explicitly does NOT own |
 |---|---|---|
-| **Store** (`packages/store/`, `packages/store_http/`) | Domain-free `Node`, typed `Edge`, tags, `Node.version` CAS (`Precondition::NodeVersion`), atomic multi-op commits (`POST /api/v1/commit`), `client_op_id` dedupe, `GraphSchemaRegistry` / `CommitValidator` enforcement, `scope_id` + `ScopeToken` + `epoch` + owner-protected `policy:*`, and SSE (`GET /api/v1/events`). | Domain lifecycle states, view-specific filters, overlay re-massaging, or cross-protocol transition rules. |
+| **Store** (`state/store/`, `state/http/`) | Domain-free `Node`, typed `Edge`, tags, `Node.version` CAS (`Precondition::NodeVersion`), atomic multi-op commits (`POST /api/v1/commit`), `client_op_id` dedupe, `GraphSchemaRegistry` / `CommitValidator` enforcement, `scope_id` + `ScopeToken` + `epoch` + owner-protected `policy:*`, and SSE (`GET /api/v1/events`). | Domain lifecycle states, view-specific filters, overlay re-massaging, or cross-protocol transition rules. |
 | **Package Protocols** (`[slots.protocol]` + `[slots.state]` in `packages/*`) | Canonical entity schemas, declared action verbs, typed lifecycle edges, canonical `snoozed_until_ms` / `dismissed_at_ms` fields, and atomic bidirectional edge-propagating transitions (plus bounded idempotent `AfterCommitHandler`s where single-commit authority does not apply). | View-specific UI chrome, layout, LLM-massaged prose, or per-view snooze/dismiss silos. |
 | **View Construction & Runtime** (`packages/views/`, `clients/web/manifest/`, `clients/web/src/`, `clients/web/core/`, `packages/*/ui/`) | Presentation layout, `view_overlay` nodes and `imp.view@1` `presents` bindings (`ref` + `source_rev`), reactive SSE joins onto live canonical nodes, `source_rev` staleness markers, and strict binding of every mutating control to `{ target_ref, verb, params, expected_rev }`. | Competing `status`, `decision`, `triage_state`, or `waiting` fields; view-private snooze/dismiss maps; direct ad-hoc tag stripping that bypasses protocol verbs. |
 
@@ -493,7 +493,7 @@ module (and eliminate duplicate/inflated counts):
     `resolves` / `superseded_by` edge.
 -   Propagation commits never re-emit the triggering event kind and remain
     bounded well below `DEFAULT_MAX_COMMIT_DEPTH = 16`
-    (`packages/store/src/hooks.rs`).
+    (`state/store/src/hooks.rs`).
 -   Events or nodes carrying `CommitProvenance::UntrustedData` (or non-human
     callers lacking a verified canonical verdict/decision edge) cannot trigger
     decision actuation, `wait.clear` with `cancel_linked_decision`,
@@ -502,7 +502,7 @@ module (and eliminate duplicate/inflated counts):
 ## 4. Disjoint Implementation Plan (`V1` / `V2` / `V3`)
 
 The three slices below have pairwise-disjoint file sets and zero `core/` or
-`packages/store/` edits. Note: `imp/src/builtins.rs` sits in the protected
+`state/store/` edits. Note: `imp/src/builtins.rs` sits in the protected
 `imp/` root and requires `IMPROMPTU_OWNER_APPROVED_CORE=1` for its two
 registration lines in `V1`.
 
@@ -661,7 +661,7 @@ registration lines in `V1`.
 -   Forcing all users into a single unified inbox or removing Chat, Tasks,
     Flywheel, Brief, CoS Cockpit, or custom views.
 -   Adding any `core/` LOC, new `PackageManifest` keys, or domain-specific
-    lifecycle logic inside `packages/store/` or `packages/store_http/`.
+    lifecycle logic inside `state/store/` or `state/http/`.
 -   Automatically invoking an LLM on SSE updates to re-massage stale
     `view_overlay` prose (re-massaging is always lazy and opt-in).
 -   Minting a duplicate `supersedes` wire edge alongside existing
