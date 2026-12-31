@@ -5219,10 +5219,10 @@ fn fast_path_shared_boundary_precision_positive_and_negative() {
     for path in [
         "imp/src/lib.rs",
         "clients/web/core/state.ts",
-        "agents/lead/AGENT.md",
+        "agent/profiles/lead/AGENT.md",
         "packages/turn/src/lib.rs",
         "packages/models/src/lib.rs",
-        "packages/agents/src/lib.rs",
+        "agent/src/lib.rs",
         "defs.bzl",
         "vendor/packaging.bzl",
         "plugin.toml",

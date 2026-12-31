@@ -66,6 +66,7 @@ pub(super) fn collect_manifest_dirs(
 
     if all {
         let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
+        push_dir(&mut dirs, &mut seen, cwd.join("agent"));
         for container in ["packages", "state"] {
             let local_plugins = cwd.join(container);
             if local_plugins.is_dir() {

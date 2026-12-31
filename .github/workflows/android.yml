@@ -9,6 +9,7 @@ on:
     paths:
       - 'clients/mobile/**'
       - 'clients/web/**'
+      - 'agent/ui/**'
       - 'packages/*/ui/**'
       - '.github/workflows/android.yml'
   workflow_dispatch:

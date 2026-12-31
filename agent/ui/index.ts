@@ -1,4 +1,4 @@
-// `packages/agents/ui/` thin lazy entrypoint: registers `agents.runtimes` over
+// `agent/ui/` thin lazy entrypoint: registers `agents.runtimes` over
 // `@imp/core/widgets`, lazily mounts `agents_panel.js`, and re-exports typed models.
 
 import type { ImpClient } from '@imp/core/host/client';

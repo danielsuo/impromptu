@@ -48,11 +48,17 @@ function walkFiles(dir: string, ext: string, skipScripts = false): string[] {
 }
 
 function pluginUiDirs(): string[] {
-  if (!existsSync(PLUGINS_DIR)) return [];
-  return readdirSync(PLUGINS_DIR, { withFileTypes: true })
-    .filter((d) => d.isDirectory() && existsSync(join(PLUGINS_DIR, d.name, 'ui')))
-    .map((d) => join(PLUGINS_DIR, d.name, 'ui'))
-    .sort();
+  const dirs: string[] = [];
+  const agentUi = join(REPO_DIR, 'agent', 'ui');
+  if (existsSync(agentUi)) dirs.push(agentUi);
+  if (existsSync(PLUGINS_DIR)) {
+    for (const d of readdirSync(PLUGINS_DIR, { withFileTypes: true })) {
+      if (d.isDirectory() && existsSync(join(PLUGINS_DIR, d.name, 'ui'))) {
+        dirs.push(join(PLUGINS_DIR, d.name, 'ui'));
+      }
+    }
+  }
+  return dirs.sort();
 }
 
 function relPath(abs: string): string {

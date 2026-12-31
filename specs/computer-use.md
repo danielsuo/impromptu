@@ -612,7 +612,7 @@ held-input state, and `paused_human_takeover`) cannot be reached by calling
 `clients/web/src/diff_rpc.rs:1096` and `clients/web/src/views_rpc.rs:1201`). With `0 LOC` in
 `core/` and `imp/`, `packages/computer` and `clients/web/src/computer_rpc.rs` rendezvous
 over an owner-only per-session Unix domain socket (mirroring
-`packages/agents/src/hook_bridge.rs:167-199, 985-1009`):
+`agent/src/hook_bridge.rs:167-199, 985-1009`):
 
 1.  **Shared deterministic rendezvous root & globally unique per-session
     directory (`packages/computer/src/rendezvous.rs`, introduced in `CU-5` and

@@ -611,10 +611,7 @@ pub fn classify_change_path_area(path: &str) -> Option<&'static str> {
     if low.starts_with("packages/cos/") {
         return Some("CoS");
     }
-    if low.starts_with("state/store/")
-        || low.starts_with("state/http/")
-        || low.starts_with("state/postgres/")
-    {
+    if low.starts_with("state/") {
         return Some("Store");
     }
     if low.starts_with("packages/swarm/") {
@@ -630,10 +627,7 @@ pub fn classify_change_path_area(path: &str) -> Option<&'static str> {
     {
         return Some("UI");
     }
-    if low.starts_with("packages/agents/")
-        || low.starts_with("packages/turn/")
-        || low.starts_with("agents/")
-    {
+    if low.starts_with("agent/") || low.starts_with("packages/turn/") {
         return Some("Agents");
     }
     if low.starts_with("packages/services/")

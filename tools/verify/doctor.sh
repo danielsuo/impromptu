@@ -272,7 +272,7 @@ if [[ "${CHANGED_ONLY}" == "1" && "${UI_ONLY}" == "0" ]]; then
         _need_docs=1
       fi
       case "${_cf}" in
-        clients/web/*|packages/*/ui/*|*/plugins/*/ui/*|clients/mobile/*|tsconfig*.json|*/plugin.toml|packages/workbench/*|packages/flywheel/skills/flywheel/references/ui*|skills/README.md|specs/visual-style.md|package.json|*/package.json|package-lock.json|*/package-lock.json|npm-shrinkwrap.json|*/npm-shrinkwrap.json|pnpm-lock.yaml|*/pnpm-lock.yaml|pnpm-workspace.yaml|*/pnpm-workspace.yaml|yarn.lock|*/yarn.lock|bun.lock|*/bun.lock|bun.lockb|*/bun.lockb|node_modules|node_modules/*|*/node_modules/*|*.ts|*.tsx|*.mts|*.cts|*.js|*.mjs|*.cjs|*.jsx|*.css|*.html|*.svg)
+        clients/web/*|agent/ui/*|packages/*/ui/*|*/plugins/*/ui/*|clients/mobile/*|tsconfig*.json|*/plugin.toml|packages/workbench/*|packages/flywheel/skills/flywheel/references/ui*|skills/README.md|specs/visual-style.md|package.json|*/package.json|package-lock.json|*/package-lock.json|npm-shrinkwrap.json|*/npm-shrinkwrap.json|pnpm-lock.yaml|*/pnpm-lock.yaml|pnpm-workspace.yaml|*/pnpm-workspace.yaml|yarn.lock|*/yarn.lock|bun.lock|*/bun.lock|bun.lockb|*/bun.lockb|node_modules|node_modules/*|*/node_modules/*|*.ts|*.tsx|*.mts|*.cts|*.js|*.mjs|*.cjs|*.jsx|*.css|*.html|*.svg)
           _need_ui=1
           _matched=1
           ;;
@@ -284,19 +284,19 @@ if [[ "${CHANGED_ONLY}" == "1" && "${UI_ONLY}" == "0" ]]; then
           ;;
       esac
       case "${_cf}" in
-        *.rs|*/Cargo.toml|*/BUILD|*/BUILD.bazel|*/plugin.toml|state/*/src/*|state/*/tests/*|state/*/verifiers/*|packages/*/src/*|packages/*/tests/*|packages/*/verifiers/*|tools/eval/*|clients/mobile/push-relay/*|clients/web/src/*|clients/web/manifest/*|clients/web/Cargo.toml|clients/web/BUILD|clients/web/embedded_assets/*|clients/web/skills/construct-view/*|clients/mobile/rust/*|*/plugins/*/src/*|*/plugins/*/tests/*)
+        *.rs|*/Cargo.toml|*/BUILD|*/BUILD.bazel|*/plugin.toml|state/*/src/*|state/*/tests/*|state/*/verifiers/*|agent/src/*|agent/tests/*|agent/verifiers/*|packages/*/src/*|packages/*/tests/*|packages/*/verifiers/*|tools/eval/*|clients/mobile/push-relay/*|clients/web/src/*|clients/web/manifest/*|clients/web/Cargo.toml|clients/web/BUILD|clients/web/embedded_assets/*|clients/web/skills/construct-view/*|clients/mobile/rust/*|*/plugins/*/src/*|*/plugins/*/tests/*)
           _need_rust=1
           _need_arch=1
           _matched=1
           ;;
       esac
       case "${_cf}" in
-        ARCHITECTURE.md|packages/README.md|state/README.md)
+        ARCHITECTURE.md|packages/README.md|state/README.md|agent/README.md)
           _need_arch=1
           ;;
       esac
       case "${_cf}" in
-        *.md|*.markdown|*.rst|*.txt|specs/*|skills/*|agents/*|tools/scripts/*|*/skills/*|*.sh|*.py|*.bzl|*.orig|*.rej|LICENSE)
+        *.md|*.markdown|*.rst|*.txt|specs/*|skills/*|agent/profiles/*|tools/scripts/*|*/skills/*|*.sh|*.py|*.bzl|*.orig|*.rej|LICENSE)
           _need_docs=1
           _matched=1
           ;;
@@ -392,13 +392,13 @@ else
     while IFS= read -r _cf; do
       [[ -z "${_cf}" ]] && continue
       case "${_cf}" in
-        core/src/*|imp/src/*|tools/eval/src/*|clients/web/src/*|clients/web/manifest/src/*|clients/mobile/src/*|clients/mobile/push-relay/src/*|state/*/src/*|packages/*/src/*)
+        core/src/*|imp/src/*|agent/src/*|tools/eval/src/*|clients/web/src/*|clients/web/manifest/src/*|clients/mobile/src/*|clients/mobile/push-relay/src/*|state/*/src/*|packages/*/src/*)
           [[ -f "${ROOT}/${_cf}" ]] && SRC_DIRS+=("${ROOT}/${_cf}")
           ;;
       esac
     done <<< "${DOCTOR_CHANGED_FILES}"
   else
-    for d in "${ROOT}/core/src" "${ROOT}/imp/src" "${ROOT}/tools/eval/src" "${ROOT}/clients/web/src" "${ROOT}/clients/web/manifest/src" "${ROOT}/clients/mobile/src" "${ROOT}/clients/mobile/push-relay/src"; do
+    for d in "${ROOT}/core/src" "${ROOT}/imp/src" "${ROOT}/agent/src" "${ROOT}/tools/eval/src" "${ROOT}/clients/web/src" "${ROOT}/clients/web/manifest/src" "${ROOT}/clients/mobile/src" "${ROOT}/clients/mobile/push-relay/src"; do
       [[ -d "${d}" ]] && SRC_DIRS+=("${d}")
     done
     for d in "${ROOT}"/state/*/src "${ROOT}"/packages/*/src; do
@@ -410,7 +410,7 @@ else
     grep -rnE "Mock[A-Za-z0-9_]*|MOCK_" "${SRC_DIRS[@]}" >&2
     exit 1
   fi
-  echo "  ✓ Zero Mock*/MOCK_ test doubles in production {core,imp,state/*,packages/*,tools/eval,clients/web,clients/web/manifest,clients/mobile,clients/mobile/push-relay}/src"
+  echo "  ✓ Zero Mock*/MOCK_ test doubles in production {core,imp,state/*,agent,packages/*,tools/eval,clients/web,clients/web/manifest,clients/mobile,clients/mobile/push-relay}/src"
 fi
 
 _run_doctor_python "${ROOT}" "${VERBOSE}" "${STRICT_ARCH}" "${SCRIPT_DIR}" "${UI_ONLY}" "${SKIP_BUILD_FE}" \
@@ -710,6 +710,7 @@ imp_dir = root / "imp"
 plugins_dir = root / "packages"
 state_dir = root / "state"
 store_dir = state_dir / "store"
+agent_dir = root / "agent"
 ui_dir = root / "clients" / "web"
 eval_dir = root / "tools" / "eval"
 mobile_dir = root / "clients" / "mobile"
@@ -1049,7 +1050,7 @@ def walk_files(tops: tuple[Path, ...], exts: tuple[str, ...]):
                     yield p, p.relative_to(root).as_posix()
 
 
-oss_tops = (core_dir, imp_dir, state_dir, plugins_dir, eval_dir, ui_dir, mobile_dir)
+oss_tops = (core_dir, imp_dir, state_dir, agent_dir, plugins_dir, eval_dir, ui_dir, mobile_dir)
 
 
 def _compute_scoped_crate_tops() -> tuple[Path, ...]:
@@ -1068,7 +1069,7 @@ def _compute_scoped_crate_tops() -> tuple[Path, ...]:
             chosen.add(eval_dir)
         elif parts[0] == "clients" and len(parts) >= 2 and parts[1] in ("web", "mobile"):
             chosen.add(root / "clients" / parts[1])
-        elif parts[0] in ("core", "imp"):
+        elif parts[0] in ("core", "imp", "agent"):
             chosen.add(root / parts[0])
     # Keep #15b view-safety-parity paired across packages/views, clients/web/manifest/src, and clients/web/src/surface_verify.rs.
     if _diff_touches_prefix("packages/views/", "clients/web/src/", "clients/web/manifest/src/", "clients/web/skills/construct-view/"):
@@ -1125,7 +1126,7 @@ def _find_nearest_vcs_root(start: Path) -> tuple[Path | None, bool, bool]:
 
 
 _OSS_RESERVED_TOP_DIRS = frozenset({
-    "agents", "clients", "core", "dist", "docs", "eval", "imp", "mobile", "node_modules",
+    "agent", "agents", "clients", "core", "dist", "docs", "eval", "imp", "mobile", "node_modules",
     "packages", "scripts", "skills", "specs", "state", "target", "todo", "tools", "ui", "verifiers",
 })
 
@@ -1457,7 +1458,7 @@ if not ui_only:
         "core/src/process.rs", "core/src/policy.rs", "core/src/policy_resources.rs",
         "core/src/resources.rs", "core/src/input.rs", "core/src/tools.rs", "core/src/turn.rs",
         "core/src/model.rs", "core/src/cli.rs", "core/src/bin",
-        "agent", "plugins/tools",
+        "plugins/tools",
         "clients/web/sdk", "clients/web/tmux", "clients/web/src/tmux_ui", "clients/web/layouts", "clients/web/assets",
         "clients/web/widgets", "clients/web/presets", "clients/web/types",
         "clients/web/core/workspace", "clients/web/core/selection_bus", "clients/web/core/sse_mux",
@@ -1468,7 +1469,7 @@ if not ui_only:
             errors.append(f"Retired legacy path still exists: {retired}")
     for legacy_compat in sorted(ui_dir.rglob("compat.css")) if (run_ui and ui_dir.is_dir()) else ():
         errors.append(f"Retired legacy compat.css still exists: {legacy_compat.relative_to(root).as_posix()}")
-    for legacy_plug_assets in sorted(plugins_dir.glob("*/assets")) if (run_ui and plugins_dir.is_dir()) else ():
+    for legacy_plug_assets in (([agent_dir / "assets"] if (agent_dir / "assets").exists() else []) + (sorted(plugins_dir.glob("*/assets")) if plugins_dir.is_dir() else [])) if run_ui else ():
         errors.append(f"Retired legacy plugin assets dir still exists: {legacy_plug_assets.relative_to(root).as_posix()}")
     for legacy_comp in sorted((ui_dir / "components").glob("legacy_*.ts")) if (run_ui and (ui_dir / "components").is_dir()) else ():
         errors.append(f"Retired legacy component shim still exists: {legacy_comp.relative_to(root).as_posix()}")
@@ -1684,11 +1685,17 @@ if not ui_only:
     all_package_crates = sorted(
         (
             d
-            for _base in (plugins_dir, state_dir)
-            if _base.is_dir()
-            for d in _base.iterdir()
-            if d.is_dir() and d.name not in ("src", "tests", "target") and not d.name.startswith(".")
-            and ((d / "Cargo.toml").is_file() or any(d.rglob("*.rs")))
+            for d in (
+                ([agent_dir] if agent_dir.is_dir() else [])
+                + [
+                    c
+                    for _base in (plugins_dir, state_dir)
+                    if _base.is_dir()
+                    for c in _base.iterdir()
+                    if c.is_dir() and c.name not in ("src", "tests", "target") and not c.name.startswith(".")
+                ]
+            )
+            if (d / "Cargo.toml").is_file() or any(d.rglob("*.rs"))
         ),
         key=lambda p: p.relative_to(root).as_posix(),
     )
@@ -1701,7 +1708,7 @@ if not ui_only:
     if (root / "tools" / "verify" / "arch_ratchet.toml").is_file() and not self_plugins:
         errors.append("packages/: discovered 0 plugin.toml workspace crates (fail-closed)")
     if (root / "tools" / "verify" / "arch_ratchet.toml").is_file():
-        for _old_top, _new_top in (
+        _retired_tops = (
             ("plugins", "packages"),
             ("verifiers", "tools/verify"),
             ("eval", "tools/eval"),
@@ -1709,16 +1716,47 @@ if not ui_only:
             ("scripts", "tools/scripts"),
             ("ui", "clients/web"),
             ("mobile", "clients/mobile"),
-        ):
-            if (root / _old_top).exists():
+            ("agents", "agent/profiles"),
+        )
+        for _old_top, _new_top in _retired_tops:
+            if (root / _old_top).exists() or (root / _old_top).is_symlink():
                 errors.append(f"{_old_top}/: retired top-level {_old_top}/ directory exists; relocate into {_new_top}/")
         for _old_pkg, _new_pkg in (
             ("packages/store", "state/store"),
             ("packages/store_http", "state/http"),
             ("packages/postgres_store", "state/postgres"),
+            ("packages/agents", "agent"),
         ):
-            if (root / _old_pkg).exists():
+            if (root / _old_pkg).exists() or (root / _old_pkg).is_symlink():
                 errors.append(f"{_old_pkg}/: retired {_old_pkg}/ directory exists; relocate into {_new_pkg}/")
+        _CANONICAL_OSS_TOP_DIRS = frozenset({
+            "agent", "clients", "core", "imp", "packages",
+            "skills", "specs", "state", "tools",
+        })
+        _IGNORED_TOP_DIRS = frozenset({"target", "dist", "node_modules", "__pycache__", "mutants.out"})
+        _stack_top_names = {d.name for d in _discover_stack_dirs(root)}
+        _retired_top_names = {old for old, _ in _retired_tops}
+        _actual_oss_tops = {
+            e.name
+            for e in root.iterdir()
+            if e.is_dir()
+            and not e.name.startswith((".", "bazel-", "bla" + "ze-"))
+            and e.name not in _IGNORED_TOP_DIRS
+            and e.name not in _stack_top_names
+        }
+        _JUNK_TOP_DIRS = frozenset({"contracts", "utils", "util", "common", "helpers", "shared"})
+        for _stray_top in sorted(_actual_oss_tops - _CANONICAL_OSS_TOP_DIRS - _retired_top_names):
+            _tag = "[boundary-no-contracts-dir] " if _stray_top in _JUNK_TOP_DIRS else ""
+            errors.append(
+                f"{_tag}{_stray_top}/: unexpected top-level OSS directory; "
+                f"canonical 9-dir OSS root is {sorted(_CANONICAL_OSS_TOP_DIRS)}"
+            )
+        if (root / "specs" / "feature-map.toml").is_file():
+            for _miss_top in sorted(_CANONICAL_OSS_TOP_DIRS - _actual_oss_tops):
+                errors.append(
+                    f"{_miss_top}/: missing canonical top-level OSS directory "
+                    f"(expected {sorted(_CANONICAL_OSS_TOP_DIRS)})"
+                )
 
     for pdir in self_plugins:
         _prel = pdir.relative_to(root).as_posix()
@@ -1782,7 +1820,7 @@ if not ui_only:
         for sym in ("Shell", "Fs", "Turn", "Cron", "NetEvents", "CompactionRuntime", "LoopBreaker", "Skills", "Console", "Telemetry", "Tracing", "Tape"):
             if sym not in pmd:
                 errors.append(f"packages/README.md missing brief instruction for plugin {sym}")
-        for linked in sorted(set(re.findall(r"(?:core|host|imp|state|packages|plugins)/(?:[a-zA-Z0-9_-]+/)?(?:src|tests)/[a-zA-Z0-9_/]+\.rs", pmd))):
+        for linked in sorted(set(re.findall(r"(?:core|host|imp|state|agent|packages|plugins)/(?:[a-zA-Z0-9_-]+/)?(?:src|tests)/[a-zA-Z0-9_/]+\.rs", pmd))):
             if not (root / linked).is_file():
                 errors.append(f"packages/README.md references non-existent path: {linked}")
 
@@ -2274,8 +2312,6 @@ if not ui_only:
                 "L1 substrate `impromptu_models` must have zero normal `impromptu_telemetry` dependency",
             )
     for pdir in self_plugins:
-        if pdir.name == "agent":
-            continue
         _prel = pdir.relative_to(root).as_posix()
         pdeps = parse_cargo_deps(pdir / "Cargo.toml")
         forbidden_high = (
@@ -2300,7 +2336,7 @@ if not ui_only:
     models_internal_re = re.compile(
         r"\bimpromptu_models::(?:policy|advisor|router|virtual_model|auto_mode_judge|quota_io|oop_bin|QuotaGuard|Advisor|AdvisorTool|AdvisorConfig|AdvisorLedger|ModelAdvisor|ModelRouter|VirtualModelResolver|ToollessJudgeHandles)\b"
     )
-    for pdir in [d for _b in (plugins_dir, state_dir) if _b.is_dir() for d in _b.iterdir()]:
+    for pdir in ([agent_dir] if agent_dir.is_dir() else []) + [d for _b in (plugins_dir, state_dir) if _b.is_dir() for d in _b.iterdir()]:
         if not pdir.is_dir() or pdir.name == "models" or not (pdir / "src").is_dir():
             continue
         if diff_scoped and not _diff_touches_prefix(f"{pdir.relative_to(root).as_posix()}/src/"):
@@ -2372,10 +2408,10 @@ if not ui_only:
         agents_allowed_ws = {"impromptu_core", "impromptu_store", "impromptu_turn", "impromptu_models"}
         agents_ws_deps = sorted((agents_deps & crate_names) - agents_allowed_ws)
         if agents_ws_deps:
-            add_finding("boundary-agents-l1", "packages/agents/Cargo.toml", f"impromptu_agents (L1 substrate) may only depend on impromptu_core + L1 substrate crates, got {agents_ws_deps}")
+            add_finding("boundary-agents-l1", "agent/Cargo.toml", f"impromptu_agents (L1 substrate) may only depend on impromptu_core + L1 substrate crates, got {agents_ws_deps}")
         agents_bad_ext = sorted(agents_deps & {"reqwest", "rusqlite", "hyper", "curl"})
         if agents_bad_ext:
-            add_finding("boundary-agents-l1", "packages/agents/Cargo.toml", f"impromptu_agents (L1 substrate) must stay reqwest/rusqlite-free, got {agents_bad_ext}")
+            add_finding("boundary-agents-l1", "agent/Cargo.toml", f"impromptu_agents (L1 substrate) must stay reqwest/rusqlite-free, got {agents_bad_ext}")
     if "impromptu_ui_assets" in crate_graph:
         ui_asset_deps = sorted(crate_graph["impromptu_ui_assets"][1])
         if ui_asset_deps:
@@ -2402,12 +2438,17 @@ if not ui_only:
     plugin_pkg_names = {
         name
         for name, (mp, _) in crate_graph.items()
-        if mp.parent.parent in (plugins_dir, state_dir)
+        if mp.parent == agent_dir or mp.parent.parent in (plugins_dir, state_dir)
     }
     plugin_pkg_to_dir = {
-        name: mp.parent.name
+        name: ("agents" if mp.parent == agent_dir else mp.parent.name)
         for name, (mp, _) in crate_graph.items()
-        if mp.parent.parent in (plugins_dir, state_dir)
+        if mp.parent == agent_dir or mp.parent.parent in (plugins_dir, state_dir)
+    }
+    plugin_dir_to_rel = {
+        ("agents" if mp.parent == agent_dir else mp.parent.name): mp.parent.relative_to(root).as_posix()
+        for _, (mp, _) in crate_graph.items()
+        if mp.parent == agent_dir or mp.parent.parent in (plugins_dir, state_dir)
     }
     _oss_plugin_edges_total = 0
     _oss_plugin_edges_by_target: dict[str, int] = {}
@@ -2424,7 +2465,7 @@ if not ui_only:
     }
     _ws_check_crates = plugin_pkg_names | {"impromptu_core", "impromptu", "impromptu_ui", "impromptu_eval"}
     for name, (mp, deps) in sorted(crate_graph.items()):
-        if mp.parent.parent not in (plugins_dir, state_dir):
+        if mp.parent != agent_dir and mp.parent.parent not in (plugins_dir, state_dir):
             continue
         pdir_name = mp.parent.name
         # Standalone v2 `package.toml` crates (`packages/{insights,media}`) stay enforced by
@@ -2479,14 +2520,14 @@ if not ui_only:
             add_finding(
                 "boundary-plugin-edge-ratchet",
                 "packages/*/Cargo.toml",
-                f"OSS plugin->plugin edges targeting `packages/{_etgt}` ({_ecnt}) exceeds W0 monotonic ceiling ({_eceil})",
+                f"OSS plugin->plugin edges targeting `{plugin_dir_to_rel.get(_etgt, f'packages/{_etgt}')}` ({_ecnt}) exceeds W0 monotonic ceiling ({_eceil})",
             )
     for _etgt, _ecnt in sorted(_oss_plugin_edges_by_target.items()):
         if _etgt not in _expected_edge_targets and _ecnt > 0:
             add_finding(
                 "boundary-plugin-edge-ratchet",
                 "packages/*/Cargo.toml",
-                f"unexpected OSS plugin->plugin edge target `packages/{_etgt}` ({_ecnt} > 0)",
+                f"unexpected OSS plugin->plugin edge target `{plugin_dir_to_rel.get(_etgt, f'packages/{_etgt}')}` ({_ecnt} > 0)",
             )
 
     _UI_INCLUDE_RE = re.compile(r'\binclude_(?:str|bytes)!\s*\(\s*r?(#*)"([^"]+)"\1', re.S)
@@ -2537,7 +2578,7 @@ if not ui_only:
         _root_ct = root / "Cargo.toml"
         _oss_manifests = ([_root_ct] if _root_ct.is_file() else []) + [
             mp for _, (mp, _) in sorted(crate_graph.items())
-            if mp.relative_to(root).parts and mp.relative_to(root).parts[0] in ("core", "imp", "state", "packages", "clients", "tools")
+            if mp.relative_to(root).parts and mp.relative_to(root).parts[0] in ("core", "imp", "state", "agent", "packages", "clients", "tools")
         ]
         for _omp in _oss_manifests:
             _orel = _omp.relative_to(root).as_posix()
@@ -2551,7 +2592,7 @@ if not ui_only:
                 add_finding("boundary-oss-downstream", _orel, f"OSS crate must not depend on downstream stack crate(s) {_bad_sdeps}")
             if _stack_path_re.search(_otxt):
                 add_finding("boundary-oss-downstream", _orel, "OSS Cargo.toml must not reference a downstream stack path")
-        for _otop in _scoped_tops((core_dir, imp_dir, state_dir, plugins_dir, ui_dir, eval_dir, mobile_dir)):
+        for _otop in _scoped_tops((core_dir, imp_dir, state_dir, agent_dir, plugins_dir, ui_dir, eval_dir, mobile_dir)):
             if not _otop.is_dir():
                 continue
             for _obf in sorted(_otop.rglob("BUILD")):
@@ -2560,7 +2601,7 @@ if not ui_only:
                 _obtxt = _obf.read_text(encoding="utf-8", errors="ignore")
                 if any(sn in _obtxt for sn in _stack_names) and _stack_build_re.search(_obtxt):
                     add_finding("boundary-oss-downstream", _obf.relative_to(root).as_posix(), "OSS BUILD must not depend on a downstream stack target")
-        for _orp, _orrel in walk_files(_scoped_tops((core_dir, imp_dir, state_dir, plugins_dir, ui_dir, eval_dir, push_relay_dir)), (".rs",)):
+        for _orp, _orrel in walk_files(_scoped_tops((core_dir, imp_dir, state_dir, agent_dir, plugins_dir, ui_dir, eval_dir, push_relay_dir)), (".rs",)):
             _ortxt = _orp.read_text(encoding="utf-8", errors="ignore")
             if not any(sn in _ortxt or sn.replace("-", "_") in _ortxt for sn in _stack_names):
                 continue
@@ -2613,7 +2654,10 @@ if not ui_only:
 
 # Shared constants/lists referenced by both #10 (UI) and #11-#14 (kept outside
 # `@doctor-section:ui-*` markers so DOCTOR_RUN_UI=0 skips UI checks cleanly).
-plugin_ui_dirs = sorted(p for p in plugins_dir.glob("*/ui") if p.is_dir()) if (run_ui and plugins_dir.is_dir()) else []
+plugin_ui_dirs = sorted(
+    ([agent_dir / "ui"] if (agent_dir / "ui").is_dir() else [])
+    + ([p for p in plugins_dir.glob("*/ui") if p.is_dir()] if plugins_dir.is_dir() else [])
+) if run_ui else []
 def _is_codegen_only_pkg_ui(pui: Path) -> bool:
     """True only for a v2 package `ui/` holding solely `imp pkg codegen`'s `types.gen.d.ts`."""
     dts = pui / "types.gen.d.ts"
@@ -2624,7 +2668,7 @@ def _is_codegen_only_pkg_ui(pui: Path) -> bool:
         and not dts.is_symlink()
         and [e.name for e in pui.iterdir()] == ["types.gen.d.ts"]
     )
-_mobile_guard_tops = (core_dir, imp_dir, state_dir, plugins_dir, ui_dir)
+_mobile_guard_tops = (core_dir, imp_dir, state_dir, agent_dir, plugins_dir, ui_dir)
 _mobile_guard_fe_files: list[tuple[Path, str]] = []
 FORBIDDEN_NPM_FILES = frozenset({
     "package.json",
@@ -2698,7 +2742,7 @@ if (
             text=True,
         )
 
-fe_roots = [ui_dir] + (sorted(plugins_dir.glob("*/ui")) if plugins_dir.is_dir() else [])
+fe_roots = [ui_dir] + ([agent_dir / "ui"] if (agent_dir / "ui").is_dir() else []) + (sorted(plugins_dir.glob("*/ui")) if plugins_dir.is_dir() else [])
 _fe_js_entries: list[tuple[Path, str]] = []
 for fe_root in fe_roots:
     if not fe_root.is_dir():
@@ -2825,7 +2869,7 @@ for sdk_rel in ("clients/web/components", "clients/web/core", "clients/web/theme
     for ts_file in _fe_ts_by_rel.get(sdk_rel, ()):
         txt = ts_file.read_text(encoding="utf-8", errors="ignore")
         has_from = "from" in txt and (
-            "packages/" in txt or "plugins/" in txt or "widgets/" in txt or "assets/" in txt or "sdk/" in txt
+            "packages/" in txt or "plugins/" in txt or "agent/ui/" in txt or "widgets/" in txt or "assets/" in txt or "sdk/" in txt
         )
         has_non_core = not is_core_layer and (
             "window.__IMP_" in txt or "window.IMP" in txt or ("fetch(" in txt and "/api/" in txt)
@@ -2846,7 +2890,7 @@ for sdk_rel in ("clients/web/components", "clients/web/core", "clients/web/theme
                     add_finding("frontend-dag", f"{rel}:{lineno}", "pure component/theme layer must not call `/api/` directly")
             if "from" in code and (m_imp := _DAG_FROM_RE.search(code)):
                 spec = m_imp.group(1)
-                if "packages/" in spec or "plugins/" in spec or "widgets/" in spec or "assets/" in spec or "sdk/" in spec:
+                if "packages/" in spec or "plugins/" in spec or "agent/ui/" in spec or "widgets/" in spec or "assets/" in spec or "sdk/" in spec:
                     add_finding("frontend-dag", f"{rel}:{lineno}", f"Layer 2/3 pure core/component/theme must not import `{spec}`")
 _TS_CROSS_PLUGIN_RE = re.compile(
     r"""(?:from\s+|^\s*import\s+|import\s*\(\s*|require\s*\(\s*|@import\s+(?:url\(\s*)?)['"]([^'"]+)['"]"""
@@ -2854,13 +2898,13 @@ _TS_CROSS_PLUGIN_RE = re.compile(
 _cross_plugin_ts_count = 0
 for ts_file, rel in _plugin_ui_ts_prod:
     txt = ts_file.read_text(encoding="utf-8", errors="ignore")
-    if "plugins/" not in txt and "packages/" not in txt and not (".." in txt and ("/ui/" in txt or "/clients/web/" in txt)):
+    if "plugins/" not in txt and "packages/" not in txt and "agent/ui/" not in txt and not (".." in txt and ("/ui/" in txt or "/clients/web/" in txt)):
         continue
     for lineno, line in enumerate(txt.splitlines(), 1):
         code = strip_line_comment(line)
         for m_imp in _TS_CROSS_PLUGIN_RE.finditer(code):
             spec = m_imp.group(1)
-            if "plugins/" in spec or "packages/" in spec or (spec.startswith("..") and ("/ui/" in spec or "/clients/web/" in spec)):
+            if "plugins/" in spec or "packages/" in spec or "agent/ui/" in spec or (spec.startswith("..") and ("/ui/" in spec or "/clients/web/" in spec)):
                 _cross_plugin_ts_count += 1
                 add_finding("frontend-dag", f"{rel}:{lineno}", f"plugin UI must not cross-import another plugin (`{spec}`)")
 if _cross_plugin_ts_count > _UNBUNDLING_RATCHETS["oss_cross_plugin_ts_imports"]:
@@ -2935,7 +2979,7 @@ _PUSH_RELAY_TOML_DEP_RE = re.compile(
 )
 _PUSH_RELAY_BUILD_DEP_RE = re.compile(r"""impromptu/(?:clients/)?mobile/push-relay[:/"']|["'](?:\.\./)+(?:clients/)?mobile/push-relay/""")
 _PUSH_RELAY_REV_BUILD_RE = re.compile(
-    r"""impromptu/(?:(?:core|imp|state|packages|plugins|clients/web|ui|tools/eval|eval)[:/"']|(?:clients/)?mobile(?:[:"']|/(?!push-relay[:/"'])))"""
+    r"""impromptu/(?:(?:core|imp|state|agent|packages|plugins|clients/web|ui|tools/eval|eval)[:/"']|(?:clients/)?mobile(?:[:"']|/(?!push-relay[:/"'])))"""
 )
 _PUSH_RELAY_REV_BUILD_REL_RE = re.compile(r"""["']((?:\.\./)+[^"']+)["']""")
 _PUSH_RELAY_REV_RS_RE = re.compile(
@@ -3239,6 +3283,7 @@ _v2_motion_css = sorted(
     + list((ui_dir / "theme" / "themes").glob("*.css"))
     + list((ui_dir / "components").glob("*.css"))
     + list((ui_dir / "gallery").glob("*.css"))
+    + list((agent_dir / "ui").glob("*.css"))
     + list((root / "packages").glob("*/ui/*.css"))
     + (list((mobile_dir / "src").rglob("*.css")) if (mobile_dir / "src").is_dir() else [])
 )
@@ -3597,6 +3642,8 @@ _SCROLL_PAN_X_ONLY_RE = re.compile(r"(?:^|[;\s])touch-action\s*:\s*pan-x\s*(?:;|
 _SCROLL_BLANKET_SHRINK_RE = re.compile(r"(?:^|,)\s*:scope\s*>\s*(?:\*|:not\([^)]*\))\s*(?:,|$)")
 _scroll_has_v2_theme = (ui_dir / "theme" / "tokens.css").is_file()
 _scroll_css_roots = [ui_dir / "components"] + (
+    [agent_dir / "ui"] if (agent_dir / "ui").is_dir() else []
+) + (
     sorted(plugins_dir.glob("*/ui")) if plugins_dir.is_dir() else []
 )
 _scroll_css_files: list[Path] = []
@@ -3612,7 +3659,7 @@ for _sr in _scroll_css_roots:
 for _cp in _scroll_css_files:
     _srel = _cp.relative_to(root).as_posix()
     _sraw = _cp.read_text(encoding="utf-8", errors="ignore")
-    _is_plugin_css = _srel.startswith("packages/")
+    _is_plugin_css = _srel.startswith(("packages/", "agent/ui/"))
     _is_overlay_css = _srel in ("clients/web/components/drawer.css", "clients/web/components/sheet.css")
     if (
         "overflow" not in _sraw
@@ -4896,7 +4943,7 @@ for _dc_ts, _dc_rel in _dc_ts_files:
                     f"{_dc_rel}:{_dc_nc.count(chr(10), 0, _bm.start()) + 1}",
                     f"bespoke decision-card helper/selector `{_banned}` is retired in `{_dc_rel}`; use `@imp/components/decision_card.js`",
                 )
-    elif _dc_rel.startswith("packages/") and _dc_rel not in _DC_LEGACY_SET_LABELED_LINE:
+    elif _dc_rel.startswith(("packages/", "agent/ui/")) and _dc_rel not in _DC_LEGACY_SET_LABELED_LINE:
         _sm = _DC_SET_LABELED_LINE_DEF_RE.search(_dc_ns)
         if _sm:
             add_finding(
@@ -5076,7 +5123,7 @@ else:
         sdir = ui_dir / sub
         if sdir.is_dir() and f"clients/web/{sub}/" not in fmap_txt:
             add_finding("feature-map-sync", "packages/flywheel/skills/flywheel/references/ui-feature-map.md", f"missing inventory coverage for `clients/web/{sub}/`")
-    for plug_ui in sorted(plugins_dir.glob("*/ui")):
+    for plug_ui in ([agent_dir / "ui"] if (agent_dir / "ui").is_dir() else []) + sorted(plugins_dir.glob("*/ui")):
         if plug_ui.is_dir() and not _is_codegen_only_pkg_ui(plug_ui):
             plug_ui_rel = plug_ui.relative_to(root).as_posix() + "/"
             if plug_ui_rel not in fmap_txt:
@@ -5086,7 +5133,7 @@ else:
         for core_sub in sorted(d.name for d in ui_core_dir.iterdir() if d.is_dir() and d.name != "dist"):
             if f"clients/web/core/{core_sub}/" not in fmap_txt:
                 add_finding("feature-map-sync", "packages/flywheel/skills/flywheel/references/ui-feature-map.md", f"missing core runtime module `clients/web/core/{core_sub}/`")
-    for m_path in re.finditer(r"`((?:clients|ui|state|packages|plugins|skills)/[a-zA-Z0-9_./-]+)`", fmap_txt):
+    for m_path in re.finditer(r"`((?:agent|clients|ui|state|packages|plugins|skills)/[a-zA-Z0-9_./-]+)`", fmap_txt):
         cited = m_path.group(1).rstrip("/")
         if "*" in cited or ".." in cited:
             continue
@@ -5149,6 +5196,8 @@ if _fmap_toml.is_file() and tomllib is not None:
                         for _p in _lv:
                             if not isinstance(_p, str) or not _p or _p.startswith("/") or _p.endswith("/") or "\\" in _p or ".." in _p.split("/") or not (root / _p).exists():
                                 add_finding("feature-map-sync", _fmap_rel, f"`{_fid}.{_lk}` stale or invalid test path {_p!r}")
+        if (agent_dir / "plugin.toml").is_file() and "agent" not in _fm_paths:
+            add_finding("feature-map-sync", _fmap_rel, "unmapped package `agent`")
         for _fm_base, _fm_pfx in ((plugins_dir, "packages"), (state_dir, "state")):
             if _fm_base.is_dir():
                 for _pkg in sorted(_fm_base.iterdir()):
@@ -5453,7 +5502,7 @@ if plugins_dir.is_dir():
                     f"plugin UI asset '{_pg_rel}' {_pg_gz}B raw-gz exceeds 12KiB ({CORE_MODULE_BUDGET_GZ}B) per-module cap (+{_pg_over}B)",
                 )
 
-    for _am_toml in sorted(plugins_dir.glob("*/plugin.toml")):
+    for _am_toml in ([agent_dir / "plugin.toml"] if (agent_dir / "plugin.toml").exists() else []) + sorted(plugins_dir.glob("*/plugin.toml")):
         if _am_toml.parent.is_symlink() or _am_toml.is_symlink() or not _am_toml.is_file():
             continue
         _am_raw = _am_toml.read_text(encoding="utf-8", errors="ignore")
@@ -5531,7 +5580,7 @@ if plugins_dir.is_dir():
 # workbench) must embed every `plugins/<p>/ui/dist/*.{js,css}` file AND every relative
 # `./` (or `../`) ESM import/re-export target inside its embedded `.js` assets so
 # standalone binaries without an on-disk `plugins/<p>/` tree never 404 on `/plugin-assets/*`.
-if plugins_dir.is_dir():
+if plugins_dir.is_dir() or agent_dir.is_dir():
     import posixpath as _emb_posixpath
 
     _emb_block_re = re.compile(
@@ -5613,9 +5662,10 @@ if plugins_dir.is_dir():
             continue
         pname = pack_rs.stem
         _seen_emb_packs.add(pname)
-        pdir = plugins_dir / pname
+        pdir = agent_dir if pname == "agents" else (plugins_dir / pname)
+        prel = "agent" if pname == "agents" else f"packages/{pname}"
         rel_pack = pack_rs.relative_to(root).as_posix()
-        if diff_scoped and not run_ui and rel_pack not in _diff_files and not _diff_touches_prefix(f"packages/{pname}/"):
+        if diff_scoped and not run_ui and rel_pack not in _diff_files and not _diff_touches_prefix(f"{prel}/"):
             continue
         pack_txt = pack_rs.read_text(encoding="utf-8", errors="ignore")
         m_blk = _pack_block_re.search(pack_txt)
@@ -5630,7 +5680,7 @@ if plugins_dir.is_dir():
             add_finding(
                 "plugin-embedded-ui-assets",
                 rel_pack,
-                f"embedded UI asset pack `{pname}` missing backing `packages/{pname}/plugin.toml`",
+                f"embedded UI asset pack `{pname}` missing backing `{prel}/plugin.toml`",
             )
             continue
         entries = _emb_entry_re.findall(m_blk.group(1))
@@ -5639,7 +5689,7 @@ if plugins_dir.is_dir():
             if key in emb_paths:
                 add_finding("plugin-embedded-ui-assets", rel_pack, f"duplicate ASSETS key `{key}`")
             emb_paths.add(key)
-            expected_inc = f"../../../../../packages/{pname}/{key}"
+            expected_inc = f"../../../../../{prel}/{key}"
             if inc != expected_inc:
                 add_finding(
                     "plugin-embedded-ui-assets",
@@ -5650,13 +5700,13 @@ if plugins_dir.is_dir():
                 add_finding(
                     "plugin-embedded-ui-assets",
                     rel_pack,
-                    f"ASSETS key `{key}` points to missing file `packages/{pname}/{key}`",
+                    f"ASSETS key `{key}` points to missing file `{prel}/{key}`",
                 )
         if "plugin.toml" not in emb_paths:
             add_finding(
                 "plugin-embedded-ui-assets",
                 rel_pack,
-                f"ASSETS missing required `plugin.toml` entry for `packages/{pname}/plugin.toml`",
+                f"ASSETS missing required `plugin.toml` entry for `{prel}/plugin.toml`",
             )
         pdist = pdir / "ui" / "dist"
         if pdist.is_dir():
@@ -5697,19 +5747,25 @@ if plugins_dir.is_dir():
                         rel_pack,
                         f"embedded JS `{key}` imports `{spec}` (`{resolved}`), which is missing from ASSETS",
                     )
-    if _emb_packs_dir.is_dir() and plugins_dir.is_dir() and (not diff_scoped or run_ui):
-        for pdist in sorted(plugins_dir.glob("*/ui/dist")):
+    if _emb_packs_dir.is_dir() and (plugins_dir.is_dir() or agent_dir.is_dir()) and (not diff_scoped or run_ui):
+        _pdist_cands = ([agent_dir / "ui" / "dist"] if (agent_dir / "ui" / "dist").is_dir() else []) + (
+            sorted(plugins_dir.glob("*/ui/dist")) if plugins_dir.is_dir() else []
+        )
+        for pdist in _pdist_cands:
             if not pdist.is_dir():
                 continue
-            pname = pdist.parent.parent.name
-            if (pdist.parent.parent / "plugin.toml").is_file() and pname not in _seen_emb_packs:
+            pdir = pdist.parent.parent
+            pname = "agents" if pdir == agent_dir else pdir.name
+            if (pdir / "plugin.toml").is_file() and pname not in _seen_emb_packs:
                 if any(f.is_file() and f.suffix in (".js", ".css") for f in pdist.rglob("*")):
                     add_finding(
                         "plugin-embedded-ui-assets",
-                        f"packages/{pname}/ui/dist",
+                        pdist.relative_to(root).as_posix(),
                         f"missing embedded fallback pack `clients/web/embedded_assets/src/plugins/{pname}.rs`",
                     )
-    for plib in (sorted(plugins_dir.glob("*/src/lib.rs")) if plugins_dir.is_dir() else ()):
+    for plib in ([agent_dir / "src" / "lib.rs"] if (agent_dir / "src" / "lib.rs").is_file() else []) + (
+        sorted(plugins_dir.glob("*/src/lib.rs")) if plugins_dir.is_dir() else []
+    ):
         rel_lib = plib.relative_to(root).as_posix()
         if diff_scoped and not run_ui and rel_lib not in _diff_files:
             continue
@@ -5765,7 +5821,7 @@ _RETIRED_WIDGET_FRAME_ALLOW: dict[str, frozenset[str]] = {
 _wf_candidates: list[tuple[str, str]] = []
 if diff_scoped:
     for _wf_rel in sorted(_diff_files):
-        if not _wf_rel.startswith(("clients/web/src/", "packages/", "state/")):
+        if not _wf_rel.startswith(("clients/web/src/", "agent/", "packages/", "state/")):
             continue
         if any(seg in _RETIRED_WIDGET_FRAME_SKIP_DIRS for seg in _wf_rel.split("/")[:-1]):
             continue
@@ -5775,7 +5831,7 @@ if diff_scoped:
         if _wf_p.is_file() and not _wf_p.is_symlink():
             _wf_candidates.append((_wf_rel, str(_wf_p)))
 else:
-    for _wf_root, _wf_prefix in ((ui_dir / "src", "clients/web/src"), (plugins_dir, "packages"), (state_dir, "state")):
+    for _wf_root, _wf_prefix in ((ui_dir / "src", "clients/web/src"), (agent_dir, "agent"), (plugins_dir, "packages"), (state_dir, "state")):
         if not _wf_root.is_dir():
             continue
         _wf_stack = [(str(_wf_root), _wf_prefix)]
@@ -5973,8 +6029,11 @@ def _wb_check_pages_and_isolation() -> None:
     def fail(loc: str, msg: str) -> None:
         add_finding("workbench-page-isolation", loc, msg)
 
-    for proot in plugin_roots:
-        for pdir in sorted(proot.iterdir(), key=lambda p: p.name):
+    _wb_pdir_groups = ([[agent_dir]] if agent_dir.is_dir() else []) + [
+        sorted(proot.iterdir(), key=lambda p: p.name) for proot in plugin_roots
+    ]
+    for _wb_group in _wb_pdir_groups:
+        for pdir in _wb_group:
             if pdir.is_symlink() or not pdir.is_dir():
                 continue
             mfile = pdir / "plugin.toml"
@@ -6838,7 +6897,7 @@ for _ch_p, _ch_rel in _ch_ts_candidates:
         or _ch_rel.endswith((".test.ts", ".spec.ts", ".d.ts"))
     ):
         continue
-    _ch_is_plugin_ui = _ch_rel.startswith("packages/") and "/ui/" in _ch_rel
+    _ch_is_plugin_ui = _ch_rel.startswith("agent/ui/") or (_ch_rel.startswith("packages/") and "/ui/" in _ch_rel)
     _ch_check_sync = not _ch_rel.startswith(_CH_SYNC_ALLOW_PREFIXES)
     _ch_check_es = not _ch_rel.startswith(_CH_EVENTSOURCE_ALLOW_PREFIXES)
     _ch_raw = _ch_p.read_text(encoding="utf-8", errors="ignore")
@@ -6991,6 +7050,8 @@ _SO_RECORDER_FILE = "packages/workbench/ui/settings.ts"
 
 def _so_owner_hint(rel: str) -> str:
     parts = rel.split("/")
+    if len(parts) >= 2 and parts[0] == "agent":
+        return "agent/plugin.toml"
     if len(parts) >= 3 and parts[0] == "packages":
         return f"packages/{parts[1]}/plugin.toml"
     return "the owning plugin.toml"
@@ -7285,7 +7346,7 @@ def _so_check_ui_shortcut_ownership() -> None:
             or rel.endswith((".test.ts", ".spec.ts", ".d.ts"))
         ):
             continue
-        is_plugin_ui = rel.startswith("packages/") and "/ui/" in rel
+        is_plugin_ui = rel.startswith("agent/ui/") or (rel.startswith("packages/") and "/ui/" in rel)
         check_ke = rel != "clients/web/core/key.ts" and not rel.startswith("packages/workbench/ui/")
         raw = p.read_text(encoding="utf-8", errors="ignore")
         has_ke = check_ke and "createKeyEngine" in raw
@@ -7373,7 +7434,7 @@ def _so_check_ui_shortcut_ownership() -> None:
                 )
 
     # Fast [[ui.shortcuts]] manifest parity check (namespace, sacred, bare one-way, collisions).
-    if tomllib is None or not (root / "packages").is_dir():
+    if tomllib is None or (not (root / "packages").is_dir() and not (agent_dir / "plugin.toml").is_file()):
         return
     allowed_keys = {"command", "chord", "when", "args", "title", "description", "platform", "presets", "door"}
     all_presets = ("minimal", "standard", "vim", "emacs")
@@ -7528,8 +7589,9 @@ def _so_check_ui_shortcut_ownership() -> None:
 
     claimed: list[tuple[str, str, str, list[tuple[frozenset[str], str]], str, tuple[str, ...], tuple[str, ...]]] = []
     manifests = sorted(
-        (root / "packages").glob("*/plugin.toml"),
-        key=lambda mp: (0 if mp.parent.name == "workbench" else 1, mp.parent.name),
+        ([agent_dir / "plugin.toml"] if (agent_dir / "plugin.toml").is_file() else [])
+        + (list((root / "packages").glob("*/plugin.toml")) if (root / "packages").is_dir() else []),
+        key=lambda mp: (0 if mp.parent.name == "workbench" else 1, "agents" if mp.parent == agent_dir else mp.parent.name),
     )
     for mp in manifests:
         mraw = mp.read_text(encoding="utf-8", errors="ignore")
@@ -8332,7 +8394,7 @@ if not ui_only:
     # 11a: boundary-imp-no-ui (core/, plugins/*, and the `impromptu` lib must not depend on impromptu_ui;
     # `imp/Cargo.toml` may declare `impromptu_ui` only as `optional = true` for the `imp` binary's embedded `imp ui` subcommand;
     # core/src/config/ui.rs must stay deleted)
-    for cargo_rel in ["core/Cargo.toml", "imp/Cargo.toml"] + sorted(
+    for cargo_rel in ["core/Cargo.toml", "imp/Cargo.toml"] + (["agent/Cargo.toml"] if (agent_dir / "Cargo.toml").is_file() else []) + sorted(
         p.relative_to(root).as_posix()
         for _b in (plugins_dir, state_dir)
         if _b.is_dir()
@@ -8413,7 +8475,7 @@ if not ui_only:
     _imp_env_re = re.compile(r'"(IMP_[A-Z0-9_]+)"')
     _need_full_env_scan = not diff_scoped
     if diff_scoped and run_rust:
-        for _ep, _erel in _scoped_walk_files((core_dir, imp_dir, ui_dir, state_dir, plugins_dir), (".rs",)):
+        for _ep, _erel in _scoped_walk_files((core_dir, imp_dir, ui_dir, state_dir, agent_dir, plugins_dir), (".rs",)):
             if "/src/" not in _erel:
                 continue
             _etxt = _ep.read_text(encoding="utf-8", errors="ignore")
@@ -8851,7 +8913,7 @@ if not ui_only:
     def _sc_is_scan_src_rs(rel: str) -> bool:
         if not rel.endswith(".rs") or _sc_is_test_rs(rel):
             return False
-        if rel.startswith(("clients/web/src/", "imp/src/", "tools/eval/src/")):
+        if rel.startswith(("clients/web/src/", "imp/src/", "agent/src/", "tools/eval/src/")):
             return True
         parts = rel.split("/")
         return (
@@ -9046,7 +9108,7 @@ if not ui_only:
                     for _pd in sorted(_sc_base.iterdir()):
                         if _pd.is_dir() and not _pd.name.startswith(".") and (_pd / "src").is_dir():
                             _scan_src_dirs.append(_pd / "src")
-            for _extra_src in (ui_dir / "src", imp_dir / "src", root / "tools" / "eval" / "src"):
+            for _extra_src in (ui_dir / "src", imp_dir / "src", agent_dir / "src", root / "tools" / "eval" / "src"):
                 if _extra_src.is_dir():
                     _scan_src_dirs.append(_extra_src)
             _impl_re = re.compile(r"\bimpl(?:\s*<[^>]*>)?\s+(?:[A-Za-z_][A-Za-z0-9_]*::)*StoreBackend\s+for\s+([A-Za-z_][A-Za-z0-9_]*)\b[^{]*\{")
@@ -9333,7 +9395,7 @@ if not ui_only:
                     add_finding(_SC_CAT, "state/store/src/tools.rs", f"tool `{_tn}` description drifts from plugin.toml `[[tools]]`")
 
         # (d) Every OSS [contracts] store = 1 plugin runs shared conformance, and store skill stays in sync.
-        for _pt in [p for _b in (plugins_dir, state_dir) if _b.is_dir() for p in sorted(_b.glob("*/plugin.toml"))]:
+        for _pt in ([agent_dir / "plugin.toml"] if (agent_dir / "plugin.toml").is_file() else []) + [p for _b in (plugins_dir, state_dir) if _b.is_dir() for p in sorted(_b.glob("*/plugin.toml"))]:
             _pd = _pt.parent
             _pd_rel = _pd.relative_to(root).as_posix()
             if _pd.name.startswith(".") or not _pt.is_file():
@@ -9994,7 +10056,7 @@ if not ui_only:
                 if d.is_dir() and not d.name.startswith((".", "bazel-"))
                 and d.name not in reserved_top and d.name not in skip_walk
             ):
-                for sub in ("skills", "agents"):
+                for sub in (("skills", "agent/profiles", "agent/skills") if base_layer == root else ("skills", "agents")):
                     cand = base_layer / sub
                     if cand.is_dir():
                         inst_roots.append(cand)
@@ -10241,21 +10303,21 @@ if not ui_only:
         "SPEC.md",
         "LICENSE.md",
     })
-    _OSS_SKILL_ROOT = r"(?:skills|clients/web/skills|(?:packages|state)/[a-z0-9_-]+/skills?|agents/(?:[a-z0-9_-]+/)+skills)"
+    _OSS_SKILL_ROOT = r"(?:skills|clients/web/skills|agent/skills?|(?:packages|state)/[a-z0-9_-]+/skills?|agent/profiles/(?:[a-z0-9_-]+/)+skills)"
     OSS_MD_ALLOW_RES = tuple(re.compile(pat) for pat in (
         r"^specs/(?:README|[a-z0-9]+(?:-[a-z0-9]+)*)\.md$",
         r"^specs/adr/[a-z0-9][a-z0-9_-]*\.md$",
-        r"^(?:core|imp|state|clients|clients/web|packages|skills|agents|tools)/(?:README|SPEC)\.md$",
+        r"^(?:core|imp|state|agent|clients|clients/web|packages|skills|tools)/(?:README|SPEC)\.md$",
         r"^tools/(?:verify|eval|deploy|scripts)/(?:README|SPEC)\.md$",
         r"^clients/mobile/(?:ios/)?README\.md$",
         r"^clients/mobile/push-relay/README\.md$",
         r"^tools/deploy/cloud/(?:README|gcp/cloudshell-tutorial)\.md$",
         r"^(?:packages|state)/[a-z0-9_-]+/(?:README|SPEC)\.md$",
         r"^packages/[a-z0-9_-]+/protocol/PROTOCOL\.md$",
-        r"^packages/[a-z0-9_-]+/ui/README\.md$",
+        r"^(?:agent|packages/[a-z0-9_-]+)/ui/README\.md$",
         r"^clients/web/(?:components|core|theme|gallery|embedded_assets)/README\.md$",
         r"^imp/tests/common/README\.md$",
-        r"^agents/(?:[a-z0-9_-]+/)+AGENT\.md$",
+        r"^agent/profiles/(?:[a-z0-9_-]+/)+AGENT\.md$",
         rf"^{_OSS_SKILL_ROOT}/[a-z0-9_-]+/SKILL\.md$",
         rf"^{_OSS_SKILL_ROOT}/[a-z0-9_-]+/references/(?:[a-z0-9_-]+/)*[a-z0-9_-]+\.md$",
         r"^skills/references/(?:[a-z0-9_-]+/)*[a-z0-9_-]+\.md$",
@@ -10301,7 +10363,7 @@ if not ui_only:
                     add_finding(
                         "md-path-allowlist",
                         _rel,
-                        "markdown file outside deterministic allowlist (use root canonical docs, specs/*.md, specs/adr/*.md, package README.md/SPEC.md, agents/**/AGENT.md, or **/skills/*/SKILL.md + references/)",
+                        "markdown file outside deterministic allowlist (use root canonical docs, specs/*.md, specs/adr/*.md, package README.md/SPEC.md, agent/profiles/**/AGENT.md, or **/skills/*/SKILL.md + references/)",
                     )
             if _suf_low in _SCAN_EXTS or _fn == "BUILD":
                 _oss_scan_files.append((_p, _rel))
@@ -10431,7 +10493,7 @@ if not ui_only:
     _SPEC_REF_RE = re.compile(r"(?<![A-Za-z0-9_./:-])specs/([A-Za-z0-9_/-]+\.md)\b")
     _MD_LINK_RE = re.compile(r'\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)')
     _MD_INLINE_CODE_RE = re.compile(r"(`+)[^`]*?\1")
-    _REPO_PATH_ROOTS = ("clients", "core", "imp", "packages", "plugins", "state", "ui", "eval", "mobile", "push-relay", "skills", "specs", "agents", "tools", "verifiers")
+    _REPO_PATH_ROOTS = ("agent", "clients", "core", "imp", "packages", "plugins", "state", "ui", "eval", "mobile", "push-relay", "skills", "specs", "agents", "tools", "verifiers")
     _BT_REPO_PATH_RE = re.compile(r"`((?:" + "|".join(_REPO_PATH_ROOTS) + r")/[A-Za-z0-9_./-]+)`")
     _EXTLESS_REPO_FILES = frozenset({"BUILD", "LICENSE", "OWNERS", "METADATA"})
     _OPTIONAL_LAZY_DIRS = frozenset({"specs/adr", "clients/mobile/dist", "clients/mobile/www"})
@@ -14552,7 +14614,7 @@ else:
     elif diff_scoped:
         _pg_tops = list(_scoped_rust_tops) + ([ui_dir, mobile_dir] + plugin_ui_dirs if run_ui else [])
     else:
-        _pg_tops = [root / "core", root / "imp", state_dir, root / "packages", ui_dir, mobile_dir, eval_dir]
+        _pg_tops = [root / "core", root / "imp", state_dir, agent_dir, root / "packages", ui_dir, mobile_dir, eval_dir]
     for _pg_cat, _pg_loc, _pg_msg in scan_path_encoded_files(
         root,
         _pg_tops,
@@ -14589,7 +14651,7 @@ else:
     #     `"reply_to"` edge writes in `plugins/`, `clients/web/`, & `clients/mobile/` production
     #     sources (read-compat matchers, delete cleanups, and tests stay allowed).
     #   - 13c `[role-prompt-budget]`: enforce `<= 800` tokens on
-    #     versioned `agents/*/AGENT.md` role prompts (`cos` persona overlay
+    #     versioned `agent/profiles/*/AGENT.md` role prompts (`cos` persona overlay
     #     capped separately).
     if not ui_only:
         _need_cb_scan = run_rust and (
@@ -14600,13 +14662,13 @@ else:
         )
         if _need_cb_scan:
             _cb_tops = (
-                list(_scoped_tops((root / "core", root / "imp", state_dir, root / "packages", ui_dir, eval_dir)))
+                list(_scoped_tops((root / "core", root / "imp", state_dir, agent_dir, root / "packages", ui_dir, eval_dir)))
                 if diff_scoped
-                else [root / "core", root / "imp", state_dir, root / "packages", ui_dir, eval_dir]
+                else [root / "core", root / "imp", state_dir, agent_dir, root / "packages", ui_dir, eval_dir]
             )
             for _ax_cat, _ax_loc, _ax_msg in scan_commit_before_hooks(root, _cb_tops):
                 add_finding(_ax_cat, _ax_loc, _ax_msg)
-        if _diff_touches_prefix("agents/"):
+        if _diff_touches_prefix("agent/profiles/"):
             _rp_findings, _, _ = scan_role_prompt_budgets(root)
             for _ax_cat, _ax_loc, _ax_msg in _rp_findings:
                 add_finding(_ax_cat, _ax_loc, _ax_msg)
@@ -14620,11 +14682,11 @@ else:
     if ui_only:
         _edge_tops = [ui_dir, root / "clients" / "mobile"] + plugin_ui_dirs
     elif diff_scoped and not _touched_reply_to:
-        _edge_tops = list(_scoped_tops((state_dir, root / "packages", ui_dir, root / "clients" / "mobile"))) if _need_edge_rust else []
+        _edge_tops = list(_scoped_tops((state_dir, agent_dir, root / "packages", ui_dir, root / "clients" / "mobile"))) if _need_edge_rust else []
         if run_ui:
             _edge_tops.extend([ui_dir, root / "clients" / "mobile"] + plugin_ui_dirs)
     else:
-        _edge_tops = [state_dir, root / "packages", ui_dir, root / "clients" / "mobile"]
+        _edge_tops = [state_dir, agent_dir, root / "packages", ui_dir, root / "clients" / "mobile"]
     if _edge_tops and (_need_edge_rust or run_ui):
         for _ax_cat, _ax_loc, _ax_msg in scan_typed_edge_writes(
             root,
@@ -14656,7 +14718,7 @@ else:
         _comment_hyg_tops = list(_scoped_rust_tops)
         if run_ui:
             _comment_hyg_tops.extend([ui_dir, mobile_dir] + plugin_ui_dirs)
-        for _ch_extra in ("tools/scripts", "skills"):
+        for _ch_extra in ("tools/scripts", "skills", "agent"):
             if _diff_touches_prefix(f"{_ch_extra}/"):
                 _comment_hyg_tops.append(root / _ch_extra)
         for _ch_rel in sorted(_diff_files):
@@ -14670,6 +14732,7 @@ else:
             core_dir,
             imp_dir,
             state_dir,
+            agent_dir,
             plugins_dir,
             eval_dir,
             ui_dir,
@@ -17239,6 +17302,10 @@ if not ui_only:
         stack_dirs = _discover_stack_dirs(root)
         eo_cand_toml: dict[str, str] = {}
         if has_subagent:
+            if agent_dir.is_dir() and not agent_dir.is_symlink():
+                _ag_pt = _read_plain(agent_dir / "plugin.toml")
+                if _ag_pt is not None and "external-only" in _ag_pt:
+                    eo_cand_toml["agent/src/"] = _ag_pt
             for pbase in [root / "packages", root / "state", *(sd / "plugins" for sd in stack_dirs)]:
                 if not pbase.is_dir() or pbase.is_symlink():
                     continue
@@ -17629,6 +17696,7 @@ if not ui_only:
     _wt_dirs = [
         root / "core/src",
         root / "imp/src",
+        root / "agent/src",
         root / "clients/web/src",
         root / "packages/services/tests",
     ]
@@ -17790,6 +17858,7 @@ if not ui_only:
     _ce_test_dirs = [
         root / "core/tests",
         root / "imp/tests",
+        root / "agent/tests",
         root / "clients/web/tests",
         root / "tools/eval/tests",
         root / "clients/mobile/rust/tests",

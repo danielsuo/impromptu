@@ -111,17 +111,16 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
 ## 4. Current Plugin Catalog (`packages/*`)
 
 State server crates (`state/store/`, `state/http/`, `state/postgres/`) live
-under top-level `state/`; see `state/README.md`.
+under top-level `state/`; see `state/README.md`. The peer-agent runtime
+coordinator (`impromptu_agents`, plugin `agents`), external MCP server, Agent
+Runtimes UI, and built-in role profiles live under top-level `agent/`; see
+`agent/README.md`.
 
 -   **`acp`** (`packages/acp/`): Universal Agent Client Protocol (ACP) v1 peer
     agent runtime (`impromptu-acp`, `inproc` + `oop`, `reqwest`-free,
     `[contracts] agent_runtime = 1`) over stdio JSON-RPC 2.0 with built-in
     presets (`agy`, `gemini`, `opencode`, `muse`), custom `[plugins.acp]`
     profiles, fail-closed permission/elicitation bridging, and `UsageBridge`.
--   **`agents`** (`packages/agents/`): Thin L1 substrate coordinator
-    (`impromptu-agents`, `reqwest`-free) and pure-data `impromptu_agents::wire`
-    contract (`[contracts] agent_runtime = 1` + JSON Schema), Plugin-vs-Agent
-    composition, Store session/Tape/Inbox broker, and unified `UsageBridge`.
 -   **`claude`** (`packages/claude/`): Native Claude Code peer agent runtime
     (`impromptu-claude`, `distribution = "external-only"`, `[contracts]
     agent_runtime = 1`) bridging PGID-isolated bidirectional stdio `stream-json`

@@ -616,7 +616,7 @@ restart = {{ policy = "on_failure", min_backoff_ms = 30, max_backoff_ms = 200 }}
             "channel": "imp::sandbox",
             "origin_message_id": "msg-root-1",
             "acceptance": ["verified"],
-            "file_scopes": ["packages/agents/**"],
+            "file_scopes": ["agent/**"],
         }),
     )
     .await;

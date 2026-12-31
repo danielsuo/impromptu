@@ -188,7 +188,7 @@ On Impromptu diffs (or automated Code Health / UI audits), judge against:
     applicable items).
 2.  **Swarm Coordination Axioms & Typed Graph Checklist** (apply on-demand when
     diffs touch `store`, `tasks`, `swarm`, `flywheel`, `feedback`, `services`,
-    `agents/*/AGENT.md`, or skills; reject violations as `P0`/`P1`):
+    `agent/profiles/*/AGENT.md`, or skills; reject violations as `P0`/`P1`):
     -   *A1 — One fact, one owner, typed nodes & edges*: Every node/edge uses a
         non-empty registered `NodeKind`/`EdgeKind` (`replies_to`, `about`,
         `depends_on`, `subtask_of`, `assigned_to`, `approves`,
@@ -212,7 +212,8 @@ On Impromptu diffs (or automated Code Health / UI audits), judge against:
     -   *A5 — Structure vs. config vs. thin prompt*: Safety/state invariants in
         Rust gates/types; policy knobs in one canonical TOML table (never
         mirrored across `[plugins.x]` and `[x]`); role judgment only in
-        `agents/<role>/AGENT.md` (`<= 40` lines / `<= 550` tok, zero dead mode
+        `agent/profiles/<role>/AGENT.md` (`<= 40` lines / `<= 550` tok, zero
+        dead mode
         branches or tool-schema dumps).
 3.  **Fixed-Point Discipline**: Anchor every finding to exact `file:line` and
     severity (`P0`/`P1` block; `P2`/`P3` non-blocking notes); suppress

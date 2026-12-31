@@ -42,7 +42,7 @@ Pair with [`user-docs.md`](user-docs.md) for human-facing documentation and
 | Surface | Load tier | Owns (single source of truth) | Must NOT duplicate |
 |---|---|---|---|
 | `AGENTS.md` | Tier 0 (always loaded; role-scoped via `scope_agents_md_to_role`) | Minimal repo contract: kernel/store primitives, protected roots (`core/`, `imp/`), OSS purity, gate commands, pointer to `flywheel` skill | Step-by-step workflows, crate inventories, full specs, or user tutorials |
-| `agents/*/AGENT.md` (e.g., `agents/cos/AGENT.md`) | Tier 0 (for that agent type only) | Agent identity, mandate, decision posture, scope limits, and optional composable capabilities | Repo-wide invariants from `AGENTS.md`, tool schemas, or reusable `SKILL.md` playbooks |
+| `agent/profiles/*/AGENT.md` (e.g., `agent/profiles/cos/AGENT.md`) | Tier 0 (for that agent type only) | Agent identity, mandate, decision posture, scope limits, and optional composable capabilities | Repo-wide invariants from `AGENTS.md`, tool schemas, or reusable `SKILL.md` playbooks |
 | `ARCHITECTURE.md` | Tier 1 (on demand) | Acyclic crate DAG (Layers 0–4), crate inventory, boundary invariants, and "Touch X -> Update Y" sync matrix | Full feature specs, CLI manuals, or per-component UI docs |
 | `skills/*/SKILL.md` (+ `skills/references/principles/`) | Tier 1 (lazy via `packages/skills/`) | Reusable, repo-neutral procedural playbooks (`create-package`, `explain`, `hacking-impromptu`, `research`, `review`, `specify`, `verify`, `wayfinder`) and engineering principles | Repo-specific flywheel rules or downstream/internal paths |
 | `packages/*/skills/*/SKILL.md` & `clients/web/skills/*/SKILL.md` | Tier 1 (lazy; `references/` at Tier 2) | Plugin- or UI-scoped workflows (e.g., `packages/flywheel/skills/flywheel/`, bundled `clients/web/skills/construct-view/` registered by `clients/web/src/bundled_skills.rs`, and disk-only `clients/web/skills/design-ui/`) | Shared `AGENTS.md` rules or raw component schemas already in CEM/`llms.txt` |
@@ -90,7 +90,8 @@ coalesced deltas. Agent docs should preserve that property:
     -   `SKILL.md` and `AGENT.md` (single source of truth in
         `tools/eval/src/skill_suite.rs` `InstructionBudgets` / `DEFAULT_*`,
         enforced
-        across `skills/**`, `clients/web/skills/**`, `packages/*/skills/**`, `agents/**`,
+        across `skills/**`, `clients/web/skills/**`, `packages/*/skills/**`,
+        `agent/profiles/**`,
         `packages/*/agents/**`, `ui/agents/**`, and any present downstream
         `<layer>/{skills,agents,packages/*/skills,packages/*/agents}/**` roots):
 
@@ -257,7 +258,7 @@ coalesced deltas. Agent docs should preserve that property:
 
 ## 7. Non-Goals
 
--   Editing `AGENTS.md`, `ARCHITECTURE.md`, `skills/`, `agents/`, or
+-   Editing `AGENTS.md`, `ARCHITECTURE.md`, `skills/`, `agent/profiles/`, or
     `tools/verify/` in this draft slice.
 -   Replacing deterministic runtime policy checks with prompt-only rules.
 -   Writing end-user onboarding or tutorials (covered by

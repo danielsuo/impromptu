@@ -404,7 +404,7 @@ validate = { kind = "http_get", url = "https://api.openai.com/v1/models", header
 Harness provider plugins are identified structurally by declaring
 `agent_runtime` or `model_provider` in `[contracts]`
 (`PROVIDER_CONTRACTS` in `packages/services/src/plugin_setup/onboarding.rs`).
-L1 coordinator plugins (`packages/agents`, `packages/models`) omit those
+L1 coordinator plugins (`agent`, `packages/models`) omit those
 provider contracts and remain enabled by default. (For live, authoritative
 onboarding text and URLs, read each provider's `plugin.toml` directly; the
 snippets in §2.3 are abbreviated schema illustrations.)
@@ -676,7 +676,7 @@ both independently:
   or switch the second track.
 - **Settings & Runtimes dual-track UI:**
   `packages/workbench/ui/provider_onboarding.ts` (lazy chunk) and
-  `packages/agents/ui/` (thin `index.ts`, `agents_model.ts`, lazy
+  `agent/ui/` (thin `index.ts`, `agents_model.ts`, lazy
   `agents_panel.ts`, `agents.css`)
   render independent **CLI Sign-In (Subscription)** and **API Key (Metered)**
   tracks without cross-track masking, surface a compact `credential_mode`

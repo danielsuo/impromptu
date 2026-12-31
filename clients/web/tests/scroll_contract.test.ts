@@ -48,8 +48,8 @@ const SKIP_DIRS = new Set(['dist', 'tests', '__tests__', 'gallery', 'node_module
 const NESTED_VERTICAL_CHAIN_SCROLLERS: ReadonlyArray<readonly [string, string]> = [
   ['clients/web/components/row.css', ":scope[data-disclosure] [data-part='disclosure-prose']"],
   ['clients/web/components/textarea.css', "[data-part='control']"],
-  ['packages/agents/ui/agents.css', '.ag-preview'],
-  ['packages/agents/ui/agents.css', '.ag-tape'],
+  ['agent/ui/agents.css', '.ag-preview'],
+  ['agent/ui/agents.css', '.ag-tape'],
   ['packages/diff/ui/diff.css', '.df-sym-list'],
   ['packages/diff/ui/diff.css', '.df-fix-code'],
   ['packages/flywheel/ui/flywheel.css', '.fw-drawer-prose'],
@@ -416,10 +416,12 @@ describe('UI scrollability & overlay cascade contracts', () => {
   });
 
   it('keeps every plugin stylesheet in @layer widgets and forbids self-defeating scroller bounds', () => {
-    const pluginCss = readdirSync(PLUGINS_DIR, { withFileTypes: true })
-      .filter((d) => entryKind(PLUGINS_DIR, d) === 'dir')
-      .flatMap((d) => walkCss(join(PLUGINS_DIR, d.name, 'ui')))
-      .sort();
+    const pluginCss = [
+      ...walkCss(join(REPO_DIR, 'agent', 'ui')),
+      ...readdirSync(PLUGINS_DIR, { withFileTypes: true })
+        .filter((d) => entryKind(PLUGINS_DIR, d) === 'dir')
+        .flatMap((d) => walkCss(join(PLUGINS_DIR, d.name, 'ui'))),
+    ].sort();
     const compCss = walkCss(join(UI_DIR, 'components'));
     assert.ok(pluginCss.length >= 10, `expected >= 10 plugin CSS files, got ${pluginCss.length}`);
 
@@ -726,20 +728,22 @@ describe('UI scrollability & overlay cascade contracts', () => {
   });
 
   it('enforces sticky-section adoption and opaque/divider CSS hygiene across packages/*/ui/ with positive and negative fixtures', () => {
-    const pluginDirs = readdirSync(PLUGINS_DIR, { withFileTypes: true })
-      .filter((d) => entryKind(PLUGINS_DIR, d) === 'dir')
-      .map((d) => d.name)
-      .sort();
+    const pluginDirs = [
+      { plugin: 'agents', uiDir: join(REPO_DIR, 'agent', 'ui') },
+      ...readdirSync(PLUGINS_DIR, { withFileTypes: true })
+        .filter((d) => entryKind(PLUGINS_DIR, d) === 'dir')
+        .map((d) => ({ plugin: d.name, uiDir: join(PLUGINS_DIR, d.name, 'ui') })),
+    ].sort((a, b) => a.plugin.localeCompare(b.plugin));
 
-    const tsEntries = pluginDirs.flatMap((plugin) =>
-      walkExt(join(PLUGINS_DIR, plugin, 'ui'), '.ts').map((abs) => ({
+    const tsEntries = pluginDirs.flatMap(({ plugin, uiDir }) =>
+      walkExt(uiDir, '.ts').map((abs) => ({
         plugin,
         file: rel(abs),
         src: readFileSync(abs, 'utf8'),
       })),
     );
-    const cssEntries = pluginDirs.flatMap((plugin) =>
-      walkCss(join(PLUGINS_DIR, plugin, 'ui')).map((abs) => ({
+    const cssEntries = pluginDirs.flatMap(({ uiDir }) =>
+      walkCss(uiDir).map((abs) => ({
         file: rel(abs),
         css: readFileSync(abs, 'utf8'),
       })),

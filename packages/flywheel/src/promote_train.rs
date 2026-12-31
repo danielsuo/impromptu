@@ -238,7 +238,11 @@ impl PreSubmitCheckScope {
 fn is_ui_budget_path(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
     let file_name = lower.rsplit('/').next().unwrap_or(&lower);
-    if file_name == "llms.txt" || file_name == "llms-full.txt" || lower.starts_with("clients/web/") {
+    if file_name == "llms.txt"
+        || file_name == "llms-full.txt"
+        || lower.starts_with("clients/web/")
+        || lower.starts_with("agent/ui/")
+    {
         return true;
     }
     if let Some(rest) = lower.strip_prefix("packages/") {

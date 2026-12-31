@@ -1034,7 +1034,7 @@ class DoctorGatesTest(unittest.TestCase):
   def test_md_path_allowlist_and_retired_roots(self) -> None:
     _write(self.ws / "specs/adr/0001-init.md", "# ADR\n")
     _write(
-        self.ws / "agents/cos/AGENT.md",
+        self.ws / "agent/profiles/cos/AGENT.md",
         "---\nname: cos\ndescription: Fixture agent.\n---\n# Agent\n",
     )
     _write(
@@ -3617,8 +3617,8 @@ class DoctorGatesTest(unittest.TestCase):
     self.assertEqual(pg.MAX_ROLE_PROMPT_TOKENS, 550)
     self.assertEqual(pg.OSS_ROLE_PROMPT_OVERRIDES, {"cos": (120, 1500)})
 
-    worker_md = self.ws / "agents/worker/AGENT.md"
-    cos_md = self.ws / "agents/cos/AGENT.md"
+    worker_md = self.ws / "agent/profiles/worker/AGENT.md"
+    cos_md = self.ws / "agent/profiles/cos/AGENT.md"
     try:
       # Exact 550-token swarm role prompt (2,200 B) and >550-token cos overlay
       # pass, while telemetry excludes cos.
@@ -3649,7 +3649,7 @@ class DoctorGatesTest(unittest.TestCase):
               extra_args=(
                   "--changed-only",
                   "--files",
-                  "agents/worker/AGENT.md",
+                  "agent/profiles/worker/AGENT.md",
               )
           )
       )
@@ -3667,13 +3667,13 @@ class DoctorGatesTest(unittest.TestCase):
               extra_args=(
                   "--changed-only",
                   "--files",
-                  "agents/worker/AGENT.md",
+                  "agent/profiles/worker/AGENT.md",
               )
           )
       )
 
       # 551 estimated tokens via UTF-8 byte ceiling (2,201 B, < 800 tokens)
-      # fails, including on a pure agents/*.md --changed-only invocation.
+      # fails, including on a pure agent/profiles/*.md --changed-only run.
       over_ascii_tokens = exact_boundary[:-1] + "x\n"
       self.assertEqual(len(over_ascii_tokens.splitlines()), 40)
       self.assertEqual(len(over_ascii_tokens.encode("utf-8")), 2201)
@@ -3685,7 +3685,7 @@ class DoctorGatesTest(unittest.TestCase):
               extra_args=(
                   "--changed-only",
                   "--files",
-                  "agents/worker/AGENT.md",
+                  "agent/profiles/worker/AGENT.md",
               )
           ),
           "[role-prompt-budget]",
@@ -3707,7 +3707,7 @@ class DoctorGatesTest(unittest.TestCase):
               extra_args=(
                   "--changed-only",
                   "--files",
-                  "agents/worker/AGENT.md",
+                  "agent/profiles/worker/AGENT.md",
               )
           ),
           "[role-prompt-budget]",
@@ -7246,6 +7246,20 @@ class DoctorGatesTest(unittest.TestCase):
         "oss_cross_plugin_ts_imports = 0\n",
     )
     self._assert_pass(self._run_doctor(extra_env=base_env))
+
+    # 0. Retired agents/ and packages/agents/ dirs plus stray top-level OSS dirs
+    # fail closed under the canonical 9-dir OSS root invariant.
+    for bad_rel, needle in (
+        ("agents", "retired top-level agents/ directory exists"),
+        ("packages/agents", "retired packages/agents/ directory exists"),
+        ("stray_top", "unexpected top-level OSS directory"),
+    ):
+      bad_dir = self.ws / bad_rel
+      bad_dir.mkdir(parents=True)
+      try:
+        self._assert_fail(self._run_doctor(extra_env=base_env), needle)
+      finally:
+        bad_dir.rmdir()
 
     # 1. Raising ceiling above locked W0 baseline fails closed.
     _write(

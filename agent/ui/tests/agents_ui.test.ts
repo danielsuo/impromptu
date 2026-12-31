@@ -1,4 +1,4 @@
-// Behavioral unit tests for `packages/agents/ui/` models, write-only secret transport, unified
+// Behavioral unit tests for `agent/ui/` models, write-only secret transport, unified
 // `effective_bucket_key` quota pills, inline interaction decisions, and SSE tape coalescing.
 
 import assert from 'node:assert/strict';
@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const AGENTS_UI = resolve(HERE, '..');
-const REPO_ROOT = resolve(AGENTS_UI, '..', '..', '..');
+const REPO_ROOT = resolve(AGENTS_UI, '..', '..');
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -39,7 +39,7 @@ registerHooks({
 const mod = await import('../agents_model.ts');
 const { createImpClient } = await import('@imp/core/host/client');
 
-describe('packages/agents/ui behavioral model & transport', () => {
+describe('agent/ui behavioral model & transport', () => {
   it('maps all 6 PluginSetupState variants and distinguishes opt-in disabled runtimes', () => {
     const readyOn = mod.setupStateMeta('ready', true);
     assert.equal(readyOn.label, 'Ready');

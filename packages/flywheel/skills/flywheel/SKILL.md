@@ -151,7 +151,8 @@ change when contracts shift.
 
 Apply before coding and during R1 review whenever touching coordination across
 `store`, `tasks`, `swarm`, `flywheel`, `feedback`, `services`,
-`agents/*/AGENT.md`, or skills (enforced statically by `tools/verify/doctor.sh`
+`agent/profiles/*/AGENT.md`, or skills (enforced statically by
+`tools/verify/doctor.sh`
 +
 `imp inspect arch --check` and out-of-band by bounded
 `builtin:coordination_axioms` health sweeps and periodic `arch-semantic`
@@ -193,7 +194,8 @@ sweeps):
     Carry Only Judgment**: State/trust invariants live in Rust gates and types;
     thresholds/caps/modes live in one canonical TOML table (never duplicated
     across `[plugins.x]` and `[x]`); role intent lives in versioned
-    `agents/<role>/AGENT.md` (`<= 60` lines / `<= 800` tokens each, zero dead
+    `agent/profiles/<role>/AGENT.md` (`<= 60` lines / `<= 800` tokens each, zero
+    dead
     mode branches, zero tool-schema repetition), with detailed procedures loaded
     progressively from `SKILL.md` (`<= 300` lines each).
 

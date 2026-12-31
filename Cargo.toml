@@ -5,6 +5,7 @@ members = [
     "imp",
     "imp/tests/common",
     "state/*",
+    "agent",
     "tools/eval",
     "clients/web",
     "clients/web/embedded_assets",
@@ -14,7 +15,7 @@ members = [
 exclude = ["packages/imp"]
 
 [workspace.package]
-version = "0.0.2649"
+version = "0.0.2650"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/danielsuo/impromptu"
@@ -43,7 +44,7 @@ impromptu_ui = { path = "clients/web" }
 impromptu_ui_assets = { path = "clients/web/embedded_assets" }
 impromptu_ui_manifest = { path = "clients/web/manifest" }
 impromptu_acp = { path = "packages/acp" }
-impromptu_agents = { path = "packages/agents" }
+impromptu_agents = { path = "agent" }
 impromptu_claude = { path = "packages/claude" }
 impromptu_codemode = { path = "packages/codemode" }
 impromptu_codex = { path = "packages/codex" }

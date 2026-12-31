@@ -278,15 +278,24 @@ pub(super) fn normalize_scope_token(raw: &str) -> Option<String> {
         "host" => "host/**".to_string(),
         "core" => "core/**".to_string(),
         "imp" => "imp/**".to_string(),
+        "state" => "state/**".to_string(),
+        "agent" => "agent/**".to_string(),
         "tools" => "tools/**".to_string(),
         "verifiers" | "verifier" | "tools/verify" => "tools/verify/**".to_string(),
         "docs" => "docs/**".to_string(),
         "eval" | "tools/eval" => "tools/eval/**".to_string(),
         "skills" => "skills/**".to_string(),
-        other => match other.strip_prefix("packages/") {
-            Some(seg) if is_safe_scope_segment(seg) => format!("packages/{seg}/**"),
-            _ => slash_norm,
-        },
+        other => ["packages", "state", "agent"]
+            .iter()
+            .find_map(|prefix| {
+                let seg = other.strip_prefix(prefix)?.strip_prefix('/')?;
+                let orig_seg = slash_norm.split_once('/')?.1;
+                let is_extless_file =
+                    matches!(orig_seg, "BUILD" | "OWNERS" | "METADATA" | "LICENSE");
+                (is_safe_scope_segment(seg) && !is_extless_file)
+                    .then(|| format!("{prefix}/{seg}/**"))
+            })
+            .unwrap_or(slash_norm),
     };
     Some(normalized)
 }
@@ -535,5 +544,22 @@ mod tests {
             .find_conflict_for("task-p2-todo", &s(&["src/a.rs"]), Some(p2_bg))
             .expect("active holder should take precedence");
         assert_eq!(hit_active.holder_task_id, "task-z-active");
+    }
+
+    #[test]
+    fn normalize_scope_token_canonicalizes_state_and_agent_roots() {
+        assert_eq!(normalize_scope_token("state").as_deref(), Some("state/**"));
+        assert_eq!(normalize_scope_token("State").as_deref(), Some("state/**"));
+        assert_eq!(normalize_scope_token("State/Store").as_deref(), Some("state/store/**"));
+        assert_eq!(normalize_scope_token("state/http").as_deref(), Some("state/http/**"));
+        assert_eq!(normalize_scope_token("agent").as_deref(), Some("agent/**"));
+        assert_eq!(normalize_scope_token("Agent").as_deref(), Some("agent/**"));
+        assert_eq!(normalize_scope_token("Agent/Profiles").as_deref(), Some("agent/profiles/**"));
+        assert_eq!(normalize_scope_token("agent/ui").as_deref(), Some("agent/ui/**"));
+        assert_eq!(normalize_scope_token("agent/src/lib.rs").as_deref(), Some("agent/src/lib.rs"));
+        assert_eq!(normalize_scope_token("agent/BUILD").as_deref(), Some("agent/BUILD"));
+        assert_eq!(normalize_scope_token("agent/OWNERS").as_deref(), Some("agent/OWNERS"));
+        assert_eq!(normalize_scope_token("agent/METADATA").as_deref(), Some("agent/METADATA"));
+        assert_eq!(normalize_scope_token("state/README.md").as_deref(), Some("state/README.md"));
     }
 }

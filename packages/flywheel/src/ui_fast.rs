@@ -481,6 +481,9 @@ pub fn select_ui_unit_tests(
         if rel.starts_with("clients/web/") {
             touched_ui = true;
             scan_roots.insert(repo_root.join("clients/web"));
+        } else if rel.starts_with("agent/ui/") {
+            touched_ui = true;
+            scan_roots.insert(repo_root.join("agent/ui"));
         } else {
             for prefix in plugin_roots {
                 let Some(after) = rel.strip_prefix(prefix).and_then(|s| s.strip_prefix('/')) else {
@@ -985,6 +988,10 @@ fn select_tsconfigs(
         if gallery_cfg.is_file() {
             out.insert(gallery_cfg);
         }
+        let agent_cfg = repo_root.join("agent/ui/tsconfig.json");
+        if agent_cfg.is_file() {
+            out.insert(agent_cfg);
+        }
         for prefix in plugin_roots {
             let Ok(entries) = fs::read_dir(repo_root.join(prefix)) else {
                 continue;
@@ -998,6 +1005,13 @@ fn select_tsconfigs(
         }
     } else {
         for cf in changed_files {
+            if cf.path.starts_with("agent/ui/") {
+                let cfg = repo_root.join("agent/ui/tsconfig.json");
+                if cfg.is_file() {
+                    out.insert(cfg);
+                }
+                continue;
+            }
             for prefix in plugin_roots {
                 let Some(after) = cf.path.strip_prefix(prefix).and_then(|s| s.strip_prefix('/'))
                 else {
@@ -1354,23 +1368,27 @@ fn toml_basic_string(path: &Path) -> Result<String, String> {
 fn render_ephemeral_config(store_path: &Path, repo_root: &Path) -> Result<String, String> {
     let store_lit = toml_basic_string(store_path)?;
     let mut cfg = format!("[store]\nbackend = \"sqlite\"\npath = {store_lit}\npoll_ms = 50\n\n");
+    let mut dirs = BTreeSet::new();
+    let agent_dir = repo_root.join(crate::ui_assets::AGENT_PLUGIN_DIR);
+    if agent_dir.is_dir() && agent_dir.join("plugin.toml").is_file() {
+        dirs.insert(fs::canonicalize(&agent_dir).unwrap_or(agent_dir));
+    }
     if let Ok(entries) = fs::read_dir(repo_root.join("packages")) {
-        let mut dirs = BTreeSet::new();
         for entry in entries.flatten() {
             let p = entry.path();
             if p.is_dir() && p.join("plugin.toml").is_file() {
                 dirs.insert(fs::canonicalize(&p).unwrap_or(p));
             }
         }
-        if !dirs.is_empty() {
-            cfg.push_str("[plugins]\npaths = [\n");
-            for dir in &dirs {
-                cfg.push_str("    ");
-                cfg.push_str(&toml_basic_string(dir)?);
-                cfg.push_str(",\n");
-            }
-            cfg.push_str("]\n\n");
+    }
+    if !dirs.is_empty() {
+        cfg.push_str("[plugins]\npaths = [\n");
+        for dir in &dirs {
+            cfg.push_str("    ");
+            cfg.push_str(&toml_basic_string(dir)?);
+            cfg.push_str(",\n");
         }
+        cfg.push_str("]\n\n");
     }
     cfg.push_str(
         "[ui]\n\

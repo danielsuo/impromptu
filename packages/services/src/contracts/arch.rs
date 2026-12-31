@@ -315,6 +315,7 @@ const BANNED_EDGE_ALIASES: &[(&str, &str)] = &[
 const CANONICAL_SHARED_TAGS: &[&str] = &["status:", "priority:", "channel:"];
 
 const OSS_TOP_LEVEL_DIRS: &[&str] = &[
+    "agent",
     "clients",
     "core",
     "imp",
@@ -787,6 +788,12 @@ fn inc(counts: &mut BTreeMap<&'static str, u64>, key: &'static str) {
 
 fn discover_workspace_plugins(root: &Path, stack: bool) -> Result<Vec<LoadedPlugin>, String> {
     let mut dirs: Vec<(&'static str, PathBuf)> = Vec::new();
+    let agent_dir = root.join("agent");
+    if agent_dir.is_dir()
+        && (!agent_dir.join("package.toml").is_file() || agent_dir.join("plugin.toml").is_file())
+    {
+        dirs.push(("oss", agent_dir));
+    }
     collect_plugin_dirs(&root.join("packages"), "oss", &mut dirs);
     collect_plugin_dirs(&root.join("state"), "oss", &mut dirs);
     if stack {

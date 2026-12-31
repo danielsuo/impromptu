@@ -8,6 +8,9 @@ on:
     branches: [main]
     paths:
       - 'clients/web/**'
+      - 'agent/ui/**'
+      - 'agent/assets/**'
+      - 'agent/plugin.toml'
       - 'packages/*/ui/**'
       - 'packages/*/assets/**'
       - 'packages/*/plugin.toml'

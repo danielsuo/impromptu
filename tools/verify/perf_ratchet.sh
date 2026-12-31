@@ -959,11 +959,17 @@ def _resolve_rel_posix(base_rel: str, spec: str) -> str | None:
 
 
 def _discover_plugins(schema_errs: list[Finding]) -> list[dict[str, Any]]:
+    plugin_cands: list[tuple[str, Path]] = []
+    agent_dir = root / "agent"
+    if agent_dir.is_dir() and not agent_dir.is_symlink():
+        plugin_cands.append(("agents", agent_dir))
     plugins_dir = root / "packages"
-    if not plugins_dir.is_dir():
+    if plugins_dir.is_dir():
+        plugin_cands.extend((p.name, p) for p in plugins_dir.iterdir())
+    if not plugin_cands:
         return []
     out: list[dict[str, Any]] = []
-    for pdir in sorted(plugins_dir.iterdir(), key=lambda p: p.name):
+    for pname, pdir in sorted(plugin_cands, key=lambda item: item[0]):
         if not pdir.is_dir() or pdir.is_symlink():
             continue
         ui_dir = pdir / "ui"
@@ -1016,7 +1022,7 @@ def _discover_plugins(schema_errs: list[Finding]) -> list[dict[str, Any]]:
         has_boot = (pdir / "ui" / "dist" / "boot.js").is_file()
         has_entry = (pdir / entry_rel).is_file()
         out.append({
-            "name": pdir.name,
+            "name": pname,
             "dir": pdir,
             "enabled": enabled,
             "dist_js": dist_js,
@@ -1426,7 +1432,7 @@ _HARD_ZERO_LAZY_SPEC_DETAIL_RE = re.compile(
 )
 _HARD_ZERO_FULL_EDGES_DETAIL = "unbounded `Edges` read with both `src: null` and `dst: null`"
 _INACTIVE_PLUGIN_SPEC_RE = re.compile(
-    r"(?:(?:^|/)(?:packages|plugins)/([A-Za-z0-9_-]+)/ui(?:/|$)|^\.\./\.\./([A-Za-z0-9_-]+)/ui(?:/|$)|^@imp/plugin-([A-Za-z0-9_-]+)(?:/|$))"
+    r"(?:(?:^|/)(?:packages|plugins)/([A-Za-z0-9_-]+)/ui(?:/|$)|^(?:\.\./)*(agent)/ui(?:/|$)|^\.\./\.\./([A-Za-z0-9_-]+)/ui(?:/|$)|^@imp/plugin-([A-Za-z0-9_-]+)(?:/|$))"
 )
 _TS_IMPORT_STMT_RE = re.compile(
     r"""(?:^|[;\n])\s*(?P<kw>import|export)\s+(?P<body>[^;]*?)\bfrom\s*(['"])(?P<spec>[^'"]+)\3"""
@@ -1946,15 +1952,15 @@ def _scan_bans(
                 hit = True
             if not hit and "createElement" in raw and any(q in raw for q in media_quotes) and _CREATE_MEDIA_RE.search(raw):
                 hit = True
-            if not hit and rel.startswith("packages/") and any(w in raw for w in badge_words) and _BADGE_INIT_QUICK_RE.search(raw):
+            if not hit and rel.startswith(("packages/", "agent/ui/")) and any(w in raw for w in badge_words) and _BADGE_INIT_QUICK_RE.search(raw):
                 hit = True
             if not hit:
                 continue
         clean = strip_ts_comments(raw)
         starts = _line_starts(clean)
         raw_lines = raw.splitlines() if "/api/blobs/" in clean else []
-        is_plugin = rel.startswith("packages/")
-        own_plugin = rel.split("/")[1] if is_plugin else ""
+        is_plugin = rel.startswith(("packages/", "agent/ui/"))
+        own_plugin = "agents" if rel.startswith("agent/ui/") else (rel.split("/")[1] if is_plugin else "")
         masked_cache: str | None = None
         fns_cache: list[tuple[str, int, int]] | None = None
 
@@ -1981,7 +1987,7 @@ def _scan_bans(
                     return
                 mp = _INACTIVE_PLUGIN_SPEC_RE.search(spec)
                 if mp:
-                    target_pl = mp.group(1) or mp.group(2) or mp.group(3)
+                    target_pl = mp.group(1) or ("agents" if mp.group(2) else None) or mp.group(3) or mp.group(4)
                     if target_pl and target_pl not in (own_plugin, shell_plugin or ""):
                         findings["static_lazy_imports"].append(Finding(
                             f"{rel}:{_line_of(starts, pos)}",
@@ -2695,7 +2701,7 @@ def _compare_ratchet_monotonic(
             if p in disk_plugins:
                 raises.append(Finding(
                     _loc("plugin_entry_gz_bytes"),
-                    f"removed `plugin_entry_gz_bytes.{p}` (was {be[p]} in {source_label}) while `packages/{p}/ui/dist` still ships JS",
+                    f"removed `plugin_entry_gz_bytes.{p}` (was {be[p]} in {source_label}) while `{'agent' if p == 'agents' else f'packages/{p}'}/ui/dist` still ships JS",
                 ))
         elif ce[p] > be[p]:
             raises.append(Finding(
@@ -2994,10 +3000,10 @@ def main() -> int:
                 if hard > cap
                 else f"plugin `{pname}` entry closure is {actual}B gz, exceeds ceiling {cap}B gz (+{actual - cap}B; {ratchet_rel}:{ln})"
             )
-            _fail("perf-byte-ratchet", f"packages/{pname}/ui/dist:1", detail)
+            _fail("perf-byte-ratchet", f"{'agent' if pname == 'agents' else f'packages/{pname}'}/ui/dist:1", detail)
         elif actual > cap:
             warnings.append(
-                f"[perf-byte-hysteresis] packages/{pname}/ui/dist:1: plugin `{pname}` entry closure is {actual}B gz, exceeds soft baseline {cap}B gz (+{actual - cap}B), within hard ceiling {hard}B gz ({hard - actual}B remaining; {ratchet_rel}:{ln})"
+                f"[perf-byte-hysteresis] {'agent' if pname == 'agents' else f'packages/{pname}'}/ui/dist:1: plugin `{pname}` entry closure is {actual}B gz, exceeds soft baseline {cap}B gz (+{actual - cap}B), within hard ceiling {hard}B gz ({hard - actual}B remaining; {ratchet_rel}:{ln})"
             )
         elif is_baselined:
             _note_tighten(f"plugin_entry_gz_bytes.{pname}", actual, cap)
@@ -3005,7 +3011,7 @@ def main() -> int:
     for pname, actual in sorted(bundles["plugin_lazy_chunk_gz_bytes"].items()):
         cap = cur["plugin_lazy_chunk_gz_bytes"].get(pname, chunk_target)
         if actual > cap:
-            cfile = bundles["plugin_lazy_chunk_max_file"].get(pname, f"packages/{pname}/ui/dist")
+            cfile = bundles["plugin_lazy_chunk_max_file"].get(pname, f"{'agent' if pname == 'agents' else f'packages/{pname}'}/ui/dist")
             _fail(
                 "perf-byte-ratchet",
                 f"{cfile}:1",

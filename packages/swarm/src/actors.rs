@@ -654,7 +654,7 @@ fn is_non_native_runtime_id(raw: &str) -> bool {
     !low.is_empty() && !crate::agent_types::NATIVE_AGENT_RUNTIMES.contains(&low.as_str())
 }
 
-/// Returns `true` when `actor` is an agent supervised by the `packages/agents` peer-runtime
+/// Returns `true` when `actor` is an agent supervised by the `agent` peer-runtime
 /// coordinator (`meta.managed_by == "agents"`, non-native `runtime:<id>` tag, or non-native
 /// `spec.runtime`), so native `ActorBridge`/`CapacityWatchdog` never retire, page out, or
 /// `proc://`-respawn it.

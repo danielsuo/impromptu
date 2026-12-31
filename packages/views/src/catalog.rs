@@ -209,6 +209,16 @@ fn env_path_list(var: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+fn push_repo_builtin_roots(out: &mut Vec<PathBuf>, packages_dir: PathBuf) {
+    let sibling_agent = packages_dir.parent().map(|repo| repo.join("agent"));
+    push_unique_path(out, packages_dir);
+    if let Some(agent_dir) = sibling_agent {
+        if is_real_dir(&agent_dir) && is_real_file(&agent_dir.join("plugin.toml")) {
+            push_unique_path(out, agent_dir);
+        }
+    }
+}
+
 fn default_builtin_roots() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -216,7 +226,7 @@ fn default_builtin_roots() -> Vec<PathBuf> {
         for anc in resolved.ancestors().skip(1).take(5) {
             let cand = anc.join("packages");
             if is_real_dir(&cand) && cand.join("views/plugin.toml").is_file() {
-                push_unique_path(&mut out, cand);
+                push_repo_builtin_roots(&mut out, cand);
                 break;
             }
         }
@@ -224,7 +234,7 @@ fn default_builtin_roots() -> Vec<PathBuf> {
     let compile_plugins = Path::new(env!("CARGO_MANIFEST_DIR")).parent().map(Path::to_path_buf);
     if let Some(cand) = compile_plugins {
         if is_real_dir(&cand) && cand.join("views/plugin.toml").is_file() {
-            push_unique_path(&mut out, cand);
+            push_repo_builtin_roots(&mut out, cand);
         }
     }
     out
@@ -762,7 +772,22 @@ fn resolve_embedded_assets_root_from(raw: Option<&str>) -> Option<PathBuf> {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| PathBuf::from(s).join("packages"))
-        .filter(|p| is_real_dir(p))
+        .filter(|p| {
+            is_real_dir(p) || p.parent().is_some_and(|repo| is_real_dir(&repo.join("agent")))
+        })
+}
+
+fn resolve_staged_plugin_dir(embedded_assets_root: Option<&Path>, name: &str) -> PathBuf {
+    embedded_assets_root
+        .and_then(|r| {
+            if name == "agents" && r.file_name() == Some(OsStr::new("packages")) {
+                r.parent().map(|repo| repo.join("agent"))
+            } else {
+                is_real_dir(r).then(|| r.join(name))
+            }
+        })
+        .filter(|d| is_real_dir(d))
+        .unwrap_or_default()
 }
 
 /// Loads (or returns from stamp-verified cache) the projected built-in & plugin page catalog.
@@ -1251,9 +1276,16 @@ fn resolve_manifest_ring(inp: &ManifestRingInput<'_>) -> Option<(ViewTrustRing, 
     let canon_dir = canon_or_self(plugin_dir);
     let builtin_ring = if is_builtin_candidate {
         let primary = builtin_roots.first().map(|r| canon_or_self(r));
+        let primary_agent = primary
+            .as_ref()
+            .filter(|p| p.file_name() == Some(OsStr::new("packages")))
+            .and_then(|p| p.parent())
+            .map(|repo| canon_or_self(&repo.join("agent")));
         builtin_roots.iter().find_map(|br| {
             let cbr = canon_or_self(br);
-            canon_dir.starts_with(&cbr).then_some(if primary.as_ref() == Some(&cbr) {
+            let is_primary =
+                primary.as_ref() == Some(&cbr) || primary_agent.as_ref() == Some(&cbr);
+            canon_dir.starts_with(&cbr).then_some(if is_primary {
                 ViewTrustRing::Ring1a
             } else {
                 ViewTrustRing::Ring1b
@@ -1472,10 +1504,7 @@ fn build_projected_catalog(
             } else {
                 ViewOrigin::Plugin
             };
-            let staged_dir = embedded_assets_root
-                .map(|r| r.join(&name))
-                .filter(|d| is_real_dir(d))
-                .unwrap_or_default();
+            let staged_dir = resolve_staged_plugin_dir(embedded_assets_root, &name);
             selected.insert(
                 name.clone(),
                 SelectedPlugin {
@@ -2390,5 +2419,79 @@ mod stack_config_tests {
         assert_eq!(resolve_embedded_assets_root_from(dir.path().to_str()), Some(pkgs));
         assert_eq!(resolve_embedded_assets_root_from(Some("   ")), None);
         assert_eq!(resolve_embedded_assets_root_from(None), None);
+    }
+
+    #[test]
+    fn builtin_roots_and_staged_dir_resolve_sibling_agent_as_ring1a() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkgs = dir.path().join("packages");
+        let agent_dir = dir.path().join("agent");
+        let vendor_plugins = dir.path().join("vendor/plugins");
+        let extra_dir = vendor_plugins.join("extra");
+        std::fs::create_dir_all(pkgs.join("views")).unwrap();
+        std::fs::create_dir_all(pkgs.join("swarm")).unwrap();
+        std::fs::write(pkgs.join("views/plugin.toml"), "name = \"views\"\nversion = \"0.1.0\"\n")
+            .unwrap();
+
+        // Missing sibling agent/ is omitted, and legacy packages/agents is never resolved.
+        let mut roots_without_agent = Vec::new();
+        push_repo_builtin_roots(&mut roots_without_agent, pkgs.clone());
+        assert_eq!(roots_without_agent, vec![pkgs.clone()]);
+        std::fs::create_dir_all(pkgs.join("agents")).unwrap();
+        assert_eq!(resolve_staged_plugin_dir(Some(&pkgs), "agents"), PathBuf::new());
+
+        // Real sibling agent/plugin.toml is discovered alongside packages/ and stays Ring1a.
+        let agents_toml = "name = \"agents\"\nversion = \"0.1.0\"\n";
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(agent_dir.join("plugin.toml"), agents_toml).unwrap();
+        let extra_toml = "name = \"extra\"\nversion = \"0.1.0\"\n";
+        std::fs::create_dir_all(&extra_dir).unwrap();
+        std::fs::write(extra_dir.join("plugin.toml"), extra_toml).unwrap();
+
+        let mut roots = Vec::new();
+        push_repo_builtin_roots(&mut roots, pkgs.clone());
+        assert_eq!(roots, vec![pkgs.clone(), agent_dir.clone()]);
+        roots.push(vendor_plugins);
+
+        let cfg_snap = ConfigSnapshot::default();
+        let agents_raw = parse_toml_str::<RawManifest>(agents_toml).unwrap();
+        let (agent_ring, agent_origin, _) = resolve_manifest_ring(&ManifestRingInput {
+            plugin: "agents",
+            raw_toml: agents_toml,
+            raw: &agents_raw,
+            plugin_dir: &agent_dir,
+            is_builtin_candidate: true,
+            builtin_roots: &roots,
+            cfg_path: None,
+            cfg_snap: &cfg_snap,
+        })
+        .expect("agents ring");
+        assert_eq!((agent_ring, agent_origin), (ViewTrustRing::Ring1a, ViewOrigin::Builtin));
+
+        let extra_raw = parse_toml_str::<RawManifest>(extra_toml).unwrap();
+        let (extra_ring, extra_origin, _) = resolve_manifest_ring(&ManifestRingInput {
+            plugin: "extra",
+            raw_toml: extra_toml,
+            raw: &extra_raw,
+            plugin_dir: &extra_dir,
+            is_builtin_candidate: true,
+            builtin_roots: &roots,
+            cfg_path: None,
+            cfg_snap: &cfg_snap,
+        })
+        .expect("extra ring");
+        assert_eq!((extra_ring, extra_origin), (ViewTrustRing::Ring1b, ViewOrigin::Plugin));
+
+        // Staged dir maps "agents" to <root>/agent (including agent-only overlays) and others to packages/<name>.
+        assert_eq!(resolve_staged_plugin_dir(Some(&pkgs), "agents"), agent_dir);
+        assert_eq!(resolve_staged_plugin_dir(Some(&pkgs), "swarm"), pkgs.join("swarm"));
+        let agent_only = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(agent_only.path().join("agent")).unwrap();
+        let agent_only_root = resolve_embedded_assets_root_from(agent_only.path().to_str());
+        assert_eq!(
+            resolve_staged_plugin_dir(agent_only_root.as_deref(), "agents"),
+            agent_only.path().join("agent")
+        );
+        assert_eq!(resolve_staged_plugin_dir(agent_only_root.as_deref(), "swarm"), PathBuf::new());
     }
 }

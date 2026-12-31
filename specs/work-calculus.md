@@ -1492,7 +1492,7 @@ pub enum TraceReadOutcome {
 
 Following the `[HEAD]` overlay pattern
 (`packages/swarm/policy_overlay_side_chat.json`,
-`packages/agents/policy_overlay_durable_turns.json`), Work Calculus installs all
+`agent/policy_overlay_durable_turns.json`), Work Calculus installs all
 server-side rules as data across the eight `ALL_POLICY_NODE_IDS` documents:
 
 <!-- disableFinding(LINE_OVER_80) -->

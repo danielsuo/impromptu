@@ -11,7 +11,7 @@ Impromptu is a minimal, composable Rust agent harness: `imp = core + plugins`.
     `Edge`, and `StoreEvent` (non-empty registered kinds; zero domain policy);
     `default = []` zero-SQLite leaf.
 -   **Assembly (`imp/`)**: Thin CLI/config wiring over `core/` + `state/*` +
-    `packages/*`; zero baked-in models, policies, or SQLite deps.
+    `agent/` + `packages/*`; zero baked-in models, policies, or SQLite deps.
 -   **Naming & decoupling**: Bare domain nouns for `core::Plugin` structs (never
     `*Plugin`); keep capability plugins decoupled from policy plugins
     (`Func`-only hooks) and workspace crates in an acyclic DAG.
@@ -20,8 +20,8 @@ Impromptu is a minimal, composable Rust agent harness: `imp = core + plugins`.
 
 - **Protected roots** (`core/`, `imp/`): Never edit without explicit owner
   sign-off (`IMPROMPTU_OWNER_APPROVED_CORE=1`).
--   **OSS purity**: Keep OSS trees (`core/`, `state/`, `packages/`, `imp/`,
-    `clients/`, `tools/eval/`,
+-   **OSS purity**: Keep OSS trees (`core/`, `state/`, `agent/`, `packages/`,
+    `imp/`, `clients/`, `tools/eval/`,
     `skills/`, `specs/`, `tools/verify/`, `AGENTS.md`) 100% free of internal
     hostnames, monorepo/workstation paths, personal handles, and secrets; place
     vendor adapters in an isolated downstream directory.

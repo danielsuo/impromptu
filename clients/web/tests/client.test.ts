@@ -1101,6 +1101,7 @@ describe('Frontend /api/* hygiene gate (M1.4)', () => {
       join(REPO_ROOT, 'clients', 'web', 'components'),
       join(REPO_ROOT, 'clients', 'web', 'theme'),
       join(REPO_ROOT, 'clients', 'web', 'gallery'),
+      join(REPO_ROOT, 'agent', 'ui'),
     ];
     const pluginsDir = join(REPO_ROOT, 'packages');
     if (existsSync(pluginsDir)) {

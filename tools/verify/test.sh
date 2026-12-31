@@ -363,7 +363,7 @@ import sys
 files = [l.strip().lstrip("./") for l in sys.argv[1].splitlines() if l.strip()]
 ui_files = [
     f for f in files
-    if f.startswith("clients/web/") or (f.startswith("packages/") and "/ui/" in f)
+    if f.startswith(("clients/web/", "agent/ui/")) or (f.startswith("packages/") and "/ui/" in f)
 ]
 if not ui_files:
     print("none")
@@ -391,7 +391,7 @@ def add(t):
         targets.append(t)
 
 for f in ui_files:
-    if f.startswith("packages/") and "/ui/" in f:
+    if f.startswith("agent/ui/") or (f.startswith("packages/") and "/ui/" in f):
         add("ui_cdp_core_test")
         add("view_spec_and_frame_test")
     elif f.startswith("clients/web/tests/") and f.endswith("_test.rs"):
@@ -578,10 +578,14 @@ run_full_ui_cdp_suite() {
   fi
   cargo test "${OFFLINE_FLAG[@]}" -p impromptu_ui "${test_flags[@]}" "${sep_args[@]}"
   if [[ "${#extra_args[@]}" -eq 0 ]]; then
+    local ts_roots=("${ROOT}/clients/web/tests" "${ROOT}/packages")
+    if [[ -d "${ROOT}/agent/ui" ]]; then
+      ts_roots+=("${ROOT}/agent/ui")
+    fi
     local all_ts=()
     while IFS= read -r tf; do
       all_ts+=("${tf#${ROOT}/}")
-    done < <(find "${ROOT}/clients/web/tests" "${ROOT}/packages" -path "*/tests/*.test.ts" | sort)
+    done < <(find "${ts_roots[@]}" -path "*/tests/*.test.ts" | sort)
     run_node_ui_suites "${all_ts[@]}"
   fi
   echo "  ✓ Full-UI headless Chrome CDP suite passed (${#active_targets[@]} target(s) verified, 0 skipped)"
@@ -624,7 +628,7 @@ run_feature_ui_cdp_suite() {
   if [[ "${#extra_args[@]}" -eq 0 ]]; then
     local feat_ts=()
     while IFS= read -r cf; do
-      if [[ "${cf}" == packages/*/ui/* ]]; then
+      if [[ "${cf}" == agent/ui/* || "${cf}" == packages/*/ui/* ]]; then
         local plug_dir="${cf%%/ui/*}/ui/tests"
         if [[ -d "${ROOT}/${plug_dir}" ]]; then
           while IFS= read -r tf; do
@@ -775,7 +779,7 @@ if [[ -n "${TARGET}" ]]; then
   elif [[ -e "${ROOT}/${TARGET}" || -e "${TARGET}" ]]; then
     TARGET_REL="${TARGET#${ROOT}/}"
     TARGET_REL="${TARGET_REL#./}"
-    if [[ "${TARGET_REL}" == clients/web/* || "${TARGET_REL}" =~ ^packages/[^/]+/ui/ ]]; then
+    if [[ "${TARGET_REL}" == clients/web/* || "${TARGET_REL}" == agent/ui/* || "${TARGET_REL}" =~ ^packages/[^/]+/ui/ ]]; then
       run_ui_invariant_gate "${TARGET_REL}"
     fi
     IFS='|' read -r OWNING_PKG TEST_TARGET CRATE_REL <<< "$(resolve_owning_crate_for_path "${TARGET}")"

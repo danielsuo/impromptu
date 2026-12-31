@@ -161,6 +161,11 @@ impl UiOverlayConfig {
                     "plugin_roots entry '{root}' must not reside under 'clients/web/'"
                 )));
             }
+            if segs[0] == crate::ui_assets::AGENT_PLUGIN_DIR {
+                return Err(OverlayError::InvalidConfig(format!(
+                    "plugin_roots entry '{root}' must not reside under 'agent/'"
+                )));
+            }
             if !seen.insert(root.as_str()) {
                 return Err(OverlayError::InvalidConfig(format!(
                     "duplicate plugin_roots entry '{root}'"
@@ -913,6 +918,9 @@ enum PatchAssetKind {
 }
 
 fn match_plugin_ui_rel<'a>(rel: &'a str, plugin_roots: &[String]) -> Option<(String, &'a str)> {
+    if let Some(sub_rel) = rel.strip_prefix("agent/ui/") {
+        return Some((crate::ui_assets::AGENT_PLUGIN_DIR.to_string(), sub_rel));
+    }
     for root in plugin_roots {
         let Some(after_root) = rel.strip_prefix(root.as_str()).and_then(|s| s.strip_prefix('/'))
         else {
@@ -1858,6 +1866,13 @@ fn collect_base_assets(
             collect_allowlisted_tree(&canon_root, &canon_root.join(&rel), &rel, &mut files)?;
         }
         collect_shell_dist_modules(&canon_root, &mut files)?;
+    }
+    let agent_dir = canon_root.join(crate::ui_assets::AGENT_PLUGIN_DIR);
+    if check_no_symlink_dir(&agent_dir)? {
+        for sub in PLUGIN_ASSET_SUBDIRS {
+            let rel = format!("{}/{sub}", crate::ui_assets::AGENT_PLUGIN_DIR);
+            collect_allowlisted_tree(&canon_root, &agent_dir.join(sub), &rel, &mut files)?;
+        }
     }
     for prefix in plugin_roots {
         let mut cur = canon_root.clone();

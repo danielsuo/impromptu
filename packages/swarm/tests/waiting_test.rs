@@ -1941,13 +1941,16 @@ async fn waiting_manifest_contract_cleanliness() {
         let mut dirs = vec![
             repo_root.join("core/src"),
             repo_root.join("imp/src"),
+            repo_root.join("agent/src"),
             repo_root.join("clients/web/src"),
             repo_root.join("packages/services/tests"),
         ];
-        if let Ok(entries) = std::fs::read_dir(repo_root.join("packages")) {
-            for ent in entries.flatten() {
-                if ent.file_name() != "swarm" && ent.path().join("src").is_dir() {
-                    dirs.push(ent.path().join("src"));
+        for container in ["packages", "state"] {
+            if let Ok(entries) = std::fs::read_dir(repo_root.join(container)) {
+                for ent in entries.flatten() {
+                    if ent.file_name() != "swarm" && ent.path().join("src").is_dir() {
+                        dirs.push(ent.path().join("src"));
+                    }
                 }
             }
         }

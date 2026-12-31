@@ -71,7 +71,7 @@ Once compaction, tool dispatch, prompt assembly, and history replay are turned
 off, `packages/turn` has no remaining role on external agent sessions. Native
 `imp` runs directly on `packages/turn` + `packages/models` (zero extra RPC hop),
 while external agent runtimes execute as peer Agents coordinated by
-`packages/agents` over the same `Store`, `TraceDb`, `Inbox`, `SecretStore`,
+`agent` over the same `Store`, `TraceDb`, `Inbox`, `SecretStore`,
 `Workspace`, `Diff`, `Cron`, and `Telemetry`/`Models` substrate.
 
 ### 1.3 Locked Dependency DAG & L1 Substrate Promotion
@@ -111,7 +111,7 @@ in `tools/verify/arch_ratchet.toml`), and
      has zero non-dev dependency on `impromptu_telemetry`
      (`packages/models/Cargo.toml:44`) and is removed from `forbidden_high` in
      `tools/verify/doctor.sh:1202`.
-   - `packages/agents` (`impromptu_agents`): thin, `reqwest`-free peer-agent
+   - `agent` (`impromptu_agents`): thin, `reqwest`-free peer-agent
      session coordinator and `pub mod wire` (`impromptu_agents::wire`) owning
      the `[contracts] agent_runtime = 1` wire types and JSON Schema export, with
      zero Claude-, Codex-, ACP-, Muse-, or overlay-specific code.
@@ -141,7 +141,7 @@ in `tools/verify/arch_ratchet.toml`), and
 
 All runtime plugins live directly in `packages/` (or configured external/overlay
 `[plugins].roots` / `[plugins].paths`) as standard `plugin.toml` directories:
-`packages/agents/`, `packages/claude/`, `packages/codex/`, `packages/acp/`, and
+`agent/`, `packages/claude/`, `packages/codex/`, `packages/acp/`, and
 `packages/muse/` (when Muse Code requires a non-ACP wire). Workbench Settings,
 `/api/plugins` (`clients/web/src/api.rs:522`), and `imp pkg list` group them under
 **Agent Runtimes** automatically from `[contracts] agent_runtime = 1`
@@ -180,7 +180,7 @@ before introducing any future `agent_runtime = 2` revision.
 
 ### 2.2 `core::rpc` v1 Methods & Notification Stream
 
-All requests flow `packages/agents` (coordinator) -> runtime plugin over
+All requests flow `agent` (coordinator) -> runtime plugin over
 `core::rpc` v1 JSON-RPC 2.0; ordered session telemetry flows runtime plugin ->
 coordinator via the `agent.event` notification. Optional methods are gated by
 `AgentRuntimeCapabilities` and return JSON-RPC `-32601` (`Method not found`) or
@@ -213,7 +213,7 @@ typed `unsupported_capability` if called when unadvertised.
 
 ### 2.3 Canonical Rust Wire Types (`impromptu_agents::wire`)
 
-`packages/agents/src/wire.rs` contains pure `serde` + `schemars` types importing
+`agent/src/wire.rs` contains pure `serde` + `schemars` types importing
 only `serde`, `serde_json`, `schemars`, and `impromptu_models::wire` (zero
 process, network, or vendor-CLI types):
 
@@ -495,7 +495,7 @@ process, network, or vendor-CLI types):
 
 For stateless single-turn consumers (`ModelRouter` fallback chains in
 `packages/models/src/router.rs:379`, `tools/eval/` matrices, and one-shot
-`imp run -m <runtime>:<model>`), `packages/agents` exposes an opt-in thin
+`imp run -m <runtime>:<model>`), `agent` exposes an opt-in thin
 `ModelDecl` (`core/src/plugin/protocol.rs:278`, declaring `schemes` for each
 ready `agent_runtime = 1` plugin ID, e.g. `schemes = ["claude", "codex",
 "acp"]`) that runs `session_open(Start, isolation = Isolated) -> turn_start ->
@@ -530,7 +530,7 @@ introducing a second configuration model:
    without requiring any `[agents.<id>]` entry in `config.toml`. An explicit
    `[agents.<preset_id>]` stanza overlays the preset deterministically.
 2. **Deterministic merge & strict validation:** Before
-   `agent_runtime/session_open`, `packages/agents` merges:
+   `agent_runtime/session_open`, `agent` merges:
    `default_preset.runtime_config_defaults` -> `[plugins.<runtime>]` ->
    `[agents.<id>].runtime_config` (object-key overlay), then validates the
    merged object against `runtime_config_schema`
@@ -602,7 +602,7 @@ max_backoff_ms = 300000
 
 ### 3.3 Standing Peer-Runtime Deployments (`lifecycle = "standing"`)
 
-`packages/agents/src/standing.rs` (`StandingSupervisor`) supervises one
+`agent/src/standing.rs` (`StandingSupervisor`) supervises one
 persistent, non-ephemeral session per `[deploy.<name>]` targeting a composed
 peer-runtime `[agents.<id>]` profile. `clients/web/src/agents_rpc.rs` automatically runs
 `agents/sync_runtimes` (with running `runtime_generations` and config-hash
@@ -659,7 +659,7 @@ cross-agent, and governance-critical capabilities selected in
 | **Skills, repo docs & user MCPs** | `CLAUDE.md` / `AGENTS.md` / `GEMINI.md`, native skills, slash commands, user MCP servers | Shared `packages/skills` exposed without mutating dotfiles | `Preserve` vs `Isolated` session mode enforcement | Exposed: loaded-instruction & MCP init metadata, elicitations |
 | **Subagents** | Native in-CLI subagents for local fan-out | Cross-runtime spawns via `swarm` MCP bounded by `SpawnLimits` (`packages/swarm/src/limits.rs:39`) | Child trace lanes (`<actor>/sub/<subagent_id>`) + per-model usage attribution | Exposed: start/stop, forwarded text, `parent_tool_call_id`, per-model tokens |
 | **Workspaces, checkpoints & diff** | Operates inside assigned `cwd` | `workspace_*`, `diff_*`, and worktree-lifecycle hook delegation to `packages/workspace` | `WorkspaceBackend` (`packages/workspace/src/backend.rs:351`), pre-turn checkpoints, `packages/diff` inline comments -> `turn_start`/`turn_steer` | Exposed: full file diffs, `DiffUpdated`, paired code+chat `session_revert` |
-| **Approvals, questions & elicitations** | Pauses mid-turn and emits protocol callback | In-band `InteractionRequested` -> `agent_runtime/interaction_reply` | `packages/agents` -> `DoorClass` + `Inbox` cards, fail-closed `Deny` | Exposed: full request & decision audit trail |
+| **Approvals, questions & elicitations** | Pauses mid-turn and emits protocol callback | In-band `InteractionRequested` -> `agent_runtime/interaction_reply` | `agent` -> `DoorClass` + `Inbox` cards, fail-closed `Deny` | Exposed: full request & decision audit trail |
 | **Install, auth & secrets** | Native OAuth cache (`~/.claude`, `~/.codex`, `~/.gemini`) or scoped injected env var | Never exposed to agent or MCP tools | `[setup]` + `SecretStore` + post-scrub env injection + literal redaction (`specs/plugin-setup.md`) | Exposed: readiness, auth mode, account/plan, irreversible `key_fp8`. Opaque: CLI OAuth refresh tokens (never read or copied) |
 | **Usage, cost & quota** | Per-call/turn token breakdowns, rate-limit windows, local `.jsonl` transcripts | — | Normalized into `impromptu_models::wire` -> `packages/telemetry` + `packages/models` (§6) | Exposed: disjoint token leaves, `billed_usd` / `shadow_usd`, rolling/credit windows, `reset_at_ms` |
 
@@ -692,7 +692,7 @@ cross-agent, and governance-critical capabilities selected in
 
 ### 4.3 Capability-Attenuated `impromptu` MCP Bridge & Anti-Recursion Guards
 
-`packages/agents` hosts a loopback Streamable-HTTP (plus stdio shim) MCP server
+`agent` hosts a loopback Streamable-HTTP (plus stdio shim) MCP server
 per active session, authenticated by a 256-bit random session bearer token,
 `mint_delegated_tag_token` (`state/store/src/policy.rs:1475`), and
 `RoleToolPolicyConfig` (`packages/services/src/policy/config.rs:121`). It
@@ -716,7 +716,7 @@ exposes strictly the tools owned by `[agents.<id>].mcp_plugins` with
 ## 5. Session Lifecycle, Supervision, Workspaces & `Inbox` Broker
 
 1. **Durable `agent_session` node & zero second transcript store:**
-   `packages/agents` registers `agent_session` (`TypedNode` on
+   `agent` registers `agent_session` (`TypedNode` on
    `GraphSchemaRegistry`, `state/store/src/orm.rs:1834,2291`) linked via
    canonical edges `assigned_to`, `working_on`, `derived_from`, and
    `relates_to` (`packages/services/src/contracts/arch.rs:294`). Live
@@ -757,7 +757,7 @@ exposes strictly the tools owned by `[agents.<id>].mcp_plugins` with
 3. **Interrupt & crash recovery:** `turn_interrupt` sends the soft protocol
    cancel first, waits `3s`, then escalates PGID `SIGINT` (`2s`) -> `SIGTERM`
    (`2s`) -> `SIGKILL`, leaving `agent_session` resumable in `interrupted`. On
-   unexpected EOF, `packages/agents` atomically cancels every pending `Inbox`
+   unexpected EOF, `agent` atomically cancels every pending `Inbox`
    interaction for that session (`reason = "agent_runtime_exited"`), flips
    state to `disconnected`, logs a literal-redacted stderr tail (`<= 32 KiB`)
    to `TraceDb`, and resumes via `native_session_id` on the next turn. Over
@@ -865,7 +865,7 @@ canonical buckets:
 
 CLI subscription logins and metered API keys coexist independently across OSS
 runtimes (`claude`, `codex`, `acp`) via a single shared selector in
-`packages/agents/src/usage_bridge.rs` (`ApiKeySource`, `RuntimeCredentialMode`,
+`agent/src/usage_bridge.rs` (`ApiKeySource`, `RuntimeCredentialMode`,
 `EffectiveCredentialMode`, `select_effective_credential`). `ScopedSecretEnv`
 slots prefixed with `env:` (and standalone process env) classify as
 `environment`; explicit `SecretStore` slots (`plugin:*`, `global/*`) classify as
@@ -908,7 +908,7 @@ distinct `effective_bucket_key`s:
 
 | Plugin | Layer & Default Preset(s) | Primary Wire Protocol | Session, Interaction & Quota Highlights |
 |---|---|---|---|
-| **`packages/agents/`** | L1 substrate coordinator (no vendor binary) | Consumes `[contracts] agent_runtime = 1` over `core::rpc` v1; exports `impromptu_agents::wire` + JSON Schema | Owns `agent_session` Store schema, `TraceDb`/`Store`/`diff` projection, unified `DoorClass` + `Inbox` broker, loopback `impromptu` MCP + hook bridge, default preset registry, fail-closed `runtime_config` validation, optional `[[models]]` facade, durable `cron`/quota-reset wake, and shared `agents.*` Workbench views |
+| **`agent/`** | L1 substrate coordinator (no vendor binary) | Consumes `[contracts] agent_runtime = 1` over `core::rpc` v1; exports `impromptu_agents::wire` + JSON Schema | Owns `agent_session` Store schema, `TraceDb`/`Store`/`diff` projection, unified `DoorClass` + `Inbox` broker, loopback `impromptu` MCP + hook bridge, default preset registry, fail-closed `runtime_config` validation, optional `[[models]]` facade, durable `cron`/quota-reset wake, and shared `agents.*` Workbench views |
 | **`packages/claude/`** | Peer plugin -> `claude` | Direct Rust bidirectional NDJSON: `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --include-hook-events --forward-subagent-text --permission-prompt-tool stdio` | `--session-id`, `--resume`, `--fork-session`, `claude attach`; `control_request` (`can_use_tool`, `AskUserQuestion` via `updatedInput.answers`, `elicitation`, `interrupt`, `get_usage`); `rate_limit_event`; 35 lifecycle hooks; `~/.claude/projects/**/*.jsonl` (incl. `subagents/*.jsonl`) cursor scan |
 | **`packages/codex/`** | Peer plugin -> `codex` | Direct Rust JSON-RPC 2.0 stdio: pooled `codex app-server` (fallback `codex exec --json`) | `thread/{start,resume,fork,revert,archive,list,compact/start}`, native in-flight `turn/steer`, `turn/interrupt`; `item/*/requestApproval`, `item/tool/requestUserInput`, `mcpServer/elicitation/request`; `model/list`, `thread/tokenUsage/updated`, `account/rateLimits/{read,updated}`, `account/usage/read`; `authOverlay` multi-account; `~/.codex/{sessions,archived_sessions}/**/*.jsonl` scan |
 | **`packages/acp/`** | Peer plugin -> `agy` (`agy` ACP CLI), `gemini` (Gemini CLI), `opencode` (OpenCode CLI), + user profiles | Direct Rust ACP v1 JSON-RPC 2.0 stdio (`agy` ACP stdio, `gemini --acp` per `https://github.com/google-gemini/gemini-cli`, `opencode acp` per `https://opencode.ai/docs/cli/acp/`, custom ACP commands per `https://agentclientprotocol.com/`, and opt-in SHA-256-pinned ACP Registry) | Stable `session/{new,load,resume,list,delete,close,options,set_mode,set_config_option,set_title}`, `session/cancel`, `session/request_permission`, `elicitation/create`, `usage_update { used, size, cost }`; unstable `session/{fork,archive}`, `subagent_update`, `compaction_update`, `quota/{status,status_update}` when advertised; `[setup] require_any_binary = true` across preset CLIs |

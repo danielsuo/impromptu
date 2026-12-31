@@ -309,6 +309,8 @@ describe('@imp/core/commands (T-PKG-13 & FB-6)', () => {
         }
       }
     };
+    const agentUiDir = resolve(REPO_ROOT, 'agent', 'ui');
+    if (existsSync(agentUiDir)) walk(agentUiDir, 'agent/ui');
     for (const plugin of readdirSync(pluginsDir)) {
       const uiDir = resolve(pluginsDir, plugin, 'ui');
       if (existsSync(uiDir)) walk(uiDir, `packages/${plugin}/ui`);

@@ -14,7 +14,7 @@
 //! `scripts/`, and protected roots (`core/`, `imp/`), fast-track always denies:
 //! - instruction/skill/protocol/spec markdown and directories: `AGENTS.md`,
 //!   `AGENT.md`, `SKILL.md`, `PROTOCOL.md` (case-insensitive, root or nested),
-//!   and any `skill/`, `skills/`, `protocol/`, `agents/`, or `specs/`
+//!   and any `skill/`, `skills/`, `protocol/`, `agents/`, `agent/profiles/`, or `specs/`
 //!   directory segment,
 //! - newly created, renamed/copied, or unknown-status zero-deletion `.md` files
 //!   (existing allowed `.md` edits remain eligible when `is_new == Some(false)`
@@ -623,7 +623,7 @@ impl FastTrackReceipt {
             let is_shared_manifest = cls == FileClass::UiAssetManifest
                 && match segs.as_slice() {
                     ["clients", "web", ..] => true,
-                    [layer, "ui", ..] => !matches!(*layer, "packages" | "plugins"),
+                    [layer, "ui", ..] => !matches!(*layer, "packages" | "plugins" | "agent"),
                     _ => false,
                 };
             if !is_shared_manifest {
@@ -1130,6 +1130,14 @@ fn classify_path(path: &str, segs: &[&str]) -> Result<FileClass, String> {
                 "denied instruction/skill/spec directory '{dir}/' in '{path}' requires 1/1 review"
             ));
         }
+        if dl == "agent"
+            && dirs.get(idx + 1).is_some_and(|next| next.eq_ignore_ascii_case("profiles"))
+        {
+            return Err(format!(
+                "denied instruction/skill/spec directory '{dir}/{}/' in '{path}' requires 1/1 review",
+                dirs[idx + 1]
+            ));
+        }
         if dl == "docs"
             && dirs
                 .get(idx + 1)
@@ -1154,7 +1162,8 @@ fn classify_path(path: &str, segs: &[&str]) -> Result<FileClass, String> {
 
     if let Some(u) = ui_idx {
         let after_ui_dirs = &dirs[u + 1..];
-        let is_plugin_ui = u >= 2 && (dirs[u - 2].eq_ignore_ascii_case("packages") || dirs[u - 2].eq_ignore_ascii_case("plugins"));
+        let is_plugin_ui = (u == 1 && dirs[0].eq_ignore_ascii_case("agent"))
+            || (u >= 2 && (dirs[u - 2].eq_ignore_ascii_case("packages") || dirs[u - 2].eq_ignore_ascii_case("plugins")));
         if !is_plugin_ui && after_ui_dirs.first().is_some_and(|d| d.eq_ignore_ascii_case("core")) {
             return Err(format!("denied ui/core path '{path}' requires 1/1 review"));
         }
@@ -1244,6 +1253,7 @@ fn logical_scope(segs: &[&str]) -> String {
         [_file] => "root-docs".to_string(),
         ["clients", "web", ..] => "ui".to_string(),
         ["docs", ..] => "docs".to_string(),
+        ["agent", ..] => "agent".to_string(),
         ["packages", name, _, ..] => format!("packages/{name}"),
         [layer, "plugins", name, _, ..] => format!("{layer}/plugins/{name}"),
         [layer, "ui", _, ..] => format!("{layer}/ui"),
@@ -1326,7 +1336,7 @@ pub fn evaluate_fast_track(
         let is_shared_manifest = cls == FileClass::UiAssetManifest
             && match segs.as_slice() {
                 ["clients", "web", ..] => true,
-                [layer, "ui", ..] => !matches!(*layer, "packages" | "plugins"),
+                [layer, "ui", ..] => !matches!(*layer, "packages" | "plugins" | "agent"),
                 _ => false,
             };
         if !is_shared_manifest {

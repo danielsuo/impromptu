@@ -342,11 +342,16 @@ fn packs_all_workspace_plugin_ui_dirs_when_present() {
     };
     let root = std::path::PathBuf::from(root);
     let plugins_dir = root.join("packages");
-    let mut entries: Vec<_> = std::fs::read_dir(&plugins_dir)
+    let mut entries: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(&plugins_dir)
         .expect("read plugins")
         .flatten()
+        .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
         .collect();
-    entries.sort_by_key(|e| e.file_name());
+    let agent_dir = root.join("agent");
+    if agent_dir.is_dir() {
+        entries.push(("agents".to_string(), agent_dir));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
     let dump_dir = std::env::var_os("IMP_ESM_DUMP_DIR").map(std::path::PathBuf::from);
     if let Some(ref d) = dump_dir {
         let m = crate::asset_pack::embedded_asset_manifest();
@@ -382,9 +387,8 @@ fn packs_all_workspace_plugin_ui_dirs_when_present() {
         )
         .unwrap();
     }
-    for ent in entries {
-        let name = ent.file_name().to_string_lossy().to_string();
-        let dist_dir = ent.path().join("ui/dist");
+    for (name, pdir) in entries {
+        let dist_dir = pdir.join("ui/dist");
         if !dist_dir.is_dir() {
             continue;
         }

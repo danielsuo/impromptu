@@ -391,6 +391,26 @@ class TestShUiAssetsRootTest(unittest.TestCase):
     )
     self._assert_cargo_unset(rows)
 
+  def test_full_ui_mode_includes_agent_ui_tests_when_present(self) -> None:
+    _write(self.ws / "agent/ui/tests/agents_ui.test.ts", "// stub\n")
+    _write(self.ws / "agent/ui/tests/agents_cdp.test.ts", "// stub\n")
+    res, rows = self._run_test_sh(["--full-ui"], self.empty_stale)
+    self._assert_ok(res)
+    self._assert_node_pinned(
+        rows,
+        {
+            "agent/ui/tests/agents_cdp.test.ts",
+            "agent/ui/tests/agents_ui.test.ts",
+            "clients/web/tests/invariants.test.ts",
+            "clients/web/tests/invariants_cdp.test.ts",
+            "clients/web/tests/s2a_state_perf.test.ts",
+            "clients/web/tests/multitab_budget_cdp.test.ts",
+            "packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts",
+            "packages/demo/ui/tests/demo_cdp.test.ts",
+        },
+    )
+    self._assert_cargo_unset(rows)
+
   def test_fast_mode_pins_node_and_strips_cargo(self) -> None:
     res, rows = self._run_test_sh(
         ["--fast", "--changed-file", "clients/web/src/lib.rs"], self.incompat_stale

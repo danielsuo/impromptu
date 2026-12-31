@@ -683,6 +683,8 @@ function scanUiSourcesForFullEdgesAndLazySplit(): {
   const fullEdgeHits: string[] = [];
   const eagerLazyHits: string[] = [];
   const roots = [resolve(ASSETS_ROOT, 'clients/web/core'), resolve(ASSETS_ROOT, 'clients/web/components')];
+  const agentUi = resolve(ASSETS_ROOT, 'agent/ui');
+  if (existsSync(agentUi)) roots.push(agentUi);
   const pluginsDir = resolve(ASSETS_ROOT, 'packages');
   for (const name of readdirSync(pluginsDir)) {
     const pui = join(pluginsDir, name, 'ui');

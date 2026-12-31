@@ -20,7 +20,7 @@ Impromptu's decoupled triad (`imp state`, `imp ui`,
 `packages/services/src/auto_update*.rs`,
 `packages/workbench/ui/{shell,versions,provider_onboarding}.ts`,
 `packages/turn/src/durable_journal.rs`,
-`packages/agents/src/{command_loop,queued_inputs}.rs`,
+`agent/src/{command_loop,queued_inputs}.rs`,
 `imp/src/{supervise,host_commands,ui_static,store_server}.rs`,
 `imp/src/cli/{mod,lifecycle,setup,upgrade}.rs`, and `clients/mobile/src/ui_bundle.ts`;
 references below to pre-cutover `clients/web/src/{hot_reload,upgrade,api_ops,server}.rs`
@@ -750,7 +750,7 @@ Each slice owns disjoint files aligned with the 5-directory layout (`core/`,
     rollback + `attention:update_rolled_back` `InboxNode`.
 4.  **`U4` — Durable Turn Maintenance Drain & Rehydration Hook
     (`packages/turn/src/durable_journal.rs`,
-    `packages/agents/src/{command_loop,queued_inputs}.rs`):**
+    `agent/src/{command_loop,queued_inputs}.rs`):**
     Add `system:maintenance` (`draining`) awareness, `drain_timeout` /
     `unsafe_tool_grace_secs` cooperative pause (`park_reason =
     "self_update_drain"`, `clean_shutdown: true`), preservation of

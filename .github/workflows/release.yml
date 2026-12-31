@@ -318,7 +318,7 @@ jobs:
           sh -n ./install.sh
           ./tools/verify/test_install.sh
           ./tools/verify/verify_cloud_templates.sh --self-test
-          git diff --exit-code -- clients/web/ packages/
+          git diff --exit-code -- clients/web/ agent/ packages/
           sha256sum -c "${RUNNER_TEMP}/cargo-lock.sha256"
 
       - name: Verify standalone in-process server builtins

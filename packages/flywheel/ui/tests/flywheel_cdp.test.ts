@@ -6086,7 +6086,7 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
           finding_count: 2,
           findings: [
             { summary: 'task-159 · Plugin scaffold', location: 'docs, verifiers · done', detail: '(1) widget.toml.tmpl:3 emits dotted kind' },
-            { summary: 'task-496 · Runtime audit', location: 'packages/agents, packages/acp · done', detail: '(P1-1) bare binary_path bypasses probe\n(P1-2) stop races teardown' },
+            { summary: 'task-496 · Runtime audit', location: 'agent, packages/acp · done', detail: '(P1-1) bare binary_path bypasses probe\n(P1-2) stop races teardown' },
           ],
           related_task_ids: ['task-159', 'task-496'],
           accept_hint: 'Creates a P1 task in imp::flywheel to check for a shared root cause first.',

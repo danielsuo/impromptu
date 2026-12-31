@@ -47,7 +47,7 @@ const CHANNEL_PREFIX: &str = "channel:";
 const PLUGIN_CHANNEL_PREFIX: &str = "imp::";
 
 /// Validated metadata for a standing peer-runtime `[deploy.<name>]` entry supervised by
-/// `packages/agents` (kept alongside [`DeployConfig`] so native struct literals remain unchanged).
+/// `agent` (kept alongside [`DeployConfig`] so native struct literals remain unchanged).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerDeploySpec {
     pub name: String,

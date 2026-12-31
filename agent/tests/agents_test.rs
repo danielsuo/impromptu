@@ -1,5 +1,5 @@
 //! Hermetic unit, edge-case, `MockAgentRuntime` end-to-end, and `core::rpc` v1 tests for
-//! `impromptu_agents` (`packages/agents/`).
+//! `impromptu_agents` (`agent/`).
 
 use async_trait::async_trait;
 use impromptu_agents::wire::{

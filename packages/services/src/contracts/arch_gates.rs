@@ -476,6 +476,10 @@ pub(super) fn check_g3_tools_and_groups(
     if state_root.is_dir() {
         plugin_roots.push(state_root);
     }
+    let agent_root = root.join("agent");
+    if agent_root.is_dir() {
+        plugin_roots.push(agent_root);
+    }
     if plugins.iter().any(|p| p.layer == "stack") {
         for sdir in discover_stack_dirs(root) {
             let sp = sdir.join("plugins");
@@ -883,7 +887,7 @@ pub(super) fn check_g5_g6_isolation_and_schemas(
             .unwrap_or(&p.dir_name)
             .to_string();
         plugin_names.insert(pname.clone());
-        if !p.rel_dir.starts_with("state/") {
+        if !p.rel_dir.starts_with("state/") && p.rel_dir != "agent" {
             plugin_names.insert(p.dir_name.clone());
         }
 
@@ -2359,12 +2363,20 @@ pub(super) fn check_g11_doc_sync(
     let arch_md = fs::read_to_string(root.join("ARCHITECTURE.md")).unwrap_or_default();
     let plugins_readme = fs::read_to_string(root.join("packages/README.md")).unwrap_or_default();
     let state_readme = fs::read_to_string(root.join("state/README.md")).unwrap_or_default();
+    let agent_readme = fs::read_to_string(root.join("agent/README.md")).unwrap_or_default();
     for p in plugins {
         if p.layer != "oss" {
             continue;
         }
         let is_state = p.rel_dir.starts_with("state/");
-        let doc_needle = if is_state { &p.rel_dir } else { &p.dir_name };
+        let is_agent = p.rel_dir == "agent";
+        let doc_needle = if is_agent {
+            "agent/"
+        } else if is_state {
+            p.rel_dir.as_str()
+        } else {
+            p.dir_name.as_str()
+        };
         if !arch_md.is_empty() && !arch_md.contains(doc_needle) {
             inc(counts, "arch_doc_drift");
             push_violation(
@@ -2376,11 +2388,13 @@ pub(super) fn check_g11_doc_sync(
                     line: None,
                     subject: &format!("missing_in_arch_md:{}", p.dir_name),
                     summary: format!("plugin `{}` missing from ARCHITECTURE.md", p.dir_name),
-                    detail: "Document every packages/<p>/ and state/<p>/ crate in ARCHITECTURE.md.",
+                    detail: "Document every packages/<p>/, state/<p>/, and agent/ crate in ARCHITECTURE.md.",
                 },
             );
         }
-        let (readme_path, readme_txt, readme_detail) = if is_state {
+        let (readme_path, readme_txt, readme_detail) = if is_agent {
+            ("agent/README.md", &agent_readme, "Document the agent/ crate in agent/README.md.")
+        } else if is_state {
             ("state/README.md", &state_readme, "Document every state/<p>/ crate in state/README.md.")
         } else {
             ("packages/README.md", &plugins_readme, "Document every packages/<p>/ crate in packages/README.md.")

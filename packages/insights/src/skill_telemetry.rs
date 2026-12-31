@@ -59,6 +59,7 @@ pub const DEFAULT_AUDIT_LOW_READ_THROUGH_PCT: u8 = 10;
 pub const DEFAULT_AUDIT_MAX_CANDIDATES: usize = 25;
 
 const RESERVED_TOP_LEVEL_DIRS: &[&str] = &[
+    "agent",
     "agents",
     "clients",
     "core",
@@ -896,6 +897,12 @@ fn push_layer_skill_roots(roots: &mut Vec<PathBuf>, base: &Path, downstream: boo
     let s = base.join("skills");
     if s.is_dir() {
         roots.push(s);
+    }
+    if !downstream {
+        let agent_s = base.join("agent/skills");
+        if agent_s.is_dir() {
+            roots.push(agent_s);
+        }
     }
     let containers: &[&str] = if downstream { &["plugins"] } else { &["packages", "state"] };
     for container in containers {

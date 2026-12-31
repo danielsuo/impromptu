@@ -3395,9 +3395,58 @@ fn refresh_overlay_sync(state: &HostState, ov: &OverlayState) -> Option<Arc<Over
     ver_h.update(b"\n");
     content_h.update(eff_hash.as_bytes());
 
-    // Scan `<canon>/<plugin_subdir>/<plugin>/{ui,assets}/**` in deterministic order.
+    // Scan `<canon>/agent/{ui,assets}/**` (logical plugin `agents`) and
+    // `<canon>/<plugin_subdir>/<plugin>/{ui,assets}/**` in deterministic order.
     let mut rejected_plugins = BTreeSet::new();
     let mut plugin_dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut record_plugin_dir = |parent: &Path, rel: &Path, name: String| {
+        if rejected_plugins.contains(&name) || plugin_dirs.contains_key(&name) {
+            return;
+        }
+        match resolve_confined_subdir(parent, rel) {
+            ConfinedDir::Absent => {}
+            ConfinedDir::Rejected => {
+                rejected_plugins.insert(name);
+            }
+            ConfinedDir::Present(pdir) => {
+                let mut has_overlay_content = false;
+                let mut bad = false;
+                for asub in ["ui", "assets"] {
+                    match std::fs::symlink_metadata(pdir.join(asub)) {
+                        Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {
+                            has_overlay_content = true;
+                        }
+                        Err(e) if e.kind() == ErrorKind::NotFound => {}
+                        _ => {
+                            bad = true;
+                            break;
+                        }
+                    }
+                }
+                let is_known_manifest_plugin = ov.base_packs.keys().any(|(n, _)| n == &name)
+                    || (ov.pack_state.manifest_only_attachment_sources.contains_key(&name)
+                        && !ov.pack_state.disabled.contains(&name));
+                if !bad && is_known_manifest_plugin {
+                    match std::fs::symlink_metadata(pdir.join("plugin.toml")) {
+                        Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
+                            has_overlay_content = true;
+                        }
+                        Err(e) if e.kind() == ErrorKind::NotFound => {}
+                        _ => {
+                            bad = true;
+                        }
+                    }
+                }
+                if bad {
+                    rejected_plugins.insert(name);
+                } else if has_overlay_content {
+                    plugin_dirs.insert(name, pdir);
+                }
+            }
+        }
+    };
+    record_plugin_dir(&canon, Path::new("agent"), "agents".to_string());
+    let mut reject_all_known = false;
     for sub in &ov.cfg.plugin_subdirs {
         let sub_dir = match resolve_confined_subdir(&canon, sub) {
             ConfinedDir::Absent => continue,
@@ -3407,11 +3456,7 @@ fn refresh_overlay_sync(state: &HostState, ov: &OverlayState) -> Option<Arc<Over
                 let tag = format!("psub-rej:{}\n", sub.display());
                 ver_h.update(tag.as_bytes());
                 content_h.update(tag.as_bytes());
-                for (name, _) in ov.base_packs.keys() {
-                    rejected_plugins.insert(name.clone());
-                }
-                rejected_plugins
-                    .extend(ov.pack_state.manifest_only_attachment_sources.keys().cloned());
+                reject_all_known = true;
                 continue;
             }
         };
@@ -3430,51 +3475,16 @@ fn refresh_overlay_sync(state: &HostState, ov: &OverlayState) -> Option<Arc<Over
         }
         names.sort();
         for name in names {
-            if rejected_plugins.contains(&name) || plugin_dirs.contains_key(&name) {
-                continue;
-            }
-            match resolve_confined_subdir(&sub_dir, Path::new(&name)) {
-                ConfinedDir::Absent => {}
-                ConfinedDir::Rejected => {
-                    rejected_plugins.insert(name);
-                }
-                ConfinedDir::Present(pdir) => {
-                    let mut has_overlay_content = false;
-                    let mut bad = false;
-                    for asub in ["ui", "assets"] {
-                        match std::fs::symlink_metadata(pdir.join(asub)) {
-                            Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {
-                                has_overlay_content = true;
-                            }
-                            Err(e) if e.kind() == ErrorKind::NotFound => {}
-                            _ => {
-                                bad = true;
-                                break;
-                            }
-                        }
-                    }
-                    let is_known_manifest_plugin = ov.base_packs.keys().any(|(n, _)| n == &name)
-                        || (ov.pack_state.manifest_only_attachment_sources.contains_key(&name)
-                            && !ov.pack_state.disabled.contains(&name));
-                    if !bad && is_known_manifest_plugin {
-                        match std::fs::symlink_metadata(pdir.join("plugin.toml")) {
-                            Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
-                                has_overlay_content = true;
-                            }
-                            Err(e) if e.kind() == ErrorKind::NotFound => {}
-                            _ => {
-                                bad = true;
-                            }
-                        }
-                    }
-                    if bad {
-                        rejected_plugins.insert(name);
-                    } else if has_overlay_content {
-                        plugin_dirs.insert(name, pdir);
-                    }
-                }
-            }
+            let rel = PathBuf::from(&name);
+            record_plugin_dir(&sub_dir, &rel, name);
         }
+    }
+    if reject_all_known {
+        for (name, _) in ov.base_packs.keys() {
+            rejected_plugins.insert(name.clone());
+        }
+        rejected_plugins
+            .extend(ov.pack_state.manifest_only_attachment_sources.keys().cloned());
     }
 
     let mut overlaid_manifest_att: BTreeMap<String, Vec<AttachmentSourceDescriptor>> =

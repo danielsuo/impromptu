@@ -597,7 +597,7 @@ fi
 # Ratcheted legacy OSS test files that pre-date the cl/<digits> gate (0 new allowed).
 PAT_TEST_CL='(^|[^A-Za-z0-9_./-])[c]l/[0-9]{6,}([^0-9]|$)'
 TEST_CL_DIRS=()
-for top in core imp state packages clients/web tools/eval clients/mobile/push-relay skills; do
+for top in core imp state agent packages clients/web tools/eval clients/mobile/push-relay skills; do
   [[ -d "${ROOT}/${top}" ]] && TEST_CL_DIRS+=("${ROOT}/${top}")
 done
 if [[ "${#TEST_CL_DIRS[@]}" -gt 0 ]]; then
@@ -625,7 +625,7 @@ if [[ "${#TEST_CL_DIRS[@]}" -gt 0 ]]; then
     fi
   done < <(
     cd "${ROOT}" && cat "${TMP_SCAN_LIST}" "${TMP_SCAN_MD_LIST}" \
-      | LC_ALL=C grep -zE '^\./(core|imp|state|packages|clients/web|tools/eval|clients/mobile/push-relay|skills)/' \
+      | LC_ALL=C grep -zE '^\./(core|imp|state|agent|packages|clients/web|tools/eval|clients/mobile/push-relay|skills)/' \
       | LC_ALL=C grep -zvE '/(dist|node_modules)/' \
       | LC_ALL=C grep -zE '(/tests/|_(test|tests)\.rs$)' \
       | LC_ALL=C grep -zE '\.(rs|ts|py|sh|toml|md)$' \
@@ -965,7 +965,7 @@ if [[ -d "${ROOT}/imp/src" || -d "${ROOT}/core/src" ]]; then
   done
   NO_NATIVE_PLUGIN_RE='(^|[^A-Za-z0-9_])(trait[[:space:]]+NativePlugin|impl([^;]*[[:space:]]+)?NativePlugin[[:space:]]+for)([^A-Za-z0-9_]|$)'
   NP_DIRS=()
-  for np_root in core state packages imp clients/web tools/eval; do
+  for np_root in core state agent packages imp clients/web tools/eval; do
     [[ -d "${ROOT}/${np_root}" ]] && NP_DIRS+=("${ROOT}/${np_root}")
   done
   if [[ "${#NP_DIRS[@]}" -gt 0 ]]; then
@@ -980,7 +980,7 @@ if [[ -d "${ROOT}/imp/src" || -d "${ROOT}/core/src" ]]; then
         ARCH_FAIL=1
       fi
     done < <(
-      cd "${ROOT}" && LC_ALL=C grep -zE '^\./(core|state|packages|imp|clients/web|tools/eval)/.*\.rs$' "${TMP_SCAN_LIST}" \
+      cd "${ROOT}" && LC_ALL=C grep -zE '^\./(core|state|agent|packages|imp|clients/web|tools/eval)/.*\.rs$' "${TMP_SCAN_LIST}" \
         | xargs -0 -r -n 128 -P 8 sh -c '
             LC_ALL=C grep -lFZ -- "NativePlugin" "$@" || true
           ' _ \
@@ -993,7 +993,7 @@ if [[ -d "${ROOT}/imp/src" || -d "${ROOT}/core/src" ]]; then
 fi
 
 # TypeScript-only frontend invariant for clients/web/ and plugins/*/ui/.
-if [[ -d "${ROOT}/clients/web" || -d "${ROOT}/packages" ]]; then
+if [[ -d "${ROOT}/clients/web" || -d "${ROOT}/agent/ui" || -d "${ROOT}/packages" ]]; then
   FE_FAIL=0
   while IFS= read -r -d '' js_rel; do
     rel_js="${js_rel#./}"
@@ -1012,7 +1012,7 @@ if [[ -d "${ROOT}/clients/web" || -d "${ROOT}/packages" ]]; then
     report_fail "Frontend TS violation: hand-authored JS ${rel_js} must be TypeScript (.ts)"
     FE_FAIL=1
   done < <(
-    LC_ALL=C grep -zE '^\./(clients/web|packages/[^/]+/ui)/.*\.(js|mjs|cjs|jsx)$' "${TMP_SCAN_LIST}" \
+    LC_ALL=C grep -zE '^\./(clients/web|agent/ui|packages/[^/]+/ui)/.*\.(js|mjs|cjs|jsx)$' "${TMP_SCAN_LIST}" \
       | LC_ALL=C sort -z || true
   )
   if [[ "${FAST_MODE}" == "0" && -x "${ROOT}/clients/web/scripts/build_frontend.sh" && -f "${ROOT}/tsconfig.json" ]]; then
@@ -1174,7 +1174,7 @@ if [[ -n "${AUDIT_CHANGED_FILES}" ]]; then
     if [[ "${cf}" =~ ^clients/web/tests/invariants[^/]*\.test\.ts$ ]]; then
       TOUCHED_UI_INVARIANTS+=("${cf}")
     fi
-    if [[ "${cf}" == clients/web/* || "${cf}" =~ ^packages/[^/]+/ui/ ]]; then
+    if [[ "${cf}" == clients/web/* || "${cf}" == agent/ui/* || "${cf}" =~ ^packages/[^/]+/ui/ ]]; then
       HAS_UI_DIFF=1
     fi
   done <<< "${AUDIT_CHANGED_FILES}"

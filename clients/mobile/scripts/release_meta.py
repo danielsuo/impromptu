@@ -441,6 +441,10 @@ def _is_ui_only_path(clean: str) -> bool:
     if _TEST_FILE_RE.fullmatch(leaf) or "." not in leaf:
       return False
     return leaf.rsplit(".", 1)[1].lower() in _UI_ROOT_EXTS
+  if len(segs) >= 3 and segs[0] == "agent" and segs[1] in ("ui", "assets"):
+    return not _is_doc_or_test_subpath(segs[2:])
+  if segs == ["agent", "plugin.toml"]:
+    return True
   if (
       len(segs) >= 4
       and segs[0] == "packages"
@@ -1456,6 +1460,9 @@ def compute_rust_cache_key(root: pathlib.Path, scope: str) -> str:
       if (root / opt).is_file():
         rels.add(opt)
     pkg_dirs: list[str] = []
+    agent_root = root / "agent"
+    if agent_root.is_dir() and not agent_root.is_symlink():
+      pkg_dirs.append("agent")
     for container in ("packages", "state"):
       pkg_root = root / container
       if pkg_root.is_dir():

@@ -1,4 +1,4 @@
-//! External-agent MCP server (`packages/agents/src/mcp_external/`) enabling external
+//! External-agent MCP server (`agent/src/mcp_external/`) enabling external
 //! assistants (such as Meta Muse) and local MCP clients to connect as first-class
 //! `agent:<name>` peer actors in the Impromptu Store over Streamable HTTP MCP
 //! (`POST`/`GET`/`DELETE /mcp`) or bounded NDJSON stdio MCP.

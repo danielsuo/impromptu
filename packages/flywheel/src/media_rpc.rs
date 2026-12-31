@@ -113,6 +113,8 @@ fn default_allow_globs() -> Vec<String> {
         "state/README.md".to_string(),
         "state/*/plugin.toml".to_string(),
         "state/*/README.md".to_string(),
+        "agent/README.md".to_string(),
+        "agent/plugin.toml".to_string(),
         "packages/README.md".to_string(),
         "packages/*/plugin.toml".to_string(),
         "packages/*/README.md".to_string(),

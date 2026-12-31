@@ -49,11 +49,11 @@ category = "package"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["packages/agents", "packages/agents/plugin.toml"]
-owner_ref = "packages/agents"
+paths = ["agent", "agent/plugin.toml"]
+owner_ref = "agent"
 [feature.test_layers]
-l1_unit = ["packages/agents/tests/agents_test.rs", "packages/agents/tests/checkpoints_quota_test.rs", "packages/agents/tests/standing_test.rs"]
-l2_ui = ["packages/agents/ui/tests/agents_cdp.test.ts"]
+l1_unit = ["agent/tests/agents_test.rs", "agent/tests/checkpoints_quota_test.rs", "agent/tests/standing_test.rs"]
+l2_ui = ["agent/ui/tests/agents_cdp.test.ts"]
 l3_e2e = ["imp/tests/agent_command_e2e_test.rs"]
 
 [[feature]]
@@ -777,13 +777,13 @@ category = "ui_page"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["packages/agents/ui/agents_panel.ts", "packages/agents/plugin.toml"]
-owner_ref = "packages/agents"
+paths = ["agent/ui/agents_panel.ts", "agent/plugin.toml"]
+owner_ref = "agent"
 route = "/?view=runtimes"
 notes = "Omitted from layout_density_cdp.test.ts; auth UI overlaps provider_onboarding.ts."
 [feature.test_layers]
-l1_unit = ["packages/agents/ui/tests/agents_ui.test.ts", "packages/agents/tests/agents_test.rs"]
-l2_ui = ["packages/agents/ui/tests/agents_cdp.test.ts"]
+l1_unit = ["agent/ui/tests/agents_ui.test.ts", "agent/tests/agents_test.rs"]
+l2_ui = ["agent/ui/tests/agents_cdp.test.ts"]
 l3_e2e = "na"
 
 [[feature]]
@@ -893,7 +893,7 @@ status = "implemented"
 priority = 2
 paths = ["packages/workbench/ui/provider_onboarding.ts"]
 owner_ref = "packages/workbench"
-notes = "Dual-track auth UI overlaps packages/agents/ui/agents_panel.ts."
+notes = "Dual-track auth UI overlaps agent/ui/agents_panel.ts."
 [feature.test_layers]
 l1_unit = ["packages/services/tests/plugin_setup_test.rs", "packages/workbench/ui/tests/provider_onboarding.test.ts"]
 l2_ui = ["packages/workbench/ui/tests/provider_onboarding_cdp.test.ts"]
@@ -1500,7 +1500,7 @@ category = "tool"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["agents", "skills", "specs"]
+paths = ["agent/profiles", "skills", "specs"]
 owner_ref = "specs"
 [feature.test_layers]
 l1_unit = ["tools/verify/doctor_gates_test.py", "tools/verify/test_views_skill.py"]
@@ -1594,7 +1594,7 @@ tier = "opt_in_keep"
 status = "implemented"
 priority = 2
 paths = [".github/workflows/provider-auth-canary.yml"]
-owner_ref = "packages/agents"
+owner_ref = "agent"
 [feature.test_layers]
 l1_unit = ["tools/verify/test_oss_gates.sh"]
 l2_ui = "na"

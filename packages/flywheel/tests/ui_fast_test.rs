@@ -562,7 +562,7 @@ fn ui_assets_classifiers_manifest_atomic_swap_and_lkg_rollback() {
     assert!(!is_non_runtime_doc_rel("LICENSE.rs"));
     assert!(!is_non_runtime_doc_rel("AGENT.md"));
     assert!(!is_non_runtime_doc_rel("AGENTS.md"));
-    assert!(!is_non_runtime_doc_rel("agents/cos/AGENT.md"));
+    assert!(!is_non_runtime_doc_rel("agent/profiles/cos/AGENT.md"));
     assert!(!is_non_runtime_doc_rel("specs/AGENT.md"));
     assert!(!is_non_runtime_doc_rel("specs/AGENTS.md"));
     assert!(!is_non_runtime_doc_rel("specs/SKILL.md"));

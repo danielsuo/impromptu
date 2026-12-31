@@ -1770,7 +1770,7 @@ fn coordination_axioms_clean_on_repo_and_rewards_before_commit_subtraction() {
         .map(std::path::Path::to_path_buf);
     let repo_root = env_root.or(manifest_root);
     if let Some(ref root) =
-        repo_root.filter(|r| r.join("agents").is_dir() && r.join("packages").is_dir())
+        repo_root.filter(|r| r.join("agent/profiles").is_dir() && r.join("packages").is_dir())
     {
         let rep =
             evaluate_coordination_axioms(&store, Some(root), &CoordinationAuditOptions::default())
@@ -1821,7 +1821,7 @@ fn coordination_axioms_clean_on_repo_and_rewards_before_commit_subtraction() {
         "[github]\nrepo = \"o/r\"\n[plugins.github]\nenabled = true\n[plugins.tasks]\nenabled = true\n",
     );
     write_text(
-        &ws.join("agents/worker/AGENT.md"),
+        &ws.join("agent/profiles/worker/AGENT.md"),
         "---\nname: worker\ndescription: Focused worker role.\n---\n- Execute assigned tasks via typed `depends_on` edges; never write legacy `kind: \"reply_to\"`.\n",
     );
     write_text(
@@ -1875,11 +1875,11 @@ fn coordination_axioms_detects_axiom_drift_and_skill_hygiene_violations() {
     // > 800 est tokens (> 3200 B, flagged).
     let long_lines = (0..61).map(|i| format!("- line {i}")).collect::<Vec<_>>().join("\n");
     write_text(
-        &ws.join("agents/lead/AGENT.md"),
+        &ws.join("agent/profiles/lead/AGENT.md"),
         &format!("---\nname: lead\ndescription: Lead role.\n---\n{long_lines}\n"),
     );
     write_text(
-        &ws.join("agents/reviewer/AGENT.md"),
+        &ws.join("agent/profiles/reviewer/AGENT.md"),
         &format!(
             "---\nname: reviewer\ndescription: Reviewer role.\n---\n{}\n",
             "x".repeat(3220)
@@ -1911,7 +1911,7 @@ fn coordination_axioms_detects_axiom_drift_and_skill_hygiene_violations() {
     assert!(
         !rep.violations
             .iter()
-            .any(|v| v.path == "agents/lead/AGENT.md" || v.path == "skills/long/SKILL.md"),
+            .any(|v| v.path == "agent/profiles/lead/AGENT.md" || v.path == "skills/long/SKILL.md"),
         "line count alone must not trigger violations: {:?}",
         rep.violations
     );
@@ -2202,18 +2202,18 @@ async fn coordination_axioms_store_dag_hygiene_dedups_and_auto_resolves() {
     .is_err());
     cfg.health.suites[0].working_dir = Some(ws.path().display().to_string());
     cfg.health.suites[0].check_cmd = vec![BUILTIN_COORDINATION_AXIOMS_CMD.into()];
-    fs::create_dir_all(ws.path().join("agents/worker")).unwrap();
+    fs::create_dir_all(ws.path().join("agent/profiles/worker")).unwrap();
     let bloated = format!(
         "---\nname: worker\ndescription: Worker.\n---\n{}\n",
         "x".repeat(3220)
     );
-    fs::write(ws.path().join("agents/worker/AGENT.md"), &bloated).unwrap();
+    fs::write(ws.path().join("agent/profiles/worker/AGENT.md"), &bloated).unwrap();
     let _ = run_health_suites(&store, &human, &cfg, &HealthRunReq::default(), t0 + 240_000)
         .await
         .unwrap();
     assert!(drain_shift_left(&store, &mut seen_seq, t0 + 240_000).await.is_empty());
     fs::write(
-        ws.path().join("agents/worker/AGENT.md"),
+        ws.path().join("agent/profiles/worker/AGENT.md"),
         "---\nname: worker\ndescription: Worker.\n---\n- lean\n",
     )
     .unwrap();
@@ -2222,7 +2222,7 @@ async fn coordination_axioms_store_dag_hygiene_dedups_and_auto_resolves() {
         .unwrap();
     assert!(drain_shift_left(&store, &mut seen_seq, t0 + 300_000).await.is_empty());
     // `task-304` (occ #2) is still open while `axiom-role-prompt-budget` recurs at occ #2.
-    fs::write(ws.path().join("agents/worker/AGENT.md"), &bloated).unwrap();
+    fs::write(ws.path().join("agent/profiles/worker/AGENT.md"), &bloated).unwrap();
     let _ = run_health_suites(&store, &human, &cfg, &HealthRunReq::default(), t0 + 360_000)
         .await
         .unwrap();

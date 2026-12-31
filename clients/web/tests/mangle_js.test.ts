@@ -25,7 +25,7 @@ import {loadTypeScript, mangleJs, type TsApi} from '../scripts/mangle_js.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const SKIP_STACK_DIRS = new Set([
-  'agents', 'clients', 'core', 'imp', 'packages', 'ui', 'eval', 'specs',
+  'agent', 'agents', 'clients', 'core', 'imp', 'packages', 'state', 'ui', 'eval', 'specs',
   'tools', 'verifiers', 'scripts', 'docs', 'skills', 'target', 'node_modules',
 ]);
 

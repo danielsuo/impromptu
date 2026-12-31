@@ -386,7 +386,10 @@ fn ui_root_tail_segments<'a>(rel_path: &'a str, plugin_roots: &[&str]) -> Option
     if segs.iter().any(|s| !is_safe_segment(s) || matches!(*s, "node_modules" | "target")) {
         return None;
     }
-    if segs.len() >= 3 && segs[0] == "clients" && segs[1] == "web" {
+    if segs.len() >= 3
+        && ((segs[0] == "clients" && segs[1] == "web")
+            || (segs[0] == crate::ui_assets::AGENT_PLUGIN_DIR && segs[1] == "ui"))
+    {
         return Some(segs[2..].to_vec());
     }
     for prefix in plugin_roots {

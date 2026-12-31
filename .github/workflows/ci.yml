@@ -64,7 +64,7 @@ jobs:
       - name: Typecheck TypeScript sources & verify dist/ freshness
         run: |
           TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc" ./clients/web/scripts/build_frontend.sh --check
-          git diff --exit-code -- clients/web/ packages/
+          git diff --exit-code -- clients/web/ agent/ packages/
 
   rust:
     name: Rust Clippy, Build & Test

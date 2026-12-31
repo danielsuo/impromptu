@@ -1361,10 +1361,15 @@ describe('shared Workbench nav layout model, persistence & overflow (task-385)',
     const resolveNav = wbApi['resolveWorkbenchNav'] as <T extends NavItem>(items: readonly T[], layout: NavLayout | null) => ResolvedNav<T>;
     const pkgsDir = resolve(REPO_ROOT, 'packages');
     const found: Array<{ id: string; nav: string; navOrder: number }> = [];
-    for (const entry of readdirSync(pkgsDir, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
+    const pluginDirs = [
+      resolve(REPO_ROOT, 'agent'),
+      ...readdirSync(pkgsDir, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => resolve(pkgsDir, entry.name)),
+    ];
+    for (const pdir of pluginDirs) {
       for (const rel of ['plugin.toml', 'ui/plugin.toml']) {
-        const p = resolve(pkgsDir, entry.name, rel);
+        const p = resolve(pdir, rel);
         if (!existsSync(p)) continue;
         const text = readFileSync(p, 'utf8');
         const parts = text.split(/^\[\[ui\.pages\]\]\s*$/m).slice(1);

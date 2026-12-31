@@ -1,4 +1,4 @@
-//! Out-of-process JSON-RPC v1 server binary (`impromptu-agents`) for `packages/agents`,
+//! Out-of-process JSON-RPC v1 server binary (`impromptu-agents`) for `agent`,
 //! plus `--hook-relay <hook_dir> [hook_event]` AF_UNIX hook forwarder for ephemeral `hook.sh`.
 
 use std::path::Path;

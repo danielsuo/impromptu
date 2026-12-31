@@ -291,7 +291,7 @@ const OSS_PLUGINS: &[DefaultPluginEntry] = &[
     #[cfg(feature = "pkg-agents")]
     DefaultPluginEntry {
         name: "agents",
-        embedded_manifest: include_str!("../../packages/agents/plugin.toml"),
+        embedded_manifest: include_str!("../../agent/plugin.toml"),
         oop_toml: "",
     },
     #[cfg(feature = "pkg-claude")]

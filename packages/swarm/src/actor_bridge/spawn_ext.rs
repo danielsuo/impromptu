@@ -1187,7 +1187,7 @@ impl ActorBridge {
             let existing = actor_get(st.as_ref(), &spec_c.principal)?;
             if existing.as_ref().is_some_and(is_peer_runtime_actor) {
                 return Err(format!(
-                    "actor '{}' is managed by packages/agents peer runtime and cannot be spawned natively",
+                    "actor '{}' is managed by agent peer runtime and cannot be spawned natively",
                     spec_c.principal
                 ));
             }

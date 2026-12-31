@@ -275,8 +275,8 @@ git -C "${STAMP_DIR}" reset -q --hard "${c3}"
 prev="${c3}"
 for case_spec in \
   "imp/src/lib.rs|false|none|" \
-  "packages/agents/src/lib.rs|false|none|" \
-  "packages/agents/ui/index.ts|true|ui-only|" \
+  "agent/src/lib.rs|false|none|" \
+  "agent/ui/index.ts|true|ui-only|" \
   "downstream/scripts/tool.sh|false|none|" \
   "docs/guide.md|false|none|" \
   "core/src/rpc.rs|true|native-ios|ios" \
@@ -1186,8 +1186,8 @@ write("core/src/lib.rs", "pub fn c() {}\n")
 write("clients/mobile/rust/src/bundle.rs", "pub fn verify() {}\n")
 write("clients/mobile/rust/src/lib.rs", "pub mod bundle;\n")
 write("clients/mobile/rust/src/bin/imp_mobile_demo.rs", "fn main() {}\n")
-write("packages/agents/Cargo.toml", '[package]\nname = "impromptu_agents"\n')
-write("packages/agents/src/lib.rs", "pub fn a() {}\n")
+write("agent/Cargo.toml", '[package]\nname = "impromptu_agents"\n')
+write("agent/src/lib.rs", "pub fn a() {}\n")
 write("clients/web/components/button.ts", "export const b = 1;\n")
 
 k0 = keys(fx)
@@ -1202,12 +1202,12 @@ k1 = keys(fx)
 assert k1 == k0, (k0, k1)
 
 # Package Rust source edit changes only demo-tool.
-write("packages/agents/src/lib.rs", "pub fn a() -> u8 { 2 }\n")
+write("agent/src/lib.rs", "pub fn a() -> u8 { 2 }\n")
 k2 = keys(fx)
 assert {s for s in scopes if k2[s] != k1[s]} == {"demo-tool"}, (k1, k2)
 
 # Package Cargo.toml edit changes deps + demo-tool only.
-write("packages/agents/Cargo.toml", '[package]\nname = "impromptu_agents"\n[dependencies]\nhex = "0.4"\n')
+write("agent/Cargo.toml", '[package]\nname = "impromptu_agents"\n[dependencies]\nhex = "0.4"\n')
 k3 = keys(fx)
 assert {s for s in scopes if k3[s] != k2[s]} == {"deps", "demo-tool"}, (k2, k3)
 

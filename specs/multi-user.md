@@ -1300,7 +1300,7 @@ Settings split cleanly into three non-overlapping scopes (`SettingScope`
 **UI Generalization Check:**
 
 -   *Sibling scan:* Audited `packages/{workbench,swarm,tasks,views}/ui/` and
-    `packages/{diff,flywheel,models,agents}/ui/` for space filtering,
+    `agent/ui/` and `packages/{diff,flywheel,models}/ui/` for space filtering,
     shared-item
     badges, composer audience cues, actor/mention pickers, and settings tables.
 -   *Abstraction call:* Reuse existing `<imp-popover>`, `<imp-menu>`,

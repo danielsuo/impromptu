@@ -26,6 +26,8 @@ pub const UI_ASSETS_RELEASES_DIR: &str = ".ui-assets.releases";
 pub const UI_ASSETS_LKG_LINK: &str = ".ui-assets.lkg";
 /// Default OSS plugin root directory prefixes searched for `<plugin>/{ui,assets}/**`.
 pub const DEFAULT_PLUGIN_ROOT_PREFIXES: &[&str] = &["packages"];
+/// Canonical top-level OSS plugin directory for the `agents` runtime (`agent/{ui,assets}/**`).
+pub const AGENT_PLUGIN_DIR: &str = "agent";
 /// Repository-relative path of the packed frontend asset manifest.
 pub const ASSET_MANIFEST_REL: &str = "clients/web/dist/asset_manifest.json";
 /// Supported `clients/web/dist/asset_manifest.json` schema version.
@@ -539,18 +541,7 @@ fn classify_repo_rel<'a>(rel: &'a str, plugin_roots: &[&str]) -> Result<Classifi
         return Err(format!("non-asset file `{rel}`"));
     }
 
-    for root_prefix in plugin_roots {
-        validate_plugin_root_prefix(root_prefix)?;
-        let Some(after_root) = rel.strip_prefix(root_prefix).and_then(|s| s.strip_prefix('/'))
-        else {
-            continue;
-        };
-        let Some((plugin_name, after_plugin)) = after_root.split_once('/') else {
-            return Err(format!("non-asset plugin path `{rel}`"));
-        };
-        if !is_safe_plugin_name(plugin_name) {
-            return Err(format!("invalid plugin directory name in `{rel}`"));
-        }
+    let classify_plugin_tail = |plugin_prefix: String, after_plugin: &'a str| {
         let Some((subdir, sub_rel)) = after_plugin.split_once('/') else {
             return Err(format!("non-asset plugin file `{rel}`"));
         };
@@ -567,7 +558,6 @@ fn classify_repo_rel<'a>(rel: &'a str, plugin_roots: &[&str]) -> Result<Classifi
             }
             return Err(format!("non-JS/TS file `{rel}` under plugin UI tests"));
         }
-        let plugin_prefix = format!("{root_prefix}/{plugin_name}");
         if subdir == "ui" {
             if is_ts_decl(file_name) {
                 return Ok(ClassifiedRel::NonServableFrontend);
@@ -582,7 +572,26 @@ fn classify_repo_rel<'a>(rel: &'a str, plugin_roots: &[&str]) -> Result<Classifi
                 ui_sub_rel: (subdir == "ui").then_some(sub_rel),
             });
         }
-        return Err(format!("non-asset plugin UI file `{rel}`"));
+        Err(format!("non-asset plugin UI file `{rel}`"))
+    };
+
+    for root_prefix in plugin_roots {
+        validate_plugin_root_prefix(root_prefix)?;
+        let Some(after_root) = rel.strip_prefix(root_prefix).and_then(|s| s.strip_prefix('/'))
+        else {
+            continue;
+        };
+        let Some((plugin_name, after_plugin)) = after_root.split_once('/') else {
+            return Err(format!("non-asset plugin path `{rel}`"));
+        };
+        if !is_safe_plugin_name(plugin_name) {
+            return Err(format!("invalid plugin directory name in `{rel}`"));
+        }
+        return classify_plugin_tail(format!("{root_prefix}/{plugin_name}"), after_plugin);
+    }
+    if let Some(after_plugin) = rel.strip_prefix(AGENT_PLUGIN_DIR).and_then(|s| s.strip_prefix('/'))
+    {
+        return classify_plugin_tail(AGENT_PLUGIN_DIR.to_string(), after_plugin);
     }
 
     Err(format!("`{rel}` is outside UI static asset allowlist"))
@@ -1464,6 +1473,13 @@ fn collect_allowlisted_assets(
             collect_allowlisted_tree(&canon_root, &canon_root.join(&rel), &rel, &mut files)?;
         }
         collect_shell_dist_modules(&canon_root, &mut files)?;
+    }
+    let agent_dir = canon_root.join(AGENT_PLUGIN_DIR);
+    if ensure_no_symlink_dir(&agent_dir)? {
+        for sub in PLUGIN_ASSET_SUBDIRS {
+            let rel = format!("{AGENT_PLUGIN_DIR}/{sub}");
+            collect_allowlisted_tree(&canon_root, &agent_dir.join(sub), &rel, &mut files)?;
+        }
     }
     for prefix in plugin_roots {
         validate_plugin_root_prefix(prefix)?;

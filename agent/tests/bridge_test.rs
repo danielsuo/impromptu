@@ -3030,7 +3030,7 @@ two_way = "allow"
             "channel": "imp::flywheel",
             "origin_message_id": "msg-human-nested",
             "acceptance": ["passes unit tests"],
-            "file_scopes": ["packages/agents/**"],
+            "file_scopes": ["agent/**"],
             "depends_on": [prereq_id],
             "parent_id": parent_id,
         }),
@@ -3044,7 +3044,7 @@ two_way = "allow"
     assert_eq!(child_node.body["origin_thread_id"], "msg-human-root");
     assert!(child_node.body.get("thread_id").is_none(), "{:?}", child_node.body);
     assert_eq!(child_node.body["acceptance"], json!(["passes unit tests"]));
-    assert_eq!(child_node.body["file_scopes"], json!(["packages/agents/**"]));
+    assert_eq!(child_node.body["file_scopes"], json!(["agent/**"]));
     assert_eq!(
         store.node_get("tasks:dag_epoch").unwrap().unwrap().body["epoch"],
         1
@@ -3100,7 +3100,7 @@ two_way = "allow"
         json!({
             "task_id": child_id,
             "acceptance": ["passes unit tests", "passes doctor"],
-            "file_scopes": ["packages/agents/**", "specs/**"],
+            "file_scopes": ["agent/**", "specs/**"],
             "depends_on": [],
             "parent_id": "",
             "channel": "main",

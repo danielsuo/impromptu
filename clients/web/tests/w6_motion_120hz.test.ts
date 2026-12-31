@@ -176,6 +176,7 @@ export function auditCompositorCss(css: string, label: string): string[] {
 
 function listV2CssFiles(): string[] {
   const dirs = ['clients/web/theme', 'clients/web/theme/themes', 'clients/web/components', 'clients/web/gallery'];
+  if (existsSync(join(REPO_DIR, 'agent', 'ui'))) dirs.push('agent/ui');
   const pluginsRoot = join(REPO_DIR, 'packages');
   if (existsSync(pluginsRoot)) {
     for (const plug of readdirSync(pluginsRoot).sort()) {

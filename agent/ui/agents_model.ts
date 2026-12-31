@@ -1,4 +1,4 @@
-// Typed client & pure view-model contracts for `packages/agents/ui/` over `/api/agents/*` and
+// Typed client & pure view-model contracts for `agent/ui/` over `/api/agents/*` and
 // write-only `/api/plugins/setup` + `/api/plugins/{name}/secrets` (zero plaintext secret reads,
 // zero fabricated `reset_at_ms` countdowns, zero cross-plugin imports).
 

@@ -122,7 +122,7 @@ fn embedded_mobile_builtin_entries() -> Vec<BuiltinEntry> {
         BuiltinEntry::new(
             "agents",
             "impromptu-agents",
-            Some(include_str!("../../../../packages/agents/plugin.toml")),
+            Some(include_str!("../../../../agent/plugin.toml")),
             |launch, r, w| async move {
                 impromptu_agents::run_plugin_io_with_env_and_host(
                     r,

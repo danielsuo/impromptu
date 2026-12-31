@@ -1382,10 +1382,10 @@ pub struct AgentCatalog {
     pub config_path: Option<PathBuf>,
     pub base_dir: Option<PathBuf>,
     pub agents: BTreeMap<AgentTypeId, AgentCatalogEntry>,
-    /// Peer `[contracts] agent_runtime = 1` profiles (`agent_id -> runtime_id`) owned by `packages/agents`.
+    /// Peer `[contracts] agent_runtime = 1` profiles (`agent_id -> runtime_id`) owned by `agent`.
     pub peer_agents: BTreeMap<String, String>,
     pub deployments: BTreeMap<String, DeployConfig>,
-    /// Validated standing peer-runtime `[deploy.<name>]` specs supervised by `packages/agents`.
+    /// Validated standing peer-runtime `[deploy.<name>]` specs supervised by `agent`.
     pub peer_deployments: BTreeMap<String, PeerDeploySpec>,
     pub warnings: Vec<String>,
     /// Preserves raw `[roles.*]` entries so exact-case legacy lookup (`[roles.Lead]` vs
@@ -1628,7 +1628,7 @@ impl AgentCatalog {
 
         // 1. Parse canonical native `[agents.<id>]` (`runtime` omitted or `imp`/`exec`/`endpoint`).
         // Peer `[contracts] agent_runtime = 1` profiles (e.g. `runtime = "acp"` / `"claude"`) are
-        // owned and validated fail-closed by `packages/agents` (`AgentsConfigSet::from_root_value`),
+        // owned and validated fail-closed by `agent` (`AgentsConfigSet::from_root_value`),
         // so skip non-empty non-native string `runtime` discriminators here (empty, null, and
         // non-string `runtime` values still fall through and fail closed).
         let mut explicit_agents: BTreeSet<AgentTypeId> = BTreeSet::new();
@@ -2210,7 +2210,7 @@ impl AgentCatalog {
             .clone();
         if let Some(rt) = self.peer_agents.get(deploy.agent_type.as_str()) {
             return Err(format!(
-                "deployment '{name}' targets peer-runtime agent '{}' (runtime = '{rt}') managed by packages/agents",
+                "deployment '{name}' targets peer-runtime agent '{}' (runtime = '{rt}') managed by agent",
                 deploy.agent_type
             ));
         }

@@ -103,7 +103,7 @@ discover_stack_toolchain() {
   while IFS= read -r -d '' sdir; do
     name="${sdir##*/}"
     case "${name}" in
-      agents|clients|core|imp|packages|state|ui|eval|specs|tools|verifiers|scripts|docs|skills|target|node_modules)
+      agent|agents|clients|core|imp|packages|state|ui|eval|specs|tools|verifiers|scripts|docs|skills|target|node_modules)
         continue
         ;;
     esac
@@ -326,6 +326,9 @@ fi
 if [[ -f "${ROOT}/clients/web/shell/tsconfig.json" && -f "${ROOT}/clients/web/shell/shell_boot.ts" ]]; then
   launch_tsc "shell_boot" -p "${ROOT}/clients/web/shell/tsconfig.json" --noEmit false --outDir "${TMP_OUT}/shell_boot" --rootDir "${ROOT}/clients/web"
 fi
+if [[ -f "${ROOT}/agent/ui/tsconfig.json" ]]; then
+  launch_tsc "plugin_agents" -p "${ROOT}/agent/ui/tsconfig.json" --noEmit false --outDir "${TMP_OUT}/plugin_ui/agents" --rootDir "${ROOT}"
+fi
 if [[ -d "${ROOT}/packages" ]]; then
   while IFS= read -r -d '' ptsconfig; do
     pui_dir="$(dirname "${ptsconfig}")"
@@ -378,6 +381,9 @@ if [[ -d "${ROOT}/clients/web/shell" ]]; then
     TS_SOURCES+=("clients/web/shell/${sbase}")
   done < <(find "${ROOT}/clients/web/shell" -maxdepth 1 -type f -name '*.ts' -print0 | LC_ALL=C sort -z)
 fi
+if [[ -f "${ROOT}/agent/ui/tsconfig.json" ]]; then
+  collect_ts_dir "agent/ui"
+fi
 if [[ -d "${ROOT}/packages" ]]; then
   while IFS= read -r -d '' ptsconfig; do
     pui_dir="$(dirname "${ptsconfig}")"
@@ -426,6 +432,8 @@ for src_rel in "${TS_SOURCES[@]}"; do
     compiled="${TMP_OUT}/theme/${stem}.js"
   elif [[ "${src_rel}" == clients/web/shell/* ]]; then
     compiled="${TMP_OUT}/shell_boot/shell/${stem}.js"
+  elif [[ "${src_rel}" == agent/ui/* ]]; then
+    compiled="${TMP_OUT}/plugin_ui/agents/${dir_rel}/${stem}.js"
   elif [[ "${src_rel}" == packages/*/ui/* ]]; then
     pname="${src_rel#packages/}"
     pname="${pname%%/*}"
@@ -447,7 +455,7 @@ for src_rel in "${TS_SOURCES[@]}"; do
   {
     printf '%s\n' "${banner}"
     printf '%s\n' "// @generated"
-    if [[ "${src_rel}" == packages/*/ui/* ]]; then
+    if [[ "${src_rel}" == agent/ui/* || "${src_rel}" == packages/*/ui/* ]]; then
       sed -E \
         -e "s#(from '(\./|\.\./)+[a-z0-9_/]+)';#\1.js';#g" \
         -e "s#(from '@imp/(core|components)/[a-z0-9_/]+)';#\1.js';#g" \
@@ -916,7 +924,7 @@ fi
 
 # Sync/check paired plugin `ui/dist/*.css` mirrors (e.g. `packages/swarm/ui/dist/*.css`)
 # when a plugin ships compiled stylesheets alongside its `ui/dist/*.js` bundle.
-if [[ -d "${ROOT}/packages" ]]; then
+if [[ -d "${ROOT}/packages" || -d "${ROOT}/agent/ui/dist" ]]; then
   while IFS= read -r -d '' pdist_css; do
     pdist_dir="$(dirname "${pdist_css}")"
     pui_dir="$(dirname "${pdist_dir}")"
@@ -934,7 +942,14 @@ if [[ -d "${ROOT}/packages" ]]; then
         cp "${psrc_css}" "${pdist_css}"
       fi
     fi
-  done < <(find "${ROOT}/packages" -mindepth 4 -maxdepth 4 -type f -path '*/ui/dist/*.css' -print0 | LC_ALL=C sort -z)
+  done < <({
+    if [[ -d "${ROOT}/agent/ui/dist" ]]; then
+      find "${ROOT}/agent/ui/dist" -mindepth 1 -maxdepth 1 -type f -name '*.css' -print0
+    fi
+    if [[ -d "${ROOT}/packages" ]]; then
+      find "${ROOT}/packages" -mindepth 4 -maxdepth 4 -type f -path '*/ui/dist/*.css' -print0
+    fi
+  } | LC_ALL=C sort -z)
 fi
 
 # Emit/check the dev-only Component Gallery module map (`clients/web/gallery/dist/dev_modules.json`)
@@ -1752,6 +1767,9 @@ if [[ "${CHECK_ONLY}" == "1" ]]; then
     while IFS= read -r -d '' cdist; do
       check_stale_dist_dir "${cdist#${ROOT}/}"
     done < <(find "${ROOT}/clients/web/core" -mindepth 2 -maxdepth 2 -type d -name 'dist' -print0 | LC_ALL=C sort -z)
+  fi
+  if [[ -d "${ROOT}/agent/ui/dist" ]]; then
+    check_stale_dist_dir "agent/ui/dist"
   fi
   if [[ -d "${ROOT}/packages" ]]; then
     while IFS= read -r -d '' pdist; do

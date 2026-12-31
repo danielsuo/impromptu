@@ -5053,9 +5053,13 @@ describe('Smooth loading & zero-CLS hydration (task-146)', () => {
     assert.doesNotMatch(dialScope, /\[data-part=['"]dial-pct-num['"]\]\s*\{[^}]*(?:min-inline-size|text-align:\s*(?:end|right))/s);
 
     const pluginsDir = join(REPO_ROOT, 'packages');
-    for (const plugin of readdirSync(pluginsDir, { withFileTypes: true })) {
-      if (!plugin.isDirectory()) continue;
-      const uiDir = join(pluginsDir, plugin.name, 'ui');
+    const pluginUiRoots = [
+      { rel: 'agent/ui', uiDir: join(REPO_ROOT, 'agent', 'ui') },
+      ...readdirSync(pluginsDir, { withFileTypes: true })
+        .filter((plugin) => plugin.isDirectory())
+        .map((plugin) => ({ rel: `packages/${plugin.name}/ui`, uiDir: join(pluginsDir, plugin.name, 'ui') })),
+    ];
+    for (const { rel, uiDir } of pluginUiRoots) {
       let entries: string[] = [];
       try {
         entries = readdirSync(uiDir);
@@ -5068,7 +5072,7 @@ describe('Smooth loading & zero-CLS hydration (task-146)', () => {
         assert.doesNotMatch(
           css,
           /data-part=['"]dial-(?:stage|pct|pct-num|pct-sym|track|arc)['"]/,
-          `packages/${plugin.name}/ui/${file} must not duplicate or override shared [data-imp-dial] internals`,
+          `${rel}/${file} must not duplicate or override shared [data-imp-dial] internals`,
         );
       }
     }

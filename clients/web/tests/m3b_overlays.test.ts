@@ -297,8 +297,10 @@ describe('M3b SSR-safe module evaluation, pure contracts, and gallery fixtures',
       return out;
     };
     const pluginsDir = resolve(UI_DIR, '..', '..', 'packages');
+    const agentUiDir = resolve(UI_DIR, '..', '..', 'agent', 'ui');
     const files = [
       ...scanTs(COMP_DIR),
+      ...(existsSync(agentUiDir) ? scanTs(agentUiDir) : []),
       ...readdirSync(pluginsDir, { withFileTypes: true })
         .filter((e) => e.isDirectory() && existsSync(resolve(pluginsDir, e.name, 'ui')))
         .flatMap((e) => scanTs(resolve(pluginsDir, e.name, 'ui'))),

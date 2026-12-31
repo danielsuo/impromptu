@@ -196,7 +196,7 @@ impl CodexCredentials {
     }
 
     /// Configures an explicit `OPENAI_API_KEY` with a host salt so `key_fp8` merges identically
-    /// with native `imp` and `packages/agents::UsageBridge`.
+    /// with native `imp` and `impromptu_agents::UsageBridge`.
     pub fn with_openai_api_key(
         host_salt: &[u8],
         api_key: impl Into<String>,

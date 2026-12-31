@@ -1769,7 +1769,7 @@ impl CronTriggerStatus {
 }
 
 /// Canonical `cron_trigger` `source_kind` aligned with `packages/cron`'s `ListenerKind` wire enum
-/// (kept local so `packages/agents` maintains zero sibling crate dependency on `impromptu_cron`).
+/// (kept local so `agent` maintains zero sibling crate dependency on `impromptu_cron`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CronTriggerSourceKind {

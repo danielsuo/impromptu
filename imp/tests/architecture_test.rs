@@ -895,6 +895,10 @@ fn workspace_crate_dag_is_acyclic_and_host_is_deleted() {
         }
     }
     let mut plugin_count = 0usize;
+    let agent_cargo = root.join("agent/Cargo.toml");
+    assert!(agent_cargo.is_file(), "expected agent/Cargo.toml in test workspace");
+    plugin_count += 1;
+    manifests.push(agent_cargo);
     for container in ["packages", "state"] {
         let dir = root.join(container);
         assert!(dir.is_dir(), "expected {container}/ directory in test workspace");

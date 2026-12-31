@@ -66,7 +66,6 @@ use std::path::PathBuf;
 
 const ALL_18_BUILTIN_PLUGIN_DIRS: &[&str] = &[
     "acp",
-    "agents",
     "claude",
     "codemode",
     "codex",
@@ -192,8 +191,15 @@ fn load_all_builtin_specs() -> Vec<PluginSpec> {
         "built-in state/ directory set changed; keep schema parity test exhaustive"
     );
     dirs.extend(state_dirs);
+    let agent_dir = root.parent().unwrap().join("agent");
+    assert!(
+        agent_dir.join("plugin.toml").is_file(),
+        "missing agent/plugin.toml at {}",
+        agent_dir.display()
+    );
+    dirs.push(agent_dir);
     let mut specs = load_hermetic_specs(&dirs, "parse all builtin plugin.toml");
-    assert_eq!(specs.len(), ALL_18_BUILTIN_PLUGIN_DIRS.len() + ALL_BUILTIN_STATE_DIRS.len());
+    assert_eq!(specs.len(), ALL_18_BUILTIN_PLUGIN_DIRS.len() + ALL_BUILTIN_STATE_DIRS.len() + 1);
     // Also include extracted v2 `packages/*` agent-slot manifests so group schemas (such as
     // `packages/insights/agent/insights/plugin.toml` -> `lightbulb` + `skill_prune_audit`) stay
     // continuously parity-checked against their Rust defaults.
@@ -1148,24 +1154,24 @@ fn role_agent_bundles_and_store_swarm_recipe_enforce_axiom_5_contract() {
     use impromptu_swarm::agent_bundle::strip_yaml_frontmatter;
 
     let bundles = [
-        ("lead", include_str!("../../agents/lead/AGENT.md")),
-        ("worker", include_str!("../../agents/worker/AGENT.md")),
-        ("reviewer", include_str!("../../agents/reviewer/AGENT.md")),
-        ("pm", include_str!("../../agents/pm/AGENT.md")),
+        ("lead", include_str!("../../agent/profiles/lead/AGENT.md")),
+        ("worker", include_str!("../../agent/profiles/worker/AGENT.md")),
+        ("reviewer", include_str!("../../agent/profiles/reviewer/AGENT.md")),
+        ("pm", include_str!("../../agent/profiles/pm/AGENT.md")),
     ];
     let mut total_tokens = 0usize;
     for (role, raw) in bundles {
         let raw_tokens = raw.len().div_ceil(4);
         assert!(
             raw_tokens <= 550,
-            "agents/{role}/AGENT.md uses ~{raw_tokens} tokens ({} B, max 550)",
+            "agent/profiles/{role}/AGENT.md uses ~{raw_tokens} tokens ({} B, max 550)",
             raw.len()
         );
         total_tokens += raw_tokens;
 
         let body = strip_yaml_frontmatter(raw);
         assert!(!body.trim().is_empty() && body.len() < raw.len(), "{role} must strip frontmatter");
-        assert!(body.contains("PromoteTrain"), "agents/{role}/AGENT.md must name PromoteTrain");
+        assert!(body.contains("PromoteTrain"), "agent/profiles/{role}/AGENT.md must name PromoteTrain");
         for forbidden in [
             "TaskDispatcher",
             "claim_if_unassigned",
@@ -1176,13 +1182,13 @@ fn role_agent_bundles_and_store_swarm_recipe_enforce_axiom_5_contract() {
         ] {
             assert!(
                 !raw.contains(forbidden),
-                "agents/{role}/AGENT.md contains stale/mode-bleed token {forbidden:?}"
+                "agent/profiles/{role}/AGENT.md contains stale/mode-bleed token {forbidden:?}"
             );
         }
     }
     assert!(
         total_tokens <= 2200,
-        "agents/{{lead,worker,reviewer,pm}}/AGENT.md total ~{total_tokens} tokens (max 2200)"
+        "agent/profiles/{{lead,worker,reviewer,pm}}/AGENT.md total ~{total_tokens} tokens (max 2200)"
     );
 
     let recipe = include_str!("../recipes/store_swarm.toml");

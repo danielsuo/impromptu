@@ -542,7 +542,11 @@ async fn centralized_ui_assets_plugin_packs_parity_disk_first_and_external_only_
         assert_eq!(keys, sorted, "{plugin}: keys must remain strictly sorted and unique");
         assert!(keys.contains(&"plugin.toml"), "{plugin}: missing plugin.toml");
 
-        let pdir = plugins_dir.join(plugin);
+        let pdir = if plugin == "agents" {
+            plugins_dir.parent().expect("repo root").join("agent")
+        } else {
+            plugins_dir.join(plugin)
+        };
         for &(rel, bytes) in assets {
             let disk_path = pdir.join(rel);
             let disk_bytes = std::fs::read(&disk_path)

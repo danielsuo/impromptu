@@ -42,13 +42,16 @@ Pair with `ARCHITECTURE.md`,
     a standard composable `imp` `config.toml` / `[[stack]]` layer; a non-`imp`
     Agent Type is `exec` (`command`/`args`/`env`) or `endpoint` (URI) speaking a
     tiny 4-part External Actor Protocol.
-2.  **`imp` is the runtime host, not `agents/imp`:** Lean into **heavy
-    separation** via self-contained agent directory bundles (`agents/cos/`,
-    `agents/dev/`, or external packages/repos) that own their `config.toml`,
+2.  **`imp` is the runtime host, not `agent/profiles/imp`:** Lean into **heavy
+    separation** via self-contained agent directory bundles
+    (`agent/profiles/cos/`,
+    `agent/profiles/dev/`, or external packages/repos) that own their
+    `config.toml`,
     prompts, `skills/`, local OOP/MCP `packages/`, curated UI surfaces
     (`ViewSpec`s/layouts), and private nested `agents/`—without duplicating
     `core/` or `imp/`.
-3.  **Agents can define their own agents:** Nested `agents/<parent>/agents/<c>/`
+3.  **Agents can define their own agents:** Nested
+    `agent/profiles/<parent>/agents/<c>/`
     bundles are lexically scoped and private by default, governed by strict
     monotonic attenuation (`caps(child) <= caps(parent)`) across trust domain,
     `DoorClass`, Store tokens, environment variables, and spawn limits.
@@ -158,12 +161,12 @@ singleton Agent Type—zero special casing required.
 # Root swarm config.toml: declares Agent Types (what) and Deployments (where).
 
 [agents.cos]
-bundle = "agents/cos"                     # runtime = "imp" inferred
+bundle = "agent/profiles/cos"                     # runtime = "imp" inferred
 trust_domain = "personal"                 # highest-trust operator domain
 description = "Standing Chief of Staff"
 
 [agents.worker]
-bundle = "agents/dev/worker"
+bundle = "agent/profiles/dev/worker"
 trust_domain = "repo-dev"
 
 [agents.worker-rust]                      # lightweight specialization / individual
@@ -196,7 +199,7 @@ overlays into a flat, bottom-to-top `Vec<StackEntry>`:
 ```text
 1. base (embedded 1P plugins + pinned operator safety policies)
 2. parent bundle(s) from `extends` (if any)
-3. agent bundle dir (e.g. agents/cos/)
+3. agent bundle dir (e.g. agent/profiles/cos/)
 4. downstream distro overlay (e.g. <vendor>/agents/cos/, if present)
 5. operator overlay (e.g. ~/.config/impromptu/agents/cos/, if present)
 6. inline [agents.<id>.config] + [deploy.<name>.config] (narrowing only)
@@ -254,7 +257,7 @@ minimal operations (reusing `core::rpc` v1 and existing `IMP_*` conventions):
 | `[swarm.pools.<r>]` runtime fields (`lifecycle`, `scope`, `binding`, `max_concurrent`, `max_forks`, `target_scheme`, `sandbox`, `read_only`, `workspace`) | `[deploy.<name>]` | One Agent Type can now back multiple deployments (e.g., `worker-local` `proc` and `worker-remote` `ssh`). |
 | `is_lead` (`role == "lead"`) | Explicit `[swarm.supervisor]` (`dispatch_tasks`, `watchdog`, `can_spawn`, `control_handle`) + `[elevations].self_serve` | `cos` can enable `can_spawn = true` on its *private* Store without running `main`'s `TaskDispatcher`. |
 | `role == "lead"` for `node_watch` & UI sort | `[store].node_watch = true\|false` (default `false`); `[agents.<id>].ui_order` | Eliminates `store_wiring.rs:1198`, `task_dag.rs:488`, and `clients/web/src/api.rs:593` special cases. |
-| `is_lead_role` / `reviewer*` in `knowledge/src/memory.rs` | `[plugins.knowledge].kb_budget_bytes` (default `8192`) & `hydration_profile` | `cos` sets `kb_budget_bytes = 16384` directly in `agents/cos/config.toml`. |
+| `is_lead_role` / `reviewer*` in `knowledge/src/memory.rs` | `[plugins.knowledge].kb_budget_bytes` (default `8192`) & `hydration_profile` | `cos` sets `kb_budget_bytes = 16384` directly in `agent/profiles/cos/config.toml`. |
 | `RoleToolPolicyConfig::default_for_role` | Explicit `[tool_policy]` in bundle; **fail-closed fallback** (`max_door = "read"`, `deny = ["run_shell_command"]`) when omitted | Unknown/new Agent Types never silently inherit an unrestricted ceiling. |
 | `role:<r>` actor tag & wake handle | `type:<id>` + explicit `handles = [...]` | During migration, emit `role:<id>` alias alongside `type:<id>` so existing `role:lead` / `role:worker` / `role:reviewer` wakes keep routing. |
 
@@ -281,14 +284,17 @@ minimal operations (reusing `core::rpc` v1 and existing `IMP_*` conventions):
 
 ## 3. Organization, Plugin Ownership & Bundling
 
-### 3.1 Why Not `agents/imp`?
+### 3.1 Why Not `agent/profiles/imp`?
 
 `imp` is the **runtime engine** (`imp = core + plugins`), analogous to a shell
-or browser runtime—not a peer persona alongside `cos`. Putting `agents/imp` next
-to `agents/cos` conflates the host with the default coding-swarm application
+or browser runtime—not a peer persona alongside `cos`. Putting
+`agent/profiles/imp` next
+to `agent/profiles/cos` conflates the host with the default coding-swarm
+application
 running on it. Instead, keep `imp/` as the thin runtime host and place **peer
-agent packages** under `agents/`: `agents/cos/` (Chief of Staff) and
-`agents/dev/` (the software-development swarm: `lead`, `worker`, `reviewer`,
+agent packages** under `agents/`: `agent/profiles/cos/` (Chief of Staff) and
+`agent/profiles/dev/` (the software-development swarm: `lead`, `worker`,
+`reviewer`,
 `chat`).
 
 ### 3.2 Bundling Options & Tradeoffs
@@ -300,9 +306,9 @@ agent packages** under `agents/`: `agents/cos/` (Chief of Staff) and
 | Option | Layout | Separation & Ownership | Build / Runtime Cost | Verdict |
 |---|---|---|---|---|
 | **1. Light overlays** | Shared `packages/*`, `skills/*`, plus `imp/recipes/cos.toml` | Weak. `cos`-only plugins, prompts, and views pollute shared `packages/` and `clients/web/`; every `imp` build sees `cos` churn. | Lowest upfront; single binary, single config loader. | Reject — fails once `cos` owns distinct plugins, views, and sub-agents. |
-| **2. `agents/cos` + `agents/imp`** | Move `imp` persona/binary into `agents/imp/` beside `agents/cos/` | Confusing. Either duplicates runtime wiring or forces `agents/cos` to depend sideways on sibling `agents/imp`. | High churn against protected `imp/` root and DAG invariants. | Reject — breaks `imp = core + plugins` layering. |
-| **3. Shared `imp` host + self-contained bundles** | `imp/` stays host; `agents/cos/` and `agents/dev/` each own `config.toml`, `prompt.md`, `skills/`, `packages/`, `clients/web/`, `agents/`. Same contract works for external dirs/repos. | **Strong.** Zero `cos` code in `core/`, `imp/`, `clients/web/`, or `packages/`. Deleting or extracting `agents/cos/` to its own repo is a single `mv`. | Low–medium. Reuses `imp` binary + 20 built-in 1P plugins; `cos`-local plugins run OOP (`core::rpc` v1) or MCP, with optional thin compiled binary profile later. | **Recommended.** Honors heavy separation without duplicating the runtime. |
-| **4. Separate repo + separate binary per agent (day 1)** | Standalone `impromptu-cos` repo linking `impromptu` crate, separate release/deploy pipeline | Maximum. Independent versioning, ACLs, and release cadence. | Highest upfront: cross-repo lockstep while `core::rpc` / `[agents.*]` / `Store` contracts evolve, duplicated CI & promotion tooling. | Defer as a **zero-rewrite exit ramp** from Option 3 once `agents/cos/` stabilizes or needs separate repo ACLs. |
+| **2. `agent/profiles/cos` + `agent/profiles/imp`** | Move `imp` persona/binary into `agent/profiles/imp/` beside `agent/profiles/cos/` | Confusing. Either duplicates runtime wiring or forces `agent/profiles/cos` to depend sideways on sibling `agent/profiles/imp`. | High churn against protected `imp/` root and DAG invariants. | Reject — breaks `imp = core + plugins` layering. |
+| **3. Shared `imp` host + self-contained bundles** | `imp/` stays host; `agent/profiles/cos/` and `agent/profiles/dev/` each own `config.toml`, `prompt.md`, `skills/`, `packages/`, `clients/web/`, `agents/`. Same contract works for external dirs/repos. | **Strong.** Zero `cos` code in `core/`, `imp/`, `clients/web/`, or `packages/`. Deleting or extracting `agent/profiles/cos/` to its own repo is a single `mv`. | Low–medium. Reuses `imp` binary + 20 built-in 1P plugins; `cos`-local plugins run OOP (`core::rpc` v1) or MCP, with optional thin compiled binary profile later. | **Recommended.** Honors heavy separation without duplicating the runtime. |
+| **4. Separate repo + separate binary per agent (day 1)** | Standalone `impromptu-cos` repo linking `impromptu` crate, separate release/deploy pipeline | Maximum. Independent versioning, ACLs, and release cadence. | Highest upfront: cross-repo lockstep while `core::rpc` / `[agents.*]` / `Store` contracts evolve, duplicated CI & promotion tooling. | Defer as a **zero-rewrite exit ramp** from Option 3 once `agent/profiles/cos/` stabilizes or needs separate repo ACLs. |
 
 <!-- mdformat on -->
 
@@ -317,7 +323,7 @@ impromptu/
 ├── imp/                          # Thin runtime host binary + Agent builder
 ├── ui/                           # Generic HTTP+SSE shell + ViewSpec verifier
 ├── skills/                       # Shared generic skills (verify, review, ...)
-├── agents/                       # Self-contained OSS agent bundles
+├── agent/profiles/               # Self-contained OSS agent bundles
 │   ├── cos/                      # Chief of Staff (unique individual bundle)
 │   │   ├── README.md
 │   │   ├── config.toml           # Standard imp config (no agent.toml!)
@@ -350,29 +356,35 @@ impromptu/
 
 **Strict bundle-isolation rule (enforced in `tools/verify/doctor.sh`):**
 `core/`,
-`imp/`, `packages/`, and `clients/web/` must **never** import or reference `agents/*`.
-Sibling bundles (`agents/cos/` and `agents/dev/`) must **never** import each
-other's `packages/` or private `agents/`. OSS `agents/*` must stay 100% free of
+`imp/`, `packages/`, and `clients/web/` must **never** import or reference
+`agent/profiles/*`.
+Sibling bundles (`agent/profiles/cos/` and `agent/profiles/dev/`) must **never**
+import each
+other's `packages/` or private `agents/`. OSS `agent/profiles/*` must stay 100%
+free of
 vendor identifiers; vendor connectors live strictly in `<vendor>/agents/cos/`
 and merge via the `[[stack]]` order in Section 2.1.
 
 ### 3.4 Plugin Ownership & Binary Profiles
 
--   **Default for `cos`-owned plugins (OOP or MCP in `agents/cos/plugins/`):**
+-   **Default for `cos`-owned plugins (OOP or MCP in
+    `agent/profiles/cos/plugins/`):**
     Write `plugin.toml` + `core::rpc` v1 binary (or declarative `[[tools]]` /
     MCP server). Benefits: zero edits to `imp/src/builtins.rs`, independent
     build/crash isolation, per-plugin `[capabilities]` and table ACLs, and `cos`
     plugins are never loaded into `worker` or `reviewer` processes. Keep
-    `agents/cos/plugins/*` as **optional/separate** build targets (not linked
+    `agent/profiles/cos/plugins/*` as **optional/separate** build targets (not
+    linked
     into `imp`) so `imp` compile times and binary size stay flat.
 -   **Promotion rule to shared `packages/`:** Promote a plugin out of
-    `agents/cos/plugins/` into `packages/` **only** when (a) at least two
+    `agent/profiles/cos/plugins/` into `packages/` **only** when (a) at least
+    two
     unrelated agent bundles use it, or (b) it requires an in-process engine seam
     unavailable over `core::rpc` v1.
 -   **Compiled-in binary profiles (opt-in optimization, not default):** If an
     agent bundle later wants single-binary distribution or zero-subprocess
     `tokio::io::duplex` startup (matching `imp/src/builtins.rs`), it adds a
-    `<= 30`-LOC wrapper binary (`agents/cos/src/bin/imp-cos.rs`) calling
+    `<= 30`-LOC wrapper binary (`agent/profiles/cos/src/bin/imp-cos.rs`) calling
     `impromptu::Agent::new().with_plugin_specs(...)` and declares
     `binary = "imp-cos"` on `[agents.cos]`. Because `core::rpc` is identical
     in-process and out-of-process, the plugin code does not change. Conversely,
@@ -413,12 +425,13 @@ details.
 ### 4.1 Lexical Scoping & Visibility
 
 -   **Private by default:** When `cos` spawns `"workflow-auditor"`, resolution
-    checks `agents/cos/agents/workflow-auditor` first, then (only if explicitly
+    checks `agent/profiles/cos/agents/workflow-auditor` first, then (only if
+    explicitly
     allowed by `cos`'s `allow_parent_types`) the enclosing scope. Its canonical
     type ID is `cos/workflow-auditor`.
 -   **No root-swarm clutter:** Sibling agents (`worker`, `reviewer`) and the
     root UI's "Create Agent" picker do not see `cos/*` unless `cos` exports a
-    type or the operator promotes it to top-level `agents/`.
+    type or the operator promotes it to top-level `agent/profiles/`.
 -   **Runtime-proposed agents (curated -> molded):** When `cos` spots recurring
     work and proposes a new watcher (e.g., `cos/release-watcher`), it writes a
     draft bundle under `~/.config/impromptu/agents/cos/agents/<name>/` (staged,
@@ -521,7 +534,7 @@ primary = true
 
 A `[deploy.<name>]` whose `type` names a composed peer-runtime `[agents.<id>]`
 profile (`[contracts] agent_runtime = 1`) is validated fail-closed as a
-standing deployment supervised by `packages/agents` (skipped by native role
+standing deployment supervised by `agent` (skipped by native role
 pools; see [`agent-runtimes.md`](agent-runtimes.md)). It accepts optional
 `principal`, `handles` (e.g. `role:lead`, `type:<id>`), `leads` channel
 bindings, `cwd` or `workspace = { source_cwd = "..." }`, `restart`, and
@@ -744,7 +757,7 @@ enforces read-only and approval boundaries **structurally** via `DoorClass` and
 `ToolPolicy`.
 
 ```toml
-# agents/cos/config.toml (excerpt: ordinary imp config)
+# agent/profiles/cos/config.toml (excerpt: ordinary imp config)
 system_prompt_path = "prompt.md"
 
 [plugins.fs]
@@ -856,7 +869,8 @@ tokens spent when nothing changed or breached a threshold):
         `lead`) and strict precedence: **human > `cos` > auto** (never overwrite
         a human-edited goal title/summary or unarchive a goal).
 2.  **Workflow & cycle-time improvement loop (`workflow-audit`):**
-    -   Stage 1 (`agents/cos/plugins/workflow_metrics/`, pure Rust, zero LLM):
+    -   Stage 1 (`agent/profiles/cos/plugins/workflow_metrics/`, pure Rust, zero
+        LLM):
         queries `main` `StoreEvent`s + `Tape`/telemetry over a watermarked
         window (with a 1-hour overlap dedup cursor so late events are counted
         once) and computes `p50`/`p90` + counts per stage:
@@ -1005,10 +1019,10 @@ slices.
 | **M0.3** | `state/store/`, `packages/swarm/src/{process.rs,spawn/,actor_bridge/}` | `proc`/`stdio` `env_clear()` + `env_passthrough` allowlist + trust-domain lattice check; `rpc_server.rs` auth on `store/read`, `store/try_read_table`, `store/watch`; `open_sibling` allowlist; v2 caveat HMAC tokens (`ro`/`rw`, `read_tags_deny`, `exp_ms`); `mirror_children = false`. Security tests prove a `ro` worker cannot read `visibility:owner_only`, open sibling DBs, mutate, or inherit parent secrets. | M1.1 |
 | **M0.4** | `packages/swarm/src/spawn/`, `imp/src/wiring/` *(protected `imp/`)* | `InprocContextFactory` (`mode = "fresh"`), `executor = "task" \| "thread"`, same-trust-domain guard, plus `actor-v1` external-process contract test using a tiny non-`imp` script. *(Also fix stale "17" -> "20" comment in `imp/src/builtins.rs`.)* | Optional for M1 |
 | **M0.5** | `packages/cron/` | IANA `timezone`, `quiet_hours`, `non_overlapping` lease, `mode = "paced"` + `quiet_streak` backoff, `inactivity_pause_days`, shell-free `probe_rpc` pre-filter hook, and explicit `store` alias for `cron_trigger` nodes. Deterministic fake-clock tests incl. DST and 7d pause/resume. | M1.2 |
-| **M1.1** | `agents/cos/`, `packages/knowledge/` (explicit `store` alias), `tools/verify/doctor.sh` | `agents/cos/{README.md,config.toml,prompt.md,skills/}` + dual-Store `[deploy.cos]` (separate `0700` dir/socket/secret for `cos`, `main` attached, `fs`/`shell` off) + `doctor.sh` check forbidding `core`/`imp`/`plugins`/`ui` -> `agents/*` and cross-bundle imports. | M1.2, M1.3 |
-| **M1.2** | `agents/cos/plugins/cos_pulse/`, `agents/cos/agents/pulse-scanner/` | OOP `cos_pulse` plugin: ephemeral run token, `pulse_{list,add,update,close,snooze}`, hard caps, `30s` reconciliation against `main` `pulse` threads, append-only `cos.reaction` log, FIFO feedback delta, deterministic dismissal suppression, and `preference` Knowledge distillation. | M1.4 |
-| **M1.3** | `agents/cos/plugins/workflow_metrics/`, `agents/cos/agents/workflow-auditor/` | Deterministic stage-by-stage `p50`/`p90` cycle-time extractor (1h overlap dedup cursor) + `work-hygiene` sweep (stall vs queued wait, shared `30m`/`60m` cooldowns) + `oneshot` `main`-`ro` `cos/workflow-auditor` emitting `<= 3` previewable/undoable proposals. Replay test against synthetic `StoreEvent` fixtures. | M1.4 |
-| **M1.4** | `agents/cos/ui/`, `clients/web/` (bundle asset mount) | After M1.2–M1.3 dogfooding: mount active-deployment bundle `clients/web/{panes,windows}/` and ship the first verified Tier-2 `pulse.view.json` (open flags, waiting decisions, workflow proposals with approve/dismiss/undo). | M2+ |
+| **M1.1** | `agent/profiles/cos/`, `packages/knowledge/` (explicit `store` alias), `tools/verify/doctor.sh` | `agent/profiles/cos/{README.md,config.toml,prompt.md,skills/}` + dual-Store `[deploy.cos]` (separate `0700` dir/socket/secret for `cos`, `main` attached, `fs`/`shell` off) + `doctor.sh` check forbidding `core`/`imp`/`plugins`/`ui` -> `agent/profiles/*` and cross-bundle imports. | M1.2, M1.3 |
+| **M1.2** | `agent/profiles/cos/plugins/cos_pulse/`, `agent/profiles/cos/agents/pulse-scanner/` | OOP `cos_pulse` plugin: ephemeral run token, `pulse_{list,add,update,close,snooze}`, hard caps, `30s` reconciliation against `main` `pulse` threads, append-only `cos.reaction` log, FIFO feedback delta, deterministic dismissal suppression, and `preference` Knowledge distillation. | M1.4 |
+| **M1.3** | `agent/profiles/cos/plugins/workflow_metrics/`, `agent/profiles/cos/agents/workflow-auditor/` | Deterministic stage-by-stage `p50`/`p90` cycle-time extractor (1h overlap dedup cursor) + `work-hygiene` sweep (stall vs queued wait, shared `30m`/`60m` cooldowns) + `oneshot` `main`-`ro` `cos/workflow-auditor` emitting `<= 3` previewable/undoable proposals. Replay test against synthetic `StoreEvent` fixtures. | M1.4 |
+| **M1.4** | `agent/profiles/cos/ui/`, `clients/web/` (bundle asset mount) | After M1.2–M1.3 dogfooding: mount active-deployment bundle `clients/web/{panes,windows}/` and ship the first verified Tier-2 `pulse.view.json` (open flags, waiting decisions, workflow proposals with approve/dismiss/undo). | M2+ |
 
 <!-- mdformat on -->
 
@@ -1017,15 +1031,17 @@ slices.
 *M2+ horizon (out of scope here):* External comms/calendar/docs/issue-tracker
 OOP/MCP connectors in `<vendor>/agents/cos/`, two-phase audited DM nudges,
 multi-project Store attachment, staged draft-and-send workflows, and extracting
-`agents/cos/` to a standalone package/repo if desired.
+`agent/profiles/cos/` to a standalone package/repo if desired.
 
 --------------------------------------------------------------------------------
 
 ## 9. Open Decisions for Owner Sign-Off
 
 1.  **Dev-swarm bundle grouping:** Group existing coding roles under
-    `agents/dev/{lead,worker,reviewer}/` (recommended: keeps `agents/` tidy as
-    `cos`, `dev`, etc. grow) vs. flat `agents/{cos,lead,worker,reviewer}/`?
+    `agent/profiles/dev/{lead,worker,reviewer}/` (recommended: keeps `agents/`
+    tidy as
+    `cos`, `dev`, etc. grow) vs. flat
+    `agent/profiles/{cos,lead,worker,reviewer}/`?
 2.  **Default M1 pulse cadence:** Start with `scheduled` weekday morning pulse
     (`08:00` local) + `10m` deterministic `work-hygiene` + weekday `17:30`
     `workflow-audit`, all `enabled = false` until flipped on (recommended), or

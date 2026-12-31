@@ -48,7 +48,7 @@ and zero `*(Plugin|Guard|Trigger|Rule|RulePack)` public types:
 -   **Declarative `[agents.<id>]` & `[deploy.<name>]`**
     (`packages/swarm/src/{agent_types,agent_bundle,role_pool,role_fork}.rs`):
     Loads versioned thin role bundles
-    (`agents/{lead,worker,reviewer,pm,cos}/AGENT.md` with YAML frontmatter
+    (`agent/profiles/{lead,worker,reviewer,pm,cos}/AGENT.md` with YAML frontmatter
     stripped and `<config_dir>/agents` operator overlays) onto `standing` or
     `scoped` (`task_claim`, `task_review`, `goal_shepherd`) lease pools with
     symmetric `role_pool.{dispatched,completed,failed,escalated}` events,

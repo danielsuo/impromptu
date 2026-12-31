@@ -1,6 +1,6 @@
 //! Focused M0.2 tests for `[agents.<id>]`, `[deploy.<name>]`, flat `StackEntry` bundle resolution,
 //! `extends` DAG/cycle detection, pinned-policy & monotonic `tool_policy` preservation, lexical
-//! nested sub-agent scoping, `agents/cos/AGENT.md` frontmatter stripping, and legacy
+//! nested sub-agent scoping, `agent/profiles/cos/AGENT.md` frontmatter stripping, and legacy
 //! `[roles.*]` / `[swarm.pools.*]` rolling-deploy compatibility.
 
 use impromptu_core::pkg::runtime::{parse_config_str, ConfigFormat};
@@ -36,16 +36,16 @@ fn write_file(path: &Path, content: &str) {
 
 fn repo_cos_bundle_dir() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let from_manifest = manifest_dir.join("../../agents/cos");
+    let from_manifest = manifest_dir.join("../../agent/profiles/cos");
     if from_manifest.join("AGENT.md").is_file() {
         return from_manifest;
     }
     if let Ok(srcdir) = std::env::var("TEST_SRCDIR") {
         let mut stack = vec![PathBuf::from(srcdir)];
         while let Some(dir) = stack.pop() {
-            let candidate = dir.join("agents/cos/AGENT.md");
+            let candidate = dir.join("agent/profiles/cos/AGENT.md");
             if candidate.is_file() {
-                return dir.join("agents/cos");
+                return dir.join("agent/profiles/cos");
             }
             if let Ok(rd) = fs::read_dir(&dir) {
                 for e in rd.flatten() {
@@ -57,7 +57,7 @@ fn repo_cos_bundle_dir() -> PathBuf {
             }
         }
     }
-    panic!("could not locate checked-in agents/cos/AGENT.md bundle");
+    panic!("could not locate checked-in agent/profiles/cos/AGENT.md bundle");
 }
 
 #[test]

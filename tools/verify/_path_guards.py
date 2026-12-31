@@ -1320,7 +1320,7 @@ def scan_path_encoded_files(
 #     `"reply_to"` edge writes across production Rust and TypeScript/JS sources
 #     while allowing legacy read-compat matchers, delete cleanups, and tests.
 #   - `[role-prompt-budget]`: enforce `<= 550` estimated
-#     tokens on versioned `agents/*/AGENT.md` role prompts.
+#     tokens on versioned `agent/profiles/*/AGENT.md` role prompts.
 # ---------------------------------------------------------------------------
 
 COMMIT_BEFORE_TOPIC = "store.commit.before"
@@ -2902,8 +2902,11 @@ def scan_typed_edge_writes_with_stats(
 
 
 def _collect_rust_registered_typed_edge_kinds(root: pathlib.Path) -> set[str]:
-  """Collects every `TypedEdge::KIND` string registered across `{packages,state}/*/src/**/*.rs`."""
-  scan_roots = [d for d in (root / "packages", root / "state") if d.is_dir()]
+  """Collects every `TypedEdge::KIND` string registered across `agent/src` and `{packages,state}/*/src/**/*.rs`."""
+  scan_roots = [
+      d for d in (root / "agent", root / "packages", root / "state")
+      if d.is_dir()
+  ]
   if not scan_roots:
     return set()
   raw_entries: list[tuple[str, str | None]] = []
@@ -3103,7 +3106,7 @@ def scan_role_prompt_budgets(
     max_tokens: int = MAX_ROLE_PROMPT_TOKENS,
     role_overrides: Mapping[str, tuple[int, int]] = OSS_ROLE_PROMPT_OVERRIDES,
 ) -> tuple[list[tuple[str, str, str]], int, int]:
-  """Enforces ``agents/*/AGENT.md`` token budgets (Axiom 5).
+  """Enforces ``agent/profiles/*/AGENT.md`` token budgets (Axiom 5).
 
   Returns:
     ``(findings, max_swarm_role_lines, max_swarm_role_tokens)``.
@@ -3111,7 +3114,7 @@ def scan_role_prompt_budgets(
   findings: list[tuple[str, str, str]] = []
   max_obs_lines = 0
   max_obs_tokens = 0
-  agents_dir = root / "agents"
+  agents_dir = root / "agent" / "profiles"
   if not agents_dir.is_dir():
     return findings, 0, 0
   for dirpath, dirnames, filenames in os.walk(agents_dir):
@@ -3218,7 +3221,9 @@ _ZONE_IMPORT_HEAD_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
 _ZONE_STATIC_IMPORT_RE = re.compile(
     r"""(?:\bfrom\s*|\bimport\s+)['"]([^'"]+)['"]"""
 )
-_PLUGIN_UI_RE = re.compile(r"^(?:(?:([^/]+)/)plugins|packages)/([^/]+)/ui(?:/|$)")
+_PLUGIN_UI_RE = re.compile(
+    r"^(?:(?:(?:([^/]+)/)plugins|packages)/([^/]+)|(agent))/ui(?:/|$)"
+)
 _BARE_FETCH_CALL_RE = re.compile(
     rf"(?<![.\w$])fetch\s*\(|\b{_GLOBAL_RECV_RE}\s*\??\.\s*fetch\s*\("
 )
@@ -3410,7 +3415,9 @@ def _resolve_ts_spec(importer_rel: str, spec: str) -> str | None:
   if spec == "@imp/mobile" or spec.startswith("@imp/mobile/"):
     tail = spec[len("@imp/mobile") :].lstrip("/")
     return posixpath.normpath(f"clients/mobile/{tail}" if tail else "clients/mobile")
-  if spec.startswith(("clients/mobile/", "clients/web/", "packages/", "plugins/")):
+  if spec.startswith(
+      ("clients/mobile/", "clients/web/", "agent/", "packages/", "plugins/")
+  ):
     return posixpath.normpath(spec)
   return None
 
@@ -4137,7 +4144,14 @@ def scan_ts_execution_zone(
               f" `{spec}` (move caller to `clients/web/core/host/` or share types)",
           )
         elif target.startswith(
-            ("clients/web/components/", "clients/web/gallery/", "clients/web/shell/", "packages/", "plugins/")
+            (
+                "clients/web/components/",
+                "clients/web/gallery/",
+                "clients/web/shell/",
+                "agent/",
+                "packages/",
+                "plugins/",
+            )
         ) or "/plugins/" in f"/{target}" or "/packages/" in f"/{target}":
           emit(pos, f"`clients/web/core/` must not import `{spec}`")
       continue
@@ -4145,7 +4159,14 @@ def scan_ts_execution_zone(
     if in_host_core:
       if target is not None and (
           target.startswith(
-              ("clients/web/components/", "clients/web/gallery/", "clients/web/shell/", "packages/", "plugins/")
+              (
+                  "clients/web/components/",
+                  "clients/web/gallery/",
+                  "clients/web/shell/",
+                  "agent/",
+                  "packages/",
+                  "plugins/",
+              )
           )
           or "/plugins/" in f"/{target}"
           or "/packages/" in f"/{target}"
@@ -4163,7 +4184,13 @@ def scan_ts_execution_zone(
               f"`clients/web/components/` must not import host-only `{spec}`",
           )
         elif target.startswith(
-            ("clients/web/gallery/", "clients/web/shell/", "packages/", "plugins/")
+            (
+                "clients/web/gallery/",
+                "clients/web/shell/",
+                "agent/",
+                "packages/",
+                "plugins/",
+            )
         ) or "/plugins/" in f"/{target}" or "/packages/" in f"/{target}":
           emit(pos, f"`clients/web/components/` must not import `{spec}`")
       continue
@@ -4171,7 +4198,9 @@ def scan_ts_execution_zone(
     if in_gallery:
       if target is not None and (
           is_host_core_module(target)
-          or target.startswith(("clients/web/shell/", "plugins/", "packages/"))
+          or target.startswith(
+              ("clients/web/shell/", "agent/", "plugins/", "packages/")
+          )
           or "/plugins/" in f"/{target}"
           or "/packages/" in f"/{target}"
       ):
@@ -4184,7 +4213,13 @@ def scan_ts_execution_zone(
           and (
               is_host_core_module(target)
               or t_stem == "clients/web/components/frame"
-              or target.startswith(("clients/web/gallery/", "clients/web/shell/", "packages/", "plugins/"))
+              or target.startswith((
+                  "clients/web/gallery/",
+                  "clients/web/shell/",
+                  "agent/",
+                  "packages/",
+                  "plugins/",
+              ))
               or "/plugins/" in f"/{target}"
               or "/packages/" in f"/{target}"
           )
@@ -4208,17 +4243,24 @@ def scan_ts_execution_zone(
         )
 
     if plugin_m is not None:
-      own_stack, own_name = plugin_m.group(1), plugin_m.group(2)
-      own_ui_prefix = (
-          f"{own_stack}/plugins/{own_name}/ui/"
-          if own_stack
-          else f"packages/{own_name}/ui/"
-      )
+      own_stack = plugin_m.group(1)
+      own_name = "agents" if plugin_m.group(3) else plugin_m.group(2)
+      if own_stack:
+        own_ui_prefix = f"{own_stack}/plugins/{own_name}/ui/"
+      elif plugin_m.group(3):
+        own_ui_prefix = "agent/ui/"
+      else:
+        own_ui_prefix = f"packages/{own_name}/ui/"
       if spec.startswith(("@plugin/", "@imp/plugin")):
         emit(pos, f"plugin UI must not cross-import another plugin (`{spec}`)")
       elif target is not None:
         tm = _PLUGIN_UI_RE.match(target)
-        if tm is not None and (tm.group(1), tm.group(2)) != (
+        tm_name = (
+            ("agents" if tm.group(3) else tm.group(2))
+            if tm is not None
+            else None
+        )
+        if tm is not None and (tm.group(1), tm_name) != (
             own_stack,
             own_name,
         ):

@@ -4109,7 +4109,7 @@ fn listener_kind_quota_reset_round_trips_and_decodes_agents_trigger_node() {
     assert!(ListenerKind::parse("unknown_kind").is_err());
     assert!(serde_json::from_str::<ListenerKind>("\"unknown_kind\"").is_err());
 
-    // Exact `cron_trigger` node shape persisted by `packages/agents/src/quota_wake.rs`.
+    // Exact `cron_trigger` node shape persisted by `agent/src/quota_wake.rs`.
     let store = impromptu_store::in_memory_store();
     let tid = "cron_trigger:agents:qreset-0123456789abcdef01234567";
     put_raw_trigger(

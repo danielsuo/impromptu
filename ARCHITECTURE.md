@@ -135,7 +135,7 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
         plugin (`/`), Omnibox, sparse Settings, and embedded shell UI assets.
     -   `packages/workspace/` (`impromptu_workspace`): Isolated workspace
         lifecycle plugin over `WorkspaceBackend` (`GitWorktree`, `TempDir`).
-    -   `packages/agents/` (`impromptu_agents`): Thin `reqwest`-free L1
+    -   `agent/` (`impromptu_agents`): Thin `reqwest`-free L1
         substrate
         peer-agent coordinator and pure-data `impromptu_agents::wire` contract
         (`[contracts] agent_runtime = 1` + JSON Schema export), Plugin-vs-Agent
@@ -305,7 +305,8 @@ or structural rules without a dedicated gate today are tagged `[convention]`.
 5.  **Add or edit Markdown docs, specs, or skills** `[enforced: doctor.sh]` ->
     Stay inside the deterministic `.md` path allowlist (root canonical docs,
     `specs/*.md`, `specs/adr/`, package `README.md`/`SPEC.md`,
-    `agents/**/AGENT.md`, `**/SKILL.md` + `references/`), keep `specs/README.md`
+    `agent/profiles/**/AGENT.md`, `**/SKILL.md` + `references/`), keep
+    `specs/README.md`
     and `skills/README.md` synced 1:1, and keep generated-doc counts/tags and
     in-repo links/paths valid (routine code edits do not require boilerplate
     `README.md` churn).

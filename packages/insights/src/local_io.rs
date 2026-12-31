@@ -180,7 +180,7 @@ where
                 if !anc.starts_with(&base) || anc == base {
                     continue;
                 }
-                for rel in ["state", "packages", "plugins", "ui"] {
+                for rel in ["state", "agent", "packages", "plugins", "ui"] {
                     let direct = anc.join(rel);
                     if direct.is_dir() && !roots.contains(&direct) {
                         roots.push(direct);

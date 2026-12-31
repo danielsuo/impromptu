@@ -402,26 +402,38 @@ fn materialize_fallback_manifest_in(
     Ok(dst)
 }
 
-fn resolve_default_plugin_manifest(
+fn default_plugin_manifest_rels(name: &str) -> Vec<String> {
+    match name {
+        "agents" => vec!["agent/plugin.toml".to_string()],
+        "store" => vec!["state/store/plugin.toml".to_string()],
+        "postgres_store" => vec!["state/postgres/plugin.toml".to_string()],
+        "store_http" => vec!["state/http/plugin.toml".to_string()],
+        other => {
+            let dir_name = if other == "rbac" { "services" } else { other };
+            vec![
+                format!("packages/{dir_name}/plugin.toml"),
+                format!("plugins/{dir_name}/plugin.toml"),
+            ]
+        }
+    }
+}
+
+fn resolve_default_plugin_manifest_in(
     entry: &DefaultPluginEntry,
+    test_srcdir: Option<&Path>,
+    current_exe: Option<&Path>,
     extra_roots: &[&Path],
+    fallback_state_dir: &Path,
 ) -> Result<PathBuf, String> {
-    let dir_name = match entry.name {
-        "rbac" => "services",
-        other => other,
-    };
-    let rels = [
-        format!("packages/{dir_name}/plugin.toml"),
-        format!("plugins/{dir_name}/plugin.toml"),
-    ];
-    if let Some(srcdir) = std::env::var("TEST_SRCDIR").ok().filter(|s| !s.trim().is_empty()) {
+    let rels = default_plugin_manifest_rels(entry.name);
+    if let Some(srcdir) = test_srcdir {
         for rel in &rels {
-            if let Some(found) = find_rel_in_dir(Path::new(&srcdir), rel, 8) {
+            if let Some(found) = find_rel_in_dir(srcdir, rel, 8) {
                 return Ok(found);
             }
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = current_exe {
         for anc in exe.ancestors() {
             for rel in &rels {
                 let p = anc.join(rel);
@@ -439,7 +451,25 @@ fn resolve_default_plugin_manifest(
             }
         }
     }
-    materialize_fallback_manifest_in(&state_dir(), entry)
+    materialize_fallback_manifest_in(fallback_state_dir, entry)
+}
+
+fn resolve_default_plugin_manifest(
+    entry: &DefaultPluginEntry,
+    extra_roots: &[&Path],
+) -> Result<PathBuf, String> {
+    let srcdir = std::env::var("TEST_SRCDIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let exe = std::env::current_exe().ok();
+    resolve_default_plugin_manifest_in(
+        entry,
+        srcdir.as_deref(),
+        exe.as_deref(),
+        extra_roots,
+        &state_dir(),
+    )
 }
 
 /// Resolves or atomically materializes the manifest paths for a slice of built-in plugin entries.
@@ -685,5 +715,61 @@ mod tests {
         assert!(non_digest.is_dir());
         assert_eq!(std::fs::read_to_string(&legacy_file).unwrap(), "legacy");
         assert_eq!(std::fs::read_to_string(&legacy_skill).unwrap(), "skill");
+    }
+
+    #[test]
+    fn resolve_default_plugin_manifest_finds_relocated_agent_and_state_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let fallback = tmp.path().join("state_fallback");
+        let cases = [
+            ("agents", "agent/plugin.toml"),
+            ("store", "state/store/plugin.toml"),
+            ("postgres_store", "state/postgres/plugin.toml"),
+            ("store_http", "state/http/plugin.toml"),
+            ("rbac", "packages/services/plugin.toml"),
+            ("fs", "packages/fs/plugin.toml"),
+        ];
+        for (name, rel) in cases {
+            let path = repo.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("name = \"{name}\"\nversion = \"0.1.0\"\n")).unwrap();
+            let entry = make_entry(name, "name = \"fallback\"\nversion = \"0.1.0\"\n");
+            let got = resolve_default_plugin_manifest_in(
+                &entry,
+                None,
+                None,
+                &[repo.as_path()],
+                &fallback,
+            )
+            .unwrap();
+            assert_eq!(got, path, "expected {name} to resolve to {rel}");
+        }
+        assert!(!fallback.exists(), "on-disk manifests must not trigger fallback materialization");
+
+        // TEST_SRCDIR discovery also locates nested agent/plugin.toml.
+        let agents_entry = make_entry("agents", "name = \"agents\"\nversion = \"0.1.0\"\n");
+        let via_srcdir = resolve_default_plugin_manifest_in(
+            &agents_entry,
+            Some(tmp.path()),
+            None,
+            &[],
+            &fallback,
+        )
+        .unwrap();
+        assert_eq!(via_srcdir, repo.join("agent/plugin.toml"));
+
+        // Missing on-disk manifest still materializes into the fallback state dir.
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let via_fallback = resolve_default_plugin_manifest_in(
+            &agents_entry,
+            None,
+            None,
+            &[empty.as_path()],
+            &fallback,
+        )
+        .unwrap();
+        assert!(via_fallback.starts_with(&fallback));
     }
 }

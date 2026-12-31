@@ -230,6 +230,14 @@ pub fn build_repo_brief(
     }
 
     let mut pairs = Vec::new();
+    if path_allowed_by_brief("agent/plugin.toml", brief_cfg) {
+        if let Ok(raw) = std::fs::read_to_string(root.join("agent/plugin.toml")) {
+            let (name, desc) = parse_plugin_toml_summary(&raw);
+            if !name.is_empty() && scan_for_leaks(&desc, self_hosts).is_none() {
+                pairs.push((name, desc));
+            }
+        }
+    }
     for container in ["packages", "state"] {
         let plugins_dir = root.join(container);
         let Ok(entries) = std::fs::read_dir(&plugins_dir) else {

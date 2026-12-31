@@ -3,7 +3,7 @@
 //! [`impromptu_core::agent::journal`] contracts (`specs/multiplayer-and-durable-turns.md` §3).
 //!
 //! `packages/turn` remains 100% `impromptu_store`-free: concrete Store-backed
-//! persistence (`StoreTurnJournal`) lives in `packages/agents/src/command_loop.rs`
+//! persistence (`StoreTurnJournal`) lives in `agent/src/command_loop.rs`
 //! and plugs into `Context` via [`DurableTurnSlot`].
 
 pub use impromptu_core::agent::journal::*;

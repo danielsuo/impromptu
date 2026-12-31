@@ -64,7 +64,7 @@ impl Default for CodexAccountInfo {
 }
 
 /// Computes an irreversible 8-hex HMAC-SHA256 `key_fp8` for `OPENAI_API_KEY` matching native `imp`
-/// and `packages/agents`; raw secret bytes are never retained.
+/// and `agent`; raw secret bytes are never retained.
 pub fn derive_openai_key_fp8(host_salt: &[u8], api_key_secret: &str) -> Result<String, String> {
     compute_key_fp8(host_salt, api_key_secret)
 }

@@ -30,6 +30,7 @@ pub const ABLATION_BASELINE_ID: &str = "baseline";
 pub const ABLATION_CANDIDATE_ID: &str = "candidate";
 
 const RESERVED_TOP_LEVEL_DIRS: &[&str] = &[
+    "agent",
     "agents",
     "clients",
     "core",
@@ -727,7 +728,11 @@ fn collect_layer_roots(
         }
     };
     push_root_if_dir(map, repo_root, &join_rel("skills"), InstructionDocKind::Skill, downstream);
-    push_root_if_dir(map, repo_root, &join_rel("agents"), InstructionDocKind::Agent, downstream);
+    let agents_sub = if downstream { "agents" } else { "agent/profiles" };
+    push_root_if_dir(map, repo_root, &join_rel(agents_sub), InstructionDocKind::Agent, downstream);
+    if !downstream {
+        push_root_if_dir(map, repo_root, &join_rel("agent/skills"), InstructionDocKind::Skill, false);
+    }
     let plug_subs: &[&str] = if downstream { &["plugins"] } else { &["packages", "state"] };
     for plug_sub in plug_subs {
         let plugins_dir = repo_root.join(join_rel(plug_sub));
@@ -752,13 +757,13 @@ fn collect_layer_roots(
 
 fn infer_root_kind(path: &Path) -> InstructionDocKind {
     match path.file_name().and_then(|s| s.to_str()) {
-        Some("agents") => InstructionDocKind::Agent,
+        Some("agents" | "profiles") => InstructionDocKind::Agent,
         _ => InstructionDocKind::Skill,
     }
 }
 
 /// Discovers all existing `SKILL.md` and `AGENT.md` roots under `repo_root`:
-/// `skills/`, `clients/web/skills/`, `plugins/*/skills/`, `agents/`, `plugins/*/agents/`, optional
+/// `skills/`, `clients/web/skills/`, `packages/*/skills/`, `agent/profiles/`, `packages/*/agents/`, optional
 /// downstream layer trees (`<layer>/{skills,agents,plugins/*/skills,plugins/*/agents}`), and any
 /// explicit `extra_roots` (relative to `repo_root` or absolute).
 pub fn discover_instruction_roots(
@@ -1057,7 +1062,7 @@ fn ensure_no_stray_overlay_docs(overlay_dir: &Path, roots: &[InstructionRoot]) -
                 "overlay document `{rel}` is outside recognized instruction roots \
                  (mirror repo-relative paths such as `skills/<name>/SKILL.md`, \
                  `clients/web/skills/<name>/SKILL.md`, `packages/<package>/skills/<name>/SKILL.md`, \
-                 `agents/<name>/AGENT.md`, or `<layer>/skills/<name>/SKILL.md`)"
+                 `agent/profiles/<name>/AGENT.md`, or `<layer>/skills/<name>/SKILL.md`)"
             ));
         }
     }

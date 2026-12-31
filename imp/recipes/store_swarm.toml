@@ -96,7 +96,7 @@ Role: chat.
 """
 
 [agents.cos]
-bundle = "../../agents/cos"
+bundle = "../../agent/profiles/cos"
 trust_domain = "personal"
 description = "Standing Chief of Staff"
 

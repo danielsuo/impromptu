@@ -341,6 +341,10 @@ fn workspace_root() -> PathBuf {
 fn load_workspace_specs(root: &Path) -> Vec<PluginSpec> {
     let mut specs = Vec::new();
     let mut entries: Vec<PathBuf> = Vec::new();
+    let agent_dir = root.join("agent");
+    if agent_dir.join("plugin.toml").is_file() {
+        entries.push(agent_dir);
+    }
     for container in ["packages", "state"] {
         let dir = root.join(container);
         entries.extend(

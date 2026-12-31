@@ -251,7 +251,7 @@ kept synchronized with disk via `tools/verify/doctor.sh` (`#10f`, `#11i`).
     roster, deep-linkable Agent & human profile detail side pane
     (`swarm.agent_detail`), companion pet status pill, and interactive SVG
     plugin dependency graph.
--   `packages/agents/ui/` (thin `index.ts`, `agents_model.ts`, lazy
+-   `agent/ui/` (thin `index.ts`, `agents_model.ts`, lazy
     `agents_panel.ts`, `agents.css`) — Peer agent runtime & model picker
     (`?view=runtimes`), lazy dual-track CLI-login/device-code/logout +
     write-only Secret Vault + `credential_mode` + per-track verify drawer,

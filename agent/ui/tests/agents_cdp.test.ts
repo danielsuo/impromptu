@@ -1,4 +1,4 @@
-// Headless Chrome CDP E2E suite for `packages/agents/ui/` (`<imp-agents-view>`):
+// Headless Chrome CDP E2E suite for `agent/ui/` (`<imp-agents-view>`):
 // - Light + Dark theme parity & 0px horizontal overflow at 1440x900 and 375x812 (0 console/CSP errors)
 // - Agent Runtime & Model Picker + Setup Readiness Banner + 1-click CLI install + Write-Only Secret Vault
 // - Inline Permissions / AskUserQuestion / MCP Elicitation reply flows
@@ -13,7 +13,7 @@ import { dirname, extname, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
 const CAPTURE_DIR = process.env['IMP_AGENTS_CAPTURE_DIR'] ?? '';
 const CHROME =
@@ -59,8 +59,8 @@ function resolveAsset(urlPath: string): string | null {
   if (clean.startsWith('/agents/')) {
     const rest = clean.slice(8);
     return rest.endsWith('.css')
-      ? resolve(REPO_ROOT, 'packages/agents/ui', rest)
-      : resolve(REPO_ROOT, 'packages/agents/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
+      ? resolve(REPO_ROOT, 'agent/ui', rest)
+      : resolve(REPO_ROOT, 'agent/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
   }
   return null;
 }
@@ -339,7 +339,7 @@ describe('agents.runtimes headless Chrome CDP suite', { skip: !CHROME && !REQUIR
       created_at_ms: Date.now() - 12_000,
       request: {
         interaction_id: 'intr-perm-1',
-        title: 'Apply database migration in packages/agents',
+        title: 'Apply database migration in agent',
         payload: {
           kind: 'permission',
           tool_name: 'Bash',
@@ -471,10 +471,10 @@ describe('agents.runtimes headless Chrome CDP suite', { skip: !CHROME && !REQUIR
       workspace_ref: '/repo/impromptu',
       label: 'Before coordinator refactor',
       files: [
-        { path: 'packages/agents/src/checkpoints.rs', existed: true, sha256: 'aa11', size_bytes: 14_200, executable: false },
-        { path: 'packages/agents/src/scratch_new.rs', existed: false, size_bytes: 0, executable: false },
+        { path: 'agent/src/checkpoints.rs', existed: true, sha256: 'aa11', size_bytes: 14_200, executable: false },
+        { path: 'agent/src/scratch_new.rs', existed: false, size_bytes: 0, executable: false },
       ],
-      changes: [{ path: 'packages/agents/src/checkpoints.rs', status: 'modified', additions: 12, deletions: 4 }],
+      changes: [{ path: 'agent/src/checkpoints.rs', status: 'modified', additions: 12, deletions: 4 }],
       truncated: false,
       created_at_ms: Date.now() - 180_000,
     },
@@ -486,7 +486,7 @@ describe('agents.runtimes headless Chrome CDP suite', { skip: !CHROME && !REQUIR
       workspace_ref: '/repo/impromptu',
       label: 'Added quota wake dedupe',
       files: [
-        { path: 'packages/agents/src/quota_wake.rs', existed: true, sha256: 'bb22', size_bytes: 9_840, executable: false },
+        { path: 'agent/src/quota_wake.rs', existed: true, sha256: 'bb22', size_bytes: 9_840, executable: false },
       ],
       changes: [],
       truncated: false,
@@ -512,7 +512,7 @@ describe('agents.runtimes headless Chrome CDP suite', { skip: !CHROME && !REQUIR
       origin: 'claude',
       turn_id: 'turn-2',
       ts_ms: Date.now() - 40_000,
-      event: { kind: 'tool_call', call_id: 'c1', tool_name: 'Edit packages/agents/src/quota_wake.rs', phase: 'completed' },
+      event: { kind: 'tool_call', call_id: 'c1', tool_name: 'Edit agent/src/quota_wake.rs', phase: 'completed' },
     },
   ];
 
@@ -987,8 +987,8 @@ describe('agents.runtimes headless Chrome CDP suite', { skip: !CHROME && !REQUIR
             session_id: 'sess-01',
             checkpoint_id: cpId,
             workspace_ref: '/repo/impromptu',
-            restored_files: ['packages/agents/src/checkpoints.rs'],
-            deleted_files: ['packages/agents/src/scratch_new.rs'],
+            restored_files: ['agent/src/checkpoints.rs'],
+            deleted_files: ['agent/src/scratch_new.rs'],
             unchanged_files: [],
           },
         });
@@ -1206,7 +1206,7 @@ describe('agents.runtimes headless Chrome CDP suite', { skip: !CHROME && !REQUIR
       origin: 'claude',
       turn_id: 'turn-2',
       ts_ms: Date.now(),
-      event: { kind: 'diff_updated', files: [{ path: 'packages/agents/src/quota_wake.rs', status: 'modified', additions: 3, deletions: 1 }] },
+      event: { kind: 'diff_updated', files: [{ path: 'agent/src/quota_wake.rs', status: 'modified', additions: 3, deletions: 1 }] },
     });
     for (const client of sseClients) {
       client.write(`event: agent.event\ndata: ${ssePayload}\n\n`);

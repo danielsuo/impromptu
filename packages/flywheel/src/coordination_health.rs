@@ -5,14 +5,14 @@
 //! Runs strictly in background / explicit `flywheel_health_run` paths with zero
 //! `store.commit.before` hooks and bounded Store + workspace budgets:
 //! 1. **Coordination axiom drift**: `store.commit.before` hook ratchet (`<=` ceiling), role prompt
-//!    budget on `agents/*/AGENT.md` (`<= 800` estimated tokens at `ceil(bytes/4)`),
+//!    budget on `agent/profiles/*/AGENT.md` (`<= 800` estimated tokens at `ceil(bytes/4)`),
 //!    and duplicate or split-brain plugin/config TOML namespaces & duplicate tool ownership.
 //! 2. **Typed Graph & DAG hygiene**: untyped (`kind == ""`) and retired legacy reply / blocker /
 //!    parent Store edges via indexed `edge_list_by_kind`, plus prose-only `task-*` references in
 //!    active task `parked_reason` / `blocked_reason` lacking typed `depends_on` (or reverse
 //!    `blocks`) edges.
 //! 3. **Skill & prompt hygiene**: frontmatter validity / unique names, and
-//!    stale or contradictory coordination rules across `agents/*/AGENT.md`, `skills/*/SKILL.md`,
+//!    stale or contradictory coordination rules across `agent/profiles/*/AGENT.md`, `skills/*/SKILL.md`,
 //!    and `packages/*/skills/*/SKILL.md`.
 
 use crate::config::{HealthGateMode, HealthSuiteConfig, HealthSuiteKind};
@@ -220,7 +220,10 @@ pub fn coordination_axioms_suite_config(
         gate,
         schedule_cron: Some("0 */6 * * *".to_string()),
         trigger_paths: vec![
-            "agents/*/AGENT.md".to_string(),
+            "agent/profiles/*/AGENT.md".to_string(),
+            "agent/skills/**/SKILL.md".to_string(),
+            "agent/plugin.toml".to_string(),
+            "agent/src/**".to_string(),
             "skills/**/SKILL.md".to_string(),
             "packages/*/skills/**/SKILL.md".to_string(),
             "packages/*/plugin.toml".to_string(),
@@ -377,7 +380,7 @@ fn coordination_metric_description(id: &str) -> Option<&'static str> {
             Some("Store edges using retired legacy reply, blocker, or parent edge kinds.")
         }
         "role_prompt_max_tokens" => Some(
-            "Estimated tokens (ceil(bytes/4)) of the largest swarm role prompt in agents/*/AGENT.md (excluding cos).",
+            "Estimated tokens (ceil(bytes/4)) of the largest swarm role prompt in agent/profiles/*/AGENT.md (excluding cos).",
         ),
         "duplicate_toml_namespaces" => Some(
             "Duplicate, split-brain, or unparseable plugin TOML config namespaces, plugin names, or tool owners.",
@@ -528,8 +531,16 @@ fn scan_workspace_axioms_and_skills(
     let mut m = WorkspaceMetrics::default();
     let mut rule_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
 
-    // (a1 + a3) Scan `packages/*` and `state/*` manifests + Rust `store.commit.before` hook registrations.
-    let mut plugin_dirs = sorted_child_dirs(&root.join("packages"), MAX_PLUGIN_DIRS);
+    // (a1 + a3) Scan `agent/`, `packages/*`, and `state/*` manifests + Rust `store.commit.before` hook registrations.
+    let mut plugin_dirs = Vec::new();
+    let agent_dir = root.join("agent");
+    if agent_dir.is_dir() && (agent_dir.join("plugin.toml").is_file() || agent_dir.join("src").is_dir()) {
+        plugin_dirs.push(agent_dir);
+    }
+    let rem_pkg = MAX_PLUGIN_DIRS.saturating_sub(plugin_dirs.len());
+    if rem_pkg > 0 {
+        plugin_dirs.extend(sorted_child_dirs(&root.join("packages"), rem_pkg));
+    }
     let rem = MAX_PLUGIN_DIRS.saturating_sub(plugin_dirs.len());
     if rem > 0 {
         plugin_dirs.extend(sorted_child_dirs(&root.join("state"), rem));
@@ -645,9 +656,9 @@ fn scan_workspace_axioms_and_skills(
         }
     }
 
-    // (a2 + c) Role prompts `agents/*/AGENT.md`: size budget + frontmatter + stale-rule sweep.
+    // (a2 + c) Role prompts `agent/profiles/*/AGENT.md`: size budget + frontmatter + stale-rule sweep.
     let mut seen_role_names: BTreeMap<String, String> = BTreeMap::new();
-    for adir in sorted_child_dirs(&root.join("agents"), MAX_PROMPT_FILES) {
+    for adir in sorted_child_dirs(&root.join("agent/profiles"), MAX_PROMPT_FILES) {
         let apath = adir.join("AGENT.md");
         let Some(raw) = read_bounded_utf8(&apath) else {
             continue;

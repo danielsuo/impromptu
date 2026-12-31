@@ -52,7 +52,7 @@ additionalProperties = false
 
 [config_schema."x-sections".properties]
 repo_root = { type = "string", minLength = 1, default = ".", title = "Repository root", description = "Repository root scanned for allowlisted OSS architecture and spec files.", "x-reload" = "hot" }
-allow_globs = { type = "array", items = { type = "string", minLength = 1 }, default = ["ARCHITECTURE.md", "README.md", "specs/**/*.md", "state/README.md", "state/*/plugin.toml", "state/*/README.md", "packages/README.md", "packages/*/plugin.toml", "packages/*/README.md"], title = "Allowlist globs", description = "Tracked OSS paths included when building the public-only RepoBrief.", "x-reload" = "hot" }
+allow_globs = { type = "array", items = { type = "string", minLength = 1 }, default = ["ARCHITECTURE.md", "README.md", "specs/**/*.md", "state/README.md", "state/*/plugin.toml", "state/*/README.md", "agent/README.md", "agent/plugin.toml", "packages/README.md", "packages/*/plugin.toml", "packages/*/README.md"], title = "Allowlist globs", description = "Tracked OSS paths included when building the public-only RepoBrief.", "x-reload" = "hot" }
 deny_globs = { type = "array", items = { type = "string", minLength = 1 }, default = [".*", "**/*.secret*", "**/target/**", "**/node_modules/**"], title = "Denylist globs", description = "Paths always excluded from RepoBrief.", "x-reload" = "hot" }
 max_brief_tokens = { type = "integer", minimum = 1, default = 12000, title = "Max brief tokens", description = "Approximate token ceiling for the static prefix-cached RepoBrief.", "x-reload" = "hot" }
 max_excerpt_tokens = { type = "integer", minimum = 1, default = 4000, title = "Max excerpt tokens", description = "Approximate token ceiling for per-cluster spec excerpts.", "x-reload" = "hot" }

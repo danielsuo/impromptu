@@ -119,7 +119,7 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
         BuiltinEntry::new(
             "agents",
             "impromptu-agents",
-            Some(include_str!("../../packages/agents/plugin.toml")),
+            Some(include_str!("../../agent/plugin.toml")),
             |launch, r, w| async move {
                 #[cfg(feature = "pkg-store")]
                 {
@@ -666,7 +666,7 @@ const SWARM_MANIFEST_ONLY_ASSETS: EmbeddedUiAssetList = &[
 /// Manifest-only placeholder for `agents` (full UI pack lives in `impromptu_ui_assets`).
 #[cfg(feature = "pkg-agents")]
 const AGENTS_MANIFEST_ONLY_ASSETS: EmbeddedUiAssetList = &[
-    ("plugin.toml", include_bytes!("../../packages/agents/plugin.toml")),
+    ("plugin.toml", include_bytes!("../../agent/plugin.toml")),
 ];
 
 /// Returns compile-time embedded UI asset entries `(plugin_name, &[(rel_path, bytes)])` for OSS
@@ -2861,7 +2861,7 @@ pub fn build_default_builtin_after_commit_registry_with_config(
     Ok(after)
 }
 
-/// Feature-gated facade exposing the external-agent MCP server from `packages/agents`
+/// Feature-gated facade exposing the external-agent MCP server from `agent`
 /// solely through `imp/src/builtins.rs` for `imp agent mcp`.
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
 pub(crate) mod agent_mcp {

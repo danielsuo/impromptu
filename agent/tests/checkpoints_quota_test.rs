@@ -1458,7 +1458,7 @@ async fn mixed_native_and_peer_agents_config_skips_native_and_fails_closed_on_in
 enabled = true
 
 [agents.lead]
-bundle = "agents/lead"
+bundle = "agent/profiles/lead"
 layers = ["base"]
 trust_domain = "repo-dev"
 description = "Standing lead"
@@ -1467,7 +1467,7 @@ model = "default-model"
 
 [agents.explicit-imp]
 runtime = "imp"
-bundle = "agents/worker"
+bundle = "agent/profiles/worker"
 [agents.explicit-imp.config]
 model = "worker-model"
 

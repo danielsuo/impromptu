@@ -4864,11 +4864,10 @@ pub(crate) fn is_fast_path_shared_boundary_path(raw: &str, scope_repos: &[String
     }
     const BOUNDARY_PREFIXES: &[&str] = &[
         ".cargo",
-        "agents",
+        "agent",
         "clients/web",
         "core",
         "imp",
-        "packages/agents",
         "packages/models",
         "packages/services",
         "packages/turn",
@@ -4925,7 +4924,9 @@ fn match_fast_path_plugin_root<'a>(
         }
     }
 
-    best.map(|(_, bucket, after_plugin)| (bucket, after_plugin))
+    best.map(|(_, bucket, after_plugin)| (bucket, after_plugin)).or_else(|| {
+        rel.strip_prefix("agent/").map(|after| ("agent", after))
+    })
 }
 
 fn fast_path_crate_bucket<'a>(rel: &'a str, plugin_roots: &[String]) -> &'a str {

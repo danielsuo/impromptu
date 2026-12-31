@@ -639,7 +639,7 @@ describe('M1.4 3-state view lifecycle & < 64 KiB snapshot clamping (packages/wor
     }
     for (const rel of [
       'packages/flywheel/ui/index.ts',
-      'packages/agents/ui/agents_panel.ts',
+      'agent/ui/agents_panel.ts',
       'packages/swarm/ui/activity_preview.ts',
       'packages/swarm/ui/agents.ts',
       'packages/models/ui/index.ts',

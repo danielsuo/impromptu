@@ -20,7 +20,8 @@ proactive pulse loops, and project-management boundaries (`state/store/`,
 
 All coordination across
 `state/store`, `packages/{tasks,swarm,flywheel,feedback,services}`,
-`agents/*/AGENT.md`, and skills obeys five structural axioms (`0 LOC` in `core/`
+`agent/profiles/*/AGENT.md`, and skills obeys five structural axioms (`0 LOC` in
+`core/`
 and `imp/`, keeping `state/store` 100% domain-free; see
 [`store.md`](store.md)
 and [`tasks.md`](tasks.md)):
@@ -67,9 +68,11 @@ and [`tasks.md`](tasks.md)):
     Rust types and gates; thresholds, caps, and mode switches live in one
     canonical TOML section per plugin (`[plugins.tasks]` for tasks, never split
     into `[swarm.tasks]` or duplicated across `[x]` and `[plugins.x]`); always-on
-    role intent lives in versioned `agents/<role>/AGENT.md` (`<= 60` lines and
+    role intent lives in versioned `agent/profiles/<role>/AGENT.md` (`<= 60`
+    lines and
     `<= 800` estimated tokens at `ceil(bytes / 4)`, targeting `<= 40` lines /
-    `<= 550` tokens; non-swarm `agents/cos/AGENT.md` capped at `<= 120` lines /
+    `<= 550` tokens; non-swarm `agent/profiles/cos/AGENT.md` capped at `<= 120`
+    lines /
     `<= 1500` tokens), with detailed procedures loaded progressively from
     `SKILL.md` (`<= 300` lines each).
 
@@ -97,7 +100,8 @@ and [`tasks.md`](tasks.md)):
 -   **Permanent shift-left ratchets:** `tools/verify/doctor.sh` fails fast on
     unapproved `store.commit.before` hook additions (monotonic `<=` ratchet),
     new untyped `""` or retired `reply_to` edge writes across `packages/` and
-    `clients/web/`, and `agents/*/AGENT.md` budget breaches. In `packages/flywheel`,
+    `clients/web/`, and `agent/profiles/*/AGENT.md` budget breaches. In
+    `packages/flywheel`,
     `builtin:coordination_axioms` (`src/coordination_health.rs`) runs bounded,
     background-only, zero-before-hook sweeps over axiom drift, untyped/legacy
     Store edges, prose-only `task-*` blockers, and `AGENT.md`/`SKILL.md`

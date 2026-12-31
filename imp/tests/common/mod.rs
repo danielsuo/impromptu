@@ -112,6 +112,7 @@ pub fn find_imp_binary() -> PathBuf {
 
 pub fn find_plugin_manifest(name: &str) -> PathBuf {
     let rel = match name {
+        "agents" => PathBuf::from("agent/plugin.toml"),
         "store" => PathBuf::from("state/store/plugin.toml"),
         "store_http" => PathBuf::from("state/http/plugin.toml"),
         "postgres_store" => PathBuf::from("state/postgres/plugin.toml"),

@@ -82,6 +82,7 @@ function computeDistDigest(repoRoot) {
       collectDistFiles(join(coreDir, name, 'dist'), files);
     }
   }
+  collectDistFiles(join(repoRoot, 'agent', 'ui', 'dist'), files);
   const pluginsDir = join(repoRoot, 'packages');
   if (existsSync(pluginsDir) && lstatSync(pluginsDir).isDirectory()) {
     for (const name of readdirSync(pluginsDir).sort()) {

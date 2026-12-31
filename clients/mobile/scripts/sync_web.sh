@@ -205,11 +205,17 @@ try:
         write_staged(stage_dir, f"assets/{manifest_hash}/{logical}", data, file_records)
 
     # 2. Stage built-in packages/*/ui/dist/ bundles with deterministic per-plugin sha16.
+    plugin_cands: list[tuple[str, Path]] = []
+    agent_dir = root / "agent"
+    if agent_dir.is_dir() and not agent_dir.is_symlink():
+        plugin_cands.append(("agents", agent_dir))
     plugins_dir = root / "packages"
-    plugins_index: dict[str, dict[str, object]] = {}
     if plugins_dir.is_dir():
-        for pdir in sorted(plugins_dir.iterdir(), key=lambda p: p.name):
-            if not pdir.is_dir() or pdir.is_symlink() or not re.fullmatch(r"[a-z0-9_-]+", pdir.name):
+        plugin_cands.extend((p.name, p) for p in plugins_dir.iterdir())
+    plugins_index: dict[str, dict[str, object]] = {}
+    if plugin_cands:
+        for pname, pdir in sorted(plugin_cands, key=lambda item: item[0]):
+            if not pdir.is_dir() or pdir.is_symlink() or not re.fullmatch(r"[a-z0-9_-]+", pname):
                 continue
             pdist = pdir / "ui" / "dist"
             if not pdist.is_dir():
@@ -233,8 +239,8 @@ try:
                 payloads.append((prel, pdata))
             psha16 = h.hexdigest()[:16]
             for prel, pdata in payloads:
-                write_staged(stage_dir, f"plugin-assets/{pdir.name}/{psha16}/{prel}", pdata, file_records)
-            plugins_index[pdir.name] = {
+                write_staged(stage_dir, f"plugin-assets/{pname}/{psha16}/{prel}", pdata, file_records)
+            plugins_index[pname] = {
                 "files": [prel for prel, _ in payloads],
                 "sha16": psha16,
             }

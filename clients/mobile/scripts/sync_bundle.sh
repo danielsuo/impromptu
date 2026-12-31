@@ -322,10 +322,16 @@ for logical in sorted(assets_meta.keys()):
 
 # Canonical built-in packages/*/ui/dist/* bundles (+ plugin.toml when present).
 plugins: dict[str, dict[str, object]] = {}
+plugin_cands: list[tuple[str, Path]] = []
+agent_root = root / "agent"
+if agent_root.is_dir() and not agent_root.is_symlink():
+    plugin_cands.append(("agents", agent_root))
 plugins_root = root / "packages"
 if plugins_root.is_dir():
-    for pdir in sorted(plugins_root.iterdir(), key=lambda p: p.name):
-        if not pdir.is_dir() or pdir.is_symlink() or not PLUGIN_RE.fullmatch(pdir.name):
+    plugin_cands.extend((p.name, p) for p in plugins_root.iterdir())
+if plugin_cands:
+    for pname, pdir in sorted(plugin_cands, key=lambda item: item[0]):
+        if not pdir.is_dir() or pdir.is_symlink() or not PLUGIN_RE.fullmatch(pname):
             continue
         pui = pdir / "ui"
         pdist = pui / "dist"
@@ -378,11 +384,11 @@ if plugins_root.is_dir():
         if not payloads:
             continue
         for prel, pdata in payloads:
-            add_file(f"plugins/{pdir.name}/ui/{prel}", pdata)
+            add_file(f"plugins/{pname}/ui/{prel}", pdata)
         ptoml = pdir / "plugin.toml"
         if ptoml.is_file() and not ptoml.is_symlink():
-            add_file(f"plugins/{pdir.name}/plugin.toml", ptoml.read_bytes())
-        plugins[pdir.name] = {
+            add_file(f"plugins/{pname}/plugin.toml", ptoml.read_bytes())
+        plugins[pname] = {
             "files": len(payloads),
             "hash": h.hexdigest()[:16],
         }

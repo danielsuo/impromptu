@@ -2866,7 +2866,7 @@ fn classify_promote_failure_attributes_coordination_axiom_doctor_gates() {
     for gate in [
         "[commit-before-ratchet] plugins/x/src/lib.rs:1: unapproved hook",
         "[typed-edge-writes] plugins/x/src/lib.rs:2: untyped PutEdge",
-        "[role-prompt-budget] agents/lead/AGENT.md: 61 lines exceeds budget",
+        "[role-prompt-budget] agent/profiles/lead/AGENT.md: 61 lines exceeds budget",
         "[stock-prompt-ban] adapter/swarm/src/start_swarm.rs:1: inline STOCK_PROMPT_MARKERS is banned",
     ] {
         let cls = classify_promote_failure(&format!("promotion verify failed:\n{gate}"));
@@ -4959,8 +4959,8 @@ async fn shift_left_triage_context_enriches_legacy_bindings_and_preserves_cas_an
         ),
         (
             "task-496",
-            "Audit and verify `packages/agents` and `packages/acp` runtimes",
-            json!(["packages/agents/**", "packages/acp/**", "clients/web/src/agents_rpc.rs"]),
+            "Audit and verify `agent` and `packages/acp` runtimes",
+            json!(["agent/**", "packages/acp/**", "clients/web/src/agents_rpc.rs"]),
         ),
         (
             "task-480",

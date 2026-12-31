@@ -63,14 +63,14 @@ fn locate_repo_root() -> Option<PathBuf> {
     if let Ok(m) = std::env::var("CARGO_MANIFEST_DIR") {
         if let Some(parent) = Path::new(&m).parent().and_then(Path::parent) {
             if parent.join("skills/review/SKILL.md").is_file()
-                && parent.join("agents/cos/AGENT.md").is_file()
+                && parent.join("agent/profiles/cos/AGENT.md").is_file()
             {
                 return Some(parent.to_path_buf());
             }
         }
     }
     fn walk(dir: &Path, depth: usize) -> Option<PathBuf> {
-        if dir.join("skills/review/SKILL.md").is_file() && dir.join("agents/cos/AGENT.md").is_file()
+        if dir.join("skills/review/SKILL.md").is_file() && dir.join("agent/profiles/cos/AGENT.md").is_file()
         {
             return Some(dir.to_path_buf());
         }
@@ -189,7 +189,7 @@ fn frontmatter_and_budget_checks_cover_all_roots_and_malformed_cases() {
     write(&repo.join("clients/web/skills/beta/SKILL.md"), &skill_doc("beta", "Beta skill.", "ok"));
     write(&repo.join("packages/p1/skills/gamma/SKILL.md"), &skill_doc("gamma", "Gamma.", "ok"));
     write(&repo.join("packages/tasks/skills/tasks/SKILL.md"), &skill_doc("tasks", "Tasks.", "ok"));
-    write(&repo.join("agents/helper/AGENT.md"), &skill_doc("helper", "Helper agent.", "ok"));
+    write(&repo.join("agent/profiles/helper/AGENT.md"), &skill_doc("helper", "Helper agent.", "ok"));
     write(&repo.join("vendor/skills/delta/SKILL.md"), &skill_doc("delta", "Downstream.", "ok"));
     write(&repo.join("vendor/agents/ops/AGENT.md"), &skill_doc("ops", "Downstream agent.", "ok"));
     write(
@@ -202,7 +202,7 @@ fn frontmatter_and_budget_checks_cover_all_roots_and_malformed_cases() {
     assert_eq!(
         rels,
         vec![
-            "agents",
+            "agent/profiles",
             "clients/web/skills",
             "packages/p1/skills",
             "packages/tasks/skills",
@@ -226,7 +226,7 @@ fn frontmatter_and_budget_checks_cover_all_roots_and_malformed_cases() {
         &skill_doc("many-lines", "Many.", &many_lines_body),
     );
     write(
-        &repo.join("agents/warn-agent/AGENT.md"),
+        &repo.join("agent/profiles/warn-agent/AGENT.md"),
         &skill_doc("warn-agent", "Warn.", &warn_agent_body),
     );
     write(&repo.join("skills/broken/SKILL.md"), "# missing frontmatter\n");
@@ -252,7 +252,7 @@ fn frontmatter_and_budget_checks_cover_all_roots_and_malformed_cases() {
         rep.findings
     );
     assert!(rep.findings.iter().any(|f| {
-        f.rel_path == "agents/warn-agent/AGENT.md"
+        f.rel_path == "agent/profiles/warn-agent/AGENT.md"
             && f.severity == BudgetSeverity::Warning
             && f.kind == BudgetFindingKind::BytesExceeded
     }));
@@ -270,7 +270,7 @@ async fn run_skill_ablation_stages_overlays_across_roots_and_gates_regressions()
     write(&repo.join("skills/alpha/SKILL.md"), &skill_doc("alpha", "Alpha.", "MODE=base"));
     write(&repo.join("clients/web/skills/ui-a/SKILL.md"), &skill_doc("ui-a", "UI A.", "keep"));
     write(&repo.join("packages/p/skills/ps/SKILL.md"), &skill_doc("ps", "PS.", "keep"));
-    write(&repo.join("agents/cos/AGENT.md"), &skill_doc("cos", "Cos.", "AGENT=base"));
+    write(&repo.join("agent/profiles/cos/AGENT.md"), &skill_doc("cos", "Cos.", "AGENT=base"));
     write(&repo.join("downstream/skills/ds/SKILL.md"), &skill_doc("ds", "DS.", "DS=base"));
     write(&repo.join("downstream/agents/da/AGENT.md"), &skill_doc("da", "DA.", "DA=base"));
 
@@ -384,7 +384,7 @@ fi
 
 #[test] // allow_core_test
 fn checked_in_repo_instruction_docs_satisfy_budgets() {
-    let repo = locate_repo_root().expect("locate repo root with skills/ and agents/");
+    let repo = locate_repo_root().expect("locate repo root with skills/ and agent/profiles/");
     let rep = check_instruction_budgets(&repo, &[], true, &InstructionBudgets::default()).unwrap();
     assert!(
         rep.passed,
@@ -393,5 +393,5 @@ fn checked_in_repo_instruction_docs_satisfy_budgets() {
     );
     assert!(rep.docs.iter().any(|d| d.rel_path == "skills/review/SKILL.md"));
     assert!(rep.docs.iter().any(|d| d.rel_path == "packages/flywheel/skills/flywheel/SKILL.md"));
-    assert!(rep.docs.iter().any(|d| d.rel_path == "agents/cos/AGENT.md"));
+    assert!(rep.docs.iter().any(|d| d.rel_path == "agent/profiles/cos/AGENT.md"));
 }

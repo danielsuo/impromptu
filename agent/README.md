@@ -1,9 +1,12 @@
-# `packages/agents` (`impromptu_agents` / `impromptu-agents`)
+# `agent/` (`impromptu_agents` / `impromptu-agents`)
 
 Thin, `reqwest`-free L1 peer-agent runtime coordinator and pure-data
 `[contracts] agent_runtime = 1` wire module (`impromptu_agents::wire`),
 depending strictly on `impromptu_core` (`impromptu_store` is a dev-dependency
-only; `default = []`, zero `rusqlite`).
+only; `default = []`, zero `rusqlite`). Consolidated under top-level `agent/`
+to match `imp agent` 1-to-1 while keeping the Rust crate name
+`impromptu_agents`, binary `impromptu-agents`, and `plugin.toml` logical name
+`"agents"` unchanged.
 
 - `src/wire.rs` (`pub mod wire`): Runtime-agnostic `AgentRuntimeDescriptor`,
   `AgentCapabilities`, `AgentSessionSpec`, `AgentEvent`, `InteractionDecision`,
@@ -22,6 +25,20 @@ only; `default = []`, zero `rusqlite`).
   (shared API-key HMAC `key_fp8` merge vs isolated subscription buckets, strict
   `LiveTurn > HarnessTranscript > ProviderSyncApi` dedup, and single-ingest
   `origin = "agent:<runtime>"` guard).
+- `src/mcp_bridge.rs`, `src/mcp_tools.rs`, & `src/mcp_tools_lead.rs`: Loopback
+  attenuated MCP bridge and per-session bearer-authenticated tool surface for
+  supervised peer-agent runtimes.
+- `src/mcp_external/` (`mod.rs`, `auth.rs`, `tools.rs`): External-agent MCP
+  server (`imp agent mcp`) over Streamable HTTP MCP (`/mcp`) and bounded NDJSON
+  stdio MCP, letting external assistants connect as `agent:<name>` peer actors
+  with constant-time SHA-256 bearer-token auth and strict `Origin` checks.
+- `ui/` (`index.ts`, `agents_model.ts`, `agents_panel.ts`, `agents.css`,
+  `dist/`, `tests/`): Agent Runtimes Workbench panel (`agents.runtimes`,
+  `?view=runtimes`) for session launch, setup/Secret Vault, inline approvals,
+  file checkpoints/revert, and unified quota pills.
+- `profiles/{lead,worker,reviewer,pm,cos}/AGENT.md`: Built-in versioned agent
+  role and persona profile bundles (swarm roles `lead`, `worker`, `reviewer`,
+  `pm`, plus opt-in standing Chief of Staff `cos`).
 
 ## Mixed AGY + Claude Code Local Quickstart
 

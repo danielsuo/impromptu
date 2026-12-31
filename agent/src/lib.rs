@@ -1,4 +1,4 @@
-//! Thin, `reqwest`-free L1 peer-agent runtime coordinator (`packages/agents/`, `impromptu_agents`)
+//! Thin, `reqwest`-free L1 peer-agent runtime coordinator (`agent/`, `impromptu_agents`)
 //! and pure-data `[contracts] agent_runtime = 1` wire module ([`wire`]).
 
 #![forbid(unsafe_code)]

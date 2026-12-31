@@ -1393,7 +1393,12 @@ fn class_delete_safety_gates_builtin_offline_agent_confirm_slug_and_multiuser_pi
     for name in ["views", "swarm", "tasks", "flywheel", "models", "workbench", "agents", "diff"] {
         let dst = builtin_root.join(name);
         std::fs::create_dir_all(dst.join("ui/dist")).unwrap();
-        let raw = std::fs::read_to_string(src_plugins.join(name).join("plugin.toml"))
+        let src_manifest = if name == "agents" {
+            src_plugins.parent().unwrap().join("agent/plugin.toml")
+        } else {
+            src_plugins.join(name).join("plugin.toml")
+        };
+        let raw = std::fs::read_to_string(src_manifest)
             .unwrap_or_else(|e| panic!("read {name}/plugin.toml: {e}"));
         std::fs::write(dst.join("plugin.toml"), raw).unwrap();
         std::fs::write(dst.join("ui/dist/index.js"), "export {};\n").unwrap();
@@ -3317,7 +3322,12 @@ fn prebuilt_view_discovery_self_views_confinement_taint_fork_instantiate_and_tie
     ] {
         let dst = builtin_root.join(name);
         std::fs::create_dir_all(dst.join("ui/dist")).unwrap();
-        std::fs::copy(src_plugins.join(name).join("plugin.toml"), dst.join("plugin.toml")).unwrap();
+        let src_manifest = if name == "agents" {
+            src_plugins.parent().unwrap().join("agent/plugin.toml")
+        } else {
+            src_plugins.join(name).join("plugin.toml")
+        };
+        std::fs::copy(src_manifest, dst.join("plugin.toml")).unwrap();
         std::fs::write(dst.join("ui/dist/index.js"), "export {};\n").unwrap();
     }
     std::fs::copy(

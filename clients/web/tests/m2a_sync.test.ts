@@ -5242,6 +5242,7 @@ describe('Offline M2.1: causal outbox, non-stealing leader lock, probeOp & loopb
     };
     // `workbench` is the host shell managing internal `SyncStatus`; `flywheel` is scoped separately (`task-6765`)
     // and receives the redacted `PluginSyncStatus` (`lastSeq: undefined`) at runtime via `pluginUiState`/`guardState`.
+    try { walk(join(repoRoot, 'agent', 'ui')); } catch { /* plugin has no ui/ */ }
     for (const ent of readdirSync(pluginsDir, { withFileTypes: true })) {
       if (!ent.isDirectory() || ent.name === 'workbench' || ent.name === 'flywheel') continue;
       const uiDir = join(pluginsDir, ent.name, 'ui');
