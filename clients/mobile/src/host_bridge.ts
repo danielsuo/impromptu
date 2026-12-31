@@ -2,10 +2,8 @@
 // (specs/mobile-native.md). Shared 1:1 with native iOS Zone A host.
 
 import {
-  ANDROID_ZONE_A_ORIGIN,
   type ImpNativeIntakeBridge,
   detectNativeIntakeBridge,
-  isAndroidZoneAOrigin,
 } from '@imp/components/native_intake';
 import type { HostConstraintHint, PrefetchScheduler } from '@imp/core/prefetch';
 import {
@@ -281,8 +279,9 @@ export interface StorageLike {
   key?(index: number): string | null;
 }
 
-export { ANDROID_ZONE_A_ORIGIN, type ImpNativeIntakeBridge, detectNativeIntakeBridge, isAndroidZoneAOrigin };
-export type ZoneAHostPlatform = 'ios' | 'android' | 'web';
+export { type ImpNativeIntakeBridge, detectNativeIntakeBridge };
+/** Active Zone A host platform (`ios` inside native WKWebView, else `web`). */
+export type ZoneAHostPlatform = 'ios' | 'web';
 
 export interface ZoneAHostBridge {
   readonly version: 1;
@@ -1063,7 +1062,7 @@ export function purgeScopedSpaceKeys(
  */
 export function createUnavailableZoneABridge(opts: UnavailableZoneABridgeOptions = {}): ZoneAHostBridge {
   const target = opts.eventTarget === undefined ? defaultEventTarget() : opts.eventTarget;
-  const platform: ZoneAHostPlatform = opts.platform ?? detectFallbackHostPlatform();
+  const platform: ZoneAHostPlatform = opts.platform ?? 'web';
   const nativeIntake = opts.nativeIntake === undefined ? detectNativeIntakeBridge() : opts.nativeIntake;
 
   async function dispatch<K extends ZoneAOp>(envelope: ZoneARequestEnvelope<K>): Promise<unknown> {
@@ -1275,9 +1274,9 @@ export interface ZoneAKeyboardInsetTracker {
 
 /**
  * Tracks native iOS keyboard insets against layout-viewport shrink so `interactive-widget=resizes-content`
- * never double-shrinks `<imp-shell>` or `<imp-dialog>`. Uses `data-imp-host-kb` / `data-imp-host-height`
- * when stamped by `RootViewController`, and falls back to baseline layout height for older native hosts
- * receiving a Zone A OTA bundle.
+ * never double-shrinks `<imp-shell>` or `<imp-dialog>`. No-op on v0.0.2672+ hosts; retained for
+ * pre-v0.0.2672 TestFlight builds receiving Zone A via OTA (using `data-imp-host-kb` /
+ * `data-imp-host-height` when stamped, else baseline layout height).
  */
 export function createZoneAKeyboardInsetTracker(): ZoneAKeyboardInsetTracker {
   let baseW = 0;
@@ -1364,30 +1363,19 @@ export function detectWebKitZoneAHandler(): WebKitMessageHandlerLike | null {
   return handler && typeof handler.postMessage === 'function' ? handler : null;
 }
 
-/** Detects `'android'` when Zone A runs on `https://appassets.androidplatform.net`, else `'web'`. */
-function detectFallbackHostPlatform(
-  win: { readonly location?: { readonly origin?: string } } | null | undefined =
-    typeof globalThis.window !== 'undefined' ? globalThis.window : null,
-): 'android' | 'web' {
-  return isAndroidZoneAOrigin(win?.location?.origin) ? 'android' : 'web';
-}
-
-/** Detects the active Zone A host platform (`ios`, `android`, or `web`). */
+/** Detects the active Zone A host platform (`ios` or `web`). */
 export function detectZoneAHostPlatform(
   win: {
-    readonly location?: { readonly origin?: string };
     readonly webkit?: { readonly messageHandlers?: { readonly impZoneA?: WebKitMessageHandlerLike } };
   } | null | undefined =
     typeof globalThis.window !== 'undefined'
       ? (globalThis.window as unknown as {
-          readonly location?: { readonly origin?: string };
           readonly webkit?: { readonly messageHandlers?: { readonly impZoneA?: WebKitMessageHandlerLike } };
         })
       : null,
 ): ZoneAHostPlatform {
   const handler = win?.webkit?.messageHandlers?.impZoneA;
-  if (handler && typeof handler.postMessage === 'function') return 'ios';
-  return detectFallbackHostPlatform(win);
+  return handler && typeof handler.postMessage === 'function' ? 'ios' : 'web';
 }
 
 /** Create the active frozen `ZoneAHostBridge` (native WebKit when present, else fail-closed unavailable). */

@@ -4978,11 +4978,7 @@ mod tailscale_ambient_csrf_and_cors {
     };
     use std::collections::{BTreeMap, BTreeSet};
 
-    const ALLOWED_ORIGINS: [&str; 3] = [
-        "https://app.example.com",
-        "capacitor://localhost",
-        "https://appassets.androidplatform.net",
-    ];
+    const ALLOWED_ORIGINS: [&str; 2] = ["https://app.example.com", "capacitor://localhost"];
     const TEST_RELAY_URL: &str = "https://relay.example.com/push";
     const TS_HOST: &str = "imp.tail.ts.net";
     const TS_ORIGIN: &str = "https://imp.tail.ts.net";
@@ -5566,6 +5562,15 @@ mod tailscale_ambient_csrf_and_cors {
                 assert_eq!(cors_post.status, 200, "ts {label} {origin}: {}", cors_post.body);
                 assert_bearer_cors(&cors_post, origin, &format!("ts {label} {origin}"));
             }
+            let retired_android = send_raw_unix_http(
+                &serve_sock,
+                &format!(
+                    "POST /api/v1/read HTTP/1.1\r\nHost: {TS_HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.64.9.1\r\nAuthorization: Bearer {tok}\r\nOrigin: https://appassets.androidplatform.net\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{read_body}",
+                    read_body.len()
+                ),
+            )
+            .await;
+            assert_no_cors(&retired_android, &format!("ts {label} retired android origin"));
         }
 
         // Tailscale identity_auth = false keeps 401 with ACAO for allowed origins.

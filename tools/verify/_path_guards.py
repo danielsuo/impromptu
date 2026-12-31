@@ -5120,3 +5120,599 @@ def scan_rust_prod_allows_trees(
           continue
         findings.extend(scan_rust_prod_allows(rel, text))
   return findings
+
+
+# ---------------------------------------------------------------------------
+# PWA-first branch-free layout lock & Swift <-> TS <-> Rust ImpHost parity
+# ---------------------------------------------------------------------------
+
+PLATFORM_PARITY_CAT = "platform-contract-parity"
+
+_PLATFORM_BINARY_EXTS = frozenset({
+    ".avif",
+    ".db",
+    ".gif",
+    ".gz",
+    ".ico",
+    ".jpeg",
+    ".jpg",
+    ".otf",
+    ".png",
+    ".sqlite",
+    ".ttf",
+    ".wasm",
+    ".webp",
+    ".woff",
+    ".woff2",
+    ".zip",
+})
+_PKG_SAFE_AREA_EXTS = frozenset({".css", ".ts", ".js"})
+_DATA_IMP_HOST_RE = re.compile(r"data-imp-host", re.IGNORECASE)
+_DATASET_IMP_HOST_RE = re.compile(
+    r"(?<![A-Za-z0-9_])dataset"
+    r"(?:\s*(?:\?\.|\.)\s*impHost|\s*(?:\?\.)?\s*\[\s*['\"`]impHost)"
+)
+_RAW_SAFE_AREA_RE = re.compile(r"(?<![-\w])env\(\s*safe-area-inset-", re.I)
+
+_IMP_HOST_CONSTANTS_REL = (
+    "clients/mobile/ios/Sources/ImpromptuIOSCore/Constants.swift"
+)
+_IMP_HOST_BRIDGE_REL = (
+    "clients/mobile/ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift"
+)
+_IMP_HOST_PLATFORM_REL = "clients/web/core/host/platform.ts"
+_IMP_HOST_REGISTRY_REL = "clients/mobile/src/registry.ts"
+_IMP_HOST_PUSH_REL = "packages/workbench/ui/push_client.ts"
+_IMP_HOST_AUTH_REL = "state/http/src/auth.rs"
+IMP_HOST_CONTRACT_FILES = (
+    _IMP_HOST_CONSTANTS_REL,
+    _IMP_HOST_BRIDGE_REL,
+    _IMP_HOST_PLATFORM_REL,
+    _IMP_HOST_REGISTRY_REL,
+    _IMP_HOST_PUSH_REL,
+    _IMP_HOST_AUTH_REL,
+)
+
+# Legacy umbrella alias accepted by both BridgeEnvelope.swift and platform.ts
+# without being advertised in Constants.swift impHostCapabilities.
+_IMP_HOST_LEGACY_COMPAT_CAPS = frozenset({"background.v1"})
+# Capabilities wired exclusively inside the native-injected BridgeEnvelope.swift
+# bootstrap script rather than exposed on PlatformAdapter.
+_IMP_HOST_BOOTSTRAP_ONLY_CAPS = frozenset({"live_activity.v1"})
+_REQUIRED_AUTH_COOKIE_KEYS = frozenset({
+    "imp_ui_session",
+    "imp_ui_device",
+    "__Host-imp_ui_session",
+    "__Host-imp_ui_device",
+})
+_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
+_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
+_QUOTED_STR_RE = re.compile(r"""['"]([^'"]+)['"]""")
+
+
+def _strip_block_comments(body: str) -> str:
+  return _LINE_COMMENT_RE.sub("", _BLOCK_COMMENT_RE.sub("", body))
+
+
+def _drop_comment_only_lines(text: str) -> str:
+  return "\n".join(
+      "" if ln.lstrip().startswith(("//", "*", "/*")) else ln
+      for ln in text.splitlines()
+  )
+
+
+def _extract_literal_list(
+    text: str,
+    pattern: str,
+    rel: str,
+    label: str,
+    findings: list[tuple[str, str, str]],
+) -> set[str] | None:
+  """Extracts a non-empty deduplicated set of quoted literals from a block."""
+  m = re.search(pattern, text, re.S)
+  if m is None:
+    findings.append(
+        (PLATFORM_PARITY_CAT, rel, f"unable to parse `{label}` (fail-closed)")
+    )
+    return None
+  items = _QUOTED_STR_RE.findall(_strip_block_comments(m.group(1)))
+  if not items:
+    findings.append(
+        (PLATFORM_PARITY_CAT, rel, f"`{label}` is empty (fail-closed)")
+    )
+    return None
+  seen: set[str] = set()
+  dups: list[str] = []
+  for item in items:
+    if item in seen:
+      dups.append(item)
+    seen.add(item)
+  if dups:
+    findings.append((
+        PLATFORM_PARITY_CAT,
+        rel,
+        f"`{label}` contains duplicate entries: {sorted(set(dups))}",
+    ))
+  return seen
+
+
+def _check_set_equal(
+    actual: set[str],
+    expected: set[str],
+    rel: str,
+    actual_label: str,
+    expected_label: str,
+    findings: list[tuple[str, str, str]],
+) -> None:
+  """Appends a parity finding when ``actual`` and ``expected`` differ."""
+  if actual == expected:
+    return
+  missing = sorted(expected - actual)
+  extra = sorted(actual - expected)
+  parts: list[str] = []
+  if missing:
+    parts.append(f"missing={missing}")
+  if extra:
+    parts.append(f"extra={extra}")
+  findings.append((
+      PLATFORM_PARITY_CAT,
+      rel,
+      f"`{actual_label}` drifted from `{expected_label}` ({', '.join(parts)})",
+  ))
+
+
+def scan_pwa_layout_locks(
+    root: pathlib.Path,
+) -> tuple[list[tuple[str, str, str]], int]:
+  """Enforces zero host layout forks and zero raw package safe-area insets.
+
+  Scans non-test files (including ``dist/``) under ``clients/web/**`` and
+  ``packages/*/ui/**`` for ``data-imp-host`` and ``dataset.impHost`` (dot,
+  optional-chain, or bracket form), and bans raw ``env(safe-area-inset-*)`` in
+  non-test ``packages/*/ui/**/*.{css,ts,js}``.
+
+  Args:
+    root: Repository root directory to scan.
+
+  Returns:
+    A tuple of ``(findings, scanned_file_count)``.
+  """
+  findings: list[tuple[str, str, str]] = []
+  scanned = 0
+  tops: list[tuple[pathlib.Path, bool]] = [(root / "clients" / "web", False)]
+  pkg_root = root / "packages"
+  if pkg_root.is_dir():
+    for pkg_ui in sorted(pkg_root.glob("*/ui")):
+      tops.append((pkg_ui, True))
+
+  for top, is_pkg_ui in tops:
+    if not top.is_dir():
+      continue
+    for dirpath, dirnames, filenames in os.walk(top):
+      dirnames[:] = sorted(
+          d for d in dirnames if d not in SKIP_DIRS and d != "tests"
+      )
+      dp = pathlib.Path(dirpath)
+      for fn in sorted(filenames):
+        if ".test." in fn:
+          continue
+        fp = dp / fn
+        suffix = fp.suffix.lower()
+        if suffix in _PLATFORM_BINARY_EXTS:
+          continue
+        if fp.is_symlink() or not fp.is_file():
+          continue
+        try:
+          text = fp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+          continue
+        scanned += 1
+        low = text.lower()
+        rel: str | None = None
+        if "data-imp-host" in low:
+          rel = fp.relative_to(root).as_posix()
+          for mh in _DATA_IMP_HOST_RE.finditer(text):
+            ln = text.count("\n", 0, mh.start()) + 1
+            findings.append((
+                PLATFORM_PARITY_CAT,
+                f"{rel}:{ln}",
+                (
+                    "forbidden `data-imp-host` host-layout fork (max = 0;"
+                    " render the canonical PWA layout)"
+                ),
+            ))
+        if "impHost" in text:
+          for md in _DATASET_IMP_HOST_RE.finditer(text):
+            if rel is None:
+              rel = fp.relative_to(root).as_posix()
+            ln = text.count("\n", 0, md.start()) + 1
+            findings.append((
+                PLATFORM_PARITY_CAT,
+                f"{rel}:{ln}",
+                (
+                    "forbidden `dataset.impHost` host-layout fork (max = 0;"
+                    " render the canonical PWA layout)"
+                ),
+            ))
+        if is_pkg_ui and suffix in _PKG_SAFE_AREA_EXTS and (
+            "safe-area-inset-" in low
+        ):
+          for ms in _RAW_SAFE_AREA_RE.finditer(text):
+            if rel is None:
+              rel = fp.relative_to(root).as_posix()
+            ln = text.count("\n", 0, ms.start()) + 1
+            findings.append((
+                PLATFORM_PARITY_CAT,
+                f"{rel}:{ln}",
+                (
+                    "forbidden raw `env(safe-area-inset-*)` in package UI"
+                    " (max = 0; use canonical `var(--imp-inset-*)` tokens)"
+                ),
+            ))
+  return findings, scanned
+
+
+def scan_imp_host_contract_parity(
+    root: pathlib.Path,
+    *,
+    require_all: bool = False,
+) -> list[tuple[str, str, str]]:
+  """Verifies 1:1 Swift <-> TS <-> Rust ImpHost capability & auth-key parity."""
+  findings: list[tuple[str, str, str]] = []
+  bridge_files = IMP_HOST_CONTRACT_FILES[:-1]
+  if not require_all and not any((root / r).is_file() for r in bridge_files):
+    return findings
+
+  texts: dict[str, str] = {}
+  for rel in IMP_HOST_CONTRACT_FILES:
+    fp = root / rel
+    if not fp.is_file():
+      findings.append((
+          PLATFORM_PARITY_CAT,
+          rel,
+          "missing required ImpHost contract file (fail-closed)",
+      ))
+      continue
+    texts[rel] = fp.read_text(encoding="utf-8", errors="ignore")
+  if len(texts) != len(IMP_HOST_CONTRACT_FILES):
+    return findings
+
+  c_txt = texts[_IMP_HOST_CONSTANTS_REL]
+  b_txt = texts[_IMP_HOST_BRIDGE_REL]
+  p_txt = texts[_IMP_HOST_PLATFORM_REL]
+  r_txt = texts[_IMP_HOST_REGISTRY_REL]
+  u_txt = texts[_IMP_HOST_PUSH_REL]
+  a_txt = texts[_IMP_HOST_AUTH_REL]
+
+  # Protocol name & bridge version.
+  c_proto = re.search(
+      r'static\s+let\s+impHostProtocol\s*=\s*"([^"]+)"', c_txt
+  )
+  c_ver = re.search(
+      r"static\s+let\s+impHostBridgeVersion\s*=\s*(\d+)", c_txt
+  )
+  p_proto = re.search(r"h\.protocol\s*===\s*['\"]([^'\"]+)['\"]", p_txt)
+  p_ver = re.search(r"h\.bridgeVersion\s*===\s*(\d+)", p_txt)
+  if not c_proto or not c_ver:
+    findings.append((
+        PLATFORM_PARITY_CAT,
+        _IMP_HOST_CONSTANTS_REL,
+        "unable to parse `impHostProtocol` / `impHostBridgeVersion`",
+    ))
+  elif not p_proto or not p_ver:
+    findings.append((
+        PLATFORM_PARITY_CAT,
+        _IMP_HOST_PLATFORM_REL,
+        "unable to parse `h.protocol` / `h.bridgeVersion` handshake check",
+    ))
+  elif (c_proto.group(1), c_ver.group(1)) != (
+      p_proto.group(1),
+      p_ver.group(1),
+  ):
+    findings.append((
+        PLATFORM_PARITY_CAT,
+        _IMP_HOST_PLATFORM_REL,
+        f"ImpHost protocol/version ({p_proto.group(1)} v{p_ver.group(1)})"
+        f" drifted from Constants.swift ({c_proto.group(1)} v{c_ver.group(1)})",
+    ))
+
+  # Capabilities.
+  swift_caps = _extract_literal_list(
+      c_txt,
+      r"static\s+let\s+impHostCapabilities\s*:\s*\[String\]\s*=\s*\[(.*?)\]",
+      _IMP_HOST_CONSTANTS_REL,
+      "impHostCapabilities",
+      findings,
+  )
+  swift_demo_caps = _extract_literal_list(
+      c_txt,
+      r"static\s+let\s+impHostDemoCapabilities\s*:\s*\[String\]\s*=\s*"
+      r"\[(.*?)\]",
+      _IMP_HOST_CONSTANTS_REL,
+      "impHostDemoCapabilities",
+      findings,
+  )
+  ts_cap_type = _extract_literal_list(
+      p_txt,
+      r"export\s+type\s+ImpHostCapability\s*=\s*(.*?);",
+      _IMP_HOST_PLATFORM_REL,
+      "ImpHostCapability",
+      findings,
+  )
+
+  b_code = _drop_comment_only_lines(b_txt)
+  bridge_caps = set(
+      re.findall(r'capabilities\.contains\(\s*"([^"]+)"\s*\)', b_code)
+  ) | set(re.findall(r"""capSet\.has\(\s*['"]([^'"]+)['"]\s*\)""", b_code))
+  if not bridge_caps:
+    findings.append((
+        PLATFORM_PARITY_CAT,
+        _IMP_HOST_BRIDGE_REL,
+        "found 0 capability checks in BridgeEnvelope.swift (fail-closed)",
+    ))
+
+  p_code = _drop_comment_only_lines(p_txt)
+  ts_runtime_caps = set(
+      re.findall(r"""(?<![.\w])has\(\s*['"]([^'"]+)['"]\s*\)""", p_code)
+  )
+  for grp in re.findall(
+      r"""(?<![.\w])hasAny\(\s*[A-Za-z0-9_]+\s*,\s*['"]([^'"]+)['"]\s*\)""",
+      p_code,
+  ):
+    ts_runtime_caps.update(grp.split())
+  if not ts_runtime_caps:
+    findings.append((
+        PLATFORM_PARITY_CAT,
+        _IMP_HOST_PLATFORM_REL,
+        "found 0 runtime capability checks in platform.ts (fail-closed)",
+    ))
+
+  u_code = _drop_comment_only_lines(u_txt)
+  push_caps = set(
+      re.findall(
+          r"""platform\.capabilities\.has\(\s*['"]([^'"]+)['"]\s*\)""", u_code
+      )
+  )
+  if not push_caps:
+    findings.append((
+        PLATFORM_PARITY_CAT,
+        _IMP_HOST_PUSH_REL,
+        "found 0 `platform.capabilities.has(...)` checks (fail-closed)",
+    ))
+
+  r_code = _drop_comment_only_lines(r_txt)
+  reg_push_caps = set(
+      re.findall(
+          r"""handshake\.capabilities\.includes\(\s*['"](push\.relay_[^'"]+)"""
+          r"""['"]\s*\)""",
+          r_code,
+      )
+  )
+  if not reg_push_caps:
+    findings.append((
+        PLATFORM_PARITY_CAT,
+        _IMP_HOST_REGISTRY_REL,
+        "found 0 `push.relay_*` capability checks (fail-closed)",
+    ))
+
+  if swift_caps is not None:
+    if ts_cap_type is not None:
+      _check_set_equal(
+          ts_cap_type,
+          swift_caps,
+          _IMP_HOST_PLATFORM_REL,
+          "ImpHostCapability",
+          "Constants.swift:impHostCapabilities",
+          findings,
+      )
+    if swift_demo_caps is not None and not swift_demo_caps <= swift_caps:
+      findings.append((
+          PLATFORM_PARITY_CAT,
+          _IMP_HOST_CONSTANTS_REL,
+          "`impHostDemoCapabilities` contains capabilities outside"
+          f" `impHostCapabilities`: {sorted(swift_demo_caps - swift_caps)}",
+      ))
+    bridge_extra = bridge_caps - swift_caps
+    ts_extra = ts_runtime_caps - swift_caps
+    if not bridge_extra <= _IMP_HOST_LEGACY_COMPAT_CAPS:
+      findings.append((
+          PLATFORM_PARITY_CAT,
+          _IMP_HOST_BRIDGE_REL,
+          "unknown capability checked in BridgeEnvelope.swift:"
+          f" {sorted(bridge_extra - _IMP_HOST_LEGACY_COMPAT_CAPS)}",
+      ))
+    if not ts_extra <= _IMP_HOST_LEGACY_COMPAT_CAPS:
+      findings.append((
+          PLATFORM_PARITY_CAT,
+          _IMP_HOST_PLATFORM_REL,
+          "unknown capability checked in platform.ts:"
+          f" {sorted(ts_extra - _IMP_HOST_LEGACY_COMPAT_CAPS)}",
+      ))
+    if bridge_extra != ts_extra:
+      _check_set_equal(
+          ts_extra,
+          bridge_extra,
+          _IMP_HOST_PLATFORM_REL,
+          "platform.ts legacy capability aliases",
+          "BridgeEnvelope.swift legacy capability aliases",
+          findings,
+      )
+    unwired = swift_caps - (ts_runtime_caps | _IMP_HOST_BOOTSTRAP_ONLY_CAPS)
+    if unwired:
+      findings.append((
+          PLATFORM_PARITY_CAT,
+          _IMP_HOST_PLATFORM_REL,
+          "advertised `impHostCapabilities` missing runtime check in"
+          f" platform.ts: {sorted(unwired)}",
+      ))
+    missing_boot = (_IMP_HOST_BOOTSTRAP_ONLY_CAPS & swift_caps) - bridge_caps
+    if missing_boot:
+      findings.append((
+          PLATFORM_PARITY_CAT,
+          _IMP_HOST_BRIDGE_REL,
+          "bootstrap-only capability missing check in BridgeEnvelope.swift:"
+          f" {sorted(missing_boot)}",
+      ))
+    if not push_caps <= swift_caps:
+      findings.append((
+          PLATFORM_PARITY_CAT,
+          _IMP_HOST_PUSH_REL,
+          "unknown `platform.capabilities.has(...)` capability:"
+          f" {sorted(push_caps - swift_caps)}",
+      ))
+    if not reg_push_caps <= swift_caps:
+      findings.append((
+          PLATFORM_PARITY_CAT,
+          _IMP_HOST_REGISTRY_REL,
+          "unknown `push.relay_*` capability:"
+          f" {sorted(reg_push_caps - swift_caps)}",
+      ))
+
+  # Forbidden prototype & Tier-1 auth/cookie keys.
+  swift_proto = _extract_literal_list(
+      c_txt,
+      r"static\s+let\s+forbiddenProtoKeys\s*:\s*Set<String>\s*=\s*\[(.*?)\]",
+      _IMP_HOST_CONSTANTS_REL,
+      "forbiddenProtoKeys",
+      findings,
+  )
+  swift_tier1 = _extract_literal_list(
+      c_txt,
+      r"static\s+let\s+forbiddenTier1Keys\s*:\s*Set<String>\s*=\s*\[(.*?)\]",
+      _IMP_HOST_CONSTANTS_REL,
+      "forbiddenTier1Keys",
+      findings,
+  )
+  bridge_proto = _extract_literal_list(
+      b_txt,
+      r"const\s+FORBIDDEN\s*=\s*new\s+Set\(\s*\[(.*?)\]\s*\)",
+      _IMP_HOST_BRIDGE_REL,
+      "FORBIDDEN",
+      findings,
+  )
+  reg_proto = _extract_literal_list(
+      r_txt,
+      r"FORBIDDEN_PROTO_KEYS[^=]*=\s*new\s+Set\(\s*\[(.*?)\]\s*\)",
+      _IMP_HOST_REGISTRY_REL,
+      "FORBIDDEN_PROTO_KEYS",
+      findings,
+  )
+  reg_tier1 = _extract_literal_list(
+      r_txt,
+      r"FORBIDDEN_TIER1_KEYS[^=]*=\s*new\s+Set\(\s*\[(.*?)\]\s*\)",
+      _IMP_HOST_REGISTRY_REL,
+      "FORBIDDEN_TIER1_KEYS",
+      findings,
+  )
+  push_forb = _extract_literal_list(
+      u_txt,
+      r"FORBIDDEN_BRIDGE_KEYS[^=]*=\s*new\s+Set\(\s*\[(.*?)\]\s*\)",
+      _IMP_HOST_PUSH_REL,
+      "FORBIDDEN_BRIDGE_KEYS",
+      findings,
+  )
+
+  plat_forb: set[str] | None = None
+  pm = re.search(r"""\bFORB\s*=\s*mkS\(\s*['"]([^'"]+)['"]\s*\)""", p_txt)
+  if pm is None:
+    findings.append((
+        PLATFORM_PARITY_CAT,
+        _IMP_HOST_PLATFORM_REL,
+        "unable to parse `FORB = mkS(...)` (fail-closed)",
+    ))
+  else:
+    toks = pm.group(1).split()
+    plat_forb = set(toks)
+    if len(toks) != len(plat_forb):
+      dups = sorted({t for t in toks if toks.count(t) > 1})
+      findings.append((
+          PLATFORM_PARITY_CAT,
+          _IMP_HOST_PLATFORM_REL,
+          f"`FORB` contains duplicate entries: {dups}",
+      ))
+
+  auth_cookies = set(
+      re.findall(
+          r'pub\s+const\s+[A-Z0-9_]*COOKIE_NAME\s*:\s*&str\s*=\s*"([^"]+)"',
+          _drop_comment_only_lines(a_txt),
+      )
+  )
+  if not _REQUIRED_AUTH_COOKIE_KEYS <= auth_cookies:
+    findings.append((
+        PLATFORM_PARITY_CAT,
+        _IMP_HOST_AUTH_REL,
+        "missing expected `*_COOKIE_NAME` constants:"
+        f" {sorted(_REQUIRED_AUTH_COOKIE_KEYS - auth_cookies)}",
+    ))
+
+  if swift_proto is not None:
+    if bridge_proto is not None:
+      _check_set_equal(
+          bridge_proto,
+          swift_proto,
+          _IMP_HOST_BRIDGE_REL,
+          "FORBIDDEN",
+          "Constants.swift:forbiddenProtoKeys",
+          findings,
+      )
+    if reg_proto is not None:
+      _check_set_equal(
+          reg_proto,
+          swift_proto,
+          _IMP_HOST_REGISTRY_REL,
+          "FORBIDDEN_PROTO_KEYS",
+          "Constants.swift:forbiddenProtoKeys",
+          findings,
+      )
+  if swift_tier1 is not None:
+    if reg_tier1 is not None:
+      _check_set_equal(
+          reg_tier1,
+          swift_tier1,
+          _IMP_HOST_REGISTRY_REL,
+          "FORBIDDEN_TIER1_KEYS",
+          "Constants.swift:forbiddenTier1Keys",
+          findings,
+      )
+    required_cookies = auth_cookies | _REQUIRED_AUTH_COOKIE_KEYS
+    if not required_cookies <= swift_tier1:
+      findings.append((
+          PLATFORM_PARITY_CAT,
+          _IMP_HOST_CONSTANTS_REL,
+          "`forbiddenTier1Keys` missing auth cookie keys:"
+          f" {sorted(required_cookies - swift_tier1)}",
+      ))
+  if swift_proto is not None and swift_tier1 is not None:
+    combined = swift_proto | swift_tier1
+    if plat_forb is not None:
+      _check_set_equal(
+          plat_forb,
+          combined,
+          _IMP_HOST_PLATFORM_REL,
+          "FORB",
+          "Constants.swift:forbiddenProtoKeys|forbiddenTier1Keys",
+          findings,
+      )
+    if push_forb is not None:
+      _check_set_equal(
+          push_forb,
+          combined,
+          _IMP_HOST_PUSH_REL,
+          "FORBIDDEN_BRIDGE_KEYS",
+          "Constants.swift:forbiddenProtoKeys|forbiddenTier1Keys",
+          findings,
+      )
+  return findings
+
+
+def scan_platform_contract_parity(
+    root: pathlib.Path,
+    *,
+    require_all: bool = False,
+) -> tuple[list[tuple[str, str, str]], int]:
+  """Runs PWA layout locks and Swift <-> TS <-> Rust ImpHost parity checks."""
+  findings, scanned = scan_pwa_layout_locks(root)
+  findings.extend(
+      scan_imp_host_contract_parity(root, require_all=require_all)
+  )
+  return findings, scanned

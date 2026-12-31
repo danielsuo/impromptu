@@ -914,8 +914,8 @@ redacted via `redact_uri_passwords_in_text`:
     `<= 2 s` across all replicas.
 6.  **Strict Bearer-only CORS & CSRF:** preserve `cors_middleware`
     (`clients/web/src/auth.rs:791-859`): match `Origin` against
-    `BUILTIN_MOBILE_CORS_ORIGINS` (`capacitor://localhost`,
-    `https://appassets.androidplatform.net`) plus configured `cors_origins`,
+    `BUILTIN_MOBILE_CORS_ORIGINS` (`capacitor://localhost`) plus configured
+    `cors_origins`,
     never emit `Access-Control-Allow-Credentials: true`, and withhold
     `Access-Control-Allow-Origin` on cookie-bearing requests. Add `etag`,
     `if-none-match`, and `x-imp-protocol-version` to CORS allow/expose lists.

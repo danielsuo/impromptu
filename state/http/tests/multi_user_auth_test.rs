@@ -5412,11 +5412,7 @@ mod ambient_sso_csrf_and_cors {
     use reqwest::header::{HeaderMap as ReqHeaderMap, HeaderName, HeaderValue};
     use std::collections::BTreeSet;
 
-    const ALLOWED_ORIGINS: [&str; 3] = [
-        "https://app.example.com",
-        "capacitor://localhost",
-        "https://appassets.androidplatform.net",
-    ];
+    const ALLOWED_ORIGINS: [&str; 2] = ["https://app.example.com", "capacitor://localhost"];
     const PROXY_HDR: &str = "x-auth-request-email";
     const PROXY_HOST: &str = "imp.tail.ts.net";
     const PROXY_ORIGIN: &str = "https://imp.tail.ts.net";

@@ -133,43 +133,8 @@ export function auditCompositorCss(css: string, label: string): string[] {
   for (const ms of nc.matchAll(/(?<![-\w])steps\s*\(/g)) {
     findings.push(`${label}:${lineAt(ms.index ?? 0)}: quantized steps() timing function`);
   }
-  // Narrow exception: native iOS edge-to-edge topbar/bottombar frosted chrome only,
-  // gated on @supports + html[data-imp-host='ios'] #pane-{topbar,bottombar} +
-  // prefers-reduced-transparency: reduce fallback resetting backdrop-filter: none.
-  const bfCss = css.replace(
-    /\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g,
-    (m) => m.startsWith('/*')
-      ? '\n'.repeat((m.match(/\n/g) ?? []).length)
-      : (m === "'ios'" || m === '"ios"' ? "'ios'" : '""'),
-  );
-  const iosGlassSel =
-    label === 'packages/workbench/ui/topbar.css'
-      ? "html[data-imp-host='ios'] #pane-topbar"
-      : label === 'packages/workbench/ui/bottombar.css'
-        ? "html[data-imp-host='ios'] #pane-bottombar"
-        : null;
-  const allowedBfSpans: Array<[number, number]> = [];
-  if (iosGlassSel) {
-    const esc = iosGlassSel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const rtRe = new RegExp(
-      `@media\\s+[^{]*prefers-reduced-transparency\\s*:\\s*reduce[^{]*\\{\\s*${esc}\\s*\\{[^}]*(?<![-\\w])backdrop-filter\\s*:\\s*none\\b`,
-    );
-    if (rtRe.test(bfCss)) {
-      const supRe = new RegExp(
-        `@supports\\s*\\([^{]*backdrop-filter\\s*:\\s*blur\\([^)]+\\)[^{]*\\)\\s*\\{\\s*${esc}\\s*\\{[^{}]*\\}\\s*\\}`,
-        'g',
-      );
-      for (const m of bfCss.matchAll(supRe)) {
-        const s = m.index ?? 0;
-        allowedBfSpans.push([s, s + m[0].length]);
-      }
-    }
-  }
-  for (const mb of bfCss.matchAll(/(?<![-\w])(?:-webkit-)?backdrop-filter\s*:(?!\s*none\b)/g)) {
-    const idx = mb.index ?? 0;
-    if (allowedBfSpans.some(([s, e]) => idx >= s && idx < e)) continue;
-    const ln = (bfCss.slice(0, idx).match(/\n/g) ?? []).length + 1;
-    findings.push(`${label}:${ln}: non-composited backdrop-filter`);
+  for (const mb of nc.matchAll(/(?<![-\w])(?:-webkit-)?backdrop-filter\s*:(?!\s*none\b)/g)) {
+    findings.push(`${label}:${lineAt(mb.index ?? 0)}: non-composited backdrop-filter`);
   }
   return findings;
 }
@@ -243,17 +208,16 @@ describe('W6 120Hz static compositor-only, will-change, timer & reduced-motion g
       const got = auditCompositorCss(css, 'bad.css');
       assert.ok(got.some((f) => f.includes(needle)), `expected ${needle} rejection, got ${JSON.stringify(got)}`);
     }
-    // Even inside topbar.css, missing @supports, missing reduced-transparency fallback, or wrong selector fails.
-    for (const badIos of [
-      "html[data-imp-host='ios'] #pane-topbar { backdrop-filter: blur(12px); }",
-      "@supports (backdrop-filter: blur(1px)) { html[data-imp-host='ios'] #pane-topbar { backdrop-filter: blur(12px); } }",
-      "@supports (backdrop-filter: blur(1px)) { html[data-imp-host='ios'] .card { backdrop-filter: blur(12px); } }\n" +
-        "@media (prefers-reduced-transparency: reduce) { html[data-imp-host='ios'] #pane-topbar { backdrop-filter: none; } }",
-      "@supports (backdrop-filter: blur(1px)) { html[data-imp-host='android'] #pane-topbar { backdrop-filter: blur(12px); } }\n" +
-        "@media (prefers-reduced-transparency: reduce) { html[data-imp-host='ios'] #pane-topbar { backdrop-filter: none; } }",
-    ]) {
-      const got = auditCompositorCss(badIos, 'packages/workbench/ui/topbar.css');
-      assert.ok(got.some((f) => f.includes('backdrop-filter')), `expected iOS glass guard rejection, got ${JSON.stringify(got)}`);
+    // No iOS frosted-chrome exemption remains in topbar.css or bottombar.css (even with @supports + fallback).
+    for (const [label, pane] of [
+      ['packages/workbench/ui/topbar.css', '#pane-topbar'],
+      ['packages/workbench/ui/bottombar.css', '#pane-bottombar'],
+    ] as const) {
+      const formerlyExempt =
+        `@supports (backdrop-filter: blur(1px)) { html[data-imp-host='ios'] ${pane} { backdrop-filter: blur(12px); } }\n` +
+        `@media (prefers-reduced-transparency: reduce) { html[data-imp-host='ios'] ${pane} { backdrop-filter: none; } }`;
+      const got = auditCompositorCss(formerlyExempt, label);
+      assert.ok(got.some((f) => f.includes('backdrop-filter')), `expected ${label} backdrop-filter rejection, got ${JSON.stringify(got)}`);
     }
     assert.deepEqual(
       auditCompositorCss(

@@ -34,7 +34,7 @@ const IMM_EXT_RE = /\.(?:m?js|css|woff2?|ttf|otf|svg|png|webp|avif|gif|jpe?g|ico
 const DENY_RE = /^\/(?:(?:api|auth|stores|pair|widget_frame|\.well-known)(?:\/|$)|(?:healthz|readyz|sw\.js|manifest\.json|config\.json)$)/;
 export const instanceCachePrefix = (id?: string): string => SW_CACHE_PREFIX + (/^[A-Za-z0-9._-]{1,64}$/.test(id = (id ?? '').trim()) ? id : 'default') + ':';
 export const versionCacheName = (v: string, id?: string): string => instanceCachePrefix(id) + 'ver:' + v;
-export const isNativeZoneAOrigin = (o?: string): boolean => o === 'capacitor://localhost' || o === 'https://appassets.androidplatform.net';
+export const isNativeZoneAOrigin = (o?: string): boolean => o === 'capacitor://localhost';
 const isO = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v), isS = (v: unknown): v is string => typeof v === 'string', isQ = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0, s2 = (o: Record<string, unknown>, a: string, b: string): string => (isS(o[a]) ? o[a].trim() : '') || (isS(o[b]) ? o[b].trim() : '');
 const SW_SYNC_MAX_BYTES = 262_144, SW_SYNC_MAX_ROOTS = 25, SW_SYNC_MIN_FREE_BYTES = 4_194_304, SW_TE = typeof TextEncoder === 'function' ? new TextEncoder() : null;
 const u8Len = (s: string): number => SW_TE ? SW_TE.encode(s).byteLength : s.length * 3;

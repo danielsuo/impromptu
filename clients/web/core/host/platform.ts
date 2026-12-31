@@ -165,6 +165,23 @@ export interface ShellStateReport {
   readonly reason?: ShellStateReason;
 }
 
+/** Canonical `imp-host-v1` capability identifiers (1:1 with iOS `ImpromptuConstants.impHostCapabilities`). */
+export type ImpHostCapability =
+  | 'auth.session_v1'
+  | 'push.v1'
+  | 'push.relay_e2ee_v1'
+  | 'push.relay_wake_v1'
+  | 'background.delta_v1'
+  | 'background.outbox_v1'
+  | 'haptics.v1'
+  | 'lifecycle.v1'
+  | 'insets.v1'
+  | 'constraints.v1'
+  | 'status_bar.v1'
+  | 'live_activity.v1'
+  | 'offline.shell_warm_v1'
+  | 'switcher.v1';
+
 export interface PlatformAdapter {
   readonly kind: 'web' | 'ios' | 'android';
   readonly bridgeVersion: number;
@@ -458,9 +475,9 @@ export function createPlatformAdapter(o: PlatformAdapterOptions = {}): PlatformA
   if (rc && typeof rc === 'object' && isF((rc as Rec)[Symbol.iterator as unknown as string])) {
     for (let v of rc as Iterable<unknown>) if (isS(v) && v && v.length <= 64) cs.add(v);
   }
-  let has = (c: string) => cs.has(c),
+  let has = (c: ImpHostCapability) => cs.has(c),
     ha = has('auth.session_v1') ? hr?.auth : N,
-    hp = hr?.push, hs = hr?.share, hl = hr?.lifecycle, hi = hr?.insets, ho = hr?.offline,
+    hp = hr?.push, hs = hr?.share, hl = hr?.lifecycle, hi = has('insets.v1') ? hr?.insets : N, ho = hr?.offline,
     hc = has('constraints.v1') ? hr?.constraints : N,
     hw = has('offline.shell_warm_v1') ? ho : N,
     hb = hasAny(cs, 'background.v1 background.delta_v1 background.outbox_v1') ? hr?.background : N,
@@ -499,8 +516,8 @@ export function createPlatformAdapter(o: PlatformAdapterOptions = {}): PlatformA
     }),
     share: F<PlatformAdapter['share']>({
       out: async (it) => {
-        let ok = hr ? has('share.out_v1') : isF(nv?.share), c = ok && act() ? cleanShare(it) : N;
-        return !!c && (hr ? tryBool(fn(hs, 'out'), c) : tryBool(async () => (await nv!.share(c!), !0)));
+        let f = fn(hs, 'out'), c = (f || isF(nv?.share)) && act() ? cleanShare(it) : N;
+        return !!c && (f ? tryBool(f, c) : tryBool(async () => (await nv!.share(c!), !0)));
       },
       onIncoming: (cb) => sub(hs, 'onIncoming', (p) => { let c = nShare(p); if (c) cb(c); }),
     }),
@@ -523,9 +540,9 @@ export function createPlatformAdapter(o: PlatformAdapterOptions = {}): PlatformA
       onMemoryWarning: (cb) => sub(hl, 'onMemoryWarning', () => cb()),
     }),
     insets: F<PlatformAdapter['insets']>({
-      get: () => hr ? nIns(fn(hi, 'get')?.()) : getIns(),
+      get: () => hi ? nIns(fn(hi, 'get')?.()) : getIns(),
       onChange: (cb) => {
-        if (hr) return sub(hi, 'onChange', (x) => cb(nIns(x)));
+        if (hi) return sub(hi, 'onChange', (x) => cb(nIns(x)));
         let cur = getIns(), chk = () => { let nx = getIns(); if (nx.keyboard !== cur.keyboard || IK.some((k) => nx[k] !== cur[k])) cb(cur = nx); };
         return both(on(w, 'resize', chk), on(w?.visualViewport, 'resize', chk));
       },

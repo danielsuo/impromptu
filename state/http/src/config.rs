@@ -49,10 +49,7 @@ pub const DEFAULT_SSE_CATCHUP_POLL_MS: u64 = 5_000;
 /// Timeout for `/readyz` and `/api/hello` backend probes.
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Built-in mobile WebView origins permitted by strict Bearer-only CORS.
-pub const BUILTIN_MOBILE_CORS_ORIGINS: &[&str] = &[
-    "capacitor://localhost",
-    "https://appassets.androidplatform.net",
-];
+pub const BUILTIN_MOBILE_CORS_ORIGINS: &[&str] = &["capacitor://localhost"];
 /// Static base capabilities advertised by `HelloResponse` v2 (never leaking
 /// installed plugin inventory or dynamic state).
 pub(crate) const BASE_DISCOVERY_CAPABILITIES: &[&str] = &[

@@ -25,10 +25,7 @@ pub use crate::tailscale::{validate_funnel_allow_path, MAX_FUNNEL_ALLOW_PATH_BYT
 
 /// Built-in bundled mobile shell origins always permitted for strict Bearer-only CORS
 /// (`specs/mobile-native.md` §3.2; never paired with `Access-Control-Allow-Credentials: true`).
-pub const BUILTIN_MOBILE_CORS_ORIGINS: &[&str] = &[
-    "capacitor://localhost",
-    "https://appassets.androidplatform.net",
-];
+pub const BUILTIN_MOBILE_CORS_ORIGINS: &[&str] = &["capacitor://localhost"];
 
 /// Canonical IPv4 or IPv6 CIDR block used by `[ui].trusted_proxies`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

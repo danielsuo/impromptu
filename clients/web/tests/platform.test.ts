@@ -23,7 +23,6 @@ import { reportNativeShellFailed } from '../dist/shell_boot.js';
 
 function makeFakeHost(caps: readonly string[] = [
   'auth.session_v1',
-  'share.out_v1',
   'haptics.v1',
   'lifecycle.v1',
   'insets.v1',
@@ -421,7 +420,30 @@ describe('PlatformAdapter (clients/web/core/host/platform.ts)', () => {
     lp.openInstanceSwitcher();
     lp.statusBar.setStyle({ style: 'light-content', backgroundColor: '#282c34' });
     await lp.offline.reportShellState({ status: 'ready', uiVersion: 'v1' });
+    assert.deepEqual(lp.insets.get(), { top: 0, right: 0, bottom: 0, left: 0, keyboard: 0 });
     assert.equal(limited.calls.length, 0);
+
+    // Native hosts without ImpHost.share fall back to gesture-gated navigator.share; legacy hosts still use ImpHost.share.out.
+    const { share: _legacyShare, ...hostWithoutShare } = fake.host;
+    const webShared: unknown[] = [];
+    let shareActive = true;
+    const shareNav = {
+      get userActivation() { return { isActive: shareActive }; },
+      share: async (item: unknown) => { webShared.push(item); },
+    } as unknown as Navigator;
+    const noShareAdapter = createPlatformAdapter({ host: Object.freeze(hostWithoutShare), navigator: shareNav });
+    assert.equal(await noShareAdapter.share.out({ title: 'Doc', url: 'https://example.org/doc' }), true);
+    assert.deepEqual(webShared, [{ title: 'Doc', url: 'https://example.org/doc' }]);
+    assert.equal(await noShareAdapter.share.out({ url: 'javascript:alert(1)' }), false);
+    shareActive = false;
+    assert.equal(await noShareAdapter.share.out({ text: 'blocked' }), false);
+    assert.equal(webShared.length, 1);
+    const noNavShare = createPlatformAdapter({ host: Object.freeze(hostWithoutShare), navigator: { userActivation: { isActive: true } } as unknown as Navigator });
+    assert.equal(await noNavShare.share.out({ text: 'none' }), false);
+    shareActive = true;
+    const legacyShareAdapter = createPlatformAdapter({ host: fake.host, navigator: shareNav });
+    assert.equal(await legacyShareAdapter.share.out({ text: 'via-host' }), true);
+    assert.equal(webShared.length, 1);
     let paused = 0;
     let resumed = 0;
     const netStates: boolean[] = [];

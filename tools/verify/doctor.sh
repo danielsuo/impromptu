@@ -3372,43 +3372,8 @@ for css_path in _v2_motion_css:
             lineno = css_nc.count("\n", 0, ms.start()) + 1
             add_finding("token-and-primitive-purity", f"{rel_css}:{lineno}", "quantized `steps()` timing function prohibited in 120Hz v2 CSS")
     if "backdrop-filter" in css_nc:
-        # Narrow exception: native iOS edge-to-edge topbar/bottombar frosted chrome only,
-        # strictly gated on @supports + html[data-imp-host='ios'] #pane-{topbar,bottombar}
-        # with a prefers-reduced-transparency: reduce fallback resetting backdrop-filter: none.
-        _css_bf = re.sub(
-            r"/\*.*?\*/|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'",
-            lambda m: "\n" * m.group(0).count("\n")
-            if m.group(0).startswith("/*")
-            else ("'ios'" if m.group(0) in ("'ios'", '"ios"') else '""'),
-            css_path.read_text(encoding="utf-8", errors="ignore"),
-            flags=re.S,
-        )
-        _ios_glass_sel = {
-            "packages/workbench/ui/topbar.css": "html[data-imp-host='ios'] #pane-topbar",
-            "packages/workbench/ui/bottombar.css": "html[data-imp-host='ios'] #pane-bottombar",
-        }.get(rel_css)
-        _has_rt_fallback = bool(
-            _ios_glass_sel
-            and re.search(
-                r"@media\s+[^{]*prefers-reduced-transparency\s*:\s*reduce[^{]*\{\s*"
-                + re.escape(_ios_glass_sel)
-                + r"\s*\{[^}]*(?<![-\w])backdrop-filter\s*:\s*none\b",
-                _css_bf,
-            )
-        )
-        _allowed_bf_spans: list[tuple[int, int]] = []
-        if _ios_glass_sel and _has_rt_fallback:
-            for _ms in re.finditer(
-                r"@supports\s*\([^{]*backdrop-filter\s*:\s*blur\([^)]+\)[^{]*\)\s*\{\s*"
-                + re.escape(_ios_glass_sel)
-                + r"\s*\{[^{}]*\}\s*\}",
-                _css_bf,
-            ):
-                _allowed_bf_spans.append((_ms.start(), _ms.end()))
-        for mb in re.finditer(r"(?<![-\w])(?:-webkit-)?backdrop-filter\s*:(?!\s*none\b)", _css_bf):
-            if any(_s <= mb.start() < _e for _s, _e in _allowed_bf_spans):
-                continue
-            lineno = _css_bf.count("\n", 0, mb.start()) + 1
+        for mb in re.finditer(r"(?<![-\w])(?:-webkit-)?backdrop-filter\s*:(?!\s*none\b)", css_nc):
+            lineno = css_nc.count("\n", 0, mb.start()) + 1
             add_finding("token-and-primitive-purity", f"{rel_css}:{lineno}", "`backdrop-filter` prohibited in 120Hz v2 CSS (mobile 4x-CPU frame-drop hazard)")
     if "will-change" in css_nc:
         # Locate each will-change declaration directly and slice its enclosing
@@ -14583,7 +14548,9 @@ else:
         scan_commit_before_hooks,
         scan_core_zone_contracts,
         scan_execution_zone_boundaries,
+        scan_imp_host_contract_parity,
         scan_path_encoded_files,
+        scan_pwa_layout_locks,
         scan_role_prompt_budgets,
         scan_rust_prod_allows_trees,
         scan_ts_canonical_edge_kind_parity,
@@ -14623,6 +14590,20 @@ else:
             add_finding(_z_cat, _z_loc, _z_msg)
         for _z_cat, _z_loc, _z_msg in scan_core_zone_contracts(root):
             add_finding(_z_cat, _z_loc, _z_msg)
+
+        # 12c: PWA-first branch-free layout lock (zero non-test data-imp-host /
+        # dataset.impHost forks in clients/web/** & packages/*/ui/** incl. dist/,
+        # zero non-test raw env(safe-area-inset-*) in packages/*/ui/**/*.{css,ts,js}).
+        _pwa_findings, _pwa_scanned = scan_pwa_layout_locks(root)
+        if (root / "tsconfig.json").is_file() and (ui_dir / "core").is_dir() and _pwa_scanned == 0:
+            add_finding("platform-contract-parity", "clients/web", "PWA layout-lock scanner discovered 0 files (fail-closed)")
+        for _p_cat, _p_loc, _p_msg in _pwa_findings:
+            add_finding(_p_cat, _p_loc, _p_msg)
+
+    # 12d: 1:1 Swift <-> TS <-> Rust ImpHost capability & forbidden-auth-key parity.
+    if run_ui or run_mobile or _diff_touches_prefix("state/http/src/auth.rs"):
+        for _p_cat, _p_loc, _p_msg in scan_imp_host_contract_parity(root):
+            add_finding(_p_cat, _p_loc, _p_msg)
 
     # 13: Coordination axiom regression gates (Axioms 1, 2 & 5):
     #   - 13a `[commit-before-ratchet]`: subtraction-only `<=` cap + frozen

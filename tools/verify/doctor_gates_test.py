@@ -7970,6 +7970,166 @@ class DoctorGatesTest(unittest.TestCase):
     self.assertIn("packages/swarm/plugin.toml", res_toml.stdout)
     self.assertIn("missing 1 ui/dist file(s): ui/dist/mod.css", res_toml.stdout)
 
+  def test_platform_contract_parity_and_pwa_layout_locks(self) -> None:
+    # 1. Formerly-exempt iOS frosted-chrome topbar rule fails both
+    #    [token-and-primitive-purity] (backdrop-filter) and
+    #    [platform-contract-parity] (data-imp-host).
+    topbar = self.ws / "packages/workbench/ui/topbar.css"
+    _write(
+        topbar,
+        "@supports (backdrop-filter: blur(1px)) {"
+        " html[data-imp-host='ios'] #pane-topbar"
+        " { backdrop-filter: blur(12px); } }\n"
+        "@media (prefers-reduced-transparency: reduce) {"
+        " html[data-imp-host='ios'] #pane-topbar"
+        " { backdrop-filter: none; } }\n",
+    )
+    res_host = self._run_doctor()
+    self._assert_fail(res_host, "[platform-contract-parity]")
+    self.assertIn("data-imp-host", res_host.stdout)
+    self.assertIn("backdrop-filter", res_host.stdout)
+    topbar.unlink()
+
+    # 2. dataset.impHost in dist/ fails; raw env(safe-area-inset-*) in package
+    #    UI fails while clients/web/theme/tokens.css stays allowed.
+    dist_js = self.ws / "packages/workbench/ui/dist/fork.js"
+    _write(dist_js, "if(r.dataset['impHost']==='ios'){}\n")
+    res_dist = self._run_doctor()
+    self._assert_fail(res_dist, "[platform-contract-parity]")
+    self.assertIn("dataset.impHost", res_dist.stdout)
+    dist_js.unlink()
+
+    safe_css = self.ws / "packages/workbench/ui/panel.css"
+    _write(safe_css, ".p { padding-bottom: env(safe-area-inset-bottom); }\n")
+    res_safe = self._run_doctor()
+    self._assert_fail(res_safe, "[platform-contract-parity]")
+    self.assertIn("env(safe-area-inset-*)", res_safe.stdout)
+    safe_css.unlink()
+
+    # 3. Synthetic Swift <-> TS <-> Rust ImpHost contract: clean passes,
+    #    mismatched capability or forbidden auth key fails in doctor.sh.
+    constants = (
+        self.ws
+        / "clients/mobile/ios/Sources/ImpromptuIOSCore/Constants.swift"
+    )
+    bridge = (
+        self.ws
+        / "clients/mobile/ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift"
+    )
+    platform = self.ws / "clients/web/core/host/platform.ts"
+    registry = self.ws / "clients/mobile/src/registry.ts"
+    push = self.ws / "packages/workbench/ui/push_client.ts"
+    auth = self.ws / "state/http/src/auth.rs"
+    _write(
+        constants,
+        'public static let impHostProtocol = "imp-host-v1"\n'
+        "public static let impHostBridgeVersion = 1\n"
+        "public static let impHostCapabilities: [String] = [\n"
+        '    "push.relay_e2ee_v1",\n'
+        '    "live_activity.v1",\n'
+        "]\n"
+        "public static let impHostDemoCapabilities: [String] = [\n"
+        '    "live_activity.v1",\n'
+        "]\n"
+        'public static let forbiddenProtoKeys: Set<String> = ["__proto__"]\n'
+        "public static let forbiddenTier1Keys: Set<String> = [\n"
+        '    "imp_ui_session", "imp_ui_device",\n'
+        '    "__Host-imp_ui_session", "__Host-imp_ui_device",\n'
+        "]\n",
+    )
+    _write(
+        bridge,
+        "const FORBIDDEN = new Set(['__proto__']);\n"
+        "if (capSet.has('live_activity.v1')) {}\n",
+    )
+    _write(
+        platform,
+        "export type ImpHostCapability =\n"
+        "  | 'push.relay_e2ee_v1'\n"
+        "  | 'live_activity.v1';\n"
+        "const FORB = mkS('__proto__ imp_ui_session imp_ui_device"
+        " __Host-imp_ui_session __Host-imp_ui_device');\n"
+        "export const ok = (h: { protocol: string; bridgeVersion: number },"
+        " has: (c: string) => boolean) =>\n"
+        "  h.protocol === 'imp-host-v1' && h.bridgeVersion === 1"
+        " && has('push.relay_e2ee_v1') && Boolean(FORB);\n",
+    )
+    _write(
+        registry,
+        "export const FORBIDDEN_PROTO_KEYS = new Set(['__proto__']);\n"
+        "export const FORBIDDEN_TIER1_KEYS = new Set([\n"
+        "  'imp_ui_session', 'imp_ui_device',\n"
+        "  '__Host-imp_ui_session', '__Host-imp_ui_device',\n"
+        "]);\n"
+        "export const f = (inst: { handshake: { capabilities: string[] } })"
+        " => inst.handshake.capabilities.includes('push.relay_e2ee_v1');\n",
+    )
+    _write(
+        push,
+        "const FORBIDDEN_BRIDGE_KEYS = new Set([\n"
+        "  '__proto__', 'imp_ui_session', 'imp_ui_device',\n"
+        "  '__Host-imp_ui_session', '__Host-imp_ui_device',\n"
+        "]);\n"
+        "export const g = (platform: { capabilities: Set<string> }) =>\n"
+        "  platform.capabilities.has('push.relay_e2ee_v1')"
+        " && FORBIDDEN_BRIDGE_KEYS.size > 0;\n",
+    )
+    _write(
+        self.ws / "state/http/Cargo.toml",
+        '[package]\nname = "impromptu_store_http"\nversion = "0.1.0"\n'
+        'edition = "2021"\n\n[lints]\nworkspace = true\n',
+    )
+    _write(self.ws / "state/http/README.md", "# http\n")
+    _write(
+        self.ws / "state/http/tests/smoke_test.rs",
+        "#[test]\nfn http_smoke_ok() {}\n",
+    )
+    sreadme = self.ws / "state/README.md"
+    _write(
+        sreadme,
+        sreadme.read_text(encoding="utf-8") + "- `state/http/`\n",
+    )
+    _write(
+        auth,
+        'pub const SESSION_COOKIE_NAME: &str = "imp_ui_session";\n'
+        'pub const HOST_SESSION_COOKIE_NAME: &str ='
+        ' "__Host-imp_ui_session";\n'
+        'pub const DEVICE_COOKIE_NAME: &str = "imp_ui_device";\n'
+        'pub const HOST_DEVICE_COOKIE_NAME: &str = "__Host-imp_ui_device";\n',
+    )
+    res_ok = self._run_doctor()
+    self.assertIn("=== [arch-audit]", res_ok.stdout)
+    self.assertNotIn("[platform-contract-parity]", res_ok.stdout)
+
+    _write(
+        constants,
+        constants.read_text(encoding="utf-8").replace(
+            '"live_activity.v1",\n]',
+            '"live_activity.v1",\n    "share.out_v1",\n]',
+            1,
+        ),
+    )
+    res_cap = self._run_doctor()
+    self._assert_fail(res_cap, "[platform-contract-parity]")
+    self.assertIn("share.out_v1", res_cap.stdout)
+
+    _write(
+        constants,
+        constants.read_text(encoding="utf-8").replace(
+            '    "share.out_v1",\n', ""
+        ),
+    )
+    _write(
+        auth,
+        auth.read_text(encoding="utf-8")
+        + 'pub const NEW_COOKIE_NAME: &str = "imp_ui_new";\n',
+    )
+    res_cookie = self._run_doctor(
+        extra_args=("--changed-only", "--files", "state/http/src/auth.rs")
+    )
+    self._assert_fail(res_cookie, "[platform-contract-parity]")
+    self.assertIn("imp_ui_new", res_cookie.stdout)
+
 
 def _parse_shard_env(
     env: Mapping[str, str],

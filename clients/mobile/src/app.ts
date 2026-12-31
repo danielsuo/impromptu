@@ -2172,6 +2172,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
   // Deduplicate native --imp-inset-kb against interactive-widget=resizes-content layout shrink
   // (before <imp-shell>'s bubble resize listener, avoiding even a 1-frame collapse) and keep the
   // outer pinned viewport at (0, 0) while unzoomed.
+  // No-op on v0.0.2672+ iOS hosts; kept solely for pre-v0.0.2672 TestFlight builds receiving Zone A via OTA.
   const kbTracker = createZoneAKeyboardInsetTracker();
   let kbMo: MutationObserver | null = null;
   const syncKeyboardInset = (): boolean => {

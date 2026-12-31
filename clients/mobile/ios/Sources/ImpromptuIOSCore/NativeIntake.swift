@@ -6,7 +6,7 @@ import Glibc
 #endif
 
 /// Canonical bounds for iOS Home Screen Quick Actions, the `ImpromptuShare` App Group
-/// staging inbox, and the `ImpNativeIntake` JS bridge (shared 1:1 with Android).
+/// staging inbox, and the `ImpNativeIntake` JS bridge.
 public enum NativeIntakeLimits {
     public static let manifestVersion = 1
     public static let maxShareItems = 10

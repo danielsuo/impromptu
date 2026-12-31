@@ -533,23 +533,6 @@
     margin-inline-end: calc(0px - var(--imp-space-1));
   }
 
-  .imp-za-dock-start {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--imp-space-2);
-    min-inline-size: 0;
-    flex: 1 1 auto;
-  }
-
-  .imp-za-dock-hint {
-    font-size: var(--imp-fs-2xs);
-    color: var(--imp-fg-muted);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    min-inline-size: 0;
-  }
-
   .imp-za-bottombar {
     display: flex;
     flex-direction: column;

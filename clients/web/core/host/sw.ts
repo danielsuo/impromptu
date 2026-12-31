@@ -17,8 +17,7 @@ export const SW_CACHE_PREFIX = 'imp-sw-v2:',
 export const instanceCachePrefix = (id?: string): string =>
   SW_CACHE_PREFIX + (/^[A-Za-z0-9._-]{1,64}$/.test(id = (id ?? '').trim()) ? id : 'default') + ':';
 export const versionCacheName = (v: string, id?: string): string => instanceCachePrefix(id) + 'ver:' + v;
-export const isNativeZoneAOrigin = (o?: string): boolean =>
-  o === 'capacitor://localhost' || o === 'https://appassets.androidplatform.net';
+export const isNativeZoneAOrigin = (o?: string): boolean => o === 'capacitor://localhost';
 
 const noop = (): void => {}, g = globalThis, PA = { type: 'PURGE_AUTH' } as const, CTX_PFX = 'imp-sw-ctx-v2:';
 const safe = <T>(fn: () => T): T | 0 => { try { return fn(); } catch { return 0; } };

@@ -3773,22 +3773,16 @@ describe('instance.wipeSpacePartition and isValidWorkbenchSpaceId', () => {
     assert.deepEqual(loaded.credentialPairingIds, [PAIR_A]);
   });
 
-  it('recognizes Android Zone A origin + ImpNativeIntake in host_bridge and bounds Zone A staging store', async () => {
+  it('detects Zone A host platform + ImpNativeIntake in host_bridge and bounds Zone A staging store', async () => {
     if (typeof globalThis.HTMLElement === 'undefined') {
       (globalThis as Record<string, unknown>)['HTMLElement'] = class HTMLElement {};
     }
     const hb = await import('../src/host_bridge.ts');
     const zaNi = await import('../src/native_intake.ts');
 
-    assert.equal(hb.isAndroidZoneAOrigin('https://appassets.androidplatform.net'), true);
-    assert.equal(hb.isAndroidZoneAOrigin('https://appassets.androidplatform.net:443'), true);
-    assert.equal(hb.isAndroidZoneAOrigin('http://appassets.androidplatform.net'), false);
-    assert.equal(hb.isAndroidZoneAOrigin('https://evil.appassets.androidplatform.net'), false);
-    assert.equal(hb.isAndroidZoneAOrigin('https://appassets.androidplatform.net/sub'), false);
-
-    assert.equal(hb.detectZoneAHostPlatform({ location: { origin: hb.ANDROID_ZONE_A_ORIGIN } }), 'android');
     assert.equal(hb.detectZoneAHostPlatform({ webkit: { messageHandlers: { impZoneA: { postMessage: () => null } } } }), 'ios');
-    assert.equal(hb.detectZoneAHostPlatform({ location: { origin: 'https://example.com' } }), 'web');
+    assert.equal(hb.detectZoneAHostPlatform({}), 'web');
+    assert.equal(hb.detectZoneAHostPlatform(null), 'web');
 
     const fakeIntake = {
       async ready() { return { ok: true }; },
@@ -3798,14 +3792,14 @@ describe('instance.wipeSpacePartition and isValidWorkbenchSpaceId', () => {
       async checkMicrophonePermission() { return { status: 'prompt' }; },
       async requestMicrophonePermission() { return { status: 'granted' }; },
     };
-    const androidBridge = hb.createZoneAHostBridge({
+    const webBridge = hb.createZoneAHostBridge({
       handler: null,
-      platform: 'android',
+      platform: 'web',
       nativeIntake: fakeIntake,
     });
-    assert.equal(androidBridge.kind, 'unavailable');
-    assert.equal(androidBridge.platform, 'android');
-    assert.equal(androidBridge.nativeIntake, fakeIntake);
+    assert.equal(webBridge.kind, 'unavailable');
+    assert.equal(webBridge.platform, 'web');
+    assert.equal(webBridge.nativeIntake, fakeIntake);
 
     const attrs = new Map<string, string>();
     const root = {
@@ -3813,7 +3807,7 @@ describe('instance.wipeSpacePartition and isValidWorkbenchSpaceId', () => {
       setAttribute: (k: string, v: string) => { attrs.set(k, v); },
       removeAttribute: (k: string) => { attrs.delete(k); },
     };
-    const hc = hb.attachZoneAHostConstraints({ bridge: androidBridge, root, globalScope: null });
+    const hc = hb.attachZoneAHostConstraints({ bridge: webBridge, root, globalScope: null });
     assert.equal(attrs.get('data-imp-host'), undefined);
     hc.dispose();
 

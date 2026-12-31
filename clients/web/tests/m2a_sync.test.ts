@@ -1434,7 +1434,6 @@ describe('clients/web/core/sw.ts', () => {
     // Registration guards skip native Zone A origins and hotReload mode.
     const fakeSwc = { register: async () => { throw new Error('must not register'); } } as unknown as ServiceWorkerContainer;
     assert.equal((await registerServiceWorker({ serviceWorker: fakeSwc, caches: navCaches, origin: 'capacitor://localhost' })).supported, false);
-    assert.equal((await registerServiceWorker({ serviceWorker: fakeSwc, caches: navCaches, origin: 'https://appassets.androidplatform.net' })).supported, false);
     assert.equal((await registerServiceWorker({ serviceWorker: fakeSwc, caches: navCaches, origin: 'https://imp.example.test', hotReload: true })).supported, false);
     await swB.clearCaches();
     assert.deepEqual(await navCaches.keys(), []);
@@ -1886,7 +1885,6 @@ describe('clients/web/core/sw.ts', () => {
       sentMsgs.length = 0;
       assert.equal((await registerServiceWorker({ serviceWorker: hotSwc, caches: hrCaches, origin: 'capacitor://localhost', allowHotReload: true })).supported, false);
       assert.equal((await registerServiceWorker({ serviceWorker: hotSwc, caches: hrCaches, origin: 'capacitor://localhost', hotReload: true, allowHotReload: true })).supported, false);
-      assert.equal((await registerServiceWorker({ serviceWorker: hotSwc, caches: hrCaches, origin: 'https://appassets.androidplatform.net', hotReload: true, allowHotReload: true })).supported, false);
       assert.deepEqual(sentMsgs, []);
       assert.equal(regCount, 0);
 
@@ -1968,6 +1966,7 @@ describe('clients/web/core/host/sw.ts decoupled host facade', () => {
       ]) {
         assert.equal(mod.isNativeZoneAOrigin(orig), swDist.isNativeZoneAOrigin(orig), `isNativeZoneAOrigin(${String(orig)})`);
       }
+      assert.equal(mod.isNativeZoneAOrigin('https://appassets.androidplatform.net'), false);
     }
   });
 

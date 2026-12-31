@@ -471,8 +471,7 @@ Icons (bare / stale `?v=`)     | `no-cache`                             | No
     Skip registration when:
     1.  `navigator.serviceWorker` is absent (e.g., iOS `WKWebView`, insecure
         non-loopback HTTP);
-    2.  running inside bundled native Zone A (`capacitor://localhost` or
-        `https://appassets.androidplatform.net`);
+    2.  running inside bundled native Zone A (`capacitor://localhost`);
     3.  `hot_reload_watching` is true (`imp-hot-reload="1"`), unless the caller
         explicitly opts into `ui_version`-pinned hot-reload rollover via
         `allowHotReload: true` — enabled by `packages/workbench/ui/shell.ts`

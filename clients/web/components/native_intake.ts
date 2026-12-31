@@ -1,11 +1,10 @@
 // Shared 1:1 native-to-web intake contract, boundary parsers, bounded chunked
-// share-item reader, and idempotent buffered action router (iOS, Android & PWA).
+// share-item reader, and idempotent buffered action router (iOS & PWA).
 // Standalone lazy module (zero paired CSS, zero DOM component imports, zero /api/ calls).
 
 export const NATIVE_INTAKE_EVENT = 'imp:native-action' as const;
-export const ANDROID_ZONE_A_ORIGIN = 'https://appassets.androidplatform.net' as const;
 
-/** Canonical bounds matching iOS `NativeIntakeLimits` and Android `NativeIntakeConstants`. */
+/** Canonical bounds matching iOS `NativeIntakeLimits`. */
 export const NATIVE_INTAKE_LIMITS = Object.freeze({
   maxShareItems: 10,
   maxShareItemBytes: 25 * 1024 * 1024,
@@ -262,27 +261,6 @@ export function sanitizeShareHttpUrl(raw: unknown): string | null {
     return parsed.href;
   } catch {
     return null;
-  }
-}
-
-export function isAndroidZoneAOrigin(origin: string | null | undefined): boolean {
-  if (typeof origin !== 'string') return false;
-  const trimmed = origin.trim();
-  if (!trimmed || CTRL_OR_SPACE_RE.test(trimmed)) return false;
-  try {
-    const u = new URL(trimmed);
-    return (
-      u.protocol === 'https:'
-      && u.hostname.toLowerCase() === 'appassets.androidplatform.net'
-      && (u.port === '' || u.port === '443')
-      && !u.username
-      && !u.password
-      && (u.pathname === '' || u.pathname === '/')
-      && !u.search
-      && !u.hash
-    );
-  } catch {
-    return false;
   }
 }
 

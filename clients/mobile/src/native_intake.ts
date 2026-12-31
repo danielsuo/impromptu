@@ -1,4 +1,4 @@
-// Zone A native-intake adapter (iOS WKWebView & Android WebViewAssetLoader).
+// Zone A native-intake adapter (iOS WKWebView).
 // Defers actions while Zone B is opening/open so iOS can reclaim them for the
 // paired Workbench; when unconnected, stages recordings, shares, and quick
 // captures locally in bounded IndexedDB (with in-memory fallback) and clears

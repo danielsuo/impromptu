@@ -296,7 +296,6 @@ function assertBalancedSwiftDelimiters(relPath: string): string {
 
 const DEFAULT_IOS_CAPS = [
   'auth.session_v1',
-  'share.out_v1',
   'haptics.v1',
   'lifecycle.v1',
   'insets.v1',
