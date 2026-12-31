@@ -9,9 +9,12 @@ Subcommands:
   run         Discover and execute headless Chrome CDP/visual suites without
               aborting on the first failure, collect PNG screenshots, and emit
               ``visual-report.json`` plus a Markdown summary.
-  ios-report  Convert an iOS Simulator ``xcodebuild`` / ``xcresulttool`` run
-              and captured Simulator PNGs into the same ``visual-report.json``
-              schema and Markdown summary.
+  ios-report    Convert an iOS Simulator ``xcodebuild`` / ``xcresulttool`` run
+                and captured Simulator PNGs into the same ``visual-report.json``
+                schema and Markdown summary (indexing
+                ``ios-visual-matrix.json``).
+  emit-plugins  Discover all OSS ``plugin.toml`` / ``ui/plugin.toml`` UI
+                manifests and emit normalized JSON for Web CDP & iOS Simulator.
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from typing import Any
 
 Path = pathlib.Path
@@ -622,6 +626,123 @@ def _merge_crawler_report(
     result["errors"] = _dedup_cap(extra_failures + list(result["errors"]))
     result["geometry"] = _dedup_cap(extra_failures + list(result["geometry"]))
 
+  matrix_src = shot_dir / "web-visual-matrix.json"
+  if matrix_src.is_file():
+    meta = _promote_matrix_index(
+        matrix_src, shot_dir, out_dir, out_dir / "web-visual-matrix.json"
+    )
+    if meta is not None:
+      result["visual_matrix"] = meta
+
+
+def _rel_under_out(raw: Any, base_dir: Path, out_dir: Path) -> str | None:
+  if not isinstance(raw, str) or not raw:
+    return None
+  cand = (base_dir / raw).resolve()
+  try:
+    return cand.relative_to(out_dir.resolve()).as_posix()
+  except ValueError:
+    return raw
+
+
+def _promote_matrix_index(
+    src_path: Path,
+    base_dir: Path,
+    out_dir: Path,
+    dst_path: Path,
+) -> dict[str, Any] | None:
+  """Copy a visual-matrix JSON index to ``dst_path`` with out_dir-relative paths."""
+  try:
+    data = json.loads(src_path.read_text(encoding="utf-8"))
+  except (OSError, json.JSONDecodeError):
+    return None
+  if not isinstance(data, dict):
+    return None
+  sheets_out: list[dict[str, Any]] = []
+  sheet_paths: list[str] = []
+  for sh in data.get("contact_sheets") or []:
+    if isinstance(sh, dict):
+      item = dict(sh)
+      rel = _rel_under_out(item.get("file"), base_dir, out_dir)
+      if rel:
+        item["file"] = rel
+        sheet_paths.append(rel)
+      sheets_out.append(item)
+  if sheets_out:
+    data["contact_sheets"] = sheets_out
+  cells_out: list[dict[str, Any]] = []
+  for cell in data.get("cells") or []:
+    if isinstance(cell, dict):
+      item = dict(cell)
+      for key in ("file", "screenshot"):
+        if key in item and item[key]:
+          item[key] = _rel_under_out(item[key], base_dir, out_dir)
+      cells_out.append(item)
+  if isinstance(data.get("cells"), list):
+    data["cells"] = cells_out
+  dst_path.parent.mkdir(parents=True, exist_ok=True)
+  dst_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+  return {
+      "index_path": (
+          dst_path.resolve().relative_to(out_dir.resolve()).as_posix()
+      ),
+      "platform": str(data.get("platform", "")),
+      "pages_total": int(data.get("pages_total", 0) or 0),
+      "views_total": int(data.get("views_total", 0) or 0),
+      "cells_total": len(cells_out),
+      "contact_sheets": sheet_paths,
+  }
+
+
+def _recover_ios_matrix_from_attachments(
+    attachments_dir: Path, matrix_dir: Path
+) -> None:
+  """Recover deterministically named XCTAttachments via xcresulttool manifest."""
+  mf_path = attachments_dir / "manifest.json"
+  if not mf_path.is_file():
+    return
+  try:
+    entries = json.loads(mf_path.read_text(encoding="utf-8"))
+  except (OSError, json.JSONDecodeError):
+    return
+  if not isinstance(entries, list):
+    return
+  # xcresulttool appends `_<idx>_<UUID>.<ext>` to suggestedHumanReadableName.
+  suffix_re = re.compile(
+      r"_\d+_[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-"
+      r"[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}(\.[A-Za-z0-9]+)$"
+  )
+  att_root = attachments_dir.resolve()
+  matrix_dir.mkdir(parents=True, exist_ok=True)
+  for test_entry in entries:
+    if not isinstance(test_entry, dict):
+      continue
+    for att in test_entry.get("attachments") or []:
+      if not isinstance(att, dict):
+        continue
+      exported = att.get("exportedFileName")
+      human = att.get("suggestedHumanReadableName") or exported
+      if not isinstance(exported, str) or not isinstance(human, str):
+        continue
+      src = (attachments_dir / exported).resolve()
+      if not src.is_file() or not src.is_relative_to(att_root):
+        continue
+      clean = Path(suffix_re.sub(r"\1", human)).name
+      # Handle attachment names that already included `.png` / `.json` before
+      # xcresulttool appended a duplicate extension.
+      for ext in (".png", ".json"):
+        if clean.endswith(ext + ext):
+          clean = clean[: -len(ext)]
+      if not (
+          clean == "ios-visual-matrix.json"
+          or clean.startswith("contact-sheet-")
+          or clean.startswith("ios__")
+      ):
+        continue
+      dst = matrix_dir / clean
+      if not dst.exists():
+        shutil.copy2(src, dst)
+
 
 def _terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
   """Terminate a timed-out suite's process group with SIGTERM then SIGKILL."""
@@ -785,10 +906,12 @@ def prune_screenshots_to_budget(
         prio = 0
       elif is_failed:
         prio = 1
-      elif is_core:
+      elif is_core and p.name.startswith("contact-sheet-"):
         prio = 2
-      else:
+      elif is_core:
         prio = 3
+      else:
+        prio = 4
       entries.append((prio, size, rel, suite))
 
   pruned = 0
@@ -864,6 +987,15 @@ def render_markdown_summary(report: dict[str, Any]) -> str:
           f" {cs.get('views_walked')}/{cs.get('views_total')} views,"
           f" {cs.get('cells_checked')} cells ({vps} × {schemes},"
           f" {cs.get('scrollers_checked')} scrollers probed)"
+      )
+    vm = suite.get("visual_matrix")
+    if isinstance(vm, dict):
+      sheets = vm.get("contact_sheets") or []
+      lines.append(
+          f"- **Visual matrix:** `{vm.get('index_path')}` — "
+          f"{vm.get('pages_total')} pages, {vm.get('views_total')} views, "
+          f"{vm.get('cells_total')} screenshots, "
+          f"{len(sheets)} contact sheet(s)"
       )
 
   failed = [x for x in report["suites"] if x["status"] == "failed"]
@@ -997,7 +1129,7 @@ def _prepare_out_dir(out_dir: Path, root: Path) -> None:
     target = out_dir / sub
     if target.exists():
       shutil.rmtree(target)
-  for fn in ("visual-report.json", "summary.md"):
+  for fn in ("visual-report.json", "summary.md", "web-visual-matrix.json"):
     target = out_dir / fn
     if target.exists():
       target.unlink()
@@ -1268,6 +1400,24 @@ def cmd_ios_report(args: argparse.Namespace) -> int:
           if _GEOMETRY_LINE_RE.search(line):
             geometry.append(line.strip())
 
+  matrix_dir = (
+      Path(args.matrix_dir.strip()).resolve()
+      if args.matrix_dir.strip()
+      else (out_dir / "screenshots" / "matrix")
+  )
+  matrix_src = matrix_dir / "ios-visual-matrix.json"
+  if not matrix_src.is_file():
+    _recover_ios_matrix_from_attachments(
+        out_dir / "screenshots" / "attachments", matrix_dir
+    )
+  ios_matrix_meta: dict[str, Any] | None = None
+  if matrix_src.is_file():
+    ios_matrix_meta = _promote_matrix_index(
+        matrix_src, matrix_dir, out_dir, out_dir / "ios-visual-matrix.json"
+    )
+    if ios_matrix_meta is None:
+      errors.append(f"invalid ios-visual-matrix.json at {matrix_src}")
+
   screenshots = _collect_pngs(out_dir / "screenshots", out_dir)
   shot_bytes = sum(
       (out_dir / r).stat().st_size
@@ -1322,6 +1472,22 @@ def cmd_ios_report(args: argparse.Namespace) -> int:
       errors.insert(
           0, f"ImpromptuTests reported {counts['fail']} failed test(s)"
       )
+    if passed and args.require_matrix:
+      if ios_matrix_meta is None:
+        passed = False
+        errors.insert(
+            0,
+            "missing ios-visual-matrix.json (expected in"
+            f" {matrix_dir} or xcresult attachments)",
+        )
+      elif not ios_matrix_meta.get("contact_sheets") or (
+          ios_matrix_meta.get("cells_total", 0) <= 0
+      ):
+        passed = False
+        errors.insert(
+            0,
+            "ios-visual-matrix.json missing screenshots or contact sheets",
+        )
     status = "passed" if passed else "failed"
     if not passed and not errors:
       errors.append(f"xcodebuild test exited with code {exit_code}")
@@ -1353,6 +1519,8 @@ def cmd_ios_report(args: argparse.Namespace) -> int:
     suite_entry["skip_reason"] = skip_reason
   if xc_summary_rel:
     suite_entry["xcresult_summary"] = xc_summary_rel
+  if ios_matrix_meta is not None:
+    suite_entry["visual_matrix"] = ios_matrix_meta
 
   report = _build_report(
       job=args.job_name,
@@ -1380,6 +1548,190 @@ def cmd_ios_report(args: argparse.Namespace) -> int:
       print(f"  FAIL ImpromptuTests: {_clip(err, 200)}", flush=True)
     print(f"    repro: {repro}", flush=True)
   return 0 if report["passed"] else 1
+
+
+def _camel(key: str) -> str:
+  parts = key.split("_")
+  return parts[0] + "".join(p[:1].upper() + p[1:] for p in parts[1:])
+
+
+def _camel_deep(val: Any, pbase: str) -> Any:
+  """Convert plugin.toml page keys to camelCase and rewrite asset URL fields."""
+  if isinstance(val, list):
+    return [_camel_deep(x, pbase) for x in val]
+  if isinstance(val, dict):
+    out: dict[str, Any] = {}
+    for k, v in val.items():
+      if k == "spec_ref" and isinstance(v, str):
+        out["specUrl"] = f"{pbase}/{v}"
+      elif k == "frame_entry" and isinstance(v, str):
+        out["frameUrl"] = f"{pbase}/{v}"
+      elif k == "detail_frame_entry" and isinstance(v, str):
+        out["detailFrameUrl"] = f"{pbase}/{v}"
+      elif k == "param_defaults" and isinstance(v, dict):
+        out["paramDefaults"] = v
+      else:
+        out[_camel(k)] = _camel_deep(v, pbase)
+    return out
+  return val
+
+
+def discover_ui_plugins(
+    root: Path,
+    sha: str,
+    plugin_url_template: str = "/plugin-assets/{name}/{sha}",
+    *,
+    include_pkg_dir: bool = True,
+) -> list[dict[str, Any]]:
+  """Discover every OSS plugin.toml / ui/plugin.toml declaring UI assets."""
+  root_res = root.resolve()
+  cands: list[tuple[Path, Path]] = []
+  for top in ("agent", "packages", "state"):
+    tdir = root_res / top
+    if not tdir.is_dir():
+      continue
+    dirs: list[Path] = []
+    if (tdir / "plugin.toml").is_file() or (
+        tdir / "ui" / "plugin.toml"
+    ).is_file():
+      dirs.append(tdir)
+    for ch in sorted(tdir.iterdir()):
+      if ch.is_dir() and ch.name not in (
+          "target",
+          "dist",
+          "tests",
+          "node_modules",
+      ):
+        dirs.append(ch)
+    for d in dirs:
+      seen_mfs: set[Path] = set()
+      for mf in (d / "plugin.toml", d / "ui" / "plugin.toml"):
+        if mf.is_file():
+          seen_mfs.add(mf.resolve())
+          cands.append((d, mf))
+      pkgt = d / "package.toml"
+      if pkgt.is_file():
+        try:
+          pdata = tomllib.loads(pkgt.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+          continue
+        slots = pdata.get("slots")
+        if isinstance(slots, dict) and isinstance(slots.get("ui"), dict):
+          mrel = slots["ui"].get("manifest")
+          if isinstance(mrel, str) and mrel:
+            mp = (d / mrel).resolve()
+            if (
+                mp.is_file()
+                and mp.is_relative_to(root_res)
+                and mp not in seen_mfs
+            ):
+              cands.append((d, mp))
+
+  seen: dict[str, dict[str, Any]] = {}
+  for pkg_dir, mf in cands:
+    data = tomllib.loads(mf.read_text(encoding="utf-8"))
+    ui = data.get("ui")
+    if not isinstance(ui, dict):
+      continue
+    name = str(data.get("name") or pkg_dir.name)
+    if not (ui.get("entry") or ui.get("pages") or ui.get("blocks")):
+      continue
+    pbase = plugin_url_template.format(name=name, sha=sha)
+    entry_rel = ui.get("entry")
+    styles = [
+        f"{pbase}/{s}"
+        for s in (ui.get("styles") or [])
+        if isinstance(s, str)
+    ]
+    pages: list[dict[str, Any]] = []
+    for pg in ui.get("pages") or []:
+      if not isinstance(pg, dict) or not pg.get("id"):
+        continue
+      out_pg = {"plugin": name, **_camel_deep(pg, pbase)}
+      out_pg.setdefault("mode", "module")
+      out_pg.setdefault("layout", "pane")
+      out_pg.setdefault("nav", "none")
+      pages.append(out_pg)
+    blocks: list[dict[str, Any]] = []
+    for blk in ui.get("blocks") or []:
+      if not isinstance(blk, dict) or not blk.get("kind"):
+        continue
+      reps: list[dict[str, Any]] = []
+      for r in blk.get("representations") or []:
+        if isinstance(r, dict):
+          ro = {_camel(k): v for k, v in r.items()}
+          if isinstance(r.get("entry"), str):
+            ro["entryUrl"] = f"{pbase}/{r['entry']}"
+          if isinstance(r.get("spec_ref"), str):
+            ro["specUrl"] = f"{pbase}/{r['spec_ref']}"
+          reps.append(ro)
+      bo: dict[str, Any] = {
+          "kind": blk["kind"],
+          "title": blk.get("title", blk["kind"]),
+          "description": blk.get("description", ""),
+          "representations": reps,
+      }
+      if isinstance(blk.get("capabilities"), dict):
+        bo["capabilities"] = blk["capabilities"]
+      blocks.append(bo)
+    me: dict[str, Any] = {
+        "name": name,
+        "sha16": sha,
+        "trust": "first-party",
+        "ring": "ring1a",
+        "styleUrls": styles,
+        "omnibox": {"enabled": True},
+        "blocks": blocks,
+    }
+    if isinstance(entry_rel, str) and (pkg_dir / entry_rel).is_file():
+      me["entryUrl"] = f"{pbase}/{entry_rel}"
+    if (pkg_dir / "ui" / "dist" / "boot.js").is_file():
+      me["bootUrl"] = f"{pbase}/ui/dist/boot.js"
+    if pages:
+      me["pages"] = pages
+    caps = (ui.get("capabilities") or {}).get("capabilities")
+    if isinstance(caps, list) and caps:
+      me["capabilities"] = caps
+    prev = seen.get(name)
+    if prev is None or (pages and not prev["pages"]):
+      rec: dict[str, Any] = {
+          "name": name,
+          "manifestEntry": me,
+          "pages": pages,
+      }
+      if include_pkg_dir:
+        rec["pkgDir"] = str(pkg_dir)
+      seen[name] = rec
+  return [seen[k] for k in sorted(seen)]
+
+
+def cmd_emit_plugins(args: argparse.Namespace) -> int:
+  """Emit normalized OSS UI plugin manifest JSON for Web CDP & iOS tests."""
+  root = Path(args.root).resolve()
+  sha = args.sha.strip()
+  if not sha:
+    mf_path = root / "clients" / "web" / "dist" / "asset_manifest.json"
+    if mf_path.is_file():
+      mf = json.loads(mf_path.read_text(encoding="utf-8"))
+      cand = str(mf.get("asset_manifest_hash", ""))
+      if re.fullmatch(r"[0-9a-f]{16}", cand):
+        sha = cand
+    if not sha:
+      sha = "0123456789abcdef"
+  plugins = discover_ui_plugins(
+      root,
+      sha,
+      args.plugin_url_template,
+      include_pkg_dir=not args.omit_pkg_dir,
+  )
+  text = json.dumps(plugins, indent=2 if args.out else None) + "\n"
+  if args.out.strip():
+    out_path = Path(args.out.strip())
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(text, encoding="utf-8")
+  else:
+    sys.stdout.write(text)
+  return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1443,8 +1795,27 @@ def build_parser() -> argparse.ArgumentParser:
   p_ios.add_argument("--duration-ms", type=int, default=0)
   p_ios.add_argument("--xcresult-summary", default="")
   p_ios.add_argument("--log-file", default="")
+  p_ios.add_argument("--matrix-dir", default="")
+  p_ios.add_argument(
+      "--require-matrix",
+      action="store_true",
+      help="Fail if ios-visual-matrix.json or its contact sheets are missing.",
+  )
   p_ios.add_argument("--summary-file", default="")
   p_ios.set_defaults(func=cmd_ios_report)
+
+  p_emit = sub.add_parser(
+      "emit-plugins",
+      help="Emit normalized OSS UI plugin manifests as JSON.",
+  )
+  p_emit.add_argument("--root", default=default_root)
+  p_emit.add_argument("--sha", default="")
+  p_emit.add_argument(
+      "--plugin-url-template", default="/plugin-assets/{name}/{sha}"
+  )
+  p_emit.add_argument("--omit-pkg-dir", action="store_true")
+  p_emit.add_argument("--out", default="")
+  p_emit.set_defaults(func=cmd_emit_plugins)
 
   return parser
 

@@ -56,6 +56,7 @@
     A10000000000000000000052 /* ImpromptuNotificationService.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = B10000000000000000000094 /* ImpromptuNotificationService.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
     A10000000000000000000053 /* ImpromptuShare.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = B10000000000000000000095 /* ImpromptuShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
     A10000000000000000000061 /* WebViewKeyboardGeometryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000061 /* WebViewKeyboardGeometryTests.swift */; };
+    A10000000000000000000062 /* VisualMatrixTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000062 /* VisualMatrixTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -183,6 +184,7 @@
     B10000000000000000000050 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
     B10000000000000000000051 /* ImpromptuShare.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ImpromptuShare.entitlements; sourceTree = "<group>"; };
     B10000000000000000000061 /* WebViewKeyboardGeometryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebViewKeyboardGeometryTests.swift; sourceTree = "<group>"; };
+    B10000000000000000000062 /* VisualMatrixTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VisualMatrixTests.swift; sourceTree = "<group>"; };
     B10000000000000000000091 /* libImpromptuIOSCore.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libImpromptuIOSCore.a; sourceTree = BUILT_PRODUCTS_DIR; };
     B10000000000000000000092 /* Impromptu.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Impromptu.app; sourceTree = BUILT_PRODUCTS_DIR; };
     B10000000000000000000093 /* ImpromptuLiveActivityExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ImpromptuLiveActivityExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -363,6 +365,7 @@
       isa = PBXGroup;
       children = (
         B10000000000000000000061 /* WebViewKeyboardGeometryTests.swift */,
+        B10000000000000000000062 /* VisualMatrixTests.swift */,
       );
       name = ImpromptuTests;
       path = Tests/ImpromptuTests;
@@ -471,6 +474,7 @@
       buildPhases = (
         D30000000000000000000006 /* Sources */,
         D10000000000000000000006 /* Frameworks */,
+        D50000000000000000000003 /* Stage Visual Matrix Test Fixtures */,
       );
       buildRules = (
       );
@@ -615,6 +619,25 @@
       shellPath = /bin/bash;
       shellScript = "set -euo pipefail\nbash \"${SRCROOT}/scripts/build_rust_phase.sh\"\n";
     };
+    D50000000000000000000003 /* Stage Visual Matrix Test Fixtures */ = {
+      isa = PBXShellScriptBuildPhase;
+      alwaysOutOfDate = 1;
+      buildActionMask = 2147483647;
+      files = (
+      );
+      inputFileListPaths = (
+      );
+      inputPaths = (
+      );
+      name = "Stage Visual Matrix Test Fixtures";
+      outputFileListPaths = (
+      );
+      outputPaths = (
+      );
+      runOnlyForDeploymentPostprocessing = 0;
+      shellPath = /bin/bash;
+      shellScript = "set -euo pipefail\nbash \"${SRCROOT}/scripts/stage_test_fixtures.sh\"\n";
+    };
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -694,6 +717,7 @@
       buildActionMask = 2147483647;
       files = (
         A10000000000000000000061 /* WebViewKeyboardGeometryTests.swift in Sources */,
+        A10000000000000000000062 /* VisualMatrixTests.swift in Sources */,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };

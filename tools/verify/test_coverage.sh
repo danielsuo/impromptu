@@ -846,6 +846,59 @@ else
   fail "stdin forkserver launcher failed: $(cat "${FS_ERR}")"
 fi
 
+# Visual matrix coverage gate in --surface --check-ratchet (red -> green).
+VM_WS="${TMP_ROOT}/vm_ws"
+mkdir -p "${VM_WS}/packages/demo" "${VM_WS}/clients/web/tests" \
+  "${VM_WS}/clients/mobile/ios/Tests/ImpromptuTests" "${VM_WS}/tools/verify"
+cat > "${VM_WS}/Cargo.toml" <<'EOF'
+[workspace]
+members = []
+EOF
+cat > "${VM_WS}/packages/demo/plugin.toml" <<'EOF'
+name = "demo"
+[[ui.pages]]
+id = "chat"
+title = "Chat"
+[[ui.pages]]
+id = "dummy_new"
+title = "Dummy New"
+EOF
+cat > "${VM_WS}/clients/web/tests/surface_crawler_cdp.test.ts" <<'EOF'
+// visual_matrix.json -> web-visual-matrix.json
+EOF
+cat > "${VM_WS}/clients/mobile/ios/Tests/ImpromptuTests/VisualMatrixTests.swift" <<'EOF'
+// visual_matrix -> ios-visual-matrix.json IMP_IOS_VISUAL_OUT
+EOF
+cat > "${VM_WS}/tools/verify/visual_matrix.json" <<'EOF'
+{
+  "schema_version": 1,
+  "ios_modes": ["portrait-dark", "portrait-light", "portrait-dark-kb", "landscape-dark"],
+  "web_required_viewports": ["1440x900", "390x844"],
+  "web_schemes": ["dark", "light"],
+  "views": [
+    {"id": "chat", "page": "chat", "composer": true, "web": true, "ios": true}
+  ]
+}
+EOF
+bash "${COV_SH}" --root "${VM_WS}" --surface --update-ratchet >/dev/null 2>&1 || true
+expect_fail_contains "visual matrix gate fails --check-ratchet on unregistered view" \
+  "surface.visual_matrix:" \
+  --root "${VM_WS}" --surface --check-ratchet
+cat > "${VM_WS}/tools/verify/visual_matrix.json" <<'EOF'
+{
+  "schema_version": 1,
+  "ios_modes": ["portrait-dark", "portrait-light", "portrait-dark-kb", "landscape-dark"],
+  "web_required_viewports": ["1440x900", "390x844"],
+  "web_schemes": ["dark", "light"],
+  "views": [
+    {"id": "chat", "page": "chat", "composer": true, "web": true, "ios": true},
+    {"id": "dummy_new", "page": "dummy_new", "composer": false, "web": true, "ios": true}
+  ]
+}
+EOF
+expect_pass "visual matrix gate passes --check-ratchet once registered in Web + iOS" \
+  --root "${VM_WS}" --surface --check-ratchet
+
 echo "=== [test_coverage] ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [[ "${FAIL_COUNT}" -ne 0 ]]; then
   exit 1

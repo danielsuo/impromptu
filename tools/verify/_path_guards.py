@@ -5809,3 +5809,447 @@ def scan_frontend_cdp_rmsync(
             "`clients/web/tests/craft_tier_a.ts`",
         ))
   return findings, scanned
+
+
+# ---------------------------------------------------------------------------
+# Full-view visual screenshot matrix coverage & permanent iOS-purity gates
+# ---------------------------------------------------------------------------
+
+VISUAL_MATRIX_CAT = "visual-matrix-coverage"
+IOS_PURITY_CAT = "ios-purity"
+
+_VISUAL_MATRIX_REL = "tools/verify/visual_matrix.json"
+_WEB_MATRIX_RUNNER_REL = "clients/web/tests/surface_crawler_cdp.test.ts"
+_IOS_MATRIX_DIR_REL = "clients/mobile/ios/Tests/ImpromptuTests"
+_IOS_MATRIX_RUNNER_REL = (
+    "clients/mobile/ios/Tests/ImpromptuTests/VisualMatrixTests.swift"
+)
+_IOS_PBXPROJ_REL = "clients/mobile/ios/Impromptu.xcodeproj/project.pbxproj"
+_REQUIRED_IOS_MODES = frozenset({
+    "portrait-dark",
+    "portrait-light",
+    "portrait-dark-kb",
+    "landscape-dark",
+})
+_REQUIRED_WEB_VIEWPORTS = frozenset({"1440x900", "390x844"})
+_REQUIRED_WEB_SCHEMES = frozenset({"dark", "light"})
+
+
+def _discover_registered_ui_pages(
+    root: pathlib.Path,
+) -> tuple[set[str], set[str], list[tuple[str, str, str]]]:
+  """Collect OSS [[ui.pages]] IDs and specs/feature-map.toml ui.page.* IDs."""
+  root_res = root.resolve()
+  manifest_pages: set[str] = set()
+  fmap_pages: set[str] = set()
+  findings: list[tuple[str, str, str]] = []
+  manifests: dict[str, pathlib.Path] = {}
+
+  for top in ("agent", "packages", "state"):
+    tdir = root_res / top
+    if not tdir.is_dir():
+      continue
+    dirs: list[pathlib.Path] = []
+    if any(
+        (tdir / rel).is_file()
+        for rel in ("plugin.toml", "ui/plugin.toml", "package.toml")
+    ):
+      dirs.append(tdir)
+    for ch in sorted(tdir.iterdir()):
+      if ch.is_dir() and ch.name not in (SKIP_DIRS | {"dist", "tests"}):
+        dirs.append(ch)
+    for d in dirs:
+      for cand in (d / "plugin.toml", d / "ui" / "plugin.toml"):
+        if cand.is_file():
+          manifests[cand.relative_to(root_res).as_posix()] = cand
+      pkgt = d / "package.toml"
+      if pkgt.is_file():
+        try:
+          pdata = tomllib.loads(pkgt.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+          continue
+        slots = pdata.get("slots")
+        if isinstance(slots, dict) and isinstance(slots.get("ui"), dict):
+          mrel = slots["ui"].get("manifest")
+          if isinstance(mrel, str) and mrel:
+            mp = (d / mrel).resolve()
+            if mp.is_file() and mp.is_relative_to(root_res):
+              manifests[mp.relative_to(root_res).as_posix()] = mp
+
+  for rel in sorted(manifests):
+    mf = manifests[rel]
+    try:
+      data = tomllib.loads(mf.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+      findings.append((VISUAL_MATRIX_CAT, rel, f"invalid TOML: {exc}"))
+      continue
+    ui = data.get("ui")
+    if not isinstance(ui, dict):
+      continue
+    for pg in ui.get("pages") or []:
+      if isinstance(pg, dict) and isinstance(pg.get("id"), str) and pg["id"]:
+        manifest_pages.add(pg["id"])
+
+  fmap_path = root_res / "specs" / "feature-map.toml"
+  if fmap_path.is_file():
+    try:
+      fdata = tomllib.loads(fmap_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+      findings.append(
+          (VISUAL_MATRIX_CAT, "specs/feature-map.toml", f"invalid TOML: {exc}")
+      )
+    else:
+      for feat in fdata.get("feature") or []:
+        if not isinstance(feat, dict):
+          continue
+        fid = feat.get("id")
+        if isinstance(fid, str) and fid.startswith("ui.page."):
+          pid = fid[len("ui.page.") :].strip()
+          if pid:
+            fmap_pages.add(pid)
+
+  return manifest_pages, fmap_pages, findings
+
+
+def scan_visual_matrix_coverage(
+    root: pathlib.Path,
+) -> tuple[list[tuple[str, str, str]], dict[str, object]]:
+  """Require every [[ui.pages]] & ui.page.* view in both Web and iOS matrices.
+
+  Activates whenever ``tools/verify/visual_matrix.json``, the Web CDP crawler
+  (``surface_crawler_cdp.test.ts``), or
+  ``clients/mobile/ios/Tests/ImpromptuTests`` is present so deleting the
+  manifest fails closed while unrelated minimal test fixtures stay unaffected.
+
+  Args:
+    root: Repository root directory to inspect.
+
+  Returns:
+    A ``(findings, summary)`` pair where ``findings`` contains
+    ``(category, location, message)`` tuples and ``summary`` reports coverage
+    counts and missing/stale page IDs.
+  """
+  root_res = root.resolve()
+  matrix_path = root_res / _VISUAL_MATRIX_REL
+  web_runner = root_res / _WEB_MATRIX_RUNNER_REL
+  ios_dir = root_res / _IOS_MATRIX_DIR_REL
+  ios_runner = root_res / _IOS_MATRIX_RUNNER_REL
+  pbxproj = root_res / _IOS_PBXPROJ_REL
+
+  if (
+      not matrix_path.is_file()
+      and not web_runner.is_file()
+      and not ios_dir.is_dir()
+  ):
+    return [], {
+        "active": False,
+        "total": 0,
+        "web_covered": 0,
+        "ios_covered": 0,
+        "missing_web": [],
+        "missing_ios": [],
+        "stale": [],
+        "findings": [],
+    }
+
+  manifest_pages, fmap_pages, findings = _discover_registered_ui_pages(root_res)
+  expected = manifest_pages | fmap_pages
+  web_pages: set[str] = set()
+  ios_pages: set[str] = set()
+
+  if not matrix_path.is_file():
+    findings.append((
+        VISUAL_MATRIX_CAT,
+        _VISUAL_MATRIX_REL,
+        "missing canonical visual_matrix.json manifest",
+    ))
+  else:
+    try:
+      data = json.loads(matrix_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+      findings.append(
+          (VISUAL_MATRIX_CAT, _VISUAL_MATRIX_REL, f"invalid JSON: {exc}")
+      )
+      data = None
+    if isinstance(data, dict):
+      if data.get("schema_version") != 1:
+        findings.append((
+            VISUAL_MATRIX_CAT,
+            _VISUAL_MATRIX_REL,
+            "expected schema_version = 1",
+        ))
+      ios_modes = set(data.get("ios_modes") or [])
+      missing_modes = sorted(_REQUIRED_IOS_MODES - ios_modes)
+      if missing_modes:
+        findings.append((
+            VISUAL_MATRIX_CAT,
+            _VISUAL_MATRIX_REL,
+            f"ios_modes missing required mode(s): {', '.join(missing_modes)}",
+        ))
+      web_vps = set(data.get("web_required_viewports") or [])
+      missing_vps = sorted(_REQUIRED_WEB_VIEWPORTS - web_vps)
+      if missing_vps:
+        findings.append((
+            VISUAL_MATRIX_CAT,
+            _VISUAL_MATRIX_REL,
+            "web_required_viewports missing required viewport(s):"
+            f" {', '.join(missing_vps)}",
+        ))
+      web_schemes = set(data.get("web_schemes") or [])
+      missing_schemes = sorted(_REQUIRED_WEB_SCHEMES - web_schemes)
+      if missing_schemes:
+        findings.append((
+            VISUAL_MATRIX_CAT,
+            _VISUAL_MATRIX_REL,
+            "web_schemes missing required scheme(s):"
+            f" {', '.join(missing_schemes)}",
+        ))
+      views = data.get("views")
+      if not isinstance(views, list):
+        findings.append((
+            VISUAL_MATRIX_CAT,
+            _VISUAL_MATRIX_REL,
+            "`views` must be a JSON array",
+        ))
+      else:
+        seen_ids: set[str] = set()
+        has_composer = False
+        for idx, entry in enumerate(views):
+          if not isinstance(entry, dict):
+            findings.append((
+                VISUAL_MATRIX_CAT,
+                _VISUAL_MATRIX_REL,
+                f"views[{idx}] must be an object",
+            ))
+            continue
+          vid = entry.get("id")
+          page = entry.get("page")
+          if not isinstance(vid, str) or not vid.strip():
+            findings.append((
+                VISUAL_MATRIX_CAT,
+                _VISUAL_MATRIX_REL,
+                f"views[{idx}] missing non-empty `id`",
+            ))
+            continue
+          if vid in seen_ids:
+            findings.append((
+                VISUAL_MATRIX_CAT,
+                _VISUAL_MATRIX_REL,
+                f"duplicate view id `{vid}`",
+            ))
+          seen_ids.add(vid)
+          if not isinstance(page, str) or not page.strip():
+            findings.append((
+                VISUAL_MATRIX_CAT,
+                _VISUAL_MATRIX_REL,
+                f"view `{vid}` missing non-empty `page`",
+            ))
+            continue
+          web_flag = entry.get("web")
+          ios_flag = entry.get("ios")
+          composer_flag = entry.get("composer")
+          if isinstance(web_flag, bool) and web_flag:
+            web_pages.add(page)
+          if isinstance(ios_flag, bool) and ios_flag:
+            ios_pages.add(page)
+            if isinstance(composer_flag, bool) and composer_flag:
+              has_composer = True
+        if expected and not has_composer:
+          findings.append((
+              VISUAL_MATRIX_CAT,
+              _VISUAL_MATRIX_REL,
+              (
+                  "at least one iOS view must set `composer: true` for"
+                  " portrait-dark-kb coverage"
+              ),
+          ))
+    elif data is not None:
+      findings.append((
+          VISUAL_MATRIX_CAT,
+          _VISUAL_MATRIX_REL,
+          "top-level JSON value must be an object",
+      ))
+
+  missing_web = sorted(expected - web_pages)
+  missing_ios = sorted(expected - ios_pages)
+  stale = sorted((web_pages | ios_pages) - expected)
+  for pid in missing_web:
+    findings.append((
+        VISUAL_MATRIX_CAT,
+        _VISUAL_MATRIX_REL,
+        f"registered view `{pid}` missing from Web CDP visual matrix"
+        f" (`web: true` in {_VISUAL_MATRIX_REL} / {_WEB_MATRIX_RUNNER_REL})",
+    ))
+  for pid in missing_ios:
+    findings.append((
+        VISUAL_MATRIX_CAT,
+        _VISUAL_MATRIX_REL,
+        f"registered view `{pid}` missing from iOS Simulator visual matrix"
+        f" (`ios: true` in {_VISUAL_MATRIX_REL} / {_IOS_MATRIX_RUNNER_REL})",
+    ))
+  for pid in stale:
+    findings.append((
+        VISUAL_MATRIX_CAT,
+        _VISUAL_MATRIX_REL,
+        f"stale visual matrix page `{pid}` is not declared in any"
+        " [[ui.pages]] manifest or specs/feature-map.toml",
+    ))
+
+  if not web_runner.is_file():
+    findings.append((
+        VISUAL_MATRIX_CAT,
+        _WEB_MATRIX_RUNNER_REL,
+        "missing Web CDP full-view visual matrix runner",
+    ))
+  else:
+    web_txt = web_runner.read_text(encoding="utf-8", errors="ignore")
+    for needle in ("visual_matrix.json", "web-visual-matrix.json"):
+      if needle not in web_txt:
+        findings.append((
+            VISUAL_MATRIX_CAT,
+            _WEB_MATRIX_RUNNER_REL,
+            f"Web CDP visual matrix runner must reference `{needle}`",
+        ))
+
+  if not ios_runner.is_file():
+    findings.append((
+        VISUAL_MATRIX_CAT,
+        _IOS_MATRIX_RUNNER_REL,
+        "missing real iOS Simulator full-view visual matrix runner",
+    ))
+  else:
+    ios_txt = ios_runner.read_text(encoding="utf-8", errors="ignore")
+    for needle in (
+        "visual_matrix",
+        "ios-visual-matrix.json",
+        "IMP_IOS_VISUAL_OUT",
+    ):
+      if needle not in ios_txt:
+        findings.append((
+            VISUAL_MATRIX_CAT,
+            _IOS_MATRIX_RUNNER_REL,
+            f"iOS Simulator visual matrix runner must reference `{needle}`",
+        ))
+
+  if pbxproj.is_file():
+    pbx_txt = pbxproj.read_text(encoding="utf-8", errors="ignore")
+    for needle in ("VisualMatrixTests.swift", "stage_test_fixtures.sh"):
+      if needle not in pbx_txt:
+        findings.append((
+            VISUAL_MATRIX_CAT,
+            _IOS_PBXPROJ_REL,
+            f"ImpromptuTests Xcode target must wire `{needle}`",
+        ))
+
+  summary: dict[str, object] = {
+      "active": True,
+      "total": len(expected),
+      "web_covered": len(expected & web_pages),
+      "ios_covered": len(expected & ios_pages),
+      "missing_web": missing_web,
+      "missing_ios": missing_ios,
+      "stale": stale,
+      "findings": [f"{loc}: {msg}" for _, loc, msg in findings],
+  }
+  return findings, summary
+
+
+_IOS_PURITY_WEB_EXTS = frozenset(
+    {".ts", ".tsx", ".js", ".mjs", ".css", ".html", ".rs"}
+)
+_IOS_PURITY_SKIP_DIRS = SKIP_DIRS | {"tests", "Tests"}
+_IOS_PURITY_FORBIDDEN_RE = re.compile(
+    r"(?i:data-imp-host-kb|data-imp-host-height)"
+    r"|obscuredContentInsets"
+    r"|UIResponder\.keyboard[A-Za-z0-9_]*"
+)
+_IOS_PURITY_SWIFT_INSET_RE = re.compile(r"--imp-inset-[A-Za-z0-9_-]*")
+
+
+def scan_ios_purity(
+    root: pathlib.Path,
+) -> list[tuple[str, str, str]]:
+  """Ban iOS-specific keyboard/inset layout forks across Web, plugin UI, & iOS.
+
+  Forbids ``data-imp-host-kb``, ``data-imp-host-height``,
+  ``obscuredContentInsets``, and ``UIResponder.keyboard*`` observers across
+  non-test files in ``clients/web/**``, ``packages/**/ui/**``, ``agent/ui/**``,
+  ``clients/mobile/ios/App/**``, and ``clients/mobile/ios/Sources/**``, plus any
+  Swift-to-JS ``--imp-inset-*`` CSS writes/references inside
+  ``clients/mobile/ios/{App,Sources}/**``.
+
+  Args:
+    root: Repository root directory to inspect.
+
+  Returns:
+    List of ``(category, location, message)`` violation tuples.
+  """
+  root_res = root.resolve()
+  findings: list[tuple[str, str, str]] = []
+
+  web_roots: list[pathlib.Path] = [
+      root_res / "clients" / "web",
+      root_res / "agent" / "ui",
+  ]
+  pkgs_dir = root_res / "packages"
+  if pkgs_dir.is_dir():
+    for dp, dns, _ in os.walk(pkgs_dir):
+      dns[:] = sorted(d for d in dns if d not in _IOS_PURITY_SKIP_DIRS)
+      if "ui" in dns:
+        web_roots.append(pathlib.Path(dp) / "ui")
+        dns.remove("ui")
+
+  swift_roots = [
+      root_res / "clients" / "mobile" / "ios" / "App",
+      root_res / "clients" / "mobile" / "ios" / "Sources",
+  ]
+
+  def _scan_tree(
+      base: pathlib.Path, exts: frozenset[str], *, check_inset: bool
+  ) -> None:
+    if not base.is_dir():
+      return
+    for dp, dns, fns in os.walk(base):
+      dns[:] = sorted(d for d in dns if d not in _IOS_PURITY_SKIP_DIRS)
+      dpath = pathlib.Path(dp)
+      for fn in sorted(fns):
+        fp = dpath / fn
+        if fp.suffix not in exts or not fp.is_file():
+          continue
+        try:
+          txt = fp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+          continue
+        has_common = _IOS_PURITY_FORBIDDEN_RE.search(txt) is not None
+        has_inset = (
+            check_inset and _IOS_PURITY_SWIFT_INSET_RE.search(txt) is not None
+        )
+        if not has_common and not has_inset:
+          continue
+        rel = fp.relative_to(root_res).as_posix()
+        for lineno, line in enumerate(txt.splitlines(), start=1):
+          if has_common:
+            m = _IOS_PURITY_FORBIDDEN_RE.search(line)
+            if m is not None:
+              findings.append((
+                  IOS_PURITY_CAT,
+                  f"{rel}:{lineno}",
+                  f"forbidden iOS keyboard/layout fork `{m.group(0)}`"
+                  " (keep iOS a thin full-bleed PWA view driven by"
+                  " visualViewport and env(safe-area-inset-*))",
+              ))
+          if has_inset:
+            mi = _IOS_PURITY_SWIFT_INSET_RE.search(line)
+            if mi is not None:
+              findings.append((
+                  IOS_PURITY_CAT,
+                  f"{rel}:{lineno}",
+                  f"forbidden Swift-to-JS `{mi.group(0)}` CSS write/reference"
+                  " (native shell must not mutate web `--imp-inset-*` vars)",
+              ))
+
+  for wr in sorted(web_roots):
+    _scan_tree(wr, _IOS_PURITY_WEB_EXTS, check_inset=False)
+  for sr in swift_roots:
+    _scan_tree(sr, frozenset({".swift"}), check_inset=True)
+  return findings

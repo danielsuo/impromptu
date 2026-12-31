@@ -1,0 +1,206 @@
+{
+  "schema_version": 1,
+  "description": "Canonical full-view visual screenshot matrix shared by Web CDP (clients/web/tests/surface_crawler_cdp.test.ts) and real iOS Simulator WKWebView (clients/mobile/ios/Tests/ImpromptuTests/VisualMatrixTests.swift). Every registered [[ui.pages]] entry and specs/feature-map.toml ui.page.* entry must appear here with web=true and ios=true.",
+  "ios_modes": [
+    "portrait-dark",
+    "portrait-light",
+    "portrait-dark-kb",
+    "landscape-dark"
+  ],
+  "web_required_viewports": [
+    "1440x900",
+    "390x844"
+  ],
+  "web_schemes": [
+    "dark",
+    "light"
+  ],
+  "views": [
+    {
+      "id": "agents",
+      "page": "agents",
+      "plugin": "swarm",
+      "mode": "module",
+      "title": "Agents",
+      "composer": false,
+      "web": true,
+      "ios": true,
+      "params": {},
+      "expect_text": "lead"
+    },
+    {
+      "id": "automations",
+      "page": "automations",
+      "plugin": "cron",
+      "mode": "module",
+      "title": "Automations",
+      "composer": false,
+      "web": true,
+      "ios": true,
+      "params": {},
+      "expect_text": "Watch release build"
+    },
+    {
+      "id": "brief",
+      "page": "brief",
+      "plugin": "swarm",
+      "mode": "module",
+      "title": "Brief",
+      "composer": true,
+      "web": true,
+      "ios": true,
+      "params": {},
+      "expect_text": "Allow git push on repo-alpha"
+    },
+    {
+      "id": "chat",
+      "page": "chat",
+      "plugin": "swarm",
+      "mode": "module",
+      "title": "Chat",
+      "composer": true,
+      "web": true,
+      "ios": true,
+      "params": {
+        "channel": "main"
+      },
+      "expect_text": "Flywheel health check completed"
+    },
+    {
+      "id": "chat-thread",
+      "page": "chat",
+      "plugin": "swarm",
+      "mode": "module",
+      "title": "Chat Thread",
+      "detail": true,
+      "composer": true,
+      "web": true,
+      "ios": true,
+      "params": {
+        "channel": "main",
+        "thread": "msg-1"
+      },
+      "expect_text": "Smoke suite passed on arm64"
+    },
+    {
+      "id": "computer",
+      "page": "computer",
+      "plugin": "computer",
+      "mode": "frame",
+      "title": "Computer",
+      "composer": false,
+      "web": true,
+      "ios": true,
+      "params": {},
+      "expect_text": "cs-0123456789ab"
+    },
+    {
+      "id": "cos",
+      "page": "cos",
+      "plugin": "cos",
+      "mode": "module",
+      "title": "Chief of Staff",
+      "composer": false,
+      "web": true,
+      "ios": true,
+      "params": {},
+      "expect_text": "Reply to issue 412"
+    },
+    {
+      "id": "diff",
+      "page": "diff",
+      "plugin": "diff",
+      "mode": "module",
+      "title": "Diff",
+      "composer": false,
+      "web": true,
+      "ios": true,
+      "params": {},
+      "expect_text": "Surface crawler change 1"
+    },
+    {
+      "id": "drafts",
+      "page": "drafts",
+      "plugin": "workbench",
+      "mode": "module",
+      "title": "Drafts",
+      "composer": true,
+      "web": true,
+      "ios": true,
+      "params": {},
+      "expect_text": "Unsent release checklist draft"
+    },
+    {
+      "id": "flywheel",
+      "page": "flywheel",
+      "plugin": "flywheel",
+      "mode": "module",
+      "title": "Flywheel",
+      "composer": false,
+      "web": true,
+      "ios": true,
+      "params": {},
+      "expect_text": "OSS Architecture"
+    },
+    {
+      "id": "quota",
+      "page": "quota",
+      "plugin": "models",
+      "mode": "module",
+      "title": "Quota",
+      "composer": false,
+      "web": true,
+      "ios": true,
+      "params": {},
+      "expect_text": "Primary Claude Pool"
+    },
+    {
+      "id": "runtimes",
+      "page": "runtimes",
+      "plugin": "agents",
+      "mode": "module",
+      "title": "Agent Runtimes",
+      "composer": false,
+      "web": true,
+      "ios": true,
+      "params": {},
+      "expect_text": "Claude Code"
+    },
+    {
+      "id": "settings",
+      "page": "settings",
+      "plugin": "workbench",
+      "mode": "module",
+      "title": "Settings",
+      "composer": false,
+      "web": true,
+      "ios": true,
+      "params": {},
+      "expect_text": "PROVIDERS"
+    },
+    {
+      "id": "tasks",
+      "page": "tasks",
+      "plugin": "tasks",
+      "mode": "module",
+      "title": "Tasks",
+      "composer": false,
+      "web": true,
+      "ios": true,
+      "params": {},
+      "expect_text": "Harden SSE reconnect backoff"
+    },
+    {
+      "id": "views",
+      "page": "views",
+      "plugin": "views",
+      "mode": "module",
+      "title": "Views",
+      "composer": false,
+      "web": true,
+      "ios": true,
+      "params": {},
+      "expect_text": "Task Pulse"
+    }
+  ]
+}

@@ -14550,12 +14550,14 @@ else:
         scan_execution_zone_boundaries,
         scan_frontend_cdp_rmsync,
         scan_imp_host_contract_parity,
+        scan_ios_purity,
         scan_path_encoded_files,
         scan_pwa_layout_locks,
         scan_role_prompt_budgets,
         scan_rust_prod_allows_trees,
         scan_ts_canonical_edge_kind_parity,
         scan_typed_edge_writes,
+        scan_visual_matrix_coverage,
     )
 
     if ui_only:
@@ -14614,6 +14616,24 @@ else:
     if run_ui or run_mobile or _diff_touches_prefix("state/http/src/auth.rs"):
         for _p_cat, _p_loc, _p_msg in scan_imp_host_contract_parity(root):
             add_finding(_p_cat, _p_loc, _p_msg)
+
+    # 12e: Full-view Web CDP + real iOS Simulator visual matrix coverage gate
+    #      (every [[ui.pages]] & specs/feature-map.toml ui.page.* view).
+    if (
+        run_ui
+        or run_mobile
+        or _diff_touches_prefix("specs/feature-map.toml")
+        or _diff_touches_prefix("tools/verify/visual_matrix.json")
+        or any(f.endswith("/plugin.toml") or f.endswith("/package.toml") for f in _diff_files)
+    ):
+        _vm_findings, _ = scan_visual_matrix_coverage(root)
+        for _v_cat, _v_loc, _v_msg in _vm_findings:
+            add_finding(_v_cat, _v_loc, _v_msg)
+
+    # 12f: Permanent iOS-purity gate (zero iOS keyboard/inset layout forks).
+    if run_ui or run_mobile:
+        for _i_cat, _i_loc, _i_msg in scan_ios_purity(root):
+            add_finding(_i_cat, _i_loc, _i_msg)
 
     # 13: Coordination axiom regression gates (Axioms 1, 2 & 5):
     #   - 13a `[commit-before-ratchet]`: subtraction-only `<=` cap + frozen

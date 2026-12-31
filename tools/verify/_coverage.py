@@ -2210,6 +2210,10 @@ def analyze_surface(
       for k in ("http", "command", "store_op")
   }
 
+  from _path_guards import scan_visual_matrix_coverage  # pylint: disable=g-import-not-at-top
+
+  _, visual_matrix = scan_visual_matrix_coverage(root)
+
   surface = {
       "measured": True,
       "test_corpus": {
@@ -2219,6 +2223,7 @@ def analyze_surface(
       "views": views_sum,
       "components": comps_sum,
       "rpc_actions": rpcs_sum,
+      "visual_matrix": visual_matrix,
   }
   return cli_sub, surface, cdp_dims
 
@@ -3064,6 +3069,12 @@ def check_ratchet(
       elif key.startswith("max_"):
         if float(actual) > float(bound) + 1e-9:
           failures.append(f"{section}.{key}: {actual} > ceiling {bound}")
+  surf = report.get("surface")
+  if isinstance(surf, dict):
+    vm = surf.get("visual_matrix")
+    if isinstance(vm, dict) and vm.get("active"):
+      for msg in vm.get("findings") or []:
+        failures.append(f"surface.visual_matrix: {msg}")
   return failures
 
 
@@ -3339,6 +3350,12 @@ def render_human(
       parts.append(
           f"rpc {surf['rpc_actions']['covered']}/{surf['rpc_actions']['total']}"
       )
+      vm = surf.get("visual_matrix")
+      if isinstance(vm, dict) and vm.get("active"):
+        parts.append(
+            f"visual-matrix web={vm['web_covered']}/{vm['total']}"
+            f" ios={vm['ios_covered']}/{vm['total']}"
+        )
     ass = report.get("assurance")
     if ass:
       iv = ass["invariants_and_variants"]
@@ -3412,6 +3429,13 @@ def render_human(
       )
       if verbose and s["uncovered"]:
         out.append(f"    uncovered: {', '.join(s['uncovered'])}")
+    vm = surf.get("visual_matrix")
+    if isinstance(vm, dict) and vm.get("active"):
+      out.append(
+          f"  Visual matrix  : web={vm['web_covered']}/{vm['total']}"
+          f"  ios={vm['ios_covered']}/{vm['total']}"
+          f"  (stale={len(vm.get('stale') or [])})"
+      )
   ass = report.get("assurance")
   if ass:
     fz = ass["fuzz"]

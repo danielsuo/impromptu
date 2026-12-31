@@ -25,13 +25,13 @@
 
 import assert from 'node:assert/strict';
 import {type ChildProcess, execFileSync, spawn} from 'node:child_process';
-import {randomBytes} from 'node:crypto';
+import {createHash} from 'node:crypto';
 import {existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse} from 'node:http';
 import {type AddressInfo, createServer as createNetServer} from 'node:net';
 import {dirname, extname, join, resolve} from 'node:path';
 import {after, before, describe, it} from 'node:test';
-import {fileURLToPath} from 'node:url';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 
 import {findChromeBin, resolveTmpParent, stopChromeAndCleanProfile} from './craft_tier_a.ts';
 
@@ -53,7 +53,10 @@ const ASSET_MANIFEST = JSON.parse(
 const SHA = /^[0-9a-f]{16}$/.test(ASSET_MANIFEST.asset_manifest_hash)
   ? ASSET_MANIFEST.asset_manifest_hash
   : '0123456789abcdef';
-const NOW = 1_700_000_000_000;
+const NOW = Date.now();
+const VISUAL_MATRIX_PATH = join(REPO_ROOT, 'tools', 'verify', 'visual_matrix.json');
+const VISUAL_MATRIX_SEED_PATH = join(REPO_ROOT, 'tools', 'verify', 'visual_matrix_seed.mjs');
+const VISUAL_CHECKS_PY = join(REPO_ROOT, 'tools', 'verify', '_visual_checks.py');
 
 interface ViewportSpec {
   readonly name: string;
@@ -127,124 +130,57 @@ interface DiscoveredPlugin {
   readonly pages: readonly DiscoveredPage[];
 }
 
+interface MatrixViewSpec {
+  readonly id: string;
+  readonly page: string;
+  readonly plugin: string;
+  readonly mode: 'module' | 'frame';
+  readonly title: string;
+  readonly detail?: boolean;
+  readonly composer: boolean;
+  readonly web: boolean;
+  readonly ios: boolean;
+  readonly params?: Record<string, string>;
+  readonly expect_text?: string;
+}
+
+interface VisualMatrixManifest {
+  readonly schema_version: number;
+  readonly views: readonly MatrixViewSpec[];
+}
+
+interface SeededApiResponse {
+  readonly status: number;
+  readonly contentType?: string;
+  readonly headers?: Record<string, string>;
+  readonly payload: unknown;
+}
+
+interface SeededApiModule {
+  createSeededApi(opts: Record<string, unknown>): {
+    handle(pathname: string, method: string, body: unknown, searchParams: URLSearchParams): SeededApiResponse | null;
+    isSsePath(pathname: string): boolean;
+    sseHello: Record<string, unknown>;
+  };
+  buildSeedDrafts(now: number): ReadonlyArray<{
+    key: string;
+    text: string;
+    updatedMs: number;
+    origin: { view: string; params: Record<string, string> };
+  }>;
+}
+
+function loadVisualMatrix(): VisualMatrixManifest {
+  return JSON.parse(readFileSync(VISUAL_MATRIX_PATH, 'utf8')) as VisualMatrixManifest;
+}
+
 function discoverPluginsFromManifests(repoRoot: string, sha: string): DiscoveredPlugin[] {
   const pyBin = process.env['PYTHON3_BIN']?.trim() || 'python3';
-  const script = `
-import json, pathlib, sys, tomllib
-
-root = pathlib.Path(sys.argv[1]).resolve()
-sha = sys.argv[2]
-
-def camel(k: str) -> str:
-  parts = k.split('_')
-  return parts[0] + ''.join(p[:1].upper() + p[1:] for p in parts[1:])
-
-def camel_deep(v, pbase: str):
-  if isinstance(v, list):
-    return [camel_deep(x, pbase) for x in v]
-  if isinstance(v, dict):
-    out = {}
-    for k, val in v.items():
-      if k == 'spec_ref' and isinstance(val, str):
-        out['specUrl'] = f'{pbase}/{val}'
-      elif k == 'frame_entry' and isinstance(val, str):
-        out['frameUrl'] = f'{pbase}/{val}'
-      elif k == 'detail_frame_entry' and isinstance(val, str):
-        out['detailFrameUrl'] = f'{pbase}/{val}'
-      elif k == 'param_defaults' and isinstance(val, dict):
-        out['paramDefaults'] = val
-      else:
-        out[camel(k)] = camel_deep(val, pbase)
-    return out
-  return v
-
-cands = []
-for top in ('agent', 'packages', 'state'):
-  tdir = root / top
-  if not tdir.is_dir():
-    continue
-  dirs = [tdir] if ((tdir / 'plugin.toml').is_file() or (tdir / 'ui' / 'plugin.toml').is_file()) else []
-  for ch in sorted(tdir.iterdir()):
-    if ch.is_dir() and ch.name not in ('target', 'dist', 'tests', 'node_modules'):
-      dirs.append(ch)
-  for d in dirs:
-    for mf in (d / 'plugin.toml', d / 'ui' / 'plugin.toml'):
-      if mf.is_file():
-        cands.append((d, mf))
-
-seen = {}
-for pkg_dir, mf in cands:
-  data = tomllib.loads(mf.read_text(encoding='utf-8'))
-  ui = data.get('ui')
-  if not isinstance(ui, dict):
-    continue
-  name = str(data.get('name') or pkg_dir.name)
-  if not (ui.get('entry') or ui.get('pages') or ui.get('blocks')):
-    continue
-  pbase = f'/plugin-assets/{name}/{sha}'
-  entry_rel = ui.get('entry')
-  styles = [f'{pbase}/{s}' for s in (ui.get('styles') or []) if isinstance(s, str)]
-  pages = []
-  for pg in ui.get('pages') or []:
-    if not isinstance(pg, dict) or not pg.get('id'):
-      continue
-    out_pg = {'plugin': name, **camel_deep(pg, pbase)}
-    out_pg.setdefault('mode', 'module')
-    out_pg.setdefault('layout', 'pane')
-    out_pg.setdefault('nav', 'none')
-    pages.append(out_pg)
-  blocks = []
-  for blk in ui.get('blocks') or []:
-    if not isinstance(blk, dict) or not blk.get('kind'):
-      continue
-    reps = []
-    for r in blk.get('representations') or []:
-      if isinstance(r, dict):
-        ro = {camel(k): v for k, v in r.items()}
-        if isinstance(r.get('entry'), str):
-          ro['entryUrl'] = f"{pbase}/{r['entry']}"
-        if isinstance(r.get('spec_ref'), str):
-          ro['specUrl'] = f"{pbase}/{r['spec_ref']}"
-        reps.append(ro)
-    bo = {
-      'kind': blk['kind'],
-      'title': blk.get('title', blk['kind']),
-      'description': blk.get('description', ''),
-      'representations': reps,
-    }
-    if isinstance(blk.get('capabilities'), dict):
-      bo['capabilities'] = blk['capabilities']
-    blocks.append(bo)
-  me = {
-    'name': name,
-    'sha16': sha,
-    'trust': 'first-party',
-    'ring': 'ring1a',
-    'styleUrls': styles,
-    'omnibox': {'enabled': True},
-    'blocks': blocks,
-  }
-  if isinstance(entry_rel, str) and (pkg_dir / entry_rel).is_file():
-    me['entryUrl'] = f'{pbase}/{entry_rel}'
-  if (pkg_dir / 'ui' / 'dist' / 'boot.js').is_file():
-    me['bootUrl'] = f'{pbase}/ui/dist/boot.js'
-  if pages:
-    me['pages'] = pages
-  caps = (ui.get('capabilities') or {}).get('capabilities')
-  if isinstance(caps, list) and caps:
-    me['capabilities'] = caps
-  prev = seen.get(name)
-  if prev is None or (pages and not prev['pages']):
-    seen[name] = {
-      'name': name,
-      'pkgDir': str(pkg_dir),
-      'manifestEntry': me,
-      'pages': pages,
-    }
-
-print(json.dumps([seen[k] for k in sorted(seen)]))
-`;
-  const raw = execFileSync(pyBin, ['-c', script, repoRoot, sha], { encoding: 'utf8' });
+  const raw = execFileSync(
+    pyBin,
+    [VISUAL_CHECKS_PY, 'emit-plugins', '--root', repoRoot, '--sha', sha],
+    { encoding: 'utf8' },
+  );
   return JSON.parse(raw) as DiscoveredPlugin[];
 }
 
@@ -322,326 +258,6 @@ function readBody(req: IncomingMessage): Promise<string> {
   });
 }
 
-function buildSeededApiResponse(
-  pathname: string,
-  method: string,
-  body: Record<string, unknown>,
-  mvpManifest: Record<string, unknown>,
-  frames: Map<string, string>,
-): { status: number; contentType?: string; payload: unknown } | null {
-  if (pathname === '/api/mvp/plugins') return { status: 200, payload: mvpManifest };
-  if (pathname === '/api/version') {
-    return {
-      status: 200,
-      payload: {
-        ui_version: 'crawler-v1',
-        version: '0.1.0',
-        asset_manifest_hash: SHA,
-        build_id: 'crawler-v1',
-        schema_version: 1,
-        min_client_schema_version: 1,
-      },
-    };
-  }
-  if (pathname === '/api/hello') {
-    return {
-      status: 200,
-      payload: {
-        ok: true,
-        capabilities: [],
-        auth_required: false,
-        principal: 'human:tester',
-        user_name: 'tester',
-        instance_id: 'crawler-inst',
-        store_uid: 'uid-crawler-1',
-        role: 'owner',
-      },
-    };
-  }
-  if (pathname === '/api/settings') {
-    return {
-      status: 200,
-      payload: {
-        file: { path: '/etc/impromptu/config.toml', exists: true, writable: true, baseHash: 'h1', overrideCount: 0 },
-        pendingRestartKeys: [],
-        allowRestart: true,
-        unmodeledSections: [],
-        sections: [
-          {
-            id: 'ui',
-            title: 'Appearance',
-            description: 'Theme and density preferences.',
-            fields: [
-              {
-                path: 'ui.theme',
-                label: 'Theme',
-                kind: 'enum',
-                value: 'default',
-                default: 'default',
-                options: [
-                  { value: 'default', label: 'Default' },
-                  { value: 'warm-paper', label: 'Warm Paper' },
-                  { value: 'terminal', label: 'Terminal' },
-                ],
-              },
-              {
-                path: 'ui.color_scheme',
-                label: 'Color scheme',
-                kind: 'enum',
-                value: 'dark',
-                default: 'dark',
-                options: [
-                  { value: 'dark', label: 'Dark' },
-                  { value: 'light', label: 'Light' },
-                ],
-              },
-            ],
-          },
-        ],
-      },
-    };
-  }
-  if (pathname === '/api/frame' && method === 'POST') {
-    const cap = randomBytes(16).toString('hex');
-    const initNonce = randomBytes(16).toString('hex');
-    frames.set(cap, initNonce);
-    return { status: 200, payload: { url: `/api/frame/${cap}`, initNonce } };
-  }
-  const frameM = /^\/api\/frame\/([0-9a-f]{32})$/.exec(pathname);
-  if (frameM && frames.has(frameM[1]!)) {
-    const nonce = frames.get(frameM[1]!)!;
-    const html = `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;padding:12px;font:13px system-ui,sans-serif;}</style></head><body><main>Computer watch surface ready</main><script>
-      window.addEventListener('message', (ev) => {
-        const d = ev.data;
-        if (d && d.initNonce === ${JSON.stringify(nonce)} && ev.ports && ev.ports[0]) {
-          ev.ports[0].postMessage({ type: 'ready', height: 240 });
-        }
-      });
-    </script></body></html>`;
-    return { status: 200, contentType: MIME['.html'], payload: html };
-  }
-  if (pathname === '/api/channels') {
-    return {
-      status: 200,
-      payload: {
-        ok: true,
-        seq: 10,
-        channels: [
-          { id: 'main', name: 'main', label: 'main', description: 'Primary channel', unread: 0 },
-          { id: 'ops', name: 'ops', label: 'ops', description: 'Operations', unread: 1 },
-        ],
-      },
-    };
-  }
-  if (pathname === '/api/feed' || pathname === '/api/messages' || pathname === '/api/bootstrap') {
-    const messages = Array.from({ length: 18 }, (_, i) => ({
-      id: `msg-${i + 1}`,
-      thread_id: `msg-${i + 1}`,
-      channel: 'main',
-      author: i % 2 === 0 ? 'human:tester' : 'agent:lead',
-      owner: i % 2 === 0 ? 'human:tester' : 'agent:lead',
-      body: `Seeded surface crawler message ${i + 1} verifying layout and bottom scroll clearance.`,
-      text: `Seeded surface crawler message ${i + 1} verifying layout and bottom scroll clearance.`,
-      created_at: NOW - (18 - i) * 60_000,
-      updated_at: NOW - (18 - i) * 60_000,
-      seq: i + 1,
-      tags: ['message', 'channel:main'],
-    }));
-    return {
-      status: 200,
-      payload: { ok: true, seq: 18, head_seq: 18, messages, items: messages, nodes: [], channels: [{ id: 'main', name: 'main', label: 'main' }], has_more: false },
-    };
-  }
-  if (pathname === '/api/brief' || pathname === '/api/waiting') {
-    return {
-      status: 200,
-      payload: {
-        ok: true,
-        seq: 18,
-        decide_count: 0,
-        decide: [],
-        active: [],
-        done: [],
-        items: [],
-        waiting: [],
-      },
-    };
-  }
-  if (pathname === '/api/agents') {
-    return {
-      status: 200,
-      payload: {
-        ok: true,
-        seq: 18,
-        agents: [
-          { id: 'lead', name: 'lead', role: 'lead', status: 'idle', model: 'claude/sonnet', updated_at: NOW - 5_000 },
-          ...Array.from({ length: 16 }, (_, i) => ({
-            id: `worker-${i + 1}`,
-            name: `worker-${i + 1}`,
-            role: 'worker',
-            status: i % 3 === 0 ? 'working' : 'idle',
-            model: 'codex/gpt-5',
-            updated_at: NOW - (i + 1) * 2_000,
-          })),
-        ],
-        humans: [{ id: 'tester', name: 'tester', role: 'owner' }],
-        items: [],
-      },
-    };
-  }
-  if (pathname === '/api/agents/sessions' || pathname === '/api/agents/runtimes' || pathname === '/api/agents/interactions' || pathname === '/api/agents/quota') {
-    return { status: 200, payload: { ok: true, sessions: [], runtimes: [], interactions: [], items: [], wakes: [], quotas: [], profiles: [] } };
-  }
-  if (pathname === '/api/boot') {
-    return {
-      status: 200,
-      payload: {
-        ok: true,
-        store_uid: 'uid-crawler-1',
-        schema_version: 1,
-        ui_version: 'crawler-v1',
-        seq: 18,
-        head_seq: 18,
-        nodes: [],
-        edges: [],
-        channels: [{ id: 'main', name: 'main', label: 'main', unread: 0 }],
-      },
-    };
-  }
-  if (pathname === '/api/plugins/setup' || pathname === '/api/setup/providers' || pathname === '/api/plugins') {
-    return {
-      status: 200,
-      payload: {
-        ok: true,
-        plugins: [
-          {
-            id: 'claude',
-            name: 'claude',
-            plugin: 'claude',
-            display_name: 'Claude',
-            enabled: true,
-            installed: true,
-            ready: true,
-            status: 'ready',
-            has_setup: true,
-            models: [{ id: 'claude/sonnet', label: 'Claude Sonnet', enabled: true, is_default: true }],
-          },
-        ],
-        providers: [],
-      },
-    };
-  }
-  if (pathname === '/api/models/catalog' || pathname === '/api/roles/pools') {
-    return {
-      status: 200,
-      payload: { ok: true, default_model: 'claude/sonnet', models: [], providers: [], roles: [], pools: [] },
-    };
-  }
-  if (pathname.startsWith('/api/quota/')) {
-    return {
-      status: 200,
-      payload: {
-        ok: true,
-        schema_version: 1,
-        generated_at_ms: NOW,
-        window: '5m',
-        models: [],
-        endpoints: [],
-        slots: [],
-        pools: [],
-        quota_profiles: [],
-        series: [],
-        snapshots: [],
-      },
-    };
-  }
-  if (pathname === '/api/tasks' || pathname.startsWith('/api/tasks/')) {
-    return {
-      status: 200,
-      payload: {
-        ok: true,
-        seq: 18,
-        tasks: Array.from({ length: 24 }, (_, i) => ({
-          id: `task-${i + 1}`,
-          title: `Crawler task item ${i + 1}`,
-          status: i < 8 ? 'in_progress' : i < 16 ? 'todo' : 'done',
-          priority: 2,
-          owner: 'worker-1',
-          version: 1,
-          updated_at: NOW - i * 30_000,
-          tags: ['task'],
-        })),
-        items: [],
-        columns: ['todo', 'in_progress', 'in_review', 'done'],
-        has_more: false,
-      },
-    };
-  }
-  if (pathname === '/api/flywheel/dashboard') {
-    return {
-      status: 200,
-      payload: {
-        ok: true,
-        seq: 18,
-        window: '24h',
-        generated_at_ms: NOW,
-        summary: { pending_triage_count: 0, active_tasks: 1, landed_count: 3, paused: false },
-        sources: [],
-        executors: [],
-        lanes: [],
-        attention: [],
-        triage: [],
-      },
-    };
-  }
-  if (pathname === '/api/flywheel/health' || pathname === '/api/flywheel/triage') {
-    return { status: 200, payload: { ok: true, seq: 18, suites: [], findings: [], items: [], bindings: [], counts: { pending: 0, resolved: 0 } } };
-  }
-  if (pathname === '/api/diff/changes') {
-    return {
-      status: 200,
-      payload: {
-        schema_version: 1,
-        providers: [],
-        review_providers: [],
-        page: {
-          items: Array.from({ length: 18 }, (_, i) => ({
-            change_ref: `git:HEAD~${i}`,
-            title: `Surface crawler change ${i + 1}`,
-            state: 'open',
-            author: 'tester',
-            latest_rev: String(i + 1),
-            updated_at_ms: NOW - (i + 1) * 60_000,
-            stats: { added: 42 + i, deleted: 3 },
-          })),
-        },
-      },
-    };
-  }
-  if (pathname === '/api/views' || pathname.startsWith('/api/views/')) {
-    return { status: 200, payload: { ok: true, seq: 18, views: [], classes: [], instances: [], items: [] } };
-  }
-  if (pathname === '/api/v1/query') {
-    return { status: 200, payload: { ok: true, seq: 18, head_seq: 18, result: { items: [], exhausted: true } } };
-  }
-  if (pathname === '/api/v1/read') {
-    const rd = (body['read'] as Record<string, unknown> | undefined) ?? {};
-    if ('Snapshot' in rd) {
-      const reads = ((rd['Snapshot'] as { reads?: unknown[] } | undefined)?.reads) ?? [];
-      return { status: 200, payload: { result: { Snapshot: { seq: 18, results: reads.map(() => ({ Nodes: [], Edges: [], Node: null })) } } } };
-    }
-    return { status: 200, payload: { result: { Node: null, Nodes: [], Edges: [], TableRows: [] } } };
-  }
-  if (pathname === '/api/v1/table_revs') return { status: 200, payload: { revs: {} } };
-  if (pathname === '/api/read' || pathname === '/api/state' || pathname === '/api/query') {
-    return { status: 200, payload: { ok: true, seq: 18, results: [], nodes: [], edges: [], items: [], result: { Node: null, Nodes: [], items: [], exhausted: true } } };
-  }
-  if (pathname === '/api/stores' || pathname === '/api/spaces' || pathname === '/api/devices' || pathname === '/api/approvals' || pathname === '/api/attachments/sources' || pathname === '/api/attachments/recent' || pathname === '/api/auth/devices' || pathname === '/api/tailscale/status' || pathname === '/api/update/status' || pathname === '/api/upgrade/status' || pathname === '/api/chrome/summary' || pathname === '/api/notifications' || pathname === '/api/secrets' || pathname === '/api/plugins/secrets') {
-    return { status: 200, payload: { ok: true, seq: 18, stores: [], spaces: [], devices: [], approvals: [], sources: [], items: [], secrets: [], enabled: false, up_to_date: true } };
-  }
-  return null;
-}
-
 interface CellAudit {
   readonly docOverflowPx: number;
   readonly viewOverflowPx: number;
@@ -669,6 +285,8 @@ interface CellReport {
 describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () => {
   let plugins: DiscoveredPlugin[] = [];
   let pages: DiscoveredPage[] = [];
+  let matrixViews: MatrixViewSpec[] = [];
+  let activeScheme: 'dark' | 'light' = 'dark';
   let httpSrv: Server | null = null;
   let chr: ChildProcess | null = null;
   let cdp: Cdp | null = null;
@@ -708,7 +326,11 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
     assert.ok(CHROME_BIN, 'Chrome binary required when IMP_REQUIRE_CDP=1');
     plugins = discoverPluginsFromManifests(REPO_ROOT, SHA);
     pages = plugins.flatMap((p) => p.pages).sort((a, b) => a.id.localeCompare(b.id));
-    assert.ok(pages.length >= 13, `expected >= 13 registered plugin pages, discovered ${pages.length}`);
+    assert.ok(pages.length >= 14, `expected >= 14 registered plugin pages, discovered ${pages.length}`);
+    const matrix = loadVisualMatrix();
+    assert.equal(matrix.schema_version, 1, 'visual_matrix.json schema_version must be 1');
+    matrixViews = matrix.views.filter((v) => v.web);
+    const seedMod = (await import(pathToFileURL(VISUAL_MATRIX_SEED_PATH).href)) as SeededApiModule;
 
     const pluginByName = new Map(plugins.map((p) => [p.name, p]));
     const mvpManifest = {
@@ -762,9 +384,20 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
 </body>
 </html>`;
 
-    const frames = new Map<string, string>();
     const port = await allocPort();
     origin = `http://127.0.0.1:${port}`;
+    const seededApi = seedMod.createSeededApi({
+      sha: SHA,
+      mvpManifest,
+      now: NOW,
+      uiVersion: 'crawler-v1',
+      instanceId: 'crawler-inst',
+      frameAssetBase: `${origin}/assets/${SHA}/ui`,
+      frameComputerUiBase: `${origin}/plugin-assets/computer/${SHA}/ui`,
+      frameUrlPrefix: '',
+      getScheme: () => activeScheme,
+    });
+    const cors = { 'access-control-allow-origin': '*' };
     httpSrv = createHttpServer((req, res) => {
       void (async () => {
         const u = new URL(req.url ?? '/', origin);
@@ -793,39 +426,44 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
           res.end(JSON.stringify({ stores: [] }));
           return;
         }
-        if (p === '/api/events') {
-          res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
-          res.write(`event: hello\ndata: ${JSON.stringify({ store_uid: 'uid-crawler-1', seq: 18, schema_version: 1, ui_version: 'crawler-v1' })}\n\n`);
+        const apiPath = p.replace(/^\/stores\/[a-z0-9][a-z0-9_-]{0,31}(?=\/api\/v1\/)/, '');
+        if (seededApi.isSsePath(p)) {
+          res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive', ...cors });
+          if (p === '/api/events' || apiPath === '/api/v1/events') {
+            res.write(`event: hello\ndata: ${JSON.stringify(seededApi.sseHello)}\n\n`);
+          } else {
+            res.write(': ok\n\n');
+          }
           sseClients.add(res);
           req.on('close', () => sseClients.delete(res));
           return;
         }
-        const apiPath = p.replace(/^\/stores\/[a-z0-9][a-z0-9_-]{0,31}(?=\/api\/v1\/)/, '');
-        if (apiPath.startsWith('/api/')) {
+        if (apiPath.startsWith('/api/') || p.startsWith(`/plugin-assets/computer/${SHA}/live/`)) {
           const rawBody = method === 'GET' || method === 'HEAD' ? '' : await readBody(req);
-          let parsed: Record<string, unknown> = {};
+          let parsed: unknown = {};
           if (rawBody) {
-            try { parsed = JSON.parse(rawBody) as Record<string, unknown>; } catch { parsed = {}; }
+            try { parsed = JSON.parse(rawBody); } catch { parsed = {}; }
           }
-          const hit = buildSeededApiResponse(apiPath, method, parsed, mvpManifest, frames);
+          const hit = seededApi.handle(p, method, parsed, u.searchParams);
           if (hit) {
             res.writeHead(hit.status, {
               'content-type': hit.contentType ?? MIME['.json']!,
               'cache-control': 'no-store',
-              'x-imp-store-seq': '18',
+              ...cors,
+              ...(hit.headers ?? {}),
             });
             res.end(typeof hit.payload === 'string' ? hit.payload : JSON.stringify(hit.payload));
             return;
           }
           unmappedApis.add(`${method} ${p}`);
-          res.writeHead(404, { 'content-type': MIME['.json']! });
+          res.writeHead(404, { 'content-type': MIME['.json']!, ...cors });
           res.end(JSON.stringify({ error: `unmapped API ${method} ${p}` }));
           return;
         }
         if (p === `/assets/${SHA}/ui/theme.css` || p === `/assets/${SHA}/ui/boot.css` || p === `/assets/${SHA}/ui/boot.js`) {
           const fp = join(UI_DIR, 'dist', p.slice(`/assets/${SHA}/ui/`.length));
           if (existsSync(fp)) {
-            res.writeHead(200, { 'content-type': MIME[extname(fp)] ?? 'application/octet-stream' });
+            res.writeHead(200, { 'content-type': MIME[extname(fp)] ?? 'application/octet-stream', ...cors });
             res.end(readFileSync(fp));
             return;
           }
@@ -837,7 +475,7 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
           if (sub.endsWith('.css')) {
             const fp = resolve(UI_DIR, dir, sub);
             if (fp.startsWith(`${UI_DIR}/`) && existsSync(fp)) {
-              res.writeHead(200, { 'content-type': MIME['.css']! });
+              res.writeHead(200, { 'content-type': MIME['.css']!, ...cors });
               res.end(readFileSync(fp));
               return;
             }
@@ -850,7 +488,7 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
             ];
             const fp = cands.find((c) => c.startsWith(`${UI_DIR}/`) && existsSync(c));
             if (fp) {
-              res.writeHead(200, { 'content-type': MIME['.js']! });
+              res.writeHead(200, { 'content-type': MIME['.js']!, ...cors });
               res.end(readFileSync(fp));
               return;
             }
@@ -867,7 +505,7 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
               fp = resolve(plug.pkgDir, rel);
             }
             if (fp.startsWith(`${plug.pkgDir}/`) && existsSync(fp)) {
-              res.writeHead(200, { 'content-type': MIME[extname(fp)] ?? 'application/octet-stream' });
+              res.writeHead(200, { 'content-type': MIME[extname(fp)] ?? 'application/octet-stream', ...cors });
               res.end(readFileSync(fp));
               return;
             }
@@ -935,17 +573,20 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
     await cdp.send('Page.navigate', { url: `${origin}/` });
     await waitFor('Boolean(window.__impWorkbench && window.__impWorkbench.pages?.peek?.().length > 0)', 'Workbench boot', 15_000);
-    // Seed an unsent draft so the drafts view renders populated content.
+    // Seed unsent drafts so the drafts view renders populated content.
+    const seedDrafts = seedMod.buildSeedDrafts(NOW);
     await ev(`
       const wb = window.__impWorkbench;
-      wb.drafts?.set?.('omni:crawler-draft', {
-        text: 'Unsent surface crawler draft',
-        attachments: [],
-        selectionStart: 0,
-        selectionEnd: 0,
-        updatedMs: ${NOW},
-        origin: { view: wb.view.peek(), params: {} },
-      });
+      for (const d of ${JSON.stringify(seedDrafts)}) {
+        wb.drafts?.set?.(d.key, {
+          text: d.text,
+          attachments: [],
+          selectionStart: 0,
+          selectionEnd: 0,
+          updatedMs: d.updatedMs,
+          origin: d.origin,
+        });
+      }
     `);
   });
 
@@ -968,15 +609,21 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
     const runtimeIds = await ev<string[]>('return window.__impWorkbench.pages.peek().map((p) => p.id).sort();');
     const manifestIds = pages.map((p) => p.id).sort();
     assert.deepEqual(runtimeIds, manifestIds, 'runtime wb.pages must match every discovered plugin.toml [[ui.pages]] entry');
+    const matrixPageIds = [...new Set(matrixViews.map((v) => v.page))].sort();
+    assert.deepEqual(matrixPageIds, manifestIds, 'tools/verify/visual_matrix.json (web=true) must match every discovered [[ui.pages]] entry');
+    const pageById = new Map(pages.map((p) => [p.id, p]));
 
     if (VISUAL_OUT_DIR) mkdirSync(VISUAL_OUT_DIR, { recursive: true });
+    const shotMeta = new Map<string, { bytes: number; sha256: string; b64: string }>();
     const capturePng = async (filename: string): Promise<string | null> => {
       if (!VISUAL_OUT_DIR || !cdp) return null;
       try {
         const res = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
         const data = typeof res['data'] === 'string' ? res['data'] : '';
         if (!data) return null;
-        writeFileSync(join(VISUAL_OUT_DIR, filename), Buffer.from(data, 'base64'));
+        const buf = Buffer.from(data, 'base64');
+        writeFileSync(join(VISUAL_OUT_DIR, filename), buf);
+        shotMeta.set(filename, { bytes: buf.length, sha256: createHash('sha256').update(buf).digest('hex'), b64: data });
         return filename;
       } catch {
         return null;
@@ -985,6 +632,7 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
 
     const failures: string[] = [];
     const cellReports: CellReport[] = [];
+    const matrixCells: Array<Record<string, unknown>> = [];
     let cellsChecked = 0;
     let totalScrollersChecked = 0;
     const walkedViews = new Set<string>();
@@ -997,6 +645,7 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
         mobile: vp.mobile,
       });
       for (const scheme of SCHEMES) {
+        activeScheme = scheme;
         await cdp!.send('Emulation.setEmulatedMedia', {
           features: [{ name: 'prefers-color-scheme', value: scheme }],
         });
@@ -1008,14 +657,19 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
           await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         `);
 
-        for (const pg of pages) {
+        for (const mv of matrixViews) {
+          const pg = pageById.get(mv.page)!;
+          const viewId = mv.id;
+          const navParams = mv.params && Object.keys(mv.params).length > 0 ? mv.params : null;
           const viewConsoleStart = consoleErrors.length;
           const viewPageStart = pageErrors.length;
           const viewHttpStart = httpErrors.length;
           await ev(`
             const wb = window.__impWorkbench;
             wb.closeDetail?.();
-            wb.navigateView(${JSON.stringify(pg.id)});
+            const params = ${JSON.stringify(navParams)};
+            if (params) wb.navigateView(${JSON.stringify(pg.id)}, params);
+            else wb.navigateView(${JSON.stringify(pg.id)});
           `);
           try {
             await waitFor(
@@ -1030,15 +684,15 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
                 const slot = root.querySelector('[data-widget-slot]');
                 return Boolean(slot && slot.childElementCount > 0);
               })()`,
-              `mount view ${pg.id} (${vp.name}/${scheme})`,
+              `mount view ${viewId} (${vp.name}/${scheme})`,
               8_000,
             );
           } catch (err) {
-            const msg = `[${vp.name}/${scheme}/${pg.id}] mount failed: ${err instanceof Error ? err.message : String(err)}`;
+            const msg = `[${vp.name}/${scheme}/${viewId}] mount failed: ${err instanceof Error ? err.message : String(err)}`;
             failures.push(msg);
-            const shot = await capturePng(`FAIL__${vp.name}__${scheme}__${slugPart(pg.id)}__mount.png`);
+            const shot = await capturePng(`FAIL__${vp.name}__${scheme}__${slugPart(viewId)}__mount.png`);
             cellReports.push({
-              view: pg.id,
+              view: viewId,
               subtab: 'mount',
               viewport: vp.name,
               theme: scheme,
@@ -1050,16 +704,63 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
               failures: [msg],
               screenshot: shot,
             });
+            if (shot) {
+              const m = shotMeta.get(shot);
+              matrixCells.push({
+                view: viewId, page: pg.id, plugin: pg.plugin, title: mv.title,
+                viewport: vp.name, width: vp.width, height: vp.height, theme: scheme,
+                passed: false, file: shot, bytes: m?.bytes ?? 0, sha256: m?.sha256 ?? '',
+              });
+            }
             continue;
+          }
+          // Wait briefly for seeded content (or sandboxed frame) to settle past skeletons.
+          let seedMatched = true;
+          if (pg.mode === 'module' && mv.expect_text) {
+            seedMatched = await ev<boolean>(`
+              const needle = ${JSON.stringify(mv.expect_text.toLowerCase())};
+              const end = Date.now() + 4000;
+              while (Date.now() < end) {
+                const root = document.querySelector('[data-wb-view=' + JSON.stringify(${JSON.stringify(pg.id)}) + ']');
+                const txt = ((root && (root.innerText || root.textContent)) || '').toLowerCase();
+                const bodyTxt = ${mv.detail ? '(document.body.innerText || "").toLowerCase()' : '""'};
+                if (txt.includes(needle) || bodyTxt.includes(needle)) return true;
+                await new Promise((r) => setTimeout(r, 40));
+              }
+              return false;
+            `);
+          } else if (pg.mode === 'frame') {
+            await ev(`
+              const end = Date.now() + 1800;
+              while (Date.now() < end) {
+                const fr = document.querySelector('[data-wb-view=' + JSON.stringify(${JSON.stringify(pg.id)}) + '] imp-frame');
+                if (fr && (fr.getAttribute('data-state') === 'ready' || fr.hasAttribute('data-ready'))) break;
+                await new Promise((r) => setTimeout(r, 50));
+              }
+              await new Promise((r) => setTimeout(r, 200));
+            `);
           }
           await ev(`
             await new Promise((r) => setTimeout(r, 80));
+            const root = document.querySelector('[data-wb-view=' + JSON.stringify(${JSON.stringify(pg.id)}) + ']');
+            if (root && typeof root.getAnimations === 'function') {
+              const anims = root.getAnimations({ subtree: true }).filter((a) => {
+                const t = a.effect?.getComputedTiming?.();
+                return t && Number.isFinite(t.endTime) && t.endTime < 2000;
+              });
+              if (anims.length > 0) {
+                await Promise.race([
+                  Promise.allSettled(anims.map((a) => a.finished)),
+                  new Promise((r) => setTimeout(r, 500)),
+                ]);
+              }
+            }
             await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
           `);
           walkedViews.add(pg.id);
 
-          // Discover visible, enabled [role="tab"] subtabs inside the active view.
-          const subtabs = await ev<Array<{ index: number; label: string }>>(`
+          // Discover visible, enabled [role="tab"] subtabs inside the active view (skip on detail views).
+          const subtabs = mv.detail ? [] : await ev<Array<{ index: number; label: string; selected: boolean }>>(`
             const root = document.querySelector('[data-wb-view=' + JSON.stringify(${JSON.stringify(pg.id)}) + ']');
             if (!root) return [];
             const tabs = [...root.querySelectorAll('[role="tab"]')];
@@ -1070,7 +771,7 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
               const cs = getComputedStyle(t);
               if (r.width <= 0 || r.height <= 0 || cs.display === 'none' || cs.visibility === 'hidden') return;
               const label = (t.textContent || t.getAttribute('aria-label') || 'tab-' + i).trim().replace(/\\s+/g, ' ');
-              out.push({ index: i, label });
+              out.push({ index: i, label, selected: t.getAttribute('aria-selected') === 'true' });
             });
             return out;
           `);
@@ -1238,8 +939,11 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
             `);
 
             totalScrollersChecked += audit.scrollersChecked;
-            const tag = `[${vp.name}/${scheme}/${pg.id}#${step.label}]`;
+            const tag = `[${vp.name}/${scheme}/${viewId}#${step.label}]`;
             const cellFailures: string[] = [];
+            if (step.index === null && !seedMatched && mv.expect_text) {
+              cellFailures.push(`${tag} missing seeded content: ${JSON.stringify(mv.expect_text)}`);
+            }
             if (audit.docOverflowPx > 1) cellFailures.push(`${tag} doc horizontal overflow: ${audit.docOverflowPx}px`);
             if (audit.viewRightBleedPx > 1) cellFailures.push(`${tag} view right bleed: ${audit.viewRightBleedPx}px`);
             if (audit.viewOverflowPx > 1) cellFailures.push(`${tag} view horizontal overflow: ${audit.viewOverflowPx}px`);
@@ -1259,13 +963,30 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
             let shot: string | null = null;
             if (!cellPassed) {
               shot = await capturePng(
-                `FAIL__${vp.name}__${scheme}__${slugPart(pg.id)}__${slugPart(step.label)}.png`,
+                `FAIL__${vp.name}__${scheme}__${slugPart(viewId)}__${slugPart(step.label)}.png`,
               );
             } else if (step.index === null) {
-              shot = await capturePng(`${vp.name}__${scheme}__${slugPart(pg.id)}.png`);
+              shot = await capturePng(`${vp.name}__${scheme}__${slugPart(viewId)}.png`);
+            }
+            if (step.index === null && shot) {
+              const m = shotMeta.get(shot);
+              matrixCells.push({
+                view: viewId,
+                page: pg.id,
+                plugin: pg.plugin,
+                title: mv.title,
+                viewport: vp.name,
+                width: vp.width,
+                height: vp.height,
+                theme: scheme,
+                passed: cellPassed,
+                file: shot,
+                bytes: m?.bytes ?? 0,
+                sha256: m?.sha256 ?? '',
+              });
             }
             cellReports.push({
-              view: pg.id,
+              view: viewId,
               subtab: step.label,
               viewport: vp.name,
               theme: scheme,
@@ -1278,11 +999,113 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
               screenshot: shot,
             });
           }
+          // Restore initially selected subtab(s) so subsequent (viewport, scheme) passes capture the default state.
+          const restoreIdx = subtabs.filter((s) => s.selected).map((s) => s.index);
+          if (restoreIdx.length > 0) {
+            await ev(`
+              const root = document.querySelector('[data-wb-view=' + JSON.stringify(${JSON.stringify(pg.id)}) + ']');
+              const tabs = root?.querySelectorAll('[role="tab"]') ?? [];
+              for (const idx of ${JSON.stringify(restoreIdx)}) {
+                const t = tabs[idx];
+                if (t && t.getAttribute('aria-selected') !== 'true') t.click();
+              }
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            `);
+          }
         }
       }
     }
 
     if (VISUAL_OUT_DIR) {
+      // Stitch crisp labeled contact sheets (one per viewport x scheme) via HTML5 Canvas.
+      const contactSheets: Array<Record<string, unknown>> = [];
+      for (const vp of VIEWPORTS) {
+        for (const scheme of SCHEMES) {
+          const group = matrixCells.filter((c) => c['viewport'] === vp.name && c['theme'] === scheme);
+          if (group.length === 0) continue;
+          const tiles = group.map((c) => ({
+            label: `${String(c['view'])} (${String(c['page'])})`,
+            passed: Boolean(c['passed']),
+            b64: shotMeta.get(String(c['file']))?.b64 ?? '',
+          })).filter((t) => t.b64.length > 0);
+          if (tiles.length === 0) continue;
+          const isPortrait = vp.height > vp.width;
+          const cols = isPortrait ? 5 : 3;
+          const tileW = isPortrait ? 260 : 500;
+          const tileH = Math.round((tileW * vp.height) / vp.width);
+          const sheetB64 = await ev<string>(`
+            const tiles = ${JSON.stringify(tiles)};
+            const cols = ${cols}, tw = ${tileW}, th = ${tileH};
+            const pad = 12, labelH = 26, headerH = 38;
+            const rows = Math.ceil(tiles.length / cols);
+            const cw = cols * tw + (cols + 1) * pad;
+            const ch = headerH + rows * (th + labelH) + (rows + 1) * pad;
+            const canvas = document.createElement('canvas');
+            canvas.width = cw;
+            canvas.height = ch;
+            const ctx = canvas.getContext('2d');
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            ctx.fillStyle = '#101216';
+            ctx.fillRect(0, 0, cw, ch);
+            ctx.fillStyle = '#e6eaf0';
+            ctx.font = '600 16px ui-monospace, SFMono-Regular, Menlo, monospace';
+            ctx.fillText(${JSON.stringify(`Impromptu Web Visual Matrix — ${vp.name} · ${scheme} (${tiles.length} views)`)}, pad, 26);
+            for (let i = 0; i < tiles.length; i += 1) {
+              const t = tiles[i];
+              const r = Math.floor(i / cols), c = i % cols;
+              const x = pad + c * (tw + pad);
+              const y = headerH + pad + r * (th + labelH + pad);
+              ctx.fillStyle = t.passed ? '#1c2129' : '#3a1a1d';
+              ctx.fillRect(x, y, tw, labelH);
+              ctx.fillStyle = t.passed ? '#8bd5a2' : '#f28b82';
+              ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+              ctx.fillText(t.passed ? 'OK' : 'FAIL', x + 8, y + 17);
+              ctx.fillStyle = '#e6eaf0';
+              ctx.font = '500 12px ui-monospace, SFMono-Regular, Menlo, monospace';
+              ctx.fillText(t.label, x + (t.passed ? 32 : 44), y + 17, tw - 52);
+              const img = new Image();
+              await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = 'data:image/png;base64,' + t.b64; });
+              ctx.drawImage(img, x, y + labelH, tw, th);
+              ctx.strokeStyle = t.passed ? '#2e3440' : '#e06c75';
+              ctx.lineWidth = 1;
+              ctx.strokeRect(x + 0.5, y + 0.5, tw - 1, th + labelH - 1);
+            }
+            return canvas.toDataURL('image/png').replace(/^data:image\\/png;base64,/, '');
+          `);
+          const sheetName = `contact-sheet-${vp.name}-${scheme}.png`;
+          const buf = Buffer.from(sheetB64, 'base64');
+          writeFileSync(join(VISUAL_OUT_DIR, sheetName), buf);
+          contactSheets.push({
+            mode: `${vp.name}-${scheme}`,
+            viewport: vp.name,
+            theme: scheme,
+            file: sheetName,
+            tiles: tiles.length,
+            bytes: buf.length,
+            sha256: createHash('sha256').update(buf).digest('hex'),
+          });
+        }
+      }
+      writeFileSync(
+        join(VISUAL_OUT_DIR, 'web-visual-matrix.json'),
+        JSON.stringify(
+          {
+            schema_version: 1,
+            platform: 'web-pwa',
+            asset_manifest_hash: SHA,
+            pages_total: pages.length,
+            views_total: matrixViews.length,
+            pages: manifestIds,
+            viewports: VIEWPORTS.map((v) => v.name),
+            schemes: SCHEMES,
+            contact_sheets: contactSheets,
+            cells: matrixCells,
+          },
+          null,
+          2,
+        ) + '\n',
+      );
       writeFileSync(
         join(VISUAL_OUT_DIR, 'surface-crawler-report.json'),
         JSON.stringify(

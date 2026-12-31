@@ -791,6 +791,128 @@ class VisualChecksRunnerTest(unittest.TestCase):
     ])
     self.assertEqual(p_zero.returncode, 1)
 
+  def test_ios_report_require_matrix_and_attachment_recovery(self) -> None:
+    out_missing = self.root / "ios_no_matrix"
+    p_miss = self._run_cli([
+        "ios-report",
+        "--root",
+        str(self.root),
+        "--out-dir",
+        str(out_missing),
+        "--target-present",
+        "true",
+        "--exit-code",
+        "0",
+        "--require-matrix",
+    ])
+    self.assertNotEqual(p_miss.returncode, 0)
+    r_miss = json.loads((out_missing / "visual-report.json").read_text())
+    self.assertFalse(r_miss["passed"])
+    self.assertIn(
+        "missing ios-visual-matrix.json",
+        " ".join(r_miss["suites"][0]["errors"]),
+    )
+
+    out_rec = self.root / "ios_rec_matrix"
+    att = out_rec / "screenshots" / "attachments"
+    att.mkdir(parents=True, exist_ok=True)
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    (att / "sheet_0.png").write_bytes(png_bytes)
+    (att / "cell_0.png").write_bytes(png_bytes)
+    (att / "idx_0.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "platform": "ios-simulator",
+            "pages_total": 1,
+            "views_total": 1,
+            "contact_sheets": [{
+                "mode": "portrait-dark",
+                "file": "contact-sheet-portrait-dark.png",
+            }],
+            "cells": [{
+                "view": "chat",
+                "mode": "portrait-dark",
+                "file": "ios__portrait-dark__chat.png",
+            }],
+        })
+    )
+    uid = "11111111-2222-3333-4444-555555555555"
+    (att / "manifest.json").write_text(
+        json.dumps([{
+            "attachments": [
+                {
+                    "exportedFileName": "sheet_0.png",
+                    "suggestedHumanReadableName": (
+                        f"contact-sheet-portrait-dark.png_0_{uid}.png"
+                    ),
+                },
+                {
+                    "exportedFileName": "cell_0.png",
+                    "suggestedHumanReadableName": (
+                        f"ios__portrait-dark__chat.png_0_{uid}.png"
+                    ),
+                },
+                {
+                    "exportedFileName": "idx_0.json",
+                    "suggestedHumanReadableName": (
+                        f"ios-visual-matrix.json_0_{uid}.json"
+                    ),
+                },
+            ]
+        }])
+    )
+    p_rec = self._run_cli([
+        "ios-report",
+        "--root",
+        str(self.root),
+        "--out-dir",
+        str(out_rec),
+        "--target-present",
+        "true",
+        "--exit-code",
+        "0",
+        "--require-matrix",
+    ])
+    self.assertEqual(p_rec.returncode, 0, p_rec.stderr + p_rec.stdout)
+    promoted = json.loads((out_rec / "ios-visual-matrix.json").read_text())
+    self.assertEqual(
+        promoted["contact_sheets"][0]["file"],
+        "screenshots/matrix/contact-sheet-portrait-dark.png",
+    )
+    self.assertTrue(
+        (out_rec / "screenshots/matrix/ios__portrait-dark__chat.png").is_file()
+    )
+
+  def test_emit_plugins_discovers_ui_pages(self) -> None:
+    pkg = self.root / "packages" / "demo"
+    (pkg / "ui" / "dist").mkdir(parents=True, exist_ok=True)
+    (pkg / "ui" / "dist" / "index.js").write_text("export {};\n")
+    (pkg / "plugin.toml").write_text(
+        'name = "demo"\n[ui]\nentry = "ui/dist/index.js"\n'
+        'styles = ["ui/demo.css"]\n[[ui.pages]]\nid = "demo"\ntitle = "Demo"\n'
+    )
+    out_json = self.root / "plugins.json"
+    sha = "0123456789abcdef"
+    p = self._run_cli([
+        "emit-plugins",
+        "--root",
+        str(self.root),
+        "--sha",
+        sha,
+        "--omit-pkg-dir",
+        "--out",
+        str(out_json),
+    ])
+    self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+    recs = json.loads(out_json.read_text())
+    self.assertEqual(len(recs), 1)
+    self.assertNotIn("pkgDir", recs[0])
+    self.assertEqual(recs[0]["pages"][0]["id"], "demo")
+    self.assertEqual(
+        recs[0]["manifestEntry"]["entryUrl"],
+        f"/plugin-assets/demo/{sha}/ui/dist/index.js",
+    )
+
 
 class VisualChecksWorkflowContractTest(unittest.TestCase):
 
@@ -812,8 +934,11 @@ class VisualChecksWorkflowContractTest(unittest.TestCase):
     )
     triggers = doc.get("on", doc.get(True))
     self.assertEqual(triggers["push"], {"branches": ["main"]})
+    self.assertEqual(triggers["pull_request"], {"branches": ["main"]})
     self.assertEqual(triggers["schedule"], [{"cron": "17 */2 * * *"}])
     self.assertIn("workflow_dispatch", triggers)
+    self.assertIn("TEST_RUNNER_IMP_IOS_VISUAL_OUT=", raw)
+    self.assertIn("--require-matrix", raw)
 
     # Strictly decoupled from releases, TestFlight, and signing secrets.
     for forbidden in (

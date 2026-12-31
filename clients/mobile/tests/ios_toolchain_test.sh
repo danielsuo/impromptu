@@ -3555,6 +3555,11 @@ assert isinstance(info_plist.get("NSPhotoLibraryAddUsageDescription"), str) and 
 pbxproj = (root / "clients/mobile/ios/Impromptu.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
 assert "WebViewShell.swift" in pbxproj and "EmbeddedDemoServer.swift" not in pbxproj
 assert "WebViewKeyboardGeometryTests.swift" in pbxproj and 'productType = "com.apple.product-type.bundle.unit-test";' in pbxproj
+assert "VisualMatrixTests.swift" in pbxproj and "stage_test_fixtures.sh" in pbxproj, (
+    "ImpromptuTests must compile VisualMatrixTests.swift and run stage_test_fixtures.sh"
+)
+assert (root / "clients/mobile/ios/Tests/ImpromptuTests/VisualMatrixTests.swift").is_file()
+assert (root / "clients/mobile/ios/scripts/stage_test_fixtures.sh").is_file()
 scheme = (root / "clients/mobile/ios/Impromptu.xcodeproj/xcshareddata/xcschemes/Impromptu.xcscheme").read_text(encoding="utf-8")
 assert 'BlueprintName = "ImpromptuTests"' in scheme and 'buildForArchiving = "NO"' in scheme
 
@@ -3656,6 +3661,21 @@ assert not re.search(r"if insets\.keyboard == 0\s*\{\s*resetKeyboardScrollOffset
     "InstanceViewManager.updateInsets must pin unzoomed Zone B scrollView while keyboard is open too"
 )
 assert not (ios_app / "EmbeddedDemoServer.swift").exists(), "EmbeddedDemoServer.swift must stay deleted"
+
+# Permanent repo-wide iOS-purity & visual-matrix coverage gates (shared with doctor.sh).
+_verify_dir = str(root / "tools/verify")
+if _verify_dir not in sys.path:
+    sys.path.insert(0, _verify_dir)
+from _path_guards import scan_ios_purity, scan_visual_matrix_coverage
+_purity_hits = scan_ios_purity(root)
+assert not _purity_hits, "iOS-purity violations:\n" + "\n".join(
+    f"  {loc}: {msg}" for _, loc, msg in _purity_hits
+)
+_vm_hits, _vm_sum = scan_visual_matrix_coverage(root)
+assert _vm_sum.get("active") and not _vm_hits, (
+    "visual-matrix coverage violations:\n"
+    + "\n".join(f"  {loc}: {msg}" for _, loc, msg in _vm_hits)
+)
 
 app_ts = (root / "clients/mobile/src/app.ts").read_text(encoding="utf-8")
 assert "scrollIntoView(" not in app_ts, "Zone A must scroll only .imp-za-scroll instead of calling scrollIntoView()"

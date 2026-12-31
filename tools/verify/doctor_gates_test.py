@@ -8213,6 +8213,162 @@ class DoctorGatesTest(unittest.TestCase):
     self.assertIn("=== [arch-audit]", res_ok.stdout)
     self.assertNotIn("[cdp-async-cleanup]", res_ok.stdout)
 
+  def test_visual_matrix_coverage_gate_red_to_green(self) -> None:
+    _write(
+        self.ws / "clients/web/tests/surface_crawler_cdp.test.ts",
+        "// visual_matrix.json -> web-visual-matrix.json\n",
+    )
+    _write(
+        self.ws
+        / "clients/mobile/ios/Tests/ImpromptuTests/VisualMatrixTests.swift",
+        "// visual_matrix -> ios-visual-matrix.json (IMP_IOS_VISUAL_OUT)\n",
+    )
+    _write(
+        self.ws / "clients/mobile/ios/Impromptu.xcodeproj/project.pbxproj",
+        "// VisualMatrixTests.swift stage_test_fixtures.sh\n",
+    )
+    _write(
+        self.ws / "packages/alpha/plugin.toml",
+        'name = "alpha"\n'
+        "[[ui.pages]]\n"
+        'id = "chat"\n'
+        'title = "Chat"\n'
+        "[[ui.pages]]\n"
+        'id = "dummy_unregistered"\n'
+        'title = "Dummy"\n',
+    )
+    _write(
+        self.ws / "specs/feature-map.toml",
+        "schema_version = 1\n"
+        "[[feature]]\n"
+        'id = "ui.page.fmap_only"\n',
+    )
+    matrix_path = self.ws / "tools/verify/visual_matrix.json"
+
+    # 1. Missing visual_matrix.json fails closed when runners exist.
+    res_missing = self._run_doctor()
+    self._assert_fail(res_missing, "[visual-matrix-coverage]")
+    self.assertIn("missing canonical visual_matrix.json", res_missing.stdout)
+
+    # 2. Unregistered [[ui.pages]] view, web-only view, ios-only view, and
+    #    stale view all fail closed.
+    base = {
+        "schema_version": 1,
+        "ios_modes": [
+            "portrait-dark",
+            "portrait-light",
+            "portrait-dark-kb",
+            "landscape-dark",
+        ],
+        "web_required_viewports": ["1440x900", "390x844"],
+        "web_schemes": ["dark", "light"],
+        "views": [
+            {
+                "id": "chat",
+                "page": "chat",
+                "composer": True,
+                "web": True,
+                "ios": True,
+            },
+            {
+                "id": "fmap_only",
+                "page": "fmap_only",
+                "composer": False,
+                "web": True,
+                "ios": False,
+            },
+            {
+                "id": "ghost",
+                "page": "ghost",
+                "composer": False,
+                "web": True,
+                "ios": True,
+            },
+        ],
+    }
+    _write(matrix_path, json.dumps(base))
+    res_red = self._run_doctor()
+    self._assert_fail(res_red, "[visual-matrix-coverage]")
+    self.assertIn(
+        "registered view `dummy_unregistered` missing from Web CDP visual"
+        " matrix",
+        res_red.stdout,
+    )
+    self.assertIn(
+        "registered view `dummy_unregistered` missing from iOS Simulator"
+        " visual matrix",
+        res_red.stdout,
+    )
+    self.assertIn(
+        "registered view `fmap_only` missing from iOS Simulator visual matrix",
+        res_red.stdout,
+    )
+    self.assertNotIn(
+        "registered view `fmap_only` missing from Web CDP visual matrix",
+        res_red.stdout,
+    )
+    self.assertIn("stale visual matrix page `ghost`", res_red.stdout)
+
+    # 3. Registering every view (plus any baseline fixture pages) with
+    #    web=True and ios=True and dropping the stale entry turns it green.
+    missing_pages = set(
+        re.findall(
+            r"registered view `([^`]+)` missing from (?:Web CDP|iOS Simulator)",
+            res_red.stdout,
+        )
+    )
+    all_pages = sorted(
+        {"chat", "dummy_unregistered", "fmap_only"} | missing_pages
+    )
+    base["views"] = [
+        {
+            "id": pid,
+            "page": pid,
+            "composer": pid == "chat",
+            "web": True,
+            "ios": True,
+        }
+        for pid in all_pages
+    ]
+    _write(matrix_path, json.dumps(base))
+    res_green = self._run_doctor()
+    self.assertIn("=== [arch-audit]", res_green.stdout)
+    self.assertNotIn("[visual-matrix-coverage]", res_green.stdout)
+
+  def test_ios_purity_gate_red_to_green(self) -> None:
+    bad_web = self.ws / "clients/web/core/bad_ios.ts"
+    bad_pkg = self.ws / "packages/workbench/ui/bad_ios.css"
+    bad_swift = self.ws / "clients/mobile/ios/App/BadShell.swift"
+    ok_test = self.ws / "packages/workbench/ui/tests/neg_assert.test.ts"
+    _write(bad_web, "document.body.setAttribute('data-imp-host-kb', '1');\n")
+    _write(bad_pkg, "html[data-imp-host-height='1'] { height: 100%; }\n")
+    _write(
+        bad_swift,
+        "wv.obscuredContentInsets = .zero\n"
+        "let n = UIResponder.keyboardWillShowNotification\n"
+        'let js = "el.style.setProperty(\'--imp-inset-kb\', \'0px\')"\n',
+    )
+    _write(
+        ok_test,
+        "assert.equal(el.getAttribute('data-imp-host-kb'), null);\n",
+    )
+
+    res_bad = self._run_doctor()
+    self._assert_fail(res_bad, "[ios-purity] 5 finding(s):")
+    self.assertIn("clients/web/core/bad_ios.ts:1", res_bad.stdout)
+    self.assertIn("packages/workbench/ui/bad_ios.css:1", res_bad.stdout)
+    self.assertIn("clients/mobile/ios/App/BadShell.swift:1", res_bad.stdout)
+    self.assertIn("clients/mobile/ios/App/BadShell.swift:2", res_bad.stdout)
+    self.assertIn("clients/mobile/ios/App/BadShell.swift:3", res_bad.stdout)
+    self.assertNotIn("neg_assert.test.ts", res_bad.stdout)
+
+    bad_web.unlink()
+    bad_pkg.unlink()
+    bad_swift.unlink()
+    res_ok = self._run_doctor()
+    self.assertIn("=== [arch-audit]", res_ok.stdout)
+    self.assertNotIn("[ios-purity]", res_ok.stdout)
+
 
 def _parse_shard_env(
     env: Mapping[str, str],

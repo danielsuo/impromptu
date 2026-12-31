@@ -7,6 +7,8 @@ name: Visual Checks
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
   schedule:
     # Every 2 hours at :17 UTC.
     - cron: '17 */2 * * *'
@@ -251,11 +253,12 @@ jobs:
           set -euo pipefail
           OUT_DIR="${RUNNER_TEMP}/visual-ios-simulator"
           SHOT_DIR="${OUT_DIR}/screenshots"
+          MATRIX_DIR="${SHOT_DIR}/matrix"
           LOG_FILE="${OUT_DIR}/xcodebuild.log"
           XCRESULT="${OUT_DIR}/ImpromptuTests.xcresult"
           XCSUMMARY="${OUT_DIR}/xcresult-summary.json"
           rm -rf "${OUT_DIR}"
-          mkdir -p "${SHOT_DIR}"
+          mkdir -p "${SHOT_DIR}" "${MATRIX_DIR}"
 
           SIM_INFO="$(xcrun simctl list devices available -j | python3 -c '
           import json, re, sys
@@ -287,7 +290,9 @@ jobs:
           T0_MS="$(python3 -c 'import time; print(int(time.time() * 1000))')"
           echo "[ios-sim] Running ImpromptuTests on ${SIM_NAME} (iOS ${SIM_VER}, ${SIM_UDID})"
           set +e
-          xcodebuild test \
+          TEST_RUNNER_IMP_IOS_VISUAL_OUT="${MATRIX_DIR}" \
+            SIMCTL_CHILD_IMP_IOS_VISUAL_OUT="${MATRIX_DIR}" \
+            xcodebuild test \
             -project clients/mobile/ios/Impromptu.xcodeproj \
             -scheme Impromptu \
             -configuration Debug \
@@ -344,6 +349,8 @@ jobs:
             --duration-ms "${DUR_MS}" \
             --xcresult-summary "${XCSUMMARY}" \
             --log-file "${LOG_FILE}" \
+            --matrix-dir "${MATRIX_DIR}" \
+            --require-matrix \
             --summary-file "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload iOS Simulator visual report, screenshots & xcresult
