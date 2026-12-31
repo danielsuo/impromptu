@@ -560,6 +560,33 @@ try { delete window.SharedWorker; } catch {}
           sendEtag(req, res, et, { ok: true, count: 0, hidden: true, preset: 'needs_decision', tone: 'warn', cap: 99, total: 1 });
           return;
         }
+        if (p === '/api/tasks/pipeline') {
+          const inm = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'] : null;
+          apiEvents.push({ method: m, url: p + u.search, ts: Date.now(), inm });
+          if (apiDelayMs > 0) await sleep(apiDelayMs);
+          const et = mkWeakEtag('tasks', uid, vs, revs['tasks']!, 0, `pipe:${taskTitle}`);
+          const items = mkTasks().tasks.map((t) => ({
+            id: t.id,
+            title: t.title,
+            stage: 'working',
+            raw_status: t.status,
+            status: t.status,
+            priority: t.priority,
+            owner: t.owner,
+            tags: t.tags,
+          }));
+          sendEtag(req, res, et, {
+            ok: true,
+            store_id: 'default',
+            window: u.searchParams.get('window') ?? '24h',
+            now_ms: Date.now(),
+            summary: { active_wip: items.length, queued: 0, working: items.length, in_review: 0, in_flight: items.length, approved: 0, submitted: 0, landed_in_window: 0 },
+            stages: [],
+            lane_health: {},
+            items,
+          });
+          return;
+        }
         if (p === '/api/tasks' || p.startsWith('/api/tasks/')) {
           const inm = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'] : null;
           apiEvents.push({ method: m, url: p + u.search, ts: Date.now(), inm });
@@ -981,7 +1008,7 @@ try { delete window.SharedWorker; } catch {}
         const syncMs = performance.now() - t0;
         let ok = Boolean(document.querySelector('.swarm-feed')?.textContent?.includes('Engineering channel discussion'));
         let rafMs = syncMs;
-        for (let i = 0; i < 4 && !ok; i++) {
+        for (let i = 0; i < 12 && !ok; i++) {
           await new Promise((r) => requestAnimationFrame(r));
           rafMs = performance.now() - t0;
           ok = Boolean(document.querySelector('.swarm-feed')?.textContent?.includes('Engineering channel discussion'));

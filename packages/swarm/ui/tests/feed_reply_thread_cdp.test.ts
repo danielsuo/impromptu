@@ -6010,7 +6010,7 @@ describe(
         assert.equal(await cdp!.eval<string>(`window.getSelection().toString().trim()`), 'My omnibox draft', `${dir} omnibox Ctrl+A untouched`);
         await cdp!.eval(`window.__t6342.wb.omnibox.element.value = ''; window.__t6342.wb.omnibox.element.inputElement.blur();`);
 
-        await cdp!.eval(`(() => {
+        await cdp!.eval(`(async () => {
           const bar = document.querySelector('#pane-chat .swarm-feed-bar');
           const fb = document.querySelector('#pane-chat imp-filter-box');
           if (bar) { bar.dataset.t470WasHidden = String(bar.hidden); bar.hidden = false; }
@@ -6019,6 +6019,7 @@ describe(
             fb.hidden = false;
             fb.open = true;
             fb.value = 'alpha filter';
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
             fb.inputElement.focus();
             fb.inputElement.setSelectionRange(0, 0);
           }

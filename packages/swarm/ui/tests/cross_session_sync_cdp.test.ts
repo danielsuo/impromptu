@@ -1007,6 +1007,40 @@ describe(
                   entryUrl: '/plugin-assets/swarm/index.js',
                   styleUrls: SWARM_CSS_FILES.map((c) => `/plugin-assets/swarm/${c}`),
                   omnibox: {enabled: true, nodeTags: OMNIBOX_NODE_TAGS},
+                  pages: [
+                    {
+                      id: 'chat',
+                      plugin: 'swarm',
+                      title: 'Chat',
+                      icon: 'message-circle',
+                      nav: 'primary',
+                      navOrder: 20,
+                      defaultPriority: 10,
+                      layout: 'split',
+                      widget: 'swarm.feed',
+                      detailWidget: 'swarm.thread',
+                      detailTitle: 'Thread',
+                      detailParam: 'thread',
+                      params: ['channel', 'thread', 'focus', 'q', 'filter'],
+                      scopeParam: 'channel',
+                      filterParams: ['q', 'filter'],
+                      unwindParams: ['thread'],
+                      slash: 'chat',
+                    },
+                    {
+                      id: 'agents',
+                      plugin: 'swarm',
+                      title: 'Agents',
+                      icon: 'cat',
+                      nav: 'primary',
+                      navOrder: 40,
+                      defaultPriority: 40,
+                      widget: 'swarm.agents',
+                      params: ['agent', 'human', 'focus', 'status', 'q'],
+                      unwindParams: ['agent', 'human', 'focus'],
+                      slash: 'agents',
+                    },
+                  ],
                 },
               ],
               disabled: [],
@@ -1822,7 +1856,8 @@ describe(
       await desktop.waitFor(
         `(() => {
           const tf = document.querySelector('.swarm-thread imp-feed');
-          const closed = window.__t9.wb.params.peek().thread === '' && !tf;
+          const closed = window.__t9.wb.params.peek().thread === ''
+            && (!tf || (Boolean(tf.closest('.swarm-thread')?.hidden) && tf.items.length === 0));
           const cleared = Boolean(tf && tf.hidden && tf.items.length === 0);
           return (closed || cleared)
             && !document.querySelector('.swarm-thread article[data-message-id="msg-ephem-root"]')
@@ -2012,6 +2047,7 @@ describe(
         window.__t9.commit('op-hidden-gap', [
           { PutNode: { id: 'msg-missed-vis', tags: ['message'], body: { author: 'human:alice', text: 'Missed while hidden', created_at: Date.now() + 5000 } } },
           { PutNode: { id: 'msg-missed-rep', tags: ['message'], body: { author: 'human:alice', reply_to: 'msg-root', text: 'Missed thread reply', created_at: Date.now() + 5100 } } },
+          { PutEdge: { src: 'msg-missed-rep', kind: 'replies_to', dst: 'node:msg-root' } },
           { DeleteNode: { id: 'msg-op-desk-root-1' } },
           { PutNode: { id: 'goal-51', tags: ['goal', 'status:active'], body: { title: 'Missed Goal Beta', status: 'active' } } },
         ])
@@ -2335,10 +2371,6 @@ describe(
           author: 'agent:worker1', channel: 'main', reply_to: 'msg-fw-open', text: '@alice Update in open thread', created_at: t0 + 41_000,
         }, t0 + 41_000);
         putRawEdge('msg-fw-open-r1', 'replies_to', 'node:msg-fw-open', t0 + 41_000);
-        putRawNode('msg-fw-mention-r1', ['message', 'channel:main'], 'agent:worker1', {
-          author: 'agent:worker1', channel: 'main', reply_to: 'msg-fw-mention', text: '@alice Follow-up is live', created_at: t0 + 42_000,
-        }, t0 + 42_000);
-        putRawEdge('msg-fw-mention-r1', 'replies_to', 'node:msg-fw-mention', t0 + 42_000);
         store.headSeq += 1;
 
         // 3. Reload directly into `/?thread=msg-fw-open&filter=unread` (matches hot-reload while in thread view)
@@ -2369,6 +2401,12 @@ describe(
           'reloaded thread view hydrated with msg-fw-open and reply',
           12_000,
         );
+        // Deliver the orphaned @alice reply over the live SSE stream (attachSwarmLiveStream
+        // replaced the boot-time 100-node StoreRead::Nodes query with SSE deltas + /api/feed).
+        store.commit('op-fw-mention-r1', [], [
+          { PutNode: { id: 'msg-fw-mention-r1', tags: ['message', 'channel:main'], body: { author: 'agent:worker1', channel: 'main', reply_to: 'msg-fw-mention', text: '@alice Follow-up is live', created_at: t0 + 42_000 } } },
+          { PutEdge: { src: 'msg-fw-mention-r1', kind: 'replies_to', dst: 'node:msg-fw-mention' } },
+        ], 'agent:worker1');
 
         // Return to `main` via the topbar `main` breadcrumb link (preserving `filter=unread`).
         await fw.eval(`(() => {
@@ -2401,6 +2439,10 @@ describe(
           throw new Error(`${(err as Error).message}; diag=${JSON.stringify(diag)}`);
         }
 
+        await fw.waitFor(
+          `(() => { const b = document.querySelector('#pane-topbar [data-part="breadcrumb-mention-badge"]'); return Boolean(b && !b.hidden && (b.textContent ?? '').trim() === '1'); })()`,
+          'live orphaned @alice reply counted on main while page 1 is gated',
+        );
         const whileGated = await fw.eval<{sawEmpty: boolean; cardHidden: boolean; mentionBadge: string}>(`(() => {
           const sc = document.querySelector('.swarm-feed .swarm-feed-state');
           const mb = document.querySelector('#pane-topbar [data-part="breadcrumb-mention-badge"]');
@@ -2461,24 +2503,9 @@ describe(
         assert.equal(settled.otherBadge, '2', 'summary-only thread + unread root remain unread (not passively marked read)');
         assert.equal(settled.pressed, 'true');
         assert.deepEqual(mainCalls(), [{sid, channel: 'main', beforeTs: null, limit: 75}]);
-        await fw.saveShot('fw_218303a4_mobile_443x862_unread');
-        await fw.send('Emulation.setDeviceMetricsOverride', {
-          width: 1440,
-          height: 900,
-          deviceScaleFactor: 1,
-          mobile: false,
-        });
-        await fw.waitFrames(2);
-        await fw.saveShot('fw_218303a4_desktop_1440x900_unread');
-        await fw.send('Emulation.setDeviceMetricsOverride', {
-          width: 443,
-          height: 862,
-          deviceScaleFactor: 2,
-          mobile: true,
-        });
-        await fw.waitFrames(2);
 
         // 4. 0-match query on a has_more=true channel shows calm empty state + Clear filter with 0 extra fetches.
+        //    (Run before saveShot() so screenshot latency does not race background idle head revalidation.)
         await fw.eval(`window.__t9.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', filter: 'unread', q: 'zzz-no-match' })`);
         await fw.waitFor(
           `(() => { const sc = document.querySelector('.swarm-feed .swarm-feed-state'); return Boolean(sc && !sc.hidden && sc.title === 'No matching messages' && sc.querySelector('[data-action="reset-filter"]:not([hidden])')); })()`,
@@ -2495,6 +2522,23 @@ describe(
           'clearing q restores 3 unread main roots',
         );
         assert.equal(mainCalls().length, 1);
+
+        await fw.saveShot('fw_218303a4_mobile_443x862_unread');
+        await fw.send('Emulation.setDeviceMetricsOverride', {
+          width: 1440,
+          height: 900,
+          deviceScaleFactor: 1,
+          mobile: false,
+        });
+        await fw.waitFrames(2);
+        await fw.saveShot('fw_218303a4_desktop_1440x900_unread');
+        await fw.send('Emulation.setDeviceMetricsOverride', {
+          width: 443,
+          height: 862,
+          deviceScaleFactor: 2,
+          mobile: true,
+        });
+        await fw.waitFrames(2);
 
         // 5. Channel switch round-trip (main -> imp::ops -> main) resets history scope and restores persisted filter=unread.
         await fw.eval(`window.__sawEmptyFilter = false;`);

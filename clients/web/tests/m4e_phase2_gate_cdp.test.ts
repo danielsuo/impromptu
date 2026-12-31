@@ -1871,7 +1871,7 @@ describe(
         const meter = document.createElement('imp-meter'); meter.setAttribute('value', '64'); meter.setAttribute('label', 'Load');
         const kpi = document.createElement('imp-kpi'); kpi.setAttribute('label', 'Ops'); kpi.setAttribute('value', '1024');
         const table = document.createElement('imp-table');
-        table.columns = [{ key: 'n', label: 'Count', align: 'end', numeric: true }];
+        table.columns = [{ id: 'n', header: 'Count', align: 'end', format: 'number' }];
         table.rows = [{ id: '1', n: 42 }];
         host.append(badge, meter, kpi, table);
         document.body.appendChild(host);
@@ -2544,7 +2544,7 @@ describe(
               '-c',
               [
                 'import gzip, pathlib, sys',
-                'ui = pathlib.Path(sys.argv[1]); sys.path.insert(0, str(ui.parent / "tools" / "verify"))',
+                'ui = pathlib.Path(sys.argv[1]); sys.path.insert(0, str(ui.parent.parent / "tools" / "verify"))',
                 'from _js_minify import minify_css, minify_js_bytes',
                 'gz = lambda b: len(gzip.compress(b, compresslevel=9, mtime=0))',
                 'tot = 0',

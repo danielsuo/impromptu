@@ -1284,22 +1284,7 @@ describe('Settings 5-Viewport Visual CDP Gate (F1..F27 + Cloud C6 + Path C)', { 
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     })()`);
     if (withCb) {
-      // Confirm the one-way CLI sign-in gate with a real trusted CDP pointer click.
-      const pt = await cdp.evalJs<{ x: number; y: number } | null>(`(async () => {
-        const deadline = Date.now() + 2000;
-        while (Date.now() < deadline) {
-          const btn = document.querySelector('imp-confirm-gate[open] [data-part="confirm"]');
-          if (btn && !btn.disabled) {
-            const r = btn.getBoundingClientRect();
-            if (r.width > 0 && r.height > 0) return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-          }
-          await new Promise((r) => setTimeout(r, 25));
-        }
-        return null;
-      })()`);
-      assert.ok(pt, 'CLI sign-in confirm gate opened');
-      await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
-      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+      // CLI sign-in is a reversible two-way action and starts immediately with no confirm gate.
       const cbReady = await cdp.evalJs<boolean>(`(async () => {
         const deadline = Date.now() + 3000;
         while (Date.now() < deadline) {
@@ -1311,7 +1296,12 @@ describe('Settings 5-Viewport Visual CDP Gate (F1..F27 + Cloud C6 + Path C)', { 
         }
         return false;
       })()`);
-      assert.equal(cbReady, true, 'Path C loopback callback input rendered after confirm');
+      assert.equal(
+        await cdp.evalJs<boolean>(`Boolean(document.querySelector('imp-confirm-gate[open]'))`),
+        false,
+        'two-way CLI sign-in must not open a confirm gate',
+      );
+      assert.equal(cbReady, true, 'Path C loopback callback input rendered after sign-in click');
     }
   }
 

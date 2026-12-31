@@ -285,7 +285,9 @@ export function createImpClient(o: ImpClientOptions = {}): ImpClient {
         return r;
       }),
     fx = async (p: string, i?: ImpRequestInit): Promise<Response> => {
-      let s = i?.signal, mu = !/^(GET|HEAD)$/i.test(i?.method ?? 'GET');
+      const s = i?.signal;
+      const m = i?.method ?? 'GET';
+      const mu = !/^(GET|HEAD)$/i.test(m) && !(/^POST$/i.test(m) && /\/api\/read(?=[?#]|$)/.test(p) && !/[?&]channel(?=[=&#]|$)/.test(p));
       chk(s);
       if (mu) { mi++; clr(); rc?.setMutating?.(1); emit(); }
       try { return await go(p, s, (u, own, g, t) => send(u, own, g, t, i)); }

@@ -373,9 +373,13 @@ describe('Feedback modal dual-destination CDP', { skip: SKIP_CDP }, () => {
 
   after(async () => {
     cdp?.close();
-    chr?.kill('SIGKILL');
+    if (chr && chr.exitCode === null && chr.signalCode === null) {
+      const exited = new Promise<void>((r) => chr!.once('exit', () => r()));
+      chr.kill('SIGKILL');
+      await Promise.race([exited, new Promise<void>((r) => setTimeout(r, 5_000).unref())]);
+    }
     await new Promise<void>((r) => (srv ? srv.close(() => r()) : r()));
-    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
+    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   it('renders GitHub Issue (default) + Impromptu (self-solve) cleanly across 1440x900 & 390x844 x dark/light with 0 overflow', async () => {

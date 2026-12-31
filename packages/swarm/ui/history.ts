@@ -824,7 +824,7 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
 
   opts.signal.addEventListener('abort', () => { cancelInflight(); seededEmpty.clear(); }, { once: true });
 
-  const applyRevalidated = (myGen: number, myScope: HistoryScope, myKey: string, page: HistoryPageResult, reqSeq = 0, reqWakeSeq = 0, isHead = true): boolean => {
+  const applyRevalidated = (myGen: number, myScope: HistoryScope, myKey: string, page: HistoryPageResult, reqSeq = 0, reqWakeSeq = 0, isHead = true, prune = false): boolean => {
     if (myGen !== gen || opts.signal.aborted || isBlocked() || page.notFound || isMismatchedChannelPage(myScope, page)) return false;
     const cur = state.peek();
     if (cur.scopeKey !== myKey) return false;
@@ -832,7 +832,15 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
       ? [...(page.root ? [page.root] : []), ...page.items, ...(page.childBranches ?? [])]
       : page.items;
     emitRx(page, reqSeq, reqWakeSeq, isHead && myScope.kind === 'channel');
-    const nextNodes = mergeRevalidatedNodes(cur.nodes, incoming, opts.getKnownNodes?.());
+    const fromCache = page.fromCache === true;
+    const base = prune && isHead && !fromCache && cur.nodes.length > 0
+      ? (() => {
+          const ids = new Set(incoming.map((n) => n.id));
+          const fl = page.hasMore ? (page.nextCursor?.beforeTs ?? Infinity) : -Infinity;
+          return cur.nodes.filter((n) => ids.has(n.id) || (typeof n.body['created_at'] === 'number' ? n.body['created_at'] : n.updated_at) <= fl);
+        })()
+      : cur.nodes;
+    const nextNodes = mergeRevalidatedNodes(base.length === cur.nodes.length ? cur.nodes : base, incoming, opts.getKnownNodes?.());
     if (myScope.kind === 'channel') refreshFeedNodeRevs(nextNodes, incoming);
     const nextEdges = mergeRevalidatedEdges(cur.edges, page.edges);
     let sums = cur.replySummaries;
@@ -854,7 +862,6 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
     const rid = cur.rootId || page.rootId || page.root?.id;
     const chn = cur.channel || page.channel;
     const addMore = cur.cursor === null && cur.hasMore === false && page.hasMore && page.nextCursor !== null;
-    const fromCache = page.fromCache === true;
     if (nextNodes === cur.nodes && nextEdges === cur.edges && sums === cur.replySummaries && der === cur.derivedGoals
       && orig === cur.threadOrigins && rid === cur.rootId && chn === cur.channel && !addMore) {
       emitMeta(page, myScope, fromCache);
@@ -889,7 +896,7 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
     const myGen = gen, myScope = scope, myKey = scopeKey, ac = scopeAc, reqSeq = opts.getStartSeq?.() ?? 0, reqWakeSeq = opts.getWakeSeq?.() ?? 0;
     let applied = false;
     const apply = (p: HistoryPageResult): boolean => {
-      const changed = applyRevalidated(myGen, myScope, myKey, p, reqSeq, reqWakeSeq);
+      const changed = applyRevalidated(myGen, myScope, myKey, p, reqSeq, reqWakeSeq, true, force);
       if (changed) applied = true;
       return changed;
     };
@@ -920,7 +927,7 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
     const myGen = gen, myScope = scope, myKey = scopeKey, ac = scopeAc, baseSeq = opts.getStartSeq?.() ?? 0, baseWakeSeq = opts.getWakeSeq?.() ?? 0;
     const cacheOnly = loadOpts?.cacheOnly === true;
     const onReval = (cur: FeedCursor | null) => (fresh: HistoryPageResult): void => {
-      applyRevalidated(myGen, myScope, myKey, fresh, baseSeq, baseWakeSeq, cur === null);
+      applyRevalidated(myGen, myScope, myKey, fresh, baseSeq, baseWakeSeq, cur === null, cur === null);
     };
     let added = 0, hop = 0;
     const warmPages: HistoryPageResult[] = [];
@@ -939,7 +946,7 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
         if (warmCur === null) needsReval = false;
         void Promise.resolve().then(() => api.fetchPage({
           scope: myScope, cursor: warmCur, limit: pageSize, signal: ac.signal, onRevalidated: onReval(warmCur),
-        })).then((p) => { applyRevalidated(myGen, myScope, myKey, p, baseSeq, baseWakeSeq, warmCur === null); }, () => undefined);
+        })).then((p) => { applyRevalidated(myGen, myScope, myKey, p, baseSeq, baseWakeSeq, warmCur === null, warmCur === null); }, () => undefined);
       }
       if (added > 0 || snap.hasMore === false) break;
     }

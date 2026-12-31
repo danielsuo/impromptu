@@ -1759,7 +1759,7 @@ export function attachSwarmLiveStream(bus: SwarmSharedBus, subscribe: SwarmSubsc
     const markDel = (id: string): void => { (delIds ??= new Set()).add(id); };
     for (const op of ev.ops) {
       if (op.kind === 'put_node') {
-        if (op.node.deleted) markDel(op.node.id);
+        if (op.node.deleted || op.node.tags.includes('message') || op.node.tags.includes('post')) markDel(op.node.id);
         buckets.forEach(([m, ok, max], i) => { if (syncB(m, op.node, ok(op.node.tags), max, i === 1)) dirty[i] = true; });
       }
       else if (op.kind === 'patch_node') buckets.forEach(([m], i) => {
@@ -1787,7 +1787,14 @@ export function attachSwarmLiveStream(bus: SwarmSharedBus, subscribe: SwarmSubsc
       else if (op.kind === 'delete_node') {
         markDel(op.id);
         wakeDel.set(op.id, seq); capMap(wakeDel, 512);
-        pend.delete(op.id); buckets.forEach(([m], i) => { if (m.delete(op.id)) dirty[i] = true; });
+        pend.delete(op.id);
+        buckets.forEach(([m, , max], i) => {
+          if (!i) {
+            m.delete(op.id);
+            m.set(op.id, { id: op.id, version: 0, updated_at: 0, owner: '', deleted: true, tags: [], body: {} });
+            capMap(m, max); dirty[0] = true;
+          } else if (m.delete(op.id)) dirty[i] = true;
+        });
         const dst = /^(?:human|agent|role|node):/.test(op.id) ? op.id : `node:${op.id}`;
         for (const [k, e] of [...edges]) if (e.src === op.id || e.dst === dst) { edges.delete(k); dE = true; }
       } else if (op.kind === 'put_edge') {

@@ -81,6 +81,7 @@
     min-inline-size: 0;
     min-block-size: 0;
     overscroll-behavior: contain;
+    scroll-padding-block-end: calc(var(--imp-space-4) + var(--imp-reserve-bottom, 0px));
   }
 
   .cos-content {
@@ -88,7 +89,7 @@
     flex-direction: column;
     gap: var(--imp-space-3);
     min-inline-size: 0;
-    padding-block: var(--imp-space-3);
+    padding-block: var(--imp-space-3) calc(var(--imp-space-6) + var(--imp-reserve-bottom, 0px));
     padding-inline: var(--imp-space-3);
   }
 

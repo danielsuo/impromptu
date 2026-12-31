@@ -33,7 +33,7 @@ const CORE_FILES = new Set([
   'idb.js', 'sw.js', 'reactive.js', 'queue.js', 'state_ops.js', 'state.js',
   'dispatch.js', 'doors.js', 'drivable.js', 'floating.js', 'focus.js', 'format.js', 'key.js', 'layout.js', 'mount.js', 'widgets.js',
 ]);
-const HOST_FILES = new Set(['client.js', 'sse_worker.js', 'store.js', 'sw.js']);
+const HOST_FILES = new Set(['client.js', 'platform.js', 'sse_worker.js', 'store.js', 'sw.js']);
 const TR_FILES = new Set(['frame.js', 'memory.js']);
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));

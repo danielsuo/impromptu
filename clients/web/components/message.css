@@ -393,7 +393,7 @@
         content: '';
         position: absolute;
         z-index: -1;
-        inset-block-start: clamp(-10px, calc(100% + var(--imp-space-0h) - var(--imp-touch-min)), 0px);
+        inset-block-start: clamp(calc(-1 * (var(--imp-space-1) + var(--imp-space-0h))), calc(100% + var(--imp-space-0h) - var(--imp-touch-min)), 0px);
         inset-inline-start: 0;
         inline-size: var(--imp-touch-min);
         block-size: var(--imp-touch-min);

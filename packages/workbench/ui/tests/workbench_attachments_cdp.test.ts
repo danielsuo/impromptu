@@ -2269,13 +2269,18 @@ describe('packages/workbench/ui — omnibox attachment paperclip & source picker
       'stale recent pruned immediately',
     );
 
-    // Outside tap dismisses without clearing draft.
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 100, y: 100, button: 'left', clickCount: 1 });
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 100, y: 100, button: 'left', clickCount: 1 });
+    // Outside tap inside the main pane (clear of the left nav rail) dismisses without clearing draft.
+    const outsidePt = (await evalJs(`(() => {
+      const r = document.querySelector('[data-slot="main"]').getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + 80) };
+    })()`)) as { x: number; y: number };
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: outsidePt.x, y: outsidePt.y, button: 'left', clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: outsidePt.x, y: outsidePt.y, button: 'left', clickCount: 1 });
     await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'outside tap closes tray');
     assert.equal(await evalJs('window.__wb.omnibox.getDraftValue()'), 'Keep this draft');
 
     // View switch dismisses without clearing draft.
+    assert.notEqual(await evalJs('document.getElementById("shell")?.dataset.view'), 'agents');
     await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
     await waitFor('!document.querySelector(\'[data-part="attach-picker"]\').hidden', 'open before view switch');
     await evalJs('window.__wb.navigateView("agents")');
@@ -2726,15 +2731,22 @@ describe('packages/workbench/ui — omnibox attachment paperclip & source picker
     const urlsBeforeReopen = (await evalJs('window.__objUrls()')) as { live: number; created: number };
     assert.ok(urlsBeforeReopen.live >= 1 && urlsBeforeReopen.live <= 12, `warm LRU live=${urlsBeforeReopen.live}`);
     const reqsBeforeTap = recentRequests;
-    await evalJs(`document.querySelector('[data-part="attach"]').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerType: 'touch' }))`);
-    await waitUntil(() => recentRequests === reqsBeforeTap + 1, '0ms pointerdown fired recents refresh');
-    const reopenDesktop = (await evalJs(`(() => {
-      const t0 = performance.now();
-      document.querySelector('[data-part="attach"]').click();
-      const dt = performance.now() - t0;
-      const img = document.querySelector('[data-part="attach-recent"][data-blob-id="${bigImg.id}"] img');
-      return { dt, sameImg: img === window.__heroImg, src: img?.getAttribute('src') ?? '', urls: window.__objUrls() };
-    })()`)) as { dt: number; sameImg: boolean; src: string; urls: { live: number; created: number } };
+    holdRecents = true;
+    let reopenDesktop: { dt: number; sameImg: boolean; src: string; urls: { live: number; created: number } };
+    try {
+      await evalJs(`document.querySelector('[data-part="attach"]').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerType: 'touch' }))`);
+      await waitUntil(() => recentRequests === reqsBeforeTap + 1, '0ms pointerdown fired recents refresh');
+      reopenDesktop = (await evalJs(`(() => {
+        const t0 = performance.now();
+        document.querySelector('[data-part="attach"]').click();
+        const dt = performance.now() - t0;
+        const img = document.querySelector('[data-part="attach-recent"][data-blob-id="${bigImg.id}"] img');
+        return { dt, sameImg: img === window.__heroImg, src: img?.getAttribute('src') ?? '', urls: window.__objUrls() };
+      })()`)) as { dt: number; sameImg: boolean; src: string; urls: { live: number; created: number } };
+    } finally {
+      holdRecents = false;
+      while (heldRecents.length > 0) heldRecents.shift()!();
+    }
     assert.equal(reopenDesktop.sameImg, true, 'warm <img> element preserved across close/reopen');
     assert.equal(reopenDesktop.src, desktopOpen.src, 'warm blob: URL preserved across close/reopen');
     assert.equal(reopenDesktop.urls.created, urlsBeforeReopen.created, '0 new objectURLs on warm reopen');

@@ -968,7 +968,7 @@ export function createHttpHistoryApi(opts: {
             if (req.scope.kind === 'channel') stampFeedPayload(payload, rcHit.etag ?? '', rc, sid, hitUrl, rcHit);
           }
         }
-        if (!payload && cache && ck) {
+        if (!payload && !req.bypassCache && cache && ck) {
           const warm = peekRaw(cache, req.scope, req.cursor, req.limit, sid);
           if (warm) {
             payload = warm.payload; stale = warm.stale; hitKey = warm.cacheKey;

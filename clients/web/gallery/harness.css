@@ -106,7 +106,7 @@
     grid-template-columns: minmax(0, 1fr) var(--imp-icon-sm);
     min-block-size: var(--imp-control-xs);
     padding-block: var(--imp-space-0h);
-    padding-inline: var(--imp-space-2);
+    padding-inline: calc(var(--imp-space-1) + var(--imp-space-0h));
     gap: var(--imp-space-1);
     border-radius: var(--imp-radius-sm);
     font-size: var(--imp-fs-xs);

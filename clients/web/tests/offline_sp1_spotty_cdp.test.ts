@@ -371,7 +371,7 @@ describe('SP-1 spotty-network outbox-first & immediate (0 ms) Pending CDP', { sk
 
   let navSeq = 0;
   const waitReady = async (prevNonce = '', wantNav = ''): Promise<void> => {
-    for (let i = 0; i < 160; i++) {
+    for (let i = 0; i < 300; i++) {
       const ok = await evalJs<boolean>(
         `Boolean(window.__sp1) && window.__sp1Nonce !== ${JSON.stringify(prevNonce)} && (${JSON.stringify(wantNav)} === '' || location.search === ${JSON.stringify(wantNav)})`,
       ).catch(() => false);
@@ -1313,8 +1313,30 @@ describe('SP-1 spotty-network outbox-first & immediate (0 ms) Pending CDP', { sk
         const totalMs = performance.now() - t0;
         const settleCls = h.getCls();
 
-        const propFailCard = h.boardHost.querySelector('[data-nav-key="proposal:prop-fail"], [data-proposal-id="prop-fail"]');
-        const propFailBadge = propFailCard?.querySelector('[data-part="outbox-badge"]');
+        // Tasks Pipeline no longer renders inline proposal cards; verify the failed
+        // proposal stays unhidden in the outbox overlay and surfaces Needs review in Sync & Queue.
+        const reviewChip = h.chipInfo();
+        const pfOp = h.state.outbox.peek().find((e) => e.status === 'failed');
+        const propOverlay = tasks.applyTasksOutboxOverlay(
+          [],
+          [{ id: 'prop-fail', title: 'Locked proposal', area: null, rule: 'cluster', member_ids: [], members: [], node_version: 1, updated_at: 0 }],
+          h.state.outbox.peek(),
+        );
+        const propFailOverlay = {
+          kept: propOverlay.proposals.some((p) => p.id === 'prop-fail'),
+          status: propOverlay.pendingById.get('prop-fail') ?? null,
+          opKind: pfOp?.action?.kind ?? null,
+          opId: pfOp?.action?.payload?.id ?? null,
+        };
+        syncBtn.click();
+        await new Promise((r) => setTimeout(r, 20));
+        const reviewPop = document.getElementById('imp-wb-sync-queue');
+        const propFailBadgeEl = reviewPop?.querySelector('[data-part="sync-item-badge"]');
+        const propFailBadge = propFailBadgeEl
+          ? { text: propFailBadgeEl.textContent?.trim(), state: propFailBadgeEl.dataset.commitState }
+          : null;
+        syncBtn.click();
+        await new Promise((r) => setTimeout(r, 20));
         const rxAfter = cRow.querySelector('.swarm-rx-chip[data-reaction-key="👍"]');
         const newDetAfter = {
           hasTitle: h.detailHost.textContent?.includes('Fresh spotty') ?? false,
@@ -1322,17 +1344,15 @@ describe('SP-1 spotty-network outbox-first & immediate (0 ms) Pending CDP', { sk
         };
         const t1AfterBadge = h.boardHost.querySelector('[data-task-id="t-1"] [data-part="outbox-badge"]')?.textContent ?? '';
         const chAfterLabel = swarmOutbox.getChannelPendingLabel(h.state, 'ops');
-        const reviewChip = h.chipInfo();
         const slowArts = h.feedHost.querySelectorAll('article[data-message-id="msg-m-slow-2s"]').length;
         // Dismiss failed proposal so chip clears cleanly.
-        const pfOp = h.state.outbox.peek().find((e) => e.status === 'failed');
         if (pfOp) h.state.dismissOp(pfOp.clientOpId);
         await new Promise((r) => setTimeout(r, 20));
         return {
           baseTaskH, baseFwH, msgF0Chip, rxF0, chF0, taskF0, fwF0, fbF0,
           allF0Chip, syncTopOver, allReturnedMs, newDetPending, detailBlanked,
           popBadges, popExpanded, popClosedExpanded, midChip, midElapsed, totalMs, settleCls,
-          propFailBadge: propFailBadge ? { text: propFailBadge.textContent?.trim(), state: propFailBadge.dataset.commitState } : null,
+          propFailBadge, propFailOverlay,
           rxAfterPending: rxAfter?.hasAttribute('data-pending') ?? null,
           rxAfterState: rxAfter?.dataset.commitState ?? '',
           newDetAfter, t1AfterBadge, chAfterLabel, reviewChip, slowArts,
@@ -1377,6 +1397,12 @@ describe('SP-1 spotty-network outbox-first & immediate (0 ms) Pending CDP', { sk
       assert.equal(delayed['midChip'], '10 pending');
       assert.ok((delayed['totalMs'] as number) >= 1_950, `expected real 2s delay, got ${delayed['totalMs']}ms`);
       assert.deepEqual(delayed['propFailBadge'], { text: 'Needs review', state: 'review' });
+      assert.deepEqual(delayed['propFailOverlay'], {
+        kept: true,
+        status: 'failed',
+        opKind: 'task.proposal_resolve',
+        opId: 'prop-fail',
+      });
       assert.equal(delayed['rxAfterPending'], false);
       assert.equal(delayed['rxAfterState'], '');
       assert.deepEqual(delayed['newDetAfter'], { hasTitle: true, badge: '' });

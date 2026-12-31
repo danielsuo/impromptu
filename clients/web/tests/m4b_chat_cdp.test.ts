@@ -211,7 +211,9 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
         res.writeHead(200, { 'content-type': MIME['.html'] }); res.end(INDEX_HTML); return;
       }
       if (urlPath === '/favicon.ico') { res.writeHead(204); res.end(); return; }
-      const full = resolve(ROOT_DIR, `.${urlPath}`);
+      const full = urlPath.startsWith('/ui/')
+        ? resolve(UI_DIR, `.${urlPath.slice(3)}`)
+        : resolve(ROOT_DIR, `.${urlPath}`);
       const tsAlt = full.endsWith('.js') ? `${full.slice(0, -3)}.ts` : `${full}.ts`;
       const candidate = existsSync(full) ? full : existsSync(tsAlt) ? tsAlt : null;
       if (!candidate || !candidate.startsWith(UI_DIR)) { res.writeHead(404); res.end('not found'); return; }

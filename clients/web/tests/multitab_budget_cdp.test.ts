@@ -55,7 +55,7 @@ const CORE_FILES = new Set([
   'dispatch.js', 'doors.js', 'drivable.js', 'floating.js', 'focus.js',
   'format.js', 'key.js', 'layout.js', 'mount.js', 'widgets.js',
 ]);
-const HOST_FILES = new Set(['client.js', 'sse_worker.js', 'store.js', 'sw.js']);
+const HOST_FILES = new Set(['client.js', 'platform.js', 'sse_worker.js', 'store.js', 'sw.js']);
 const TR_FILES = new Set(['frame.js', 'memory.js']);
 
 const STORE_UID = '0123456789abcdef0123456789abcdef';

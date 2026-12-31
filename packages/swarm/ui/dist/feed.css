@@ -141,6 +141,12 @@
     }
   }
 
+  @media (any-pointer: coarse) {
+    .swarm-thread .swarm-thread-provenance {
+      gap: max(4px, var(--imp-space-1));
+    }
+  }
+
   @scope (.swarm-entry) to (imp-frame) {
     :scope {
       position: relative;
@@ -148,6 +154,14 @@
       padding-block: calc(var(--imp-space-1) + var(--imp-space-0h));
       border-radius: var(--imp-radius-md);
       contain: layout style;
+    }
+
+    @media (any-pointer: coarse) {
+      /* Keep full rows with a chip >= 88px (2 x 44px) at compact density so
+         author and chip hit boxes stay disjoint inside the row boundary. */
+      :scope:not([data-compact]):is([data-has-provenance], [data-has-waiting], [data-meta-reserve]) {
+        --imp-space-1: round(nearest, calc(4px * max(1, var(--imp-density, 1))), 1px);
+      }
     }
 
     :scope[data-meta-reserve='1']:not([data-has-provenance], [data-has-waiting]),

@@ -10916,7 +10916,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         const resyncThis = (): void => {
           if (sig.aborted) return;
           quotaRowDigests.clear();
-          onEvent({
+          const ev: WorkbenchStoreDeltaEvent = {
             kind: 'resync',
             storeId: cursor.storeId,
             reason: 'gap_exceeded',
@@ -10924,7 +10924,9 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             ...(latestMeta.schemaVersion ? { schemaVersion: latestMeta.schemaVersion } : {}),
             headSeq: latestMeta.headSeq,
             eventsFloorSeq: latestMeta.eventsFloorSeq,
-          });
+          };
+          onEvent(ev);
+          notifyStoreDeltaListeners(ev);
         };
         const injectOps = (ops: readonly SyncDeltaOp[]): boolean => {
           if (sig.aborted || !hasHello || suppressUntilResync || ops.length === 0) return false;
