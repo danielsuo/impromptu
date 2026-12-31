@@ -14,14 +14,13 @@ import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { dirname, extname, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { connectCdp, findChromeBin, resolveTmpParent, type CdpClient } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { connectCdp, findChromeBin, resolveTmpParent, stopChromeAndCleanProfile, type CdpClient } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..', '..', '..', '..');
@@ -866,7 +865,7 @@ try { delete window.SharedWorker; } catch {}
       // Drain msg-root-3's queued read-marker POST /api/commit before pointerdown so the
       // mutation does not yield and abort the speculative prefetch (per @imp/core/prefetch).
       await waitUntil(
-        async () => apiEvents.slice(beforeRoot3).some((e) => e.method === 'POST' && e.url === '/api/commit')
+        async () => apiEvents.slice(beforeRoot3).some((e) => e.method === 'POST' && e.url.startsWith('/api/commit'))
           && await evalJs<boolean>(`return window.__impWorkbench?.inspect?.()?.pendingOutbox === 0;`),
         'msg-root-3 read-marker commit drained',
       );
@@ -1151,21 +1150,10 @@ try { delete window.SharedWorker; } catch {}
       assert.deepEqual(errs, [], `unexpected runtime exceptions: ${errs.join('; ')}`);
     } finally {
       try { cdp?.close(); } catch { /* ignore */ }
-      if (chrome.exitCode === null && chrome.signalCode === null) {
-        const exited = new Promise<void>((r) => chrome.once('exit', () => r()));
-        try { chrome.kill('SIGTERM'); } catch { /* already exited */ }
-        const killTimer = setTimeout(() => { try { chrome.kill('SIGKILL'); } catch { /* already exited */ } }, 3_000);
-        killTimer.unref();
-        let giveUp: ReturnType<typeof setTimeout> | undefined;
-        await Promise.race([exited, new Promise<void>((r) => { giveUp = setTimeout(r, 5_000); giveUp.unref(); })]);
-        clearTimeout(killTimer);
-        clearTimeout(giveUp);
-      }
       for (const s of sseClients) { try { s.end(); } catch { /* ignore */ } }
       server.close();
-      // Async fs.rm re-reads directories on ENOTEMPTY (Node 22 rmSync only retries rmdirSync).
       try {
-        await rm(profileDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        await stopChromeAndCleanProfile(chrome, profileDir);
       } catch (rmErr) {
         cleanupErr = rmErr;
       }

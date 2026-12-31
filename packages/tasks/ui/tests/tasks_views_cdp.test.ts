@@ -2,7 +2,7 @@
 // list-detail <imp-drawer>, virtualization, sticky headers, and keyboard nav (task-183 / GP S4).
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, extname, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -15,6 +15,7 @@ import {
   formatRoundtripReport,
 } from '../../../../clients/web/tests/interaction_roundtrip.ts';
 import { auditFocusVisible, auditLayoutDensity } from '../../../../clients/web/tests/density_audit.ts';
+import { stopChromeAndCleanProfile } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
 const TASKS_SHORTCUTS = JSON.parse(
@@ -609,13 +610,8 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
 
   after(async () => {
     ws?.close();
-    if (chrome && chrome.exitCode === null) {
-      const exited = new Promise<void>((res) => chrome!.once('exit', () => res()));
-      chrome.kill('SIGKILL');
-      await exited;
-    }
     server?.close();
-    if (userDataDir) rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await stopChromeAndCleanProfile(chrome, userDataDir);
   });
 
   it('renders pure Pipeline, Explore Map/Flow/Asks, <imp-drawer>, keyboard nav, and mobile geometry', async () => {
@@ -1695,7 +1691,8 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
         return { status: document.querySelector('#pane-task-detail [data-task-field="status"]')?.value ?? '', tone: t?.tone ?? '' };
       })()`);
       assert.deepEqual(det0, { status: 'approved', tone: 'info' });
-      for (let i = 0; i < 40 && !heldMutations.length; i++) await new Promise((r) => setTimeout(r, 20));
+      for (let i = 0; i < 200 && !heldMutations.length; i++) await new Promise((r) => setTimeout(r, 20));
+      assert.ok(heldMutations.length > 0, 'expected held /api/tasks/t-rev mutation');
       heldMutations.shift()!.reply(500, { ok: false, error: 'detail boom' });
       await waitFor(`document.querySelector('#pane-task-detail [data-task-field="status"]')?.value === 'in_review' && window.__tDet?.tone === 'danger'`, 'detail 500 rollback');
       assert.deepEqual(errors.filter((e) => !e.includes('500') && !e.includes('409')), []);

@@ -5,13 +5,13 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { type IncomingMessage, createServer } from 'node:http';
 import { dirname, extname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { findChromeBin, resolveTmpParent } from './craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent, stopChromeAndCleanProfile } from './craft_tier_a.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
@@ -268,13 +268,8 @@ describe('Offline M2.3–M2.5 real IndexedDB + reload CDP', { skip: !CHROME && !
 
   after(async () => {
     ws?.close();
-    if (chrome && chrome.exitCode === null) {
-      const exited = new Promise<void>((res) => chrome!.once('exit', () => res()));
-      chrome.kill('SIGKILL');
-      await exited;
-    }
     server?.close();
-    if (userDataDir) rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await stopChromeAndCleanProfile(chrome, userDataDir);
   });
 
   it('migrates legacy DB, persists all M2.3-M2.5 mutations & staged blobs across Page.reload, and drains causally', async () => {
@@ -411,7 +406,13 @@ describe('Offline M2.3–M2.5 real IndexedDB + reload CDP', { skip: !CHROME && !
       });
       tasks.mountTasksBoard(document.getElementById('board'), mkCtx({ tab: 'pipeline' }), { client: offClient, state, offlineCache: cache });
       tasks.mountTasksDetail(document.getElementById('detail'), mkCtx({ task: 't-uncached' }), { client: offClient, state, offlineCache: cache });
-      await new Promise((r) => setTimeout(r, 60));
+      const mountDl = Date.now() + 5000;
+      while (Date.now() < mountDl) {
+        const c = document.querySelector('#detail imp-state-card');
+        const bt = document.getElementById('board').textContent || '';
+        if (c?.kind === 'offline' && bt.includes('CDP Parent') && bt.includes('Queued')) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
       const dCard = document.querySelector('#detail imp-state-card');
       const boardText = document.getElementById('board').textContent || '';
       const sync = state.sync.peek();
@@ -518,10 +519,14 @@ describe('Offline M2.3–M2.5 real IndexedDB + reload CDP', { skip: !CHROME && !
         if (ob.length === 2 && ob.every((e) => e.status === 'conflict')) break;
         await new Promise((r) => setTimeout(r, 25));
       }
-      await new Promise((r) => setTimeout(r, 50));
+      let attRec = await cache.getBlob(${JSON.stringify(pre.attId)});
+      let fbRec = await cache.getBlob(${JSON.stringify(pre.fbBlobId)});
+      while (Date.now() < dl && !(attRec?.state === 'cached' && attRec.pinned === 0 && attRec.pinRefs.length === 0 && fbRec === null)) {
+        await new Promise((r) => setTimeout(r, 25));
+        attRec = await cache.getBlob(${JSON.stringify(pre.attId)});
+        fbRec = await cache.getBlob(${JSON.stringify(pre.fbBlobId)});
+      }
       const drafts = await cache.listDrafts();
-      const attRec = await cache.getBlob(${JSON.stringify(pre.attId)});
-      const fbRec = await cache.getBlob(${JSON.stringify(pre.fbBlobId)});
       const conflicts = state.outbox.peek().map((e) => ({
         id: String(e.action?.payload?.id ?? e.clientOpId),
         status: e.status,

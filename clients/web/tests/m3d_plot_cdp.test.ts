@@ -8,7 +8,6 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { type Server, createServer } from 'node:http';
 import { stripTypeScriptTypes } from 'node:module';
 import { type AddressInfo } from 'node:net';
@@ -16,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { dirname, extname, join, normalize, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { stopChromeAndCleanProfile } from './craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const UI_DIR = resolve(TEST_DIR, '..');
@@ -305,20 +305,11 @@ describe('M3d <imp-plot> & 5 telemetry/loading primitives (real headless Chrome 
 
   after(async () => {
     try { cdp?.close(); } catch { /* ignore */ }
-    if (proc && proc.exitCode === null && proc.signalCode === null) {
-      const p = proc;
-      const exited = new Promise<void>((ok) => p.once('exit', () => ok()));
-      try { p.kill('SIGTERM'); } catch { /* already exited */ }
-      const killTimer = setTimeout(() => { try { p.kill('SIGKILL'); } catch { /* already exited */ } }, 3_000);
-      killTimer.unref();
-      let giveUp: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([exited, new Promise<void>((ok) => { giveUp = setTimeout(ok, 5_000); giveUp.unref(); })]);
-      clearTimeout(killTimer);
-      clearTimeout(giveUp);
+    try {
+      await stopChromeAndCleanProfile(proc, profileDir);
+    } finally {
+      if (srv) await new Promise<void>((ok) => srv!.close(() => ok()));
     }
-    if (srv) await new Promise<void>((ok) => srv!.close(() => ok()));
-    // Async fs.rm re-reads directories on ENOTEMPTY (Node 22 rmSync only retries rmdirSync).
-    if (profileDir) await rm(profileDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   it('renders all 8 marks on HiDPI DPR=2 canvas, degenerate states, gap breaks, CVD legend & table/CSV', async () => {

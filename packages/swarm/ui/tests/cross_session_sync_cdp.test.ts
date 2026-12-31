@@ -18,7 +18,6 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
-  rmSync,
   writeFileSync,
 } from 'node:fs';
 import {
@@ -32,6 +31,7 @@ import {tmpdir} from 'node:os';
 import {dirname, extname, join, resolve} from 'node:path';
 import {after, before, describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
+import {stopChromeAndCleanProfile} from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_DIR = resolve(TEST_DIR, '..');
@@ -1430,13 +1430,11 @@ describe(
       }
       store.clients.clear();
       browser?.close();
-      if (chrome && chrome.exitCode === null) {
-        chrome.kill('SIGTERM');
-        await new Promise((r) => setTimeout(r, 150));
-        if (chrome.exitCode === null) chrome.kill('SIGKILL');
+      try {
+        await stopChromeAndCleanProfile(chrome, profileDir);
+      } finally {
+        if (server) await new Promise<void>((r) => server!.close(() => r()));
       }
-      if (server) await new Promise<void>((r) => server!.close(() => r()));
-      if (profileDir) rmSync(profileDir, {recursive: true, force: true});
     });
 
     it('propagates root posts mobile <-> desktop with optimistic dedup and preserves composer focus/draft, scrollTop & sibling DOM', async () => {

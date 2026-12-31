@@ -9,13 +9,14 @@
 
 import assert from 'node:assert/strict';
 import {type ChildProcess, spawn} from 'node:child_process';
-import {existsSync, mkdtempSync, readdirSync, readFileSync, rmSync} from 'node:fs';
+import {existsSync, mkdtempSync, readdirSync, readFileSync} from 'node:fs';
 import {createServer, type IncomingMessage, type Server, type ServerResponse} from 'node:http';
 import type {AddressInfo} from 'node:net';
 import {tmpdir} from 'node:os';
 import {dirname, extname, join, resolve} from 'node:path';
 import {after, before, describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
+import {stopChromeAndCleanProfile} from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_DIR = resolve(TEST_DIR, '..');
@@ -666,16 +667,14 @@ describe('task-413: live read-cursor preservation & ui_read_markers hydration (C
     cdp?.close();
     for (const c of sseConns) c.res.destroy();
     sseConns.clear();
-    if (chrome && chrome.exitCode === null) {
-      const done = new Promise<void>((r) => chrome!.once('exit', () => r()));
-      chrome.kill('SIGKILL');
-      await Promise.race([done, new Promise<void>((r) => setTimeout(r, 3_000))]);
+    try {
+      await stopChromeAndCleanProfile(chrome, profileDir);
+    } finally {
+      if (server) {
+        server.closeAllConnections?.();
+        await new Promise<void>((r) => server!.close(() => r()));
+      }
     }
-    if (server) {
-      server.closeAllConnections?.();
-      await new Promise<void>((r) => server!.close(() => r()));
-    }
-    if (profileDir) rmSync(profileDir, {recursive: true, force: true, maxRetries: 10, retryDelay: 50});
   });
 
   it('1. fresh boot, non-Chat reload, page-cleared Chat reload, older/empty channel reload, and SSE resync preserve read state while new arrivals stay unread', async () => {

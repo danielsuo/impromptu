@@ -9,13 +9,14 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
 import { type Server, createServer } from 'node:http';
 import { type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { stopChromeAndCleanProfile } from './craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = resolve(TEST_DIR, '..', 'core', 'dist');
@@ -171,22 +172,16 @@ describe('M1b core headless Chrome CDP suite', { skip: !chromeBin ? 'Chrome not 
   const cleanup = async (): Promise<void> => {
     try { cdp?.close(); } catch { /* ignore */ }
     cdp = null;
-    if (chrome && chrome.exitCode === null) {
-      const proc = chrome;
-      const exited = new Promise<void>((r) => proc.once('exit', () => r()));
-      proc.kill('SIGTERM');
-      await Promise.race([exited, new Promise<void>((r) => setTimeout(() => { try { proc.kill('SIGKILL'); } catch { /* ignore */ } r(); }, 2_000))]);
-    }
+    const proc = chrome;
     chrome = null;
-    if (server) {
-      const srv = server;
-      server = null;
-      await new Promise<void>((r) => srv.close(() => r()));
-    }
-    if (profileDir) {
-      const dir = profileDir;
-      profileDir = null;
-      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    const dir = profileDir;
+    profileDir = null;
+    const srv = server;
+    server = null;
+    try {
+      await stopChromeAndCleanProfile(proc, dir);
+    } finally {
+      if (srv) await new Promise<void>((r) => srv.close(() => r()));
     }
   };
 

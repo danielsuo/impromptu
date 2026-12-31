@@ -24,13 +24,14 @@
 
 import assert from 'node:assert/strict';
 import {type ChildProcess, spawn} from 'node:child_process';
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, readFileSync} from 'node:fs';
 import {createServer, type IncomingMessage, type ServerResponse} from 'node:http';
 import {type AddressInfo, type Socket} from 'node:net';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {after, before, describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
+import {stopChromeAndCleanProfile} from './craft_tier_a.ts';
 
 const TAB_COUNT = 6;
 const MAX_SSE_CONNS = 1;
@@ -574,15 +575,11 @@ describe('N=6 multi-tab HTTP/1.1 connection & latency budget CDP gate', () => {
 
   after(async () => {
     cdp?.close();
-    if (proc && proc.exitCode === null) {
-      proc.kill('SIGTERM');
-      await new Promise<void>((ok) => {
-        const timer = setTimeout(() => { proc?.kill('SIGKILL'); ok(); }, 3_000);
-        proc!.once('exit', () => { clearTimeout(timer); ok(); });
-      });
+    try {
+      await stopChromeAndCleanProfile(proc, userDataDir);
+    } finally {
+      await srv?.close();
     }
-    await srv?.close();
-    if (userDataDir) rmSync(userDataDir, { recursive: true, force: true });
   });
 
   it('enforces <=1 SSE, <=4 concurrent /api/* GETs, 0 heartbeat chrome refetches, and bounded /healthz + UI p95 across 6 tabs', async () => {

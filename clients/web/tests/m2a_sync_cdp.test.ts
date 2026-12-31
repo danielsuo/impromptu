@@ -17,13 +17,14 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
 import { type IncomingMessage, type ServerResponse, createServer } from 'node:http';
 import { type AddressInfo, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { stopChromeAndCleanProfile } from './craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const CORE_DIST = resolve(TEST_DIR, '..', 'core', 'dist');
@@ -593,19 +594,10 @@ describe('M2a live headless Chrome CDP suite', () => {
       await cdp.send('Browser.close').catch(() => {});
       cdp.close();
     }
-    if (proc && proc.exitCode === null) {
-      const exited = new Promise<void>((r) => proc!.once('exit', () => r()));
-      const killer = setTimeout(() => { try { proc?.kill('SIGKILL'); } catch { /* ignore */ } }, 1_500);
-      await exited;
-      clearTimeout(killer);
-    }
-    await srv?.close();
-    if (userDataDir) {
-      for (let i = 0; i < 6; i++) {
-        rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 });
-        await sleep(30);
-        try { rmSync(userDataDir, { recursive: true, force: true }); break; } catch { /* retry */ }
-      }
+    try {
+      await stopChromeAndCleanProfile(proc, userDataDir);
+    } finally {
+      await srv?.close();
     }
   });
 

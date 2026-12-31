@@ -5,13 +5,14 @@
  */
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { type Server, createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, normalize, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { stopChromeAndCleanProfile } from './craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const UI_DIR = resolve(TEST_DIR, '..');
@@ -198,11 +199,10 @@ describe('shared lazy @imp/components/swipe_helpers & <imp-scroll>.rowSwipe — 
   let baseUrl = '';
   const hits: string[] = [];
 
-  const cleanup = (): void => {
+  const cleanup = async (): Promise<void> => {
     try { cdp?.close(); } catch { /* ignore */ }
-    if (proc && proc.exitCode === null) { try { proc.kill('SIGKILL'); } catch { /* ignore */ } }
     if (server) { try { server.close(); } catch { /* ignore */ } }
-    if (profileDir) { try { rmSync(profileDir, { recursive: true, force: true }); } catch { /* ignore */ } }
+    await stopChromeAndCleanProfile(proc, profileDir);
   };
 
   before(async () => {
@@ -222,7 +222,7 @@ describe('shared lazy @imp/components/swipe_helpers & <imp-scroll>.rowSwipe — 
     await cdp.send('Runtime.enable');
   });
 
-  after(() => { cleanup(); });
+  after(async () => { await cleanup(); });
 
   async function navigate(path: string): Promise<void> {
     hits.length = 0;

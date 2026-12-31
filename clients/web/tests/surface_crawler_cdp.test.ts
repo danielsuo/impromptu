@@ -26,14 +26,14 @@
 import assert from 'node:assert/strict';
 import {type ChildProcess, execFileSync, spawn} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
-import {existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse} from 'node:http';
 import {type AddressInfo, createServer as createNetServer} from 'node:net';
 import {dirname, extname, join, resolve} from 'node:path';
 import {after, before, describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
 
-import {findChromeBin, resolveTmpParent} from './craft_tier_a.ts';
+import {findChromeBin, resolveTmpParent, stopChromeAndCleanProfile} from './craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = process.env['IMP_UI_ASSETS_ROOT']?.trim()
@@ -258,22 +258,6 @@ function allocPort(): Promise<number> {
     });
     s.on('error', rej);
   });
-}
-
-async function stopProc(proc: ChildProcess | null): Promise<void> {
-  if (!proc || proc.exitCode !== null) return;
-  proc.kill('SIGTERM');
-  await Promise.race([
-    new Promise<void>((r) => proc.once('exit', () => r())),
-    new Promise<void>((r) => setTimeout(r, 2_000)),
-  ]);
-  if (proc.exitCode === null) {
-    proc.kill('SIGKILL');
-    await Promise.race([
-      new Promise<void>((r) => proc.once('exit', () => r())),
-      new Promise<void>((r) => setTimeout(r, 1_000)),
-    ]);
-  }
 }
 
 interface Cdp {
@@ -965,9 +949,10 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
   });
 
   after(async () => {
+    cdp?.close();
     try {
-      cdp?.close();
-      await stopProc(chr);
+      await stopChromeAndCleanProfile(chr, userDir);
+    } finally {
       for (const s of sseClients) { try { s.end(); } catch { /* ignore */ } }
       sseClients.clear();
       if (httpSrv) {
@@ -975,8 +960,6 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
         srv.closeAllConnections?.();
         await new Promise<void>((res) => srv.close(() => res()));
       }
-    } finally {
-      if (userDir) rmSync(userDir, { recursive: true, force: true });
     }
   });
 

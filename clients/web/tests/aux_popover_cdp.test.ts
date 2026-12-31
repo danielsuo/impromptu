@@ -12,13 +12,13 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { type Server, createServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { dirname, extname, join, normalize, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { findChromeBin, resolveTmpParent } from './craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent, stopChromeAndCleanProfile } from './craft_tier_a.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const CHROME = findChromeBin();
@@ -710,12 +710,11 @@ describe('shared [data-imp-aux] hover popover CDP suite', { skip: SKIP }, () => 
 
   after(async () => {
     try { cdp?.close(); } catch { /* ignore */ }
-    if (chr && chr.exitCode === null) {
-      chr.kill('SIGKILL');
-      await new Promise<void>((res) => { chr!.once('exit', () => res()); setTimeout(res, 1000); });
+    try {
+      await stopChromeAndCleanProfile(chr, chrTmp);
+    } finally {
+      if (server) await new Promise<void>((res) => server.close(() => res()));
     }
-    await new Promise<void>((res) => server?.close(() => res()));
-    if (chrTmp) rmSync(chrTmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   it('1. renders Quota, Agents & generic aux popovers with 0px overflow, <=40px hairline rows & rail clamping across viewports, LTR/RTL, expanded/collapsed & dark/light', async () => {

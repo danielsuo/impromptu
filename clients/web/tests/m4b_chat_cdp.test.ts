@@ -30,7 +30,7 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
 import { type Server, createServer } from 'node:http';
 import { stripTypeScriptTypes } from 'node:module';
 import { type AddressInfo } from 'node:net';
@@ -38,6 +38,7 @@ import { tmpdir } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { stopChromeAndCleanProfile } from './craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const UI_DIR = resolve(TEST_DIR, '..');
@@ -274,14 +275,14 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
 
   after(async () => {
     cdp?.close(); cdp = null;
-    if (chrome && chrome.exitCode === null) {
-      chrome.kill('SIGKILL');
-      await new Promise<void>((r) => chrome!.once('exit', () => r()));
+    const proc = chrome; chrome = null;
+    const dir = userDataDir; userDataDir = null;
+    const srv = server; server = null;
+    try {
+      await stopChromeAndCleanProfile(proc, dir);
+    } finally {
+      if (srv) await new Promise<void>((r) => srv.close(() => r()));
     }
-    chrome = null;
-    if (server) await new Promise<void>((r) => server!.close(() => r()));
-    server = null;
-    if (userDataDir) { rmSync(userDataDir, { recursive: true, force: true }); userDataDir = null; }
   });
 
   it('Edge 1: <imp-omnibox> 0ms focus, /th ranking + live chords + one-way badge, async no-jump + abort, single-layer Escape in <imp-dialog>, per-target drafts & drivable', async () => {

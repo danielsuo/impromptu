@@ -21,6 +21,7 @@ import {after, before, describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
 
 import {THEME_BOOTSTRAP_SCRIPT} from '../theme.ts';
+import {stopChromeAndCleanProfile} from '../../tests/craft_tier_a.ts';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const THEME_DIR = path.resolve(TEST_DIR, '..');
@@ -336,27 +337,13 @@ describe(
     async function cleanup(): Promise<void> {
       cdp?.close();
       cdp = null;
-      if (chrome && chrome.exitCode === null) {
-        const proc = chrome;
-        const exited = new Promise<void>((resolve) =>
-          proc.once('exit', () => resolve()),
-        );
-        proc.kill('SIGKILL');
-        await exited;
-      }
+      const proc = chrome;
       chrome = null;
+      const dir = tmpDir;
+      tmpDir = '';
       server?.close();
       server = null;
-      if (tmpDir) {
-        const dir = tmpDir;
-        tmpDir = '';
-        fs.rmSync(dir, {
-          recursive: true,
-          force: true,
-          maxRetries: 5,
-          retryDelay: 50,
-        });
-      }
+      await stopChromeAndCleanProfile(proc, dir);
     }
 
     async function reloadAndWait(): Promise<void> {

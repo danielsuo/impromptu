@@ -14548,6 +14548,7 @@ else:
         scan_commit_before_hooks,
         scan_core_zone_contracts,
         scan_execution_zone_boundaries,
+        scan_frontend_cdp_rmsync,
         scan_imp_host_contract_parity,
         scan_path_encoded_files,
         scan_pwa_layout_locks,
@@ -14599,6 +14600,15 @@ else:
             add_finding("platform-contract-parity", "clients/web", "PWA layout-lock scanner discovered 0 files (fail-closed)")
         for _p_cat, _p_loc, _p_msg in _pwa_findings:
             add_finding(_p_cat, _p_loc, _p_msg)
+
+        # 12e: Ban synchronous rmSync/rmdirSync in frontend CDP/Chrome suites
+        # and shared craft_tier_a.ts (Node 22 ENOTEMPTY race on Chrome profile
+        # dirs; use stopChromeAndCleanProfile).
+        _cdp_findings, _cdp_scanned = scan_frontend_cdp_rmsync(root)
+        if (ui_dir / "tests" / "craft_tier_a.ts").is_file() and _cdp_scanned == 0:
+            add_finding("cdp-async-cleanup", "clients/web/tests", "frontend CDP rmSync scanner discovered 0 files (fail-closed)")
+        for _c_cat, _c_loc, _c_msg in _cdp_findings:
+            add_finding(_c_cat, _c_loc, _c_msg)
 
     # 12d: 1:1 Swift <-> TS <-> Rust ImpHost capability & forbidden-auth-key parity.
     if run_ui or run_mobile or _diff_touches_prefix("state/http/src/auth.rs"):

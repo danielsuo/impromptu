@@ -25,7 +25,6 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
-  rmSync,
 } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -34,6 +33,7 @@ import { dirname, extname, join, resolve } from 'node:path';
 import { after, afterEach, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { inflateSync } from 'node:zlib';
+import { stopChromeAndCleanProfile } from './craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const UI_DIR = resolve(TEST_DIR, '..');
@@ -750,15 +750,11 @@ describe('UI headless-Chrome CDP invariants (write-protected)', { skip: SKIP_CDP
 
   after(async () => {
     cdp?.close();
-    if (chrome && chrome.exitCode === null) {
-      const exited = new Promise<void>((r) => chrome!.once('exit', () => r()));
-      chrome.kill('SIGTERM');
-      const killTimer = setTimeout(() => chrome?.kill('SIGKILL'), 3_000);
-      await exited;
-      clearTimeout(killTimer);
+    try {
+      await stopChromeAndCleanProfile(chrome, profileDir);
+    } finally {
+      if (server) await new Promise<void>((r) => server!.close(() => r()));
     }
-    if (server) await new Promise<void>((r) => server!.close(() => r()));
-    if (profileDir) rmSync(profileDir, { recursive: true, force: true });
   });
 
   // INV-SCROLL-01: Real Chromium ElasticOverscroll bounces overflowing (top & bottom) and

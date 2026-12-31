@@ -10,14 +10,14 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, extname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent, stopChromeAndCleanProfile } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const UI_DIR = join(REPO_ROOT, 'clients', 'web');
@@ -409,15 +409,13 @@ describe('BG-2 Adaptive UI Background Updates & Settings Notifications (CDP)', {
 
   after(async () => {
     cdp?.close();
-    if (chr && chr.exitCode === null) {
-      chr.kill('SIGTERM');
-      await Promise.race([new Promise((r) => chr.once('exit', r)), sleep(1500)]);
-      if (chr.exitCode === null) chr.kill('SIGKILL');
+    try {
+      await stopChromeAndCleanProfile(chr, tmpDir);
+    } finally {
+      for (const r of sseClients) { try { r.end(); } catch { /* ignore */ } }
+      sseClients.clear();
+      if (srv) await new Promise<void>((r) => srv.close(() => r()));
     }
-    for (const r of sseClients) { try { r.end(); } catch { /* ignore */ } }
-    sseClients.clear();
-    if (srv) await new Promise<void>((r) => srv.close(() => r()));
-    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   async function navigateAndReady(): Promise<void> {

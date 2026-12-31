@@ -14,13 +14,13 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { type IncomingMessage, createServer } from 'node:http';
 import { dirname, extname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { findChromeBin, resolveTmpParent } from './craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent, stopChromeAndCleanProfile } from './craft_tier_a.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
@@ -317,13 +317,8 @@ describe('Offline M3.1–M3.3 real headless Chrome CDP resilience suite', { skip
 
   after(async () => {
     tab?.close();
-    if (chrome && chrome.exitCode === null) {
-      const exited = new Promise<void>((res) => chrome!.once('exit', () => res()));
-      chrome.kill('SIGKILL');
-      await exited;
-    }
     server?.close();
-    if (userDataDir) rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await stopChromeAndCleanProfile(chrome, userDataDir);
   });
 
   it('M3.1: sync chip (0px overflow at 375/443/1440, ARIA/keyboard), queue popover & Swarm inline conflict round-trip', async () => {
@@ -475,14 +470,25 @@ describe('Offline M3.1–M3.3 real headless Chrome CDP resilience suite', { skip
 
     const roundTrip = await t.evalJs<Record<string, unknown>>(`(async () => {
       const { state, emit, ac, actionLog, probes, restored, pane, swarmOutbox } = window.__m3t1;
-      const wait = (ms = 30) => new Promise((r) => setTimeout(r, ms));
+      const wait = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+      const waitFor = async (fn, label, ms = 5000) => {
+        const dl = Date.now() + ms;
+        while (Date.now() < dl) {
+          const v = fn();
+          if (v) return v;
+          await wait(15);
+        }
+        throw new Error('timed out waiting for ' + label);
+      };
       const chip = pane.querySelector('[data-part="sync-chip"]');
 
       // Keyboard ArrowDown opens popover; Escape closes it.
       chip.focus();
       chip.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
-      await wait();
-      const pop = document.getElementById('imp-wb-sync-queue');
+      const pop = await waitFor(() => {
+        const p = document.getElementById('imp-wb-sync-queue');
+        return chip.getAttribute('aria-expanded') === 'true' && p?.querySelectorAll('[data-part="sync-queue-item"]').length === 2 ? p : null;
+      }, 'sync queue popover open');
       const openedAria = {
         expanded: chip.getAttribute('aria-expanded'),
         controls: chip.getAttribute('aria-controls'),
@@ -490,39 +496,46 @@ describe('Offline M3.1–M3.3 real headless Chrome CDP resilience suite', { skip
         items: pop?.querySelectorAll('[data-part="sync-queue-item"]').length ?? 0,
       };
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-      await wait();
+      await waitFor(() => chip.getAttribute('aria-expanded') === 'false', 'sync queue popover closed');
       const closedExpanded = chip.getAttribute('aria-expanded');
 
       // Re-open, edit q-parent in place, then Restore to draft with cascade confirm.
       chip.click();
-      await wait();
       const parentCard = () => pop.querySelector('[data-op-id="q-parent"]');
-      parentCard().querySelector('[data-action="sync-edit"]').click();
-      await wait(10);
-      const ta = parentCard().querySelector('[data-part="sync-edit-input"]');
+      (await waitFor(() => parentCard()?.querySelector('[data-action="sync-edit"]'), 'sync-edit button')).click();
+      const ta = await waitFor(() => parentCard()?.querySelector('[data-part="sync-edit-input"]'), 'sync-edit-input');
       ta.value = 'edited parent';
       ta.dispatchEvent(new Event('input', { bubbles: true }));
       parentCard().querySelector('[data-action="sync-edit-save"]').click();
-      await wait();
+      const restoreBtn = await waitFor(
+        () => state.outbox.peek().find((e) => e.clientOpId === 'q-parent')?.ops[0]?.PutNode?.body?.body === 'edited parent'
+          ? parentCard()?.querySelector('[data-action="sync-restore-draft"]')
+          : null,
+        'sync-edit-save settled and sync-restore-draft visible',
+      );
       const editedBody = state.outbox.peek().find((e) => e.clientOpId === 'q-parent')?.ops[0]?.PutNode?.body?.body;
 
-      parentCard().querySelector('[data-action="sync-restore-draft"]').click();
-      await wait(10);
+      restoreBtn.click();
+      const confirmCascade = await waitFor(() => parentCard()?.querySelector('[data-action="sync-confirm-cascade"]'), 'sync-confirm-cascade');
       const cascadeText = parentCard().querySelector('[data-part="sync-cascade-confirm"]')?.textContent ?? '';
-      parentCard().querySelector('[data-action="sync-confirm-cascade"]').click();
-      await wait();
+      confirmCascade.click();
+      await waitFor(() => !state.outbox.peek().some((e) => e.clientOpId === 'q-parent' || e.clientOpId === 'q-child'), 'cascade restore settled');
       const afterCascade = state.outbox.peek().map((e) => e.clientOpId);
 
       // Go live, drain quiet op, and create Keep-mine, Edit&retry, Take-server(+dep), unknown, and failed items.
       emit({ kind: 'status', state: 'live' });
-      await wait(40);
+      await waitFor(() => !state.outbox.peek().some((e) => e.clientOpId === 'q-quiet' && e.status !== 'acked'), 'quiet op drained');
       await state.mutate({ clientOpId: 'c-keep', door: 'two-way', ops: [], action: { kind: 'channel.update', payload: { id: 'a', description: 'keep me', expected_version: 1 } } });
       await state.mutate({ clientOpId: 'c-edit', door: 'two-way', ops: [], action: { kind: 'channel.update', payload: { id: 'b', description: 'old b', expected_version: 1 } } });
       await state.mutate({ clientOpId: 'c-take', door: 'two-way', ops: [], action: { kind: 'channel.update', payload: { id: 'c', description: 'drop c', expected_version: 1 } } });
       await state.enqueue({ clientOpId: 'c-take-dep', door: 'two-way', dependsOn: ['c-take'], ops: [{ PutNode: { id: 'msg-dep', tags: ['message'], body: { body: 'dep' } } }] });
       await state.mutate({ clientOpId: 'op-unk', door: 'two-way', ops: [{ PutNode: { id: 'msg-unk', tags: ['message'], body: { body: 'unk' } } }] });
       await state.mutate({ clientOpId: 'op-fail', door: 'two-way', ops: [{ PutNode: { id: 'msg-fail', tags: ['message'], body: { body: 'fail' } } }] });
-      await wait(40);
+      await waitFor(
+        () => pane.querySelector('[data-part="sync-chip"] .imp-wb-sync-label-full')?.textContent === '5 need review'
+          && Boolean(pop.querySelector('[data-op-id="c-keep"] [data-part="sync-conflict-diff"]')),
+        '5 need review chip and conflict diff',
+      );
 
       const reviewChip = pane.querySelector('[data-part="sync-chip"]')?.querySelector('.imp-wb-sync-label-full')?.textContent ?? '';
       const diffText = pop.querySelector('[data-op-id="c-keep"] [data-part="sync-conflict-diff"]')?.textContent ?? '';
@@ -667,40 +680,48 @@ describe('Offline M3.1–M3.3 real headless Chrome CDP resilience suite', { skip
 
     const resolved = await t.evalJs<Record<string, unknown>>(`(async () => {
       const { state, emit, setUnkProbe, ac, actionLog, probes, pane, swarmOutbox } = window.__m3t1;
-      const wait = (ms = 40) => new Promise((r) => setTimeout(r, ms));
+      const wait = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+      const waitFor = async (fn, label, ms = 5000) => {
+        const dl = Date.now() + ms;
+        while (Date.now() < dl) {
+          const v = fn();
+          if (v) return v;
+          await wait(15);
+        }
+        throw new Error('timed out waiting for ' + label);
+      };
       const pop = document.getElementById('imp-wb-sync-queue');
 
       // Keep mine
-      pop.querySelector('[data-op-id="c-keep"] [data-action="sync-keep-mine"]').click();
-      await wait();
+      (await waitFor(() => pop.querySelector('[data-op-id="c-keep"] [data-action="sync-keep-mine"]'), 'sync-keep-mine')).click();
+      await waitFor(() => !pop.querySelector('[data-op-id="c-keep"]'), 'c-keep resolved');
       // Edit & retry
-      pop.querySelector('[data-op-id="c-edit"] [data-action="sync-edit-retry"]').click();
-      await wait(10);
-      const ta = pop.querySelector('[data-op-id="c-edit"] [data-part="sync-edit-input"]');
+      (await waitFor(() => pop.querySelector('[data-op-id="c-edit"] [data-action="sync-edit-retry"]'), 'sync-edit-retry')).click();
+      const ta = await waitFor(() => pop.querySelector('[data-op-id="c-edit"] [data-part="sync-edit-input"]'), 'c-edit input');
       ta.value = 'merged b';
       ta.dispatchEvent(new Event('input', { bubbles: true }));
       pop.querySelector('[data-op-id="c-edit"] [data-action="sync-edit-save"]').click();
-      await wait();
+      await waitFor(() => !pop.querySelector('[data-op-id="c-edit"]'), 'c-edit resolved');
       // Take server + cascade drop dependent
-      pop.querySelector('[data-op-id="c-take"] [data-action="sync-take-server"]').click();
-      await wait(10);
+      (await waitFor(() => pop.querySelector('[data-op-id="c-take"] [data-action="sync-take-server"]'), 'sync-take-server')).click();
+      const takeConfirm = await waitFor(() => pop.querySelector('[data-op-id="c-take"] [data-action="sync-confirm-cascade"]'), 'c-take confirm');
       const takePrompt = pop.querySelector('[data-op-id="c-take"] [data-part="sync-cascade-confirm"]')?.textContent ?? '';
-      pop.querySelector('[data-op-id="c-take"] [data-action="sync-confirm-cascade"]').click();
-      await wait();
+      takeConfirm.click();
+      await waitFor(() => !pop.querySelector('[data-op-id="c-take"]'), 'c-take resolved');
       // Check status on unknown
       const probesBeforeCheck = probes.length;
       setUnkProbe('committed');
-      pop.querySelector('[data-op-id="op-unk"] [data-action="sync-check-status"]').click();
-      await wait();
+      (await waitFor(() => pop.querySelector('[data-op-id="op-unk"] [data-action="sync-check-status"]'), 'sync-check-status')).click();
+      await waitFor(() => !pop.querySelector('[data-op-id="op-unk"]'), 'op-unk resolved');
       // Discard failed
-      pop.querySelector('[data-op-id="op-fail"] [data-action="sync-discard"]').click();
-      await wait();
+      (await waitFor(() => pop.querySelector('[data-op-id="op-fail"] [data-action="sync-discard"]'), 'sync-discard')).click();
+      await waitFor(() => state.outbox.peek().filter((e) => e.status !== 'acked').length === 0, 'all review items resolved');
 
       const remaining = state.outbox.peek().filter((e) => e.status !== 'acked').length;
       const retryNowBtn = pop.querySelector('[data-action="sync-retry-now"]');
       const retryNowHiddenDisplay = retryNowBtn ? getComputedStyle(retryNowBtn).display : '';
       pop.querySelector('[data-action="sync-close"]').click();
-      await wait(20);
+      await waitFor(() => pane.querySelector('[data-part="sync-chip"]') === null, 'sync chip hidden after close');
       const chipHiddenAfter = pane.querySelector('[data-part="sync-chip"]') === null;
 
       // Swarm inline conflict bar (Keep mine / Take server / Edit & retry) + Queued edit/restore/cascade.
@@ -722,7 +743,7 @@ describe('Offline M3.1–M3.3 real headless Chrome CDP resilience suite', { skip
         && confArt.querySelector('[data-action="edit-retry"]'),
       );
       confArt.querySelector('[data-action="keep-mine"]').click();
-      await wait(40);
+      await waitFor(() => state.outbox.peek().filter((e) => e.status !== 'acked').length === 0, 'inline keep-mine settled');
       const inlineConfLeft = state.outbox.peek().filter((e) => e.status !== 'acked').length;
 
       // Swarm inline Queued edit + restore-to-draft (verifying latest edited body) with cascade confirmation.
@@ -741,20 +762,24 @@ describe('Offline M3.1–M3.3 real headless Chrome CDP resilience suite', { skip
       const inlineEditBeforeEnqueue = Boolean(art.querySelector('[data-action="edit-queued"]'));
       await state.enqueue({ clientOpId: 'sw-1', door: 'two-way', ops: [{ PutNode: { id: 'msg-sw-1', tags: ['message'], body: { body: 'inline 1' } } }] });
       await state.enqueue({ clientOpId: 'sw-2', door: 'two-way', dependsOn: ['sw-1'], ops: [{ PutNode: { id: 'msg-sw-2', tags: ['message'], body: { body: 'inline 2' } } }] });
-      await wait(20);
+      const editQueuedBtn = await waitFor(() => art.querySelector('[data-action="edit-queued"]'), 'inline edit-queued');
       const inlineBadge = art.querySelector('[data-part="outbox-badge"]')?.textContent ?? '';
-      art.querySelector('[data-action="edit-queued"]').click();
-      await wait(20);
-      const inp = art.querySelector('[data-part="outbox-edit-input"]');
+      editQueuedBtn.click();
+      const inp = await waitFor(() => art.querySelector('[data-part="outbox-edit-input"]'), 'inline outbox-edit-input');
       inp.value = 'inline edited';
       art.querySelector('[data-action="save-edit"]').click();
-      await wait(30);
+      const restoreQueuedBtn = await waitFor(
+        () => state.outbox.peek().find((e) => e.clientOpId === 'sw-1')?.ops[0]?.PutNode?.body?.body === 'inline edited'
+          ? art.querySelector('[data-action="restore-queued-draft"]')
+          : null,
+        'inline save-edit settled and restore-queued-draft visible',
+      );
       const inlineEdited = state.outbox.peek().find((e) => e.clientOpId === 'sw-1')?.ops[0]?.PutNode?.body?.body;
-      art.querySelector('[data-action="restore-queued-draft"]').click();
-      await wait(10);
+      restoreQueuedBtn.click();
+      const inlineConfirm = await waitFor(() => art.querySelector('[data-action="confirm-cascade"]'), 'inline confirm-cascade');
       const inlineCascade = art.querySelector('[data-part="cascade-confirm"]')?.textContent ?? '';
-      art.querySelector('[data-action="confirm-cascade"]').click();
-      await wait(30);
+      inlineConfirm.click();
+      await waitFor(() => state.outbox.peek().length === 0, 'inline cascade settled');
       const inlineLeft = state.outbox.peek().length;
 
       ac.abort();

@@ -8,13 +8,14 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
 import { type Server, createServer } from 'node:http';
 import { type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { stopChromeAndCleanProfile } from './craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const UI_DIR = resolve(TEST_DIR, '..');
@@ -299,14 +300,11 @@ describe('M3-C Flagship Exemplars <imp-tabs> & <imp-table> (real headless Chrome
       }
     } catch { /* shutting down */ }
     cdp?.close();
-    if (chrome && chrome.exitCode === null) {
-      const exited = new Promise<void>((r) => chrome!.once('exit', () => r()));
-      chrome.kill('SIGTERM');
-      await Promise.race([exited, new Promise<void>((r) => setTimeout(r, 3_000))]);
-      if (chrome.exitCode === null) chrome.kill('SIGKILL');
+    try {
+      await stopChromeAndCleanProfile(chrome, profileDir);
+    } finally {
+      if (server) await new Promise<void>((r) => server!.close(() => r()));
     }
-    if (server) await new Promise<void>((r) => server!.close(() => r()));
-    if (profileDir) rmSync(profileDir, { recursive: true, force: true });
     assert.deepEqual(pageErrors, [], 'zero uncaught browser errors expected');
     if (profileDir) assert.equal(existsSync(profileDir), false, 'zero leaked Chrome profile dir');
   });

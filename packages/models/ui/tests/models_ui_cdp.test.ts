@@ -5,13 +5,14 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { type Server, createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, normalize, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { stopChromeAndCleanProfile } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(TEST_DIR, '../../../..');
@@ -438,25 +439,12 @@ describe('packages/models/ui headless Chrome CDP suite', { skip: !chromeBin }, (
       // Browser may already be closing.
     }
     cdp?.close();
-    if (chromeProc && chromeProc.exitCode === null) {
-      await Promise.race([
-        new Promise<void>((r) => chromeProc!.once('exit', () => r())),
-        new Promise<void>((r) => setTimeout(r, 800)),
-      ]);
-      if (chromeProc.exitCode === null) {
-        chromeProc.kill('SIGKILL');
-        await new Promise<void>((r) => chromeProc!.once('exit', () => r()));
-      }
+    try {
+      await stopChromeAndCleanProfile(chromeProc, profileDir);
+    } finally {
+      if (server) await new Promise<void>((r) => server!.close(() => r()));
     }
-    if (server) await new Promise<void>((r) => server!.close(() => r()));
     if (profileDir) {
-      for (let i = 0; i < 8 && existsSync(profileDir); i++) {
-        try {
-          rmSync(profileDir, { recursive: true, force: true });
-        } catch {
-          await new Promise<void>((r) => setTimeout(r, 60));
-        }
-      }
       assert.equal(existsSync(profileDir), false, 'expected temp Chrome profile directory cleaned up');
     }
   });

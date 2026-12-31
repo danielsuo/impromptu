@@ -11,13 +11,14 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { stopChromeAndCleanProfile } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_DIR = resolve(TEST_DIR, '../../../..');
@@ -360,10 +361,11 @@ describe('task-447: Chat & Thread bottom-scroll pin CDP regression', { skip: SKI
 
   after(async () => {
     cdp?.close();
-    chrome?.kill('SIGKILL');
-    await new Promise<void>((r) => (server ? server.close(() => r()) : r()));
-    await new Promise((r) => setTimeout(r, 150));
-    if (profileDir) rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    try {
+      await stopChromeAndCleanProfile(chrome, profileDir);
+    } finally {
+      await new Promise<void>((r) => (server ? server.close(() => r()) : r()));
+    }
   });
 
   let bootSeq = 0;

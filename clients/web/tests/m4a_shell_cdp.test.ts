@@ -5,7 +5,7 @@
  */
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { type Server, createServer } from 'node:http';
 import { stripTypeScriptTypes } from 'node:module';
 import type { AddressInfo } from 'node:net';
@@ -14,6 +14,7 @@ import { dirname, extname, join, normalize, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { inflateSync } from 'node:zlib';
+import { stopChromeAndCleanProfile } from './craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const UI_DIR = resolve(TEST_DIR, '..');
@@ -295,16 +296,15 @@ describe('M4-A V0 layout & shell — real headless Chrome CDP suite', { skip: !c
   let profileDir = '';
   let baseUrl = '';
 
-  const cleanup = (): void => {
+  const killOnExit = (): void => {
     try { cdp?.close(); } catch { /* ignore */ }
-    if (proc && proc.exitCode === null) { try { proc.kill('SIGKILL'); } catch { /* ignore */ } }
+    if (proc && proc.exitCode === null && proc.signalCode === null) { try { proc.kill('SIGKILL'); } catch { /* ignore */ } }
     try { server?.close(); } catch { /* ignore */ }
-    if (profileDir && existsSync(profileDir)) { try { rmSync(profileDir, { recursive: true, force: true }); } catch { /* ignore */ } }
   };
 
   before(async () => {
     profileDir = mkdtempSync(join(resolveTmpRoot(), 'imp-m4a-cdp-'));
-    process.once('exit', cleanup);
+    process.once('exit', killOnExit);
     server = createServer((req, res) => {
       const r = serveRequest(req.url ?? '/');
       res.writeHead(r.status, { 'Content-Type': r.type, 'Cache-Control': 'no-store' });
@@ -328,14 +328,12 @@ describe('M4-A V0 layout & shell — real headless Chrome CDP suite', { skip: !c
   });
 
   after(async () => {
+    process.off('exit', killOnExit);
     const dir = profileDir;
-    if (proc && proc.exitCode === null) {
-      const exited = new Promise<void>((ok) => proc!.once('exit', () => ok()));
-      proc.kill('SIGTERM');
-      await Promise.race([exited, new Promise<void>((ok) => setTimeout(() => { proc?.kill('SIGKILL'); ok(); }, 1500))]);
-    }
-    cleanup();
-    assert.equal(existsSync(dir), false, `leaked tmpdir: ${dir}`);
+    try { cdp?.close(); } catch { /* ignore */ }
+    try { server?.close(); } catch { /* ignore */ }
+    await stopChromeAndCleanProfile(proc, dir);
+    if (dir) assert.equal(existsSync(dir), false, `leaked tmpdir: ${dir}`);
   });
 
   it('Edge Case #1a: <imp-shell> chromeless Omni-Chat, hardware first-Tab skip-to-main & F6/Shift+F6 cycle ring', async () => {

@@ -12,7 +12,7 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
 import { type Server, createServer } from 'node:http';
 import { stripTypeScriptTypes } from 'node:module';
 import { type AddressInfo } from 'node:net';
@@ -20,6 +20,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { stopChromeAndCleanProfile } from './craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const UI_DIR = resolve(TEST_DIR, '..');
@@ -264,12 +265,12 @@ describe('M4-C live headless Chrome CDP verification', { skip: !CHROME && !REQUI
 
   after(async () => {
     cdp?.close();
-    if (chrome && chrome.exitCode === null) {
-      chrome.kill('SIGKILL');
-      await new Promise<void>((r) => chrome!.once('exit', () => r()));
+    try {
+      await stopChromeAndCleanProfile(chrome, userDataDir);
+    } finally {
+      if (server) await new Promise<void>((r) => server!.close(() => r()));
     }
-    if (server) await new Promise<void>((r) => server!.close(() => r()));
-    if (userDataDir) { rmSync(userDataDir, { recursive: true, force: true }); assert.equal(existsSync(userDataDir), false); }
+    if (userDataDir) assert.equal(existsSync(userDataDir), false);
   });
 
   it('Edge Case 1: <imp-markdown> blocks XSS, preserves finalized block identity across 40 streaming chunks, and isolates [data-embed] via @scope donut', async () => {

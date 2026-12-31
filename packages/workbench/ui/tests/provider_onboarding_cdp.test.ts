@@ -4,14 +4,14 @@
 
 import assert from 'node:assert/strict';
 import {type ChildProcess, spawn} from 'node:child_process';
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync} from 'node:fs';
 import {createServer, type IncomingMessage, type Server, type ServerResponse} from 'node:http';
 import type {AddressInfo} from 'node:net';
 import {dirname, extname, join, resolve} from 'node:path';
 import {after, before, describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
 
-import {findChromeBin, resolveTmpParent} from '../../../../clients/web/tests/craft_tier_a.ts';
+import {findChromeBin, resolveTmpParent, stopChromeAndCleanProfile} from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const UI_DIR = join(REPO_ROOT, 'clients', 'web');
@@ -277,13 +277,11 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
 
   after(async () => {
     cdp?.close();
-    if (chr && chr.exitCode === null) {
-      const exited = new Promise<void>((r) => chr.once('exit', () => r()));
-      chr.kill('SIGKILL');
-      await Promise.race([exited, new Promise<void>((r) => setTimeout(r, 2_000))]);
+    try {
+      await stopChromeAndCleanProfile(chr, tmpDir);
+    } finally {
+      await new Promise<void>((r) => (srv ? srv.close(() => r()) : r()));
     }
-    await new Promise<void>((r) => (srv ? srv.close(() => r()) : r()));
-    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   it('runs full OFF -> ON -> format hint -> 401 recovery -> save -> verify -> update -> Escape -> OFF (keeps key) + auto-detect + 4 viewport/theme overflow checks', async () => {

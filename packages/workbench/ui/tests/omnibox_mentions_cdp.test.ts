@@ -6,14 +6,14 @@
 
 import assert from 'node:assert/strict';
 import {type ChildProcess, spawn} from 'node:child_process';
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync} from 'node:fs';
 import {createServer, type Server} from 'node:http';
 import type {AddressInfo} from 'node:net';
 import {dirname, extname, join, resolve} from 'node:path';
 import {after, before, describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
 
-import {findChromeBin, resolveTmpParent} from '../../../../clients/web/tests/craft_tier_a.ts';
+import {findChromeBin, resolveTmpParent, stopChromeAndCleanProfile} from '../../../../clients/web/tests/craft_tier_a.ts';
 
 interface CdpSession {
   send(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -466,15 +466,11 @@ describe('omnibox @mention deduplication & canonical icons (CDP)', { skip: SKIP_
 
   after(async () => {
     cdp?.close();
-    if (chrome && chrome.exitCode === null) {
-      chrome.kill('SIGTERM');
-      await new Promise<void>((res) => {
-        const t = setTimeout(() => { try { chrome?.kill('SIGKILL'); } catch { /* ignore */ } res(); }, 3_000);
-        chrome!.once('exit', () => { clearTimeout(t); res(); });
-      });
+    try {
+      await stopChromeAndCleanProfile(chrome, profileDir);
+    } finally {
+      if (server) await new Promise<void>((res) => server!.close(() => res()));
     }
-    if (server) await new Promise<void>((res) => server!.close(() => res()));
-    if (profileDir) rmSync(profileDir, { recursive: true, force: true });
   });
 
   it('1. deduplicates simultaneous workbench + swarm @ providers with canonical icons, grouped Roles & prefix-first filtering', async () => {

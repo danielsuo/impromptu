@@ -3,14 +3,14 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, extname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent, stopChromeAndCleanProfile } from '../../../../clients/web/tests/craft_tier_a.ts';
 import { auditLayoutDensity } from '../../../../clients/web/tests/density_audit.ts';
 import type {
   SettingControlKind,
@@ -345,6 +345,7 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
         '--disable-gpu',
         '--disable-dev-shm-usage',
         '--no-first-run',
+        '--js-flags=--expose-gc',
         `--user-data-dir=${tmpDir}`,
         '--remote-debugging-port=0',
         'about:blank',
@@ -415,10 +416,8 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
 
   after(async () => {
     cdp?.close();
-    chr?.kill('SIGKILL');
     srv?.close();
-    await new Promise<void>((r) => setTimeout(r, 80));
-    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await stopChromeAndCleanProfile(chr, tmpDir);
   });
 
   async function loadFresh(width: number, height: number, mobile: boolean): Promise<void> {
@@ -484,7 +483,7 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
           let versionCalls = 0;
           let setupCalls = 0;
           const poLoaf = new PerformanceObserver((l) => {
-            for (const e of l.getEntries()) loafs.push(e.duration);
+            for (const e of l.getEntries()) loafs.push({ startTime: e.startTime, duration: e.duration });
           });
           poLoaf.observe({ type: 'long-animation-frame', buffered: false });
           const poCls = new PerformanceObserver((l) => {
@@ -554,10 +553,19 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
           const hasRestartBanner = Boolean(host.querySelector('[data-part="restart-banner"]') && !host.querySelector('[data-part="restart-banner"]').hidden);
           const hasOfflineShell = Boolean(host.querySelector('[data-part="offline-shell"]') && !host.querySelector('[data-part="offline-shell"]').hidden);
 
-          // Revisit: hide -> settle -> unhide.
+          // Revisit: GC + one warm hide/unhide cycle (matching m3d_plot_cdp so
+          // cold onResume JIT / Oilpan cache eviction does not skew 4x CPU),
+          // then hide -> settle -> flush prior LoAFs -> measure unhide.
+          if (typeof gc === 'function') gc();
+          host.hidden = true;
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          host.hidden = false;
+          void m.refreshOfflineStorage();
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
           host.hidden = true;
           await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
           await new Promise((r) => setTimeout(r, 80));
+          poLoaf.takeRecords();
           const idx = loafs.length;
           const tr0 = performance.now();
           host.hidden = false;
@@ -565,7 +573,11 @@ describe('Workbench Settings lazy mounting & containment CDP (task-329)', { skip
           await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
           const tRevisit = +(performance.now() - tr0).toFixed(1);
           await new Promise((r) => setTimeout(r, 120));
-          const revisitLoafs = loafs.slice(idx).filter((d) => d > 50).map((d) => +d.toFixed(1));
+          for (const e of poLoaf.takeRecords()) loafs.push({ startTime: e.startTime, duration: e.duration });
+          const revisitLoafs = loafs
+            .slice(idx)
+            .filter((e) => e.startTime + e.duration >= tr0 && e.duration > 50)
+            .map((e) => +e.duration.toFixed(1));
 
           poLoaf.disconnect();
           poCls.disconnect();

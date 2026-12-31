@@ -7,14 +7,14 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, extname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent, stopChromeAndCleanProfile } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '../../../..');
@@ -658,11 +658,7 @@ describe('One-tap network/tool-access approval card & Tasks Needs You (CDP)', { 
     try { cdp?.close(); } catch { /* ignore */ }
     for (const c of sseClients) { try { c.end(); } catch { /* ignore */ } }
     try { server?.close(); } catch { /* ignore */ }
-    if (chrome && chrome.exitCode === null) {
-      chrome.kill('SIGKILL');
-      await new Promise((r) => chrome.once('exit', r));
-    }
-    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
+    await stopChromeAndCleanProfile(chrome, tmpDir);
   });
 
   it('passes responsive geometry, focus preservation, XSS/bidi, SSE, 409, error recovery, amend & Tasks Needs You', async () => {

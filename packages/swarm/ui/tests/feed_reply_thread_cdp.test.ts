@@ -17,7 +17,6 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
-  rmSync,
   writeFileSync,
 } from 'node:fs';
 import {createServer, type Server} from 'node:http';
@@ -32,6 +31,7 @@ import {
   CLS_OBSERVER_INIT_JS,
   resetDensityCls,
 } from '../../../../clients/web/tests/density_audit.ts';
+import {stopChromeAndCleanProfile} from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_DIR = resolve(TEST_DIR, '..');
@@ -1108,12 +1108,11 @@ describe(
 
     after(async () => {
       cdp?.close();
-      if (chrome && chrome.exitCode === null) {
-        chrome.kill('SIGKILL');
-        await new Promise<void>((r) => chrome!.once('exit', () => r()));
+      try {
+        await stopChromeAndCleanProfile(chrome, profileDir);
+      } finally {
+        if (server) await new Promise<void>((r) => server!.close(() => r()));
       }
-      if (server) await new Promise<void>((r) => server!.close(() => r()));
-      if (profileDir) rmSync(profileDir, {recursive: true, force: true});
     });
 
     it('renders chat-bubble button at 0 replies and single inline reply-count button at 1/128 replies with zero overflow & reduced height across all 4 viewports', async (t) => {

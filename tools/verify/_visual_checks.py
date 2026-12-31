@@ -93,6 +93,15 @@ PRIORITY_ORDER = (
     "clients/web/tests/interaction_roundtrip_cdp.test.ts",
 )
 
+# Suites enforcing tight wall-clock perf/LoAF/IDB-prime budgets run sequentially
+# after the parallel pool so sibling headless Chrome instances do not contend
+# for CPU or IndexedDB I/O (keeping every assertion threshold intact).
+SERIAL_SUITES = frozenset({
+    "clients/web/tests/m3d_plot_cdp.test.ts",
+    "packages/workbench/ui/tests/settings_instant_load_cdp.test.ts",
+    "packages/workbench/ui/tests/settings_lazy_cdp.test.ts",
+})
+
 # Audited directory-valued screenshot environment variables in existing suites.
 SCREENSHOT_DIR_ENV_VARS = (
     "BRIEF_CDP_SHOT_DIR",
@@ -1125,23 +1134,30 @@ def cmd_run(args: argparse.Namespace) -> int:
   )
   t_start = time.monotonic()
   results: list[dict[str, Any]] = []
-  with futures.ThreadPoolExecutor(
-      max_workers=min(args.jobs, len(suites))
-  ) as ex:
-    fut_map = {ex.submit(run_suite, s, cfg): s for s in suites}
-    for fut in futures.as_completed(fut_map):
-      res = fut.result()
-      results.append(res)
-      tag = (
-          "PASS"
-          if res["passed"]
-          else ("TIMEOUT" if res["timed_out"] else f"FAIL({res['exit_code']})")
-      )
-      print(
-          f"  {tag:9s} {res['duration_ms'] / 1000.0:6.2f}s  "
-          f"{res['path']}  ({len(res['screenshots'])} png)",
-          flush=True,
-      )
+  def _record(res: dict[str, Any]) -> None:
+    results.append(res)
+    tag = (
+        "PASS"
+        if res["passed"]
+        else ("TIMEOUT" if res["timed_out"] else f"FAIL({res['exit_code']})")
+    )
+    print(
+        f"  {tag:9s} {res['duration_ms'] / 1000.0:6.2f}s  "
+        f"{res['path']}  ({len(res['screenshots'])} png)",
+        flush=True,
+    )
+
+  parallel_suites = [s for s in suites if s.rel_path not in SERIAL_SUITES]
+  serial_suites = [s for s in suites if s.rel_path in SERIAL_SUITES]
+  if parallel_suites:
+    with futures.ThreadPoolExecutor(
+        max_workers=min(args.jobs, len(parallel_suites))
+    ) as ex:
+      fut_map = {ex.submit(run_suite, s, cfg): s for s in parallel_suites}
+      for fut in futures.as_completed(fut_map):
+        _record(fut.result())
+  for s in serial_suites:
+    _record(run_suite(s, cfg))
 
   results.sort(key=lambda r: (0 if not r["passed"] else 1, r["path"]))
   kept, shot_bytes, pruned = prune_screenshots_to_budget(

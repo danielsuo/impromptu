@@ -12,14 +12,14 @@
 
 import assert from 'node:assert/strict';
 import {type ChildProcess, spawn} from 'node:child_process';
-import {existsSync, mkdtempSync, readdirSync, readFileSync, rmSync} from 'node:fs';
+import {existsSync, mkdtempSync, readdirSync, readFileSync} from 'node:fs';
 import {createServer, type Server} from 'node:http';
 import type {AddressInfo} from 'node:net';
 import {dirname, extname, join, resolve} from 'node:path';
 import {after, before, describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
 
-import {findChromeBin, resolveTmpParent} from '../../../../clients/web/tests/craft_tier_a.ts';
+import {findChromeBin, resolveTmpParent, stopChromeAndCleanProfile} from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_DIR = resolve(TEST_DIR, '../../../..');
@@ -522,15 +522,11 @@ describe('task-6964: instant frame-0 thread open seeded from feed root (CDP)', {
 
   after(async () => {
     try { cdp?.close(); } catch {}
-    if (chrome && chrome.exitCode === null) {
-      chrome.kill('SIGTERM');
-      await new Promise<void>((r) => {
-        const t = setTimeout(() => { try { chrome.kill('SIGKILL'); } catch {} r(); }, 3000);
-        chrome.once('exit', () => { clearTimeout(t); r(); });
-      });
+    try {
+      await stopChromeAndCleanProfile(chrome, profileDir);
+    } finally {
+      if (server) await new Promise<void>((r) => server.close(() => r()));
     }
-    if (server) await new Promise<void>((r) => server.close(() => r()));
-    if (profileDir) rmSync(profileDir, { recursive: true, force: true });
   });
 
   it('opens fresh 0-reply thread with 0 network fetch, 0 spinner, full metadata, optimistic reply, and live SSE reply', async (tc) => {

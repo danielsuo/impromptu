@@ -13,13 +13,13 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, extname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent, stopChromeAndCleanProfile } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_DIR = resolve(TEST_DIR, '..');
@@ -263,13 +263,11 @@ describe('Swarm secondary scrollable drawers & popovers sticky section headers C
 
   after(async () => {
     cdp?.close();
-    if (chr && chr.exitCode === null) {
-      chr.kill('SIGTERM');
-      await Promise.race([new Promise((r) => chr!.once('exit', r)), new Promise((r) => setTimeout(r, 1500))]);
-      if (chr.exitCode === null) chr.kill('SIGKILL');
+    try {
+      await stopChromeAndCleanProfile(chr, tmpDir);
+    } finally {
+      if (srv) await new Promise<void>((r) => srv!.close(() => r()));
     }
-    if (srv) await new Promise<void>((r) => srv!.close(() => r()));
-    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('1. pins .swarm-channel-group-label inside .swarm-channel-list with 0 bleed-through, forced-colors & focus safety (1440/443/375, LTR/RTL)', async () => {

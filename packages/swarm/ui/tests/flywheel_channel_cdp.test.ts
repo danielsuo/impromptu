@@ -18,7 +18,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  rmSync,
   writeFileSync,
 } from 'node:fs';
 import {createServer, type Server} from 'node:http';
@@ -33,6 +32,7 @@ import {
   CLS_OBSERVER_INIT_JS,
   resetDensityCls,
 } from '../../../../clients/web/tests/density_audit.ts';
+import {stopChromeAndCleanProfile} from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_DIR = resolve(TEST_DIR, '..');
@@ -956,13 +956,11 @@ describe(
 
     after(async () => {
       cdp?.close();
-      if (chrome && chrome.exitCode === null) {
-        chrome.kill('SIGTERM');
-        await new Promise((r) => setTimeout(r, 200));
-        if (chrome.exitCode === null) chrome.kill('SIGKILL');
+      try {
+        await stopChromeAndCleanProfile(chrome, profileDir);
+      } finally {
+        if (server) await new Promise<void>((r) => server!.close(() => r()));
       }
-      if (server) await new Promise<void>((r) => server!.close(() => r()));
-      if (profileDir) rmSync(profileDir, {recursive: true, force: true});
     });
 
     it('renders strictly [main, imp::flywheel], isolates feeds, drills into thread, scopes omnibox sends, and shows breadcrumbs', async () => {

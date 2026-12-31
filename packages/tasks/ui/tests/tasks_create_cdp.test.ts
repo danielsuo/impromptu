@@ -1,11 +1,12 @@
 // Headless Chrome CDP regression test for the real <imp-button>/<imp-dialog> New Task flow (task-176).
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, extname, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { stopChromeAndCleanProfile } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
@@ -291,13 +292,8 @@ describe('Tasks New Task dialog CDP (task-176)', { skip: !CHROME && !REQUIRE_CDP
 
   after(async () => {
     ws?.close();
-    if (chrome && chrome.exitCode === null) {
-      const exited = new Promise<void>((res) => chrome!.once('exit', () => res()));
-      chrome.kill('SIGKILL');
-      await exited;
-    }
     server?.close();
-    if (userDataDir) rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await stopChromeAndCleanProfile(chrome, userDataDir);
   });
 
   it('opens via click/Enter/Space, fits 443x862 & 1440x900, dismisses via Escape/Cancel, validates, submits, and persists on reload', async () => {

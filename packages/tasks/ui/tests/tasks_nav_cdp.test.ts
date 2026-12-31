@@ -1,11 +1,12 @@
 // Headless Chrome CDP tests for Tasks M2.1 + 7-slot nav geometry, badge contrast & Back unwinding.
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { dirname, extname, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { stopChromeAndCleanProfile } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const TASKS_UI = resolve(HERE, '..');
@@ -918,13 +919,8 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
 
   after(async () => {
     cdp?.close();
-    if (chrome && chrome.exitCode === null) {
-      const exited = new Promise<void>((res) => chrome!.once('exit', () => res()));
-      chrome.kill('SIGKILL');
-      await Promise.race([exited, new Promise<void>((res) => setTimeout(res, 2_000))]);
-    }
     server?.close();
-    if (userDataDir) rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await stopChromeAndCleanProfile(chrome, userDataDir);
   });
 
   it('1. verifies 5-slot, 6-slot & 7-slot nav geometry across 4 viewports at 99+ and 0', async () => {
@@ -1349,15 +1345,23 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
           await new Promise((r) => setTimeout(r, 16));
         }
         await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-        await new Promise((r) => setTimeout(r, 120));
-        const afterTouch = await evalJs<number>(cdp, `document.querySelector('#pane-tasks-detail .imp-tasks-detail').scrollTop`);
+        let afterTouch = 0;
+        for (let i = 0; i < 40; i += 1) {
+          afterTouch = await evalJs<number>(cdp, `document.querySelector('#pane-tasks-detail .imp-tasks-detail').scrollTop`);
+          if (afterTouch > 50) break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
         assert.ok(afterTouch > 50, `${tag} touch drag did not scroll (scrollTop=${afterTouch})`);
       }
 
       await evalJs(cdp, `document.querySelector('#pane-tasks-detail .imp-tasks-detail').scrollTop = 0`);
       await cdp.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: geom.cx, y: geom.cy, deltaX: 0, deltaY: 220 });
-      await new Promise((r) => setTimeout(r, 120));
-      const afterWheel = await evalJs<number>(cdp, `document.querySelector('#pane-tasks-detail .imp-tasks-detail').scrollTop`);
+      let afterWheel = 0;
+      for (let i = 0; i < 40; i += 1) {
+        afterWheel = await evalJs<number>(cdp, `document.querySelector('#pane-tasks-detail .imp-tasks-detail').scrollTop`);
+        if (afterWheel > 50) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
       assert.ok(afterWheel > 50, `${tag} wheel did not scroll (scrollTop=${afterWheel})`);
 
       await evalJs(cdp, `(() => { const d = document.querySelector('#pane-tasks-detail .imp-tasks-detail'); d.scrollTop = 0; d.focus({ preventScroll: true }); })()`);

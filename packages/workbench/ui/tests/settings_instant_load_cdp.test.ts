@@ -5,14 +5,13 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { type IncomingMessage, type Server, type ServerResponse, createServer as createHttpServer } from 'node:http';
 import { type AddressInfo, createServer as createNetServer } from 'node:net';
 import { dirname, extname, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent, stopChromeAndCleanProfile } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const WB_UI = resolve(TEST_DIR, '..');
@@ -557,7 +556,10 @@ window.__silFlushIdle = () => {
           if (p.startsWith('/ui/') || p.startsWith('/packages/workbench/ui/')) {
             const fp = resolve(REPO_ROOT, p.startsWith('/ui/') ? `clients/web/${p.slice(4)}` : p.slice(1));
             if (existsSync(fp)) {
-              res.writeHead(200, { 'content-type': MIME[extname(fp)] ?? 'application/octet-stream' });
+              res.writeHead(200, {
+                'content-type': MIME[extname(fp)] ?? 'application/octet-stream',
+                'cache-control': 'public, max-age=31536000, immutable',
+              });
               res.end(readFileSync(fp));
               return;
             }
@@ -876,9 +878,11 @@ window.__silFlushIdle = () => {
         offlineApi = false;
 
         // 7. <= 100ms wipe on 401/handleAuthRequired, store_uid rotation, and signOut.
+        apiLog.length = 0;
         await cdp.send('Page.navigate', { url: `${origin}/?view=settings` });
         await waitUntil(
-          () => evalJs<boolean>(cdp!, `Boolean(window.__impWorkbench?.offlineCache?.peekPage('snap:settings_aux') && document.querySelector('[data-disc-key="cat:providers"]'))`),
+          async () => apiLog.some((e) => e.url === '/api/settings')
+            && await evalJs<boolean>(cdp!, `Boolean(window.__impWorkbench?.offlineCache?.peekPage('snap:settings_aux') && document.querySelector('[data-disc-key="cat:providers"]'))`),
           're-warmed before wipe',
         );
         const provsBefore401 = await evalJs<number>(cdp, `(() => {
@@ -886,6 +890,9 @@ window.__silFlushIdle = () => {
           return document.querySelectorAll('article[data-provider]').length;
         })()`);
         assert.equal(provsBefore401, 3, 'providers expanded before 401 wipe');
+        // Block the mock API across the simulated 401 wipe -> setOnline(false)
+        // window so a late SSE live transition cannot re-hydrate /api/settings.
+        offlineApi = true;
         const wipeMs = await evalJs<number>(cdp, `(async () => {
           const t0 = performance.now();
           await window.__impWorkbench.offlineCache.handleAuthRequired();
@@ -907,6 +914,7 @@ window.__silFlushIdle = () => {
           () => evalJs<boolean>(cdp!, `(document.querySelector('[data-part="sections"] imp-state-card')?.title || '') === 'Settings not available offline'`),
           'cold offline state card',
         );
+        offlineApi = false;
 
         // Re-seed, then verify store_uid rotation wipes prior store's cached settings + aux, and signOut wipes <= 100ms.
         await cdp.send('Page.navigate', { url: `${origin}/?view=settings` });
@@ -937,19 +945,8 @@ window.__silFlushIdle = () => {
         cdp?.close();
         for (const r of sseClients) { try { r.end(); } catch { /* ignore */ } }
         await new Promise<void>((res) => httpSrv.close(() => res()));
-        if (chr.exitCode === null && chr.signalCode === null) {
-          const exited = new Promise<void>((r) => chr.once('exit', () => r()));
-          try { chr.kill('SIGTERM'); } catch { /* already exited */ }
-          const killTimer = setTimeout(() => { try { chr.kill('SIGKILL'); } catch { /* already exited */ } }, 3_000);
-          killTimer.unref();
-          let giveUp: ReturnType<typeof setTimeout> | undefined;
-          await Promise.race([exited, new Promise<void>((r) => { giveUp = setTimeout(r, 5_000); giveUp.unref(); })]);
-          clearTimeout(killTimer);
-          clearTimeout(giveUp);
-        }
-        // Async fs.rm re-reads directories on ENOTEMPTY (Node 22 rmSync only retries rmdirSync).
         try {
-          await rm(userDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+          await stopChromeAndCleanProfile(chr, userDir);
         } catch (rmErr) {
           cleanupErr = rmErr;
         }

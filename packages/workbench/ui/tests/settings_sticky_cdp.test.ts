@@ -7,14 +7,14 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, extname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent, stopChromeAndCleanProfile } from '../../../../clients/web/tests/craft_tier_a.ts';
 import {
   auditLayoutDensity,
   type DensityCdpEval,
@@ -249,14 +249,16 @@ describe('Workbench Settings hierarchical sticky sections CDP (task-511)', { ski
     if (chr && chr.exitCode === null && chr.signalCode === null) {
       try { chr.kill('SIGKILL'); } catch { /* ignore */ }
     }
-    if (tmpDir) {
-      const dir = tmpDir;
-      tmpDir = '';
-      try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* ignore */ }
-    }
   };
-  const onTerm = (): void => { cleanupSync(); process.kill(process.pid, 'SIGTERM'); };
-  const onInt = (): void => { cleanupSync(); process.kill(process.pid, 'SIGINT'); };
+  const onSignal = (sig: 'SIGTERM' | 'SIGINT'): void => {
+    const dir = tmpDir;
+    tmpDir = '';
+    void stopChromeAndCleanProfile(chr, dir)
+      .catch(() => {})
+      .finally(() => process.kill(process.pid, sig));
+  };
+  const onTerm = (): void => { onSignal('SIGTERM'); };
+  const onInt = (): void => { onSignal('SIGINT'); };
 
   before(async () => {
     assert.ok(CHROME, 'Chrome binary required when IMP_REQUIRE_CDP=1');
@@ -379,26 +381,16 @@ describe('Workbench Settings hierarchical sticky sections CDP (task-511)', { ski
     process.off('SIGTERM', onTerm);
     process.off('SIGINT', onInt);
     try { cdp?.close(); } catch { /* ignore */ }
-    if (chr && chr.exitCode === null && chr.signalCode === null) {
-      const proc = chr;
-      const exited = new Promise<void>((r) => proc.once('exit', () => r()));
-      try { proc.kill('SIGKILL'); } catch { /* ignore */ }
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        exited,
-        new Promise<void>((r) => { timer = setTimeout(r, 2_000); }),
-      ]);
-      if (timer !== undefined) clearTimeout(timer);
-    }
-    if (srv) {
-      const server = srv;
-      server.closeAllConnections?.();
-      await new Promise<void>((r) => server.close(() => r()));
-    }
-    if (tmpDir) {
-      const dir = tmpDir;
-      tmpDir = '';
-      try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* ignore */ }
+    const dir = tmpDir;
+    tmpDir = '';
+    try {
+      await stopChromeAndCleanProfile(chr, dir);
+    } finally {
+      if (srv) {
+        const server = srv;
+        server.closeAllConnections?.();
+        await new Promise<void>((r) => server.close(() => r()));
+      }
     }
   });
 

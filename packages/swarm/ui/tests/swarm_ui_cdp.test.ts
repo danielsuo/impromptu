@@ -36,7 +36,7 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { type IncomingMessage, type Server, createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -51,6 +51,7 @@ import {
   dispatchTouchSwipe,
   formatRoundtripReport,
 } from '../../../../clients/web/tests/interaction_roundtrip.ts';
+import { stopChromeAndCleanProfile } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_DIR = resolve(TEST_DIR, '..');
@@ -1115,17 +1116,10 @@ describe('W4 packages/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP
 
   after(async () => {
     try { cdp?.close(); } catch { /* noop */ }
-    if (chrome && chrome.exitCode === null) {
-      const proc = chrome;
-      proc.kill('SIGTERM');
-      await Promise.race([
-        new Promise<void>((r) => proc.once('exit', () => r())),
-        new Promise<void>((r) => setTimeout(() => { try { proc.kill('SIGKILL'); } catch { /* noop */ } r(); }, 2_000)),
-      ]);
-    }
-    if (server) await new Promise<void>((r) => server!.close(() => r()));
-    if (profileDir) {
-      try { rmSync(profileDir, { recursive: true, force: true }); } catch { /* noop */ }
+    try {
+      await stopChromeAndCleanProfile(chrome, profileDir);
+    } finally {
+      if (server) await new Promise<void>((r) => server!.close(() => r()));
     }
     assert.equal(pageExceptions.length, 0);
     assert.equal(unexpectedConsoleErrors.length, 0);

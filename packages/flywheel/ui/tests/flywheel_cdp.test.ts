@@ -11,12 +11,13 @@
 //   in both Light and Dark themes.
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { stopChromeAndCleanProfile } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FW_UI = resolve(HERE, '..');
@@ -1706,13 +1707,11 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
 
   after(async () => {
     await cdp?.close();
-    if (chrome && chrome.exitCode === null) {
-      const exited = new Promise<void>((ok) => chrome!.once('exit', () => ok()));
-      chrome.kill('SIGKILL');
-      await exited;
+    try {
+      await stopChromeAndCleanProfile(chrome, profileDir);
+    } finally {
+      await new Promise<void>((ok) => (srv ? srv.close(() => ok()) : ok()));
     }
-    await new Promise<void>((ok) => (srv ? srv.close(() => ok()) : ok()));
-    if (profileDir) rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   it('renders refocused Flywheel layout with 0px overflow, >=44px mobile touch targets, WCAG AA contrast & zero pipeline bands across 1680/1440/1024/443/430/390/375/320 in Light & Dark', async () => {

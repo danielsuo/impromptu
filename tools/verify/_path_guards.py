@@ -5716,3 +5716,96 @@ def scan_platform_contract_parity(
       scan_imp_host_contract_parity(root, require_all=require_all)
   )
   return findings, scanned
+
+
+CDP_ASYNC_CLEANUP_CAT = "cdp-async-cleanup"
+_CDP_DISCOVERY_ROOTS = ("agent", "clients", "packages", "state")
+_CDP_SKIP_DIRS = frozenset(
+    {".git", ".jj", "__pycache__", "dist", "node_modules", "target"}
+)
+_CDP_SHARED_HARNESS_REL = "clients/web/tests/craft_tier_a.ts"
+# Mirrors tools/verify/_visual_checks.py:_SERVER_BIN_RE so server-backed
+# IMP_BIN / IMP_VIEWS_BIN suites stay outside the frontend-tier gate.
+_CDP_SERVER_BIN_RE = re.compile(
+    r"""env(?:\[['"](?:IMP_BIN|IMP_VIEWS_BIN)['"]\]|\.(?:IMP_BIN|IMP_VIEWS_BIN)\b)"""
+)
+_CDP_SYNC_RM_RE = re.compile(r"\b(rmSync|rmdirSync)\b")
+_CDP_SYNC_RM_BRACKET_RE = re.compile(
+    r"""\[\s*['"](rmSync|rmdirSync)['"]\s*\]"""
+)
+
+
+def scan_frontend_cdp_rmsync(
+    root: pathlib.Path,
+) -> tuple[list[tuple[str, str, str]], int]:
+  """Forbids sync rmSync/rmdirSync in frontend CDP/Chrome suites and harness.
+
+  Node 22's synchronous ``rmSync`` retries only ``rmdirSync`` without re-reading
+  the directory on ``ENOTEMPTY``, so a late write from an exiting Chrome helper
+  (e.g. ``Default/TransportSecurity``) fails teardown even with ``maxRetries``.
+  Frontend suites must use ``stopChromeAndCleanProfile`` from
+  ``clients/web/tests/craft_tier_a.ts`` (backed by async ``fs/promises``
+  ``rm``).
+
+  Args:
+    root: Repository root directory.
+
+  Returns:
+    ``(findings, scanned_count)`` across frontend-tier ``*cdp*.test.ts`` /
+    ``*chrome*.test.ts`` files and ``clients/web/tests/craft_tier_a.ts``.
+  """
+  candidates: list[tuple[str, pathlib.Path]] = []
+  for top in _CDP_DISCOVERY_ROOTS:
+    base = root / top
+    if not base.is_dir():
+      continue
+    for dirpath, dirnames, filenames in os.walk(base):
+      dirnames[:] = sorted(d for d in dirnames if d not in _CDP_SKIP_DIRS)
+      for fn in sorted(filenames):
+        if fn.endswith(".test.ts") and ("cdp" in fn or "chrome" in fn):
+          p = pathlib.Path(dirpath) / fn
+          candidates.append((p.relative_to(root).as_posix(), p))
+  harness = root / _CDP_SHARED_HARNESS_REL
+  if harness.is_file():
+    candidates.append((_CDP_SHARED_HARNESS_REL, harness))
+  candidates.sort(key=lambda item: item[0])
+
+  findings: list[tuple[str, str, str]] = []
+  scanned = 0
+  for rel, path in candidates:
+    try:
+      text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+      findings.append((CDP_ASYNC_CLEANUP_CAT, rel, f"unreadable file: {exc}"))
+      continue
+    is_harness = rel == _CDP_SHARED_HARNESS_REL
+    if "rmSync" not in text and "rmdirSync" not in text:
+      if is_harness or not _CDP_SERVER_BIN_RE.search(text):
+        scanned += 1
+      continue
+    if not is_harness:
+      srv_match = _CDP_SERVER_BIN_RE.search(text)
+      if srv_match is not None:
+        prefix_nc, _ = mask_ts(text[: srv_match.end()])
+        if _CDP_SERVER_BIN_RE.search(prefix_nc):
+          continue
+    no_comments, no_comments_or_strings = mask_ts(text)
+    if not is_harness and _CDP_SERVER_BIN_RE.search(no_comments):
+      continue
+    scanned += 1
+    nc_lines = no_comments.splitlines()
+    for lineno, line in enumerate(no_comments_or_strings.splitlines(), start=1):
+      match = _CDP_SYNC_RM_RE.search(line)
+      if match is None and lineno <= len(nc_lines):
+        match = _CDP_SYNC_RM_BRACKET_RE.search(nc_lines[lineno - 1])
+      if match is not None:
+        sym = match.group(1)
+        findings.append((
+            CDP_ASYNC_CLEANUP_CAT,
+            f"{rel}:{lineno}",
+            f"synchronous `{sym}` is forbidden in frontend CDP/Chrome suites "
+            "(Node 22 ENOTEMPTY race on Chrome profile dirs); use "
+            "`stopChromeAndCleanProfile` from "
+            "`clients/web/tests/craft_tier_a.ts`",
+        ))
+  return findings, scanned

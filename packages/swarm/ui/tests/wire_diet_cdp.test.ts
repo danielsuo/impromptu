@@ -13,7 +13,7 @@
 
 import assert from 'node:assert/strict';
 import {type ChildProcess, spawn} from 'node:child_process';
-import {existsSync, mkdtempSync, readdirSync, readFileSync, rmSync} from 'node:fs';
+import {existsSync, mkdtempSync, readdirSync, readFileSync} from 'node:fs';
 import {createServer, type IncomingMessage, type Server, type ServerResponse} from 'node:http';
 import type {AddressInfo} from 'node:net';
 import {dirname, extname, join, resolve} from 'node:path';
@@ -21,7 +21,7 @@ import {after, before, describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {gzipSync} from 'node:zlib';
 
-import {findChromeBin, resolveTmpParent} from '../../../../clients/web/tests/craft_tier_a.ts';
+import {findChromeBin, resolveTmpParent, stopChromeAndCleanProfile} from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_DIR = resolve(TEST_DIR, '../../../..');
@@ -661,15 +661,11 @@ describe('task-6989 wire diet CDP', { skip: SKIP_CDP }, () => {
   after(async () => {
     try { cdp?.close(); } catch {}
     for (const r of sseClients) { try { r.end(); } catch {} }
-    if (chrome && chrome.exitCode === null) {
-      chrome.kill('SIGTERM');
-      await new Promise<void>((r) => {
-        const t = setTimeout(() => { try { chrome.kill('SIGKILL'); } catch {} r(); }, 3000);
-        chrome.once('exit', () => { clearTimeout(t); r(); });
-      });
+    try {
+      await stopChromeAndCleanProfile(chrome, profileDir);
+    } finally {
+      if (server) await new Promise<void>((r) => server.close(() => r()));
     }
-    if (server) await new Promise<void>((r) => server.close(() => r()));
-    if (profileDir) rmSync(profileDir, { recursive: true, force: true });
   });
 
   const waitUntil = async (pred: () => Promise<boolean> | boolean, label: string, ms = 10_000): Promise<void> => {

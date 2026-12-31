@@ -10,7 +10,7 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
 import { type Server, createServer } from 'node:http';
 import { stripTypeScriptTypes } from 'node:module';
 import { type AddressInfo } from 'node:net';
@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { stopChromeAndCleanProfile } from './craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const UI_DIR = resolve(TEST_DIR, '..');
@@ -326,12 +327,11 @@ describe('M3b overlays headless Chrome CDP verification', () => {
 
   after(async () => {
     cdp?.close();
-    if (chrome && chrome.exitCode === null) {
-      chrome.kill('SIGKILL');
-      await new Promise<void>((r) => chrome!.once('exit', () => r()));
+    try {
+      await stopChromeAndCleanProfile(chrome, tmpDir);
+    } finally {
+      if (server) await new Promise<void>((r) => server!.close(() => r()));
     }
-    if (server) await new Promise<void>((r) => server!.close(() => r()));
-    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('1. <imp-select>: grouped listbox, keyboard/typeahead, form-compatible, 0px width/9-state jitter & drivable', async (t) => {

@@ -7,14 +7,14 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, extname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent, stopChromeAndCleanProfile } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const UI_DIR = join(REPO_ROOT, 'clients', 'web');
@@ -265,13 +265,11 @@ describe('Self-Update U5 CDP (T-UPD-08 / T-UPD-09 / T-UPD-10)', { skip: SKIP_CDP
 
   after(async () => {
     cdp?.close();
-    if (chr && chr.exitCode === null) {
-      chr.kill('SIGTERM');
-      await Promise.race([new Promise((r) => chr.once('exit', r)), new Promise((r) => setTimeout(r, 1500))]);
-      if (chr.exitCode === null) chr.kill('SIGKILL');
+    try {
+      await stopChromeAndCleanProfile(chr, tmpDir);
+    } finally {
+      await new Promise<void>((r) => srv ? srv.close(() => r()) : r());
     }
-    await new Promise<void>((r) => srv ? srv.close(() => r()) : r());
-    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
   });
 
   const setVp = async (width: number, height: number, mobile: boolean): Promise<void> => {

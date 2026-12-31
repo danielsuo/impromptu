@@ -41,7 +41,6 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
-  rmSync,
 } from 'node:fs';
 import {type IncomingMessage, type Server, createServer} from 'node:http';
 import {stripTypeScriptTypes} from 'node:module';
@@ -60,6 +59,7 @@ import {
   findChromeBin,
   pressKey,
   resolveTmpParent,
+  stopChromeAndCleanProfile,
 } from './craft_tier_a.ts';
 
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
@@ -523,32 +523,6 @@ async function launchBrowser(
   }
 }
 
-async function stopProcess(proc: ChildProcess | null): Promise<void> {
-  if (!proc) return;
-  if (proc.exitCode === null && proc.signalCode === null) {
-    try {
-      proc.kill('SIGTERM');
-    } catch {
-      /* noop */
-    }
-    await new Promise<void>((res) => {
-      const killTimer = setTimeout(() => {
-        try {
-          proc.kill('SIGKILL');
-        } catch {
-          /* noop */
-        }
-      }, 1_500);
-      const hardTimer = setTimeout(res, 3_000);
-      proc.once('exit', () => {
-        clearTimeout(killTimer);
-        clearTimeout(hardTimer);
-        res();
-      });
-    });
-  }
-}
-
 describe(
   'M4-E Phase 2 Unified 53/53 Chromium CDP Exit-Gate Certification',
   {
@@ -620,14 +594,12 @@ describe(
         /* noop */
       }
       cdp = null;
-      await stopProcess(chromeProc);
-      if (server) {
-        const s = server;
-        server = null;
-        await new Promise<void>((r) => s.close(() => r()));
-      }
-      if (userDataDir) {
-        rmSync(userDataDir, {recursive: true, force: true});
+      const s = server;
+      server = null;
+      try {
+        await stopChromeAndCleanProfile(chromeProc, userDataDir);
+      } finally {
+        if (s) await new Promise<void>((r) => s.close(() => r()));
       }
     };
 

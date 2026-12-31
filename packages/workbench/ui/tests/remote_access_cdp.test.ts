@@ -3,14 +3,14 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, extname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent, stopChromeAndCleanProfile } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const UI_DIR = join(REPO_ROOT, 'clients', 'web');
@@ -521,13 +521,11 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
 
   after(async () => {
     cdp?.close();
-    if (chr && chr.exitCode === null) {
-      chr.kill('SIGTERM');
-      await Promise.race([new Promise((r) => chr.once('exit', r)), sleep(1500)]);
-      if (chr.exitCode === null) chr.kill('SIGKILL');
+    try {
+      await stopChromeAndCleanProfile(chr, tmpDir);
+    } finally {
+      if (srv) await new Promise<void>((r) => srv.close(() => r()));
     }
-    if (srv) await new Promise<void>((r) => srv.close(() => r()));
-    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   async function waitFor(expr: string, label: string, timeoutMs = 6000): Promise<void> {
@@ -540,14 +538,31 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
   }
 
   async function trustedClick(selector: string): Promise<void> {
-    const box = await cdp.evalJs<{ x: number; y: number } | null>(`(() => {
-      const el = document.querySelector(${JSON.stringify(selector)});
-      if (!el) return null;
-      el.scrollIntoView({ block: 'center', behavior: 'instant' });
-      const r = el.getBoundingClientRect();
-      return r.width > 0 && r.height > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
-    })()`);
-    assert.ok(box, `trustedClick target missing: ${selector}`);
+    const deadline = Date.now() + 4000;
+    let box: { x: number; y: number } | null = null;
+    while (Date.now() < deadline) {
+      box = await cdp.evalJs<{ x: number; y: number } | null>(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el || el.closest('[inert]')) return null;
+        // <imp-dialog> keeps its native modal <dialog open> in the top layer
+        // until the presence exit animation completes (onExited).
+        const openDlgs = document.querySelectorAll('dialog[open]');
+        for (const d of openDlgs) {
+          if (!d.contains(el)) return null;
+        }
+        el.scrollIntoView({ block: 'center', behavior: 'instant' });
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return null;
+        const x = r.left + r.width / 2;
+        const y = r.top + r.height / 2;
+        const hit = document.elementFromPoint(x, y);
+        if (!hit || !el.contains(hit)) return null;
+        return { x, y };
+      })()`);
+      if (box) break;
+      await sleep(25);
+    }
+    assert.ok(box, `trustedClick target missing or occluded: ${selector}`);
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: box.x, y: box.y, button: 'none' });
     await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.y, button: 'left', clickCount: 1 });
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button: 'left', clickCount: 1 });
@@ -903,7 +918,7 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
     assert.equal(consumed.rows, 3);
 
     await trustedClick('[data-action="pair-close"]');
-    await waitFor('!document.querySelector("#workbench-settings-pair-dialog[open]")', 'closed after consumed');
+    await waitFor('!document.querySelector("#workbench-settings-pair-dialog[open]") && !document.querySelector("dialog[open]")', 'closed after consumed');
 
     // Revoke rollback on 500 error, then successful revoke through <imp-confirm-gate> with 0ms working toast morph.
     revokeFailNext = true;
@@ -911,7 +926,7 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
     await waitFor('Boolean(document.querySelector("imp-confirm-gate[open] [data-part=\\"confirm\\"]"))', 'confirm gate open (fail test)');
     await waitFor('document.querySelector("imp-confirm-gate[open] [data-part=\\"confirm\\"]")?.disabled === false', 'confirm guard elapsed');
     await trustedClick('imp-confirm-gate[open] [data-part="confirm"]');
-    await waitFor('!document.querySelector("imp-confirm-gate[open]") && !document.getElementById("host")?.hasAttribute("inert")', 'gate closed and host interactive');
+    await waitFor('!document.querySelector("imp-confirm-gate[open]") && !document.querySelector("dialog[open]") && !document.querySelector(\'[data-device-id="dev_tablet"] [data-action="revoke-device"]\')?.closest("[inert]")', 'gate closed and revoke button interactive');
     await waitFor('document.querySelector(\'[data-device-id="dev_tablet"]\')?.dataset.revoked === "false" && document.querySelector(\'[data-part="devices-notice"]\')?.hidden === false && document.querySelector(\'[data-device-id="dev_tablet"] [data-action="revoke-device"]\')?.disabled === false', 'rollback after 500');
 
     await trustedClick('[data-device-id="dev_tablet"] [data-action="revoke-device"]');

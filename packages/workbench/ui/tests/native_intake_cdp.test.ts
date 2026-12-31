@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { type IncomingMessage, type Server, type ServerResponse, createServer as createHttpServer } from 'node:http';
 import { type AddressInfo, createServer as createNetServer } from 'node:net';
 import { dirname, extname, join, resolve } from 'node:path';
@@ -17,7 +17,7 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { deflateSync } from 'node:zlib';
 
-import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent, stopChromeAndCleanProfile } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const WB_UI = resolve(TEST_DIR, '..');
@@ -594,6 +594,7 @@ ${['shell', 'topbar', 'bottombar', 'omnibox', 'settings', 'feedback'].map((c) =>
       return c;
     };
 
+    let cleanupErr: unknown;
     try {
       await waitUntil(async () => {
         try { return (await fetch(`http://127.0.0.1:${dbgPort}/json/version`)).ok; } catch { return false; }
@@ -1047,14 +1048,14 @@ ${['shell', 'topbar', 'bottombar', 'omnibox', 'settings', 'feedback'].map((c) =>
       assert.deepEqual(health3.rej, [], `Zone A unhandled rejections: ${health3.rej.join(', ')}`);
       c3.close();
     } finally {
-      if (chrome.exitCode === null) {
-        const exited = new Promise<void>((r) => chrome.once('exit', () => r()));
-        chrome.kill('SIGKILL');
-        await Promise.race([exited, sleep(2000)]);
+      try {
+        await stopChromeAndCleanProfile(chrome, tmpDir);
+      } catch (rmErr) {
+        cleanupErr = rmErr;
       }
       for (const s of sseClients) { try { s.end(); } catch { /* ignore */ } }
       await new Promise<void>((r) => srv.close(() => r()));
-      try { rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* ignore */ }
     }
+    if (cleanupErr !== undefined) throw cleanupErr;
   });
 });

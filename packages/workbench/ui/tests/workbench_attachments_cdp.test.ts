@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import {type ChildProcess, spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {createServer, type IncomingMessage, type Server, type ServerResponse} from 'node:http';
 import {type AddressInfo} from 'node:net';
 import {dirname, extname, join, resolve} from 'node:path';
@@ -14,7 +14,7 @@ import {after, before, describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {deflateSync} from 'node:zlib';
 
-import {findChromeBin, resolveTmpParent} from '../../../../clients/web/tests/craft_tier_a.ts';
+import {findChromeBin, resolveTmpParent, stopChromeAndCleanProfile} from '../../../../clients/web/tests/craft_tier_a.ts';
 import {
   auditOverlayRoundtrip,
   captureResidue,
@@ -1043,12 +1043,11 @@ describe('packages/workbench/ui — omnibox attachment paperclip & source picker
     for (const c of sseClients) c.end();
     sseClients.clear();
     cdp?.close();
-    if (chrome && chrome.exitCode === null) {
-      chrome.kill('SIGKILL');
-      await new Promise((r) => chrome.once('exit', r));
+    try {
+      await stopChromeAndCleanProfile(chrome, tmpDir);
+    } finally {
+      if (server) await new Promise<void>((r) => server.close(() => r()));
     }
-    if (server) await new Promise<void>((r) => server.close(() => r()));
-    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
   });
 
   async function setInputFiles(selector: string, files: string[]): Promise<void> {

@@ -8130,6 +8130,89 @@ class DoctorGatesTest(unittest.TestCase):
     self._assert_fail(res_cookie, "[platform-contract-parity]")
     self.assertIn("imp_ui_new", res_cookie.stdout)
 
+  def test_frontend_cdp_rmsync_ban(self) -> None:
+    # 1. Negative fixtures: rmSync, fs.rmSync, bracket access, and rmdirSync in
+    #    frontend *_cdp.test.ts, *chrome*.test.ts, and craft_tier_a.ts fail
+    #    (even with a comment mentioning process.env.IMP_BIN).
+    bad_cdp = self.ws / "clients/web/tests/bad_cdp.test.ts"
+    bad_chrome = self.ws / "clients/web/theme/tests/bad_chrome.test.ts"
+    bad_harness = self.ws / "clients/web/tests/craft_tier_a.ts"
+    bad_pkg = self.ws / "packages/workbench/ui/tests/bad_pkg_cdp.test.ts"
+    _write(
+        bad_cdp,
+        "// not a server suite: process.env.IMP_BIN\n"
+        "import { rmSync } from 'node:fs';\n"
+        "rmSync('/tmp/prof', { recursive: true, force: true });\n",
+    )
+    _write(
+        bad_chrome,
+        "import fs from 'node:fs';\n"
+        "fs['rmSync']('/tmp/prof', { recursive: true, force: true });\n",
+    )
+    _write(
+        bad_harness,
+        "import fs from 'node:fs';\n"
+        "export const clean = (d: string) => fs.rmdirSync(d);\n",
+    )
+    _write(
+        bad_pkg,
+        "import fs from 'node:fs';\n"
+        "fs.rmSync('/tmp/prof', { recursive: true, force: true });\n",
+    )
+    res_bad = self._run_doctor()
+    self._assert_fail(res_bad, "[cdp-async-cleanup] 5 finding(s):")
+    self.assertIn("clients/web/tests/bad_cdp.test.ts:2", res_bad.stdout)
+    self.assertIn("clients/web/tests/bad_cdp.test.ts:3", res_bad.stdout)
+    self.assertIn(
+        "clients/web/theme/tests/bad_chrome.test.ts:2", res_bad.stdout
+    )
+    self.assertIn("clients/web/tests/craft_tier_a.ts:2", res_bad.stdout)
+    self.assertIn(
+        "packages/workbench/ui/tests/bad_pkg_cdp.test.ts:2", res_bad.stdout
+    )
+    self.assertIn("stopChromeAndCleanProfile", res_bad.stdout)
+
+    # 2. --changed-only on a single frontend CDP file still runs the gate.
+    res_scoped = self._run_doctor(
+        extra_args=(
+            "--changed-only",
+            "--files",
+            "clients/web/tests/bad_cdp.test.ts",
+        )
+    )
+    self._assert_fail(res_scoped, "[cdp-async-cleanup]")
+    self.assertIn("clients/web/tests/bad_cdp.test.ts:3", res_scoped.stdout)
+
+    # 3. Positive fixtures: comment-only mentions, stopChromeAndCleanProfile,
+    #    non-CDP unit tests, and server-backed IMP_BIN suites pass cleanly.
+    bad_chrome.unlink()
+    bad_pkg.unlink()
+    _write(
+        bad_harness,
+        "// Avoid Node 22 rmSync / rmdirSync ENOTEMPTY race.\n"
+        "export async function stopChromeAndCleanProfile() {}\n",
+    )
+    _write(
+        bad_cdp,
+        "// Async rm avoids rmSync ENOTEMPTY.\n"
+        "import { stopChromeAndCleanProfile } from './craft_tier_a.ts';\n"
+        "await stopChromeAndCleanProfile();\n",
+    )
+    _write(
+        self.ws / "clients/web/tests/unit_only.test.ts",
+        "import { rmSync } from 'node:fs';\n"
+        "rmSync('/tmp/unit', { recursive: true, force: true });\n",
+    )
+    _write(
+        self.ws / "packages/workbench/ui/tests/server_cdp.test.ts",
+        "import { rmSync } from 'node:fs';\n"
+        "const bin = process.env['IMP_BIN'];\n"
+        "if (bin) rmSync('/tmp/srv', { recursive: true, force: true });\n",
+    )
+    res_ok = self._run_doctor()
+    self.assertIn("=== [arch-audit]", res_ok.stdout)
+    self.assertNotIn("[cdp-async-cleanup]", res_ok.stdout)
+
 
 def _parse_shard_env(
     env: Mapping[str, str],

@@ -5,14 +5,14 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { type Server, createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, extname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { type CdpClient, connectCdp, findChromeBin, pressKey, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { type CdpClient, connectCdp, findChromeBin, pressKey, resolveTmpParent, stopChromeAndCleanProfile } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '../../../..');
@@ -629,15 +629,8 @@ describe('packages/cos/ui headless Chrome CDP', { skip: !CHROME && !REQUIRE_CDP 
 
   after(async () => {
     try { cdp?.close(); } catch { /* noop */ }
-    if (chrome && chrome.exitCode === null) {
-      await new Promise<void>((res) => {
-        const t = setTimeout(res, 2000);
-        chrome.once('exit', () => { clearTimeout(t); res(); });
-        try { chrome.kill('SIGKILL'); } catch { clearTimeout(t); res(); }
-      });
-    }
     try { server?.close(); } catch { /* noop */ }
-    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await stopChromeAndCleanProfile(chrome, tmpDir);
   });
 
   it('renders 5 bands, Listening pill, themes, mobile/desktop/RTL, and executes draft + undo flows', async () => {

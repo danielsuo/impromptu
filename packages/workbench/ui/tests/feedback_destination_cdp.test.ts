@@ -5,14 +5,14 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, extname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent, stopChromeAndCleanProfile } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const UI_DIR = join(REPO_ROOT, 'clients', 'web');
@@ -373,13 +373,11 @@ describe('Feedback modal dual-destination CDP', { skip: SKIP_CDP }, () => {
 
   after(async () => {
     cdp?.close();
-    if (chr && chr.exitCode === null && chr.signalCode === null) {
-      const exited = new Promise<void>((r) => chr!.once('exit', () => r()));
-      chr.kill('SIGKILL');
-      await Promise.race([exited, new Promise<void>((r) => setTimeout(r, 5_000).unref())]);
+    try {
+      await stopChromeAndCleanProfile(chr, tmpDir);
+    } finally {
+      await new Promise<void>((r) => (srv ? srv.close(() => r()) : r()));
     }
-    await new Promise<void>((r) => (srv ? srv.close(() => r()) : r()));
-    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   it('renders GitHub Issue (default) + Impromptu (self-solve) cleanly across 1440x900 & 390x844 x dark/light with 0 overflow', async () => {

@@ -13,12 +13,13 @@
 //   `375x812`, `443x862`, and `1440x900`.
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { stopChromeAndCleanProfile } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..', '..', '..', '..');
@@ -837,10 +838,9 @@ describe('packages/diff/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
     assert.ok(wsUrl, 'CDP websocket resolved');
   });
 
-  after(() => {
-    try { chrome?.kill('SIGKILL'); } catch {}
+  after(async () => {
     try { server?.close(); } catch {}
-    if (tmp) try { rmSync(tmp, { recursive: true, force: true }); } catch {}
+    await stopChromeAndCleanProfile(chrome, tmp);
   });
 
   it('1. renders bare picker lazily with 0 new nav slots, then Tour (100% coverage), Files, pivot, and media safety', async () => {

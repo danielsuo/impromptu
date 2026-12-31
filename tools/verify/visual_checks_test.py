@@ -475,6 +475,88 @@ class VisualChecksRunnerTest(unittest.TestCase):
     self.assertFalse(by_name["b_skip_cdp"]["passed"])
     self.assertIn("0 passing tests", by_name["b_skip_cdp"]["errors"][0])
 
+  def test_serial_suites_run_uncontended_after_parallel_pool(self) -> None:
+    _write(self.root / "clients/web/tests/a_par_cdp.test.ts", "// ok\n")
+    _write(self.root / "clients/web/tests/b_par_cdp.test.ts", "// ok\n")
+    _write(self.root / "clients/web/tests/m3d_plot_cdp.test.ts", "// ok\n")
+    _write(
+        self.root / "packages/workbench/ui/tests/settings_lazy_cdp.test.ts",
+        "// ok\n",
+    )
+    active_dir = self.tmp / "active"
+    active_dir.mkdir()
+    trace_file = self.tmp / "trace.log"
+    probe_node = _write(
+        self.tmp / "probe_node.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'suite="${!#}"\n'
+        'name="$(basename "$suite")"\n'
+        f'active_dir={shlex.quote(str(active_dir))}\n'
+        f'trace_file={shlex.quote(str(trace_file))}\n'
+        'marker="$active_dir/$name.$$"\n'
+        'touch "$marker"\n'
+        'peers="$(ls -1 "$active_dir" | wc -l | tr -d " ")"\n'
+        'printf "START %s %s\\n" "$name" "$peers" >> "$trace_file"\n'
+        "sleep 0.08\n"
+        'peers_end="$(ls -1 "$active_dir" | wc -l | tr -d " ")"\n'
+        'rm -f "$marker"\n'
+        'printf "END %s %s\\n" "$name" "$peers_end" >> "$trace_file"\n'
+        'printf "ℹ tests 1\\nℹ pass 1\\nℹ fail 0\\n"\n',
+        executable=True,
+    )
+    proc = self._run_cli([
+        "--root",
+        str(self.root),
+        "--out-dir",
+        str(self.out),
+        "--node-bin",
+        str(probe_node),
+        "--chrome-bin",
+        str(self.fake_chrome),
+        "--jobs",
+        "3",
+    ])
+    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+    events = [
+        line.split()
+        for line in trace_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    serial_names = {"m3d_plot_cdp.test.ts", "settings_lazy_cdp.test.ts"}
+    par_names = {"a_par_cdp.test.ts", "b_par_cdp.test.ts"}
+    last_par_end = max(
+        i for i, (kind, name, _) in enumerate(events)
+        if kind == "END" and name in par_names
+    )
+    first_serial_start = min(
+        i for i, (kind, name, _) in enumerate(events)
+        if kind == "START" and name in serial_names
+    )
+    self.assertLess(last_par_end, first_serial_start, events)
+    for kind, name, peers in events:
+      if name in serial_names:
+        self.assertEqual(peers, "1", f"{kind} {name} overlapped: {events}")
+
+    # Also verify running only a serial suite with --jobs 3 succeeds cleanly.
+    proc_only = self._run_cli([
+        "--root",
+        str(self.root),
+        "--out-dir",
+        str(self.tmp / "out-serial-only"),
+        "--node-bin",
+        str(self.fake_node),
+        "--chrome-bin",
+        str(self.fake_chrome),
+        "--suite",
+        "clients/web/tests/m3d_plot_cdp.test.ts",
+        "--jobs",
+        "3",
+    ])
+    self.assertEqual(
+        proc_only.returncode, 0, proc_only.stdout + proc_only.stderr
+    )
+
   def test_preflight_missing_chrome_and_missing_imp_bin_write_report(
       self,
   ) -> None:

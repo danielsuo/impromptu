@@ -9,7 +9,8 @@
 //   7. 0 listener / MutationObserver / ResizeObserver / IntersectionObserver / rAF / timer / drivable leak across 50x mount/unmount
 
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { stripTypeScriptTypes } from 'node:module';
 import type { AddressInfo } from 'node:net';
@@ -113,6 +114,47 @@ export function findChromeBin(): string | null {
 export function resolveTmpParent(): string {
   const root = process.env['SWARM_TMP_ROOT'] || process.env['TEST_TMPDIR'] || tmpdir();
   return existsSync(root) ? root : tmpdir();
+}
+
+/**
+ * Stops a headless Chrome child process (SIGTERM -> 3s SIGKILL -> bounded 5s
+ * exit wait with cleared, unref'd timers) and removes its temporary profile
+ * directory with async `fs/promises` `rm`.
+ *
+ * Async `rm` re-reads directories on `ENOTEMPTY` (unlike Node 22's `rmSync`,
+ * which only retries `rmdirSync`) when an exiting Chrome helper flushes a late
+ * file such as `Default/TransportSecurity`.
+ */
+export async function stopChromeAndCleanProfile(
+  chrome: ChildProcess | null | undefined,
+  profileDir: string | null | undefined,
+): Promise<void> {
+  if (chrome && chrome.exitCode === null && chrome.signalCode === null) {
+    let onExit: (() => void) | undefined;
+    const exited = new Promise<void>((res) => {
+      onExit = () => res();
+      chrome.once('exit', onExit);
+    });
+    try { chrome.kill('SIGTERM'); } catch { /* already exited */ }
+    const killTimer = setTimeout(() => {
+      try { chrome.kill('SIGKILL'); } catch { /* already exited */ }
+    }, 3_000);
+    killTimer.unref();
+    let giveUp: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      exited,
+      new Promise<void>((res) => {
+        giveUp = setTimeout(res, 5_000);
+        giveUp.unref();
+      }),
+    ]);
+    clearTimeout(killTimer);
+    clearTimeout(giveUp);
+    if (onExit) chrome.off('exit', onExit);
+  }
+  if (profileDir) {
+    await rm(profileDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
 }
 
 export async function connectCdp(wsUrl: string): Promise<CdpClient> {
@@ -386,12 +428,11 @@ window.__tierAReady = true;
   const pageErrors: string[] = [];
   const cleanup = async (): Promise<void> => {
     try { cdp?.close(); } catch { /* noop */ }
-    if (proc && proc.exitCode === null) {
-      proc.kill('SIGKILL');
-      await new Promise<void>((r) => proc!.once('exit', () => r()));
+    try {
+      await stopChromeAndCleanProfile(proc, tmpDir);
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()));
     }
-    await new Promise<void>((r) => server.close(() => r()));
-    rmSync(tmpDir, { recursive: true, force: true });
   };
 
   try {
