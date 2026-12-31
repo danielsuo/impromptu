@@ -6,7 +6,7 @@ import type { QueryResult } from '@imp/core/mount.js';
 import { type ReadonlySignal, effect, signal, untrack } from '@imp/core/reactive.js';
 import type { JsonObject, NodeRecord, SyncTransport, TransportCommitResult } from '@imp/core/state.js';
 import type { SwarmVerbIo } from './brief_sources.js';
-import { projectCanonicalDecisionNode, projectLegacyDecisionNode } from '@imp/components/decision_commit.js';
+import { isCosDraftLinkedDecision, projectCanonicalDecisionNode, projectLegacyDecisionNode } from '@imp/components/decision_commit.js';
 import type { BriefAction, BriefDecideItem, BriefDecideKind, BriefLinks, BriefReplyTarget, BriefSnapshot } from './brief.js';
 import { STATE_BADGE_TONE, getAgentsPetMoodSignal } from './agents_pet.js';
 import { type AnyUiState, acquireSwarmBus } from './bus.js';
@@ -343,6 +343,10 @@ import {
   dsNumOf,
   dsStrArr,
   dsStrOf,
+  resolveSwarmDirectStore,
+  v1Post,
+  v1QueryNodes,
+  v1ReadNode,
 } from './swarm_direct.js';
 export {
   type StoreRawEdge,
@@ -392,6 +396,7 @@ import {
   allowBriefTask,
   appendBriefContributors,
   isNoticeDismissed,
+  isStandingLeadActor,
   isUserChatTask,
   projectBriefActiveTask,
   readBriefPlugins,
@@ -1235,4 +1240,166 @@ export async function planAgentDelete(
     ops: [{ DeleteNode: { id: rd.node.id } }],
     pre: [{ NodeVersion: { id: rd.node.id, expected: rd.node.version } }],
   };
+}
+
+const TOOL_ACCESS_DECISIONS = new Set(['allow_once', 'allow_session', 'deny']);
+const TERMINAL_INBOX_STATUSES = new Set([
+  'responded', 'approved', 'denied', 'resolved', 'cancelled', 'canceled', 'expired', 'dropped', 'consumed',
+]);
+
+/** Direct-Store CAS handler for standalone `tool_access_request` / `agent_permission` inbox responds. */
+export async function commitToolAccessRespond(
+  io: SwarmVerbIo,
+  node: StoreRawNode,
+  body: Readonly<Record<string, unknown>>,
+): Promise<Response> {
+  const nb = node.body, id = node.id;
+  const fail = (st: number, code: string, error: string, extra?: Record<string, unknown>): Response =>
+    auxJson(st, { ok: false, code, error, ...extra });
+  if (nb['body_truncated'] === true) return fail(409, 'E_BODY_TRUNCATED', `Inbox body '${id}' was truncated`);
+  const { hasQuorumOrCommandPolicy } = await import('./thread_prompts.js');
+  if (hasQuorumOrCommandPolicy(nb) || isCosDraftLinkedDecision(node)) {
+    return fail(400, 'E_VALIDATION', `Approval '${id}' requires a quorum/command policy handler`);
+  }
+  const decision = dsStrOf(body['decision']).trim().toLowerCase();
+  const rawCh = Array.isArray(nb['choices']) ? nb['choices'] : (Array.isArray(nb['options']) ? nb['options'] : []);
+  const choices = rawCh
+    .map((e) => (typeof e === 'string' ? e.trim() : (dsIsRec(e) ? dsStrOf(e['id']).trim() : '')).toLowerCase())
+    .filter(Boolean);
+  if (!TOOL_ACCESS_DECISIONS.has(decision) || (choices.length > 0 && !choices.includes(decision))) {
+    return fail(400, 'E_VALIDATION', `Unsupported approval decision '${decision}'`);
+  }
+  const opId = dsStrOf(body['client_op_id']).trim() || io.clientOpId;
+  const tagSt = node.tags.find((t) => t.toLowerCase().startsWith('status:'))?.slice(7).trim().toLowerCase() ?? '';
+  const curStatus = dsStrOf(nb['status']).trim().toLowerCase() || tagSt || 'pending';
+  const termTag = node.tags
+    .map((t) => t.toLowerCase())
+    .find((l) => l.startsWith('status:') && TERMINAL_INBOX_STATUSES.has(l.slice(7).trim()))
+    ?.slice(7).trim() ?? '';
+  if (termTag || (curStatus !== 'pending' && curStatus !== 'open')) {
+    const effStatus = termTag || curStatus;
+    if (opId && dsStrOf(nb['resolution_client_op_id']).trim() === opId && dsStrOf(nb['decision']).trim().toLowerCase() === decision) {
+      return auxJson(200, { ok: true, id, status: effStatus, decision, version: node.version, deduped: true });
+    }
+    return fail(409, 'E_CONFLICT', `Approval '${id}' is already ${effStatus}`, { status: effStatus });
+  }
+  const expVer = body['expected_version'];
+  if (typeof expVer === 'number' && Number.isFinite(expVer) && expVer !== node.version) {
+    return fail(409, 'E_CONFLICT', `Version conflict on '${id}'`);
+  }
+  const { resp, data } = await io.commit({
+    preconditions: node.version > 0 ? [{ NodeVersion: { id, expected: node.version } }] : [],
+    ops: [
+      { PatchNode: { id, patch: { status: 'resolved', decision, ...(opId ? { resolution_client_op_id: opId } : {}) } } },
+      { RemoveTags: { id, tags: ['status:pending'] } },
+      { AddTags: { id, tags: ['status:resolved'] } },
+    ],
+    client_op_id: opId,
+  }, io.signal);
+  if (!resp.ok) return auxJson(resp.status, data);
+  return auxJson(200, { ok: true, id, status: 'resolved', decision, version: node.version + 1, head_seq: dsNumOf(data['head_seq'], 0) });
+}
+
+/**
+ * Dispatches Direct-Store `session.turn_cancel` (`assignee: 'agent:lead'`) and awaits its
+ * persisted outcome when a matching `agent_session` ID is known or discoverable; returns `null`
+ * when the caller should fall back.
+ */
+export async function tryDirectSessionTurnCancel(opts: {
+  readonly client: Pick<ImpClient, 'fetch'>;
+  readonly fetchFn?: typeof fetch | undefined;
+  readonly storeId: string;
+  readonly clientOpId: string;
+  readonly handle: string;
+  readonly sessionId: string | null;
+  readonly turnId: string | null;
+  readonly rootId: string;
+  readonly channel?: string | undefined;
+  readonly signal: AbortSignal;
+  readonly timeoutMs?: number | undefined;
+}): Promise<{ readonly ok: true; readonly mode: 'turn_cancel' } | { readonly ok: false; readonly error: string } | null> {
+  const { client, fetchFn, storeId, signal } = opts;
+  const baseDs = await resolveSwarmDirectStore(client, undefined, fetchFn);
+  if (!baseDs) return null;
+  const ds = storeId && storeId !== 'default' && baseDs.storeId !== storeId ? { ...baseDs, storeId } : baseDs;
+  let sessionId = opts.sessionId;
+  if (!sessionId) {
+    const bare = (v: string): string => v.trim().replace(/^@+/, '').replace(/^agent:/i, '').toLowerCase();
+    const qr = await v1QueryNodes(client, ds, ['agent_session'], signal, 50, fetchFn);
+    if (qr.resp.ok) {
+      const h = bare(opts.handle);
+      const isExact = (n: StoreRawNode): boolean =>
+        bare(dsStrOf(n.body['principal'])) === h || bare(dsStrOf(n.body['agent_id'])) === h;
+      const cands = qr.nodes.filter((n) => {
+        const st = dsStrOf(n.body['status']).trim().toLowerCase();
+        if (st !== 'running' && st !== 'waiting_interaction') return false;
+        const nt = dsStrOf(n.body['thread_id']).trim();
+        if (nt && opts.rootId && nt !== opts.rootId) return false;
+        return isExact(n) || (h === 'lead' && isStandingLeadActor(bare(dsStrOf(n.body['agent_id']))));
+      });
+      cands.sort((a, b) => {
+        const at = dsStrOf(a.body['thread_id']).trim() === opts.rootId ? 1 : 0;
+        const bt = dsStrOf(b.body['thread_id']).trim() === opts.rootId ? 1 : 0;
+        return bt - at || (isExact(b) ? 1 : 0) - (isExact(a) ? 1 : 0) || b.updated_at - a.updated_at;
+      });
+      const hit = cands[0];
+      if (hit) sessionId = dsStrOf(hit.body['session_id']).trim() || hit.id;
+    }
+  }
+  if (!sessionId) return null;
+  const transport: SyncTransport = {
+    connect() {},
+    read() { return Promise.reject(new Error('Unsupported read')); },
+    async commit(req, s): Promise<TransportCommitResult> {
+      const last = await v1Post(client, ds, 'commit', {
+        preconditions: req.preconditions,
+        ops: req.ops,
+        client_op_id: req.clientOpId,
+      }, s, fetchFn);
+      if (last.resp.ok) {
+        return { ok: true, headSeq: dsNumOf(last.data['head_seq'], 0), ...(last.data['deduped'] === true ? { deduplicated: true } : {}) };
+      }
+      return { ok: false, kind: 'backend', message: dsStrOf(last.data['error']).trim() || `HTTP ${last.resp.status}`, sent: true };
+    },
+  };
+  const params: Record<string, unknown> = {
+    session_id: sessionId,
+    reason: 'user_requested',
+    ...(opts.turnId ? { turn_id: opts.turnId } : {}),
+    ...(opts.rootId ? { thread_id: opts.rootId } : {}),
+    ...(opts.channel ? { channel: opts.channel } : {}),
+  };
+  const { dispatchCommand, awaitCommandResult } = await import('@imp/core/commands.js');
+  const sid = ds.storeId || 'default';
+  const out = await dispatchCommand(transport, {
+    storeId: sid,
+    op: 'session.turn_cancel',
+    door: 'two_way',
+    params: params as JsonObject,
+    clientOpId: opts.clientOpId,
+    assignee: HOST_CMD_ASSIGNEE,
+    preconditions: [],
+  }, signal);
+  if (!out.commit.ok) return { ok: false, error: out.commit.message || 'Could not cancel turn.' };
+  try {
+    const outcome = await awaitCommandResult({
+      async read(_s, q, rs) {
+        const rd = await v1ReadNode(client, ds, q.id, rs, fetchFn);
+        const n = rd.node;
+        const rec: NodeRecord | null = n ? {
+          id: n.id, tags: n.tags, owner: n.owner, body: n.body as JsonObject,
+          version: n.version, updated_at: n.updated_at, deleted: false,
+        } : null;
+        return { kind: 'node', node: rec, asOfSeq: dsNumOf(rd.data['head_seq'], 0) };
+      },
+    }, sid, out.commandId, signal, { timeoutMs: opts.timeoutMs ?? 10_000, sinceSeq: out.commit.headSeq });
+    if (outcome.status === 'succeeded') return { ok: true, mode: 'turn_cancel' };
+    const errObj = dsIsRec(outcome.error) ? outcome.error : {};
+    return { ok: false, error: dsStrOf(errObj['message'], dsStrOf(errObj['error'], `Could not cancel turn (${outcome.status}).`)) };
+  } catch (err: unknown) {
+    if (signal.aborted) throw err;
+    const isTimeout = err instanceof Error && (err as { code?: unknown }).code === 'E_COMMAND_TIMEOUT';
+    const msg = isTimeout ? '' : (err instanceof Error ? err.message : String(err));
+    return { ok: false, error: msg || 'Timed out waiting for turn cancellation.' };
+  }
 }

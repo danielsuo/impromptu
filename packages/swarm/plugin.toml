@@ -1194,6 +1194,7 @@ assets = [
     "ui/dist/feed_read.js",
     "ui/dist/feed.css",
     "ui/dist/draft_return.js",
+    "ui/dist/thread_prompts.js",
     "ui/dist/thread.js",
     "ui/dist/thread.css",
     "ui/dist/agents_pet.js",

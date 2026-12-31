@@ -1,0 +1,669 @@
+// Behavioral unit tests for inline Chat Thread permission prompts, live countdown/elapsed
+// timers, 90s turn-stall banner + Cancel/Retry RPCs, Direct-Store CAS, and CSS hygiene.
+
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { dirname, extname, join, resolve } from 'node:path';
+import { describe, it } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const SWARM_UI_ROOT = resolve(HERE, '..');
+const REPO_ROOT = resolve(SWARM_UI_ROOT, '../../..');
+const UI_ROOT = resolve(REPO_ROOT, 'clients', 'web');
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === '@imp/theme' || specifier === '@imp/theme/index.js') {
+      return nextResolve(pathToFileURL(resolve(UI_ROOT, 'theme/index.ts')).href, context);
+    }
+    if (specifier.startsWith('@imp/theme/')) {
+      const sub = specifier.slice('@imp/theme/'.length).replace(/\.js$/, '');
+      return nextResolve(pathToFileURL(resolve(UI_ROOT, 'theme', `${sub}.ts`)).href, context);
+    }
+    if (specifier.startsWith('@imp/core/')) {
+      const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
+      return nextResolve(pathToFileURL(resolve(UI_ROOT, 'core', `${sub}.ts`)).href, context);
+    }
+    if (specifier.startsWith('@imp/components/')) {
+      const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
+      return nextResolve(pathToFileURL(resolve(UI_ROOT, 'components', `${sub}.ts`)).href, context);
+    }
+    if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
+      const baseDir = dirname(fileURLToPath(context.parentURL));
+      if (specifier.endsWith('.js')) {
+        const ts = resolve(baseDir, specifier.replace(/\.js$/, '.ts'));
+        if (existsSync(ts)) return nextResolve(pathToFileURL(ts).href, context);
+      } else if (!extname(specifier)) {
+        const ts = resolve(baseDir, `${specifier}.ts`);
+        if (existsSync(ts)) return nextResolve(pathToFileURL(ts).href, context);
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+if (typeof globalThis.HTMLElement === 'undefined') {
+  Object.assign(globalThis, { HTMLElement: class {} });
+}
+
+import type { ImpClient } from '../../../../clients/web/core/host/client.ts';
+import type { JsonObject, NodeRecord } from '../../../../clients/web/core/state.ts';
+import type { ThreadActivitySnapshot } from '../thread_prompts.ts';
+
+const tp = await import('../thread_prompts.ts');
+const directMod = await import('../swarm_direct.ts');
+
+const NOW = 1_798_680_000_000;
+
+function mkNode(
+  id: string,
+  tags: readonly string[],
+  body: Record<string, unknown>,
+  opts: { owner?: string; version?: number; updated_at?: number; deleted?: boolean } = {},
+): NodeRecord {
+  return {
+    id,
+    owner: opts.owner ?? 'agent:agents',
+    tags: [...tags],
+    body: body as JsonObject,
+    version: opts.version ?? 1,
+    updated_at: opts.updated_at ?? NOW - 5_000,
+    ...(opts.deleted ? { deleted: true } : {}),
+  } as NodeRecord;
+}
+
+function mkAcpPerm(
+  id: string,
+  overrides: Record<string, unknown> = {},
+  opts: {
+    withSessionOpt?: 'always_allow' | 'allow_session' | false;
+    tags?: readonly string[];
+    owner?: string;
+    version?: number;
+    command?: unknown;
+  } = {},
+): NodeRecord {
+  const options: Array<Record<string, unknown>> = [
+    { id: 'allow_once', label: 'Allow once', summary: 'Approve this single call.', door: 'one_way' },
+  ];
+  if (opts.withSessionOpt) {
+    options.push({
+      id: opts.withSessionOpt,
+      label: opts.withSessionOpt === 'always_allow' ? 'Always allow' : 'Allow session',
+      summary: 'Approve for the rest of this session.',
+      door: 'two_way',
+    });
+  }
+  options.push({ id: 'deny', label: 'Deny', summary: 'Reject this tool call.', door: 'two_way' });
+  return mkNode(
+    id,
+    opts.tags ?? ['inbox', 'decision:v1', 'inbox_kind:decision_request', 'status:pending', 'attention:decision'],
+    {
+      inbox_kind: 'decision_request',
+      blocked_kind: 'tool_access_request',
+      status: 'pending',
+      decision_status: 'open',
+      title: 'Run shell command',
+      prompt: 'Run shell command',
+      context: "Agent 'lead' (acp) requested permission to run 'run_shell_command'.",
+      principal: 'agent:agents',
+      requested_by: 'agent:agents',
+      agent_id: 'lead',
+      runtime_id: 'acp',
+      origin: 'agent:acp',
+      session_id: 'sess-lead-1',
+      turn_id: 'turn-1',
+      created_at_ms: NOW - 5_000,
+      timeout_ms: 60_000,
+      payload: {
+        kind: 'permission',
+        tool_name: 'run_shell_command',
+        door: opts.withSessionOpt ? 'two_way' : 'one_way',
+        input_preview: opts.command !== undefined ? opts.command : { command: 'which imp gcloud' },
+      },
+      decision_packet: {
+        headline: 'Run shell command',
+        context: "Agent 'lead' (acp) requested permission to run 'run_shell_command'.",
+        options,
+      },
+      ...overrides,
+    },
+    { owner: opts.owner ?? 'agent:agents', version: opts.version ?? 2, updated_at: NOW - 5_000 },
+  );
+}
+
+function mkLeadActor(meta: Record<string, unknown>, id = 'agent:lead'): NodeRecord {
+  return mkNode(id, ['actor', 'agent', 'standing'], {
+    principal: id,
+    handle: id.replace(/^agent:/, ''),
+    status: 'running',
+    meta,
+  }, { owner: id });
+}
+
+function mkActivity(rootId: string, overrides: Partial<ThreadActivitySnapshot> = {}): ThreadActivitySnapshot {
+  return {
+    rootId,
+    activity: { phase: 'thinking', agents: ['lead'] },
+    turns: [{
+      actorId: 'agent:lead',
+      handle: 'lead',
+      phase: 'thinking',
+      isReviewer: false,
+      startedMs: NOW - 10_000,
+      turnStartedMs: NOW - 10_000,
+      activeTool: null,
+      taskId: null,
+      exclusiveThread: true,
+    }],
+    waiting: undefined,
+    waitingByMessage: new Map(),
+    optimistic: [],
+    ...overrides,
+  };
+}
+
+describe('thread_prompts: inline permission matching, timers, RPCs, and 90s stall banner', () => {
+  it('matches thread-linked prompts and standing @lead fallback while excluding Flywheel, CoS, other-task, other-thread, and non-lead noise', () => {
+    const messagesById = new Map([
+      ['th-1', { id: 'th-1', rootId: 'th-1', replyTo: null }],
+      ['rep-1', { id: 'rep-1', rootId: 'th-1', replyTo: 'th-1' }],
+      ['th-2', { id: 'th-2', rootId: 'th-2', replyTo: null }],
+    ]);
+    const tasks = [
+      mkNode('task-fw', ['task', 'flywheel'], { title: 'FW', source: 'flywheel', thread_id: 'th-1' }),
+      mkNode('task-other-th', ['task'], { title: 'Other', origin_thread_id: 'th-2' }),
+      mkNode('task-here', ['task'], { title: 'Here', origin_thread_id: 'th-1' }),
+    ];
+    const nodes: NodeRecord[] = [
+      // Included: explicit thread_id (even from non-lead worker, with task in same thread).
+      mkAcpPerm('p-thread', { thread_id: 'th-1', agent_id: 'worker1', task_id: 'task-here', created_at_ms: NOW - 9_000 }),
+      // Included: metadata.thread_id and origin_message_id inside th-1.
+      mkAcpPerm('p-meta-th', { agent_id: 'worker2', metadata: { thread_id: 'th-1', agent_id: 'worker2' }, created_at_ms: NOW - 8_000 }),
+      mkAcpPerm('p-origin-msg', { origin_message_id: 'rep-1', created_at_ms: NOW - 7_000 }),
+      // Included: unbound standing lead & lead-<provider> while lead is active in th-1.
+      mkAcpPerm('p-lead-unbound', { created_at_ms: NOW - 6_000 }, { withSessionOpt: 'always_allow' }),
+      mkAcpPerm('p-lead-provider', { agent_id: 'lead-acp', session_id: 'sess-lead-1', created_at_ms: NOW - 5_000 }),
+      // Included: standalone AoD tool_access_request for standing lead.
+      mkNode('p-aod', ['inbox', 'status:pending', 'inbox_kind:tool_access_request'], {
+        inbox_kind: 'tool_access_request',
+        status: 'pending',
+        principal: 'agent:lead',
+        tool: 'shell',
+        command: 'gcloud config list',
+        choices: ['allow_once', 'allow_session', 'amend', 'deny'],
+        created_at_ms: NOW - 4_000,
+      }, { owner: 'agent:lead', version: 3 }),
+      // Included: thread-linked plain decision_request with options.
+      mkNode('p-plain-th', ['inbox', 'decision:v1', 'inbox_kind:decision_request', 'status:pending'], {
+        inbox_kind: 'decision_request',
+        status: 'pending',
+        decision_status: 'open',
+        thread_id: 'th-1',
+        agent_id: 'lead',
+        origin: 'agent:acp',
+        created_at_ms: NOW - 3_000,
+        decision_packet: {
+          headline: 'Pick a region',
+          context: 'Where should the server live?',
+          options: [{ id: 'us-west1', label: 'us-west1', door: 'two_way' }, { id: 'us-central1', label: 'us-central1', door: 'two_way' }],
+        },
+      }),
+      // Excluded: unbound plain decision_request.
+      mkNode('x-plain-unbound', ['inbox', 'decision:v1', 'inbox_kind:decision_request', 'status:pending'], {
+        inbox_kind: 'decision_request', status: 'pending', decision_status: 'open', agent_id: 'lead',
+        decision_packet: { headline: 'Unbound', context: 'c', options: [{ id: 'a', label: 'A', door: 'two_way' }] },
+      }),
+      // Excluded: other thread, other task (unbound), task pointing to other thread, Flywheel task.
+      mkAcpPerm('x-other-th', { thread_id: 'th-2' }),
+      mkAcpPerm('x-other-msg', { origin_message_id: 'th-2' }),
+      mkAcpPerm('x-unbound-task', { task_id: 'task-999' }),
+      mkAcpPerm('x-task-other-th', { thread_id: 'th-1', task_id: 'task-other-th' }),
+      mkAcpPerm('x-task-fw', { thread_id: 'th-1', task_id: 'task-fw' }),
+      // Excluded: Flywheel, CoS, system, synthetic, automated, external, imp:: channel.
+      mkAcpPerm('x-fw-actor', { agent_id: 'lead-flywheel' }),
+      mkAcpPerm('x-fw-src', { thread_id: 'th-1', source: 'flywheel' }),
+      mkAcpPerm('x-fw-binding', { thread_id: 'th-1', binding_id: 'flywheel_binding:1' }),
+      mkAcpPerm('inbox_decision_fw_1', { thread_id: 'th-1' }),
+      mkAcpPerm('x-cos-actor', { agent_id: 'lead-cos' }),
+      mkAcpPerm('x-cos-draft', { thread_id: 'th-1', draft_id: 'cos:draft:1' }),
+      mkAcpPerm('x-cos-loop', { thread_id: 'th-1', loop_run_id: 'loop-1' }),
+      mkAcpPerm('x-system', { thread_id: 'th-1', agent_id: 'system' }),
+      mkAcpPerm('x-synth', { thread_id: 'th-1', synthetic: true }),
+      mkAcpPerm('x-auto', { thread_id: 'th-1', automated: true }),
+      mkAcpPerm('x-ext', { thread_id: 'th-1', external: true }),
+      mkAcpPerm('x-imp-ch', { channel: 'imp::ops' }),
+      // Excluded: unbound non-lead worker (even with matching channel) & human:lead & other channel.
+      mkAcpPerm('x-worker-unbound', { agent_id: 'worker7', channel: 'main' }),
+      mkAcpPerm('x-human-lead', { agent_id: 'human:lead' }),
+      mkAcpPerm('x-other-ch', { channel: 'random' }),
+      // Excluded: quorum/command policy, resolved/answered/terminal-tag, truncated, deleted, resolvedVersions.
+      mkAcpPerm('x-quorum', { thread_id: 'th-1', required_approvals: 2 }),
+      mkAcpPerm('x-cmd-id', { thread_id: 'th-1', command_id: 'cmd:1' }),
+      mkAcpPerm('x-answered', { thread_id: 'th-1', decision_status: 'answered' }),
+      mkAcpPerm('x-term-tag', { thread_id: 'th-1' }, { tags: ['inbox', 'status:pending', 'status:resolved'] }),
+      mkAcpPerm('x-trunc', { thread_id: 'th-1', body_truncated: true }),
+      mkAcpPerm('x-already-res', { thread_id: 'th-1' }, { version: 2 }),
+      mkNode('x-deleted', ['inbox', 'status:pending'], { inbox_kind: 'tool_access_request', thread_id: 'th-1' }, { deleted: true }),
+    ];
+
+    const matched = tp.matchThreadPermissionPrompts({
+      nodes,
+      rootId: 'th-1',
+      threadChannel: 'main',
+      messagesById,
+      tasks,
+      actors: [mkLeadActor({ active_turn: true, active_thread: 'th-1', session_id: 'sess-lead-1' })],
+      activity: mkActivity('th-1'),
+      resolvedVersions: new Map([['x-already-res', 2]]),
+    });
+    assert.deepEqual(
+      matched.map((m) => m.id),
+      ['p-thread', 'p-meta-th', 'p-origin-msg', 'p-lead-unbound', 'p-lead-provider', 'p-aod', 'p-plain-th'],
+    );
+
+    // When @lead is idle (not active/waiting in th-1), unbound standing prompts disappear while thread-linked stay.
+    const idleMatched = tp.matchThreadPermissionPrompts({
+      nodes,
+      rootId: 'th-1',
+      threadChannel: 'main',
+      messagesById,
+      tasks,
+      actors: [mkLeadActor({ active_turn: false, active_thread: 'th-1', session_id: 'sess-lead-1' })],
+      activity: null,
+      resolvedVersions: new Map([['x-already-res', 2]]),
+    });
+    assert.deepEqual(idleMatched.map((m) => m.id), ['p-thread', 'p-meta-th', 'p-origin-msg', 'p-plain-th']);
+
+    // When @lead is active on a DIFFERENT thread, unbound standing prompt with that session is excluded.
+    const otherThMatched = tp.matchThreadPermissionPrompts({
+      nodes: [mkAcpPerm('p-lead-unbound')],
+      rootId: 'th-1',
+      threadChannel: 'main',
+      actors: [mkLeadActor({ active_turn: true, active_thread: 'th-2', session_id: 'sess-lead-1' })],
+      activity: mkActivity('th-1', { activity: undefined, turns: [], waiting: { agent: 'lead', ahead: 1, offline: false, sinceMs: NOW - 1000 } }),
+    });
+    assert.deepEqual(otherThMatched, []);
+
+    // When @lead is only waiting (queued wake) in th-1 and not active elsewhere, unbound prompt matches.
+    const waitingMatched = tp.matchThreadPermissionPrompts({
+      nodes: [mkAcpPerm('p-lead-unbound')],
+      rootId: 'th-1',
+      threadChannel: 'main',
+      activity: mkActivity('th-1', { activity: undefined, turns: [], waiting: { agent: 'lead', ahead: 0, offline: false, sinceMs: NOW - 1000 } }),
+    });
+    assert.deepEqual(waitingMatched.map((m) => m.id), ['p-lead-unbound']);
+
+    // Even if activity projection expired (heartbeat > 120s), actor meta active_turn on th-1 still matches.
+    const metaMatched = tp.matchThreadPermissionPrompts({
+      nodes: [mkAcpPerm('p-lead-unbound')],
+      rootId: 'th-1',
+      actors: [mkLeadActor({ active_turn: true, active_thread: 'th-1', session_id: 'sess-lead-1' })],
+      activity: null,
+    });
+    assert.deepEqual(metaMatched.map((m) => m.id), ['p-lead-unbound']);
+  });
+
+  it('preserves option ID fidelity (always_allow vs allow_session vs omitted) and extracts/escapes commands safely', () => {
+    const [oneWay, acpSess, aodNoSess, argvCmd, spoofy] = tp.matchThreadPermissionPrompts({
+      rootId: 'th-1',
+      nodes: [
+        mkAcpPerm('p1', { thread_id: 'th-1', created_at_ms: NOW - 5000 }, { withSessionOpt: false }),
+        mkAcpPerm('p2', { thread_id: 'th-1', created_at_ms: NOW - 4000 }, { withSessionOpt: 'always_allow' }),
+        mkNode('p3', ['inbox', 'status:pending', 'inbox_kind:tool_access_request'], {
+          inbox_kind: 'tool_access_request', status: 'pending', thread_id: 'th-1', principal: 'agent:lead',
+          command: 'ls -la', choices: ['allow_once', 'deny'], created_at_ms: NOW - 3000,
+        }, { owner: 'agent:lead', version: 4 }),
+        mkAcpPerm('p4', { thread_id: 'th-1', created_at_ms: NOW - 2000 }, { command: { command: ['bash', '-c', 'which imp gcloud'] } }),
+        mkAcpPerm('p5', { thread_id: 'th-1', created_at_ms: NOW - 1000 }, { command: { CommandLine: 'echo <img src=x>\u202eok' } }),
+      ],
+    });
+    assert.deepEqual(oneWay!.actions.map((a) => [a.label, a.optionId]), [['Allow once', 'allow_once'], ['Deny', 'deny']]);
+    assert.equal(oneWay!.heading, 'lead wants to run:');
+    assert.equal(oneWay!.command, 'which imp gcloud');
+    assert.deepEqual(acpSess!.actions.map((a) => [a.label, a.optionId]), [
+      ['Allow once', 'allow_once'],
+      ['Allow session', 'always_allow'],
+      ['Deny', 'deny'],
+    ]);
+    assert.deepEqual(acpSess!.actions[1]!.body, { action: 'decide', option_id: 'always_allow', expected_version: 2 });
+    assert.deepEqual(aodNoSess!.actions.map((a) => [a.label, a.optionId]), [['Allow once', 'allow_once'], ['Deny', 'deny']]);
+    assert.deepEqual(aodNoSess!.actions[0]!.body, { decision: 'allow_once', expected_version: 4 });
+    assert.equal(argvCmd!.command, 'bash -c which imp gcloud');
+    assert.equal(spoofy!.command.includes('\u202e'), false, 'bidi override must be escaped by escapeApprovalText');
+    assert.ok(spoofy!.command.includes('<img src=x>'), 'literal markup stays plain text for textContent rendering');
+  });
+
+  it('parses deadline_ms, expires_at (s/ms/ISO), timeout_at, and created_at_ms+timeout_ms with countdown/elapsed formatting', () => {
+    const cases = tp.matchThreadPermissionPrompts({
+      rootId: 'th-1',
+      nodes: [
+        mkAcpPerm('d1', { thread_id: 'th-1', created_at_ms: NOW - 6000, deadline_ms: NOW + 45_000 }),
+        mkAcpPerm('d2', { thread_id: 'th-1', created_at_ms: NOW - 5000, expires_at: Math.floor((NOW + 12_000) / 1000) }),
+        mkAcpPerm('d3', { thread_id: 'th-1', created_at_ms: NOW - 4000, timeout_at: new Date(NOW + 90_000).toISOString() }),
+        mkAcpPerm('d4', { thread_id: 'th-1', created_at_ms: NOW - 3000, timeout_ms: 60_000 }),
+        mkAcpPerm('d5', { thread_id: 'th-1', created_at_ms: NOW - 2000, expires_at: NOW - 100 }),
+        mkAcpPerm('d6', { thread_id: 'th-1', created_at_ms: NOW - 1000, timeout_ms: null }),
+      ],
+    });
+    assert.deepEqual(tp.formatPromptTimer(cases[0]!, NOW), { text: '45s left', mode: 'countdown', tone: 'warn' });
+    assert.deepEqual(tp.formatPromptTimer(cases[1]!, NOW), { text: '12s left', mode: 'countdown', tone: 'danger' });
+    assert.deepEqual(tp.formatPromptTimer(cases[2]!, NOW), { text: '1m 30s left', mode: 'countdown', tone: 'warn' });
+    assert.deepEqual(tp.formatPromptTimer(cases[3]!, NOW), { text: '57s left', mode: 'countdown', tone: 'warn' });
+    assert.deepEqual(tp.formatPromptTimer(cases[4]!, NOW), { text: 'Expiring…', mode: 'expired', tone: 'danger' });
+    assert.deepEqual(tp.formatPromptTimer(cases[5]!, NOW + 74_000), { text: 'Waiting 1m 15s', mode: 'elapsed', tone: 'warn' });
+    assert.deepEqual(tp.formatPromptTimer({ deadlineMs: null, createdMs: null }, NOW), { text: 'Waiting for you', mode: 'waiting', tone: 'warn' });
+  });
+
+  it('dispatches exact POST /api/inbox/{id}/respond RPCs in HTTP and Direct-Store modes (decision:v1 + standalone tool_access_request)', async () => {
+    const [acp] = tp.matchThreadPermissionPrompts({
+      rootId: 'th-1',
+      nodes: [mkAcpPerm('inb-acp-1', { thread_id: 'th-1' }, { withSessionOpt: 'always_allow', version: 5 })],
+    });
+    const httpCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const res = await tp.respondThreadPrompt({
+      prompt: acp!,
+      action: acp!.actions[1]!,
+      storeId: 'team-a',
+      nowMs: NOW,
+      fetchFn: (async (url: string, init?: RequestInit) => {
+        httpCalls.push({ url, body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown> });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+    });
+    assert.deepEqual(res, { ok: true, status: 200 });
+    assert.equal(httpCalls[0]!.url, '/api/inbox/inb-acp-1/respond?store_id=team-a');
+    assert.equal(httpCalls[0]!.body['action'], 'decide');
+    assert.equal(httpCalls[0]!.body['option_id'], 'always_allow');
+    assert.equal(httpCalls[0]!.body['expected_version'], 5);
+    assert.ok(typeof httpCalls[0]!.body['client_op_id'] === 'string' && httpCalls[0]!.body['client_op_id'].length > 0);
+
+    // Direct-Store end-to-end for canonical decision:v1 and standalone tool_access_request (incl. CAS & quorum rejection).
+    const store = new Map<string, Record<string, unknown>>([
+      ['inb-acp-1', { ...mkAcpPerm('inb-acp-1', { thread_id: 'th-1' }, { withSessionOpt: 'always_allow', version: 5 }) }],
+      ['inb-aod-1', {
+        id: 'inb-aod-1', owner: 'agent:lead', version: 2, updated_at: NOW,
+        tags: ['inbox', 'status:pending', 'inbox_kind:tool_access_request'],
+        body: { inbox_kind: 'tool_access_request', status: 'pending', choices: ['allow_once', 'deny'], command: 'ls' },
+      }],
+      ['inb-aod-q', {
+        id: 'inb-aod-q', owner: 'agent:lead', version: 1, updated_at: NOW,
+        tags: ['inbox', 'status:pending', 'inbox_kind:tool_access_request'],
+        body: { inbox_kind: 'tool_access_request', status: 'pending', required_approvals: 2, command: 'rm -rf /' },
+      }],
+    ]);
+    const commits: Array<Record<string, unknown>> = [];
+    const dsClient = {
+      baseUrl: 'https://store.example/stores/default',
+      directStore: { mode: 'direct', storeId: 'default', storeBaseUrl: 'https://store.example/stores/default', principal: 'human:alice' },
+      fetch: async (url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        if (url.endsWith('/api/v1/read')) {
+          const read = (body['read'] ?? body) as Record<string, unknown>;
+          const nid = (read['Node'] as Record<string, unknown> | undefined)?.['id'] as string | undefined;
+          const hit = nid ? store.get(nid) ?? null : null;
+          return new Response(JSON.stringify({ result: { Node: hit } }), { status: 200 });
+        }
+        if (url.endsWith('/api/v1/commit')) {
+          commits.push(body);
+          return new Response(JSON.stringify({ ok: true, head_seq: 42 + commits.length }), { status: 200 });
+        }
+        return new Response('{}', { status: 404 });
+      },
+    } as unknown as ImpClient;
+
+    const dsAcp = await tp.respondThreadPrompt({ prompt: acp!, action: acp!.actions[0]!, client: dsClient, nowMs: NOW });
+    assert.deepEqual(dsAcp, { ok: true, status: 200 });
+    const putBody = ((commits[0]!['ops'] as Array<Record<string, unknown>>)[0]!['PutNode'] as Record<string, unknown>)['body'] as Record<string, unknown>;
+    assert.equal(putBody['decision_status'], 'answered');
+    assert.equal(putBody['chosen_option_id'], 'allow_once');
+    assert.equal(putBody['status'], 'responded');
+
+    // Unoffered allow_session, quorum, and stale version fail closed on standalone tool_access_request.
+    const badChoice = await directMod.swarmDirectFetch(dsClient, '/api/inbox/inb-aod-1/respond', {
+      method: 'POST', body: JSON.stringify({ decision: 'allow_session' }),
+    });
+    assert.equal(badChoice?.status, 400);
+    const badQuorum = await directMod.swarmDirectFetch(dsClient, '/api/inbox/inb-aod-q/respond', {
+      method: 'POST', body: JSON.stringify({ decision: 'allow_once' }),
+    });
+    assert.equal(badQuorum?.status, 400);
+    const badVer = await directMod.swarmDirectFetch(dsClient, '/api/inbox/inb-aod-1/respond', {
+      method: 'POST', body: JSON.stringify({ decision: 'allow_once', expected_version: 1 }),
+    });
+    assert.equal(badVer?.status, 409);
+
+    const okAod = await directMod.swarmDirectFetch(dsClient, '/api/inbox/inb-aod-1/respond', {
+      method: 'POST', body: JSON.stringify({ decision: 'deny', expected_version: 2, client_op_id: 'op-aod-1' }),
+    });
+    assert.equal(okAod?.status, 200);
+    assert.deepEqual(commits[1]!['preconditions'], [{ NodeVersion: { id: 'inb-aod-1', expected: 2 } }]);
+    const patch = ((commits[1]!['ops'] as Array<Record<string, unknown>>)[0]!['PatchNode'] as Record<string, unknown>)['patch'] as Record<string, unknown>;
+    assert.equal(patch['status'], 'resolved');
+    assert.equal(patch['decision'], 'deny');
+
+    // Stale body.status='pending' with a terminal status:resolved tag reports alreadyTerminal=true (409).
+    store.set('inb-aod-term', {
+      id: 'inb-aod-term',
+      tags: ['inbox', 'inbox_kind:tool_access_request', 'status:pending', 'status:resolved'],
+      owner: 'agent:lead',
+      version: 3,
+      updated_at: NOW,
+      deleted: false,
+      body: { inbox_kind: 'tool_access_request', status: 'pending', choices: ['allow_once', 'deny'] },
+    });
+    const termRes = await tp.respondThreadPrompt({
+      prompt: { id: 'inb-aod-term' },
+      action: { body: { decision: 'allow_once', expected_version: 3 } },
+      client: dsClient,
+      nowMs: NOW,
+    });
+    assert.deepEqual(termRes, {
+      ok: false,
+      status: 409,
+      alreadyTerminal: true,
+      error: "Approval 'inb-aod-term' is already resolved",
+    });
+  });
+
+  it('detects 90s no-progress stall, resets on trace/reply progress, suppresses behind permission card, and honors explicit stall signals', () => {
+    const started = NOW - 90_000;
+    const act = mkActivity('th-1', {
+      turns: [{
+        actorId: 'agent:lead', handle: 'lead', phase: 'thinking', isReviewer: false,
+        startedMs: started, turnStartedMs: started, activeTool: null, taskId: null, exclusiveThread: true,
+      }],
+    });
+    const actor = mkLeadActor({ active_turn: true, active_thread: 'th-1', session_id: 'sess-9', active_turn_id: 't-9' });
+
+    // 89s -> not stalled yet, schedules exact nextCheckMs.
+    const before = tp.resolveThreadTurnStall({ rootId: 'th-1', nowMs: started + 89_000, activity: act, actors: [actor] });
+    assert.equal(before.stall, null);
+    assert.equal(before.nextCheckMs, started + 90_000);
+
+    // 90s -> stalled with exact copy and session_id/turn_id from actor meta.
+    const at90 = tp.resolveThreadTurnStall({ rootId: 'th-1', nowMs: NOW, activity: act, actors: [actor] });
+    assert.ok(at90.stall);
+    assert.equal(at90.stall.sessionId, 'sess-9');
+    assert.equal(at90.stall.turnId, 't-9');
+    assert.equal(tp.formatStallMessage(at90.stall), 'lead has been quiet for 90s — still waiting or stuck');
+
+    // Fresh trace progress resets the 90s clock.
+    const withTrace = tp.resolveThreadTurnStall({
+      rootId: 'th-1', nowMs: NOW, activity: act, actors: [actor],
+      getTraceUpdatedAt: () => ({ updatedAt: NOW - 20_000, done: false }),
+    });
+    assert.equal(withTrace.stall, null);
+    assert.equal(withTrace.nextCheckMs, NOW + 70_000);
+
+    // Pending permission card for the same agent suppresses implicit stall, unless explicit stall event fires.
+    const prompts = tp.matchThreadPermissionPrompts({ rootId: 'th-1', nodes: [mkAcpPerm('p1', { thread_id: 'th-1' })] });
+    const suppressed = tp.resolveThreadTurnStall({ rootId: 'th-1', nowMs: NOW, activity: act, actors: [actor], pendingPrompts: prompts });
+    assert.equal(suppressed.stall, null);
+
+    const parsed = tp.parseTurnStallEvent({ thread_id: 'th-1', agent_id: 'lead', session_id: 'sess-9', quiet_ms: 95_000 }, NOW);
+    assert.ok(parsed && !parsed.clear);
+    const explicit = tp.resolveThreadTurnStall({
+      rootId: 'th-1', nowMs: NOW, activity: act, actors: [actor], pendingPrompts: prompts, stallSignal: parsed.signal,
+    });
+    assert.equal(explicit.stall?.explicit, true);
+
+    // Explicit actor-meta stall flag works even when activity projection is empty (heartbeat lagged).
+    const metaStall = tp.resolveThreadTurnStall({
+      rootId: 'th-1', nowMs: NOW, activity: null,
+      actors: [mkLeadActor({ active_turn: true, active_thread: 'th-1', active_turn_stalled: true, active_turn_started_ms: NOW - 130_000, session_id: 'sess-9' })],
+    });
+    assert.equal(metaStall.stall?.explicit, true);
+    assert.equal(tp.formatStallMessage(metaStall.stall!), 'lead has been quiet for 2m 10s — still waiting or stuck');
+  });
+
+  it('dispatches session.turn_cancel in Direct-Store mode (strict SessionTurnCancelParams) and stop/resume/reply fallback in HTTP mode', async () => {
+    const commits: Array<Record<string, unknown>> = [];
+    let cmdOutcome: 'succeeded' | 'failed' | 'pending' = 'succeeded';
+    const dsClient = {
+      baseUrl: 'https://store.example/stores/default',
+      directStore: { mode: 'direct', storeId: 'default', storeBaseUrl: 'https://store.example/stores/default', principal: 'human:alice' },
+      fetch: async (url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        if (url.endsWith('/api/v1/query')) {
+          return new Response(JSON.stringify({
+            result: {
+              items: [
+                { id: 'sess-other', tags: ['agent_session'], owner: 'agent:lead', version: 1, updated_at: NOW, body: { session_id: 'sess-other', agent_id: 'lead', status: 'running', thread_id: 'th-other' } },
+                { id: 'sess-alias', tags: ['agent_session'], owner: 'agent:lead', version: 1, updated_at: NOW, body: { session_id: 'sess-alias', agent_id: 'lead-ops', principal: 'agent:lead-ops', status: 'running' } },
+                { id: 'sess-stand', tags: ['agent_session'], owner: 'agent:lead', version: 1, updated_at: NOW - 10, body: { session_id: 'sess-stand', agent_id: 'lead-acp', principal: 'agent:lead', status: 'waiting_interaction' } },
+              ],
+              exhausted: true,
+            },
+          }), { status: 200 });
+        }
+        if (url.endsWith('/api/v1/commit')) {
+          commits.push(body);
+          return new Response(JSON.stringify({ ok: true, head_seq: 99 }), { status: 200 });
+        }
+        if (url.endsWith('/api/v1/read')) {
+          const read = body['read'] as Record<string, unknown>;
+          const cid = String((read['Node'] as Record<string, unknown>)['id']);
+          const node = cmdOutcome === 'pending'
+            ? { id: cid, tags: ['agent_command', 'status:pending'], owner: 'human:alice', version: 1, updated_at: NOW, body: { status: 'pending' } }
+            : cmdOutcome === 'failed'
+              ? { id: cid, tags: ['agent_command', 'status:failed'], owner: 'human:alice', version: 2, updated_at: NOW, body: { status: 'failed', error: { code: 'E_HANDLER_FAILED', message: "agent_session 'sess-stand' is not open" } } }
+              : { id: cid, tags: ['agent_command', 'status:succeeded'], owner: 'human:alice', version: 2, updated_at: NOW, body: { status: 'succeeded', result: { ok: true } } };
+          return new Response(JSON.stringify({ head_seq: 100, result: { Node: node } }), { status: 200 });
+        }
+        return new Response('{}', { status: 404 });
+      },
+    } as unknown as ImpClient;
+
+    const cRes = await tp.cancelStalledTurn({
+      stall: { actorId: 'agent:lead', handle: 'lead', sessionId: null, turnId: 'turn-7' },
+      rootId: 'th-1',
+      channel: 'main',
+      client: dsClient,
+      nowMs: NOW,
+    });
+    assert.deepEqual(cRes, { ok: true, mode: 'turn_cancel' });
+    const ops = commits[0]!['ops'] as Array<Record<string, unknown>>;
+    const cmdNode = (ops.find((o) => o['PutNode'])!['PutNode'] as Record<string, unknown>)['body'] as Record<string, unknown>;
+    assert.equal(cmdNode['op'], 'session.turn_cancel');
+    assert.equal(cmdNode['door'], 'two_way');
+    assert.deepEqual(cmdNode['params'], {
+      session_id: 'sess-stand',
+      reason: 'user_requested',
+      turn_id: 'turn-7',
+      thread_id: 'th-1',
+      channel: 'main',
+    });
+    const edge = ops.find((o) => o['PutEdge'])!['PutEdge'] as Record<string, unknown>;
+    assert.equal(edge['dst'], 'agent:lead');
+
+    // Handler failure and bounded timeout surface as errors instead of claiming cancelled.
+    cmdOutcome = 'failed';
+    const failCancel = await tp.cancelStalledTurn({
+      stall: { actorId: 'agent:lead', handle: 'lead', sessionId: 'sess-stand', turnId: 'turn-7' },
+      rootId: 'th-1',
+      channel: 'main',
+      client: dsClient,
+      nowMs: NOW + 1,
+    });
+    assert.deepEqual(failCancel, { ok: false, error: "agent_session 'sess-stand' is not open" });
+
+    cmdOutcome = 'pending';
+    const auxMod = (await import('../dist/swarm_aux.js')) as typeof import('../swarm_aux.ts');
+    const timeoutCancel = await auxMod.tryDirectSessionTurnCancel({
+      client: dsClient,
+      storeId: 'default',
+      clientOpId: 'op-cancel-timeout',
+      handle: 'lead',
+      sessionId: 'sess-stand',
+      turnId: 'turn-7',
+      rootId: 'th-1',
+      channel: 'main',
+      signal: new AbortController().signal,
+      timeoutMs: 30,
+    });
+    assert.deepEqual(timeoutCancel, { ok: false, error: 'Timed out waiting for turn cancellation.' });
+
+    // HTTP fallback: Retry cancels via /stop, calls /resume, then posts /api/reply.
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const rRes = await tp.retryStalledTurn({
+      stall: { actorId: 'agent:lead', handle: 'lead', sessionId: null, turnId: null },
+      rootId: 'th-1',
+      channel: 'main',
+      nowMs: NOW,
+      fetchFn: (async (url: string, init?: RequestInit) => {
+        calls.push({ url, body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown> });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+    });
+    assert.deepEqual(rRes, { ok: true });
+    assert.deepEqual(calls.map((c) => c.url), [
+      '/api/agents/agent%3Alead/stop',
+      '/api/agents/agent%3Alead/resume',
+      '/api/reply',
+    ]);
+    assert.equal(calls[2]!.body['thread_id'], 'th-1');
+    assert.match(String(calls[2]!.body['body']), /^@lead please retry/);
+
+    // If /stop succeeds and /resume fails, Retry reports cancelledMode so a second click skips re-cancelling.
+    const partialRetry = await tp.retryStalledTurn({
+      stall: { actorId: 'agent:lead', handle: 'lead', sessionId: null, turnId: null },
+      rootId: 'th-1',
+      channel: 'main',
+      nowMs: NOW + 2,
+      fetchFn: (async (url: string) => url.endsWith('/resume')
+        ? new Response(JSON.stringify({ error: 'Resume failed' }), { status: 503 })
+        : new Response(JSON.stringify({ ok: true }), { status: 200 })) as typeof fetch,
+    });
+    assert.deepEqual(partialRetry, { ok: false, error: 'Resume failed', cancelledMode: 'stop' });
+  });
+
+  it('keeps THREAD_PROMPTS_CSS strictly logical, token-only, layered, and defines the desktop floating-omnibox floor', () => {
+    const css = tp.THREAD_PROMPTS_CSS;
+    assert.match(css, /^@layer widgets\{/);
+    assert.match(css, /max\(var\(--imp-reserve-bottom,0px\),var\(--imp-space-16\)\)/);
+    assert.match(css, /:not\(\[data-omnibox-docked\] \*\)/);
+    assert.match(css, /padding-block-end:calc\(var\(--_th-gap\) \+ var\(--_th-rb\)\)/);
+    assert.match(css, /scroll-padding-block-end:calc\(var\(--_th-sgap\) \+ var\(--_th-rb\)\)/);
+    assert.doesNotMatch(css, /!important|#[0-9a-fA-F]{3,8}\b|\b100v[hw]\b/);
+    assert.doesNotMatch(css, /\b(?:rgb|rgba|hsl|hsla|oklch|oklab|hwb|lab|lch)\s*\(/i);
+    assert.doesNotMatch(css, /(?:^|[;{\s])(?:left|right|margin-(?:left|right)|padding-(?:left|right)|border-(?:left|right)|inset-(?:left|right))\s*:/m);
+
+    const defined = new Set<string>(['--imp-reserve-bottom']);
+    const walk = (dir: string): void => {
+      for (const ent of readdirSync(dir, { withFileTypes: true })) {
+        const p = join(dir, ent.name);
+        if (ent.isDirectory()) walk(p);
+        else if (ent.name.endsWith('.css')) {
+          for (const m of readFileSync(p, 'utf8').matchAll(/(--imp-[a-z0-9-]+)\s*:/g)) defined.add(m[1]!);
+        }
+      }
+    };
+    walk(join(UI_ROOT, 'theme'));
+    for (const m of css.matchAll(/var\(\s*(--imp-[a-z0-9-]+)/g)) {
+      assert.ok(defined.has(m[1]!), `undefined theme token ${m[1]}`);
+    }
+  });
+});

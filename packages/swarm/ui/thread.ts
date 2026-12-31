@@ -2,7 +2,6 @@
 
 import type { ImpClient } from '@imp/core/host/client.js';
 import { recoverFilterFocus, shouldSuppressAutoFocus } from '@imp/components/omnibox_helpers.js';
-import type { CommandSpec } from '@imp/core/dispatch.js';
 import { attachDrivable } from '@imp/core/drivable.js';
 import { hasOpenOverlay, isEditableElement } from '@imp/core/focus.js';
 import { movePaneElement } from '@imp/core/layout.js';
@@ -152,6 +151,7 @@ import {
 import { bindLiveHistory, isAbortError } from './history_cache.js';
 import { createSwarmReactionsController, seedEmbeddedReactions } from './reactions.js';
 import { createThreadSearch, resolveFeedMessageTarget } from './search_tags.js';
+import { bindThreadPrompts, buildThreadCloseCommand, createRepliesTailEl } from './thread_prompts.js';
 
 import {
   SWARM_THREAD_KIND,
@@ -380,15 +380,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       },
     });
     const offlineOlderEl = createOfflineOlderNote(doc);
-    const repliesTailEl = doc.createElement('div');
-    repliesTailEl.className = 'swarm-history-offline';
-    repliesTailEl.dataset['part'] = 'thread-loading-replies';
-    repliesTailEl.setAttribute('aria-live', 'polite');
-    repliesTailEl.style.fontSize = 'var(--imp-fs-xs)';
-    repliesTailEl.style.color = 'var(--imp-fg-muted)';
-    repliesTailEl.style.padding = 'var(--imp-space-1) var(--imp-space-3)';
-    repliesTailEl.textContent = 'Loading replies…';
-    repliesTailEl.hidden = true;
+    const repliesTailEl = createRepliesTailEl(doc);
     const loader = createDelayedLoader(doc, 3, true, sig, wrap);
     wrap.append(header, prov.bar, offlineOlderEl, loader.el, stateCard, feed, repliesTailEl, activityBar.el);
     bindIosFeedFlush(doc, wrap, feed, sig);
@@ -1461,6 +1453,13 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       syncThreadReadState();
     });
 
+    const prompts = bindThreadPrompts({
+      doc, ctx, bus, feed, client: mountOpts.client, fetchFn: mountOpts.fetchFn, getStoreId, now: nowFn,
+      previewStore, actorsQuery, taskQuery, threadIdSig, viewModel,
+      preserveBottom: (fn) => preserveBottomOnBarChange(fn), onChange: () => drv.bumpEpoch(),
+    });
+    wrap.appendChild(prompts.el);
+
     let reviewQueryStarted = false;
     effect(() => {
       const tick = activityTick.value;
@@ -1485,6 +1484,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
           changed = true;
         }
         latestActivityByThread = new Map();
+        prompts.setActivity(null);
         if (changed) drv.bumpEpoch();
       };
       if (!threadIdSig.value) {
@@ -1510,7 +1510,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       }
       const rq = reviewQuerySig.value;
       const nowMs = nowFn();
-      const { res, optimistic, byThread, byMessage, waitingByMessage, lookupNode, nextExpiryMs } = projectLiveActivity(previewStore, {
+      const { res, optimistic, byThread, byMessage, waitingByThread, waitingByMessage, lookupNode, nextExpiryMs } = projectLiveActivity(previewStore, {
         actors,
         wakeNodes,
         rawOptimistic,
@@ -1559,6 +1559,10 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         changed = rowChanged || upd.changed;
         return rowChanged || upd.layoutChanged;
       });
+      prompts.setActivity({
+        rootId: vm.rootId, activity: byThread.get(vm.rootId), turns: res.activeTurnsByThread.get(vm.rootId),
+        waiting: waitingByThread.get(vm.rootId), waitingByMessage, optimistic,
+      });
       if (changed) drv.bumpEpoch();
 
       if (res.unresolvedRefs.length > 0 && !reviewQueryStarted && !sig.aborted) {
@@ -1586,26 +1590,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       });
     }, { signal: sig, owner: ctx.owner });
 
-    const closeCmd: CommandSpec = {
-      id: 'swarm.thread.close',
-      title: 'Close reply thread',
-      description: 'Closes the active reply thread and restores focus to the originating message.',
-      category: 'Chat',
-      icon: 'x-circle',
-      door: 'two-way',
-      capabilities: ['ui.navigate'],
-      argsSchema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: { restoreFocus: { type: 'boolean' } },
-      },
-      run: (args) => {
-        const restore = args['restoreFocus'] !== false;
-        const closed = closeThread(restore);
-        return { closed };
-      },
-    };
-    ctx.registerCommand(closeCmd);
+    ctx.registerCommand(buildThreadCloseCommand(closeThread));
   };
 }
 

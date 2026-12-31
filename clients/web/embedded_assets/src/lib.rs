@@ -263,7 +263,7 @@ mod tests {
         );
 
         let swarm_keys: Vec<&str> = SWARM_PACK.iter().map(|(k, _)| *k).collect();
-        assert_eq!(swarm_keys.len(), 52, "expected plugin.toml + 51 swarm UI assets");
+        assert_eq!(swarm_keys.len(), 53, "expected plugin.toml + 52 swarm UI assets");
         for required in [
             "plugin.toml",
             "ui/dist/activity_preview.css",
@@ -283,6 +283,7 @@ mod tests {
             "ui/dist/swarm_direct.js",
             "ui/dist/thread.css",
             "ui/dist/thread.js",
+            "ui/dist/thread_prompts.js",
             "ui/dist/waiting.js",
         ] {
             assert!(swarm_keys.contains(&required), "swarm pack missing `{required}`");

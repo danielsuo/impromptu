@@ -445,7 +445,7 @@ export function isUserChatTask(n: StoreRawNode): boolean {
   return creator.startsWith('human:') && Boolean(originThread || threadId || isExplicitChat || ch);
 }
 
-function isInternalPermissionActor(raw: string): boolean {
+export function isInternalPermissionActor(raw: string): boolean {
   const s = raw.trim().toLowerCase();
   if (!s) return false;
   if (s === 'system' || s.startsWith('system:')) return true;
@@ -458,7 +458,7 @@ function isInternalPermissionActor(raw: string): boolean {
     || bare === 'lead-cos' || bare.startsWith('lead-cos-');
 }
 
-function isStandingLeadActor(raw: string): boolean {
+export function isStandingLeadActor(raw: string): boolean {
   const s = raw.trim().toLowerCase();
   if (!s || isInternalPermissionActor(s)) return false;
   const bare = s.startsWith('agent:') ? s.slice(6) : (s.includes(':') ? '' : s);
@@ -466,7 +466,7 @@ function isStandingLeadActor(raw: string): boolean {
 }
 
 /** True for genuine tool-access / agent-permission inbox prompts eligible under `chat_tasks`. */
-function isChatPermissionInbox(n: StoreRawNode, kind: string, hasTaskId: boolean): boolean {
+export function isChatPermissionInbox(n: StoreRawNode, kind: string, hasTaskId: boolean, allowPlainDecision = false): boolean {
   const b = n.body;
   const m = isRec(b['metadata']) ? b['metadata'] : null;
   const ik = (
@@ -476,7 +476,7 @@ function isChatPermissionInbox(n: StoreRawNode, kind: string, hasTaskId: boolean
     || ''
   ).toLowerCase();
   const bk = strOf(b['blocked_kind']).trim().toLowerCase();
-  const isPerm = (kind === 'decision' && ik === 'decision_request' && bk === 'tool_access_request')
+  const isPerm = (kind === 'decision' && ik === 'decision_request' && (bk === 'tool_access_request' || allowPlainDecision))
     || (kind === 'approval' && (ik === 'tool_access_request' || ik === 'agent_permission'));
   if (!isPerm) return false;
   if (b['synthetic'] === true || b['automated'] === true || b['external'] === true) return false;
@@ -856,6 +856,12 @@ export async function commitInboxDecisionRespond(
   if (!inboxId) return jsonResp(400, { ok: false, code: 'E_VALIDATION', error: 'Invalid decision inbox path' });
   const rd = await io.readNode(inboxId, io.signal);
   if (!rd.resp.ok) return jsonResp(rd.resp.status, rd.data);
+  if (rd.node && strOf(body['decision']).trim()) {
+    const ik = (strOf(rd.node.body['inbox_kind']) || rd.node.tags.find((t) => t.startsWith('inbox_kind:'))?.slice(11) || strOf(rd.node.body['kind'])).trim().toLowerCase();
+    if (ik === 'tool_access_request' || ik === 'agent_permission') {
+      return (await import('./swarm_aux.js')).commitToolAccessRespond(io, rd.node, body);
+    }
+  }
   const action = strOf(body['action'], 'decide').trim().toLowerCase();
   const opId = strOf(body['client_op_id']).trim() || io.clientOpId;
   const effBody = action === 'decide' && opId && !strOf(body['client_op_id']).trim()
