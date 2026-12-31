@@ -4,7 +4,8 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { type IncomingMessage, type Server, type ServerResponse, createServer as createHttpServer } from 'node:http';
 import { type AddressInfo, createServer as createNetServer } from 'node:net';
 import { dirname, extname, resolve } from 'node:path';
@@ -576,6 +577,7 @@ window.__silFlushIdle = () => {
       );
       let cdp: CdpClient | null = null;
       const pageErrors: string[] = [];
+      let cleanupErr: unknown;
       try {
         let wsUrl = '';
         for (let i = 0; i < 120 && !wsUrl; i++) {
@@ -935,13 +937,24 @@ window.__silFlushIdle = () => {
         cdp?.close();
         for (const r of sseClients) { try { r.end(); } catch { /* ignore */ } }
         await new Promise<void>((res) => httpSrv.close(() => res()));
-        if (chr.exitCode === null) {
-          chr.kill('SIGTERM');
-          await Promise.race([new Promise((r) => chr.once('exit', r)), sleep(1500)]);
-          if (chr.exitCode === null) chr.kill('SIGKILL');
+        if (chr.exitCode === null && chr.signalCode === null) {
+          const exited = new Promise<void>((r) => chr.once('exit', () => r()));
+          try { chr.kill('SIGTERM'); } catch { /* already exited */ }
+          const killTimer = setTimeout(() => { try { chr.kill('SIGKILL'); } catch { /* already exited */ } }, 3_000);
+          killTimer.unref();
+          let giveUp: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([exited, new Promise<void>((r) => { giveUp = setTimeout(r, 5_000); giveUp.unref(); })]);
+          clearTimeout(killTimer);
+          clearTimeout(giveUp);
         }
-        rmSync(userDir, { recursive: true, force: true });
+        // Async fs.rm re-reads directories on ENOTEMPTY (Node 22 rmSync only retries rmdirSync).
+        try {
+          await rm(userDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        } catch (rmErr) {
+          cleanupErr = rmErr;
+        }
       }
+      if (cleanupErr !== undefined) throw cleanupErr;
     },
   );
 });

@@ -8,7 +8,8 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { createServer, type Server, type ServerResponse } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { dirname, extname, join, resolve } from 'node:path';
@@ -553,6 +554,7 @@ if (window.__mode === 'sync') {
 
     let cdp1: CdpClient | null = null;
     let cdp2: CdpClient | null = null;
+    let cleanupErr: unknown;
     try {
       let ws1 = '';
       await waitUntil(async () => {
@@ -790,12 +792,23 @@ if (window.__mode === 'sync') {
       cdp1?.close();
       for (const s of sseClients) { try { s.end(); } catch { /* ignore */ } }
       server.close();
-      if (chrome.exitCode === null) {
+      if (chrome.exitCode === null && chrome.signalCode === null) {
         const exited = new Promise<void>((r) => chrome.once('exit', () => r()));
-        chrome.kill('SIGKILL');
-        await Promise.race([exited, new Promise<void>((r) => setTimeout(r, 2_000))]);
+        try { chrome.kill('SIGTERM'); } catch { /* already exited */ }
+        const killTimer = setTimeout(() => { try { chrome.kill('SIGKILL'); } catch { /* already exited */ } }, 3_000);
+        killTimer.unref();
+        let giveUp: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([exited, new Promise<void>((r) => { giveUp = setTimeout(r, 5_000); giveUp.unref(); })]);
+        clearTimeout(killTimer);
+        clearTimeout(giveUp);
       }
-      rmSync(userDir, { recursive: true, force: true });
+      // Async fs.rm re-reads directories on ENOTEMPTY (Node 22 rmSync only retries rmdirSync).
+      try {
+        await rm(userDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      } catch (rmErr) {
+        cleanupErr = rmErr;
+      }
     }
+    if (cleanupErr !== undefined) throw cleanupErr;
   });
 });

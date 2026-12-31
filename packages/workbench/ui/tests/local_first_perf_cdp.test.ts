@@ -13,7 +13,8 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { dirname, extname, resolve } from 'node:path';
@@ -764,6 +765,7 @@ try { delete window.SharedWorker; } catch {}
       throw new Error(`timed out waiting for ${label} (api=${JSON.stringify(apiEvents.slice(-15))}, diag=${JSON.stringify(diag)})`);
     };
 
+    let cleanupErr: unknown;
     try {
       let wsUrl = '';
       await waitUntil(async () => {
@@ -836,6 +838,7 @@ try { delete window.SharedWorker; } catch {}
       assert.equal(replyDedup.tailHidden, true, 'inline loading tail hidden after replies settle');
 
       // 1b. With thread pane mounted, opening another uncached thread (msg-root-3) under 1500 ms delay paints root synchronously in < 50 ms!
+      const beforeRoot3 = apiEvents.length;
       const frame0Open = await evalJs<{ ms: number; hasRoot: boolean; hasReplyYet: boolean; loaderVisible: boolean }>(`
         const btn = document.querySelector('.swarm-feed article.swarm-entry[data-message-id="msg-root-3"] .swarm-reply-bar')
           ?? document.querySelector('.swarm-feed article.swarm-entry[data-message-id="msg-root-3"] .swarm-reply-action');
@@ -859,6 +862,13 @@ try { delete window.SharedWorker; } catch {}
       await waitUntil(
         () => evalJs<boolean>(`return Boolean(document.querySelector('.swarm-thread')?.textContent?.includes('Third thread delayed reply'));`),
         'msg-root-3 delayed reply settled',
+      );
+      // Drain msg-root-3's queued read-marker POST /api/commit before pointerdown so the
+      // mutation does not yield and abort the speculative prefetch (per @imp/core/prefetch).
+      await waitUntil(
+        async () => apiEvents.slice(beforeRoot3).some((e) => e.method === 'POST' && e.url === '/api/commit')
+          && await evalJs<boolean>(`return window.__impWorkbench?.inspect?.()?.pendingOutbox === 0;`),
+        'msg-root-3 read-marker commit drained',
       );
 
       // 2. pointerdown on a second thread row starts thread prefetch immediately before click!
@@ -1141,11 +1151,25 @@ try { delete window.SharedWorker; } catch {}
       assert.deepEqual(errs, [], `unexpected runtime exceptions: ${errs.join('; ')}`);
     } finally {
       try { cdp?.close(); } catch { /* ignore */ }
-      try { chrome.kill('SIGKILL'); } catch { /* ignore */ }
+      if (chrome.exitCode === null && chrome.signalCode === null) {
+        const exited = new Promise<void>((r) => chrome.once('exit', () => r()));
+        try { chrome.kill('SIGTERM'); } catch { /* already exited */ }
+        const killTimer = setTimeout(() => { try { chrome.kill('SIGKILL'); } catch { /* already exited */ } }, 3_000);
+        killTimer.unref();
+        let giveUp: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([exited, new Promise<void>((r) => { giveUp = setTimeout(r, 5_000); giveUp.unref(); })]);
+        clearTimeout(killTimer);
+        clearTimeout(giveUp);
+      }
       for (const s of sseClients) { try { s.end(); } catch { /* ignore */ } }
       server.close();
-      await sleep(100);
-      try { rmSync(profileDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }); } catch { /* ignore */ }
+      // Async fs.rm re-reads directories on ENOTEMPTY (Node 22 rmSync only retries rmdirSync).
+      try {
+        await rm(profileDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      } catch (rmErr) {
+        cleanupErr = rmErr;
+      }
     }
+    if (cleanupErr !== undefined) throw cleanupErr;
   });
 });

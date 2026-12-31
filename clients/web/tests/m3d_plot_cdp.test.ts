@@ -7,7 +7,8 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { type Server, createServer } from 'node:http';
 import { stripTypeScriptTypes } from 'node:module';
 import { type AddressInfo } from 'node:net';
@@ -304,15 +305,20 @@ describe('M3d <imp-plot> & 5 telemetry/loading primitives (real headless Chrome 
 
   after(async () => {
     try { cdp?.close(); } catch { /* ignore */ }
-    if (proc && proc.exitCode === null) {
-      proc.kill('SIGTERM');
-      await new Promise<void>((ok) => {
-        const t = setTimeout(() => { try { proc?.kill('SIGKILL'); } catch { /* ignore */ } ok(); }, 3000);
-        proc!.once('exit', () => { clearTimeout(t); ok(); });
-      });
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
+      const p = proc;
+      const exited = new Promise<void>((ok) => p.once('exit', () => ok()));
+      try { p.kill('SIGTERM'); } catch { /* already exited */ }
+      const killTimer = setTimeout(() => { try { p.kill('SIGKILL'); } catch { /* already exited */ } }, 3_000);
+      killTimer.unref();
+      let giveUp: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([exited, new Promise<void>((ok) => { giveUp = setTimeout(ok, 5_000); giveUp.unref(); })]);
+      clearTimeout(killTimer);
+      clearTimeout(giveUp);
     }
     if (srv) await new Promise<void>((ok) => srv!.close(() => ok()));
-    if (profileDir) rmSync(profileDir, { recursive: true, force: true });
+    // Async fs.rm re-reads directories on ENOTEMPTY (Node 22 rmSync only retries rmdirSync).
+    if (profileDir) await rm(profileDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   it('renders all 8 marks on HiDPI DPR=2 canvas, degenerate states, gap breaks, CVD legend & table/CSV', async () => {
@@ -567,17 +573,25 @@ describe('M3d <imp-plot> & 5 telemetry/loading primitives (real headless Chrome 
       }
 
       // Dense scatter (>800 dots -> 2D bin) & dense heatmap (>400 rects -> grid agg).
+      // Warm + GC + take p50 across 11 frames (matching the 100k line benchmark above)
+      // so a single cold-JIT frame or scheduler slice does not dominate.
       const dn = 6000, dx = new Float32Array(dn), dy = new Float32Array(dn), dv = new Float32Array(dn);
       for (let i = 0; i < dn; i++) { dx[i] = i % 100; dy[i] = (i * 7) % 60; dv[i] = Math.sin(i); }
+      const benchP50 = () => {
+        for (let i = 0; i < 4; i++) el.renderNow();
+        if (typeof gc === 'function') gc();
+        const samples = [];
+        for (let i = 0; i < 11; i++) { el.renderNow(); samples.push(el.lastDrawMs); }
+        samples.sort((a, b) => a - b);
+        return samples[Math.floor(samples.length * 0.5)];
+      };
       el.setZoom(null);
       el.marks = [{ type: 'dot', data: { x: dx, y: dy } }];
-      el.renderNow();
-      const denseDotMs = el.lastDrawMs;
+      const denseDotMs = benchP50();
       const denseDotInk = ink(140, 40, c.width - 200, c.height - 130);
 
       el.marks = [{ type: 'rect', data: { x: dx, y: dy, v: dv }, fill: 'v', cols: 30, rows: 20, agg: 'mean' }];
-      el.renderNow();
-      const denseRectMs = el.lastDrawMs;
+      const denseRectMs = benchP50();
       const denseRectInk = ink(140, 40, c.width - 200, c.height - 130);
 
       stage.replaceChildren();
@@ -601,8 +615,8 @@ describe('M3d <imp-plot> & 5 telemetry/loading primitives (real headless Chrome 
     assert.ok(perf.p95RenderMs <= p95Cap, `100k decimate+render p95 ${perf.p95RenderMs.toFixed(2)}ms exceeded ${p95Cap}ms (p50=${perf.p50RenderMs.toFixed(2)}ms)`);
     assert.ok(perf.p95HitMs <= 1.0, `100k hitTest p95 ${perf.p95HitMs.toFixed(3)}ms exceeded 1.0ms`);
     assert.equal(perf.spikeHitY, 100);
-    assert.ok(perf.denseDotInk > 100 && perf.denseDotMs <= 16.6);
-    assert.ok(perf.denseRectInk > 500 && perf.denseRectMs <= 16.6);
+    assert.ok(perf.denseDotInk > 100 && perf.denseDotMs <= 16.6, `6k-dot ink=${perf.denseDotInk} p50=${perf.denseDotMs.toFixed(2)}ms (expected ink>100, <=16.6ms)`);
+    assert.ok(perf.denseRectInk > 500 && perf.denseRectMs <= 16.6, `6k-rect ink=${perf.denseRectInk} p50=${perf.denseRectMs.toFixed(2)}ms (expected ink>500, <=16.6ms)`);
   });
 
   it('supports locked streaming (10k appends + 20 Hz <= 16.6 ms p95 + bounded heap), syncKey linking, keyboard zoom & 0 leaks', async (t) => {

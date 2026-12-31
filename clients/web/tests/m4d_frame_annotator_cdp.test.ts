@@ -10,7 +10,8 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { type IncomingMessage, type Server, createServer } from 'node:http';
 import { type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -607,14 +608,22 @@ describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotat
 
   after(async () => {
     cdp?.close();
-    if (proc && proc.exitCode === null) {
-      proc.kill('SIGKILL');
-      await new Promise<void>((r) => proc!.once('exit', () => r()));
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
+      const p = proc;
+      const exited = new Promise<void>((r) => p.once('exit', () => r()));
+      try { p.kill('SIGTERM'); } catch { /* already exited */ }
+      const killTimer = setTimeout(() => { try { p.kill('SIGKILL'); } catch { /* already exited */ } }, 3_000);
+      killTimer.unref();
+      let giveUp: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([exited, new Promise<void>((r) => { giveUp = setTimeout(r, 5_000); giveUp.unref(); })]);
+      clearTimeout(killTimer);
+      clearTimeout(giveUp);
     }
     if (server) { server.closeAllConnections(); await new Promise<void>((r) => server!.close(() => r())); }
     if (crossServer) { crossServer.closeAllConnections(); await new Promise<void>((r) => crossServer!.close(() => r())); }
     if (tmpDir) {
-      rmSync(tmpDir, { recursive: true, force: true });
+      // Async fs.rm re-reads directories on ENOTEMPTY (Node 22 rmSync only retries rmdirSync).
+      await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
       assert.equal(existsSync(tmpDir), false, `leaked tmpDir ${tmpDir}`);
     }
   });
@@ -1636,28 +1645,37 @@ describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotat
     // First exercise real CDP Tab / Shift+Tab / Escape / F6 across #before-btn -> #kb-frame -> #after-btn -> #aux!
     const activeId = (): Promise<string> =>
       cdp!.eval(`document.activeElement?.id || document.activeElement?.dataset?.part || document.activeElement?.tagName || ''`);
+    // Sandboxed opaque-origin iframes run as OOPIFs, so focus briefly reports BODY
+    // while advancing across processes after Input.dispatchKeyEvent resolves.
+    const waitActive = async (pred: (v: string) => boolean, timeoutMs = 2_000): Promise<string> => {
+      const deadline = Date.now() + timeoutMs;
+      let cur = await activeId();
+      while (!pred(cur) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+        cur = await activeId();
+      }
+      return cur;
+    };
     assert.equal(await activeId(), 'before-btn');
     await cdp!.pressKey('Tab', 'Tab', 9);
-    assert.equal(await activeId(), 'after-btn'); // passive frame adds 0 dead Tab stops
+    assert.equal(await waitActive((v) => v === 'after-btn'), 'after-btn'); // passive frame adds 0 dead Tab stops
     await cdp!.pressKey('Tab', 'Tab', 9, 8); // Shift+Tab
-    assert.equal(await activeId(), 'before-btn');
+    assert.equal(await waitActive((v) => v === 'before-btn'), 'before-btn');
     // Host-level keydown escape when the iframe element itself holds focus (e.g. hung/passive guest):
     const focusKf = (): Promise<string> =>
       cdp!.eval(`(() => { document.getElementById('kb-frame').iframeElement.focus(); return document.activeElement?.dataset?.part || ''; })()`);
     assert.equal(await focusKf(), 'iframe');
     await cdp!.pressKey('Tab', 'Tab', 9);
-    assert.equal(await activeId(), 'after-btn');
+    assert.equal(await waitActive((v) => v === 'after-btn'), 'after-btn');
     assert.equal(await focusKf(), 'iframe');
     await cdp!.pressKey('Tab', 'Tab', 9, 8);
-    assert.equal(await activeId(), 'before-btn');
+    assert.equal(await waitActive((v) => v === 'before-btn'), 'before-btn');
     assert.equal(await focusKf(), 'iframe');
     await cdp!.pressKey('Escape', 'Escape', 27);
-    await cdp!.eval(`new Promise((r) => setTimeout(r, 25))`);
-    assert.equal(await activeId(), 'before-btn');
+    assert.equal(await waitActive((v) => v === 'before-btn'), 'before-btn');
     assert.equal(await focusKf(), 'iframe');
     await cdp!.pressKey('F6', 'F6', 117);
-    await cdp!.eval(`new Promise((r) => setTimeout(r, 25))`);
-    const f6Target = await activeId();
+    const f6Target = await waitActive((v) => v === 'aux' || v === 'aux-btn');
     assert.ok(f6Target === 'aux' || f6Target === 'aux-btn', `expected aux region after F6, got ${f6Target}`);
     // Also verify Tab / Shift+Tab / Escape / F6 when focus is deep inside a non-cooperating guest <button>!
     await cdp!.eval(`(async () => {
@@ -1673,23 +1691,21 @@ describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotat
       before.focus();
     })()`);
     await cdp!.pressKey('Tab', 'Tab', 9);
-    assert.equal(await activeId(), 'iframe'); // focus is now on #guest-btn inside opaque iframe
+    assert.equal(await waitActive((v) => v === 'iframe'), 'iframe'); // focus is now on #guest-btn inside opaque iframe
     await cdp!.pressKey('Tab', 'Tab', 9);
-    assert.equal(await activeId(), 'after-btn');
+    assert.equal(await waitActive((v) => v === 'after-btn'), 'after-btn');
     await cdp!.pressKey('Tab', 'Tab', 9, 8);
-    assert.equal(await activeId(), 'iframe');
+    assert.equal(await waitActive((v) => v === 'iframe'), 'iframe');
     await cdp!.pressKey('Tab', 'Tab', 9, 8);
-    assert.equal(await activeId(), 'before-btn');
+    assert.equal(await waitActive((v) => v === 'before-btn'), 'before-btn');
     await cdp!.pressKey('Tab', 'Tab', 9);
-    assert.equal(await activeId(), 'iframe');
+    assert.equal(await waitActive((v) => v === 'iframe'), 'iframe');
     await cdp!.pressKey('Escape', 'Escape', 27);
-    await cdp!.eval(`new Promise((r) => setTimeout(r, 25))`);
-    assert.equal(await activeId(), 'before-btn');
+    assert.equal(await waitActive((v) => v === 'before-btn'), 'before-btn');
     await cdp!.pressKey('Tab', 'Tab', 9);
-    assert.equal(await activeId(), 'iframe');
+    assert.equal(await waitActive((v) => v === 'iframe'), 'iframe');
     await cdp!.pressKey('F6', 'F6', 117);
-    await cdp!.eval(`new Promise((r) => setTimeout(r, 25))`);
-    const innerF6 = await activeId();
+    const innerF6 = await waitActive((v) => v === 'aux' || v === 'aux-btn');
     assert.ok(innerF6 === 'aux' || innerF6 === 'aux-btn', `expected aux region after inner-guest F6, got ${innerF6}`);
 
     // 3f. Unfocused background <imp-frame> cannot steal focus via escapeFocus; MCP >64 KiB tool result returns E_OVERSIZE; explicit dir="ltr" wins in RTL doc.
@@ -2533,10 +2549,20 @@ describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotat
     })()`);
     const active = (): Promise<string> =>
       cdp!.eval(`document.activeElement?.id || document.activeElement?.dataset?.part || ''`);
+    const waitActive = async (pred: (v: string) => boolean, timeoutMs = 2_000): Promise<string> => {
+      const deadline = Date.now() + timeoutMs;
+      let cur = await active();
+      while (!pred(cur) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+        cur = await active();
+      }
+      return cur;
+    };
     const focusGuest = async (): Promise<void> => {
       await cdp!.eval(`document.getElementById('c-before').focus()`);
+      assert.equal(await waitActive((v) => v === 'c-before'), 'c-before');
       await cdp!.pressKey('Tab', 'Tab', 9);
-      assert.equal(await active(), 'iframe');
+      assert.equal(await waitActive((v) => v === 'iframe'), 'iframe');
     };
     await focusGuest();
     await cdp!.eval(`document.getElementById('c-frame').callTool('spoof', {})`);
@@ -2557,8 +2583,7 @@ describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotat
     assert.deepEqual(await cdp!.eval('window.__m1bChords'), []);
 
     await cdp!.pressKey('Escape', 'Escape', 27); // second Escape unhandled
-    await cdp!.eval(`new Promise((r) => setTimeout(r, 30))`);
-    assert.equal(await active(), 'c-before');
+    assert.equal(await waitActive((v) => v === 'c-before'), 'c-before');
     for (const [key, code, vk, mod] of [
       ['F6', 'F6', 117, 0],
       ['F6', 'F6', 117, 8],
@@ -2570,8 +2595,8 @@ describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotat
     ] as const) {
       await focusGuest();
       await cdp!.pressKey(key, code, vk, mod);
-      await cdp!.eval(`new Promise((r) => setTimeout(r, 30))`);
-      assert.notEqual(await active(), 'iframe', `chord ${key} mod=${mod} must escape iframe`);
+      const escaped = await waitActive((v) => v !== 'iframe' && v !== '');
+      assert.ok(escaped !== 'iframe' && escaped !== '', `chord ${key} mod=${mod} must escape iframe (got ${JSON.stringify(escaped)})`);
     }
     assert.deepEqual(await cdp!.eval('window.__m1bChords'), ['Escape', 'F6', 'Shift+F6', 'Mod+Shift+p', 'Mod+Shift+f', 'Mod+p', 'Mod+1', 'Mod+9']);
     // Host-level isComposing guard when iframe itself holds focus.
@@ -2628,8 +2653,8 @@ describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotat
       ] as const) {
         await focusGuest();
         await cdp!.pressKey(key, code, vk, mod);
-        await cdp!.eval(`new Promise((r) => setTimeout(r, 30))`);
-        assert.notEqual(await active(), 'iframe', `${plat}: ${key} must escape`);
+        const escaped = await waitActive((v) => v !== 'iframe' && v !== '');
+        assert.ok(escaped !== 'iframe' && escaped !== '', `${plat}: ${key} must escape (got ${JSON.stringify(escaped)})`);
       }
       assert.deepEqual(await cdp!.eval('window.__m1bChords'), ['Mod+Shift+p', 'Mod+Shift+f', 'Mod+p', 'Mod+1']);
 
@@ -2642,10 +2667,12 @@ describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotat
       await cdp!.eval(`new Promise((r) => setTimeout(r, 30))`);
       assert.deepEqual(await cdp!.eval('window.__m1bChords'), [], `${plat}: removed chords must stop escaping`);
       await cdp!.pressKey('2', 'Digit2', 50, 1);
-      await cdp!.eval(`new Promise((r) => setTimeout(r, 30))`);
+      const escAlt2 = await waitActive((v) => v !== 'iframe' && v !== '');
+      assert.ok(escAlt2 !== 'iframe' && escAlt2 !== '', `${plat}: Alt+2 must escape (got ${JSON.stringify(escAlt2)})`);
       await focusGuest();
       await cdp!.pressKey(',', 'Comma', 188, wantMod);
-      await cdp!.eval(`new Promise((r) => setTimeout(r, 30))`);
+      const escComma = await waitActive((v) => v !== 'iframe' && v !== '');
+      assert.ok(escComma !== 'iframe' && escComma !== '', `${plat}: Mod+Comma must escape (got ${JSON.stringify(escComma)})`);
       assert.deepEqual(await cdp!.eval('window.__m1bChords'), ['Alt+2', 'Mod+Comma'], `${plat}: dynamic host.chords`);
 
       // Host-level <imp-frame> keydown parity when the iframe element itself holds focus.

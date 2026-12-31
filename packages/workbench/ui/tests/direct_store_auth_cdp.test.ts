@@ -4,7 +4,8 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
 import { dirname, extname, join, resolve } from 'node:path';
@@ -340,6 +341,7 @@ ${wbCss}
       writeFileSync(join(SHOT_DIR, name), Buffer.from(res.data, 'base64'));
     };
 
+    let cleanupErr: unknown;
     try {
       proc = spawn(CHROME_BIN, [
         '--headless=new',
@@ -481,14 +483,27 @@ ${wbCss}
       assert.deepEqual(badExc, [], `unexpected runtime exceptions: ${JSON.stringify(badExc)}`);
     } finally {
       cdp?.close();
-      if (proc && proc.exitCode === null) {
-        proc.kill('SIGKILL');
-        await new Promise<void>((r) => proc!.once('exit', () => r()));
+      if (proc && proc.exitCode === null && proc.signalCode === null) {
+        const p = proc;
+        const exited = new Promise<void>((r) => p.once('exit', () => r()));
+        try { p.kill('SIGTERM'); } catch { /* already exited */ }
+        const killTimer = setTimeout(() => { try { p.kill('SIGKILL'); } catch { /* already exited */ } }, 3_000);
+        killTimer.unref();
+        let giveUp: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([exited, new Promise<void>((r) => { giveUp = setTimeout(r, 5_000); giveUp.unref(); })]);
+        clearTimeout(killTimer);
+        clearTimeout(giveUp);
       }
       for (const r of sseRes) { try { r.end(); } catch { /* ignore */ } }
       for (const s of sockets) s.destroy();
       await new Promise<void>((r) => server.close(() => r()));
-      rmSync(userDataDir, { recursive: true, force: true });
+      // Async fs.rm re-reads directories on ENOTEMPTY (Node 22 rmSync only retries rmdirSync).
+      try {
+        await rm(userDataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      } catch (rmErr) {
+        cleanupErr = rmErr;
+      }
     }
+    if (cleanupErr !== undefined) throw cleanupErr;
   });
 });

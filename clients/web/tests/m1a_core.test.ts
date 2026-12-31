@@ -1141,13 +1141,17 @@ describe('clients/web/core/motion.ts (headless physics & tiers)', () => {
       assert.equal(s.velocity(), 0);
       assert.ok(trace.length >= 4);
 
-      // Sub-frame retarget (before first 16ms tick) preserves exact analytical velocity continuity.
+      // Sub-frame retarget (before first 16ms tick) preserves exact analytical position and velocity continuity.
       const sub = spring(0, { preset: 'spatial', signal: ac.signal });
       const sub1 = sub.retarget(200);
       nowMs += 12; // advance 12ms without firing the 16ms rAF
+      const subPb = sub.value.value;
       const subVb = sub.velocity();
       const sub2 = sub.retarget(0);
+      const subPa = sub.value.value;
       const subVa = sub.velocity();
+      assert.ok(subPb > 5, `expected sub-frame position > 5, got ${subPb}`);
+      assert.ok(Math.abs(subPa - subPb) < 1e-9, `sub-frame position jumped: ${subPb} -> ${subPa}`);
       assert.ok(subVb > 0.5, `expected sub-frame velocity > 0.5, got ${subVb}`);
       assert.ok(Math.abs(subVa - subVb) < 0.05, `sub-frame velocity dropped: ${subVb} -> ${subVa}`);
       drainFrames();

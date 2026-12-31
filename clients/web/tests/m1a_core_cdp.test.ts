@@ -15,7 +15,8 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { type Server, createServer } from 'node:http';
 import { type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -408,15 +409,23 @@ describe('M1a headless Chrome CDP suite', () => {
 
   after(async () => {
     cdp?.close();
-    if (chromeProc && chromeProc.exitCode === null) {
-      chromeProc.kill('SIGKILL');
-      await new Promise((r) => chromeProc!.once('exit', r));
+    if (chromeProc && chromeProc.exitCode === null && chromeProc.signalCode === null) {
+      const p = chromeProc;
+      const exited = new Promise<void>((r) => p.once('exit', () => r()));
+      try { p.kill('SIGTERM'); } catch { /* already exited */ }
+      const killTimer = setTimeout(() => { try { p.kill('SIGKILL'); } catch { /* already exited */ } }, 3_000);
+      killTimer.unref();
+      let giveUp: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([exited, new Promise<void>((r) => { giveUp = setTimeout(r, 5_000); giveUp.unref(); })]);
+      clearTimeout(killTimer);
+      clearTimeout(giveUp);
     }
     if (server) {
       await new Promise<void>((resolve) => server!.close(() => resolve()));
     }
     if (profileDir) {
-      rmSync(profileDir, { recursive: true, force: true });
+      // Async fs.rm re-reads directories on ENOTEMPTY (Node 22 rmSync only retries rmdirSync).
+      await rm(profileDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 

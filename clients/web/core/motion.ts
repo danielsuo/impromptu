@@ -245,7 +245,7 @@ export function spring(init: number, o?: SpringOptions): SpringController {
 
   if (sig) sig.aborted ? stop() : onAb(sig, stop);
   return {
-    value: roSig(() => wD && run ? tg + stAt()[0] : cur),
+    value: roSig(() => run ? tg + stAt()[0] : cur),
     velocity: () => run ? stAt()[1] : vel,
     set, stop,
     retarget(n, ro) {
