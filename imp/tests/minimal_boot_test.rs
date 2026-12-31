@@ -224,7 +224,7 @@ fn imp_cli_boots_cleanly_with_empty_config_and_pkg_lifecycle() {
     feature = "pkg-workbench",
     feature = "pkg-flywheel",
     feature = "pkg-tasks",
-    feature = "pkg-cron",
+    feature = "pkg-automations",
 )))]
 #[test]
 fn zero_package_mode_has_empty_builtins_and_fail_closed_diagnostics() {
@@ -265,7 +265,7 @@ fn zero_package_mode_has_empty_builtins_and_fail_closed_diagnostics() {
         (&["--output-format", "json", "agent"][..], "contract:agent_runtime@1"),
         (&["--output-format", "json", "serve", "agent"][..], "contract:agent_runtime@1"),
         (&["--output-format", "json", "run", "-p", "hi"][..], "contract:agent_runtime@1"),
-        (&["--output-format", "json", "automation", "list"][..], "contract:cron@1"),
+        (&["--output-format", "json", "automation", "list"][..], "protocol:automations@1"),
     ] {
         let out = imp_cmd(&home, &state).args(args).output().expect("spawn imp");
         let label = format!("imp {}", args.join(" "));

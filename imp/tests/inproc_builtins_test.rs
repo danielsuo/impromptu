@@ -2371,7 +2371,7 @@ async fn oss_speech2text_ring1a_ui_pack_serves_and_disables_on_imp_ui_and_static
 
     for migrated in [
         "agents",
-        "cron",
+        "automations",
         "flywheel",
         "models",
         "speech2text",

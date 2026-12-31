@@ -457,7 +457,7 @@ impl CallContext {
     }
 
     /// Tightens `self` for executing a root (non-nested) `callable` without decrementing depth.
-    fn narrow_for_root(&self, callable: &Callable) -> Result<Self, CallError> {
+    pub fn narrow_for_root(&self, callable: &Callable) -> Result<Self, CallError> {
         self.validate()?;
         callable.validate()?;
         let allowed_tools = narrow_allowed_tools(&self.allowed_tools, callable.allowed_tools())?;

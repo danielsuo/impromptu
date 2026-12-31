@@ -15,7 +15,7 @@ members = [
 exclude = ["packages/imp"]
 
 [workspace.package]
-version = "0.0.2703"
+version = "0.0.2704"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/danielsuo/impromptu"
@@ -45,12 +45,12 @@ impromptu_ui_assets = { path = "clients/web/embedded_assets" }
 impromptu_ui_manifest = { path = "clients/web/manifest" }
 impromptu_acp = { path = "packages/acp" }
 impromptu_agents = { path = "agent" }
+impromptu_automations = { path = "packages/automations" }
 impromptu_claude = { path = "packages/claude" }
 impromptu_codemode = { path = "packages/codemode" }
 impromptu_codex = { path = "packages/codex" }
 impromptu_compaction = { path = "packages/compaction" }
 impromptu_cos = { path = "packages/cos" }
-impromptu_cron = { path = "packages/cron" }
 impromptu_feedback = { path = "packages/feedback" }
 impromptu_flywheel = { path = "packages/flywheel" }
 impromptu_fs = { path = "packages/fs" }

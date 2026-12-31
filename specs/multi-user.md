@@ -279,7 +279,7 @@ All three supported deployments compose the same primitives:
         `visibility:{board,owner_only}` and active `role:owner` checks in
         `packages/knowledge/src/{index,tools}.rs`; `TriggerScopeKey.tenant_id`
         in
-        `packages/cron/src/contract.rs`; `PromoteTrain` and
+        `packages/automations/src/contract.rs`; `PromoteTrain` and
         `MergeTrainCoordinator` in `packages/flywheel/src/`; `NetPluginConfig`
         and `SafeNet` in `packages/net/src/`; `UsageEventRecord` in
         `packages/telemetry/src/usage_events_store.rs`.
@@ -862,7 +862,7 @@ the right credential/sandbox boundary:
         preventing duplicate `wake.dispatch` or `wake.deliver` across failovers.
 2.  **Single-leader singleton loops (`CronRuntime`, `MergeTrain`,
     `PromoteTrain`):**
-    -   `CronRuntime` (`packages/cron`), `PromoteTrain` /
+    -   `CronRuntime` (`packages/automations`), `PromoteTrain` /
         `MergeTrainCoordinator`
         (`packages/flywheel`), and automated triage/media ingest acquire named
         `store_leases` rows (`cron.scheduler`, `flywheel.promote_train:<repo>`,
@@ -1988,7 +1988,7 @@ LOC` in `core/` and `0 LOC` required in `imp/`**.
     `packages/services/src/{elevations,input_bridge,wait_race}.rs`,
     `packages/tasks/src/tools.rs`, `packages/diff/src/plugin.rs`,
     `packages/views/src/tools.rs`, `packages/knowledge/src/{lib,tools}.rs`,
-    `packages/cron/src/lib.rs`. \
+    `packages/automations/src/lib.rs`. \
     *Oracle:* Contract matrix calling every store-routed tool with `store:
     None`, `store: Some("team-a")`, `store: Some("personal")` (denied on shared
     wake), and `store: Some("/tmp/evil.db")` (denied), verifying `args` stays
@@ -2130,7 +2130,7 @@ LOC` in `core/` and `0 LOC` required in `imp/`**.
     attachments to `client_only = true`. \
     *Owns:* `state/store/src/{backend,hooks,memory,sqlite}.rs`,
     `state/postgres/src/backend.rs`,
-    `packages/cron/src/{lib,runner}.rs`,
+    `packages/automations/src/{lib,runner}.rs`,
     `packages/flywheel/src/{lib,merge_train,promote_train}.rs`. \
     *Oracle:* Chaos test with 3 concurrent Store replicas + 2 cron/train runners
     + mid-batch leader kill: exactly `1` `wake.deliver`, `1` cron fire per

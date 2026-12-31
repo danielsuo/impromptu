@@ -280,7 +280,7 @@ maybe_build_store_bin_for_pkgs() {
   local pkg
   for pkg in "$@"; do
     case "${pkg}" in
-      impromptu_store|impromptu_swarm|impromptu|impromptu_ui|impromptu_cron|impromptu_models|impromptu_services|impromptu_skills|impromptu_views)
+      impromptu_store|impromptu_swarm|impromptu|impromptu_ui|impromptu_automations|impromptu_models|impromptu_services|impromptu_skills|impromptu_views)
         cargo build -q "${OFFLINE_FLAG[@]}" -p impromptu_store --features sqlite --bin impromptu-store
         cargo build -q "${OFFLINE_FLAG[@]}" -p impromptu_swarm --features store --bin impromptu-swarm
         cargo build -q "${OFFLINE_FLAG[@]}" -p impromptu_services --bin impromptu-rbac

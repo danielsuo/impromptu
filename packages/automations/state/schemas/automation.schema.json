@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Automation",
+  "description": "Persistent Store-backed automation rule (kind: automation, schema:automations.automation@1).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "title",
+    "enabled",
+    "source",
+    "when",
+    "do",
+    "created_at_ms",
+    "updated_at_ms"
+  ],
+  "properties": {
+    "id": { "type": "string" },
+    "title": { "type": "string" },
+    "enabled": { "type": "boolean" },
+    "source": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["cron", "store_event", "git_commit", "webhook", "conversation", "manual"]
+        }
+      }
+    },
+    "when": { "$ref": "#/$defs/Callable" },
+    "do": { "$ref": "#/$defs/Callable" },
+    "guardrails": { "$ref": "#/$defs/Guardrails" },
+    "allowed_tools": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "timeout_s": { "type": "integer", "minimum": 1, "maximum": 3600 },
+    "budget": {
+      "type": ["object", "null"],
+      "additionalProperties": true
+    },
+    "next_check_at_ms": { "type": ["integer", "null"] },
+    "consecutive_failures": { "type": "integer", "minimum": 0 },
+    "created_at_ms": { "type": "integer" },
+    "updated_at_ms": { "type": "integer" }
+  },
+  "$defs": {
+    "Callable": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["program", "agent"] },
+        "allowed_tools": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "timeout_s": { "type": ["integer", "null"] }
+      }
+    },
+    "Guardrails": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ignore_self_runs": { "type": "boolean" },
+        "one_shot": { "type": "boolean" },
+        "cooldown_s": { "type": "integer", "minimum": 0 },
+        "max_fires_per_hour": { "type": "integer", "minimum": 0 },
+        "max_depth": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "dedup_key": { "type": ["string", "null"] },
+        "max_consecutive_failures": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

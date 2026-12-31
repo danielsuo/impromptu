@@ -562,7 +562,7 @@ the entity shape, cardinality, concurrency, and lifecycle:
 | **Path C: Multiple Normalized Tables vs. Typed Graph (`Node` + `Edge`)** | **Multi-table** (`[[tables]]` in owning plugin): rigid high-volume 1:N relational data (parent runs + dense metric samples). **Typed Graph** (`TypedNode` + `TypedEdge` registered via `GraphSchemaProvider` in `GraphSchemaRegistry`, `0` new `store.commit.before` hooks): polymorphic entities, DAGs, tags, comments, provenance, cross-plugin references. | Multiple distinct entity types with 1:N or M:N relationships, lifecycle states (`status:*`), ownership, or links to existing Store actors/messages/tasks. | Do not invent a 5-table relational schema for 30 simple records, and do not jam multi-entity JSON blobs into one untyped `Node.body` array (causes CAS write contention). | Plugin-owned `[[tables]]` / domain `NodeKind`s are `shared_read_only` to views; class-scoped `view_record` multi-collections are `view_owned`. |
 | **Path D: View-Owned Store Overlays** | `view_annotation` (`annotates` edge -> target node), `view_saved_filter`, `view_rollup` (each linked via `owned_by_class` -> `view_class`, with rollup source query/grain recorded in body) — all registered in `ViewsSchemaProvider`. | View needs bookmarks, triage notes, comparison baselines, saved filter chips, or precomputed rollups *on top of* existing read-only domain data. | Do not write view-only UI flags (like "starred in my dashboard") onto core domain nodes (`task`, `message`), polluting upstream schemas. | `view_owned`: cleanly isolated from upstream domain nodes; governed by `data_policy` on class deletion. |
 | **Path E: Markdown & Workspace Files** | Workspace/repo `*.md` (optional YAML frontmatter) read via `packages/fs/` and rendered via `<imp-markdown>`, optionally mirrored into a read-only Store index for search/filtering. | Narrative reports, runbooks, lab notebooks, ADRs, literate specs, or artifacts that belong in git/VCS review and human text editors. | High-frequency counters, concurrent multi-agent mutations, checklists updated from mobile offline, or relational queries (use Store instead). | Repo/shared files are `shared_read_only` (never deleted by View deletion); explicitly declared view-private docs under `owned_data.markdown_paths` obey `data_policy`. |
-| **Path F: Store-First External / RPC / MCP Ingestion** | Budgeted `packages/cron/` trigger (`owns_trigger` edge) or plugin/MCP sync action writes normalized records (`as_of_ms`, `source_uri`, `etag`) into Store (`view_record` or plugin `[[tables]]`); View reads Store via SSE. Ephemeral `RpcSourceSpec` (`poll_ms` `1_000..=3_600_000`) only for lightweight non-offline probes. | Data lives in external APIs, CI systems, GitHub, MCP tools, or local build logs. | Never build client-side `setInterval` fetch loops that wipe/repopulate DOM, break offline mode, or burn LLM tokens on every tick. | Ingested cache records are `view_owned` (or connector-plugin owned); `owns_trigger` cron jobs auto-pause on soft-close and auto-reap on delete. |
+| **Path F: Store-First External / RPC / MCP Ingestion** | Budgeted `packages/automations/` trigger (`owns_trigger` edge) or plugin/MCP sync action writes normalized records (`as_of_ms`, `source_uri`, `etag`) into Store (`view_record` or plugin `[[tables]]`); View reads Store via SSE. Ephemeral `RpcSourceSpec` (`poll_ms` `1_000..=3_600_000`) only for lightweight non-offline probes. | Data lives in external APIs, CI systems, GitHub, MCP tools, or local build logs. | Never build client-side `setInterval` fetch loops that wipe/repopulate DOM, break offline mode, or burn LLM tokens on every tick. | Ingested cache records are `view_owned` (or connector-plugin owned); `owns_trigger` cron jobs auto-pause on soft-close and auto-reap on delete. |
 
 <!-- mdformat on -->
 
@@ -705,7 +705,8 @@ the entity shape, cardinality, concurrency, and lifecycle:
     `clients/web/core/state.ts::createState` -> reactive signals -> keyed DOM updates).
     Refreshing a live View consumes **`0` LLM tokens**.
 -   Optional scheduled ingestion or agentic summarization uses an explicit
-    `packages/cron/` `CronTriggerNode` linked by `owns_trigger` with mandatory
+    `packages/automations/` `CronTriggerNode` linked by `owns_trigger` with
+    mandatory
     `min_interval_ms`, `max_runs_per_day`, and `max_tokens_per_run` budgets.
     Triggers auto-sleep when `attachments == 0 && !keep_alive_detached`
     ([`blocks.md`](blocks.md) §5.3).
@@ -1109,7 +1110,8 @@ with different `DoorClass` tiers, blast radii, and data-ownership guarantees.
     stashes these in `view_deletion_journal` for lossless `[Undo]` restore
     before TTL expiry), reaps instance-scoped `owns_trigger` cron jobs via
     host-mediated `store_delete_trigger` / `RPC_TRIGGER_DELETE`
-    (`packages/cron/src/trigger.rs`, zero sibling Cargo edge), wipes persisted
+    (`packages/automations/src/trigger.rs`, zero sibling Cargo edge), wipes
+    persisted
     `block:${instanceId}:*` ephemeral keys, and deregisters any dynamic
     `/?view=v_<slug>` page/nav/slash/omnibox entry owned solely by that
     instance.

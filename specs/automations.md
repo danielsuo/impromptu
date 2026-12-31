@@ -126,7 +126,7 @@ from model-writable tool arguments):
     the host re-derives the child context from its own `trusted["call_context"]`
     (zero double depth decrement, zero client-spoofable envelope). Both
     `CallableExecutor` (`packages/codemode`) and `CronRuntime`
-    (`packages/cron`) maintain a shared mutable per-`(trace_id, run_id)`
+    (`packages/automations`) maintain a shared mutable per-`(trace_id, run_id)`
     `RunBudgetLedger` so sequential or concurrent sibling `agent.invoke` and
     `callable.run_program` calls carrying the same immutable
     `trusted["call_context"]` snapshot reserve and settle linearly without
@@ -255,7 +255,7 @@ Tagged union (`kind`):
 
 | Variant | Fields | Wake Mechanism |
 |---|---|---|
-| `cron` | `expr: string`, `tz?: string` (IANA, default `UTC`) | 5-field `CronExpr` timer in `packages/cron` (reuses `parse_iana_tz` + slot `Lease`). |
+| `cron` | `expr: string`, `tz?: string` (IANA, default `UTC`) | 5-field `CronExpr` timer in `packages/automations` (reuses `parse_iana_tz` + slot `Lease`). |
 | `git_commit` | `repo: string`, `branch?: string`, `path_glob?: string` | Git post-commit hook or `packages/github` push event ingested into Store. |
 | `store_event` | `event_kind: string`, `channel?: string`, `topic?: string` | Live Store SSE / `store/watch` subscription (includes in-band `store.emit` topics; `event_kind` avoids colliding with the `kind` tag). |
 | `webhook` | `provider: string`, `event?: string` | Authenticated inbound webhook routed through `cron/signal_ingest` (payload nested, never flattened). |
@@ -344,10 +344,10 @@ Tagged union (`kind`):
 ## 4. Push-Based Dispatch & Four Agentic-Trigger Modes
 
 **Agents never poll or check for triggers.** The deterministic automation daemon
-in `packages/cron` `[Slice B]` owns every timer, subscription, lease, and
+in `packages/automations` `[Slice B]` owns every timer, subscription, lease, and
 wakeup; idle agents stay asleep at `0` tokens:
 
-1.  **Ingest:** `packages/cron` holds (a) active `cron` timers (reconciled from
+1.  **Ingest:** `packages/automations` holds (a) active `cron` timers (reconciled from
     `automation` `Node`s), (b) a live Store SSE / `store/watch` subscription
     for `store_event` and `git_commit` events (with bounded cursor catch-up on
     reconnect), and (c) `cron/signal_ingest` for authenticated `webhook` and git
@@ -453,7 +453,7 @@ imp automation run <id> [--event <json>] [--skip-when] [--json]
 
 Per [`packages.md`](./packages.md) and `tools/verify/arch_ratchet.toml`
 (`oss_l2_sibling_dep_edges = 0`, `oss_plugin_edges_to_turn = 0`),
-`packages/codemode`, `packages/turn`, and `packages/cron` each depend strictly
+`packages/codemode`, `packages/turn`, and `packages/automations` each depend strictly
 on `impromptu_core` in `[dependencies]`:
 
 -   **Slice A (this spec's initial landing):** `packages/codemode/src/callable.rs`
@@ -465,16 +465,26 @@ on `impromptu_core` in `[dependencies]`:
     `"call_context"` forwarding in `packages/turn`'s `FORWARDED_TRUSTED_KEYS`.
     Zero `core/` or `imp/` edits and zero new sibling crate edges.
 -   **Slice B:** Store `automation` / `automation_run` `TypedNode`s and
-    `automation.run` `EdgeSchema`, push-based daemon dispatch in `packages/cron`
+    `automation.run` `EdgeSchema`, push-based daemon dispatch in `packages/automations`
     (invoking `Callable`s over `core::rpc` or composed in `imp/`, keeping
     `oss_l2_sibling_dep_edges = 0`; any shared Rust-type lift into
     `core::protocol` or CLI wiring in `imp/` takes explicit protected-root
     approval), `automation.*` Chat tools, Automations UI view, and
     `imp automation` CLI.
 -   **Slice D:** `AutomationSource::Conversation` (`hint?`, `channel?`) in
-    `packages/cron` and `packages/cron/ui`, plus automatic compact, bounded
+    `packages/automations` and `packages/automations/ui`, plus automatic compact, bounded
     (`<= 24` rules, `<= 4096` B, scan `<= 256`), sanitized, compaction-proof
     turn-context injection in `packages/turn` reading `automation` `Node`s
     directly via `impromptu_core::state` (`StoreBackend` / `TurnStoreResolver` /
     `PluginStoreHost` / `AttachedBackend`) with zero `core/` or `imp/` edits and
     zero new normal sibling crate edges.
+-   **Slice E:** Promoted `packages/automations` (`impromptu_automations`,
+    `pkg-automations`) as a first-class v2 `Protocol` package (`package.toml`,
+    `protocol/PROTOCOL.md`, `ui/plugin.toml`,
+    `state/schemas/{automation,automation_run}.schema.json`, providing
+    `protocol:automations@1`, `schema:automations.automation@1`, and
+    `schema:automations.run@1`) with `cron` preserved as one `AutomationSource`
+    alongside `store_event`, `git_commit`, `webhook`, `conversation`, and
+    `manual`, plus pre-lease `CallableDispatcher::can_dispatch_callable` gating
+    so model-less or fallback-only daemons never steal `lease:cron:*` from a
+    live `Model`-capable host.

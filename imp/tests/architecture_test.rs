@@ -637,7 +637,7 @@ fn imp_links_builtin_plugins_only_through_builtins_module() {
         "impromptu_codemode",
         "impromptu_compaction",
         "impromptu_computer",
-        "impromptu_cron",
+        "impromptu_automations",
         "impromptu_diff",
         "impromptu_feedback",
         "impromptu_flywheel",

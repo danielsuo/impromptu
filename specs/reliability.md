@@ -130,7 +130,8 @@ workers and background jobs.
 -   **`[P0]` Ship SHA-256 `.lkg` / `.lkg.prev` rollback + `VACUUM INTO`
     pre-migration snapshots:** Deliver two-level verified rollback and `N-1`
     backward-compatible `Store`/`Tape` schemas (`specs/self-hosting-tiers.md`),
-    plus automatic `packages/cron/` job reaping when owning widgets, windows, or
+    plus automatic `packages/automations/` job reaping when owning widgets,
+    windows, or
     actors are deleted ([`blocks.md`](blocks.md)).
 -   **`[P1]` Bound concurrency, path locks & external side-effect keys:** Keep
     `SpawnLimits`, `AttentionCap`, and `TaskDag` path locks strict, isolate

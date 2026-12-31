@@ -85,7 +85,7 @@ use std::path::PathBuf;
     feature = "pkg-swarm",
     feature = "pkg-agents",
     feature = "pkg-turn",
-    feature = "pkg-cron",
+    feature = "pkg-automations",
 )))]
 #[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct DisabledCommandArgs {
@@ -102,7 +102,7 @@ pub struct DisabledCommandArgs {
     feature = "pkg-agents",
     feature = "pkg-turn",
     feature = "pkg-models",
-    feature = "pkg-cron",
+    feature = "pkg-automations",
 )))]
 pub(crate) fn missing_provider_error(command: &str, contract: &str, features: &str) -> String {
     format!(
@@ -119,7 +119,7 @@ pub(crate) fn missing_provider_error(command: &str, contract: &str, features: &s
     feature = "pkg-agents",
     feature = "pkg-turn",
     feature = "pkg-models",
-    feature = "pkg-cron",
+    feature = "pkg-automations",
 )))]
 pub(crate) fn emit_missing_provider(
     command: &str,
@@ -588,7 +588,7 @@ impl std::fmt::Debug for EngineOpts {
 }
 
 /// CLI arguments for `imp automation` (`EngineCommand::Automation`).
-#[cfg(feature = "pkg-cron")]
+#[cfg(feature = "pkg-automations")]
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub struct AutomationArgs {
     /// Connect to a running State daemon Unix socket (or IMP_STORE_SOCKET).
@@ -605,7 +605,7 @@ pub struct AutomationArgs {
 }
 
 /// Subcommands for `imp automation`, forwarded to the `cron` package CLI.
-#[cfg(feature = "pkg-cron")]
+#[cfg(feature = "pkg-automations")]
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum AutomationCommand {
     /// Create an automation rule from a JSON file.
@@ -684,7 +684,7 @@ pub enum AutomationCommand {
     },
 }
 
-#[cfg(feature = "pkg-cron")]
+#[cfg(feature = "pkg-automations")]
 impl AutomationArgs {
     /// Serializes parsed `imp automation` arguments for the `cron` package CLI.
     pub(crate) fn to_forwarded_argv(&self, as_json: bool) -> Vec<String> {
@@ -833,11 +833,11 @@ pub enum EngineCommand {
         command: PkgCommand,
     },
     /// Create, run, and manage automations.
-    #[cfg(feature = "pkg-cron")]
+    #[cfg(feature = "pkg-automations")]
     #[command(display_order = 33)]
     Automation(AutomationArgs),
     /// Create, run, and manage automations (needs cron).
-    #[cfg(not(feature = "pkg-cron"))]
+    #[cfg(not(feature = "pkg-automations"))]
     #[command(display_order = 33)]
     Automation(DisabledCommandArgs),
     /// Show running processes, URLs, version, and health.
@@ -1483,15 +1483,15 @@ pub async fn dispatch_cli_command(
                 .await,
             )
         }
-        #[cfg(feature = "pkg-cron")]
+        #[cfg(feature = "pkg-automations")]
         EngineCommand::Automation(args) => {
             Some(crate::builtins::run_automation_cli_command(args, &cli.opts).await)
         }
-        #[cfg(not(feature = "pkg-cron"))]
+        #[cfg(not(feature = "pkg-automations"))]
         EngineCommand::Automation(_) => Some(Err(emit_missing_provider(
             "automation",
-            "contract:cron@1",
-            "pkg-cron",
+            "protocol:automations@1",
+            "pkg-automations",
             cli.opts.output_format,
         ))),
         EngineCommand::Status(args) => Some(

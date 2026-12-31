@@ -86,7 +86,7 @@ from what remains in `C1`–`C4`.
 | **Bundle & opt-in loading** | `agent/profiles/cos/AGENT.md` (4-part operating loop). `imp/recipes/store_swarm.toml` declares `[agents.cos]` (`bundle = "../../agent/profiles/cos"`, `trust_domain = "personal"`). `packages/swarm/src/{agent_bundle,agent_types}.rs` load `AGENT.md` and operator overlays (wired in `imp/src/wiring/store_swarm.rs`, tested in `packages/swarm/tests/agent_types_test.rs` and `imp/src/wiring/tests.rs`). `packages/swarm/src/actors.rs` provides `collect_registered_agent_types`, `packages/swarm/ui/agent_crud.ts` populates the Agents modal, and `packages/swarm/src/fast_track.rs` excludes `AGENT.md`, `agents/`, and `agent/profiles/` from review fast-track. | No `[deploy.cos]` entry in `imp/recipes/store_swarm.toml` (no standing instance starts by default). Runtime wiring does not yet enforce `mirror_children` or `[trust_domains]`. |
 | **Policy & authority (`packages/services/`, `packages/swarm/`)** | `RoleToolPolicyConfig::fail_closed_default` (`packages/services/src/policy/config.rs`) and `ToolPolicy::resolve_for_role` (`packages/services/src/policy/mod.rs`) give `cos` a fail-closed read-only ceiling (`max_door = "read"`, `deny = ["run_shell_command"]`, `require_one_way_confirmation = true`). `packages/services/src/tool_access_aod.rs` provides `request_tool_access`, `can_self_serve` (`packages/services/src/elevations.rs`) defaults to `false`, and `SupervisorConfig` (`packages/swarm/src/spawn/types.rs`) defaults to all-disabled. | Checked-in scoped reversible `[agents.cos.tool_policy]` preset for a standing `cos`; runtime `OnBehalfOf` approval broker and `auto_schema_bounded` enforcement (`C2`–`C3`). |
 | **`packages/knowledge/`** | Versioned `Store` artifacts with CAS revisions, `KB_BUDGET_DEFAULT_BYTES` (`8192`, `packages/knowledge/src/memory.rs`), `provenance:owner-approved:`, `permanent`, 30-day provisional TTL, and `visibility:owner_only` (`packages/knowledge/src/index.rs`). | `cos_reactions` suppression log and `kb:proposed` -> human `endorse` preference learning (`C3`). |
-| **`packages/cron/`** | 5-field UTC evaluator (`schedule.rs`), `CronFilter` (`filter.rs`), `DigestConfig` (`digest.rs`), 7-variant `ListenerKind` (`contract.rs`), fenced `CronSlotLease` (`lease:cron:<trigger_id>:<slot_ms>`, `packages/cron/src/lib.rs`), and `cmd` suppression on non-personal Stores (`packages/cron/src/runner.rs`). | Opt-in `emit_to_store: bool` (`CommitOp::EmitEvent` for `cron.tick` and `cron/signal_ingest`) and `quota_reset` `source_kind` alignment (`C1`); IANA `timezone` and `quiet_hours` (`C4`). `cmd` still executes via `bash -c` on `StoreProfile::Personal`. |
+| **`packages/automations/`** | 5-field UTC evaluator (`schedule.rs`), `CronFilter` (`filter.rs`), `DigestConfig` (`digest.rs`), 7-variant `ListenerKind` (`contract.rs`), fenced `CronSlotLease` (`lease:cron:<trigger_id>:<slot_ms>`, `packages/automations/src/lib.rs`), and `cmd` suppression on non-personal Stores (`packages/automations/src/runner.rs`). | Opt-in `emit_to_store: bool` (`CommitOp::EmitEvent` for `cron.tick` and `cron/signal_ingest`) and `quota_reset` `source_kind` alignment (`C1`); IANA `timezone` and `quiet_hours` (`C4`). `cmd` still executes via `bash -c` on `StoreProfile::Personal`. |
 | **`packages/swarm/` & `packages/tasks/`** | `AttentionCap` (`packages/swarm/src/attention_cap.rs`), `SpareQuota` (`packages/swarm/src/spare_quota.rs`), durable `waiting:*` and `wait.{opened,resolved}` (`packages/swarm/src/waiting.rs`), `/?view=brief` UI (`packages/swarm/ui/brief.ts`), and retired-overlay validator (`packages/swarm/src/brief_policy.rs`). `packages/tasks/plugin.toml` exposes `task_freshness` (`trace.task_nudge`). | Opt-in contributor `cos.toml` sidecars in `packages/{tasks,flywheel,github,media}` (`C2`); direct-Store cockpit / `brief` unification and shared `Listening` pill in `clients/web/components/` (`C3`). |
 
 <!-- mdformat on -->
@@ -128,7 +128,7 @@ beside `package.toml` (or `plugin.toml`) and optionally declare
     `execution_door = "one_way"`.
 -   **No fourth cron parser:** `schedule` strings on `listener_kind =
     "schedule"` triggers stay opaque in `packages/cos` and are validated by
-    `packages/cron` at binding time.
+    `packages/automations` at binding time.
 
 ### 2.2 Policy Semantics & Sharp Edges
 
@@ -143,7 +143,7 @@ beside `package.toml` (or `plugin.toml`) and optionally declare
     `require_one_way_confirmation = true`.
 3.  **`two_way` outbound & shell sharp edges:** `cron_trigger_upsert` is
     `door = "two_way"` and still runs `cmd` via `bash -c` on
-    `StoreProfile::Personal` (`packages/cron/src/runner.rs`). Likewise,
+    `StoreProfile::Personal` (`packages/automations/src/runner.rs`). Likewise,
     `github_issue_comment` is `door = "two_way"`
     (`packages/github/plugin.toml`), so `cos` cannot rely on `DoorClass` alone:
     `actuate_draft` upgrades staged outbound actions to
@@ -162,10 +162,10 @@ Every phase keeps `core/` at `0` LOC, `l2_sibling_dep_edges = 0`, and
 | Phase | Status | Primary paths | Deliverable & exit gate |
 |---|---|---|---|
 | **`C0` — Skeleton, Schemas & Policy Overlay** | Landed | `packages/cos/`, `packages/services/src/inbox.rs`, `specs/{cos,brief}.md` | `packages/cos` package, 6 bounded schemas + `ui/types.gen.d.ts`, `protocol/policy.overlay.json`, `protocol/PROTOCOL.md`, `skill/cos/SKILL.md`, pure `cos.toml` parser + reducible-graph validator, and `INBOX_SUBJECT_NODE_KINDS` entries. |
-| **`C1` — Unified Event Bus & Catalog Reconciler** | In progress | `agent/`, `packages/{cos,cron,tasks,swarm}/`, `imp/src/` | Opt-in `emit_to_store: bool` on `packages/cron`, `quota_reset` `source_kind` alignment, retirement of orphaned legacy pulse pull shims, `cos_{timers,dedupe,coalesce,watermarks}`, `CosTriggerEnvelope`, `cos.toml` catalog reconciler, and disable/startup pause sweep for `cos:managed` triggers. |
+| **`C1` — Unified Event Bus & Catalog Reconciler** | In progress | `agent/`, `packages/{cos,cron,tasks,swarm}/`, `imp/src/` | Opt-in `emit_to_store: bool` on `packages/automations`, `quota_reset` `source_kind` alignment, retirement of orphaned legacy pulse pull shims, `cos_{timers,dedupe,coalesce,watermarks}`, `CosTriggerEnvelope`, `cos.toml` catalog reconciler, and disable/startup pause sweep for `cos:managed` triggers. |
 | **`C2` — Structured Loop Engine & 4 OSS Loops** | Planned | `packages/cos/`, `imp/src/runtime/inbox_binder.rs`, `packages/{tasks,flywheel,github,media}/cos.toml` | `CosProtocol` + single multiplexed pump (`lease:cos:*`, `ScopeBudget`, `LoopTransition::{Goto, WaitForEvent, PauseForHuman, Done}`, `Scope.paused` CAS, `circuit_open`, `silent: true` quiet ticks), 2-phase `client_op_id` `actuate_draft` via `verify_one_way_approval`, and 4 opt-in OSS `cos.toml` sidecars. |
 | **`C3` — CoS Cockpit UI & Store-Side Scope/IFC** | Planned | `packages/cos/ui/`, `clients/web/components/`, `state/store/src/policy/`, `packages/swarm/ui/brief.ts` | Tier-1 `ui/cos.view.json` + interactive 5-band direct-Store cockpit (unifying with `/?view=brief` when enabled), shared `Listening` pill, Store-enforced per-Scope `paused`/`ScopeBudget`/`IfcLabel`/`ac.reclassify`, `OnBehalfOf` broker, and `cos_reactions` -> `kb:proposed` preference learning. |
-| **`C4` — Downstream Overlays, 3P `cos_contributor` & IANA TZ** | Planned | `packages/{cos,cron}/`, downstream overlays | Opt-in downstream connector `cos.toml` overlays, dynamic `contract:cos_contributor@1` RPC discovery, `Ring2`/`Ring3a` `approved_sha256` diff UI, and IANA timezone + `quiet_hours` in `packages/cron`. |
+| **`C4` — Downstream Overlays, 3P `cos_contributor` & IANA TZ** | Planned | `packages/{cos,cron}/`, downstream overlays | Opt-in downstream connector `cos.toml` overlays, dynamic `contract:cos_contributor@1` RPC discovery, `Ring2`/`Ring3a` `approved_sha256` diff UI, and IANA timezone + `quiet_hours` in `packages/automations`. |
 
 <!-- mdformat on -->
 

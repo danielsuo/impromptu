@@ -1,6 +1,6 @@
 //! Test-only NDJSON subprocess entrypoint wiring `Swarm` + OOP domain tools with
 //! `DefaultPluginStoreHost` (mirroring `imp/src/builtins.rs` in-process injection and
-//! `packages/cron/tests/cron_host_bin.rs`) for env-isolated armed-UDS and multi-store
+//! `packages/automations/tests/cron_host_bin.rs`) for env-isolated armed-UDS and multi-store
 //! `oop_parity_test` suites.
 
 #![forbid(unsafe_code)]

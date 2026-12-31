@@ -187,7 +187,8 @@ Crate | Capability `Plugin` (`kind = "capability"`) | Decoupled Default-On Polic
 `packages/swarm/` | `Spawn` (`spawn`: child lifecycle + `agent://`) | `SpawnLimits` (`spawn_limits`, `agent`) + 7 Store-scope groups (`references/swarm.md` §4) | `SpawnLimits` (`agent`): `on = [spawn.{before,started,exited}]`, r/w `spawn.counts`, `spawn.restart.*`, emits `trace.spawn_circuit_open`
 
 Additional single-purpose capability plugins (`packages/compaction/`,
-`packages/cron/`, `packages/mcp/`, `packages/telemetry/`) follow the same zero
+`packages/automations/`, `packages/mcp/`, `packages/telemetry/`) follow the
+same zero
 sibling-import and manifest-capability rules. Out-of-tree adapters decouple
 provider capabilities and quota/review policies identically.
 

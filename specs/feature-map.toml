@@ -149,18 +149,18 @@ l2_ui = ["packages/cos/ui/tests/cos_cdp.test.ts"]
 l3_e2e = ["imp/tests/cos_loop_e2e_test.rs"]
 
 [[feature]]
-id = "pkg.cron"
-title = "Scheduled cron triggers and tools"
+id = "pkg.automations"
+title = "Store-backed automations protocol, cron triggers, and tools"
 surface = "plugin"
 category = "package"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["packages/cron", "packages/cron/plugin.toml"]
-owner_ref = "packages/cron"
+paths = ["packages/automations", "packages/automations/plugin.toml"]
+owner_ref = "packages/automations"
 [feature.test_layers]
-l1_unit = ["packages/cron/tests/cron_test.rs", "packages/cron/tests/trigger_test.rs", "packages/cron/tests/rpc_contract_test.rs", "packages/cron/ui/tests/automations.test.ts"]
-l2_ui = ["packages/cron/ui/tests/automations_cdp.test.ts"]
+l1_unit = ["packages/automations/tests/cron_test.rs", "packages/automations/tests/trigger_test.rs", "packages/automations/tests/rpc_contract_test.rs", "packages/automations/ui/tests/automations.test.ts"]
+l2_ui = ["packages/automations/ui/tests/automations_cdp.test.ts"]
 l3_e2e = "na"
 
 [[feature]]
@@ -826,12 +826,12 @@ category = "ui_page"
 tier = "core_keep"
 status = "implemented"
 priority = 2
-paths = ["packages/cron/ui", "packages/cron/plugin.toml"]
-owner_ref = "packages/cron"
+paths = ["packages/automations/ui", "packages/automations/plugin.toml"]
+owner_ref = "packages/automations"
 route = "/?view=automations"
 [feature.test_layers]
-l1_unit = ["packages/cron/ui/tests/automations.test.ts"]
-l2_ui = ["packages/cron/ui/tests/automations_cdp.test.ts"]
+l1_unit = ["packages/automations/ui/tests/automations.test.ts"]
+l2_ui = ["packages/automations/ui/tests/automations_cdp.test.ts"]
 l3_e2e = "na"
 
 [[feature]]

@@ -1774,8 +1774,8 @@ impl CronTriggerStatus {
     }
 }
 
-/// Canonical `cron_trigger` `source_kind` aligned with `packages/cron`'s `ListenerKind` wire enum
-/// (kept local so `agent` maintains zero sibling crate dependency on `impromptu_cron`).
+/// Canonical `cron_trigger` `source_kind` aligned with `packages/automations`'s `ListenerKind` wire enum
+/// (kept local so `agent` maintains zero sibling crate dependency on `impromptu_automations`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CronTriggerSourceKind {
@@ -1821,7 +1821,7 @@ impl CronTriggerSourceKind {
     }
 }
 
-/// Durable Store-backed cron trigger record compatible with `packages/cron`'s `cron_trigger` nodes.
+/// Durable Store-backed cron trigger record compatible with `packages/automations`'s `cron_trigger` nodes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CronTriggerRecord {
     pub id: String,

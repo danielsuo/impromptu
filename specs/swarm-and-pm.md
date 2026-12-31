@@ -12,7 +12,7 @@ Normative coordination axioms and human-gated roadmap items covering multi-agent
 proactive pulse loops, and project-management boundaries (`state/store/`,
 `packages/tasks/`, `packages/swarm/`, `packages/flywheel/`,
 `packages/workspace/`,
-`packages/cron/`, `packages/services/`, `clients/web/`).
+`packages/automations/`, `packages/services/`, `clients/web/`).
 
 --------------------------------------------------------------------------------
 
@@ -295,15 +295,18 @@ and [`tasks.md`](tasks.md)):
         prompt-injection isolation, (3) strictly read-and-file vs. gated
         `TwoWay` auto-remediation, (4) `<= 100ms` screencast timing calibration,
         and (5) live-store snapshot cadence & scrubbing policy.
--   **`[P1]` Maintenance Loops & Plugin Flywheel Hooks** *(`packages/cron/`,
+-   **`[P1]` Maintenance Loops & Plugin Flywheel Hooks**
+    *(`packages/automations/`,
     `packages/models/`, `core::plugin`, `Store`)*: Let plugins and capabilities
     keep themselves, their registries/catalogs (e.g., periodic model
     discovery/probing via `models.refresh` / `catalog.delta`), and their cached
     data fresh automatically via shared flywheel/maintenance primitives instead
     of ad-hoc external timers or bespoke daemons:
-    -   *Declarative hooks & `packages/cron/` wiring*: Allow `plugin.toml` and
+    -   *Declarative hooks & `packages/automations/` wiring*: Allow
+        `plugin.toml` and
         `core::Plugin`s to register periodic maintenance hooks (backed by
-        `packages/cron/` + `Source` / `core::emit`) alongside CLI/UI pause and
+        `packages/automations/` + `Source` / `core::emit`) alongside CLI/UI
+        pause and
         on-demand refresh controls.
     -   *Capability vs. policy & budgets*: Keep scheduling and rate-limit policy
         decoupled from capability plugins — per-plugin cadence overrides,
@@ -317,7 +320,9 @@ and [`tasks.md`](tasks.md)):
         detect drift or degradation (dropped/aliased models, broken endpoints,
         or schema skew).
     -   *Decide*: (1) declarative `plugin.toml` schedule hooks vs. explicit
-        `packages/cron/` `Source` + `core::emit` wiring, (2) single-flight lock
-        and budget-cap ownership (`packages/cron/` vs. `QuotaGuard` / `Store`),
+        `packages/automations/` `Source` + `core::emit` wiring, (2)
+        single-flight lock
+        and budget-cap ownership (`packages/automations/` vs. `QuotaGuard` /
+        `Store`),
         (3) fail-closed last-known-good retention and staleness TTLs, and (4)
         self-healing drift threshold before escalating into a flywheel task.

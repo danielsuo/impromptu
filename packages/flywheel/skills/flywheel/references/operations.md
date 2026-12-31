@@ -76,7 +76,7 @@ Primitive (`core/`)       | Contract                                            
 `Context` + `Extensions`  | `funcs`, `sources`, CoW `Extensions`, `StateFn`/`StatePutFn`, `RunDriver`, `ForkHook`, `fork()`, transactional `install()`, `run()` | `packages/turn/` (`Turn`, `Model`), `core/src/watch.rs` (`ConfigWatch<T>`)
 `Event` + `EventQueue`    | `{ kind, payload, priority, meta }`, priority-then-FIFO, single-event write-before-emit dispatch                                    | `state/http/src/server.rs`, `clients/web/core/motion.ts`
 `Func` (`on` + `StateFn`) | `(Input, Option<StateFn>) -> BoxFut<Result<Output, String>>`, `OR` dispatch, `state_patch`                                          | `DoorClass` (`packages/turn/`), `clients/web/core/doors.ts`
-`Source`                  | Async producer pushing `Event`s until `CancellationToken`                                                                           | `state/store/src/watcher.rs`, `packages/cron/`, `clients/web/core/host/store.ts`
+`Source`                  | Async producer pushing `Event`s until `CancellationToken`                                                                           | `state/store/src/watcher.rs`, `packages/automations/`, `clients/web/core/host/store.ts`
 `emit` (`EmitRouter`)     | Depth-bounded (`16`) local + `<scheme>://` routing via `Func` handlers                                                              | Cross-actor wakes & UI/net delivery
 `Plugin` (`core::Plugin`) | Atomic install/toggle group bridged to `plugin.toml` `[[groups]]` (`rpc_version = 1`, `config/reload`)                              | `packages/services/src/plugin_host/`, `clients/web/components/`, `packages/services/src/contracts/`
 

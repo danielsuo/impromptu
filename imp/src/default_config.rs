@@ -265,10 +265,10 @@ const OSS_PLUGINS: &[DefaultPluginEntry] = &[
         embedded_manifest: include_str!("../../packages/compaction/plugin.toml"),
         oop_toml: "",
     },
-    #[cfg(feature = "pkg-cron")]
+    #[cfg(feature = "pkg-automations")]
     DefaultPluginEntry {
-        name: "cron",
-        embedded_manifest: include_str!("../../packages/cron/plugin.toml"),
+        name: "automations",
+        embedded_manifest: include_str!("../../packages/automations/plugin.toml"),
         oop_toml: "",
     },
     #[cfg(feature = "pkg-store")]

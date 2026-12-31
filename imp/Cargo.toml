@@ -12,13 +12,13 @@ default = [
     "ui",
     "pkg-acp",
     "pkg-agents",
+    "pkg-automations",
     "pkg-claude",
     "pkg-codemode",
     "pkg-codex",
     "pkg-compaction",
     "pkg-computer",
     "pkg-cos",
-    "pkg-cron",
     "pkg-diff",
     "pkg-feedback",
     "pkg-flywheel",
@@ -50,13 +50,13 @@ default = [
 ui = ["dep:axum", "dep:impromptu_ui", "dep:impromptu_ui_assets"]
 pkg-acp = ["dep:impromptu_acp"]
 pkg-agents = ["dep:impromptu_agents"]
+pkg-automations = ["dep:impromptu_automations"]
 pkg-claude = ["dep:impromptu_claude"]
 pkg-codemode = ["dep:impromptu_codemode"]
 pkg-codex = ["dep:impromptu_codex"]
 pkg-compaction = ["dep:impromptu_compaction"]
 pkg-computer = ["dep:impromptu_computer"]
 pkg-cos = ["dep:impromptu_cos"]
-pkg-cron = ["dep:impromptu_cron"]
 pkg-diff = ["dep:impromptu_diff"]
 pkg-feedback = ["dep:impromptu_feedback"]
 pkg-flywheel = ["dep:impromptu_flywheel"]
@@ -278,6 +278,7 @@ flate2.workspace = true
 hex.workspace = true
 impromptu_acp = { workspace = true, optional = true }
 impromptu_agents = { workspace = true, optional = true }
+impromptu_automations = { workspace = true, optional = true }
 impromptu_claude = { workspace = true, optional = true }
 impromptu_codemode = { workspace = true, optional = true }
 impromptu_codex = { workspace = true, optional = true }
@@ -285,7 +286,6 @@ impromptu_compaction = { workspace = true, optional = true }
 impromptu_computer = { path = "../packages/computer", optional = true }
 impromptu_core.workspace = true
 impromptu_cos = { workspace = true, optional = true }
-impromptu_cron = { workspace = true, optional = true }
 impromptu_diff = { path = "../packages/diff", optional = true }
 impromptu_feedback = { workspace = true, optional = true }
 impromptu_flywheel = { workspace = true, optional = true }

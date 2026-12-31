@@ -1015,14 +1015,14 @@ state_reads = ["custom.unwritten_key"]
     let disc_after = impromptu::runtime::plugin_fs::discover_config_root_and_builtin_plugins_tolerant(
         Some(&cfg),
         &[],
-        &[repo_root.join("packages/cron")],
+        &[repo_root.join("packages/automations")],
     );
     let (cron_spec, cron_en, _) = disc_after
         .plugins
         .iter()
-        .find(|(s, _, _)| s.name == "cron")
-        .expect("cron discovered");
-    assert!(!cron_en, "imp pkg disable cron --scope agent must disable unsplit cron at runtime");
+        .find(|(s, _, _)| s.name == "automations")
+        .expect("automations discovered");
+    assert!(!cron_en, "imp pkg disable cron --scope agent must disable automations at runtime");
     let svcs = impromptu::AgentServices::init(impromptu::AgentServicesInitOpts {
         cfg_path: Some(cfg.clone()),
         store_host: Some(impromptu::default_services_store_host()),
@@ -1031,8 +1031,8 @@ state_reads = ["custom.unwritten_key"]
     .unwrap();
     let eff = impromptu::resolve_effective_oop_specs(&svcs, vec![cron_spec.clone()], true, false);
     assert!(
-        !eff.iter().any(|s| s.name == "cron"),
-        "resolve_effective_oop_specs must exclude unsplit Agent plugin disabled via [plugins.cron]"
+        !eff.iter().any(|s| s.name == "automations"),
+        "resolve_effective_oop_specs must exclude automations plugin disabled via [plugins.cron]"
     );
 
     // Custom Store OOP plugin in `[plugins].paths` shows up in `imp inspect graph --scope store`.

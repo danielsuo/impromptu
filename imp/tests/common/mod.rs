@@ -153,6 +153,7 @@ pub fn oss_plugins_toml(names: &[&str]) -> String {
             "telemetry" => out.push_str("\n[plugins.telemetry]\nallow = [\"events.blocking\", \"events.observe\", \"events.emit\", \"tables\"]\nemit_allow = [\"io.stdout\"]\nread_tables = [\"models\"]\nwrite_tables = [\"usage\"]\nallow_in_subagent = true\n"),
             "net" => out.push_str("\n[plugins.net]\nallow = [\"events.emit\"]\nemit_allow = [\"external\"]\n"),
             "compaction" => out.push_str("\n[plugins.compaction]\nallow = [\"events.blocking\", \"events.observe\"]\nallow_in_subagent = true\n"),
+            "automations" => out.push_str("\n[plugins.automations]\nallow = [\"events.blocking\", \"events.observe\", \"events.emit\"]\nemit_allow = [\"cron._fire\"]\n"),
             "cron" => out.push_str("\n[plugins.cron]\nallow = [\"events.blocking\", \"events.observe\", \"events.emit\"]\nemit_allow = [\"cron._fire\"]\n"),
             "turn" => out.push_str("\n[plugins.turn]\nallow = [\"events.blocking\", \"events.emit\", \"events.observe\"]\nallow_in_subagent = true\n"),
             "gemini" => out.push_str("\n[plugins.gemini]\nenabled = true\nallow = [\"models\", \"tools\", \"events.observe\", \"events.emit\"]\nemit_allow = [\"catalog.delta\", \"gemini.discovered\", \"gemini.usage\"]\nallow_in_subagent = true\n"),

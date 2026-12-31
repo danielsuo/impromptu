@@ -67,12 +67,12 @@ use std::path::PathBuf;
 
 const ALL_18_BUILTIN_PLUGIN_DIRS: &[&str] = &[
     "acp",
+    "automations",
     "claude",
     "codemode",
     "codex",
     "compaction",
     "computer",
-    "cron",
     "diff",
     "feedback",
     "flywheel",
@@ -542,7 +542,7 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
         }
     }
 
-    // ── 3. `cron` ──
+    // ── 3. `automations` (preserves `[[groups]] name = "cron"` toggle) ──
     check_default(&mut errs, &catalog, "plugins.cron.enabled", json!(true));
 
     // ── 3b. `plugins.diff` (`distribution = "external-only"`) ──

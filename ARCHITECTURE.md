@@ -43,7 +43,7 @@ Layer 4  [imp (bin + Agent)] ◄── [ui (HTTP+SSE, AgentServices, trace_rpc)]
 Layer 3  [packages/services] [packages/skills] [packages/models] [packages/swarm]
                   │                            │
                   ▼                            ▼
-Layer 2  [state/store (default=[])] [packages/shell] [packages/fs] [packages/cron] [packages/net] [tools/eval]
+Layer 2  [state/store (default=[])] [packages/shell] [packages/fs] [packages/automations] [packages/net] [tools/eval]
                   │               │
                   └───────┬───────┘
                           ▼
@@ -107,7 +107,8 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
         computer-use plugin (`Computer`, `ComputerPolicy`, `impromptu-computer`)
         providing `DisplayBackend` / `AccessibilityBackend`, direct CDP
         `browser` backend, SSRF/grant/taint policy, and rolling frame pruning.
-    - `packages/cron/` (`impromptu_cron`): Scheduled `Event` source
+    - `packages/automations/` (`impromptu_automations`): Scheduled `Event`
+      source
         (`[[cron]]`).
     -   `packages/fs/` (`impromptu_fs`): Path-jailed `Fs` (`read_file`,
         `edit_file`, `glob`, `grep`), `SafeFs` policy, and `notify` watcher /

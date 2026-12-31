@@ -19,7 +19,7 @@ use impromptu_cos::{
     CosManagedTriggerMeta, CosTimerSpec, CosTimerStore, TimerKind, TimerStatus,
     COS_MANAGED_CONFIG_KEY, TAG_COS_MANAGED, TAG_STATUS_PAUSED,
 };
-use impromptu_cron::trigger::{
+use impromptu_automations::trigger::{
     decode_trigger_node, encode_trigger_body, trigger_node_id, CronJobConfig, ListenerKind,
     TriggerStatus, CRON_TRIGGER_KIND,
 };

@@ -1,0 +1,869 @@
+name = "automations"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["impromptu-cron"]
+handshake = true
+handshake_timeout_ms = 15000
+consumes = ["cron.signal"]
+emit_schemes = ["cron"]
+lifecycle_emits = ["cron.tick", "cron._fire", "cron.signal", "cron.automation_alert"]
+owns_tags = ["automation:"]
+owns_edges = ["automation.run"]
+
+[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.automations"
+"x-category" = "plugins"
+"x-title" = "Automations"
+"x-description" = "Store-backed automations protocol and scheduled interval/cron-expression trigger plugin."
+
+[[callbacks]]
+pattern = "turn.start"
+mode = "blocking"
+state = "own"
+
+[[callbacks]]
+pattern = "cron._fire"
+mode = "blocking"
+state = "own"
+
+[[callbacks]]
+pattern = "cron.signal"
+mode = "observe"
+state = "none"
+
+
+[capabilities]
+allow = ["events.blocking", "events.observe", "events.emit", "tools", "tools.invoke", "tables", "graph.read", "graph.write"]
+emit_allow = ["cron._fire", "cron.tick", "cron.signal", "cron.automation_alert"]
+read_tables = ["store_members"]
+
+[[groups]]
+name = "cron"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+description = "Scheduled interval and cron-expression triggers plus Store-backed trigger listeners."
+tools = [
+  "cron_trigger_upsert",
+  "cron_trigger_pause",
+  "cron_trigger_resume",
+  "cron_trigger_delete",
+  "cron_trigger_get",
+  "cron_trigger_list",
+  "automation.create",
+  "automation.list",
+  "automation.get",
+  "automation.update",
+  "automation.pause",
+  "automation.resume",
+  "automation.delete",
+  "automation.run_now",
+]
+on = ["turn.start", "cron._fire", "cron.signal"]
+emits = ["cron._fire"]
+lifecycle_emits = ["cron.tick", "cron._fire", "cron.signal", "cron.automation_alert"]
+emit_schemes = ["cron"]
+
+[[tools]]
+name = "cron_trigger_upsert"
+description = "Create or update a Store-backed cron trigger or per-tenant Source listener at runtime."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+title = "TriggerUpsertReq"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.tenant_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.name]
+type = "string"
+default = ""
+
+[tools.parameters.properties.source_kind]
+type = ["string", "null"]
+enum = ["schedule", "webhook", "queue", "websocket", "mail", "cdc", "signal", "quota_reset"]
+
+[tools.parameters.properties.source_config]
+type = "object"
+additionalProperties = true
+default = {}
+
+[tools.parameters.properties.status]
+type = ["string", "null"]
+enum = ["active", "paused"]
+
+[tools.parameters.properties.every_secs]
+type = "integer"
+format = "uint64"
+minimum = 0
+default = 0
+
+[tools.parameters.properties.cron]
+type = ["string", "null"]
+
+[tools.parameters.properties.tz]
+type = ["string", "null"]
+
+[tools.parameters.properties.quiet_hours]
+type = ["object", "null"]
+required = ["start", "end"]
+additionalProperties = false
+
+[tools.parameters.properties.quiet_hours.properties]
+
+[tools.parameters.properties.quiet_hours.properties.start]
+type = "string"
+
+[tools.parameters.properties.quiet_hours.properties.end]
+type = "string"
+
+[tools.parameters.properties.prompt]
+type = ["string", "null"]
+
+[tools.parameters.properties.cmd]
+type = ["string", "null"]
+
+[tools.parameters.properties.max_ticks]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 1
+
+[tools.parameters.properties.filter]
+type = ["object", "null"]
+
+[tools.parameters.properties.filter.properties]
+
+[tools.parameters.properties.filter.properties.non_empty]
+type = ["boolean", "null"]
+
+[tools.parameters.properties.filter.properties.equals]
+type = ["string", "null"]
+
+[tools.parameters.properties.filter.properties.contains]
+type = "array"
+default = []
+
+[tools.parameters.properties.filter.properties.contains.items]
+type = "string"
+
+[tools.parameters.properties.filter.properties.all_contains]
+type = "array"
+default = []
+
+[tools.parameters.properties.filter.properties.all_contains.items]
+type = "string"
+
+[tools.parameters.properties.filter.properties.not_contains]
+type = "array"
+default = []
+
+[tools.parameters.properties.filter.properties.not_contains.items]
+type = "string"
+
+[tools.parameters.properties.filter.properties.min_lines]
+type = ["integer", "null"]
+format = "uint"
+minimum = 0
+
+[tools.parameters.properties.filter.properties.json_fields]
+type = "object"
+additionalProperties = true
+default = {}
+
+[tools.parameters.properties.dedup_key]
+type = ["string", "null"]
+
+[tools.parameters.properties.digest_window_ms]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 1
+
+[tools.parameters.properties.max_digest_items]
+type = ["integer", "null"]
+format = "uint"
+minimum = 1
+
+[tools.parameters.properties.max_digest_bytes]
+type = ["integer", "null"]
+format = "uint"
+minimum = 1
+
+[tools.parameters.properties.signal_only]
+type = "boolean"
+default = false
+
+[tools.parameters.properties.presence_aware]
+type = "boolean"
+default = false
+
+[tools.parameters.properties.urgent]
+type = "boolean"
+default = false
+
+[tools.parameters.properties.idle_backoff_multiplier]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 1
+
+[tools.parameters.properties.max_idle_backoff_secs]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 1
+
+[tools.parameters.properties.stale_presence_ms]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 1
+
+[tools.parameters.properties.auto_title]
+type = "boolean"
+default = false
+
+[tools.parameters.properties.emit_to_store]
+type = "boolean"
+
+[tools.parameters.properties.expected_version]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[[tools]]
+name = "cron_trigger_pause"
+description = "Pause an active Store-backed cron trigger or per-tenant listener without restarting."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+title = "TriggerKeyReq"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.tenant_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.name]
+type = ["string", "null"]
+
+[tools.parameters.properties.id]
+type = ["string", "null"]
+
+[tools.parameters.properties.expected_version]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[[tools]]
+name = "cron_trigger_resume"
+description = "Resume a paused Store-backed cron trigger or per-tenant listener at runtime."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+title = "TriggerKeyReq"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.tenant_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.name]
+type = ["string", "null"]
+
+[tools.parameters.properties.id]
+type = ["string", "null"]
+
+[tools.parameters.properties.expected_version]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[[tools]]
+name = "cron_trigger_delete"
+description = "Delete a Store-backed cron trigger or per-tenant listener node."
+door = "one_way"
+
+[tools.parameters]
+type = "object"
+title = "TriggerDeleteReq"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.tenant_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.name]
+type = ["string", "null"]
+
+[tools.parameters.properties.id]
+type = ["string", "null"]
+
+[tools.parameters.properties.expected_version]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[[tools]]
+name = "cron_trigger_get"
+description = "Fetch a Store-backed cron trigger or per-tenant listener by ID or (tenant_id, name)."
+door = "read"
+
+[tools.parameters]
+type = "object"
+title = "TriggerGetReq"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.tenant_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.name]
+type = ["string", "null"]
+
+[tools.parameters.properties.id]
+type = ["string", "null"]
+
+[[tools]]
+name = "cron_trigger_list"
+description = "List Store-backed cron triggers and per-tenant listeners with optional filters."
+door = "read"
+
+[tools.parameters]
+type = "object"
+title = "TriggerListReq"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.tenant_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.source_kind]
+type = ["string", "null"]
+enum = ["schedule", "webhook", "queue", "websocket", "mail", "cdc", "signal", "quota_reset"]
+
+[tools.parameters.properties.status]
+type = ["string", "null"]
+enum = ["active", "paused"]
+
+[[tools]]
+name = "automation.create"
+description = "Create a persistent Store-backed automation rule with a trigger source, when predicate, and do callable."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["title", "source", "when", "do"]
+title = "AutomationCreateReq"
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.tenant_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.id]
+type = ["string", "null"]
+
+[tools.parameters.properties.title]
+type = "string"
+
+[tools.parameters.properties.source]
+oneOf = [{ type = "object", additionalProperties = false, properties = { kind = { type = "string", const = "cron" }, expr = { type = "string" }, tz = { type = ["string", "null"] } }, required = ["kind", "expr"] }, { type = "object", additionalProperties = false, properties = { kind = { type = "string", const = "git_commit" }, repo = { type = "string" }, branch = { type = ["string", "null"] }, path_glob = { type = ["string", "null"] } }, required = ["kind", "repo"] }, { type = "object", additionalProperties = false, properties = { kind = { type = "string", const = "store_event" }, event_kind = { type = "string" }, channel = { type = ["string", "null"] }, topic = { type = ["string", "null"] } }, required = ["kind", "event_kind"] }, { type = "object", additionalProperties = false, properties = { kind = { type = "string", const = "webhook" }, provider = { type = "string" }, event = { type = ["string", "null"] } }, required = ["kind", "provider"] }, { type = "object", additionalProperties = false, properties = { kind = { type = "string", const = "conversation" }, hint = { type = ["string", "null"] }, channel = { type = ["string", "null"] } }, required = ["kind"] }, { type = "object", properties = { kind = { type = "string", const = "manual" } }, required = ["kind"], additionalProperties = false }]
+description = "Trigger source definition (`specs/automations.md` §3.2).\n\n`StoreEvent` uses `event_kind` so it does not collide with the `kind` discriminator tag."
+
+[tools.parameters.properties.when]
+oneOf = [{ type = "object", additionalProperties = false, properties = { kind = { type = "string", const = "program" }, code = { type = "string" }, input = true, output_schema = true, allowed_tools = { type = "array", uniqueItems = true, items = { type = "string" }, default = [] }, timeout_s = { type = ["integer", "null"], format = "uint64", minimum = 0 }, budget = { type = ["object", "null"], additionalProperties = false, properties = { tokens = { type = "integer", format = "int64" }, cost_micros = { type = "integer", format = "int64" }, steps = { type = "integer", format = "int64" }, agents = { type = "integer", format = "int64" }, global_repairs = { type = "integer", format = "int64" }, deadline_ms = { type = "integer", format = "int64" }, max_depth = { type = "integer", format = "int64" } }, required = ["tokens", "cost_micros", "steps", "agents", "global_repairs", "deadline_ms", "max_depth"], description = "Linear global budget (`i64 >= 0` for additive fields) enforced across a scope tree." }, max_calls = { type = ["integer", "null"], format = "uint32", minimum = 0 } }, required = ["kind", "code"], description = "Deterministic sandboxed JavaScript program specification." }, { type = "object", additionalProperties = false, properties = { kind = { type = "string", const = "agent" }, prompt = { type = "string" }, input = true, output_schema = true, allowed_tools = { type = "array", uniqueItems = true, items = { type = "string" }, default = [] }, timeout_s = { type = ["integer", "null"], format = "uint64", minimum = 0 }, budget = { type = ["object", "null"], additionalProperties = false, properties = { tokens = { type = "integer", format = "int64" }, cost_micros = { type = "integer", format = "int64" }, steps = { type = "integer", format = "int64" }, agents = { type = "integer", format = "int64" }, global_repairs = { type = "integer", format = "int64" }, deadline_ms = { type = "integer", format = "int64" }, max_depth = { type = "integer", format = "int64" } }, required = ["tokens", "cost_micros", "steps", "agents", "global_repairs", "deadline_ms", "max_depth"], description = "Linear global budget (`i64 >= 0` for additive fields) enforced across a scope tree." }, model = { type = ["string", "null"] }, effort = { type = ["string", "null"], enum = ["low", "medium", "high"] } }, required = ["kind", "prompt"], description = "Bounded agent invocation specification." }]
+description = "Symmetric, arbitrarily nestable execution primitive (`Program | Agent`)."
+
+[tools.parameters.properties.do]
+oneOf = [{ type = "object", additionalProperties = false, properties = { kind = { type = "string", const = "program" }, code = { type = "string" }, input = true, output_schema = true, allowed_tools = { type = "array", uniqueItems = true, items = { type = "string" }, default = [] }, timeout_s = { type = ["integer", "null"], format = "uint64", minimum = 0 }, budget = { type = ["object", "null"], additionalProperties = false, properties = { tokens = { type = "integer", format = "int64" }, cost_micros = { type = "integer", format = "int64" }, steps = { type = "integer", format = "int64" }, agents = { type = "integer", format = "int64" }, global_repairs = { type = "integer", format = "int64" }, deadline_ms = { type = "integer", format = "int64" }, max_depth = { type = "integer", format = "int64" } }, required = ["tokens", "cost_micros", "steps", "agents", "global_repairs", "deadline_ms", "max_depth"], description = "Linear global budget (`i64 >= 0` for additive fields) enforced across a scope tree." }, max_calls = { type = ["integer", "null"], format = "uint32", minimum = 0 } }, required = ["kind", "code"], description = "Deterministic sandboxed JavaScript program specification." }, { type = "object", additionalProperties = false, properties = { kind = { type = "string", const = "agent" }, prompt = { type = "string" }, input = true, output_schema = true, allowed_tools = { type = "array", uniqueItems = true, items = { type = "string" }, default = [] }, timeout_s = { type = ["integer", "null"], format = "uint64", minimum = 0 }, budget = { type = ["object", "null"], additionalProperties = false, properties = { tokens = { type = "integer", format = "int64" }, cost_micros = { type = "integer", format = "int64" }, steps = { type = "integer", format = "int64" }, agents = { type = "integer", format = "int64" }, global_repairs = { type = "integer", format = "int64" }, deadline_ms = { type = "integer", format = "int64" }, max_depth = { type = "integer", format = "int64" } }, required = ["tokens", "cost_micros", "steps", "agents", "global_repairs", "deadline_ms", "max_depth"], description = "Linear global budget (`i64 >= 0` for additive fields) enforced across a scope tree." }, model = { type = ["string", "null"] }, effort = { type = ["string", "null"], enum = ["low", "medium", "high"] } }, required = ["kind", "prompt"], description = "Bounded agent invocation specification." }]
+description = "Symmetric, arbitrarily nestable execution primitive (`Program | Agent`)."
+
+[tools.parameters.properties.guardrails]
+type = ["object", "null"]
+additionalProperties = false
+description = "Deterministic execution guardrails (`specs/automations.md` §3.4)."
+
+[tools.parameters.properties.guardrails.properties.ignore_self_runs]
+type = "boolean"
+default = true
+
+[tools.parameters.properties.guardrails.properties.one_shot]
+type = "boolean"
+default = false
+
+[tools.parameters.properties.guardrails.properties.cooldown_s]
+type = "integer"
+format = "uint64"
+minimum = 0
+default = 0
+
+[tools.parameters.properties.guardrails.properties.max_fires_per_hour]
+type = "integer"
+format = "uint32"
+minimum = 0
+default = 60
+
+[tools.parameters.properties.guardrails.properties.max_depth]
+type = "integer"
+format = "uint32"
+minimum = 0
+maximum = 16
+default = 2
+
+[tools.parameters.properties.guardrails.properties.dedup_key]
+type = ["string", "null"]
+
+[tools.parameters.properties.guardrails.properties.max_consecutive_failures]
+type = "integer"
+format = "uint32"
+minimum = 0
+default = 3
+
+[tools.parameters.properties.allowed_tools]
+type = ["array", "null"]
+uniqueItems = true
+
+[tools.parameters.properties.allowed_tools.items]
+type = "string"
+
+[tools.parameters.properties.timeout_s]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 1
+maximum = 3600
+
+[tools.parameters.properties.budget]
+type = ["object", "null"]
+additionalProperties = false
+required = ["tokens", "cost_micros", "steps", "agents", "global_repairs", "deadline_ms", "max_depth"]
+description = "Linear global budget (`i64 >= 0` for additive fields) enforced across a scope tree."
+
+[tools.parameters.properties.budget.properties.tokens]
+type = "integer"
+format = "int64"
+
+[tools.parameters.properties.budget.properties.cost_micros]
+type = "integer"
+format = "int64"
+
+[tools.parameters.properties.budget.properties.steps]
+type = "integer"
+format = "int64"
+
+[tools.parameters.properties.budget.properties.agents]
+type = "integer"
+format = "int64"
+
+[tools.parameters.properties.budget.properties.global_repairs]
+type = "integer"
+format = "int64"
+
+[tools.parameters.properties.budget.properties.deadline_ms]
+type = "integer"
+format = "int64"
+
+[tools.parameters.properties.budget.properties.max_depth]
+type = "integer"
+format = "int64"
+
+[tools.parameters.properties.enabled]
+type = ["boolean", "null"]
+
+[[tools]]
+name = "automation.list"
+description = "List active Store-backed automation rules with optional status, source_kind, query, and cursor pagination."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+title = "AutomationListReq"
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.tenant_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.status]
+type = ["string", "null"]
+enum = ["enabled", "paused", "all"]
+
+[tools.parameters.properties.source_kind]
+type = ["string", "null"]
+enum = ["cron", "git_commit", "store_event", "webhook", "conversation", "manual"]
+
+[tools.parameters.properties.query]
+type = ["string", "null"]
+
+[tools.parameters.properties.limit]
+type = ["integer", "null"]
+format = "uint"
+minimum = 1
+maximum = 200
+
+[tools.parameters.properties.cursor]
+type = ["string", "null"]
+
+[[tools]]
+name = "automation.get"
+description = "Fetch a Store-backed automation rule by ID, optionally including recent automation_run audit records."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["id"]
+title = "AutomationGetReq"
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.tenant_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.id]
+type = "string"
+
+[tools.parameters.properties.include_runs]
+type = ["boolean", "null"]
+
+[tools.parameters.properties.runs_limit]
+type = ["integer", "null"]
+format = "uint"
+minimum = 1
+maximum = 200
+
+[[tools]]
+name = "automation.update"
+description = "Apply a CAS-guarded partial patch to a Store-backed automation rule."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["id"]
+title = "AutomationUpdateReq"
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.tenant_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.id]
+type = "string"
+
+[tools.parameters.properties.expected_version]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[tools.parameters.properties.title]
+type = ["string", "null"]
+
+[tools.parameters.properties.source]
+anyOf = [{ oneOf = [{ type = "object", additionalProperties = false, properties = { kind = { type = "string", const = "cron" }, expr = { type = "string" }, tz = { type = ["string", "null"] } }, required = ["kind", "expr"] }, { type = "object", additionalProperties = false, properties = { kind = { type = "string", const = "git_commit" }, repo = { type = "string" }, branch = { type = ["string", "null"] }, path_glob = { type = ["string", "null"] } }, required = ["kind", "repo"] }, { type = "object", additionalProperties = false, properties = { kind = { type = "string", const = "store_event" }, event_kind = { type = "string" }, channel = { type = ["string", "null"] }, topic = { type = ["string", "null"] } }, required = ["kind", "event_kind"] }, { type = "object", additionalProperties = false, properties = { kind = { type = "string", const = "webhook" }, provider = { type = "string" }, event = { type = ["string", "null"] } }, required = ["kind", "provider"] }, { type = "object", additionalProperties = false, properties = { kind = { type = "string", const = "conversation" }, hint = { type = ["string", "null"] }, channel = { type = ["string", "null"] } }, required = ["kind"] }, { type = "object", properties = { kind = { type = "string", const = "manual" } }, required = ["kind"], additionalProperties = false }], description = "Trigger source definition (`specs/automations.md` §3.2).\n\n`StoreEvent` uses `event_kind` so it does not collide with the `kind` discriminator tag." }, { type = "null" }]
+
+[tools.parameters.properties.when]
+anyOf = [{ oneOf = [{ type = "object", additionalProperties = false, properties = { kind = { type = "string", const = "program" }, code = { type = "string" }, input = true, output_schema = true, allowed_tools = { type = "array", uniqueItems = true, items = { type = "string" }, default = [] }, timeout_s = { type = ["integer", "null"], format = "uint64", minimum = 0 }, budget = { type = ["object", "null"], additionalProperties = false, properties = { tokens = { type = "integer", format = "int64" }, cost_micros = { type = "integer", format = "int64" }, steps = { type = "integer", format = "int64" }, agents = { type = "integer", format = "int64" }, global_repairs = { type = "integer", format = "int64" }, deadline_ms = { type = "integer", format = "int64" }, max_depth = { type = "integer", format = "int64" } }, required = ["tokens", "cost_micros", "steps", "agents", "global_repairs", "deadline_ms", "max_depth"], description = "Linear global budget (`i64 >= 0` for additive fields) enforced across a scope tree." }, max_calls = { type = ["integer", "null"], format = "uint32", minimum = 0 } }, required = ["kind", "code"], description = "Deterministic sandboxed JavaScript program specification." }, { type = "object", additionalProperties = false, properties = { kind = { type = "string", const = "agent" }, prompt = { type = "string" }, input = true, output_schema = true, allowed_tools = { type = "array", uniqueItems = true, items = { type = "string" }, default = [] }, timeout_s = { type = ["integer", "null"], format = "uint64", minimum = 0 }, budget = { type = ["object", "null"], additionalProperties = false, properties = { tokens = { type = "integer", format = "int64" }, cost_micros = { type = "integer", format = "int64" }, steps = { type = "integer", format = "int64" }, agents = { type = "integer", format = "int64" }, global_repairs = { type = "integer", format = "int64" }, deadline_ms = { type = "integer", format = "int64" }, max_depth = { type = "integer", format = "int64" } }, required = ["tokens", "cost_micros", "steps", "agents", "global_repairs", "deadline_ms", "max_depth"], description = "Linear global budget (`i64 >= 0` for additive fields) enforced across a scope tree." }, model = { type = ["string", "null"] }, effort = { type = ["string", "null"], enum = ["low", "medium", "high"] } }, required = ["kind", "prompt"], description = "Bounded agent invocation specification." }], description = "Symmetric, arbitrarily nestable execution primitive (`Program | Agent`)." }, { type = "null" }]
+
+[tools.parameters.properties.do]
+anyOf = [{ oneOf = [{ type = "object", additionalProperties = false, properties = { kind = { type = "string", const = "program" }, code = { type = "string" }, input = true, output_schema = true, allowed_tools = { type = "array", uniqueItems = true, items = { type = "string" }, default = [] }, timeout_s = { type = ["integer", "null"], format = "uint64", minimum = 0 }, budget = { type = ["object", "null"], additionalProperties = false, properties = { tokens = { type = "integer", format = "int64" }, cost_micros = { type = "integer", format = "int64" }, steps = { type = "integer", format = "int64" }, agents = { type = "integer", format = "int64" }, global_repairs = { type = "integer", format = "int64" }, deadline_ms = { type = "integer", format = "int64" }, max_depth = { type = "integer", format = "int64" } }, required = ["tokens", "cost_micros", "steps", "agents", "global_repairs", "deadline_ms", "max_depth"], description = "Linear global budget (`i64 >= 0` for additive fields) enforced across a scope tree." }, max_calls = { type = ["integer", "null"], format = "uint32", minimum = 0 } }, required = ["kind", "code"], description = "Deterministic sandboxed JavaScript program specification." }, { type = "object", additionalProperties = false, properties = { kind = { type = "string", const = "agent" }, prompt = { type = "string" }, input = true, output_schema = true, allowed_tools = { type = "array", uniqueItems = true, items = { type = "string" }, default = [] }, timeout_s = { type = ["integer", "null"], format = "uint64", minimum = 0 }, budget = { type = ["object", "null"], additionalProperties = false, properties = { tokens = { type = "integer", format = "int64" }, cost_micros = { type = "integer", format = "int64" }, steps = { type = "integer", format = "int64" }, agents = { type = "integer", format = "int64" }, global_repairs = { type = "integer", format = "int64" }, deadline_ms = { type = "integer", format = "int64" }, max_depth = { type = "integer", format = "int64" } }, required = ["tokens", "cost_micros", "steps", "agents", "global_repairs", "deadline_ms", "max_depth"], description = "Linear global budget (`i64 >= 0` for additive fields) enforced across a scope tree." }, model = { type = ["string", "null"] }, effort = { type = ["string", "null"], enum = ["low", "medium", "high"] } }, required = ["kind", "prompt"], description = "Bounded agent invocation specification." }], description = "Symmetric, arbitrarily nestable execution primitive (`Program | Agent`)." }, { type = "null" }]
+
+[tools.parameters.properties.guardrails]
+type = ["object", "null"]
+additionalProperties = false
+description = "Deterministic execution guardrails (`specs/automations.md` §3.4)."
+
+[tools.parameters.properties.guardrails.properties.ignore_self_runs]
+type = "boolean"
+default = true
+
+[tools.parameters.properties.guardrails.properties.one_shot]
+type = "boolean"
+default = false
+
+[tools.parameters.properties.guardrails.properties.cooldown_s]
+type = "integer"
+format = "uint64"
+minimum = 0
+default = 0
+
+[tools.parameters.properties.guardrails.properties.max_fires_per_hour]
+type = "integer"
+format = "uint32"
+minimum = 0
+default = 60
+
+[tools.parameters.properties.guardrails.properties.max_depth]
+type = "integer"
+format = "uint32"
+minimum = 0
+maximum = 16
+default = 2
+
+[tools.parameters.properties.guardrails.properties.dedup_key]
+type = ["string", "null"]
+
+[tools.parameters.properties.guardrails.properties.max_consecutive_failures]
+type = "integer"
+format = "uint32"
+minimum = 0
+default = 3
+
+[tools.parameters.properties.allowed_tools]
+type = ["array", "null"]
+uniqueItems = true
+
+[tools.parameters.properties.allowed_tools.items]
+type = "string"
+
+[tools.parameters.properties.timeout_s]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 1
+maximum = 3600
+
+[tools.parameters.properties.budget]
+type = ["object", "null"]
+additionalProperties = false
+required = ["tokens", "cost_micros", "steps", "agents", "global_repairs", "deadline_ms", "max_depth"]
+description = "Omitted preserves the existing budget; explicit JSON `null` clears it."
+
+[tools.parameters.properties.budget.properties.tokens]
+type = "integer"
+format = "int64"
+
+[tools.parameters.properties.budget.properties.cost_micros]
+type = "integer"
+format = "int64"
+
+[tools.parameters.properties.budget.properties.steps]
+type = "integer"
+format = "int64"
+
+[tools.parameters.properties.budget.properties.agents]
+type = "integer"
+format = "int64"
+
+[tools.parameters.properties.budget.properties.global_repairs]
+type = "integer"
+format = "int64"
+
+[tools.parameters.properties.budget.properties.deadline_ms]
+type = "integer"
+format = "int64"
+
+[tools.parameters.properties.budget.properties.max_depth]
+type = "integer"
+format = "int64"
+
+[tools.parameters.properties.enabled]
+type = ["boolean", "null"]
+
+[[tools]]
+name = "automation.pause"
+description = "Idempotently pause a Store-backed automation rule."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["id"]
+title = "AutomationPauseReq"
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.tenant_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.id]
+type = "string"
+
+[tools.parameters.properties.expected_version]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[[tools]]
+name = "automation.resume"
+description = "Idempotently resume a Store-backed automation rule, clearing consecutive_failures and next_check_at_ms."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["id"]
+title = "AutomationResumeReq"
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.tenant_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.id]
+type = "string"
+
+[tools.parameters.properties.expected_version]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[[tools]]
+name = "automation.delete"
+description = "Tombstone a Store-backed automation rule while retaining historical automation_run audit nodes."
+door = "one_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["id"]
+title = "AutomationDeleteReq"
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.tenant_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.id]
+type = "string"
+
+[tools.parameters.properties.expected_version]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[[tools]]
+name = "automation.run_now"
+description = "Manually evaluate and run a Store-backed automation rule once, returning its persisted AutomationRun."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["id"]
+title = "AutomationRunNowReq"
+
+[tools.parameters.properties]
+event = true
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.tenant_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.id]
+type = "string"
+
+[tools.parameters.properties.skip_when]
+type = ["boolean", "null"]
+
+[ui]
+entry = "ui/dist/index.js"
+styles = ["ui/automations.css"]
+
+[ui.omnibox]
+enabled = true
+
+[[ui.blocks]]
+kind = "automations.automations"
+title = "Automations"
+description = "Store-backed automations with Program and Agent triggers, guardrails, and run history."
+icon = "hourglass"
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:automation",
+  "state.read:automation_run",
+  "state.write:automation",
+  "state.write:agent_command",
+]
+reads = ["automation", "automation_run"]
+writes = ["automations"]
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "fullscreen"]
+offline = "online_only"
+entry = "ui/dist/index.js"
+
+[ui.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:automation",
+  "state.read:automation_run",
+  "state.write:automation",
+  "state.write:agent_command",
+]
+reads = ["automation", "automation_run"]
+writes = ["automations"]
+
+[[ui.pages]]
+id = "automations"
+title = "Automations"
+description = "Create, pause, run, and inspect Store-backed automations and trigger run history."
+icon = "hourglass"
+aria_label = "Automations"
+nav = "none"
+nav_order = 55
+default_priority = 930
+mode = "module"
+layout = "pane"
+widget = "automations.automations"
+params = ["automation", "status", "q"]
+param_defaults = { status = "all" }
+filter_params = ["status", "q"]
+unwind_params = ["automation"]
+slash = "automations"
+slash_arg_param = "automation"
+omnibox = true
+focus = true
+
+[ui.pages.search]
+enabled = true
+label = "Automations"
+placeholder = "Search automations…"
+icon = "hourglass"
+
+[[ui.commands]]
+id = "automations.automations.open"
+title = "Automations"
+description = "Open Store-backed Automations to manage rules and inspect run history."
+door = "read"
+target = "?view=automations"
+aliases = ["automations", "/automations"]

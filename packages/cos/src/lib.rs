@@ -249,7 +249,7 @@ pub const MAX_START_TRIGGERS_PER_LOOP: usize = 16;
 pub const MAX_ALLOWED_TOOLS_PER_STEP: usize = 32;
 /// Maximum flat predicate entries in `urgent_when_json`.
 pub const MAX_URGENT_PREDICATES: usize = 16;
-/// Maximum byte length of an opaque `schedule` expression (parsed by `packages/cron`).
+/// Maximum byte length of an opaque `schedule` expression (parsed by `packages/automations`).
 pub const MAX_SCHEDULE_BYTES: usize = 128;
 /// Maximum byte length of short text fields (titles, templates, predicate strings).
 pub const MAX_TEXT_BYTES: usize = 256;
@@ -257,7 +257,7 @@ pub const MAX_TEXT_BYTES: usize = 256;
 pub const MAX_DESCRIPTION_BYTES: usize = 1_024;
 
 /// Standard `cron_trigger` node kind referenced by `cos:managed` triggers and
-/// `cos.owns_trigger` edges (without depending on `impromptu_cron`).
+/// `cos.owns_trigger` edges (without depending on `impromptu_automations`).
 pub const NODE_KIND_CRON_TRIGGER: &str = "cron_trigger";
 /// Key under `cron_trigger` `body.spec.source_config` storing [`CosManagedTriggerMeta`].
 pub const COS_MANAGED_CONFIG_KEY: &str = "cos_managed";

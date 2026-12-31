@@ -18,13 +18,13 @@ use impromptu_core::state::{
 };
 use impromptu_core::tool::{DoorClass, FuncToolExt as _};
 use impromptu_core::{lock_or_recover, Context, Func, Output, RefFut};
-use impromptu_cron::automation::{
+use impromptu_automations::automation::{
     automation_node_id, automation_run_node_id, AutomationCreateReq, AutomationRun,
     AutomationRunEdge, AutomationRunNowReq, AutomationRunsReq, CallErrorCode, CallStatus,
     WhenDecision, AUTOMATION_KIND, AUTOMATION_RUN_EDGE_KIND, AUTOMATION_RUN_KIND,
     TOOL_AUTOMATION_RUN_NOW,
 };
-use impromptu_cron::AutomationError;
+use impromptu_automations::AutomationError;
 use impromptu_store::{
     in_memory_store, Caller, CommandExecutor, CommandExecutorConfig, CommandProcessOutcome,
     StoreCommandLeaseBackend,
@@ -142,26 +142,32 @@ async fn schemas_command_registry_and_static_ui_host_serve_cron_automations() {
         .expect("automation.run_now must be registered");
     assert_eq!(handler.min_door(), DoorClass::TwoWay);
 
-    // 3. Embedded manifest-only cron pack honors default-on and [plugins.cron].enabled = false.
+    // 3. Embedded manifest-only automations pack honors default-on and both
+    //    [plugins.automations].enabled = false and legacy [plugins.cron].enabled = false.
     let (_, cron_assets) = oss_embedded_plugin_ui_assets()
         .iter()
-        .find(|(name, _)| *name == "cron")
-        .expect("oss_embedded_plugin_ui_assets must include cron");
+        .find(|(name, _)| *name == "automations")
+        .expect("oss_embedded_plugin_ui_assets must include automations");
     assert_eq!(cron_assets.len(), 1);
     assert_eq!(cron_assets[0].0, "plugin.toml");
     assert!(!cron_assets[0].1.is_empty());
 
     let (on_packs, on_dis) = resolve_oss_static_plugin_packs(Some(&empty_cfg)).unwrap();
-    assert!(on_packs.iter().any(|(n, _)| *n == "cron"));
-    assert!(!on_dis.iter().any(|n| n == "cron"));
+    assert!(on_packs.iter().any(|(n, _)| *n == "automations"));
+    assert!(!on_dis.iter().any(|n| n == "automations"));
     assert!(is_cron_enabled_for_config(Some(&empty_cfg)).unwrap());
 
-    let off_cfg = tmp.path().join("cron_off.toml");
-    fs::write(&off_cfg, "[plugins.cron]\nenabled = false\n").unwrap();
-    let (off_packs, off_dis) = resolve_oss_static_plugin_packs(Some(&off_cfg)).unwrap();
-    assert!(!off_packs.iter().any(|(n, _)| *n == "cron"));
-    assert!(off_dis.iter().any(|n| n == "cron"));
-    assert!(!is_cron_enabled_for_config(Some(&off_cfg)).unwrap());
+    for (fname, section) in [
+        ("cron_off.toml", "plugins.cron"),
+        ("automations_off.toml", "plugins.automations"),
+    ] {
+        let off_cfg = tmp.path().join(fname);
+        fs::write(&off_cfg, format!("[{section}]\nenabled = false\n")).unwrap();
+        let (off_packs, off_dis) = resolve_oss_static_plugin_packs(Some(&off_cfg)).unwrap();
+        assert!(!off_packs.iter().any(|(n, _)| *n == "automations"), "{section}");
+        assert!(off_dis.iter().any(|n| n == "automations"), "{section}");
+        assert!(!is_cron_enabled_for_config(Some(&off_cfg)).unwrap(), "{section}");
+    }
 
     // 4. Stateless StaticUiHost serves /?view=automations and hydrated cron UI assets.
     let home = tmp.path().join("home");
@@ -197,13 +203,13 @@ async fn schemas_command_registry_and_static_ui_host_serve_cron_automations() {
         .as_array()
         .expect("enabled array")
         .iter()
-        .find(|p| p["name"] == "cron")
-        .unwrap_or_else(|| panic!("missing cron in /api/mvp/plugins: {mvp}"));
+        .find(|p| p["name"] == "automations")
+        .unwrap_or_else(|| panic!("missing automations in /api/mvp/plugins: {mvp}"));
     assert_eq!(cron["trust"], "first-party");
     assert_eq!(cron["ring"], "ring1a");
     assert_eq!(cron["omnibox"]["enabled"], json!(true));
-    let entry_url = cron["entryUrl"].as_str().expect("cron entryUrl").to_string();
-    assert!(entry_url.starts_with("/plugin-assets/cron/"), "{entry_url}");
+    let entry_url = cron["entryUrl"].as_str().expect("automations entryUrl").to_string();
+    assert!(entry_url.starts_with("/plugin-assets/automations/"), "{entry_url}");
     let prefix = entry_url
         .strip_suffix("ui/dist/index.js")
         .expect("cron entryUrl ends with ui/dist/index.js");
@@ -390,7 +396,12 @@ async fn run_now_command_and_pushed_store_event_persist_nodes_and_edges() {
     assert_eq!(edges_after_cmd.len(), 1);
     assert_eq!(Handle::parse(&edges_after_cmd[0].dst).unwrap(), Handle::Node(run_node_id));
 
-    // 2. Start the live push daemon and fire via pushed Store events (one firing, one skipped).
+    // 2. Start the live push daemon with a Store-only host context (no Model needed for Program
+    //    rules whose allowed_tools are present) and fire via pushed Store events (one firing, one
+    //    skipped).
+    let mut store_only_ctx = Context::default();
+    impromptu_store::StoreRouter::new((*store).clone(), lead.clone()).register(&mut store_only_ctx);
+    let _store_ctx_guard = bind_automation_host_context(&store_only_ctx);
     let stop = CancellationToken::new();
     let daemon = tokio::spawn(Arc::clone(&cron_rt).run_automation_daemon(stop.clone()));
     // Allow watcher to subscribe and read head_seq before emitting.
@@ -741,6 +752,193 @@ async fn agent_callable_bridge_isolates_parent_lifecycle_and_fails_closed_withou
         unbound_res.run.when_error.as_ref().map(|e| e.code),
         Some(CallErrorCode::InvokerUnavailable)
     );
+
+    // 5. Nested `bind_automation_host_context` stack: dropping an inner guard restores the outer
+    //    binding instead of clearing the slot to `None`.
+    let outer = bind_automation_host_context(&host_ctx);
+    let inner = bind_automation_host_context(&no_model_ctx);
+    let inner_res = global_rt
+        .run_automation_now(
+            AutomationRunNowReq {
+                store: None,
+                tenant_id: None,
+                id: "no-model-rule".into(),
+                event: None,
+                skip_when: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        inner_res.run.when_error.as_ref().map(|e| e.code),
+        Some(CallErrorCode::InvokerUnavailable)
+    );
+    drop(inner);
+    let restored_res = global_rt
+        .run_automation_now(
+            AutomationRunNowReq {
+                store: None,
+                tenant_id: None,
+                id: "no-model-rule".into(),
+                event: None,
+                skip_when: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(restored_res.run.do_status, CallStatus::Succeeded, "{:?}", restored_res.run);
+    drop(outer);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn modelless_daemon_never_steals_agent_automation_lease_from_live_host() {
+    use impromptu_automations::{DispatchOutcome, GateReason};
+
+    let _global_guard = GLOBAL_HOST_CTX_LOCK.lock().await;
+    register_oss_builtins();
+    let tmp = tempfile::tempdir().unwrap();
+    let empty_cfg = tmp.path().join("empty.toml");
+    fs::write(&empty_cfg, "").unwrap();
+
+    let store = Arc::new(in_memory_store());
+    configure_host_swarm_store(&store);
+    configure_builtin_store_schemas(&store, Some(&empty_cfg)).expect("configure strict schemas");
+    let lead = Caller::new("agent:lead");
+
+    // Model-less runtime (mirrors standalone `imp agent` with Store tools only, no live Model).
+    let mut no_model_ctx = Context::default();
+    impromptu_store::StoreRouter::new((*store).clone(), lead.clone()).register(&mut no_model_ctx);
+    let no_model_rt = Arc::new(
+        build_builtin_cron_runtime(Some(&empty_cfg), None, Some(&no_model_ctx))
+            .expect("build model-less runtime")
+            .with_default_caller(lead.clone()),
+    );
+    no_model_rt
+        .attach_store_without_seed(store.as_hooked_backend())
+        .expect("attach store");
+
+    // Live Model-capable runtime (mirrors `imp run --ui` after `bind_automation_host_context`).
+    let model = Arc::new(RecordingModel::default());
+    let mut live_ctx = Context::default();
+    live_ctx.set_model(Arc::new(impromptu_turn::CoreModelAdapter(model)));
+    impromptu_store::StoreRouter::new((*store).clone(), lead.clone()).register(&mut live_ctx);
+    let live_rt = Arc::new(
+        build_builtin_cron_runtime(Some(&empty_cfg), None, Some(&live_ctx))
+            .expect("build live runtime")
+            .with_default_caller(lead.clone()),
+    );
+    live_rt
+        .attach_store_without_seed(store.as_hooked_backend())
+        .expect("attach store");
+
+    // 1. Scheduled Agent rule with dedup_key: model-less runtime attempts the slot first and must
+    //    gate with InvokerUnavailable WITHOUT claiming `lease:cron:*` or writing a failed run.
+    let cron_req: AutomationCreateReq = serde_json::from_value(json!({
+        "id": "agent-cron-race",
+        "title": "Agent cron lease race",
+        "source": { "kind": "cron", "expr": "0 * * * *", "tz": "UTC" },
+        "when": { "kind": "agent", "prompt": "CLASSIFY_WHEN" },
+        "do": { "kind": "program", "code": "return { ran_by: 'live' };" },
+        "guardrails": { "dedup_key": "slot-{slot_ms}" }
+    }))
+    .unwrap();
+    live_rt.create_automation(cron_req).expect("create agent cron rule");
+
+    let slot_ms = 1_800_000_000_000u64;
+    let now_ms = slot_ms as i64;
+    let first = no_model_rt
+        .dispatch_cron_tick_at("default", "agent-cron-race", slot_ms, now_ms, CancellationToken::new())
+        .await
+        .expect("model-less tick");
+    assert_eq!(first, DispatchOutcome::Gated(GateReason::InvokerUnavailable));
+    let runs_before = live_rt
+        .list_automation_runs(AutomationRunsReq {
+            store: None,
+            tenant_id: None,
+            id: "agent-cron-race".into(),
+            limit: Some(10),
+        })
+        .unwrap();
+    assert!(runs_before.runs.is_empty(), "model-less host must not record a failed run");
+
+    // Live Model-capable host now claims the exact same slot and executes to Succeeded.
+    let second = live_rt
+        .dispatch_cron_tick_at("default", "agent-cron-race", slot_ms, now_ms, CancellationToken::new())
+        .await
+        .expect("live tick");
+    match second {
+        DispatchOutcome::Executed(run) => {
+            assert_eq!(run.when_decision, WhenDecision::Fired);
+            assert_eq!(run.do_status, CallStatus::Succeeded, "{run:?}");
+            assert_eq!(run.do_output, Some(json!({ "ran_by": "live" })));
+        }
+        other => panic!("expected live host to execute un-stolen slot, got {other:?}"),
+    }
+
+    // 2. Concurrent pushed `store.emit` event with both daemons attached to the same Store:
+    //    model-less daemon runs alongside live daemon (bound via `bind_automation_host_context`)
+    //    and never steals the Agent rule's lease, producing exactly 1 Succeeded run.
+    let global_live_rt = Arc::new(
+        build_builtin_cron_runtime(Some(&empty_cfg), None, None)
+            .expect("build global live runtime")
+            .with_default_caller(lead.clone()),
+    );
+    global_live_rt
+        .attach_store_without_seed(store.as_hooked_backend())
+        .expect("attach store");
+    let _live_guard = bind_automation_host_context(&live_ctx);
+
+    let ev_req: AutomationCreateReq = serde_json::from_value(json!({
+        "id": "agent-ev-race",
+        "title": "Agent event lease race",
+        "source": { "kind": "store_event", "event_kind": "store.emit", "topic": "race.ping" },
+        "when": { "kind": "agent", "prompt": "CLASSIFY_WHEN" },
+        "do": { "kind": "program", "code": "return { ok: true };" }
+    }))
+    .unwrap();
+    global_live_rt.create_automation(ev_req).expect("create agent event rule");
+
+    let stop = CancellationToken::new();
+    let d_nomodel = tokio::spawn(Arc::clone(&no_model_rt).run_automation_daemon(stop.clone()));
+    let d_live = tokio::spawn(Arc::clone(&global_live_rt).run_automation_daemon(stop.clone()));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    store
+        .emit_event(
+            &lead,
+            "store.emit",
+            "topic:race.ping",
+            Some(json!({ "topic": "race.ping", "n": 1 })),
+        )
+        .expect("emit race.ping");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let ev_runs = loop {
+        let res = global_live_rt
+            .list_automation_runs(AutomationRunsReq {
+                store: None,
+                tenant_id: None,
+                id: "agent-ev-race".into(),
+                limit: Some(10),
+            })
+            .unwrap();
+        if !res.runs.is_empty() {
+            break res.runs;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for live Agent run");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    stop.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), d_nomodel).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), d_live).await;
+
+    assert_eq!(ev_runs.len(), 1, "expected single run, got {ev_runs:?}");
+    assert_eq!(ev_runs[0].do_status, CallStatus::Succeeded, "{:?}", ev_runs[0]);
+    assert_eq!(ev_runs[0].do_output, Some(json!({ "ok": true })));
+    assert!(ev_runs[0].when_error.is_none(), "{:?}", ev_runs[0]);
 }
 
 #[test]

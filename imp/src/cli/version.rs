@@ -460,6 +460,8 @@ pub fn compiled_features(has_ui_backend: bool) -> Vec<String> {
         "pkg-acp",
         #[cfg(feature = "pkg-agents")]
         "pkg-agents",
+        #[cfg(feature = "pkg-automations")]
+        "pkg-automations",
         #[cfg(feature = "pkg-claude")]
         "pkg-claude",
         #[cfg(feature = "pkg-codemode")]
@@ -472,8 +474,6 @@ pub fn compiled_features(has_ui_backend: bool) -> Vec<String> {
         "pkg-computer",
         #[cfg(feature = "pkg-cos")]
         "pkg-cos",
-        #[cfg(feature = "pkg-cron")]
-        "pkg-cron",
         #[cfg(feature = "pkg-diff")]
         "pkg-diff",
         #[cfg(feature = "pkg-feedback")]

@@ -1,8 +1,8 @@
 //! Store-first managed ingestion triggers (`owns_trigger`: `view_class | view_instance ->
 //! cron_trigger`, `specs/views.md` 4.2.2 Path F, 4.3.3, 6.4, M3).
 //!
-//! Preserves the strict zero-sibling-Cargo-edge DAG (`0` dep on `impromptu_cron`): writes standard
-//! `cron_trigger:<tenant_id>:<name>` Store nodes reconciled directly by `packages/cron`'s Store
+//! Preserves the strict zero-sibling-Cargo-edge DAG (`0` dep on `impromptu_automations`): writes standard
+//! `cron_trigger:<tenant_id>:<name>` Store nodes reconciled directly by `packages/automations`'s Store
 //! watcher (`status:active` / `status:paused` tags + `body.status` + `body.spec.status`), stores
 //! budgets and open/subscribed attachment leases under `body.spec.source_config.views_managed`,
 //! auto-sleeps triggers when `active_attachments == 0 && !keep_alive_detached` (or when no live
@@ -169,7 +169,7 @@ fn status_tags_for_transition(node: &Node, next_active: bool) -> (Option<String>
     (rem, add)
 }
 
-/// Appends Store ops that pause both canonical `packages/cron` `cron_trigger` nodes (`status =
+/// Appends Store ops that pause both canonical `packages/automations` `cron_trigger` nodes (`status =
 /// "paused"` + `spec.status = "paused"` + `status:paused` tag) and lightweight unmanaged
 /// `cron_trigger` nodes (`enabled = false`, `paused_by_view`).
 pub(super) fn append_trigger_pause_ops(

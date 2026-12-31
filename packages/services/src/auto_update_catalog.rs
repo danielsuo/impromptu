@@ -691,7 +691,9 @@ fn match_area_token(tok: &str) -> Option<&'static str> {
         "ci" | "gha" | "build" | "release" | "install" | "installer" | "verifier"
         | "verifiers" | "deploy" | "eval" | "oss" => Some("CI"),
         "pkg" | "pkgs" | "package" | "packages" | "plugin" | "plugins" | "mcp" | "github"
-        | "shell" | "telemetry" | "knowledge" | "diff" | "cron" | "feedback" => Some("Packages"),
+        | "shell" | "telemetry" | "knowledge" | "diff" | "cron" | "automations" | "feedback" => {
+            Some("Packages")
+        }
         _ => None,
     }
 }

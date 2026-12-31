@@ -75,7 +75,7 @@ declarative zero-Rust extensions before adding Rust crates:
 |---|---|---|
 | Reusable prompt checklist / procedure | `SKILL.md` | `[skills].paths` or `skills/` inside a plugin (`packages/skills/`) |
 | Scriptable CLI / HTTP tool | `ToolConfig` TOML (`[[tools]]`) | `[tools].paths` or `[[tools]]` in `plugin.toml` |
-| Scheduled background trigger | `[[cron]]` | `config.toml` (`packages/cron/`) |
+| Scheduled background trigger | `[[cron]]` | `config.toml` (`packages/automations/`) |
 | Multi-step gated workflow / DAG | External script calling `imp spawn` / `impromptu::spawn` | Outside `impromptu/` wrapped in a thin `SKILL.md` (`specs/workflows.md`) |
 | Live Store dashboard / feed / board | `ui_construct` + Tier-2 declarative `ViewSpec` | `POST /api/ui/construct` + `~/.config/impromptu/ui/widgets/` (`clients/web/skills/construct-view/SKILL.md`) |
 | Custom window / split layout | `.layout.json` / `.json` layout or `ui_construct` | `[windows].paths` or `~/.config/impromptu/ui/layouts/` (`clients/web/skills/design-ui/SKILL.md`) |

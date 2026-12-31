@@ -94,7 +94,7 @@ impl TriggerSleepReason {
 }
 
 /// Metadata stored at `body.spec.source_config.cos_managed` on every
-/// `cos:managed` `cron_trigger` node (zero dependency on `impromptu_cron`).
+/// `cos:managed` `cron_trigger` node (zero dependency on `impromptu_automations`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CosManagedTriggerMeta {

@@ -471,8 +471,8 @@ async fn centralized_ui_assets_plugin_packs_parity_disk_first_and_external_only_
     assert_eq!(impromptu_ui_assets::plugin_pack_count(), 11);
     let expected_packs = [
         "agents",
+        "automations",
         "computer",
-        "cron",
         "diff",
         "flywheel",
         "models",
@@ -662,7 +662,7 @@ async fn centralized_ui_assets_plugin_packs_parity_disk_first_and_external_only_
         );
     }
     let mut entry_urls = std::collections::BTreeMap::new();
-    for name in ["agents", "cron", "diff", "models", "speech2text", "tasks", "views", "workbench"] {
+    for name in ["agents", "automations", "diff", "models", "speech2text", "tasks", "views", "workbench"] {
         let entry = enabled_on
             .iter()
             .find(|p| p["name"] == name)
@@ -745,7 +745,7 @@ async fn static_ui_host_mvp_plugins_emits_pages_shortcuts_layouts_and_attachment
     let def_names: Vec<&str> = mvp_def["enabled"].as_array().expect("enabled array").iter().filter_map(|p| p["name"].as_str()).collect();
     assert_eq!(
         def_names,
-        vec!["agents", "cron", "diff", "models", "speech2text", "swarm", "tasks", "views", "workbench"],
+        vec!["agents", "automations", "diff", "models", "speech2text", "swarm", "tasks", "views", "workbench"],
         "expected exact 9 default-enabled first-party UI packs (computer & flywheel default-off, fs manifest-only): {mvp_def}"
     );
     let def_dis = mvp_def["disabled"].as_array().expect("disabled array");
@@ -773,7 +773,7 @@ async fn static_ui_host_mvp_plugins_emits_pages_shortcuts_layouts_and_attachment
         enabled_names,
         vec![
             "agents",
-            "cron",
+            "automations",
             "diff",
             "flywheel",
             "models",

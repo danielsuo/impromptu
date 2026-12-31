@@ -1,0 +1,92 @@
+# UI slot sub-manifest for `packages/automations` (`[slots.ui]`).
+# Declares zero `cmd`, tools, callbacks, or events; mirrors the `[ui]` section
+# of `packages/automations/plugin.toml` for the lazy-loaded `/?view=automations`
+# `imp.module@1` view.
+name = "automations"
+version = "0.1.0"
+rpc_version = 1
+description = "Store-backed automations with Program and Agent triggers, guardrails, and run history."
+
+[capabilities]
+allow = ["widgets"]
+
+[ui]
+entry = "ui/dist/index.js"
+styles = ["ui/automations.css"]
+
+[ui.omnibox]
+enabled = true
+
+[[ui.blocks]]
+kind = "automations.automations"
+title = "Automations"
+description = "Store-backed automations with Program and Agent triggers, guardrails, and run history."
+icon = "hourglass"
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:automation",
+  "state.read:automation_run",
+  "state.write:automation",
+  "state.write:agent_command",
+]
+reads = ["automation", "automation_run"]
+writes = ["automations"]
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "fullscreen"]
+offline = "online_only"
+entry = "ui/dist/index.js"
+
+[ui.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:automation",
+  "state.read:automation_run",
+  "state.write:automation",
+  "state.write:agent_command",
+]
+reads = ["automation", "automation_run"]
+writes = ["automations"]
+
+[[ui.pages]]
+id = "automations"
+title = "Automations"
+description = "Create, pause, run, and inspect Store-backed automations and trigger run history."
+icon = "hourglass"
+aria_label = "Automations"
+nav = "none"
+nav_order = 55
+default_priority = 930
+mode = "module"
+layout = "pane"
+widget = "automations.automations"
+params = ["automation", "status", "q"]
+param_defaults = { status = "all" }
+filter_params = ["status", "q"]
+unwind_params = ["automation"]
+slash = "automations"
+slash_arg_param = "automation"
+omnibox = true
+focus = true
+
+[ui.pages.search]
+enabled = true
+label = "Automations"
+placeholder = "Search automations…"
+icon = "hourglass"
+
+[[ui.commands]]
+id = "automations.automations.open"
+title = "Automations"
+description = "Open Store-backed Automations to manage rules and inspect run history."
+door = "read"
+target = "?view=automations"
+aliases = ["automations", "/automations"]

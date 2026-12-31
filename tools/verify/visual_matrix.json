@@ -31,7 +31,7 @@
     {
       "id": "automations",
       "page": "automations",
-      "plugin": "cron",
+      "plugin": "automations",
       "mode": "module",
       "title": "Automations",
       "composer": false,

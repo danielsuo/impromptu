@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AutomationRun",
+  "description": "Immutable Store-backed automation evaluation record (kind: automation_run, schema:automations.run@1).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "run_id",
+    "automation_id",
+    "trace_id",
+    "source_kind",
+    "trigger_payload",
+    "started_at_ms",
+    "finished_at_ms",
+    "duration_ms",
+    "when_decision",
+    "do_status",
+    "disabled_after_run"
+  ],
+  "properties": {
+    "run_id": { "type": "string" },
+    "automation_id": { "type": "string" },
+    "trace_id": { "type": "string" },
+    "source_kind": {
+      "type": "string",
+      "enum": ["cron", "store_event", "git_commit", "webhook", "conversation", "manual"]
+    },
+    "trigger_payload": {},
+    "dedup_key": { "type": ["string", "null"] },
+    "started_at_ms": { "type": "integer" },
+    "finished_at_ms": { "type": "integer" },
+    "duration_ms": { "type": "integer", "minimum": 0 },
+    "when_decision": {
+      "type": "string",
+      "enum": ["fired", "skipped", "skipped_self_run"]
+    },
+    "when_verdict": { "type": ["object", "null"], "additionalProperties": true },
+    "when_result": { "type": ["object", "null"], "additionalProperties": true },
+    "when_error": { "type": ["object", "null"], "additionalProperties": true },
+    "do_status": {
+      "type": "string",
+      "enum": ["succeeded", "failed", "timed_out", "cancelled", "skipped"]
+    },
+    "do_output": {},
+    "do_error": { "type": ["object", "null"], "additionalProperties": true },
+    "evidence_blobs": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "usage": { "type": "object", "additionalProperties": true },
+    "children": {
+      "type": "array",
+      "items": { "type": "object", "additionalProperties": true }
+    },
+    "disabled_after_run": { "type": "boolean" }
+  }
+}

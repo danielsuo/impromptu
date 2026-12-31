@@ -84,8 +84,8 @@ pub struct CosManifest {
     pub loops: Vec<LoopDef>,
 }
 
-/// Trigger transport/source category mirroring `packages/cron`'s listener kinds
-/// without taking a crate dependency on `impromptu_cron`.
+/// Trigger transport/source category mirroring `packages/automations`'s listener kinds
+/// without taking a crate dependency on `impromptu_automations`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ListenerKind {
@@ -893,7 +893,7 @@ fn validate_trigger(trig: &TriggerDef, prefix: &str) -> Result<(), CosError> {
             ));
         }
         if let Some(expr) = &trig.schedule {
-            // Keep schedule opaque here; 5-field cron syntax is validated by packages/cron.
+            // Keep schedule opaque here; 5-field cron syntax is validated by packages/automations.
             validate_non_empty_text(expr, MAX_SCHEDULE_BYTES, format!("{prefix}.schedule"))?;
         }
         if let Some(secs) = trig.every_secs {

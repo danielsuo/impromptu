@@ -2141,7 +2141,7 @@ if not ui_only:
     # ExecPlugins) replacing `impromptu_host` for `state/store`'s tool/hook registration surface.
     STORE_FORBIDDEN = frozenset({
         "impromptu", "impromptu_agents", "impromptu_gemini", "impromptu_grok", "impromptu_host", "impromptu_ui", "impromptu_eval", "impromptu_models", "impromptu_knowledge", "impromptu_feedback", "impromptu_flywheel", "impromptu_tasks", "impromptu_skills", "impromptu_speech2text",
-        "impromptu_codemode", "impromptu_shell", "impromptu_fs", "impromptu_github", "impromptu_compaction", "impromptu_cron",
+        "impromptu_codemode", "impromptu_shell", "impromptu_fs", "impromptu_github", "impromptu_compaction", "impromptu_automations",
         "impromptu_mcp", "impromptu_net", "impromptu_services", "impromptu_swarm", "impromptu_tape",
         "impromptu_telemetry", "impromptu_workbench", "impromptu_workspace",
     })
@@ -2215,7 +2215,7 @@ if not ui_only:
                     if re.match(r"^\s*impromptu_store\s*[.=]", line) and "sqlite" in line:
                         add_finding("boundary-imp-plugins", imp_manifest_rel, "imp/BUILD must keep `impromptu_store` on `default = []`; isolate SQLite to `impromptu_store_sqlite` for `imp/src/builtins.rs`")
     imp_builtins_only_crates = (
-        "impromptu_agents", "impromptu_codemode", "impromptu_compaction", "impromptu_cron", "impromptu_feedback", "impromptu_flywheel", "impromptu_fs", "impromptu_gemini", "impromptu_github", "impromptu_grok",
+        "impromptu_agents", "impromptu_codemode", "impromptu_compaction", "impromptu_automations", "impromptu_feedback", "impromptu_flywheel", "impromptu_fs", "impromptu_gemini", "impromptu_github", "impromptu_grok",
         "impromptu_tasks", "impromptu_knowledge", "impromptu_mcp",
         "impromptu_net", "impromptu_shell", "impromptu_skills", "impromptu_speech2text", "impromptu_store_sqlite",
         "SqliteStoreOpener", "SqliteBackend", "DefaultStoreOpener", "open_sqlite_store",
@@ -8813,7 +8813,7 @@ if not ui_only:
         )
         for d in (core_dir, plugins_dir / "turn")
     )
-    LEGACY_INCLUDE_STATE_PLUGINS = frozenset() if has_state_view else frozenset({"compaction", "cron", "shell", "skills", "tape"})
+    LEGACY_INCLUDE_STATE_PLUGINS = frozenset() if has_state_view else frozenset({"automations", "compaction", "shell", "skills", "tape"})
     for pdir in self_plugins:
         pt = pdir / "plugin.toml"
         if not pt.is_file():
@@ -10584,7 +10584,7 @@ if not ui_only:
     # +1 audited pure-Rust image crate (png/jpeg/gif/webp, zero C FFI) for bounded blob thumbnails.
     # +2 audited async WebSocket crates (tokio-tungstenite, futures-util) for packages/computer CDP.
     # +2 audited pure-Rust RustCrypto crates (aes-gcm, p256) for RFC 8291/8292 Web Push & RFC 9180 HPKE.
-    # +1 audited pure-Rust chrono-tz crate (IANA timezone DB, zero C FFI) for packages/cron DST-safe schedules.
+    # +1 audited pure-Rust chrono-tz crate (IANA timezone DB, zero C FFI) for packages/automations DST-safe schedules.
     MAX_WORKSPACE_EXTERNAL_CRATES = 52
     AUDITED_WORKSPACE_EXTERNAL_CRATES = frozenset({
         "aes-gcm", "arc-swap", "async-trait", "axum", "base64", "boa_engine",

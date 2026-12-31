@@ -360,7 +360,7 @@ open standards, open-source systems, or published literature:
     `Inbox` (`packages/services/src/inbox.rs`), `DEFAULT_MAX_BLOB_BYTES = 2 MiB`
     (`packages/services/src/blobs.rs`), `CronTriggerNode` with
     `store_set_trigger_status` and `store_delete_trigger`
-    (`packages/cron/src/trigger.rs`), and MCP
+    (`packages/automations/src/trigger.rs`), and MCP
     `resources/{list,read,subscribe,unsubscribe}` (`packages/mcp/src/`).
 -   **UI engine & server seams:** `54` Light-DOM `<imp-*>` components (`59`
     `.ts` files and `54` paired `.css` files in `clients/web/components/`), `44`
@@ -656,7 +656,8 @@ Widgets preserve all four core design choices inside the unified Block model:
     §6.3).
 3.  **Zero-token default refresh + lifecycle-bound background tasks:** Refresh
     `imp.view@1` widgets via deterministic `StoreReadFilter` / `/api/events` SSE
-    updates (`0` LLM tokens) by default. Gate optional agent or `packages/cron/`
+    updates (`0` LLM tokens) by default. Gate optional agent or
+    `packages/automations/`
     refreshes behind explicit per-block token/run budgets and auto-reap owned
     `CronTriggerNode`s on delete via `owns_trigger` (§5.3).
 4.  **1-source-per-widget discipline & promotion ladder:** Cap direct
@@ -1150,7 +1151,8 @@ preview / constructing (shell -> skeleton -> controls -> live)
 -   **Lifecycle-bound background tasks:** Every block-owned `CronTriggerNode` is
     linked by an `owns_trigger` `TypedEdge` (`block -> cron_trigger`). On
     `soft_closed`, the host pauses it via `store_set_trigger_status`
-    (`packages/cron/src/trigger.rs`); on `restore`, it resumes; on `closed`, a
+    (`packages/automations/src/trigger.rs`); on `restore`, it resumes; on
+    `closed`, a
     `store.commit.after` reaper deletes it via `store_delete_trigger` so
     orphaned jobs never burn quota silently. Enforce explicit per-block
     token/run/CPU/timeout budgets and auto-sleep unviewed watchers when
@@ -1680,7 +1682,8 @@ deferred.*
     `--ui_trace` / `--snapshot_path` pixel regression replay, and zero-copy
     shared-memory (`memfd` / `SCM_RIGHTS`) sandboxed GUI remoting.
 -   **`[P1]` Vibe-authored live dashboards paired with watchers & data sources
-    (`clients/web/`, `packages/cron/`)** *(Substrate subsumed by Blocks §§4.3, 5.3,
+    (`clients/web/`, `packages/automations/`)** *(Substrate subsumed by Blocks
+    §§4.3, 5.3,
     M4(c);
     authoring UX deferred)*: Let users spin up a custom, live-updating dashboard
     from natural language — e.g., tracking long-running multi-stage experiment
@@ -1699,7 +1702,7 @@ deferred.*
         legible.
     -   *Data-source & freshness contracts:* Standardize pull and push bindings
         (`Store` / `/api/events` SSE subscriptions, file/log watchers,
-        deterministic commands, and budgeted `packages/cron/` pollers or
+        deterministic commands, and budgeted `packages/automations/` pollers or
         `Source`
         listeners) with explicit cadence, coalescing/backpressure, LKG
         snapshots, visible staleness and error badges, last-updated timestamps,

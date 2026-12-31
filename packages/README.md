@@ -149,8 +149,15 @@ Runtimes UI, and built-in role profiles live under top-level `agent/`; see
     `DisplayBackend` / `AccessibilityBackend`, direct CDP `browser` backend,
     normalized `0..1000` HiDPI/zoom capture, SSRF/grant/sensitive-action gates,
     monotonic turn taint, and rolling `keep_last_screenshots` pruning.
--   **`cron`** (`packages/cron/`): Non-native `plugin.toml` `Cron` scheduler
-    (`impromptu-cron` NDJSON binary) loading `[[cron]]` via `IMP_CONFIG_PATH`.
+-   **`automations`** (`packages/automations/`): First-class v2 `Protocol`
+    package (`packages/automations/package.toml`,
+    `packages/automations/protocol/PROTOCOL.md`,
+    `packages/automations/ui/plugin.toml`,
+    `packages/automations/state/schemas/`) + `plugin.toml` (`impromptu-cron`
+    NDJSON binary) owning Store-backed `Automation` / `AutomationRun` dispatch
+    (`cron`, `store_event`, `git_commit`, `webhook`, `conversation`, `manual`),
+    `automation.*` tools, `/?view=automations`, and `Cron` (`[[cron]]` /
+    `cron_trigger_*`) scheduling.
 -   **`diff`** (`packages/diff/`): Provider-agnostic Diff Mode `plugin.toml` +
     `Diff` / `DiffGraphSchemas` (`impromptu-diff`, `inproc` + `oop`) owning
     `DiffProvider` / `ReviewProvider` schemas, `patch:` / `jj:` adapters,

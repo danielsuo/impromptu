@@ -1,8 +1,8 @@
 //! Per-plugin embedded UI asset packs (one file per plugin, sorted by `plugin` name).
 
 mod agents;
+mod automations;
 mod computer;
-mod cron;
 mod diff;
 mod flywheel;
 mod models;
@@ -20,12 +20,12 @@ pub const PLUGIN_UI_PACKS: &[EmbeddedPluginUiPack] = &[
         assets: agents::ASSETS,
     },
     EmbeddedPluginUiPack {
-        plugin: "computer",
-        assets: computer::ASSETS,
+        plugin: "automations",
+        assets: automations::ASSETS,
     },
     EmbeddedPluginUiPack {
-        plugin: "cron",
-        assets: cron::ASSETS,
+        plugin: "computer",
+        assets: computer::ASSETS,
     },
     EmbeddedPluginUiPack {
         plugin: "diff",

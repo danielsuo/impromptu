@@ -1,0 +1,48 @@
+# First-party default-enabled `packages/automations` v2 Protocol package (`specs/automations.md`).
+# `[slots.protocol].coordinator` stays omitted because the daemon and command handler receive an
+# injected `StoreBackend` in-process (matching `packages/cos`), and `owns_commands` stays omitted
+# because `core::pkg::validate_package_manifest` requires `<namespace>.*` while the preserved
+# in-process command op is singular `automation.run_now` (see `protocol/PROTOCOL.md`).
+# Similarly, `contract:automations@1` is omitted because `core::pkg::validate_provides_backing`
+# requires a slot-level `[contracts]` declaration; `protocol:automations@1` is the canonical ref.
+schema_version = 2
+name = "automations"
+version = "0.1.0"
+kind = "package"
+namespace = "automations"
+description = "Store-backed Automations protocol: bounded Program and Agent rules over cron, store_event, git_commit, webhook, conversation, and manual triggers."
+license = "Apache-2.0"
+min_imp_version = "0.0.1"
+default_enabled = true
+
+[provides]
+items = [
+  "protocol:automations@1",
+  "schema:automations.automation@1",
+  "schema:automations.run@1",
+]
+
+[[requires.entries]]
+target = "contract:store@1"
+optional = false
+for_slots = ["protocol"]
+
+[slots.ui]
+manifest = "ui/plugin.toml"
+protocol_refs = ["automations@1"]
+types_out = "ui/types.gen.d.ts"
+default_enabled = true
+requires_tier1_fallback = false
+
+[slots.protocol]
+instructions = "protocol/PROTOCOL.md"
+protocol_version = 1
+default_enabled = true
+
+[[slots.state]]
+id = "schemas"
+schemas = [
+  "state/schemas/automation.schema.json",
+  "state/schemas/automation_run.schema.json",
+]
+default_enabled = true

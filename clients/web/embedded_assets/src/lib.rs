@@ -171,8 +171,8 @@ mod tests {
         );
 
         const AGENTS_PACK: EmbeddedPluginAssetSlice = require_plugin_pack("agents");
+        const AUTOMATIONS_PACK: EmbeddedPluginAssetSlice = require_plugin_pack("automations");
         const COMPUTER_PACK: EmbeddedPluginAssetSlice = require_plugin_pack("computer");
-        const CRON_PACK: EmbeddedPluginAssetSlice = require_plugin_pack("cron");
         const DIFF_PACK: EmbeddedPluginAssetSlice = require_plugin_pack("diff");
         const FLYWHEEL_PACK: EmbeddedPluginAssetSlice = require_plugin_pack("flywheel");
         const MODELS_PACK: EmbeddedPluginAssetSlice = require_plugin_pack("models");
@@ -182,8 +182,8 @@ mod tests {
         const VIEWS_PACK: EmbeddedPluginAssetSlice = require_plugin_pack("views");
         const WORKBENCH_PACK: EmbeddedPluginAssetSlice = require_plugin_pack("workbench");
         assert_eq!(lookup_plugin_pack("agents"), Some(AGENTS_PACK));
+        assert_eq!(lookup_plugin_pack("automations"), Some(AUTOMATIONS_PACK));
         assert_eq!(lookup_plugin_pack("computer"), Some(COMPUTER_PACK));
-        assert_eq!(lookup_plugin_pack("cron"), Some(CRON_PACK));
         assert_eq!(lookup_plugin_pack("diff"), Some(DIFF_PACK));
         assert_eq!(lookup_plugin_pack("flywheel"), Some(FLYWHEEL_PACK));
         assert_eq!(lookup_plugin_pack("models"), Some(MODELS_PACK));

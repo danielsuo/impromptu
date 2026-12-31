@@ -1075,7 +1075,7 @@ const AREA_KEYWORDS: &[(&str, &[&str])] = &[
     ("packages/knowledge", &["memory", "knowledge base", "project instructions", "rag"]),
     ("packages/diff", &["diff", "code review", "patch"]),
     ("packages/telemetry", &["telemetry", "otel", "opentelemetry", "tracing"]),
-    ("packages/cron", &["cron", "scheduled task", "scheduler"]),
+    ("packages/automations", &["cron", "scheduled task", "scheduler"]),
     ("packages/git", &["worktree", "git"]),
     ("packages/github", &["pull request", "github action"]),
 ];
