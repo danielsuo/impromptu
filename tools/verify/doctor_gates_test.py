@@ -3912,7 +3912,6 @@ class DoctorGatesTest(unittest.TestCase):
     cargo_p = self.ws / "Cargo.toml"
     base_cargo = cargo_p.read_text(encoding="utf-8")
     ios_cfg = self.ws / "clients/mobile/ios/Config/Signing.xcconfig"
-    android_props = self.ws / "clients/mobile/android/gradle.properties"
 
     # Mobile version file without [workspace.package].version fails closed.
     _write(ios_cfg, "MARKETING_VERSION = 0.0.3\n")
@@ -3928,27 +3927,22 @@ class DoctorGatesTest(unittest.TestCase):
     )
     self._assert_pass(self._run_doctor())
 
-    # Drifted iOS or Android version, and invalid semver, fail closed.
+    # Drifted iOS version and invalid semver fail closed.
     _write(ios_cfg, "MARKETING_VERSION = 0.1.0\n")
     self._assert_fail(self._run_doctor(), "MARKETING_VERSION `0.1.0` drifts")
+    _write(ios_cfg, "MARKETING_VERSION = 0.0.3-rc.1\n")
+    self._assert_fail(self._run_doctor(), "invalid MARKETING_VERSION")
     _write(ios_cfg, "MARKETING_VERSION = 0.0.3\n")
-
-    _write(android_props, "VERSION_NAME=0.0.2\n")
-    self._assert_fail(self._run_doctor(), "VERSION_NAME `0.0.2` drifts")
-    _write(android_props, "VERSION_NAME=0.0.3-rc.1\n")
-    self._assert_fail(self._run_doctor(), "invalid VERSION_NAME")
-    _write(android_props, "VERSION_NAME=0.0.3\n")
     self._assert_pass(self._run_doctor())
 
     # Workflow contract: once .github/workflows exists alongside clients/mobile/ios,
-    # both ios.yml and android.yml are required and strictly checked.
+    # ios.yml is required and strictly checked.
     _write_exec(
         self.ws / "clients/mobile/scripts/release_meta.py", "#!/usr/bin/env python3\n"
     )
     _write_exec(
         self.ws / "clients/mobile/ios/scripts/archive_testflight.sh", "#!/bin/sh\n"
     )
-    _write_exec(self.ws / "clients/mobile/scripts/build_android.sh", "#!/bin/sh\n")
     sha = "a" * 40
 
     def mk_wf(
@@ -3958,7 +3952,6 @@ class DoctorGatesTest(unittest.TestCase):
         num_key: str,
         ver_key: str,
         script: str,
-        gradlew_gate: str = "",
     ) -> str:
       push_main = (
           "(github.event_name == 'push' && github.ref == 'refs/heads/main'"
@@ -3987,7 +3980,7 @@ class DoctorGatesTest(unittest.TestCase):
           " cancel-in-progress: false\n    steps:\n      - uses:"
           f" actions/checkout@{sha}\n        with:\n         "
           f" persist-credentials: false\n  {rel_job}:\n    needs: [changes,"
-          f" build-and-test]\n    if: {gradlew_gate}(startsWith(github.ref,"
+          " build-and-test]\n    if: (startsWith(github.ref,"
           " 'refs/tags/mobile-v') || github.event_name == 'workflow_dispatch'"
           f" || {push_main})\n    runs-on: ubuntu-24.04\n    permissions:\n    "
           "  contents: read\n    concurrency:\n      group:"
@@ -3998,7 +3991,6 @@ class DoctorGatesTest(unittest.TestCase):
       )
 
     ios_wf = self.ws / ".github/workflows/ios.yml"
-    android_wf = self.ws / ".github/workflows/android.yml"
     good_ios = mk_wf(
         "iOS",
         "testflight",
@@ -4007,18 +3999,9 @@ class DoctorGatesTest(unittest.TestCase):
         "MARKETING_VERSION",
         "./clients/mobile/ios/scripts/archive_testflight.sh",
     )
-    good_android = mk_wf(
-        "Android",
-        "play-internal",
-        "android_touched",
-        "VERSION_CODE",
-        "VERSION_NAME",
-        "./clients/mobile/scripts/build_android.sh",
-        "needs.build-and-test.outputs.has_gradlew == 'true' && ",
-    )
-    _write(ios_wf, good_ios)
+    ios_wf.parent.mkdir(parents=True, exist_ok=True)
     self._assert_fail(self._run_doctor(), "missing required mobile workflow")
-    _write(android_wf, good_android)
+    _write(ios_wf, good_ios)
     self._assert_pass(self._run_doctor())
 
     for label, mutated, needle in (
@@ -4089,14 +4072,7 @@ class DoctorGatesTest(unittest.TestCase):
         _write(ios_wf, mutated)
         self._assert_fail(self._run_doctor(), needle)
     _write(ios_wf, good_ios)
-
-    _write(
-        android_wf,
-        good_android.replace(
-            "needs.build-and-test.outputs.has_gradlew == 'true' && ", ""
-        ),
-    )
-    self._assert_fail(self._run_doctor(), "has_gradlew == 'true'")
+    self._assert_pass(self._run_doctor())
 
   def test_r4_execution_zone_and_crate_boundaries(self) -> None:
     pg = _load_path_guards_module(self.vdir / "_path_guards.py")

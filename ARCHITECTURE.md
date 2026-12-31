@@ -221,7 +221,11 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
     -   `clients/web/` (`impromptu_ui`): Loopback-first `axum` HTTP+SSE inspector,
         `AgentServices`, `trace_rpc` queries to `impromptu-tape`, `<imp-frame>`
         (`/api/frame`), and 3-folder `@imp/{theme,core,components}` ES2022
-        frontend.
+        frontend. Also serves as the canonical installable PWA for desktop and
+        Android (100% Web/PWA feature parity, zero WebView skew; a TWA Play
+        Store wrapper is an optional future path), while the standalone native
+        iOS companion lives outside the Cargo workspace in
+        `clients/mobile/ios/`.
     -   `imp/` (`impromptu` lib + thin `imp` binary): Composes `Agent` (`core` +
         `packages/*`) with all 1P plugins in `base` (`[[stack]]` labeled
         directory layers) and thin CLI entrypoint (`imp/src/bin/imp.rs`, `<= 30`

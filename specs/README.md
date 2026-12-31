@@ -117,7 +117,7 @@ Backlog items inside roadmap specs use the following priority markers:
 | [`flywheel.md`](flywheel.md) | Action-first desktop/mobile Flywheel UX, KPIs, controls, and audits. | 2026-12-30 |
 | [`instant-local-ui.md`](instant-local-ui.md) | End-to-end architecture, principles, hard budgets, Rex transfer matrix, M0–M3 roadmap, and permanent four-tier anti-regression/anti-drift ratchets for a zero-wait, local-feeling Impromptu UI across desktop, remote Tailscale, and mobile. | 2026-12-30 |
 | [`keyboard-shortcuts.md`](keyboard-shortcuts.md) | Keyboard-first Workbench, base/plugin shortcuts, and modular overrides. | 2026-12-30 |
-| [`mobile-native.md`](mobile-native.md) | Public iOS and Android companion apps for self-hosted instances. | 2026-12-30 |
+| [`mobile-native.md`](mobile-native.md) | Public iOS companion app and canonical Android PWA for self-hosted instances. | 2026-12-30 |
 | [`model-usage-quota.md`](model-usage-quota.md) | Canonical capability-based usage events, compositional quota constraints, and materialized rollups. | 2026-12-30 |
 | [`offline.md`](offline.md) | Read-through UI cache and durable causal offline write queue. | 2026-12-30 |
 | [`packages.md`](packages.md) | Five-directory depth-1 star layout, six-slot package.toml and imp-bundle.toml format, slot isolation, imp pkg DX, and W0-W5 unbundling. | 2026-12-30 |

@@ -1057,7 +1057,7 @@ l1_unit = ["clients/web/tests/m3a_forms.test.ts"]
 l2_ui = ["clients/web/tests/m3a_forms_cdp.test.ts", "clients/web/tests/m3b_overlays_cdp.test.ts"]
 l3_e2e = "na"
 
-# --- Mobile Zone A, Zone B, and native surfaces (10) ---
+# --- Mobile Zone A, Zone B, and native surfaces (9) ---
 
 [[feature]]
 id = "mobile.zone_a.loading_locked"
@@ -1197,22 +1197,6 @@ owner_ref = "mobile"
 [feature.test_layers]
 l1_unit = ["clients/mobile/rust/tests/mobile_demo_test.rs", "clients/mobile/rust/tests/mobile_fallback_test.rs"]
 l2_ui = ["clients/mobile/tests/zone_a_viewport_cdp.test.ts"]
-l3_e2e = "na"
-
-[[feature]]
-id = "mobile.android.stub"
-title = "Android native app build stub"
-surface = "mobile"
-category = "mobile_native"
-tier = "candidate_cruft"
-status = "planned"
-priority = 3
-paths = ["clients/mobile/scripts/build_android.sh"]
-owner_ref = "mobile"
-notes = "No clients/mobile/android/ project exists yet; build script skips Gradle when gradlew is absent."
-[feature.test_layers]
-l1_unit = "missing"
-l2_ui = "missing"
 l3_e2e = "na"
 
 # --- imp CLI top-level commands (22) ---
@@ -1423,7 +1407,7 @@ status = "implemented"
 priority = 2
 paths = ["clients/mobile/push-relay", "clients/mobile/push-relay/Cargo.toml"]
 owner_ref = "clients/mobile/push-relay"
-notes = "FCM path awaits an Android client."
+notes = "Kept for iOS APNs push; Android uses the canonical installable PWA (FCM path unused)."
 [feature.test_layers]
 l1_unit = ["clients/mobile/push-relay/tests/relay_test.rs", "clients/mobile/push-relay/tests/concurrency_test.rs"]
 l2_ui = "na"
@@ -1614,19 +1598,3 @@ owner_ref = "agent"
 l1_unit = ["tools/verify/test_oss_gates.sh"]
 l2_ui = "na"
 l3_e2e = [".github/workflows/provider-auth-canary.yml"]
-
-[[feature]]
-id = "workflow.android"
-title = "GitHub Actions Android stub workflow"
-surface = "mobile"
-category = "workflow"
-tier = "candidate_cruft"
-status = "planned"
-priority = 3
-paths = [".github/workflows/android.yml"]
-owner_ref = "mobile"
-notes = "Skips Gradle because no clients/mobile/android/ project exists yet."
-[feature.test_layers]
-l1_unit = "missing"
-l2_ui = "na"
-l3_e2e = "na"

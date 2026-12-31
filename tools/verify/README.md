@@ -57,7 +57,7 @@ subdirectory using its path to `tools/verify/<stage>.sh`):
         incl. networked package-install ban, `docs-skill-paths`,
         `ui-skills-inventory-sync`, `agents-md-sync`, `oss-leak-guard` across
         `specs/**/*.md` + `release-workflow-paths`, `mobile-version-sync` +
-        `mobile-workflow-contract` (for `.github/workflows/{ios,android}.yml`),
+        `mobile-workflow-contract` (for `.github/workflows/ios.yml`),
         `specs-index-sync`
         validating `specs/*.md` YAML frontmatter and 1:1 `specs/README.md`
         bijection, `md-path-allowlist`, `crate-inventory-sync`,

@@ -35,6 +35,9 @@ Re-running either command is safe and idempotent: it preserves `config.toml` and
 is already running, the installer automatically configures private HTTPS via
 `imp up --tailscale` (use `--no-tailscale` for localhost-only, or `--tailscale`
 to install or sign in); run `imp pair` anytime for a mobile pairing QR code.
+On mobile, iOS pairs with the native companion app or browser PWA, and Android
+is served by the canonical installable PWA (100% Web/PWA feature parity, zero
+WebView skew; a TWA Play Store wrapper is an optional future path).
 
 ## CLI commands
 

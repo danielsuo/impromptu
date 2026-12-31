@@ -10870,11 +10870,10 @@ if not ui_only:
                             break
                 ci += 1
 
-    # 11k-mobile: lockstep Cargo/mobile version sync & .github/workflows/{ios,android}.yml invariants.
+    # 11k-mobile: lockstep Cargo/mobile version sync & .github/workflows/ios.yml invariants.
     # Pure stdlib (no PyYAML or extra sidecar files) so isolated doctor.sh fixtures stay hermetic.
     _mob_semver_re = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
     _mob_ios_cfg = root / "clients" / "mobile" / "ios" / "Config" / "Signing.xcconfig"
-    _mob_android_props = root / "clients" / "mobile" / "android" / "gradle.properties"
     _mob_cargo = root / "Cargo.toml"
 
     def _read_ws_pkg_versions(cargo_path: Path) -> list[str]:
@@ -10924,13 +10923,6 @@ if not ui_only:
             re.compile(r"^[ \t]*MARKETING_VERSION[ \t]*=[ \t]*([^/\r\n]*?)[ \t]*(?://.*)?$"),
             ("//",),
         ),
-        (
-            _mob_android_props,
-            "clients/mobile/android/gradle.properties",
-            "VERSION_NAME",
-            re.compile(r"^[ \t]*VERSION_NAME[ \t]*=[ \t]*(.*?)[ \t]*$"),
-            ("#", "!"),
-        ),
     ]
     _present_mob_vers = [t for t in _mob_ver_targets if t[0].is_file()]
     if _present_mob_vers and not _ws_vers:
@@ -10950,11 +10942,8 @@ if not ui_only:
 
     _wf_dir = root / ".github" / "workflows"
     _ios_wf = _wf_dir / "ios.yml"
-    _android_wf = _wf_dir / "android.yml"
-    _check_mob_wfs = (
-        _ios_wf.is_file()
-        or _android_wf.is_file()
-        or (_wf_dir.is_dir() and ((mobile_dir / "ios").is_dir() or (mobile_dir / "android").is_dir()))
+    _check_mob_wfs = _ios_wf.is_file() or (
+        _wf_dir.is_dir() and (mobile_dir / "ios").is_dir()
     )
     if _check_mob_wfs:
         _wf_sha_re = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
@@ -10992,7 +10981,6 @@ if not ui_only:
             build_num_key: str,
             version_key: str,
             required_script: str,
-            require_gradlew_gate: bool,
         ) -> None:
             if not wf_path.is_file():
                 add_finding("mobile-workflow-contract", wf_rel, "missing required mobile workflow")
@@ -11186,7 +11174,7 @@ if not ui_only:
                 if version_key in rtxt:
                     has_version_key = True
                 for tok in re.findall(r"(?<![A-Za-z0-9_./-])(\./[A-Za-z0-9_./-]+)", rtxt):
-                    if tok == "./clients/mobile/android/gradlew" or tok.endswith("/"):
+                    if tok.endswith("/"):
                         continue
                     if not (root / tok[2:]).exists():
                         add_finding("mobile-workflow-contract", f"{wf_rel}:{ln}", f"missing local path `{tok}`")
@@ -11246,8 +11234,6 @@ if not ui_only:
                         add_finding("mobile-workflow-contract", wf_rel, f"job `{guarded_job}` if-condition missing `{needle}`")
                 if guarded_job == release_job and "pull_request" in jif:
                     add_finding("mobile-workflow-contract", wf_rel, f"release job `{release_job}` must not trigger on pull_request")
-                if guarded_job == release_job and require_gradlew_gate and "has_gradlew == 'true'" not in jif:
-                    add_finding("mobile-workflow-contract", wf_rel, f"release job `{release_job}` must gate on `has_gradlew == 'true'`")
 
             if not has_build_num:
                 add_finding("mobile-workflow-contract", wf_rel, f"missing monotonic `{build_num_key}: ${{{{ github.run_number }}}}`")
@@ -11259,12 +11245,7 @@ if not ui_only:
         _audit_mobile_workflow(
             _ios_wf, ".github/workflows/ios.yml", "testflight", "ios_touched",
             "CURRENT_PROJECT_VERSION", "MARKETING_VERSION",
-            "./clients/mobile/ios/scripts/archive_testflight.sh", False,
-        )
-        _audit_mobile_workflow(
-            _android_wf, ".github/workflows/android.yml", "play-internal", "android_touched",
-            "VERSION_CODE", "VERSION_NAME",
-            "./clients/mobile/scripts/build_android.sh", True,
+            "./clients/mobile/ios/scripts/archive_testflight.sh",
         )
 
     # 11p2: mobile-theme-parity — fail fast if clients/mobile/ theme assets, Concept B5 AppIcon.png,

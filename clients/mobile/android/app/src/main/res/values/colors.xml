@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <color name="launch_background">#F3F4F6</color>
-    <color name="launch_foreground">#18181B</color>
-    <color name="ic_launcher_background">#18181B</color>
-    <color name="ic_launcher_foreground">#FAFAF9</color>
-    <color name="shortcut_icon_background">#F3F4F6</color>
-    <color name="shortcut_icon_foreground">#18181B</color>
-</resources>

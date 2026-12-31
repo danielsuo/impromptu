@@ -1,7 +1,7 @@
 ---
 title: Mobile Native Companion Apps (iOS & Android)
 status: active
-summary: Public iOS and Android companion apps for self-hosted instances.
+summary: Public iOS companion app and canonical Android PWA for self-hosted instances.
 updated: 2026-12-30
 ---
 
@@ -16,6 +16,15 @@ updated: 2026-12-30
 > `clients/web/src/{server,sse,api*,mvp_*,*_rpc}.rs` reflect the pre-cutover snapshot.
 > The `plugins/` prefix inside the OTA `ui-bundle/` manifest layout (§2.6)
 > remains the on-wire bundle path even though source crates live in `packages/`.
+
+> **Android PWA-first note (2026-12-30):** The partial Zone-A-only Android
+> native WebView stub, its Gradle build script, and its Android CI workflow are
+> retired. **Android is served by the canonical installable PWA**
+> (`clients/web/`), giving 100% Web/PWA feature parity and zero WebView skew; a
+> Trusted Web Activity (TWA) Play Store wrapper remains an optional future path.
+> `clients/mobile/push-relay/` stays intact for iOS APNs push (with its
+> existing FCM HTTP v1 module unused). Earlier Android native WebView design
+> details below are retained as historical context only.
 
 Architecture and deployment specification for public Apple App Store (iOS) and
 Google Play (Android) companion apps that connect to arbitrary self-hosted
@@ -1907,38 +1916,33 @@ Build the static web shell and sync assets into Capacitor first (introduced in
         TestFlight** (up to 100 team users) requires zero App Review; **External
         TestFlight** (up to 10,000 testers via public link) requires one light
         review on the first build.
--   **Android (direct device -> Play Internal Testing / signed APK):**
-    -   *Direct install & sideloading:*
-        `cd clients/mobile/android && ./gradlew installDebug` (or
-        `adb install app-release.apk`). Attach a signed `.apk` to GitHub
-        Releases for store-free sideloading.
-    -   *Play Internal Testing:* `./gradlew bundleRelease` builds an `.aab`
-        signed with the upload keystore (enrolled in Play App Signing). Upload
-        to the **Internal testing** track in Play Console (or via
-        `fastlane supply` in CI)—live via opt-in link in minutes with zero
-        review, then promote the exact same `.aab` through Closed -> Open ->
-        Production.
+-   **Android (canonical installable PWA):**
+    -   *Direct install:* open the instance over HTTPS (e.g. Tailscale Serve or
+        reverse proxy) in Android Chrome, pair via `imp pair`, and choose
+        **Install app** for 100% Web/PWA feature parity and zero WebView skew
+        (no native Gradle APK/AAB build is maintained).
+    -   *Optional future Play Store path:* wrap the canonical PWA in a Trusted
+        Web Activity (TWA) if a Play Store listing is desired later.
 
 ### 7.3 Public Store CI Release & Review Flow (M3.4)
 
 1.  **Lockstep versioning & automated CI (GitHub Actions):**
     `Cargo.toml` `[workspace.package].version` (`X.Y.Z`) stays in lockstep with
-    `clients/mobile/ios/Config/Signing.xcconfig` (`MARKETING_VERSION`) and
-    `clients/mobile/android/gradle.properties` (`VERSION_NAME`, once present), enforced
-    by `clients/mobile/scripts/release_meta.py` and `tools/verify/doctor.sh`
-    (`mobile-version-sync` and `mobile-workflow-contract`). Every non-empty
-    automated export push to `main` advances the patch version monotonically
-    past `origin/main` (preserving an explicit higher `X.Y.Z` on first push and
-    skipping zero-diff exports with no version-only commit). Both workflows run
-    a fast `changes` job on `push` to `main` that compares
-    `github.event.before..github.sha` (with shallow-fetch and full-tree fallback
-    on force-push or zero-SHA) and ignores lockstep version-only edits to
-    `Signing.xcconfig` and `gradle.properties`, so routine `core/`, `packages/`,
-    and `clients/web/` pushes do not trigger mobile uploads. Workflows also accept
-    `mobile-v*` tags and `workflow_dispatch`, pin all actions to 40-hex commit
-    SHAs with `contents: read` permissions, isolate non-PR workflow runs by
-    `github.run_id`, and set `cancel-in-progress: false` on build and
-    release/upload jobs:
+    `clients/mobile/ios/Config/Signing.xcconfig` (`MARKETING_VERSION`),
+    enforced by `clients/mobile/scripts/release_meta.py` and
+    `tools/verify/doctor.sh` (`mobile-version-sync` and
+    `mobile-workflow-contract`). Every non-empty automated export push to `main`
+    advances the patch version monotonically past `origin/main` (preserving an
+    explicit higher `X.Y.Z` on first push and skipping zero-diff exports with no
+    version-only commit). The iOS workflow runs a fast `changes` job on `push`
+    to `main` that compares `github.event.before..github.sha` (with
+    shallow-fetch and full-tree fallback on force-push or zero-SHA) and ignores
+    lockstep version-only edits to `Signing.xcconfig`, so routine non-native
+    `packages/` and `clients/web/` pushes do not trigger TestFlight uploads.
+    The workflow also accepts `mobile-v*` tags and `workflow_dispatch`, pins all
+    actions to 40-hex commit SHAs with `contents: read` permissions, isolates
+    non-PR workflow runs by `github.run_id`, and sets
+    `cancel-in-progress: false` on build and release/upload jobs:
     -   *iOS (`.github/workflows/ios.yml`, `xcode-27`):* triggers automatically
         on `push` to `main` touching `clients/mobile/ios/**`, `clients/mobile/src/**`,
         `clients/mobile/scripts/**`, `clients/mobile/tsconfig.json`, or
@@ -1951,23 +1955,11 @@ Build the static web shell and sync assets into Capacitor first (introduced in
         the lockstep `MARKETING_VERSION` and monotonic `CURRENT_PROJECT_VERSION`
         (`github.run_number`) via `clients/mobile/ios/scripts/archive_testflight.sh`
         (skipping upload cleanly when App Store Connect secrets are absent).
-    -   *Android (`.github/workflows/android.yml`, `ubuntu-24.04`):* triggers
-        automatically on `push` to `main` touching `clients/mobile/android/**`,
-        `clients/mobile/src/**`, `clients/mobile/scripts/**`, `clients/mobile/tsconfig.json`, or
-        `.github/workflows/android.yml` (plus `mobile-v*` tags and
-        `workflow_dispatch` with `upload_play_internal=true`). Validates Zone A
-        web sync and invokes `clients/mobile/scripts/build_android.sh` with the lockstep
-        `VERSION_NAME` and monotonic `VERSION_CODE` (`github.run_number`). While
-        `clients/mobile/android/gradlew` has not yet landed, it skips Gradle cleanly
-        with a step summary; once `clients/mobile/android/gradlew` is present, it runs
-        `./gradlew --no-daemon test assembleRelease bundleRelease` (JDK 21),
-        uploads build artifacts, and runs the `play-internal` job to build a
-        signed APK/AAB and upload the `.aab` to the Google Play `internal` track
-        when `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`,
-        `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`, and
-        `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON` (or `_BASE64`) are configured
-        (skipping upload cleanly when absent; forks may override
-        `IMP_ANDROID_APPLICATION_ID`).
+    -   *Android (canonical installable PWA):* no separate native Android CI
+        workflow runs; Android ships directly from the canonical `clients/web/`
+        bundle validated by `.github/workflows/ci.yml` and released with `imp`
+        via `.github/workflows/release.yml` (a TWA Play Store wrapper is an
+        optional future path).
 2.  **Store review checklist** (policy details in §6):
     -   Upload screenshots, support URL, and privacy-policy URL.
     -   Complete Apple privacy nutrition labels (`PrivacyInfo.xcprivacy`) and
@@ -1991,9 +1983,9 @@ Build the static web shell and sync assets into Capacitor first (introduced in
         fallback to the app-bundled UI.
     -   *Native shell, Zone A, plugin, permission, icon, `ImpHost`, or OS SDK
         changes:* landing on `main` automatically bumps the patch version and
-        kicks off the matching iOS TestFlight and/or Android build workflow (or
-        tag `mobile-vX.Y.Z` for an explicit release) for promotion through
-        TestFlight and Play Internal -> Production.
+        kicks off the iOS TestFlight build workflow (or tag `mobile-vX.Y.Z` for
+        an explicit release) for promotion through TestFlight -> Production;
+        Android receives updates directly via the canonical installable PWA.
 
 ### 7.4 Self-Hosted Server Exposure & PWA Fallback
 
@@ -2066,11 +2058,11 @@ follow in parallel.
 | **M1.6** | `clients/web/scripts/build_frontend.sh`, `clients/web/src/{asset_pack,server,hot_reload,frame}.rs`, `clients/web/core/{platform,sw}.ts`, `packages/workbench/ui/shell.ts` | Aligned with [`offline.md`](./offline.md) `M1.1`–`M1.2`: emit static `clients/web/dist/shell.html` (hashed CSP, relative importmap), serve `GET /shell.html` (`public, max-age=0, must-revalidate`, `ETag` + `304`, `Vary: Accept-Encoding` only, zero `Set-Cookie`, optional `?v=<ui_version>`), immutable matching `?v=<logo_v>` icons, `no-cache` `/manifest.webmanifest`, shared `GET /api/mvp/plugins` precache manifest, version-coherent `boot.js` (`snap:mvp_plugins:<uiVersion>` + `ImpClient` fallback), auth-purged `/plugin-assets/` SW caching + guarded `registerServiceWorker`, `PlatformAdapter` (web default incl. `offline` no-op), and `client.js` & `platform.js` in `OMITTED_CORE_IMPORTS`. *Oracle:* `build_frontend.sh --check`, `/shell.html` header/`ETag`/`304`/`Vary`/`?v=` tests, static-shell boot + version-mismatch refusal test, `PURGE_AUTH` wipes plugin assets, frame importmap excludes `client.js`/`platform.js`. | M2.1 |
 | **M2.1** | `clients/mobile/`, `tools/verify/doctor.sh` | Capacitor iOS 17.5+ / Android API 29+ scaffold (`allowNavigation: []`, Android `appassets.androidplatform.net`), script syncing `clients/web/dist/shell.html` + assets to `clients/mobile/www/`, ATS + `network_security_config.xml`, `PrivacyInfo.xcprivacy`, `doctor.sh` guard forbidding `core`/`imp`/`plugins`/`ui` -> `clients/mobile/`. *Oracle:* clean iOS simulator + Android debug builds; `doctor.sh --strict`. | M2.2, M2.3 |
 | **M2.2** | `clients/mobile/src/`, `clients/mobile/rust/`, `clients/mobile/scripts/sync_bundle.sh` | Zone A bundled TS shell (`@imp/{theme,core,components}`, §2.4): first-launch onboarding & multi-server switcher (URL probe, QR, 8-char code, origin confirmation, health/version & push/unread badges, rename alias, disconnect/revoke, report), Tier 2 `InstanceRegistry` in native Preferences (incl. `offline_shell` + `queued_outbox_count`, §3.5), Tier 1 Keychain/Keystore keyed by `pairing_id`, `instance_id` mismatch fail-closed guard, §3.4 version-skew & offline fallback card, unified Real-UI + seeded `demo.sqlite` Demo Mode over embedded Rust `store` + `impromptu_ui` (retiring bespoke mock demo views completely, §2.6), and fail-closed content-hashed `ui-bundle-manifest.json` hot-reload loader (`UIBundleManager`, `5 s` boot-handshake auto-rollback, pin/reset to bundled UI). *Oracle:* Rust + Swift + TS unit tests and mobile viewport CDP tests covering `InstanceRegistry` persistence + missing-Tier-1 restore (clearing `offline_shell`), spoofed `instance_id`, skew matrix, atomic 3-tier disconnect wipe, real-UI demo CRUD + reset against `demo.sqlite`, and atomic UI bundle hot-reload + corrupt/timeout rollback. | M2.3 |
-| **M2.3** | `clients/mobile/ios/`, `clients/mobile/android/`, `clients/web/src/auth.rs` (OIDC, optional) | Native `InstanceView` plugin: `WKWebsiteDataStore(forIdentifier:)` / AndroidX `Profile` (`MULTI_PROFILE` gate), `POST /api/auth/session` cookie injection + silent refresh, origin/main-frame/subpath-bound `ImpHost` (`imp-host-v1`, incl. `offline.shell_warm_v1` handlers), iOS `NWPathMonitor` + `3 s` probe routing and `.returnCacheDataDontLoad` `/shell.html?v=<warmed_ui_version>` cold offline boot, `.atDocumentStart` subresource-error `WKUserScript`, `5 s`/`8 s` watchdog, single-attempt loop-free Zone A fallback, `WKWebsiteDataStore.remove(forIdentifier:)` atomic wipe (after `WKWebView` teardown), navigation guard, bridge-less SSO proxy auth sheet + per-instance proxy headers + OIDC PKCE, native escape hatch. *Oracle:* adversarial two-instance test (A cannot read B's cookie/IDB/token/HTTP cache; `/api/frame/{cap}` & deny-listed legacy `/widget_frame` see `window.ImpHost === undefined`; `window.Capacitor === undefined`; off-origin redirect blocked); iOS 17.5+ WebKit test confirming `.returnCacheDataDontLoad` hits a warmed `/shell.html?v=<ver>` + `private, immutable` `/plugin-assets/*` after force-quit offline (or hidden JS-disabled `WKWebView` warm fallback), single-attempt Zone A fallback on un-warmed/evicted cache (0 loops), and disconnect wipe removing both HTTP cache and IDB. | M2.4 |
+| **M2.3** | `clients/mobile/ios/`, `clients/web/src/auth.rs` (OIDC, optional) | Native `InstanceView` plugin (iOS; Android uses the canonical installable PWA): `WKWebsiteDataStore(forIdentifier:)` (historical AndroidX `Profile` / `MULTI_PROFILE` gate retired), `POST /api/auth/session` cookie injection + silent refresh, origin/main-frame/subpath-bound `ImpHost` (`imp-host-v1`, incl. `offline.shell_warm_v1` handlers), iOS `NWPathMonitor` + `3 s` probe routing and `.returnCacheDataDontLoad` `/shell.html?v=<warmed_ui_version>` cold offline boot, `.atDocumentStart` subresource-error `WKUserScript`, `5 s`/`8 s` watchdog, single-attempt loop-free Zone A fallback, `WKWebsiteDataStore.remove(forIdentifier:)` atomic wipe (after `WKWebView` teardown), navigation guard, bridge-less SSO proxy auth sheet + per-instance proxy headers + OIDC PKCE, native escape hatch. *Oracle:* adversarial two-instance test (A cannot read B's cookie/IDB/token/HTTP cache; `/api/frame/{cap}` & deny-listed legacy `/widget_frame` see `window.ImpHost === undefined`; `window.Capacitor === undefined`; off-origin redirect blocked); iOS 17.5+ WebKit test confirming `.returnCacheDataDontLoad` hits a warmed `/shell.html?v=<ver>` + `private, immutable` `/plugin-assets/*` after force-quit offline (or hidden JS-disabled `WKWebView` warm fallback), single-attempt Zone A fallback on un-warmed/evicted cache (0 loops), and disconnect wipe removing both HTTP cache and IDB. | M2.4 |
 | **M2.4** | `clients/mobile/`, `clients/web/core/platform.ts`, `packages/workbench/ui/` | `ImpHost` `PlatformAdapter` backend: haptics, gesture-gated `openExternal`, share-out, iOS Share Extension + Android `ACTION_SEND` (native upload to `/api/blobs` for chosen instance), keyboard/safe-area insets -> `--imp-inset-*`, iOS in-`WKWebView` atomic `ui_version` warmer (incl. active `[[stack]]` overlays, `<= 512` URLs / `32 MiB` decoded / `16 MiB` transfer caps, `10 s` debounce, `isExpensive`/`isConstrained`/`lowStorage` gating, `reportQueuedCount`, online `clearShellCache`), offline 15m session-expiry preservation, pause/resume/network-change handshake + SSE catch-up + outbox drain + background `ui_version` revalidation, optional biometric lock. *Oracle:* force-quit airplane-mode cold-launch full-UI test (incl. expired `imp_ui_session`, queued write, buffered deep link, and `[[stack]]` overlay), partial `v2` warm retaining `v1` (0 mixed-version imports), `schema_changed` invalidation, Wi-Fi-to-cellular/reconnect drain + `v2` staging (0 lost/dup ops); TestFlight + Play Internal Testing upload. | M3.3 |
 | **M3.1** | `clients/mobile/push-relay/` (standalone Rust crate) | Stateless relay (`POST /v1/{register,send,revoke}`, `GET /healthz`), AEAD-sealed `relay_token` with `kid` rotation, APNs HTTP/2 + FCM HTTP v1 clients, in-memory rate limits, bounded TTL revocation tombstone cache, optional App Attest / Play Integrity check, zero-PII metrics. *Oracle:* unit/integration tests against mock APNs/FCM (`202`, `401`, `410`, `413`, `429`, revoke, key rotation, zero payload in logs). | M3.2, M3.3 |
 | **M3.2** | `clients/web/src/push.rs` (or `packages/services/`), `clients/web/core/sw.ts` | `PUT\|GET\|DELETE /api/push/subscriptions/{id}` in `devices.db`, `[ui.push].{enabled,allowed_relays}`, RFC 9180 HPKE `e2ee` + `wake` + VAPID `webpush` senders, `PresenceRegistry` active-SSE suppression, async bounded queue with backoff/circuit breaker/`410` prune, SW `push` listener. *Oracle:* cross-language HPKE test vector, `<= 3,584`-byte envelope cap, relay-down non-blocking commit test, `410` auto-delete, VAPID test. | M3.3 |
-| **M3.3** | `clients/mobile/ios/` (NSE), `clients/mobile/android/` (FCM), `clients/mobile/src/` | Per-`pairing_id` P-256 keypair + `sender_tag`, iOS `ImpromptuNotificationService` NSE (decrypt + BFU fallback + `wake` `/api/push/delta` fetch, shipped with silent push, `BGAppRefreshTask`/`BGProcessingTask`, App Group delta cache, lock-safe outbox flush, and Live Activity push-to-update), Android data-only `FirebaseMessagingService` (planned once `clients/mobile/android/` lands), 30d `relay_token` refresh, `POST /v1/revoke` on disconnect, validated deep links (`pairing_id` / `impromptu://open` -> `?view=chat&channel=&thread=`). *Oracle:* locked-device E2EE decrypt, wrong `sender_tag` rejected, `wake` offline fallback, tap opens exact instance + channel + thread, unpair stops delivery. | M3.4 |
+| **M3.3** | `clients/mobile/ios/` (NSE), `clients/mobile/src/` | Per-`pairing_id` P-256 keypair + `sender_tag`, iOS `ImpromptuNotificationService` NSE (decrypt + BFU fallback + `wake` `/api/push/delta` fetch, shipped with silent push, `BGAppRefreshTask`/`BGProcessingTask`, App Group delta cache, lock-safe outbox flush, and Live Activity push-to-update), Android served via canonical PWA Web Push (native `FirebaseMessagingService` retired), 30d `relay_token` refresh, `POST /v1/revoke` on disconnect, validated deep links (`pairing_id` / `impromptu://open` -> `?view=chat&channel=&thread=`). *Oracle:* locked-device E2EE decrypt, wrong `sender_tag` rejected, `wake` offline fallback, tap opens exact instance + channel + thread, unpair stops delivery. | M3.4 |
 | **M3.4** | `clients/mobile/`, `.github/workflows/`, store metadata | Tag-driven `mobile-vX.Y.Z` CI release pipeline (§7.3), `push-relay` deployment (§7.5), native "Report content / issue" + "Disconnect & Revoke" polish, privacy labels / Data Safety / AI-content disclosures, reviewer walkthrough notes, full security & offline regression sweep (incl. iOS cold-offline boot, eviction fallback, and disconnect wipe), App Store + Google Play submission. *Oracle:* clean review-checklist pass on release builds (iOS + Android). | Launch |
 
 <!-- mdformat on -->

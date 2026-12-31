@@ -6,6 +6,12 @@ workspace and compiles strictly against `@imp/theme`, `@imp/core`, and
 `@imp/components` with zero `package.json`, lockfiles, or `node_modules`.
 `core/`, `imp/`, `packages/`, and `clients/web/` must never import from `clients/mobile/`.
 
+This workspace ships the native **iOS** companion (`clients/mobile/ios/`) and
+the standalone E2EE push relay (`clients/mobile/push-relay/`). **Android** is
+served by the canonical installable PWA in `clients/web/` (100% Web/PWA feature
+parity, zero WebView skew; a Trusted Web Activity Play Store wrapper is an
+optional future path).
+
 ## Layout
 
 - `clients/mobile/tsconfig.json` — strict ES2022 config extending `tsconfig.base.json`.
@@ -66,13 +72,10 @@ workspace and compiles strictly against `@imp/theme`, `@imp/core`, and
 - `clients/mobile/scripts/release_meta.py` — stdlib helper for lockstep `X.Y.Z` version
   checks/stamping (`Cargo.toml`, `clients/mobile/rust/Cargo.toml`,
   `clients/mobile/ios/Config/Signing.xcconfig`, `clients/mobile/src/discovery.ts`,
-  `clients/mobile/ios/Sources/ImpromptuIOSCore/Constants.swift`, and
-  `clients/mobile/android/gradle.properties`), dual-track iOS change
-  classification (`ui-only` live OTA publish vs `native-ios` TestFlight archive
-  + OTA publish), and compatible `ota_min_app_version` derivation.
-- `clients/mobile/scripts/build_android.sh` — validates Zone A web sync and runs
-  Android Gradle `test assembleRelease bundleRelease` (skipping Gradle cleanly
-  until `clients/mobile/android/gradlew` lands [planned]).
+  and `clients/mobile/ios/Sources/ImpromptuIOSCore/Constants.swift`), dual-track
+  iOS change classification (`ui-only` live OTA publish vs `native-ios`
+  TestFlight archive + OTA publish), and compatible `ota_min_app_version`
+  derivation.
 - `clients/mobile/tests/` — deterministic unit tests, toolchain/release checks, and
   headless mobile viewport checks.
 - Native iOS host (`clients/mobile/ios/`) consumes `clients/mobile/www/`, `impZoneA`

@@ -5,7 +5,7 @@ Human-facing Impromptu clients consolidated under `clients/`.
 | Directory | Purpose |
 | --- | --- |
 | `clients/web/` | Browser Workbench/PWA, zero-dependency ES2022 Light-DOM design system (`theme/`, `core/`, `components/`, `shell/`, `gallery/`), `impromptu_ui` Rust host, `impromptu_ui_assets` (`embedded_assets/`), `impromptu_ui_manifest` (`manifest/`), UI skills (`skills/`), and frontend build scripts (`scripts/`). See `clients/web/README.md`. |
-| `clients/mobile/` | Native iOS (`ios/`) and Android (`android/`) clients, Zone-A web shell (`src/`), standalone `impromptu_mobile` Rust FFI & bundle verifier (`rust/`), standalone stateless E2EE `impromptu_push_relay` (`push-relay/`), and bundle/theme/release scripts (`scripts/`). See `clients/mobile/README.md`. |
+| `clients/mobile/` | Native iOS (`ios/`) companion, Zone-A web shell (`src/`), standalone `impromptu_mobile` Rust FFI & bundle verifier (`rust/`), standalone stateless E2EE `impromptu_push_relay` (`push-relay/`), and bundle/theme/release scripts (`scripts/`). Android is served by the canonical installable PWA in `clients/web/` (100% Web/PWA feature parity, zero WebView skew; TWA Play Store wrapper optional future path). See `clients/mobile/README.md`. |
 
 ## Common commands
 
