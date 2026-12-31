@@ -55,6 +55,7 @@
     A10000000000000000000051 /* ImpromptuLiveActivityExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = B10000000000000000000093 /* ImpromptuLiveActivityExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
     A10000000000000000000052 /* ImpromptuNotificationService.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = B10000000000000000000094 /* ImpromptuNotificationService.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
     A10000000000000000000053 /* ImpromptuShare.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = B10000000000000000000095 /* ImpromptuShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+    A10000000000000000000061 /* WebViewKeyboardGeometryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000061 /* WebViewKeyboardGeometryTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -106,6 +107,13 @@
       proxyType = 1;
       remoteGlobalIDString = E10000000000000000000005;
       remoteInfo = ImpromptuShare;
+    };
+    C10000000000000000000008 /* PBXContainerItemProxy */ = {
+      isa = PBXContainerItemProxy;
+      containerPortal = F10000000000000000000001 /* Project object */;
+      proxyType = 1;
+      remoteGlobalIDString = E10000000000000000000002;
+      remoteInfo = Impromptu;
     };
 /* End PBXContainerItemProxy section */
 
@@ -174,11 +182,13 @@
     B10000000000000000000049 /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
     B10000000000000000000050 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
     B10000000000000000000051 /* ImpromptuShare.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ImpromptuShare.entitlements; sourceTree = "<group>"; };
+    B10000000000000000000061 /* WebViewKeyboardGeometryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebViewKeyboardGeometryTests.swift; sourceTree = "<group>"; };
     B10000000000000000000091 /* libImpromptuIOSCore.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libImpromptuIOSCore.a; sourceTree = BUILT_PRODUCTS_DIR; };
     B10000000000000000000092 /* Impromptu.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Impromptu.app; sourceTree = BUILT_PRODUCTS_DIR; };
     B10000000000000000000093 /* ImpromptuLiveActivityExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ImpromptuLiveActivityExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
     B10000000000000000000094 /* ImpromptuNotificationService.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ImpromptuNotificationService.appex; sourceTree = BUILT_PRODUCTS_DIR; };
     B10000000000000000000095 /* ImpromptuShare.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ImpromptuShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+    B10000000000000000000096 /* ImpromptuTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ImpromptuTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -221,6 +231,13 @@
       );
       runOnlyForDeploymentPostprocessing = 0;
     };
+    D10000000000000000000006 /* Frameworks */ = {
+      isa = PBXFrameworksBuildPhase;
+      buildActionMask = 2147483647;
+      files = (
+      );
+      runOnlyForDeploymentPostprocessing = 0;
+    };
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -232,6 +249,7 @@
         D20000000000000000000007 /* NotificationService */,
         D20000000000000000000008 /* Share */,
         D20000000000000000000003 /* ImpromptuIOSCore */,
+        D20000000000000000000009 /* ImpromptuTests */,
         D20000000000000000000004 /* Config */,
         B10000000000000000000023 /* Info.plist */,
         B10000000000000000000022 /* PrivacyInfo.xcprivacy */,
@@ -305,6 +323,7 @@
         B10000000000000000000093 /* ImpromptuLiveActivityExtension.appex */,
         B10000000000000000000094 /* ImpromptuNotificationService.appex */,
         B10000000000000000000095 /* ImpromptuShare.appex */,
+        B10000000000000000000096 /* ImpromptuTests.xctest */,
       );
       name = Products;
       sourceTree = "<group>";
@@ -338,6 +357,15 @@
         B10000000000000000000051 /* ImpromptuShare.entitlements */,
       );
       path = Share;
+      sourceTree = "<group>";
+    };
+    D20000000000000000000009 /* ImpromptuTests */ = {
+      isa = PBXGroup;
+      children = (
+        B10000000000000000000061 /* WebViewKeyboardGeometryTests.swift */,
+      );
+      name = ImpromptuTests;
+      path = Tests/ImpromptuTests;
       sourceTree = "<group>";
     };
 /* End PBXGroup section */
@@ -437,6 +465,23 @@
       productReference = B10000000000000000000095 /* ImpromptuShare.appex */;
       productType = "com.apple.product-type.app-extension";
     };
+    E10000000000000000000006 /* ImpromptuTests */ = {
+      isa = PBXNativeTarget;
+      buildConfigurationList = F20000000000000000000007 /* Build configuration list for PBXNativeTarget "ImpromptuTests" */;
+      buildPhases = (
+        D30000000000000000000006 /* Sources */,
+        D10000000000000000000006 /* Frameworks */,
+      );
+      buildRules = (
+      );
+      dependencies = (
+        C20000000000000000000008 /* PBXTargetDependency */,
+      );
+      name = ImpromptuTests;
+      productName = ImpromptuTests;
+      productReference = B10000000000000000000096 /* ImpromptuTests.xctest */;
+      productType = "com.apple.product-type.bundle.unit-test";
+    };
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -466,6 +511,10 @@
             CreatedOnToolsVersion = 16.0;
             ProvisioningStyle = Automatic;
           };
+          E10000000000000000000006 = {
+            CreatedOnToolsVersion = 16.0;
+            TestTargetID = E10000000000000000000002;
+          };
         };
       };
       buildConfigurationList = F20000000000000000000001 /* Build configuration list for PBXProject "Impromptu" */;
@@ -486,6 +535,7 @@
         E10000000000000000000003 /* ImpromptuLiveActivityExtension */,
         E10000000000000000000004 /* ImpromptuNotificationService */,
         E10000000000000000000005 /* ImpromptuShare */,
+        E10000000000000000000006 /* ImpromptuTests */,
       );
     };
 /* End PBXProject section */
@@ -639,6 +689,14 @@
       );
       runOnlyForDeploymentPostprocessing = 0;
     };
+    D30000000000000000000006 /* Sources */ = {
+      isa = PBXSourcesBuildPhase;
+      buildActionMask = 2147483647;
+      files = (
+        A10000000000000000000061 /* WebViewKeyboardGeometryTests.swift in Sources */,
+      );
+      runOnlyForDeploymentPostprocessing = 0;
+    };
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -676,6 +734,11 @@
       isa = PBXTargetDependency;
       target = E10000000000000000000005 /* ImpromptuShare */;
       targetProxy = C10000000000000000000007 /* PBXContainerItemProxy */;
+    };
+    C20000000000000000000008 /* PBXTargetDependency */ = {
+      isa = PBXTargetDependency;
+      target = E10000000000000000000002 /* Impromptu */;
+      targetProxy = C10000000000000000000008 /* PBXContainerItemProxy */;
     };
 /* End PBXTargetDependency section */
 
@@ -998,6 +1061,60 @@
       };
       name = Release;
     };
+    F30000000000000000000013 /* Debug */ = {
+      isa = XCBuildConfiguration;
+      baseConfigurationReference = B10000000000000000000025 /* Signing.xcconfig */;
+      buildSettings = {
+        BUNDLE_LOADER = "$(TEST_HOST)";
+        CODE_SIGNING_ALLOWED = NO;
+        CODE_SIGNING_REQUIRED = NO;
+        GENERATE_INFOPLIST_FILE = YES;
+        LD_RUNPATH_SEARCH_PATHS = (
+          "$(inherited)",
+          "@executable_path/Frameworks",
+          "@loader_path/Frameworks",
+        );
+        PRODUCT_BUNDLE_IDENTIFIER = "$(IMP_BUNDLE_IDENTIFIER).tests";
+        PRODUCT_MODULE_NAME = ImpromptuTests;
+        PRODUCT_NAME = ImpromptuTests;
+        SKIP_INSTALL = YES;
+        SWIFT_EMIT_LOC_STRINGS = NO;
+        SWIFT_INCLUDE_PATHS = (
+          "$(inherited)",
+          "$(BUILT_PRODUCTS_DIR)",
+        );
+        SWIFT_VERSION = 5.0;
+        TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Impromptu.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Impromptu";
+      };
+      name = Debug;
+    };
+    F30000000000000000000014 /* Release */ = {
+      isa = XCBuildConfiguration;
+      baseConfigurationReference = B10000000000000000000025 /* Signing.xcconfig */;
+      buildSettings = {
+        BUNDLE_LOADER = "$(TEST_HOST)";
+        CODE_SIGNING_ALLOWED = NO;
+        CODE_SIGNING_REQUIRED = NO;
+        GENERATE_INFOPLIST_FILE = YES;
+        LD_RUNPATH_SEARCH_PATHS = (
+          "$(inherited)",
+          "@executable_path/Frameworks",
+          "@loader_path/Frameworks",
+        );
+        PRODUCT_BUNDLE_IDENTIFIER = "$(IMP_BUNDLE_IDENTIFIER).tests";
+        PRODUCT_MODULE_NAME = ImpromptuTests;
+        PRODUCT_NAME = ImpromptuTests;
+        SKIP_INSTALL = YES;
+        SWIFT_EMIT_LOC_STRINGS = NO;
+        SWIFT_INCLUDE_PATHS = (
+          "$(inherited)",
+          "$(BUILT_PRODUCTS_DIR)",
+        );
+        SWIFT_VERSION = 5.0;
+        TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Impromptu.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Impromptu";
+      };
+      name = Release;
+    };
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -1051,6 +1168,15 @@
       buildConfigurations = (
         F30000000000000000000011 /* Debug */,
         F30000000000000000000012 /* Release */,
+      );
+      defaultConfigurationIsVisible = 0;
+      defaultConfigurationName = Release;
+    };
+    F20000000000000000000007 /* Build configuration list for PBXNativeTarget "ImpromptuTests" */ = {
+      isa = XCConfigurationList;
+      buildConfigurations = (
+        F30000000000000000000013 /* Debug */,
+        F30000000000000000000014 /* Release */,
       );
       defaultConfigurationIsVisible = 0;
       defaultConfigurationName = Release;

@@ -2844,6 +2844,9 @@ def discover_targets(ios_dir, base_bundle_id="is.suo.impromptu"):
         bid_m = re.search(r'PRODUCT_BUNDLE_IDENTIFIER\s*=\s*"?([^";]+)"?\s*;', block)
         if not ent_m and not bid_m:
             continue
+        # Unsigned app-hosted XCTest bundles inherit their host and are never archived/signed.
+        if not ent_m and "TEST_HOST =" in block and "CODE_SIGNING_ALLOWED = NO;" in block:
+            continue
         assert ent_m and bid_m, f"buildSettings must pair CODE_SIGN_ENTITLEMENTS and PRODUCT_BUNDLE_IDENTIFIER: {block!r}"
         ent_rel = ent_m.group(1).strip()
         bid = bid_m.group(1).strip().replace("$(IMP_BUNDLE_IDENTIFIER)", base_bundle_id)
@@ -3524,6 +3527,10 @@ for needle in (
     "isResettingScrollOffset",
     "SafeInsets.isOuterScrollUnzoomed(",
     "SafeInsets.shouldPinOuterScrollOffset(",
+    "SafeInsets.clampedKeyboardOverlap(",
+    "static func applyKeyboardOverlap(",
+    "obscuredContentInsets",
+    "responds(to: #selector(setter: WKWebView.obscuredContentInsets))",
     "UIView.performWithoutAnimation",
     "bounds.origin",
     "allowsInlineMediaPlayback = true",
@@ -3541,11 +3548,16 @@ assert isinstance(info_plist.get("NSPhotoLibraryAddUsageDescription"), str) and 
 )
 pbxproj = (root / "clients/mobile/ios/Impromptu.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
 assert "WebViewShell.swift" in pbxproj and "EmbeddedDemoServer.swift" not in pbxproj
+assert "WebViewKeyboardGeometryTests.swift" in pbxproj and 'productType = "com.apple.product-type.bundle.unit-test";' in pbxproj
+scheme = (root / "clients/mobile/ios/Impromptu.xcodeproj/xcshareddata/xcschemes/Impromptu.xcscheme").read_text(encoding="utf-8")
+assert 'BlueprintName = "ImpromptuTests"' in scheme and 'buildForArchiving = "NO"' in scheme
 
 rvc = (ios_app / "RootViewController.swift").read_text(encoding="utf-8")
 for needle in (
     "WebViewShell.makeConfiguration(",
     "WebViewShell.makeWebView(",
+    "WebViewShell.applyKeyboardOverlap(",
+    "forNativelyResizedViewport()",
     "zoneAScrollPinner",
     "WebViewDownloadCoordinator",
     "WebDownloadPolicy.allowsZoneADownload(",
@@ -3583,6 +3595,8 @@ for needle in (
     "public static func keyboardTransition(",
     "public static func isOuterScrollUnzoomed(",
     "public static func shouldPinOuterScrollOffset(",
+    "public static func clampedKeyboardOverlap(",
+    "public func forNativelyResizedViewport()",
     "public func toEventJSONValue(hostHeight:",
     "public enum WebDownloadPolicy",
     "public enum ExternalLinkActivationPolicy",
@@ -3596,6 +3610,7 @@ for needle in (
     "data-imp-host-height",
     "window.scrollTo(0, 0)",
     "addListener.call(window, 'resize'",
+    "function syncViewportInsets()",
     "addListener.call(window, 'scroll'",
 ):
     assert needle in bridge, f"BridgeEnvelope.swift missing keyboard-viewport/shell guard: {needle}"
@@ -3607,6 +3622,9 @@ ivm = (ios_app / "InstanceViewManager.swift").read_text(encoding="utf-8")
 for needle in (
     "WebViewShell.makeConfiguration(",
     "WebViewShell.makeWebView(",
+    "WebViewShell.applyKeyboardOverlap(",
+    "forNativelyResizedViewport()",
+    "clearKeyboardOverlap()",
     "WebViewShell.teardown(",
     "WebDownloadPolicy.allowsZoneBDownload(",
     "ExternalLinkActivationPolicy.isAllowed(",

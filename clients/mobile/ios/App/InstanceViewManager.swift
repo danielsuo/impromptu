@@ -246,6 +246,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     private let warmer = HiddenShellHTMLWarmer()
     private let scrollPinner = PinnedWebViewScrollDelegate()
     private var webView: WKWebView?
+    private var webViewBottomConstraint: NSLayoutConstraint?
     private var gate: ImpHostGate
     private var eventChannel: String
     private var eventToken: String
@@ -347,11 +348,13 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
 
         containerView.addSubview(wv)
         containerView.addSubview(loadingMask)
+        let bottomConstraint = wv.bottomAnchor.constraint(equalTo: containerView.bottomAnchor)
+        self.webViewBottomConstraint = bottomConstraint
         NSLayoutConstraint.activate([
             wv.topAnchor.constraint(equalTo: containerView.topAnchor),
             wv.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
             wv.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
-            wv.bottomAnchor.constraint(equalTo: containerView.bottomAnchor),
+            bottomConstraint,
             loadingMask.topAnchor.constraint(equalTo: containerView.topAnchor),
             loadingMask.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
             loadingMask.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
@@ -359,6 +362,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             spinner.centerXAnchor.constraint(equalTo: loadingMask.centerXAnchor),
             spinner.centerYAnchor.constraint(equalTo: loadingMask.centerYAnchor),
         ])
+        applyNativeKeyboardOverlap(initialInsets.keyboard)
     }
 
     var isWarmOnline: Bool {
@@ -745,25 +749,58 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             )
             webView = nil
         }
+        webViewBottomConstraint = nil
         containerView.removeFromSuperview()
     }
 
+    func applyNativeKeyboardOverlap(_ overlap: Double) {
+        guard let webView, let webViewBottomConstraint else { return }
+        WebViewShell.applyKeyboardOverlap(
+            CGFloat(overlap),
+            to: webView,
+            bottomConstraint: webViewBottomConstraint,
+            layoutHost: containerView
+        )
+    }
+
+    func clearKeyboardOverlap() {
+        guard latestInsets.keyboard > 0 else {
+            applyNativeKeyboardOverlap(0)
+            return
+        }
+        updateInsets(
+            SafeInsets(
+                top: latestInsets.top,
+                right: latestInsets.right,
+                bottom: latestInsets.bottom,
+                left: latestInsets.left,
+                keyboard: 0
+            )
+        )
+    }
+
     func updateInsets(_ insets: SafeInsets) {
+        applyNativeKeyboardOverlap(insets.keyboard)
         resetKeyboardScrollOffsetIfUnzoomed()
-        if insets != latestInsets {
+        if insets.forNativelyResizedViewport() != latestInsets.forNativelyResizedViewport() {
             installBootstrapScript(
                 initialInsets: insets,
                 enableOfflineBootGuard: scriptOfflineGuardEnabled,
                 bootGeneration: scriptBootGeneration,
                 rotateEventChannel: false
             )
+        } else {
+            latestInsets = insets
         }
         emitInsets(insets)
     }
 
     private func emitInsets(_ insets: SafeInsets) {
-        let hostHeight = webView.map { Double($0.bounds.height) }
-        emitEvent(kind: "insets", payload: insets.toEventJSONValue(hostHeight: hostHeight))
+        let webInsets = insets.forNativelyResizedViewport()
+        let hostHeight = containerView.bounds.height > 0
+            ? Double(containerView.bounds.height)
+            : webView.map { Double($0.bounds.height) }
+        emitEvent(kind: "insets", payload: webInsets.toEventJSONValue(hostHeight: hostHeight))
     }
 
     func resetKeyboardScrollOffsetIfUnzoomed() {
@@ -805,6 +842,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             latestConstraints = initialConstraints
         }
         scriptOfflineGuardEnabled = enableOfflineBootGuard
+        applyNativeKeyboardOverlap(initialInsets.keyboard)
         guard let ucc = webView?.configuration.userContentController else { return }
         if rotateEventChannel {
             eventChannel = "__imp_host_ev_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
@@ -815,7 +853,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             pairedServer: serverURL,
             eventChannel: eventChannel,
             eventToken: eventToken,
-            initialInsets: initialInsets,
+            initialInsets: initialInsets.forNativelyResizedViewport(),
             enableOfflineBootGuard: enableOfflineBootGuard,
             bootGeneration: bootGeneration,
             capabilities: gate.capabilities,
@@ -1598,6 +1636,7 @@ final class InstanceViewManager {
         var releasedPairingId = ""
         if let id = activePairingId, let slot = slots[id] {
             slot.cancelInFlightWarm()
+            slot.clearKeyboardOverlap()
             slot.emitEvent(kind: "pause", payload: nil)
             slot.containerView.isHidden = true
             if endLiveActivity {
@@ -2200,6 +2239,7 @@ final class InstanceViewManager {
             prev.cancelInFlightWarm()
             prev.emitEvent(kind: "pause", payload: nil)
             prev.containerView.endEditing(true)
+            prev.clearKeyboardOverlap()
             prev.containerView.isHidden = true
             let prevTrimmed = prev.instanceId.trimmingCharacters(in: .whitespacesAndNewlines)
             if !prevTrimmed.isEmpty && prevTrimmed != nextInstanceId {

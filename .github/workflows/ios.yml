@@ -489,6 +489,48 @@ jobs:
           test -s "${APP_BUNDLE}/PlugIns/ImpromptuShare.appex/Info.plist"
           test -s "${APP_BUNDLE}/PlugIns/ImpromptuShare.appex/PrivacyInfo.xcprivacy"
 
+      - name: Run iOS Simulator WKWebView geometry tests
+        run: |
+          set -euo pipefail
+          SIM_INFO="$(xcrun simctl list devices available -j | python3 -c '
+          import json, re, sys
+          data = json.load(sys.stdin).get("devices", {})
+          cands = []
+          for rt, devs in data.items():
+              m = re.search(r"SimRuntime\.iOS-(\d+)-(\d+)(?:-(\d+))?$", rt)
+              if not m:
+                  continue
+              ver = tuple(int(g or 0) for g in m.groups())
+              for d in devs:
+                  name = d.get("name", "")
+                  if d.get("isAvailable") and name.startswith("iPhone") and d.get("udid"):
+                      cands.append((ver, "SE" not in name, "Pro" in name and "Max" not in name, name, d["udid"]))
+          if not cands:
+              raise SystemExit("error: no available iPhone iOS Simulator runtime found")
+          cands.sort(reverse=True)
+          ver, _, _, name, udid = cands[0]
+          print(f"{udid}\t{name}\t{ver[0]}.{ver[1]}.{ver[2]}")
+          ')"
+          SIM_UDID="$(printf '%s' "${SIM_INFO}" | cut -f1)"
+          SIM_NAME="$(printf '%s' "${SIM_INFO}" | cut -f2)"
+          SIM_VER="$(printf '%s' "${SIM_INFO}" | cut -f3)"
+          echo "[ios-sim] Running ImpromptuTests on ${SIM_NAME} (iOS ${SIM_VER}, ${SIM_UDID})"
+          xcodebuild test \
+            -project clients/mobile/ios/Impromptu.xcodeproj \
+            -scheme Impromptu \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            -only-testing:ImpromptuTests \
+            -derivedDataPath "${RUNNER_TEMP}/DerivedData" \
+            MODULE_CACHE_DIR="${HOME}/Library/Developer/Xcode/DerivedData/ModuleCache.noindex" \
+            ARCHS=arm64 \
+            CARGO_PROFILE_DEV_DEBUG=0 \
+            IMP_SKIP_WEB_SYNC=1 \
+            IMP_SKIP_BUNDLE_SYNC=1 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+
       - name: Prune first-party Rust artifacts before cache save
         if: steps.rust_cache.outputs.cache-hit != 'true'
         run: |
@@ -709,6 +751,49 @@ jobs:
           test -d "${APP_BUNDLE}/PlugIns/ImpromptuShare.appex"
           test -s "${APP_BUNDLE}/PlugIns/ImpromptuShare.appex/Info.plist"
           test -s "${APP_BUNDLE}/PlugIns/ImpromptuShare.appex/PrivacyInfo.xcprivacy"
+
+      - name: Run iOS Simulator WKWebView geometry tests
+        if: steps.supersede.outputs.superseded != 'true'
+        run: |
+          set -euo pipefail
+          SIM_INFO="$(xcrun simctl list devices available -j | python3 -c '
+          import json, re, sys
+          data = json.load(sys.stdin).get("devices", {})
+          cands = []
+          for rt, devs in data.items():
+              m = re.search(r"SimRuntime\.iOS-(\d+)-(\d+)(?:-(\d+))?$", rt)
+              if not m:
+                  continue
+              ver = tuple(int(g or 0) for g in m.groups())
+              for d in devs:
+                  name = d.get("name", "")
+                  if d.get("isAvailable") and name.startswith("iPhone") and d.get("udid"):
+                      cands.append((ver, "SE" not in name, "Pro" in name and "Max" not in name, name, d["udid"]))
+          if not cands:
+              raise SystemExit("error: no available iPhone iOS Simulator runtime found")
+          cands.sort(reverse=True)
+          ver, _, _, name, udid = cands[0]
+          print(f"{udid}\t{name}\t{ver[0]}.{ver[1]}.{ver[2]}")
+          ')"
+          SIM_UDID="$(printf '%s' "${SIM_INFO}" | cut -f1)"
+          SIM_NAME="$(printf '%s' "${SIM_INFO}" | cut -f2)"
+          SIM_VER="$(printf '%s' "${SIM_INFO}" | cut -f3)"
+          echo "[ios-sim] Running ImpromptuTests on ${SIM_NAME} (iOS ${SIM_VER}, ${SIM_UDID})"
+          xcodebuild test \
+            -project clients/mobile/ios/Impromptu.xcodeproj \
+            -scheme Impromptu \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            -only-testing:ImpromptuTests \
+            -derivedDataPath "${RUNNER_TEMP}/DerivedData" \
+            MODULE_CACHE_DIR="${HOME}/Library/Developer/Xcode/DerivedData/ModuleCache.noindex" \
+            ARCHS=arm64 \
+            CARGO_PROFILE_DEV_DEBUG=0 \
+            IMP_SKIP_WEB_SYNC=1 \
+            IMP_SKIP_BUNDLE_SYNC=1 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
 
       - name: Re-check supersede before starting TestFlight archive & upload
         if: steps.supersede.outputs.superseded != 'true' && steps.secrets_check.outputs.configured == 'true'

@@ -4138,8 +4138,13 @@ describe('instance.wipeSpacePartition and isValidWorkbenchSpaceId', () => {
     bState.innerHeight = 874;
     assert.equal(bApply({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336 }), 336);
     assert.equal(bStyles.get('--imp-inset-kb'), undefined);
-    // Verify resize handler does not clobber manual --imp-inset-kb when currentInsets.keyboard === 0.
-    assert.match(bridgeSrc, /if \(currentInsets\.keyboard > 0\) applyInsetVars\(currentInsets\); else computeEffectiveKb\(0\);/);
+    // Verify resize handler does not clobber manual --imp-inset-kb when currentInsets.keyboard === 0,
+    // and keeps effective insets synced on both window.resize and visualViewport.resize.
+    assert.match(
+      bridgeSrc,
+      /if \(currentInsets\.keyboard > 0\) \{\s*const effKb = applyInsetVars\(currentInsets\);[\s\S]*?\} else \{\s*computeEffectiveKb\(0\);\s*\}/,
+    );
+    assert.match(bridgeSrc, /addListener\.call\(window, 'resize', syncViewportInsets, true\);/);
 
     // Hyphenated short-code /pair#code= QR scan populates both server URL and pairing code and pauses on confirm_origin.
     const qrParsed = parsePairingUri('https://box.tail1234.ts.net/pair#code=K7M4-P9Q2');

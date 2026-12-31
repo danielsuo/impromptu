@@ -945,6 +945,30 @@ public struct SafeInsets: Equatable, Sendable {
         }
     }
 
+    /// Clamps a docked keyboard overlap to `[0, hostHeight - 1]` when `hostHeight` is finite and
+    /// positive (or `[0, .infinity)` before initial layout), returning `0` for non-finite values.
+    public static func clampedKeyboardOverlap(_ overlap: Double, hostHeight: Double) -> Double {
+        guard overlap.isFinite, overlap > 0 else { return 0 }
+        guard hostHeight.isFinite, hostHeight > 0 else { return overlap }
+        return min(overlap, max(0, hostHeight - 1))
+    }
+
+    /// Returns the `SafeInsets` reported to web content when the native host already shrinks
+    /// the `WKWebView` layout viewport by `keyboard` (`obscuredContentInsets` on iOS 26+ or the
+    /// bottom layout constraint on iOS 17.5–25). Reports `keyboard: 0` so neither
+    /// `BridgeEnvelope` nor older/cached server shells double-shrink `<imp-shell>` before
+    /// WebKit commits the resized viewport, and subtracts the covered portion of `bottom` so
+    /// `--imp-inset-bottom` matches `env(safe-area-inset-bottom)`.
+    public func forNativelyResizedViewport() -> SafeInsets {
+        SafeInsets(
+            top: top,
+            right: right,
+            bottom: max(0, bottom - keyboard),
+            left: left,
+            keyboard: 0
+        )
+    }
+
     public func toJSONValue() -> JSONValue {
         .object([
             "top": .double(top),
@@ -1703,6 +1727,7 @@ public enum ImpHostScripts {
           let insetHostW = 0;
           let insetHostH = 0;
           let insetWasShrunk = false;
+          let lastEmittedEffKb = -1;
           let dispatchingInsetResize = false;
           let insetSettleRaf = 0;
           function isEditableActive() {
@@ -2001,10 +2026,29 @@ public enum ImpHostScripts {
             addListener.call(window, 'unhandledrejection', onRejection, false);
           }
 
-          addListener.call(window, 'resize', () => {
+          function syncViewportInsets() {
             if (dispatchingInsetResize) return;
-            if (currentInsets.keyboard > 0) applyInsetVars(currentInsets); else computeEffectiveKb(0);
-          }, true);
+            if (currentInsets.keyboard > 0) {
+              const effKb = applyInsetVars(currentInsets);
+              if (effKb !== lastEmittedEffKb) {
+                lastEmittedEffKb = effKb;
+                emit(listeners.insets, makeEffectiveInsets(currentInsets, effKb), true);
+              }
+            } else {
+              computeEffectiveKb(0);
+            }
+          }
+          addListener.call(window, 'resize', syncViewportInsets, true);
+          // iOS 27.3+ WebKit commits interactive-widget=resizes-content via visualViewport.resize
+          // without always firing window.resize first; keep effective insets in sync on both.
+          const initVv = window.visualViewport;
+          if (initVv && typeof initVv.addEventListener === 'function') {
+            if (typeof EventTarget === 'function' && initVv instanceof EventTarget) {
+              addListener.call(initVv, 'resize', syncViewportInsets, { passive: true });
+            } else {
+              initVv.addEventListener('resize', syncViewportInsets, { passive: true });
+            }
+          }
           addListener.call(window, 'scroll', () => {
             if (resetOuterScroll(false)) dispatchInsetResize();
           }, { passive: true });
@@ -2077,6 +2121,7 @@ public enum ImpHostScripts {
               insetHostW = rawHostH > 0 && typeof window !== 'undefined' && typeof window.innerWidth === 'number' ? window.innerWidth : 0;
               currentInsets = normalizeInsets(payload);
               const effKb = applyInsetVars(currentInsets);
+              lastEmittedEffKb = effKb;
               resetOuterScroll(true);
               emit(listeners.insets, makeEffectiveInsets(currentInsets, effKb), true);
               dispatchInsetResize();

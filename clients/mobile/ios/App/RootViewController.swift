@@ -33,6 +33,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         .standardizedFileURL
     private var zoneASchemeHandler: ZoneASchemeHandler!
     private var zoneAWebView: WKWebView!
+    private var zoneABottomConstraint: NSLayoutConstraint!
     private var zoneAReady = false
     private var zoneANativeIntakeReady = false
     private var zoneAResolveGeneration: UInt64 = 0
@@ -308,11 +309,13 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         self.zoneAWebView = wv
 
         view.addSubview(wv)
+        let bottomConstraint = wv.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        self.zoneABottomConstraint = bottomConstraint
         NSLayoutConstraint.activate([
             wv.topAnchor.constraint(equalTo: view.topAnchor),
             wv.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             wv.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            wv.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            bottomConstraint,
         ])
     }
 
@@ -734,21 +737,21 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         instanceManager.resetKeyboardScrollOffsetIfUnzoomed()
     }
 
-    private func currentSafeInsets() -> SafeInsets {
+    private func currentSafeInsets(includeKeyboard: Bool = true) -> SafeInsets {
         let sa = view.safeAreaInsets
         return SafeInsets(
             top: Double(sa.top),
             right: Double(sa.right),
             bottom: Double(sa.bottom),
             left: Double(sa.left),
-            keyboard: Double(keyboardHeight)
+            keyboard: includeKeyboard ? Double(keyboardHeight) : 0
         )
     }
 
     private func syncInsets() {
-        let insets = currentSafeInsets()
-        instanceManager.updateInsets(insets)
-        updateZoneAInsets(insets)
+        let zoneBVisible = !zoneBContainer.isHidden
+        instanceManager.updateInsets(currentSafeInsets(includeKeyboard: zoneBVisible))
+        updateZoneAInsets(currentSafeInsets(includeKeyboard: !zoneBVisible))
     }
 
     private func syncHostConstraints(_ constraints: HostConstraints) {
@@ -782,15 +785,25 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     private func updateZoneAInsets(_ insets: SafeInsets) {
-        guard let zoneAWebView, zoneAWebView.url != nil else { return }
+        guard let zoneAWebView else { return }
+        if let zoneABottomConstraint {
+            WebViewShell.applyKeyboardOverlap(
+                CGFloat(insets.keyboard),
+                to: zoneAWebView,
+                bottomConstraint: zoneABottomConstraint,
+                layoutHost: view
+            )
+        }
         zoneAWebView.resetKeyboardScrollOffsetIfUnzoomed()
+        guard zoneAWebView.url != nil else { return }
+        let webInsets = insets.forNativelyResizedViewport()
         zoneAWebView.callAsyncJavaScript(
             ImpHostScripts.zoneASafeAreaSyncScript,
             arguments: [
-                "top": insets.top,
-                "right": insets.right,
-                "bottom": insets.bottom,
-                "left": insets.left,
+                "top": webInsets.top,
+                "right": webInsets.right,
+                "bottom": webInsets.bottom,
+                "left": webInsets.left,
             ],
             in: nil,
             in: .page
@@ -803,6 +816,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         view.bringSubviewToFront(zoneBContainer)
         zoneAWebView.isAccessibilityElement = false
         zoneAWebView.accessibilityElementsHidden = true
+        syncInsets()
         syncHostSurfaceAppearance()
         dismissTransientUIBundleFeedback()
         syncUIBundleBanner()
@@ -2267,7 +2281,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         if let current = zoneACurrentNavigation, navigation == current {
             zoneACurrentLoadCommitted = true
         }
-        updateZoneAInsets(currentSafeInsets())
+        updateZoneAInsets(currentSafeInsets(includeKeyboard: zoneBContainer.isHidden))
         updateZoneAConstraints(networkMonitor.currentConstraints())
     }
 
@@ -2278,7 +2292,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         zoneACurrentLoadCommitted = true
         zoneAReady = true
         zoneANativeIntakeReady = true
-        updateZoneAInsets(currentSafeInsets())
+        updateZoneAInsets(currentSafeInsets(includeKeyboard: zoneBContainer.isHidden))
         let constraints = networkMonitor.currentConstraints()
         updateZoneAConstraints(constraints)
         emitZoneAEvent(.hostConstraints(constraints))
@@ -2507,7 +2521,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     func instanceViewManagerCurrentInsets(_ manager: InstanceViewManager) -> SafeInsets {
-        currentSafeInsets()
+        currentSafeInsets(includeKeyboard: !zoneBContainer.isHidden)
     }
 
     // MARK: - BackgroundEngineHostDelegate

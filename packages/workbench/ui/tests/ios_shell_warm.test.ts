@@ -1360,13 +1360,14 @@ describe('iOS WKWebsiteDataStore offline shell warmer & Zone B bridge', () => {
     Object.defineProperty(doc, 'activeElement', {
       get: () => (vp.activeTag ? { tagName: vp.activeTag, isContentEditable: false } : null),
     });
-    const vv = {
-      get width() { return vp.innerWidth; },
-      get height() { return vp.vvHeight; },
-      get offsetTop() { return vp.vvOffsetTop; },
-      get offsetLeft() { return vp.vvOffsetLeft; },
-      get scale() { return vp.scale; },
-    };
+    const vv = new EventTarget();
+    Object.defineProperties(vv, {
+      width: { get: () => vp.innerWidth },
+      height: { get: () => vp.vvHeight },
+      offsetTop: { get: () => vp.vvOffsetTop },
+      offsetLeft: { get: () => vp.vvOffsetLeft },
+      scale: { get: () => vp.scale },
+    });
     Object.defineProperties(win, {
       innerWidth: { get: () => vp.innerWidth },
       innerHeight: { get: () => vp.innerHeight },
@@ -1535,6 +1536,39 @@ describe('iOS WKWebsiteDataStore offline shell warmer & Zone B bridge', () => {
     vp.scale = 1;
     vp.scrollY = 0;
     emitNativeInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0, hostHeight: 844 });
+
+    // (f2) iOS 27.3+ resizes-content fires visualViewport.resize WITHOUT window.resize after
+    // keyboardWillChangeFrame emitted keyboard: 396 at full height -> re-emits effective 0 once.
+    vp.activeTag = 'TEXTAREA';
+    vp.innerHeight = 874;
+    vp.vvHeight = 874;
+    emittedToOldServer.length = 0;
+    emitNativeInsets({ top: 62, right: 0, bottom: 34, left: 0, keyboard: 396, hostHeight: 874 });
+    assert.deepEqual(emittedToOldServer, [396]);
+    vp.innerHeight = 478;
+    vp.vvHeight = 478;
+    vv.dispatchEvent(new Event('resize'));
+    vv.dispatchEvent(new Event('resize'));
+    assert.deepEqual(emittedToOldServer, [396, 0], 'visualViewport.resize re-emits effective 0 once without window.resize');
+    assert.equal(rawHost.insets.get().keyboard, 0);
+
+    // (f3) Natively resized viewport payload (forNativelyResizedViewport: keyboard=0, bottom=0)
+    // never emits non-zero keyboard to legacy listeners even before innerHeight shrinks.
+    vp.activeTag = '';
+    vp.innerHeight = 874;
+    vp.vvHeight = 874;
+    emitNativeInsets({ top: 62, right: 0, bottom: 34, left: 0, keyboard: 0, hostHeight: 874 });
+    emittedToOldServer.length = 0;
+    vp.activeTag = 'TEXTAREA';
+    emitNativeInsets({ top: 62, right: 0, bottom: 0, left: 0, keyboard: 0, hostHeight: 874 });
+    assert.deepEqual(emittedToOldServer, [0]);
+    assert.equal(attrs.get('data-imp-host-kb'), '0');
+    assert.equal(css.get('--imp-inset-bottom'), '0px');
+    vp.activeTag = '';
+    vp.innerHeight = 844;
+    vp.vvHeight = 844;
+    emitNativeInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0, hostHeight: 844 });
+    assert.equal(css.get('--imp-inset-bottom'), '34px');
 
     // (g) Manual --imp-inset-kb is not clobbered by resize while native keyboard === 0.
     css.set('--imp-inset-kb', '220px');

@@ -5,7 +5,9 @@
       --_inset-e: var(--imp-inset-right);
       position: relative;
       display: grid;
-      grid-template-rows: auto minmax(0, 1fr) auto;
+      /* max-content keeps topbar/bottombar flex panes from crushing below content height on
+         transiently short viewports (WebKit caches shrunk auto-track block sizes permanently). */
+      grid-template-rows: max-content minmax(0, 1fr) max-content;
       grid-template-columns: auto minmax(0, 1fr) auto;
       box-sizing: border-box;
       inline-size: 100%;

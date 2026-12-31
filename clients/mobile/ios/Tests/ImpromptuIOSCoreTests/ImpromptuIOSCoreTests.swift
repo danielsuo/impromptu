@@ -4750,6 +4750,34 @@ final class ImpromptuIOSCoreTests: XCTestCase {
             SafeInsets.keyboardTransition(previousHeight: 336, event: .willChangeFrame(overlap: .nan)),
             KeyboardViewportTransition(keyboardHeight: 0, shouldSyncAllInsets: true, shouldResetScrollOffsets: true)
         )
+
+        // Native keyboard viewport shrinking reports keyboard=0 and subtracts the covered
+        // portion of bottom safe area so older/cached server shells never double-shrink.
+        XCTAssertEqual(
+            SafeInsets(top: 62, right: 0, bottom: 34, left: 0, keyboard: 396).forNativelyResizedViewport(),
+            SafeInsets(top: 62, right: 0, bottom: 0, left: 0, keyboard: 0)
+        )
+        XCTAssertEqual(
+            SafeInsets(top: 62, right: 0, bottom: 34, left: 0, keyboard: 44).forNativelyResizedViewport(),
+            SafeInsets(top: 62, right: 0, bottom: 0, left: 0, keyboard: 0)
+        )
+        XCTAssertEqual(
+            SafeInsets(top: 62, right: 0, bottom: 34, left: 0, keyboard: 20).forNativelyResizedViewport(),
+            SafeInsets(top: 62, right: 0, bottom: 14, left: 0, keyboard: 0)
+        )
+        XCTAssertEqual(
+            SafeInsets(top: 62, right: 12, bottom: 34, left: 12, keyboard: 0).forNativelyResizedViewport(),
+            SafeInsets(top: 62, right: 12, bottom: 34, left: 12, keyboard: 0)
+        )
+        XCTAssertEqual(SafeInsets.clampedKeyboardOverlap(396, hostHeight: 874), 396)
+        XCTAssertEqual(SafeInsets.clampedKeyboardOverlap(9999, hostHeight: 874), 873)
+        XCTAssertEqual(SafeInsets.clampedKeyboardOverlap(396, hostHeight: 0), 396)
+        XCTAssertEqual(SafeInsets.clampedKeyboardOverlap(-10, hostHeight: 874), 0)
+        XCTAssertEqual(SafeInsets.clampedKeyboardOverlap(.nan, hostHeight: 874), 0)
+        XCTAssertEqual(SafeInsets.clampedKeyboardOverlap(.infinity, hostHeight: 874), 0)
+        XCTAssertEqual(SafeInsets.clampedKeyboardOverlap(5, hostHeight: 0.5), 0)
+        XCTAssertTrue(script.contains("function syncViewportInsets()"))
+        XCTAssertTrue(script.contains("window.visualViewport"))
     }
 
     func testWebDownloadPolicyAndFilenameSanitization() throws {

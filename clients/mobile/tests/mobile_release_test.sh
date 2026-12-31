@@ -588,11 +588,14 @@ for path, build_job, rel_job, touched in specs:
         tf_runs = [s.get("run", "") for s in jobs["testflight"]["steps"]]
         swift_idx = next(i for i, r in enumerate(tf_runs) if "swift test " in r)
         sim_idx = next(i for i, r in enumerate(tf_runs) if "xcodebuild build " in r)
+        sim_test_idx = next(i for i, r in enumerate(tf_runs) if "xcodebuild test " in r)
         arch_idx = next(i for i, r in enumerate(tf_runs) if "archive_testflight.sh" in r)
-        assert swift_idx < sim_idx < arch_idx, (swift_idx, sim_idx, arch_idx)
+        assert swift_idx < sim_idx < sim_test_idx < arch_idx, (swift_idx, sim_idx, sim_test_idx, arch_idx)
         for jn in ("simulator-check", "testflight"):
             xb = next(s["run"] for s in jobs[jn]["steps"] if "xcodebuild build " in s.get("run", ""))
             assert "IMP_SKIP_BUNDLE_SYNC=1" in xb and "ARCHS=arm64" in xb, jn
+            xt = next(s["run"] for s in jobs[jn]["steps"] if "xcodebuild test " in s.get("run", ""))
+            assert "-only-testing:ImpromptuTests" in xt and "platform=iOS Simulator,id=" in xt, jn
         save_step = next(
             s for s in jobs["testflight"]["steps"]
             if s.get("uses", "").startswith("actions/cache/save@")
