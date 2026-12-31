@@ -2259,10 +2259,34 @@ fn explicit_decision_action(body: &Value) -> Option<HumanReplyIntent> {
 }
 
 fn strip_leading_filler(mut s: &str) -> &str {
+    const FILLERS: &[&str] = &[
+        "either way",
+        "otherwise",
+        "anyways",
+        "anyway",
+        "please",
+        "let's",
+        "still",
+        "also",
+        "lets",
+        "okay",
+        "plus",
+        "sure",
+        "yeah",
+        "and",
+        "btw",
+        "but",
+        "yep",
+        "yes",
+        "oh",
+        "ok",
+        "so",
+        "i",
+    ];
     loop {
         let trimmed = s.trim_start_matches(|c: char| c.is_whitespace() || c == ',' || c == ':');
         let mut next = None;
-        for prefix in ["ok", "okay", "yes", "yep", "yeah", "sure", "please", "let's", "lets", "i"] {
+        for prefix in FILLERS {
             if let Some(rest) = trimmed.strip_prefix(prefix) {
                 if rest.starts_with(|c: char| c.is_whitespace() || c == ',' || c == ':') {
                     next = Some(rest);
@@ -2396,8 +2420,10 @@ fn classify_human_reply_intent(
             return HumanReplyIntent::Decide;
         }
         if ends_q {
-            if let Some((head, tail)) = s.split_once(',') {
-                let tail_low = tail.trim().to_ascii_lowercase();
+            let low = s.replace('\u{2019}', "'").to_ascii_lowercase();
+            let core = strip_leading_filler(&low);
+            if let Some((head, tail)) = core.split_once(',') {
+                let tail_low = tail.trim();
                 let is_tag_q = tail_low.starts_with("or ")
                     || matches!(
                         tail_low.trim_end_matches('?').trim(),
@@ -2737,6 +2763,168 @@ fn append_clarify_decision_ops(
     true
 }
 
+fn options_have_policy_grant(options: Option<&Value>) -> bool {
+    options
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|o| o.get("policy_grant").is_some_and(|v| !v.is_null())))
+}
+
+fn decision_has_policy_grant(body: &Value) -> bool {
+    body.pointer("/metadata/policy_grant").is_some_and(|v| !v.is_null())
+        || options_have_policy_grant(body.get("options"))
+        || options_have_policy_grant(body.pointer("/decision_packet/options"))
+}
+
+fn is_open_policy_grant_decision(node: &Node) -> bool {
+    if node.deleted
+        || !has_tag(&node.tags, TAG_INBOX_READ)
+        || !has_tag(&node.tags, TAG_DECISION_NODE)
+        || !decision_has_policy_grant(&node.body)
+    {
+        return false;
+    }
+    let status_pending = match body_str(&node.body, "status") {
+        Some(s) => s.eq_ignore_ascii_case("pending"),
+        None => has_tag(&node.tags, TAG_STATUS_PENDING),
+    };
+    status_pending
+        && body_str(&node.body, "decision_status")
+            .is_some_and(|s| s.eq_ignore_ascii_case("open") || s.eq_ignore_ascii_case("clarifying"))
+}
+
+/// Returns `true` when a chat reply may auto-answer `dec` with `chosen_option_id`.
+///
+/// Decisions carrying a non-null `metadata.policy_grant` or `options[].policy_grant` require a
+/// direct owner co-commit for grant/one-way choices, so chat replies fail closed on free-text,
+/// malformed grants, option-level grants, `one_way` options, and the grant-pinned `option_id`.
+/// Only an explicit match to a non-grant `two_way` option on a valid `metadata.policy_grant`
+/// decision may resolve via chat.
+fn policy_grant_allows_chat_answer(
+    dec_body: &Value,
+    packet: &Value,
+    chosen_option_id: Option<&str>,
+) -> bool {
+    if !decision_has_policy_grant(dec_body) {
+        return true;
+    }
+    if options_have_policy_grant(dec_body.get("options"))
+        || options_have_policy_grant(packet.get("options"))
+    {
+        return false;
+    }
+    let Some(chosen_id) = chosen_option_id else {
+        return false;
+    };
+    let Some(raw_grant) = dec_body.pointer("/metadata/policy_grant").filter(|v| !v.is_null())
+    else {
+        return false;
+    };
+    let Ok(grant) = serde_json::from_value::<ReplyPolicyGrant>(raw_grant.clone()) else {
+        return false;
+    };
+    let Some(raw_opts) = packet.get("options").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut options = Vec::with_capacity(raw_opts.len());
+    for item in raw_opts {
+        let Ok(opt) = serde_json::from_value::<ReplyDecisionOption>(item.clone()) else {
+            return false;
+        };
+        if opt.id.trim().is_empty() || opt.id != opt.id.trim() {
+            return false;
+        }
+        options.push(opt);
+    }
+    let Ok(validated) = validate_reply_policy_grant(grant, &options) else {
+        return false;
+    };
+    if validated.option_id.as_deref() == Some(chosen_id) {
+        return false;
+    }
+    let mut matches = options.iter().filter(|o| o.id == chosen_id);
+    let (Some(chosen_opt), None) = (matches.next(), matches.next()) else {
+        return false;
+    };
+    if chosen_opt.door != ReplyDecisionDoor::TwoWay {
+        return false;
+    }
+    if let Some(top_opts) = dec_body.get("options").and_then(Value::as_array) {
+        if top_opts.iter().any(|o| {
+            body_str(o, "id") == Some(chosen_id)
+                && o.get("door").is_some_and(|d| d.as_str() != Some("two_way"))
+        }) {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Default)]
+struct KeptOpenPolicyGrantGuards {
+    decision_ids: BTreeSet<String>,
+    work_ids: BTreeSet<String>,
+}
+
+impl KeptOpenPolicyGrantGuards {
+    fn record(&mut self, dec: &Node, subj: Option<&str>, preserve_work: bool) {
+        self.decision_ids.insert(dec.id.clone());
+        if !preserve_work {
+            return;
+        }
+        if let Some(sid) = subj {
+            self.work_ids.insert(sid.to_string());
+        }
+        for key in ["target_ref", "task_id", "node_id"] {
+            if let Some(id) = body_str(&dec.body, key).and_then(normalize_node_ref) {
+                self.work_ids.insert(id);
+            }
+        }
+        if let Some(tid) = dec
+            .body
+            .pointer("/metadata/policy_grant/task_id")
+            .and_then(Value::as_str)
+            .and_then(normalize_node_ref)
+        {
+            self.work_ids.insert(tid);
+        }
+    }
+
+    fn protects(&self, cand: &Node) -> bool {
+        if self.decision_ids.is_empty() {
+            return false;
+        }
+        if self.decision_ids.contains(&cand.id) {
+            return true;
+        }
+        if has_tag(&cand.tags, TAG_GOAL) || has_tag(&cand.tags, TAG_TASK) {
+            return self.work_ids.contains(&cand.id);
+        }
+        is_wait_message_node(cand)
+            && body_str(&cand.body, "decision_id")
+                .and_then(normalize_node_ref)
+                .is_some_and(|did| self.decision_ids.contains(&did))
+    }
+}
+
+fn plan_decision_answer_ops(
+    linked_decisions: &[(Node, Option<String>)],
+    matched_cands: &[(Node, bool)],
+    clear_tags: &BTreeSet<String>,
+    rctx: &DecisionReplyCtx<'_>,
+    guards: &mut KeptOpenPolicyGrantGuards,
+) -> (Vec<Precondition>, Vec<CommitOp>) {
+    let mut dec_pre = Vec::new();
+    let mut dec_ops = Vec::new();
+    for (dn, subj) in linked_decisions {
+        let answered = !subject_keeps_other_human_wait(subj.as_deref(), matched_cands, clear_tags)
+            && append_answer_decision_ops(dn, rctx, clear_tags, &mut dec_pre, &mut dec_ops);
+        if !answered && decision_has_policy_grant(&dn.body) {
+            guards.record(dn, subj.as_deref(), true);
+        }
+    }
+    (dec_pre, dec_ops)
+}
+
 fn append_answer_decision_ops(
     dec: &Node,
     rctx: &DecisionReplyCtx<'_>,
@@ -2752,6 +2940,10 @@ fn append_answer_decision_ops(
     };
     let chosen = match_chosen_option_id(rctx.msg_body, packet);
     if chosen.is_none() && rctx.msg_body.get("option_id").is_some_and(|v| !v.is_null()) {
+        return false;
+    }
+    if !policy_grant_allows_chat_answer(&dec.body, packet, chosen.as_ref().map(|(id, _)| id.as_str()))
+    {
         return false;
     }
     let raw_text =
@@ -3242,6 +3434,7 @@ fn plan_human_reply_clear_sync_with_node(
         in_isolated_branch,
     };
     let mut linked_decisions: Vec<(Node, Option<String>)> = Vec::new();
+    let mut pg_guards = KeptOpenPolicyGrantGuards::default();
     if !in_isolated_branch {
         let dec_rows = store.node_query(NodeQuery {
             tags: vec![
@@ -3253,17 +3446,26 @@ fn plan_human_reply_clear_sync_with_node(
             ..Default::default()
         })?;
         for dn in dec_rows {
+            let is_open_pg = is_open_policy_grant_decision(&dn);
             if !is_canonical_decision_inbox_candidate(&dn, &["open", "clarifying"]) {
+                if is_open_pg {
+                    pg_guards.record(&dn, None, false);
+                }
                 continue;
             }
             let awaits = store.edge_list_kind(Some(&dn.id), None, Some(EDGE_KIND_AWAITS))?;
             if !decision_allows_clear_tags(&dn, &awaits, &clear_tags, actor_roles) {
+                if is_open_pg {
+                    pg_guards.record(&dn, None, false);
+                }
                 continue;
             }
             let edges = store.edge_list_kind(Some(&dn.id), None, Some(EDGE_KIND_INBOX_FOR_READ))?;
+            let subj = decision_subject_ref(&dn, &edges);
             if decision_matches_scope(&dn, &edges, &dec_scope) {
-                let subj = decision_subject_ref(&dn, &edges);
                 linked_decisions.push((dn, subj));
+            } else if is_open_pg {
+                pg_guards.record(&dn, subj.as_deref(), true);
             }
         }
         linked_decisions.sort_by(|a, b| a.0.id.cmp(&b.0.id));
@@ -3281,6 +3483,15 @@ fn plan_human_reply_clear_sync_with_node(
         return Ok((pre, ops, 0));
     }
 
+    // Plan decision answers first so kept-open policy_grant decisions shield their linked
+    // messages and subject work nodes from wait clearing, while keeping clear ops ordered first.
+    let (dec_pre, dec_ops) = plan_decision_answer_ops(
+        &linked_decisions,
+        &matched_cands,
+        &clear_tags,
+        &rctx,
+        &mut pg_guards,
+    );
     let mut pre = Vec::new();
     let mut ops = Vec::new();
     let mut woken = BTreeSet::new();
@@ -3297,18 +3508,17 @@ fn plan_human_reply_clear_sync_with_node(
         woken: &mut woken,
     };
     for (cand, allow_untagged) in &matched_cands {
+        if pg_guards.protects(cand) {
+            continue;
+        }
         let sources = load_waiting_tag_sources(store, &cand.id);
         if append_clear_ops_for_node(cand, &sources, *allow_untagged, &mut ctx, &mut pre, &mut ops)?
         {
             count += 1;
         }
     }
-    for (dn, subj) in &linked_decisions {
-        if subject_keeps_other_human_wait(subj.as_deref(), &matched_cands, &clear_tags) {
-            continue;
-        }
-        append_answer_decision_ops(dn, &rctx, &clear_tags, &mut pre, &mut ops);
-    }
+    pre.extend(dec_pre);
+    ops.extend(dec_ops);
     Ok((pre, ops, count))
 }
 
@@ -3812,20 +4022,30 @@ pub(crate) async fn reconcile_human_reply_after_commit(
         in_isolated_branch,
     };
     let mut linked_decisions: Vec<(Node, Option<String>)> = Vec::new();
+    let mut pg_guards = KeptOpenPolicyGrantGuards::default();
     for dn in dec_rows {
+        let is_open_pg = is_open_policy_grant_decision(&dn);
         if !is_canonical_decision_inbox_candidate(&dn, &["open", "clarifying"]) {
+            if is_open_pg {
+                pg_guards.record(&dn, None, false);
+            }
             continue;
         }
         let awaits =
             read_edges(sf, &format!("edges?src={}&kind={EDGE_KIND_AWAITS}", dn.id)).await?;
         if !decision_allows_clear_tags(&dn, &awaits, &clear_tags, actor_roles) {
+            if is_open_pg {
+                pg_guards.record(&dn, None, false);
+            }
             continue;
         }
         let edges =
             read_edges(sf, &format!("edges?src={}&kind={EDGE_KIND_INBOX_FOR_READ}", dn.id)).await?;
+        let subj = decision_subject_ref(&dn, &edges);
         if decision_matches_scope(&dn, &edges, &dec_scope) {
-            let subj = decision_subject_ref(&dn, &edges);
             linked_decisions.push((dn, subj));
+        } else if is_open_pg {
+            pg_guards.record(&dn, subj.as_deref(), true);
         }
     }
     linked_decisions.sort_by(|a, b| a.0.id.cmp(&b.0.id));
@@ -3848,6 +4068,15 @@ pub(crate) async fn reconcile_human_reply_after_commit(
         ));
     }
 
+    // Plan decision answers first so kept-open policy_grant decisions shield their linked
+    // messages and subject work nodes from wait clearing, while keeping clear ops ordered first.
+    let (dec_pre, dec_ops) = plan_decision_answer_ops(
+        &linked_decisions,
+        &matched_cands,
+        &clear_tags,
+        &rctx,
+        &mut pg_guards,
+    );
     let mut pre = Vec::new();
     let mut ops = Vec::new();
     let mut woken = BTreeSet::new();
@@ -3863,6 +4092,9 @@ pub(crate) async fn reconcile_human_reply_after_commit(
         woken: &mut woken,
     };
     for (cand, allow_untagged) in &matched_cands {
+        if pg_guards.protects(cand) {
+            continue;
+        }
         let mut sources = BTreeMap::new();
         if let Ok(Some(entries)) =
             read_state_typed::<Vec<NodeTagEntry>>(sf, &format!("tag_entries:{}", cand.id)).await
@@ -3875,12 +4107,8 @@ pub(crate) async fn reconcile_human_reply_after_commit(
         }
         append_clear_ops_for_node(cand, &sources, *allow_untagged, &mut ctx, &mut pre, &mut ops)?;
     }
-    for (dn, subj) in &linked_decisions {
-        if subject_keeps_other_human_wait(subj.as_deref(), &matched_cands, &clear_tags) {
-            continue;
-        }
-        append_answer_decision_ops(dn, &rctx, &clear_tags, &mut pre, &mut ops);
-    }
+    pre.extend(dec_pre);
+    ops.extend(dec_ops);
     if ops.is_empty() {
         return Ok(None);
     }

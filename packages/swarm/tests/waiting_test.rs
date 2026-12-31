@@ -9583,3 +9583,867 @@ async fn store_reply_policy_grant_validation_parity_targets_and_inbox_for() {
     let msg_c_id = out_c["message"]["id"].as_str().unwrap();
     assert!(!st.node_get(msg_c_id).unwrap().unwrap().has_tag("waiting:human:alice"));
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplyPath {
+    Sync,
+    Async,
+}
+
+fn setup_decision_reply_store(path: ReplyPath) -> Store {
+    use impromptu_store::CommitOp;
+
+    let st = in_memory_store();
+    configure_swarm_store(&st);
+    if path == ReplyPath::Sync {
+        st.install_hook_plugin(&Swarm::default()).unwrap();
+    }
+    register_human(&st, "owner");
+    register_agent(&st, "lead", &["lead"]);
+    st.commit_as(
+        &human("owner"),
+        &[],
+        &[CommitOp::PutNode {
+            id: Some("msg-root".into()),
+            tags: vec!["message".into(), "channel:main".into()],
+            owner: "human:owner".into(),
+            body: json!({ "body": "Please fix the issue", "channel": "main" }),
+        }],
+    )
+    .unwrap();
+    st
+}
+
+fn seed_waiting_task(st: &Store, task_id: &str, thread_id: &str) {
+    use impromptu_store::CommitOp;
+
+    st.commit_as(
+        &agent("lead"),
+        &[],
+        &[CommitOp::PutNode {
+            id: Some(task_id.into()),
+            tags: vec![
+                "task".into(),
+                "status:blocked".into(),
+                "waiting:human:owner".into(),
+                "attention:decision".into(),
+            ],
+            owner: "agent:lead".into(),
+            body: json!({
+                "title": task_id,
+                "status": "blocked",
+                "blocked_kind": "owner",
+                "thread_id": thread_id,
+                "origin_message_id": thread_id,
+            }),
+        }],
+    )
+    .unwrap();
+}
+
+struct LinkedDecisionSeed<'a> {
+    dec_id: &'a str,
+    msg_id: &'a str,
+    task_id: &'a str,
+    thread_id: &'a str,
+    packet: Value,
+    top_options: Option<Value>,
+    metadata_extra: Value,
+    decision_status: &'a str,
+    node_prefix_refs: bool,
+}
+
+fn seed_linked_decision(st: &Store, seed: LinkedDecisionSeed<'_>) {
+    use impromptu_store::{CommitOp, Handle};
+
+    let msg_ref = if seed.node_prefix_refs {
+        format!("node:{}", seed.msg_id)
+    } else {
+        seed.msg_id.to_string()
+    };
+    let dec_ref = if seed.node_prefix_refs {
+        format!("node:{}", seed.dec_id)
+    } else {
+        seed.dec_id.to_string()
+    };
+    let mut metadata = json!({
+        "source": "swarm.reply",
+        "message_id": msg_ref,
+    });
+    if let (Some(dst), Some(src)) = (metadata.as_object_mut(), seed.metadata_extra.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    let top_options = seed
+        .top_options
+        .unwrap_or_else(|| seed.packet.get("options").cloned().unwrap_or(Value::Null));
+    let mut dec_body = json!({
+        "inbox_kind": "decision_request",
+        "status": "pending",
+        "attention_reason": "decision",
+        "decision_kind": "choice",
+        "decision_status": seed.decision_status,
+        "decision_packet": seed.packet,
+        "requested_by": "agent:lead",
+        "principal": "agent:lead",
+        "target_ref": seed.task_id,
+        "thread_id": seed.thread_id,
+        "handles": ["human:owner"],
+        "metadata": metadata,
+    });
+    if !top_options.is_null() {
+        dec_body["options"] = top_options;
+    }
+    st.commit_as(
+        &Caller::store(),
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some(seed.msg_id.into()),
+                tags: vec![
+                    "message".into(),
+                    "channel:main".into(),
+                    "waiting:human:owner".into(),
+                    "attention:decision".into(),
+                ],
+                owner: "agent:lead".into(),
+                body: json!({
+                    "body": format!("Prompt for {}", seed.dec_id),
+                    "channel": "main",
+                    "thread_id": seed.thread_id,
+                    "decision_id": dec_ref,
+                }),
+            },
+            CommitOp::PutNode {
+                id: Some(seed.dec_id.into()),
+                tags: vec![
+                    "inbox".into(),
+                    "decision:v1".into(),
+                    "status:pending".into(),
+                    "waiting:human:owner".into(),
+                    "attention:decision".into(),
+                ],
+                owner: "agent:lead".into(),
+                body: dec_body,
+            },
+            CommitOp::PutEdge {
+                actor: "agent:lead".into(),
+                src: seed.dec_id.into(),
+                dst: Handle::Node(seed.task_id.into()),
+                kind: Some("inbox_for".into()),
+            },
+        ],
+    )
+    .unwrap();
+}
+
+async fn apply_async_reply_reconcile(
+    st: &Store,
+    msg_id: &str,
+    who: &Caller,
+    body: Value,
+) -> Option<impromptu_core::state::StoreAfterCommit> {
+    use impromptu_core::state::{StoreAfterCommit, STORE_PRINCIPAL};
+    use impromptu_store::{store_read_state_fn, CommitOp};
+    use impromptu_swarm::reconcile_waiting_after_commit;
+    use std::sync::Arc;
+
+    st.commit_as(
+        who,
+        &[],
+        &[CommitOp::PutNode {
+            id: Some(msg_id.into()),
+            tags: vec!["message".into(), "channel:main".into()],
+            owner: who.principal.clone(),
+            body,
+        }],
+    )
+    .unwrap();
+    let sf = store_read_state_fn(Arc::clone(st.backend()), STORE_PRINCIPAL);
+    let ev = json!({
+        "seq": st.head_seq().unwrap(),
+        "kind": "node.put",
+        "actor": who.principal,
+        "target": msg_id,
+        "payload": { "version": 1 },
+        "created_at": 1_700_000_000_000_i64,
+    });
+    let out = Box::pin(reconcile_waiting_after_commit(&ev, &sf)).await.unwrap()?;
+    let sac: StoreAfterCommit = serde_json::from_value(out.payload).unwrap();
+    st.commit_as(&Caller::store(), &sac.preconditions, &sac.ops).unwrap();
+    Some(sac)
+}
+
+async fn send_human_reply(st: &Store, path: ReplyPath, msg_id: &str, text: &str) {
+    match path {
+        ReplyPath::Sync => {
+            let st_c = st.clone();
+            let text_c = text.to_string();
+            tokio::task::spawn_blocking(move || {
+                reply_in_store(
+                    &st_c,
+                    &human("owner"),
+                    ReplyReq {
+                        thread_id: Some("msg-root".into()),
+                        body: text_c,
+                        ..Default::default()
+                    },
+                )
+            })
+            .await
+            .unwrap()
+            .expect("sync reply_in_store must not abort with 409");
+        }
+        ReplyPath::Async => {
+            apply_async_reply_reconcile(
+                st,
+                msg_id,
+                &human("owner"),
+                json!({
+                    "body": text,
+                    "channel": "main",
+                    "thread_id": "msg-root",
+                }),
+            )
+            .await;
+        }
+    }
+}
+
+fn assert_decision_kept_open(
+    st: &Store,
+    dec_id: &str,
+    msg_id: &str,
+    task_id: &str,
+    want_status: &str,
+    ctx: &str,
+) {
+    let dec = st.node_get(dec_id).unwrap().unwrap();
+    assert_eq!(dec.body["status"], "pending", "[{ctx}] {dec_id} status");
+    assert_eq!(dec.body["decision_status"], want_status, "[{ctx}] {dec_id} decision_status");
+    assert!(dec.has_tag("status:pending"), "[{ctx}] {dec_id} status:pending tag");
+    assert!(dec.has_tag("waiting:human:owner"), "[{ctx}] {dec_id} waiting:human:owner");
+    assert!(dec.has_tag("attention:decision"), "[{ctx}] {dec_id} attention:decision");
+    assert!(dec.body.get("chosen_option_id").is_none(), "[{ctx}] {dec_id} chosen_option_id");
+
+    let msg = st.node_get(msg_id).unwrap().unwrap();
+    assert!(msg.has_tag("waiting:human:owner"), "[{ctx}] {msg_id} waiting:human:owner");
+    assert!(msg.has_tag("attention:decision"), "[{ctx}] {msg_id} attention:decision");
+
+    let task = st.node_get(task_id).unwrap().unwrap();
+    assert!(task.has_tag("waiting:human:owner"), "[{ctx}] {task_id} waiting:human:owner");
+}
+
+fn pg_packet(recommended: &str) -> Value {
+    json!({
+        "headline": "Grant core/ approval?",
+        "context": "Needs direct owner confirmation.",
+        "options": [
+            { "id": "grant_core", "label": "Grant core/ approval", "door": "one_way" },
+            { "id": "keep_held", "label": "Keep on hold", "door": "two_way" }
+        ],
+        "recommended_option_id": recommended,
+    })
+}
+
+fn valid_pg_spec(task_id: &str, option_id: Option<&str>) -> Value {
+    let mut spec = json!({
+        "task_id": task_id,
+        "origin_message_id": "msg-root",
+        "roots": ["core"],
+        "reason": "Scoped kernel fix",
+        "wait_target": "external:core-root-grant",
+    });
+    if let Some(oid) = option_id {
+        spec["option_id"] = json!(oid);
+    }
+    spec
+}
+
+#[tokio::test]
+async fn policy_grant_decisions_resist_chat_auto_answer_sync_and_async() {
+    use impromptu_store::CommitOp;
+    use impromptu_swarm::resolve_human_reply_waits_in_store;
+
+    // EC1a: Two open policy_grant decisions stay open on "Yes both are fine" (and other
+    // free-text / one_way / recommended / default replies), preserving linked message and
+    // subject task waits and emitting zero decision.answered / decision.resolved events.
+    for path in [ReplyPath::Sync, ReplyPath::Async] {
+        for (idx, reply) in [
+            "Yes both are fine",
+            "Approved",
+            "grant_core",
+            "Grant core/ approval",
+            "choose recommended",
+            "recommended",
+            "default",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let st = setup_decision_reply_store(path);
+            seed_waiting_task(&st, "task-pg-1", "msg-root");
+            seed_waiting_task(&st, "task-pg-2", "msg-root");
+            seed_waiting_task(&st, "task-pg-2-parent", "msg-root");
+            seed_linked_decision(
+                &st,
+                LinkedDecisionSeed {
+                    dec_id: "dec-pg-1",
+                    msg_id: "msg-pg-1",
+                    task_id: "task-pg-1",
+                    thread_id: "msg-root",
+                    packet: pg_packet("grant_core"),
+                    top_options: None,
+                    metadata_extra: json!({ "policy_grant": valid_pg_spec("task-pg-1", Some("grant_core")) }),
+                    decision_status: "open",
+                    node_prefix_refs: false,
+                },
+            );
+            seed_linked_decision(
+                &st,
+                LinkedDecisionSeed {
+                    dec_id: "dec-pg-2",
+                    msg_id: "msg-pg-2",
+                    task_id: "task-pg-2-parent",
+                    thread_id: "msg-root",
+                    packet: pg_packet("grant_core"),
+                    top_options: None,
+                    metadata_extra: json!({ "policy_grant": valid_pg_spec("task-pg-2", None) }),
+                    decision_status: if idx == 1 { "clarifying" } else { "open" },
+                    node_prefix_refs: true,
+                },
+            );
+            let before = st.head_seq().unwrap();
+            send_human_reply(&st, path, &format!("msg-r-{idx}"), reply).await;
+            let ctx = format!("{path:?}:{reply}");
+            assert_decision_kept_open(&st, "dec-pg-1", "msg-pg-1", "task-pg-1", "open", &ctx);
+            assert_decision_kept_open(
+                &st,
+                "dec-pg-2",
+                "msg-pg-2",
+                "task-pg-2-parent",
+                if idx == 1 { "clarifying" } else { "open" },
+                &ctx,
+            );
+            assert!(
+                st.node_get("task-pg-2").unwrap().unwrap().has_tag("waiting:human:owner"),
+                "[{ctx}] policy_grant.task_id wait must stay intact"
+            );
+            let evs = st.events_since(before, None).unwrap();
+            assert!(events_of(&evs, "decision.answered").is_empty(), "[{ctx}] decision.answered");
+            assert!(events_of(&evs, "decision.resolved").is_empty(), "[{ctx}] decision.resolved");
+        }
+    }
+
+    // EC1b: Explicit `body.option_id = "grant_core"` without a co-committed grant is blocked
+    // on both sync (`resolve_human_reply_waits_in_store`) and async (`reconcile_waiting_after_commit`).
+    for path in [ReplyPath::Sync, ReplyPath::Async] {
+        let st = setup_decision_reply_store(ReplyPath::Async);
+        seed_waiting_task(&st, "task-pg-oid", "msg-root");
+        seed_linked_decision(
+            &st,
+            LinkedDecisionSeed {
+                dec_id: "dec-pg-oid",
+                msg_id: "msg-pg-oid",
+                task_id: "task-pg-oid",
+                thread_id: "msg-root",
+                packet: pg_packet("grant_core"),
+                top_options: None,
+                metadata_extra: json!({ "policy_grant": valid_pg_spec("task-pg-oid", Some("grant_core")) }),
+                decision_status: "open",
+                node_prefix_refs: false,
+            },
+        );
+        let before = st.head_seq().unwrap();
+        let body = json!({
+            "body": "grant_core",
+            "option_id": "grant_core",
+            "channel": "main",
+            "thread_id": "msg-root",
+        });
+        match path {
+            ReplyPath::Sync => {
+                st.commit_as(
+                    &human("owner"),
+                    &[],
+                    &[CommitOp::PutNode {
+                        id: Some("msg-oid".into()),
+                        tags: vec!["message".into(), "channel:main".into()],
+                        owner: "human:owner".into(),
+                        body,
+                    }],
+                )
+                .unwrap();
+                st.install_hook_plugin(&Swarm::default()).unwrap();
+                let msg = st.node_get("msg-oid").unwrap().unwrap();
+                let st_c = st.clone();
+                let cleared = tokio::task::spawn_blocking(move || {
+                    resolve_human_reply_waits_in_store(&st_c, &human("owner"), &msg, &[])
+                })
+                .await
+                .unwrap()
+                .expect("sync resolve must not abort");
+                assert_eq!(cleared, 0);
+            }
+            ReplyPath::Async => {
+                let sac = apply_async_reply_reconcile(&st, "msg-oid", &human("owner"), body).await;
+                assert!(sac.is_none(), "async option_id=grant_core must emit no ops");
+            }
+        }
+        let ctx = format!("{path:?}:option_id=grant_core");
+        assert_decision_kept_open(&st, "dec-pg-oid", "msg-pg-oid", "task-pg-oid", "open", &ctx);
+        let evs = st.events_since(before, None).unwrap();
+        assert!(events_of(&evs, "decision.answered").is_empty(), "[{ctx}] decision.answered");
+        assert!(events_of(&evs, "decision.resolved").is_empty(), "[{ctx}] decision.resolved");
+    }
+
+    // EC1c: Malformed non-null `metadata.policy_grant` and option-level `policy_grant`
+    // (on either `decision_packet.options[]` or top-level `options[]`) fail closed, even when
+    // the reply names a `two_way` option like "keep_held" (while explicit `null` is ordinary).
+    let malformed_cases: Vec<(&str, Value, Option<Value>, Value)> = vec![
+        ("string", pg_packet("grant_core"), None, json!({ "policy_grant": "core" })),
+        ("bool", pg_packet("grant_core"), None, json!({ "policy_grant": true })),
+        ("empty_obj", pg_packet("grant_core"), None, json!({ "policy_grant": {} })),
+        (
+            "bad_root",
+            pg_packet("grant_core"),
+            None,
+            json!({ "policy_grant": { "task_id": "task-m", "origin_message_id": "msg-root", "roots": ["other"] } }),
+        ),
+        (
+            "pinned_to_two_way",
+            pg_packet("grant_core"),
+            None,
+            json!({ "policy_grant": valid_pg_spec("task-m", Some("keep_held")) }),
+        ),
+        (
+            "unknown_field",
+            pg_packet("grant_core"),
+            None,
+            json!({ "policy_grant": { "task_id": "task-m", "origin_message_id": "msg-root", "roots": ["core"], "extra": 1 } }),
+        ),
+        (
+            "packet_option_grant",
+            json!({
+                "headline": "Grant core?",
+                "context": "Option-level grant.",
+                "options": [
+                    { "id": "grant_core", "label": "Grant core", "door": "one_way", "policy_grant": valid_pg_spec("task-m", Some("grant_core")) },
+                    { "id": "keep_held", "label": "Keep on hold", "door": "two_way" }
+                ],
+                "recommended_option_id": "grant_core"
+            }),
+            None,
+            json!({}),
+        ),
+        (
+            "top_option_grant",
+            pg_packet("grant_core"),
+            Some(json!([
+                { "id": "grant_core", "label": "Grant core/ approval", "door": "one_way", "policy_grant": "bad" },
+                { "id": "keep_held", "label": "Keep on hold", "door": "two_way" }
+            ])),
+            json!({}),
+        ),
+    ];
+    for path in [ReplyPath::Sync, ReplyPath::Async] {
+        for (label, packet, top_opts, meta) in &malformed_cases {
+            for reply in ["Approved", "grant_core", "keep_held"] {
+                let st = setup_decision_reply_store(path);
+                seed_waiting_task(&st, "task-m", "msg-root");
+                seed_linked_decision(
+                    &st,
+                    LinkedDecisionSeed {
+                        dec_id: "dec-m",
+                        msg_id: "msg-m",
+                        task_id: "task-m",
+                        thread_id: "msg-root",
+                        packet: packet.clone(),
+                        top_options: top_opts.clone(),
+                        metadata_extra: meta.clone(),
+                        decision_status: "open",
+                        node_prefix_refs: false,
+                    },
+                );
+                let before = st.head_seq().unwrap();
+                send_human_reply(&st, path, "msg-r", reply).await;
+                let ctx = format!("{path:?}:{label}:{reply}");
+                assert_decision_kept_open(&st, "dec-m", "msg-m", "task-m", "open", &ctx);
+                let evs = st.events_since(before, None).unwrap();
+                assert!(events_of(&evs, "decision.answered").is_empty(), "[{ctx}]");
+                assert!(events_of(&evs, "decision.resolved").is_empty(), "[{ctx}]");
+            }
+        }
+
+        // Non-grant `one_way` option on a valid `policy_grant` decision is also blocked.
+        let st = setup_decision_reply_store(path);
+        seed_waiting_task(&st, "task-ow", "msg-root");
+        seed_linked_decision(
+            &st,
+            LinkedDecisionSeed {
+                dec_id: "dec-ow",
+                msg_id: "msg-ow",
+                task_id: "task-ow",
+                thread_id: "msg-root",
+                packet: json!({
+                    "headline": "Grant or discard?",
+                    "context": "Two one-way options.",
+                    "options": [
+                        { "id": "grant_core", "label": "Grant core", "door": "one_way" },
+                        { "id": "drop_branch", "label": "Drop branch", "door": "one_way" },
+                        { "id": "keep_held", "label": "Keep on hold", "door": "two_way" }
+                    ],
+                    "recommended_option_id": "drop_branch"
+                }),
+                top_options: None,
+                metadata_extra: json!({ "policy_grant": valid_pg_spec("task-ow", Some("grant_core")) }),
+                decision_status: "open",
+                node_prefix_refs: false,
+            },
+        );
+        send_human_reply(&st, path, "msg-r-ow", "drop_branch").await;
+        assert_decision_kept_open(&st, "dec-ow", "msg-ow", "task-ow", "open", &format!("{path:?}:drop_branch"));
+        send_human_reply(&st, path, "msg-r-rec", "choose recommended").await;
+        assert_decision_kept_open(&st, "dec-ow", "msg-ow", "task-ow", "open", &format!("{path:?}:rec_one_way"));
+
+        // Explicit `metadata.policy_grant: null` behaves like an ordinary decision.
+        let st_null = setup_decision_reply_store(path);
+        seed_waiting_task(&st_null, "task-null", "msg-root");
+        seed_linked_decision(
+            &st_null,
+            LinkedDecisionSeed {
+                dec_id: "dec-null",
+                msg_id: "msg-null",
+                task_id: "task-null",
+                thread_id: "msg-root",
+                packet: pg_packet("keep_held"),
+                top_options: None,
+                metadata_extra: json!({ "policy_grant": null }),
+                decision_status: "open",
+                node_prefix_refs: false,
+            },
+        );
+        send_human_reply(&st_null, path, "msg-r-null", "Approved").await;
+        assert_eq!(
+            st_null.node_get("dec-null").unwrap().unwrap().body["decision_status"],
+            "answered",
+            "[{path:?}] null policy_grant should remain ordinary"
+        );
+        assert!(!st_null.node_get("msg-null").unwrap().unwrap().has_tag("waiting:human:owner"));
+    }
+
+    // EC2: Clarifying question transitions `open -> clarifying`, agent reply reopens
+    // `clarifying -> open`, and explicit non-grant `two_way` option resolves to `answered`
+    // and clears the linked message wait (without touching `waiting:external:core-root-grant`).
+    for path in [ReplyPath::Sync, ReplyPath::Async] {
+        for choice in ["keep_held", "Keep on hold", "choose keep_held", "and yes, keep_held"] {
+            let st = setup_decision_reply_store(path);
+            seed_waiting_task(&st, "task-ec2", "msg-root");
+            seed_linked_decision(
+                &st,
+                LinkedDecisionSeed {
+                    dec_id: "dec-ec2",
+                    msg_id: "msg-ec2",
+                    task_id: "task-ec2",
+                    thread_id: "msg-root",
+                    packet: pg_packet("grant_core"),
+                    top_options: None,
+                    metadata_extra: json!({ "policy_grant": valid_pg_spec("task-ec2", Some("grant_core")) }),
+                    decision_status: "open",
+                    node_prefix_refs: false,
+                },
+            );
+            let ctx = format!("{path:?}:{choice}");
+            send_human_reply(&st, path, "msg-q", "Which files does this touch?").await;
+            assert_decision_kept_open(&st, "dec-ec2", "msg-ec2", "task-ec2", "clarifying", &ctx);
+
+            match path {
+                ReplyPath::Sync => {
+                    let st_c = st.clone();
+                    tokio::task::spawn_blocking(move || {
+                        reply_in_store(
+                            &st_c,
+                            &agent("lead"),
+                            ReplyReq {
+                                thread_id: Some("msg-root".into()),
+                                body: "Only core/src/state/approval.rs.".into(),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                }
+                ReplyPath::Async => {
+                    apply_async_reply_reconcile(
+                        &st,
+                        "msg-a",
+                        &agent("lead"),
+                        json!({
+                            "body": "Only core/src/state/approval.rs.",
+                            "channel": "main",
+                            "thread_id": "msg-root",
+                        }),
+                    )
+                    .await;
+                }
+            }
+            assert_decision_kept_open(&st, "dec-ec2", "msg-ec2", "task-ec2", "open", &ctx);
+
+            send_human_reply(&st, path, "msg-choose", choice).await;
+            let dec = st.node_get("dec-ec2").unwrap().unwrap();
+            assert_eq!(dec.body["status"], "responded", "[{ctx}]");
+            assert_eq!(dec.body["decision_status"], "answered", "[{ctx}]");
+            assert_eq!(dec.body["chosen_option_id"], "keep_held", "[{ctx}]");
+            assert!(!dec.has_tag("waiting:human:owner"), "[{ctx}]");
+            assert!(!st.node_get("msg-ec2").unwrap().unwrap().has_tag("waiting:human:owner"), "[{ctx}]");
+            assert!(!st.node_get("task-ec2").unwrap().unwrap().has_tag("waiting:human:owner"), "[{ctx}]");
+        }
+    }
+
+    // EC3: Mixed thread (policy_grant decision + ordinary two_way decision + plain waiting msg)
+    // and scoped reply (`node_id = task-ord`) keep the policy_grant decision, its linked message,
+    // and its subject task waiting while resolving the ordinary decision and plain wait.
+    for path in [ReplyPath::Sync, ReplyPath::Async] {
+        for scoped_to_ord in [false, true] {
+            let st = setup_decision_reply_store(path);
+            seed_waiting_task(&st, "task-pg", "msg-root");
+            seed_waiting_task(&st, "task-ord", "msg-root");
+            seed_linked_decision(
+                &st,
+                LinkedDecisionSeed {
+                    dec_id: "dec-pg",
+                    msg_id: "msg-pg",
+                    task_id: "task-pg",
+                    thread_id: "msg-root",
+                    packet: pg_packet("grant_core"),
+                    top_options: None,
+                    metadata_extra: json!({ "policy_grant": valid_pg_spec("task-pg", Some("grant_core")) }),
+                    decision_status: "open",
+                    node_prefix_refs: false,
+                },
+            );
+            seed_linked_decision(
+                &st,
+                LinkedDecisionSeed {
+                    dec_id: "dec-ord",
+                    msg_id: "msg-ord",
+                    task_id: "task-ord",
+                    thread_id: "msg-root",
+                    packet: json!({
+                        "headline": "Apply docs tweak?",
+                        "context": "Small wording update.",
+                        "options": [
+                            { "id": "apply", "label": "Apply tweak", "door": "two_way" },
+                            { "id": "skip", "label": "Skip", "door": "two_way" }
+                        ],
+                        "recommended_option_id": "apply"
+                    }),
+                    top_options: None,
+                    metadata_extra: json!({}),
+                    decision_status: "open",
+                    node_prefix_refs: false,
+                },
+            );
+            st.commit_as(
+                &Caller::store(),
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("msg-plain".into()),
+                    tags: vec!["message".into(), "channel:main".into(), "waiting:human:owner".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "body": "Plain waiting note",
+                        "channel": "main",
+                        "thread_id": "msg-root",
+                    }),
+                }],
+            )
+            .unwrap();
+
+            let before = st.head_seq().unwrap();
+            match path {
+                ReplyPath::Sync => {
+                    let st_c = st.clone();
+                    tokio::task::spawn_blocking(move || {
+                        reply_in_store(
+                            &st_c,
+                            &human("owner"),
+                            ReplyReq {
+                                thread_id: Some("msg-root".into()),
+                                node_id: scoped_to_ord.then(|| "task-ord".into()),
+                                body: "Yes, approved".into(),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .await
+                    .unwrap()
+                    .expect("mixed-thread sync reply must not abort with 409");
+                }
+                ReplyPath::Async => {
+                    let mut body = json!({
+                        "body": "Yes, approved",
+                        "channel": "main",
+                        "thread_id": "msg-root",
+                    });
+                    if scoped_to_ord {
+                        body["node_id"] = json!("task-ord");
+                    }
+                    apply_async_reply_reconcile(&st, "msg-mix", &human("owner"), body).await;
+                }
+            }
+            let ctx = format!("{path:?}:scoped={scoped_to_ord}");
+            assert_decision_kept_open(&st, "dec-pg", "msg-pg", "task-pg", "open", &ctx);
+            let ord = st.node_get("dec-ord").unwrap().unwrap();
+            assert_eq!(ord.body["decision_status"], "answered", "[{ctx}] dec-ord");
+            assert_eq!(ord.body["status"], "responded", "[{ctx}] dec-ord");
+            assert!(!st.node_get("msg-ord").unwrap().unwrap().has_tag("waiting:human:owner"), "[{ctx}]");
+            assert!(!st.node_get("task-ord").unwrap().unwrap().has_tag("waiting:human:owner"), "[{ctx}]");
+            assert!(!st.node_get("msg-plain").unwrap().unwrap().has_tag("waiting:human:owner"), "[{ctx}]");
+            let evs = st.events_since(before, None).unwrap();
+            assert!(
+                events_of(&evs, "decision.answered").iter().all(|e| e.target != "dec-pg"),
+                "[{ctx}] dec-pg must not emit decision.answered"
+            );
+            assert!(
+                events_of(&evs, "decision.resolved").iter().all(|e| e.target != "dec-pg"),
+                "[{ctx}] dec-pg must not emit decision.resolved"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn conjunction_led_mixed_question_decision_replies_sync_and_async() {
+    let packet = json!({
+        "headline": "Approve scoped test-only fix?",
+        "context": "Avoids a startup timing flake.",
+        "options": [
+            { "id": "a", "label": "Approve scoped test-only fix", "door": "two_way" },
+            { "id": "b", "label": "Defer until it recurs", "door": "two_way" }
+        ],
+        "recommended_option_id": "a"
+    });
+
+    let decide_cases = [
+        "How do I open the linked decision? And yes I approve the scoped test only fix",
+        "It says resolve linked decision first but I don't know how to access that? And shouldn't I be able to resolve it via chat and that should resolve the canonical view state item related to this? And yes I approve the scoped test only fix",
+        "Why did it flake? Also, go ahead.",
+        "Is this tracked? Anyway, lgtm",
+        "Is this tracked? Anyways, lgtm.",
+        "Can we clean that up later? But yes, proceed.",
+        "Which one is smaller? So pick option 2.",
+        "Will it rerun? Either way, ship it.",
+        "Did it pass once? Still, approve.",
+        "Any blocker? Otherwise, go ahead.",
+        "Quick question, is it reversible? Plus, approved.",
+        "Where is the log? Btw, lgtm.",
+        "Did you check the timeout? Oh, yes, go ahead.",
+        "And yes, approved, can you also add a test?",
+    ];
+
+    let clarify_cases = [
+        "And should I approve?",
+        "And yes, wait, what happens next?",
+        "Why did it fail? And I don't approve.",
+        "And if approved, does it restart?",
+        "Also, approve, or wait?",
+        "And yes, approve, right?",
+        "And approve?",
+        "Also approve, or wait?",
+        "And yes approve, right?",
+    ];
+
+    for path in [ReplyPath::Sync, ReplyPath::Async] {
+        for (idx, text) in decide_cases.into_iter().enumerate() {
+            let st = setup_decision_reply_store(path);
+            seed_waiting_task(&st, "task-c", "msg-root");
+            seed_linked_decision(
+                &st,
+                LinkedDecisionSeed {
+                    dec_id: "dec-c",
+                    msg_id: "msg-c",
+                    task_id: "task-c",
+                    thread_id: "msg-root",
+                    packet: packet.clone(),
+                    top_options: None,
+                    metadata_extra: json!({}),
+                    decision_status: "open",
+                    node_prefix_refs: false,
+                },
+            );
+            send_human_reply(&st, path, &format!("msg-d-{idx}"), text).await;
+            let dec = st.node_get("dec-c").unwrap().unwrap();
+            assert_eq!(dec.body["decision_status"], "answered", "[{path:?}] expected Decide: {text}");
+            assert!(
+                !st.node_get("msg-c").unwrap().unwrap().has_tag("waiting:human:owner"),
+                "[{path:?}] expected linked msg wait cleared: {text}"
+            );
+            assert!(
+                !st.node_get("task-c").unwrap().unwrap().has_tag("waiting:human:owner"),
+                "[{path:?}] expected task wait cleared: {text}"
+            );
+        }
+
+        for (idx, text) in clarify_cases.into_iter().enumerate() {
+            let st = setup_decision_reply_store(path);
+            seed_waiting_task(&st, "task-c", "msg-root");
+            seed_linked_decision(
+                &st,
+                LinkedDecisionSeed {
+                    dec_id: "dec-c",
+                    msg_id: "msg-c",
+                    task_id: "task-c",
+                    thread_id: "msg-root",
+                    packet: packet.clone(),
+                    top_options: None,
+                    metadata_extra: json!({}),
+                    decision_status: "open",
+                    node_prefix_refs: false,
+                },
+            );
+            send_human_reply(&st, path, &format!("msg-q-{idx}"), text).await;
+            assert_decision_kept_open(
+                &st,
+                "dec-c",
+                "msg-c",
+                "task-c",
+                "clarifying",
+                &format!("{path:?}:Clarify:{text}"),
+            );
+        }
+
+        for (idx, (text, want_id)) in [
+            ("and yes, option a", "a"),
+            ("also, choose option b", "b"),
+            ("either way, go with a", "a"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let st = setup_decision_reply_store(path);
+            seed_waiting_task(&st, "task-c", "msg-root");
+            seed_linked_decision(
+                &st,
+                LinkedDecisionSeed {
+                    dec_id: "dec-c",
+                    msg_id: "msg-c",
+                    task_id: "task-c",
+                    thread_id: "msg-root",
+                    packet: packet.clone(),
+                    top_options: None,
+                    metadata_extra: json!({}),
+                    decision_status: "open",
+                    node_prefix_refs: false,
+                },
+            );
+            send_human_reply(&st, path, &format!("msg-o-{idx}"), text).await;
+            let dec = st.node_get("dec-c").unwrap().unwrap();
+            assert_eq!(dec.body["decision_status"], "answered", "[{path:?}] {text}");
+            assert_eq!(dec.body["chosen_option_id"], want_id, "[{path:?}] {text}");
+        }
+    }
+}
