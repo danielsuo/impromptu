@@ -109,7 +109,7 @@ mod tests {
 
     #[test]
     fn plugin_packs_are_sorted_non_empty_and_exact_match_only() {
-        assert_eq!(plugin_pack_count(), 10);
+        assert_eq!(plugin_pack_count(), 11);
         assert_eq!(plugin_pack_at(plugin_pack_count()), None);
 
         let mut names = Vec::with_capacity(plugin_pack_count());
@@ -172,6 +172,7 @@ mod tests {
 
         const AGENTS_PACK: EmbeddedPluginAssetSlice = require_plugin_pack("agents");
         const COMPUTER_PACK: EmbeddedPluginAssetSlice = require_plugin_pack("computer");
+        const CRON_PACK: EmbeddedPluginAssetSlice = require_plugin_pack("cron");
         const DIFF_PACK: EmbeddedPluginAssetSlice = require_plugin_pack("diff");
         const FLYWHEEL_PACK: EmbeddedPluginAssetSlice = require_plugin_pack("flywheel");
         const MODELS_PACK: EmbeddedPluginAssetSlice = require_plugin_pack("models");
@@ -182,6 +183,7 @@ mod tests {
         const WORKBENCH_PACK: EmbeddedPluginAssetSlice = require_plugin_pack("workbench");
         assert_eq!(lookup_plugin_pack("agents"), Some(AGENTS_PACK));
         assert_eq!(lookup_plugin_pack("computer"), Some(COMPUTER_PACK));
+        assert_eq!(lookup_plugin_pack("cron"), Some(CRON_PACK));
         assert_eq!(lookup_plugin_pack("diff"), Some(DIFF_PACK));
         assert_eq!(lookup_plugin_pack("flywheel"), Some(FLYWHEEL_PACK));
         assert_eq!(lookup_plugin_pack("models"), Some(MODELS_PACK));

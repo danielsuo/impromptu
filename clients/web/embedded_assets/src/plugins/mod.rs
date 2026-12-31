@@ -2,6 +2,7 @@
 
 mod agents;
 mod computer;
+mod cron;
 mod diff;
 mod flywheel;
 mod models;
@@ -21,6 +22,10 @@ pub const PLUGIN_UI_PACKS: &[EmbeddedPluginUiPack] = &[
     EmbeddedPluginUiPack {
         plugin: "computer",
         assets: computer::ASSETS,
+    },
+    EmbeddedPluginUiPack {
+        plugin: "cron",
+        assets: cron::ASSETS,
     },
     EmbeddedPluginUiPack {
         plugin: "diff",

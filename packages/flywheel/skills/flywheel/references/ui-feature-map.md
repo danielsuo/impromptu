@@ -231,6 +231,14 @@ kept synchronized with disk via `tools/verify/doctor.sh` (`#10f`, `#11i`).
     `types.gen.d.ts`) — Opt-in Chief of Staff 5-band direct-Store cockpit
     (`cos.cockpit`, Tier-1 `imp.view@1` fallback + lazy `imp.module@1`),
     consuming shared `clients/web/components/listening_pill.ts` and `cos/control`.
+-   `packages/cron/ui/` (`index.ts`, `automations_model.ts`,
+    `automations_api.ts`, `automations_app.ts`, `automations_drawer.ts`,
+    `automations.css`) — Lazy-loaded direct-Store Automations view
+    (`cron.automations`, `/?view=automations`, `nav = "none"`) with
+    Program/Agent `when` and `do` rule CRUD over `/stores/default/api/v1/*`,
+    `0 ms` optimistic pause/resume, `<imp-confirm-gate>` tombstone delete,
+    `automation.run_now` dispatch, edge-backed `automation_run` history with
+    nested `CallTraceEntry` trees, and live Store SSE sync.
 -   `packages/speech2text/ui/` (`index.ts`, `dictation.ts`, `speech2text.css`) —
     Shared streaming voice dictation controller, mic toggle (Omnibox and
     registered dictation targets such as Feedback), and `/api/transcribe`

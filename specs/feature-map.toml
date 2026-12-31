@@ -159,8 +159,8 @@ priority = 1
 paths = ["packages/cron", "packages/cron/plugin.toml"]
 owner_ref = "packages/cron"
 [feature.test_layers]
-l1_unit = ["packages/cron/tests/cron_test.rs", "packages/cron/tests/trigger_test.rs", "packages/cron/tests/rpc_contract_test.rs"]
-l2_ui = "na"
+l1_unit = ["packages/cron/tests/cron_test.rs", "packages/cron/tests/trigger_test.rs", "packages/cron/tests/rpc_contract_test.rs", "packages/cron/ui/tests/automations.test.ts"]
+l2_ui = ["packages/cron/ui/tests/automations_cdp.test.ts"]
 l3_e2e = "na"
 
 [[feature]]
@@ -817,6 +817,22 @@ notes = "Opt-in; omitted from layout_density_cdp.test.ts."
 l1_unit = ["packages/cos/ui/tests/cos_ui.test.ts", "packages/cos/tests/cockpit_and_reactions_test.rs"]
 l2_ui = ["packages/cos/ui/tests/cos_cdp.test.ts"]
 l3_e2e = ["imp/tests/cos_loop_e2e_test.rs"]
+
+[[feature]]
+id = "ui.page.automations"
+title = "Store-backed automations and run history view"
+surface = "web"
+category = "ui_page"
+tier = "core_keep"
+status = "implemented"
+priority = 2
+paths = ["packages/cron/ui", "packages/cron/plugin.toml"]
+owner_ref = "packages/cron"
+route = "/?view=automations"
+[feature.test_layers]
+l1_unit = ["packages/cron/ui/tests/automations.test.ts"]
+l2_ui = ["packages/cron/ui/tests/automations_cdp.test.ts"]
+l3_e2e = "na"
 
 [[feature]]
 id = "ui.page.views"

@@ -800,13 +800,14 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
           req.on('close', () => sseClients.delete(res));
           return;
         }
-        if (p.startsWith('/api/')) {
+        const apiPath = p.replace(/^\/stores\/[a-z0-9][a-z0-9_-]{0,31}(?=\/api\/v1\/)/, '');
+        if (apiPath.startsWith('/api/')) {
           const rawBody = method === 'GET' || method === 'HEAD' ? '' : await readBody(req);
           let parsed: Record<string, unknown> = {};
           if (rawBody) {
             try { parsed = JSON.parse(rawBody) as Record<string, unknown>; } catch { parsed = {}; }
           }
-          const hit = buildSeededApiResponse(p, method, parsed, mvpManifest, frames);
+          const hit = buildSeededApiResponse(apiPath, method, parsed, mvpManifest, frames);
           if (hit) {
             res.writeHead(hit.status, {
               'content-type': hit.contentType ?? MIME['.json']!,

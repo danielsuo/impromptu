@@ -468,10 +468,11 @@ async fn centralized_ui_assets_plugin_packs_parity_disk_first_and_external_only_
     // 1. Shift-left parity for every pack in `impromptu_ui_assets::PLUGIN_UI_PACKS`: sorted/unique
     //    keys, byte-for-byte disk match (including `plugin.toml` + non-`dist/` CSS/specs), complete
     //    `ui/dist/*.{js,css}` + manifest-declared UI paths + relative ESM imports, and exact lookup.
-    assert_eq!(impromptu_ui_assets::plugin_pack_count(), 10);
+    assert_eq!(impromptu_ui_assets::plugin_pack_count(), 11);
     let expected_packs = [
         "agents",
         "computer",
+        "cron",
         "diff",
         "flywheel",
         "models",
@@ -661,7 +662,7 @@ async fn centralized_ui_assets_plugin_packs_parity_disk_first_and_external_only_
         );
     }
     let mut entry_urls = std::collections::BTreeMap::new();
-    for name in ["agents", "diff", "models", "speech2text", "tasks", "views", "workbench"] {
+    for name in ["agents", "cron", "diff", "models", "speech2text", "tasks", "views", "workbench"] {
         let entry = enabled_on
             .iter()
             .find(|p| p["name"] == name)
@@ -723,7 +724,7 @@ async fn static_ui_host_mvp_plugins_emits_pages_shortcuts_layouts_and_attachment
     impromptu_ui::register_ui_assets!(impromptu_ui_assets);
     let plugins_dir = plugins_root_dir();
 
-    // 1. All 9 enabled first-party UI packs (+ default-off computer) + real fs manifest-only pack.
+    // 1. All 10 enabled first-party UI packs (+ default-off computer) + real fs manifest-only pack.
     let mut packs: Vec<EmbeddedPluginAssetPack> = impromptu_ui_assets::PLUGIN_UI_PACKS
         .iter()
         .map(|p| EmbeddedPluginAssetPack { plugin: p.plugin, assets: p.assets })
@@ -744,8 +745,8 @@ async fn static_ui_host_mvp_plugins_emits_pages_shortcuts_layouts_and_attachment
     let def_names: Vec<&str> = mvp_def["enabled"].as_array().expect("enabled array").iter().filter_map(|p| p["name"].as_str()).collect();
     assert_eq!(
         def_names,
-        vec!["agents", "diff", "models", "speech2text", "swarm", "tasks", "views", "workbench"],
-        "expected exact 8 default-enabled first-party UI packs (computer & flywheel default-off, fs manifest-only): {mvp_def}"
+        vec!["agents", "cron", "diff", "models", "speech2text", "swarm", "tasks", "views", "workbench"],
+        "expected exact 9 default-enabled first-party UI packs (computer & flywheel default-off, fs manifest-only): {mvp_def}"
     );
     let def_dis = mvp_def["disabled"].as_array().expect("disabled array");
     assert!(def_dis.iter().any(|v| v == "computer") && def_dis.iter().any(|v| v == "flywheel"));
@@ -772,6 +773,7 @@ async fn static_ui_host_mvp_plugins_emits_pages_shortcuts_layouts_and_attachment
         enabled_names,
         vec![
             "agents",
+            "cron",
             "diff",
             "flywheel",
             "models",
@@ -781,7 +783,7 @@ async fn static_ui_host_mvp_plugins_emits_pages_shortcuts_layouts_and_attachment
             "views",
             "workbench",
         ],
-        "expected exact 9 enabled first-party UI packs (computer default-off, fs manifest-only): {mvp}"
+        "expected exact 10 enabled first-party UI packs (computer default-off, fs manifest-only): {mvp}"
     );
     assert!(disabled.iter().any(|v| v == "computer"));
     assert!(mvp.get("user_name").is_none());
@@ -794,7 +796,7 @@ async fn static_ui_host_mvp_plugins_emits_pages_shortcuts_layouts_and_attachment
             .unwrap_or_else(|| panic!("missing enabled plugin `{name}`"))
     };
 
-    // Total counts across all 9 enabled packs: 11 pages, 57 shortcuts (tasks.tab.health absent), 3 layouts.
+    // Total counts across all 10 enabled packs: 12 pages, 57 shortcuts (tasks.tab.health absent), 3 layouts.
     let all_pages: Vec<(&str, &Value)> = enabled
         .iter()
         .flat_map(|p| {
@@ -808,8 +810,8 @@ async fn static_ui_host_mvp_plugins_emits_pages_shortcuts_layouts_and_attachment
         .collect();
     assert_eq!(
         all_pages.len(),
-        11,
-        "expected 11 pages across 9 packs, got {}: {all_pages:?}",
+        12,
+        "expected 12 pages across 10 packs, got {}: {all_pages:?}",
         all_pages.len()
     );
 
@@ -827,7 +829,7 @@ async fn static_ui_host_mvp_plugins_emits_pages_shortcuts_layouts_and_attachment
     assert_eq!(
         all_shortcuts.len(),
         57,
-        "expected 57 shortcuts across 9 packs, got {}",
+        "expected 57 shortcuts across 10 packs, got {}",
         all_shortcuts.len()
     );
     assert!(
@@ -849,7 +851,7 @@ async fn static_ui_host_mvp_plugins_emits_pages_shortcuts_layouts_and_attachment
     assert_eq!(
         all_layouts.len(),
         3,
-        "expected 3 layouts across 9 packs (agents, views, workbench), got {all_layouts:?}"
+        "expected 3 layouts across 10 packs (agents, views, workbench), got {all_layouts:?}"
     );
     assert_eq!(by_name("agents")["layouts"][0]["id"], "runtimes");
     assert_eq!(by_name("agents")["layouts"][0]["command"], "workbench.view.runtimes");
