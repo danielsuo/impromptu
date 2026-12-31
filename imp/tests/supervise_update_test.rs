@@ -1158,6 +1158,7 @@ fn isolated_cli_cmd(bin: &Path, home: &Path, xdg_cfg: &Path, xdg_state: &Path, e
         .env("XDG_DATA_HOME", home.join("d"))
         .env("XDG_CACHE_HOME", home.join("k"))
         .env("PATH", empty_path)
+        .env("IMP_TAILSCALE_BIN_DIRS", "")
         .env("NO_COLOR", "1");
     for key in [
         "IMP_CONFIG_PATH",

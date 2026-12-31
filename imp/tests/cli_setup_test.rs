@@ -48,6 +48,8 @@ fn test_env(tmp: &TempDir, platform: ServicePlatform, bin_dir: &Path) -> SetupEn
         user: Some("alice".into()),
         has_env_ui_token: false,
         macos_tailscale_app: tmp.path().join("Applications/Tailscale.app"),
+        tailscale_fallback_bin_dirs: Vec::new(),
+        tailscale_install_url_override: None,
         tailscale_known_sockets: Vec::new(),
         tailscale_proc_dir: None,
         tailscale_start_timeout: Duration::from_millis(500),
@@ -150,6 +152,36 @@ fn cli_setup_parses_subcommands_and_rejects_port_zero() {
             ..Default::default()
         }))
     );
+
+    for argv in [
+        vec!["imp", "up", "tailscale", "--init-only", "--port", "9000", "--force", "--dry-run"],
+        vec!["imp", "up", "--port", "9000", "--init-only", "--force", "--dry-run", "tailscale"],
+    ] {
+        let shorthand = AgentCli::try_parse_from(&argv).expect("parse up tailscale shorthand");
+        assert_eq!(
+            shorthand.command,
+            Some(EngineCommand::Up(impromptu::UpArgs {
+                target: Some(impromptu::UpTarget::Tailscale),
+                init_only: true,
+                port: Some(9000),
+                force: true,
+                dry_run: true,
+                ..Default::default()
+            }))
+        );
+    }
+    assert!(AgentCli::try_parse_from(["imp", "up", "tailscale", "--no-tailscale"]).is_err());
+    assert!(AgentCli::try_parse_from(["imp", "up", "unknown-target"]).is_err());
+
+    let up_help = Command::new(common::find_imp_binary())
+        .args(["up", "--help"])
+        .output()
+        .expect("run imp up --help");
+    assert!(up_help.status.success());
+    let up_help_text = String::from_utf8_lossy(&up_help.stdout);
+    assert!(up_help_text.contains("--tailscale"), "missing --tailscale in:\n{up_help_text}");
+    assert!(!up_help_text.contains("Commands:"), "unexpected Commands: in:\n{up_help_text}");
+    assert!(!up_help_text.contains("[TARGET]"), "hidden [TARGET] leaked in:\n{up_help_text}");
 
     assert!(AgentCli::try_parse_from(["imp", "up", "--force"]).is_err());
     assert!(AgentCli::try_parse_from(["imp", "up", "--init-only", "--service"]).is_err());
@@ -955,6 +987,7 @@ fn imp_binary_setup_e2e_preserves_builtin_plugin_discovery() {
         .env("XDG_STATE_HOME", &xdg_state)
         .env("PATH", &stub_bin)
         .env("IMP_TAILSCALE_APP", tmp.path().join("no-tailscale.app"))
+        .env("IMP_TAILSCALE_BIN_DIRS", "")
         .env_remove("IMP_UI_TOKEN")
         .env_remove("IMP_UI_AUTH_TOKEN")
         .args(["up", "--tailscale", "--init-only"])
@@ -984,6 +1017,7 @@ fn imp_binary_setup_e2e_preserves_builtin_plugin_discovery() {
         .env("XDG_STATE_HOME", &xdg_state)
         .env("PATH", &stub_bin)
         .env("IMP_TAILSCALE_APP", tmp.path().join("no-tailscale.app"))
+        .env("IMP_TAILSCALE_BIN_DIRS", "")
         .env_remove("IMP_UI_TOKEN")
         .env_remove("IMP_UI_AUTH_TOKEN")
         .args(["up", "--tailscale", "--init-only", "--json"])
@@ -1009,6 +1043,7 @@ fn imp_binary_setup_e2e_preserves_builtin_plugin_discovery() {
         .env("XDG_STATE_HOME", &xdg_state)
         .env("PATH", &stub_bin)
         .env("IMP_TAILSCALE_APP", tmp.path().join("no-tailscale.app"))
+        .env("IMP_TAILSCALE_BIN_DIRS", "")
         .env("IMP_UI_TOKEN", env_tok)
         .env_remove("IMP_UI_AUTH_TOKEN")
         .args([
@@ -1593,6 +1628,7 @@ async fn setup_tailscale_pair_cert_readiness_gate_withholds_until_verified() {
             format!("http://127.0.0.1:{ui_port}/.well-known/impromptu"),
         )
         .env("IMP_TAILSCALE_APP", tmp.path().join("no-tailscale.app"))
+        .env("IMP_TAILSCALE_BIN_DIRS", "")
         .env("IMP_TAILSCALE_CERT_TIMEOUT_MS", "1000")
         .args([
             "up",
@@ -3032,6 +3068,7 @@ fn imp_up_onboarding_flags_bootstrap_and_auto_tailscale_e2e() {
             .env("XDG_STATE_HOME", &state)
             .env("PATH", &bin)
             .env("IMP_TAILSCALE_APP", &no_ts_app)
+            .env("IMP_TAILSCALE_BIN_DIRS", "")
             .stdin(std::process::Stdio::null());
         for k in [
             "CI",
@@ -3074,6 +3111,7 @@ fn imp_up_onboarding_flags_bootstrap_and_auto_tailscale_e2e() {
             .env("XDG_STATE_HOME", &state)
             .env("PATH", &bin)
             .env("IMP_TAILSCALE_APP", &no_ts_app)
+            .env("IMP_TAILSCALE_BIN_DIRS", "")
             .args(["pair", "--no-wait", "--json"])
             .output()
             .expect("run imp pair");
@@ -3410,6 +3448,7 @@ fn imp_up_tailscale_and_no_tailscale_restart_running_supervisor() {
             .env("PATH", &bin)
             .env("NO_COLOR", "1")
             .env("IMP_TAILSCALE_APP", &no_ts_app)
+            .env("IMP_TAILSCALE_BIN_DIRS", "")
             .stdin(std::process::Stdio::null());
         for k in [
             "CI",
@@ -4085,6 +4124,7 @@ fn imp_up_tailscale_cli_autostart_json_and_dry_run_e2e() {
             .env("PATH", &bin)
             .env("NO_COLOR", "1")
             .env("IMP_TAILSCALE_APP", &fake_app)
+            .env("IMP_TAILSCALE_BIN_DIRS", "")
             .env("IMP_TAILSCALE_SOCKETS", "")
             .env("IMP_TAILSCALE_PROC_DIR", "")
             .env("IMP_TAILSCALE_START_TIMEOUT_MS", "2000")
@@ -4136,4 +4176,622 @@ fn imp_up_tailscale_cli_autostart_json_and_dry_run_e2e() {
         stderr_text.contains("Starting Tailscale daemon"),
         "expected progress line on stderr, got: {stderr_text}"
     );
+}
+
+fn render_stateful_tailscale_stub(
+    started: &Path,
+    state_file: &Path,
+    log_file: &Path,
+    dns_name: &str,
+) -> String {
+    format!(
+        "#!/bin/sh\n\
+         printf '%s\\n' \"$*\" >> '{log}'\n\
+         case \"$1\" in\n\
+           status)\n\
+             if [ ! -f '{started}' ]; then\n\
+               printf 'failed to connect to local Tailscale service; is Tailscale running?\\n' >&2\n\
+               exit 1\n\
+             fi\n\
+             read -r st < '{state}'\n\
+             if [ \"$st\" = \"NoState\" ]; then\n\
+               printf 'Running\\n' > '{state}'\n\
+             fi\n\
+             printf '%s\\n' '{{\"BackendState\":\"'\"$st\"'\",\"Self\":{{\"DNSName\":\"{dns}.\"}},\"CurrentTailnet\":{{\"Name\":\"tail1.ts.net\",\"MagicDNSEnabled\":true}},\"CertDomains\":[\"{dns}\"]}}'\n\
+             ;;\n\
+           up) printf 'Running\\n' > '{state}' ;;\n\
+           lock) printf '%s\\n' '{{\"Enabled\":false}}' ;;\n\
+           serve)\n\
+             if [ \"$2\" = \"status\" ]; then printf '%s\\n' '{{}}'; fi\n\
+             ;;\n\
+         esac\n",
+        log = log_file.display(),
+        started = started.display(),
+        state = state_file.display(),
+        dns = dns_name,
+    )
+}
+
+struct StubInstallServer {
+    addr: std::net::SocketAddr,
+    response: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StubInstallServer {
+    fn start(status: &str, extra_headers: &str, body: &[u8]) -> Self {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub installer");
+        let addr = listener.local_addr().expect("stub installer addr");
+        let response = Arc::new(Mutex::new(Self::encode(status, extra_headers, body)));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (resp_t, hits_t, stop_t) = (response.clone(), hits.clone(), stop.clone());
+        let handle = std::thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if stop_t.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = incoming else {
+                    continue;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let mut req = [0u8; 4096];
+                let mut total = 0;
+                while total < req.len() {
+                    match stream.read(&mut req[total..]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            total += n;
+                            if req[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if total == 0 && stop_t.load(Ordering::SeqCst) {
+                    break;
+                }
+                hits_t.fetch_add(1, Ordering::SeqCst);
+                let payload = resp_t.lock().unwrap().clone();
+                let _ = stream.write_all(&payload);
+                let _ = stream.flush();
+            }
+        });
+        Self { addr, response, hits, stop, handle: Some(handle) }
+    }
+
+    fn encode(status: &str, extra_headers: &str, body: &[u8]) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n",
+            body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn set_response(&self, status: &str, extra_headers: &str, body: &[u8]) {
+        *self.response.lock().unwrap() = Self::encode(status, extra_headers, body);
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}/install.sh", self.addr)
+    }
+
+    fn hits(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for StubInstallServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[tokio::test]
+async fn setup_tailscale_autoinstalls_macos_homebrew_and_respects_guards() {
+    // 1. Missing tailscale on PATH; brew lives in a non-PATH fallback dir and drops tailscale +
+    //    tailscaled there (unreachable -> brew services start -> NeedsLogin -> tailscale up -> serve).
+    let tmp = TempDir::new().expect("tempdir");
+    let empty_bin = tmp.path().join("empty_bin");
+    let brew_prefix = tmp.path().join("opt/homebrew/bin");
+    fs::create_dir_all(&brew_prefix).unwrap();
+    let staged_ts = tmp.path().join("staged_tailscale");
+    let started = tmp.path().join("started");
+    let ts_state = tmp.path().join("ts.state");
+    let ts_log = tmp.path().join("ts.log");
+    let brew_log = tmp.path().join("brew.log");
+    fs::write(&ts_state, "NeedsLogin\n").unwrap();
+    write_exec(
+        &staged_ts,
+        &render_stateful_tailscale_stub(&started, &ts_state, &ts_log, "mac-new.tail1.ts.net"),
+    );
+    write_exec(
+        &brew_prefix.join("brew"),
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{log}'\n\
+             if [ \"$1\" = \"install\" ] && [ \"$2\" = \"tailscale\" ]; then\n\
+               /bin/cp '{staged}' '{prefix}/tailscale'\n\
+               /bin/chmod 755 '{prefix}/tailscale'\n\
+               printf '#!/bin/sh\\nexit 0\\n' > '{prefix}/tailscaled'\n\
+               /bin/chmod 755 '{prefix}/tailscaled'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"services\" ] && [ \"$2\" = \"start\" ] && [ \"$3\" = \"tailscale\" ]; then\n\
+               : > '{started}'\n\
+               exit 0\n\
+             fi\n\
+             exit 2\n",
+            log = brew_log.display(),
+            staged = staged_ts.display(),
+            prefix = brew_prefix.display(),
+            started = started.display(),
+        ),
+    );
+
+    let port = unused_loopback_port();
+    let mut env = test_env(&tmp, ServicePlatform::MacOs, &empty_bin);
+    env.tailscale_fallback_bin_dirs = vec![brew_prefix.clone()];
+    env.tailscale_start_timeout = Duration::from_secs(2);
+
+    // 1a. Existing Tailscale.app without executable CLI must never trigger brew install.
+    fs::create_dir_all(&env.macos_tailscale_app).unwrap();
+    let err_app = setup_tailscale_async(&env, &TailscaleOpts { port: Some(port), ..Default::default() })
+        .await
+        .expect_err("existing Tailscale.app must not auto-install brew formula");
+    assert!(err_app.contains("Enable CLI integration"), "got: {err_app}");
+    assert!(!brew_log.exists(), "brew must not run over existing Tailscale.app");
+    fs::remove_dir_all(&env.macos_tailscale_app).unwrap();
+
+    // 1b. Running as root on macOS must fail closed without calling brew.
+    env.euid = 0;
+    let err_root = setup_tailscale_async(&env, &TailscaleOpts { port: Some(port), ..Default::default() })
+        .await
+        .expect_err("root macOS must not run brew");
+    assert!(err_root.contains("root") && err_root.contains("brew install tailscale"), "{err_root}");
+    assert!(!brew_log.exists(), "brew must not run as root");
+    env.euid = 501;
+
+    // 1c. Auto-install -> re-discover in fallback dir -> autostart -> tailscale up -> serve.
+    let rep = setup_tailscale_async(&env, &TailscaleOpts { port: Some(port), ..Default::default() })
+        .await
+        .expect("macos brew auto-install and setup");
+    assert_eq!(rep.https_url, "https://mac-new.tail1.ts.net");
+    assert_eq!(
+        fs::read_to_string(&brew_log).unwrap(),
+        "install tailscale\nservices start tailscale\n"
+    );
+    let ts_calls = fs::read_to_string(&ts_log).unwrap();
+    assert!(ts_calls.lines().any(|l| l == "up"), "expected tailscale up in:\n{ts_calls}");
+    assert!(
+        ts_calls.lines().any(|l| l.starts_with("serve --bg --https=443 ")),
+        "expected tailscale serve in:\n{ts_calls}"
+    );
+
+    // 2. Already installed: brew is NEVER called again.
+    fs::remove_file(&brew_log).unwrap();
+    let rep2 = setup_tailscale_async(&env, &TailscaleOpts { port: Some(port), ..Default::default() })
+        .await
+        .expect("already installed rerun");
+    assert_eq!(rep2.https_url, "https://mac-new.tail1.ts.net");
+    assert!(!brew_log.exists(), "installer must never run when tailscale is already present");
+
+    // 3. Installer succeeds without dropping a binary, and installer fails non-zero.
+    for (script, expected_substr) in [
+        ("#!/bin/sh\nexit 0\n", "no executable 'tailscale' binary was found"),
+        ("#!/bin/sh\nprintf 'bottle fetch failed\\n' >&2\nexit 7\n", "exit 7: bottle fetch failed"),
+    ] {
+        let case_tmp = TempDir::new().expect("tempdir");
+        let bin = case_tmp.path().join("bin");
+        let case_env = test_env(&case_tmp, ServicePlatform::MacOs, &bin);
+        write_exec(&bin.join("brew"), script);
+        let err = setup_tailscale_async(
+            &case_env,
+            &TailscaleOpts { port: Some(unused_loopback_port()), ..Default::default() },
+        )
+        .await
+        .expect_err("broken brew install must fail closed");
+        assert!(err.contains(expected_substr), "expected {expected_substr:?} in: {err}");
+        let cfg = case_env
+            .home
+            .as_ref()
+            .unwrap()
+            .join("Library/Application Support/impromptu/config.toml");
+        assert!(!cfg.exists(), "failed install must not write config.toml");
+    }
+}
+
+#[tokio::test]
+async fn setup_tailscale_autoinstalls_linux_script_and_fails_closed() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bin = tmp.path().join("bin");
+    let staged_ts = tmp.path().join("staged_tailscale");
+    let started = tmp.path().join("started");
+    let ts_state = tmp.path().join("ts.state");
+    let ts_log = tmp.path().join("ts.log");
+    let sudo_log = tmp.path().join("sudo.log");
+    let sudo_mode = tmp.path().join("sudo.mode");
+    let sh_log = tmp.path().join("sh.log");
+    let script_path_log = tmp.path().join("script.path");
+    let script_mode_log = tmp.path().join("script.mode");
+    let systemctl_log = tmp.path().join("systemctl.log");
+
+    let mut env = test_env(&tmp, ServicePlatform::Linux, &bin);
+    env.tailscale_start_timeout = Duration::from_secs(2);
+    let cfg_path = env.home.as_ref().unwrap().join(".config/impromptu/config.toml");
+    fs::write(&ts_state, "NeedsLogin\n").unwrap();
+    write_exec(
+        &staged_ts,
+        &render_stateful_tailscale_stub(&started, &ts_state, &ts_log, "lin-new.tail1.ts.net"),
+    );
+    write_exec(
+        &bin.join("sh"),
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$1\" >> '{sh_log}'\n\
+             printf '%s' \"$1\" > '{path_log}'\n\
+             /bin/ls -l \"$1\" > '{mode_log}'\n\
+             exec /bin/sh \"$@\"\n",
+            sh_log = sh_log.display(),
+            path_log = script_path_log.display(),
+            mode_log = script_mode_log.display(),
+        ),
+    );
+    write_exec(
+        &bin.join("systemctl"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n: > '{}'\nexit 0\n",
+            systemctl_log.display(),
+            started.display(),
+        ),
+    );
+
+    let install_script = format!(
+        "#!/bin/sh\nset -eu\n/bin/cp '{staged}' '{dest}'\n/bin/chmod 755 '{dest}'\n",
+        staged = staged_ts.display(),
+        dest = bin.join("tailscale").display(),
+    );
+    let server = StubInstallServer::start("200 OK", "", install_script.as_bytes());
+    env.tailscale_install_url_override = Some(server.url());
+    let port = unused_loopback_port();
+    let opts = TailscaleOpts { port: Some(port), ..Default::default() };
+
+    // 1. Non-root, non-TTY, missing sudo -> fail closed immediately with 0 HTTP hits.
+    let err_no_sudo = setup_tailscale_async(&env, &opts).await.expect_err("missing sudo");
+    assert!(err_no_sudo.contains("'sudo' in PATH"), "got: {err_no_sudo}");
+    assert!(
+        err_no_sudo.contains("curl -fsSL https://tailscale.com/install.sh | sh"),
+        "got: {err_no_sudo}"
+    );
+    assert_eq!(server.hits(), 0);
+    assert!(!cfg_path.exists());
+
+    // 2. Non-root, non-TTY, sudo requires password (would sleep 60s without -n) -> fail fast.
+    write_exec(
+        &bin.join("sudo"),
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{log}'\n\
+             read -r m < '{mode}'\n\
+             if [ \"$1\" = \"-n\" ]; then\n\
+               shift\n\
+               if [ \"$m\" = \"nopasswd\" ]; then\n\
+                 if [ \"$1\" = \"true\" ]; then exit 0; fi\n\
+                 exec \"$@\"\n\
+               fi\n\
+               printf 'sudo: a password is required\\n' >&2\n\
+               exit 1\n\
+             fi\n\
+             if [ \"$m\" = \"tty_ok\" ]; then\n\
+               exec \"$@\"\n\
+             fi\n\
+             /bin/sleep 60\n\
+             exit 1\n",
+            log = sudo_log.display(),
+            mode = sudo_mode.display(),
+        ),
+    );
+    fs::write(&sudo_mode, "need_pw\n").unwrap();
+    let t0 = std::time::Instant::now();
+    let err_pw = tokio::time::timeout(Duration::from_secs(5), setup_tailscale_async(&env, &opts))
+        .await
+        .expect("must not hang on sudo password prompt")
+        .expect_err("password-required sudo must fail closed non-interactively");
+    assert!(t0.elapsed() < Duration::from_secs(5));
+    assert!(err_pw.contains("passwordless sudo"), "got: {err_pw}");
+    assert!(err_pw.contains("curl -fsSL https://tailscale.com/install.sh | sh"), "got: {err_pw}");
+    assert_eq!(fs::read_to_string(&sudo_log).unwrap(), "-n true\n");
+    assert_eq!(server.hits(), 0);
+    assert!(!sh_log.exists());
+    assert!(!cfg_path.exists());
+
+    // 3. Bad downloads (HTML without #!, HTTP 500, oversized > 1 MiB, disallowed redirect)
+    //    never execute sh or write config.toml.
+    fs::write(&sudo_mode, "nopasswd\n").unwrap();
+    let mut oversized = b"#!/bin/sh\n".to_vec();
+    oversized.resize(1024 * 1024 + 16, b'#');
+    let bad_cases: [(&str, &str, &[u8], &str); 4] = [
+        ("200 OK", "", b"<html>not a script</html>", "#!"),
+        ("500 Internal Server Error", "", b"boom", "HTTP 500"),
+        ("200 OK", "", &oversized, "1 MiB"),
+        (
+            "302 Found",
+            "Location: http://example.invalid/evil.sh\r\n",
+            b"",
+            "disallowed installer URL",
+        ),
+    ];
+    for (status, hdrs, body, expected) in bad_cases {
+        server.set_response(status, hdrs, body);
+        let err = setup_tailscale_async(&env, &opts).await.expect_err("bad download must fail");
+        assert!(err.contains(expected), "expected {expected:?} in: {err}");
+        assert!(!sh_log.exists(), "sh must never execute invalid payload ({expected})");
+        assert!(!cfg_path.exists());
+    }
+
+    // 4. Passwordless sudo -n: fetches once, writes 0600 temp script, installs, cleans temp file,
+    //    starts tailscaled, runs tailscale up, and configures serve.
+    server.set_response("200 OK", "", install_script.as_bytes());
+    let hits_before = server.hits();
+    fs::remove_file(&sudo_log).unwrap();
+    let rep = setup_tailscale_async(&env, &opts).await.expect("linux sudo -n auto-install");
+    assert_eq!(rep.https_url, "https://lin-new.tail1.ts.net");
+    assert_eq!(server.hits(), hits_before + 1);
+    assert_eq!(fs::read_to_string(&sh_log).unwrap().lines().count(), 1);
+    let mode_line = fs::read_to_string(&script_mode_log).unwrap();
+    assert!(mode_line.starts_with("-rw-------"), "expected 0600 temp script, got: {mode_line}");
+    let executed_script = PathBuf::from(fs::read_to_string(&script_path_log).unwrap());
+    assert!(!executed_script.exists(), "temp installer script must be removed after execution");
+    let sudo_lines: Vec<String> =
+        fs::read_to_string(&sudo_log).unwrap().lines().map(str::to_string).collect();
+    assert_eq!(sudo_lines.len(), 2, "got: {sudo_lines:?}");
+    assert_eq!(sudo_lines[0], "-n true");
+    assert!(sudo_lines[1].starts_with(&format!("-n {} ", bin.join("sh").display())));
+    assert_eq!(fs::read_to_string(&systemctl_log).unwrap(), "start tailscaled\n");
+    assert!(fs::read_to_string(&ts_log).unwrap().lines().any(|l| l == "up"));
+
+    // 5. Already installed: zero new HTTP hits, zero sudo/sh calls.
+    fs::remove_file(&sudo_log).unwrap();
+    fs::remove_file(&sh_log).unwrap();
+    let hits_installed = server.hits();
+    let rep2 = setup_tailscale_async(&env, &opts).await.expect("already installed rerun");
+    assert_eq!(rep2.https_url, "https://lin-new.tail1.ts.net");
+    assert_eq!(server.hits(), hits_installed);
+    assert!(!sudo_log.exists());
+    assert!(!sh_log.exists());
+
+    // 6. Root (euid == 0): skips sudo completely and drains fresh post-install NoState -> Running.
+    fs::remove_file(bin.join("tailscale")).unwrap();
+    fs::write(&ts_state, "NoState\n").unwrap();
+    env.euid = 0;
+    let rep_root = setup_tailscale_async(&env, &opts).await.expect("linux root auto-install");
+    assert_eq!(rep_root.https_url, "https://lin-new.tail1.ts.net");
+    assert!(!sudo_log.exists(), "root must never invoke sudo");
+    assert_eq!(fs::read_to_string(&sh_log).unwrap().lines().count(), 1);
+
+    // 7. Interactive TTY with password-required sudo: invokes `sudo <sh> <script>` after `-n true`.
+    fs::remove_file(bin.join("tailscale")).unwrap();
+    fs::remove_file(&sh_log).unwrap();
+    fs::write(&sudo_mode, "tty_ok\n").unwrap();
+    env.euid = 501;
+    env.stdin_is_tty = true;
+    let rep_tty = setup_tailscale_async(&env, &opts).await.expect("linux tty sudo auto-install");
+    assert_eq!(rep_tty.https_url, "https://lin-new.tail1.ts.net");
+    let tty_lines: Vec<String> =
+        fs::read_to_string(&sudo_log).unwrap().lines().map(str::to_string).collect();
+    assert_eq!(tty_lines.len(), 2, "got: {tty_lines:?}");
+    assert_eq!(tty_lines[0], "-n true");
+    assert!(tty_lines[1].starts_with(&format!("{} ", bin.join("sh").display())));
+}
+
+#[test]
+fn imp_up_tailscale_cli_autoinstall_and_shorthand_e2e() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cfg = tmp.path().join("cfg");
+    let state_dir = tmp.path().join("state");
+    let bin = tmp.path().join("bin");
+    let no_app = tmp.path().join("no-tailscale.app");
+    for d in [&home, &cfg, &state_dir, &bin] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let staged_ts = tmp.path().join("staged_tailscale");
+    let started = tmp.path().join("started");
+    let ts_state = tmp.path().join("ts.state");
+    let ts_log = tmp.path().join("ts.log");
+    let install_log = tmp.path().join("install.log");
+    fs::write(&ts_state, "NeedsLogin\n").unwrap();
+    write_exec(
+        &staged_ts,
+        &render_stateful_tailscale_stub(&started, &ts_state, &ts_log, "cli-inst.tail1.ts.net"),
+    );
+
+    let install_script = format!(
+        "#!/bin/sh\nset -eu\nprintf 'installed\\n' >> '{log}'\n/bin/cp '{staged}' '{dest}'\n/bin/chmod 755 '{dest}'\n",
+        log = install_log.display(),
+        staged = staged_ts.display(),
+        dest = bin.join("tailscale").display(),
+    );
+    let server = StubInstallServer::start("200 OK", "", install_script.as_bytes());
+    let imp = common::find_imp_binary();
+    let port = unused_loopback_port();
+    let port_s = port.to_string();
+    let mk = || {
+        let mut cmd = Command::new(&imp);
+        cmd.env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &cfg)
+            .env("XDG_STATE_HOME", &state_dir)
+            .env("PATH", &bin)
+            .env("NO_COLOR", "1")
+            .env("IMP_TAILSCALE_APP", &no_app)
+            .env("IMP_TAILSCALE_BIN_DIRS", "")
+            .env("IMP_TAILSCALE_INSTALL_URL", server.url())
+            .env("IMP_TAILSCALE_SOCKETS", "")
+            .env("IMP_TAILSCALE_PROC_DIR", "")
+            .env("IMP_TAILSCALE_START_TIMEOUT_MS", "2000")
+            .env("IMP_TAILSCALE_START_RETRY_MS", "20")
+            .env_remove("IMP_CONFIG_PATH")
+            .env_remove("IMP_STORE_PATH")
+            .env_remove("IMP_UI_TOKEN")
+            .env_remove("IMP_UI_AUTH_TOKEN")
+            .stdin(std::process::Stdio::null());
+        cmd
+    };
+
+    if cfg!(target_os = "macos") {
+        let missing_brew = mk()
+            .args(["up", "--tailscale", "--init-only", "--port", &port_s])
+            .output()
+            .unwrap();
+        assert!(!missing_brew.status.success());
+        let err = String::from_utf8_lossy(&missing_brew.stderr);
+        assert!(err.contains("brew install tailscale"), "got: {err}");
+        assert!(err.contains("https://tailscale.com/download/mac"), "got: {err}");
+
+        write_exec(
+            &bin.join("brew"),
+            &format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"install\" ] && [ \"$2\" = \"tailscale\" ]; then\n\
+                   printf 'installed\\n' >> '{log}'\n\
+                   /bin/cp '{staged}' '{bin}/tailscale'\n\
+                   /bin/chmod 755 '{bin}/tailscale'\n\
+                   printf '#!/bin/sh\\nexit 0\\n' > '{bin}/tailscaled'\n\
+                   /bin/chmod 755 '{bin}/tailscaled'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$1\" = \"services\" ] && [ \"$2\" = \"start\" ] && [ \"$3\" = \"tailscale\" ]; then\n\
+                   : > '{started}'\n\
+                   exit 0\n\
+                 fi\n\
+                 exit 2\n",
+                log = install_log.display(),
+                staged = staged_ts.display(),
+                bin = bin.display(),
+                started = started.display(),
+            ),
+        );
+    } else {
+        write_exec(&bin.join("sh"), "#!/bin/sh\nexec /bin/sh \"$@\"\n");
+        write_exec(
+            &bin.join("systemctl"),
+            &format!("#!/bin/sh\n: > '{}'\nexit 0\n", started.display()),
+        );
+        let sudo_log = tmp.path().join("sudo.log");
+        let sudo_mode = tmp.path().join("sudo.mode");
+        if impromptu_store_http::current_euid() != 0 {
+            let t0 = std::time::Instant::now();
+            let no_sudo = mk()
+                .args(["up", "--tailscale", "--init-only", "--port", &port_s])
+                .output()
+                .unwrap();
+            assert!(!no_sudo.status.success());
+            assert!(t0.elapsed() < Duration::from_secs(10));
+            let err = String::from_utf8_lossy(&no_sudo.stderr);
+            assert!(err.contains("curl -fsSL https://tailscale.com/install.sh | sh"), "{err}");
+            assert_eq!(server.hits(), 0);
+        }
+
+        write_exec(
+            &bin.join("sudo"),
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{log}'\n\
+                 read -r m < '{mode}'\n\
+                 if [ \"$1\" = \"-n\" ]; then\n\
+                   shift\n\
+                   if [ \"$m\" = \"nopasswd\" ]; then\n\
+                     if [ \"$1\" = \"true\" ]; then exit 0; fi\n\
+                     exec \"$@\"\n\
+                   fi\n\
+                   exit 1\n\
+                 fi\n\
+                 /bin/sleep 60\n\
+                 exit 1\n",
+                log = sudo_log.display(),
+                mode = sudo_mode.display(),
+            ),
+        );
+        if impromptu_store_http::current_euid() != 0 {
+            fs::write(&sudo_mode, "need_pw\n").unwrap();
+            let t0 = std::time::Instant::now();
+            let need_pw = mk()
+                .args(["up", "--tailscale", "--init-only", "--port", &port_s])
+                .output()
+                .unwrap();
+            assert!(!need_pw.status.success());
+            assert!(t0.elapsed() < Duration::from_secs(10));
+            let err = String::from_utf8_lossy(&need_pw.stderr);
+            assert!(err.contains("passwordless sudo"), "got: {err}");
+            assert_eq!(fs::read_to_string(&sudo_log).unwrap(), "-n true\n");
+            assert_eq!(server.hits(), 0);
+        }
+        fs::write(&sudo_mode, "nopasswd\n").unwrap();
+    }
+
+    // 1. `--dry-run --json` never installs Tailscale.
+    let dry = mk()
+        .args(["up", "--tailscale", "--init-only", "--dry-run", "--json", "--port", &port_s])
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
+    assert!(!install_log.exists(), "--dry-run must never install tailscale");
+    assert_eq!(server.hits(), 0);
+
+    // 2. Text mode `imp up --tailscale` installs once, prints progress, starts daemon, logs in, serves.
+    let first = mk()
+        .args(["up", "--tailscale", "--init-only", "--port", &port_s])
+        .output()
+        .unwrap();
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    let first_err = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        first_err.contains("tailscale not found — installing Tailscale"),
+        "expected install progress on stderr, got: {first_err}"
+    );
+    assert_eq!(fs::read_to_string(&install_log).unwrap(), "installed\n");
+    assert!(started.exists(), "expected tailscaled autostart after install");
+    let ts_calls = fs::read_to_string(&ts_log).unwrap();
+    assert!(ts_calls.lines().any(|l| l == "up"), "expected tailscale up in:\n{ts_calls}");
+    assert!(ts_calls.lines().any(|l| l.starts_with("serve --bg --https=443 ")));
+
+    // 3. Already installed via `imp up tailscale` shorthand: never re-invokes installer.
+    let second = mk()
+        .args(["up", "tailscale", "--init-only", "--json", "--port", &port_s])
+        .output()
+        .unwrap();
+    assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
+    let second_json: Value = serde_json::from_slice(&second.stdout).expect("valid JSON");
+    assert_eq!(second_json["https_url"], "https://cli-inst.tail1.ts.net");
+    assert!(String::from_utf8_lossy(&second.stderr).trim().is_empty());
+    assert_eq!(fs::read_to_string(&install_log).unwrap(), "installed\n");
+
+    // 4. Fresh missing binary via `imp up tailscale --json`: installs silently with clean JSON.
+    fs::remove_file(bin.join("tailscale")).unwrap();
+    let third = mk()
+        .args(["up", "tailscale", "--init-only", "--json", "--port", &port_s])
+        .output()
+        .unwrap();
+    assert!(third.status.success(), "{}", String::from_utf8_lossy(&third.stderr));
+    let third_json: Value = serde_json::from_slice(&third.stdout).expect("valid JSON");
+    assert_eq!(third_json["https_url"], "https://cli-inst.tail1.ts.net");
+    assert!(
+        String::from_utf8_lossy(&third.stderr).trim().is_empty(),
+        "expected clean stderr in --json mode, got: {}",
+        String::from_utf8_lossy(&third.stderr)
+    );
+    assert_eq!(fs::read_to_string(&install_log).unwrap(), "installed\ninstalled\n");
 }

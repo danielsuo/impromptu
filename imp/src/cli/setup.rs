@@ -5,9 +5,9 @@
 
 pub use crate::cli::setup_tailscale::{
     setup_tailscale, setup_tailscale_async, setup_tailscale_off, setup_tailscale_off_async,
-    setup_tailscale_status,
-    TailscaleOffReport, TailscaleOpts, TailscaleReport, TailscaleStatusReport,
-    DEFAULT_CERT_READY_RETRY_DELAY, DEFAULT_CERT_READY_TIMEOUT, DEFAULT_HTTPS_PORT,
+    setup_tailscale_status, LinuxInstallPrivilege, TailscaleInstallPlan, TailscaleOffReport,
+    TailscaleOpts, TailscaleReport, TailscaleStatusReport, DEFAULT_CERT_READY_RETRY_DELAY,
+    DEFAULT_CERT_READY_TIMEOUT, DEFAULT_HTTPS_PORT, DEFAULT_TAILSCALE_INSTALL_URL,
     DEFAULT_TAILSCALE_START_RETRY_DELAY, DEFAULT_TAILSCALE_START_TIMEOUT,
 };
 
@@ -201,16 +201,24 @@ pub enum ServicePlatform {
 }
 
 impl ServicePlatform {
+    pub fn from_os(os: &str) -> Result<Self, String> {
+        match os {
+            "linux" => Ok(Self::Linux),
+            "macos" => Ok(Self::MacOs),
+            other => Err(format!(
+                "unsupported operating system '{other}' (supported: linux, macos)"
+            )),
+        }
+    }
+
     pub fn detect() -> Result<Self, String> {
-        if cfg!(target_os = "linux") {
-            Ok(Self::Linux)
-        } else if cfg!(target_os = "macos") {
-            Ok(Self::MacOs)
-        } else {
-            Err(format!(
-                "unsupported operating system '{}' (supported: linux, macos)",
-                std::env::consts::OS
-            ))
+        Self::from_os(std::env::consts::OS)
+    }
+
+    pub fn as_os_str(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::MacOs => "macos",
         }
     }
 
@@ -239,6 +247,12 @@ pub struct SetupEnv {
     pub has_env_ui_token: bool,
     /// Path checked on macOS to detect `Tailscale.app` when `tailscale` is absent from `PATH`.
     pub macos_tailscale_app: PathBuf,
+    /// Standard OS directories checked when `tailscale` (or macOS `brew`/`tailscaled`) is absent
+    /// from `PATH` and `Tailscale.app`.
+    pub tailscale_fallback_bin_dirs: Vec<PathBuf>,
+    /// Optional override URL for the Linux official Tailscale installer script (validated as
+    /// `https://` or loopback `http://` before use).
+    pub tailscale_install_url_override: Option<String>,
     /// Known `tailscaled` Unix socket paths probed when the default socket is unreachable.
     pub tailscale_known_sockets: Vec<PathBuf>,
     /// Optional Linux `/proc` root scanned for running `tailscaled --socket` flags.
@@ -260,6 +274,38 @@ pub struct SetupEnv {
 fn resolve_macos_tailscale_app(raw: Option<&std::ffi::OsStr>) -> PathBuf {
     raw.filter(|v| !v.is_empty() && v.to_str().is_none_or(|s| !s.trim().is_empty()))
         .map_or_else(|| PathBuf::from("/Applications/Tailscale.app"), PathBuf::from)
+}
+
+fn default_tailscale_fallback_bin_dirs(platform: ServicePlatform) -> Vec<PathBuf> {
+    match platform {
+        ServicePlatform::MacOs => vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/bin"),
+        ],
+        ServicePlatform::Linux => vec![
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/bin"),
+        ],
+    }
+}
+
+fn push_unique_executable(out: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !is_executable_file(&candidate) {
+        return;
+    }
+    if out.is_empty() {
+        out.push(candidate);
+        return;
+    }
+    let cand_canon = fs::canonicalize(&candidate).ok();
+    let duplicate = out.iter().any(|existing| {
+        existing == &candidate
+            || (cand_canon.is_some() && fs::canonicalize(existing).ok() == cand_canon)
+    });
+    if !duplicate {
+        out.push(candidate);
+    }
 }
 
 fn env_duration_ms(key: &str, min_ms: u64, max_ms: u64, default: Duration) -> Duration {
@@ -318,6 +364,16 @@ impl SetupEnv {
             Some(raw) => (!raw.is_empty()).then(|| PathBuf::from(raw)),
             None => (platform == ServicePlatform::Linux).then(|| PathBuf::from("/proc")),
         };
+        let tailscale_fallback_bin_dirs = match std::env::var_os("IMP_TAILSCALE_BIN_DIRS") {
+            Some(raw) => std::env::split_paths(&raw)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect(),
+            None => default_tailscale_fallback_bin_dirs(platform),
+        };
+        let tailscale_install_url_override = std::env::var("IMP_TAILSCALE_INSTALL_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let https_probe_url_override = std::env::var("IMP_TAILSCALE_HTTPS_PROBE_URL")
             .ok()
             .map(|s| s.trim().to_string())
@@ -335,6 +391,8 @@ impl SetupEnv {
             macos_tailscale_app: resolve_macos_tailscale_app(
                 std::env::var_os("IMP_TAILSCALE_APP").as_deref(),
             ),
+            tailscale_fallback_bin_dirs,
+            tailscale_install_url_override,
             tailscale_known_sockets,
             tailscale_proc_dir,
             tailscale_start_timeout,
@@ -402,8 +460,20 @@ impl SetupEnv {
             .find(|cand| is_executable_file(cand))
     }
 
+    pub(crate) fn find_executable_with_fallback(&self, name: &str) -> Option<PathBuf> {
+        self.find_executable(name).or_else(|| {
+            self.tailscale_fallback_bin_dirs
+                .iter()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .map(|dir| dir.join(name))
+                .find(|cand| is_executable_file(cand))
+        })
+    }
+
     /// Ordered Tailscale CLI candidates: `tailscale` on `PATH` first, then on macOS the
     /// bundled `Tailscale.app/Contents/MacOS/Tailscale` binary when executable and distinct.
+    /// Checks `tailscale_fallback_bin_dirs` only when neither is present so the already-installed
+    /// fast path keeps identical behavior and latency.
     pub(crate) fn tailscale_candidates(&self) -> Vec<PathBuf> {
         let mut out = Vec::with_capacity(2);
         if let Some(path_bin) = self.find_executable("tailscale") {
@@ -411,14 +481,12 @@ impl SetupEnv {
         }
         if self.platform == ServicePlatform::MacOs {
             let app_cli = self.macos_tailscale_app.join("Contents/MacOS/Tailscale");
-            if is_executable_file(&app_cli) {
-                let app_canon = fs::canonicalize(&app_cli).ok();
-                let duplicate = out.iter().any(|existing| {
-                    existing == &app_cli
-                        || (app_canon.is_some() && fs::canonicalize(existing).ok() == app_canon)
-                });
-                if !duplicate {
-                    out.push(app_cli);
+            push_unique_executable(&mut out, app_cli);
+        }
+        if out.is_empty() {
+            for dir in &self.tailscale_fallback_bin_dirs {
+                if !dir.as_os_str().is_empty() {
+                    push_unique_executable(&mut out, dir.join("tailscale"));
                 }
             }
         }

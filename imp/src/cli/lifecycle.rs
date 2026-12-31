@@ -983,6 +983,14 @@ pub async fn run_up_command(
     cli: &super::AgentCli,
     ui: Option<&dyn crate::UiBackend>,
 ) -> Result<(), String> {
+    let mut normalized_args;
+    let args = if args.target == Some(crate::supervise::UpTarget::Tailscale) && !args.tailscale {
+        normalized_args = args.clone();
+        normalized_args.tailscale = true;
+        &normalized_args
+    } else {
+        args
+    };
     let cfg = cli.opts.config.as_deref();
     let store = cli.opts.store.as_deref();
     let principal = cli.opts.principal.as_deref();
@@ -3698,6 +3706,8 @@ mod tests {
                 user: Some("alice".into()),
                 has_env_ui_token: false,
                 macos_tailscale_app: root.join("no-tailscale.app"),
+                tailscale_fallback_bin_dirs: Vec::new(),
+                tailscale_install_url_override: None,
                 tailscale_known_sockets: Vec::new(),
                 tailscale_proc_dir: None,
                 tailscale_start_timeout: Duration::from_millis(100),

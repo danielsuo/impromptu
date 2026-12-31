@@ -64,7 +64,7 @@ pub use upgrade::{UpgradeArgs, UpgradeCommand};
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
 pub use crate::agent_cli::AgentArgs;
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
-pub use crate::supervise::UpArgs;
+pub use crate::supervise::{UpArgs, UpTarget};
 pub use ui::UiCommand;
 pub use version::VersionArgs;
 

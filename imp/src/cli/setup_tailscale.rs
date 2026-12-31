@@ -35,6 +35,7 @@ pub const DEFAULT_CERT_READY_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_CERT_READY_RETRY_DELAY: Duration = Duration::from_millis(500);
 pub const DEFAULT_TAILSCALE_START_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_TAILSCALE_START_RETRY_DELAY: Duration = Duration::from_millis(250);
+pub const DEFAULT_TAILSCALE_INSTALL_URL: &str = "https://tailscale.com/install.sh";
 const MAX_BASE_PATH_BYTES: usize = 128;
 const LOCAL_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(2);
 const CERT_PROBE_REQ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -43,6 +44,10 @@ const TAILSCALE_MUTATE_TIMEOUT: Duration = Duration::from_secs(15);
 const TAILSCALE_PS_TIMEOUT: Duration = Duration::from_secs(1);
 const TAILSCALE_INTERACTIVE_LOGIN_TIMEOUT: Duration = Duration::from_secs(120);
 const TAILSCALE_INTERACTIVE_SUDO_TIMEOUT: Duration = Duration::from_secs(60);
+const TAILSCALE_INSTALL_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+const TAILSCALE_INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_INSTALL_SCRIPT_BYTES: usize = 1024 * 1024;
+const MAX_INSTALL_REDIRECTS: usize = 5;
 const TAILSCALE_BROWSER_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_STREAMED_UP_OUTPUT_BYTES: usize = 64 * 1024;
 const MACOS_TAILSCALED_LAUNCHD_PLIST: &str =
@@ -566,6 +571,7 @@ struct TailscaleTarget {
 #[derive(Debug, Clone, Copy)]
 struct TailscaleExecPolicy {
     rollback_on_unopened: bool,
+    auto_install: bool,
     auto_start: bool,
     show_progress: bool,
     allow_interactive: bool,
@@ -745,10 +751,24 @@ fn macos_tailscale_app_present(env: &SetupEnv) -> bool {
 }
 
 fn tailscale_missing_error(env: &SetupEnv, port: u16) -> String {
-    match env.platform {
+    tailscale_missing_error_for(
+        env.platform,
+        macos_tailscale_app_present(env),
+        &env.macos_tailscale_app,
+        port,
+    )
+}
+
+fn tailscale_missing_error_for(
+    platform: ServicePlatform,
+    macos_app_present: bool,
+    macos_app_path: &Path,
+    port: u16,
+) -> String {
+    match platform {
         ServicePlatform::MacOs => {
-            if macos_tailscale_app_present(env) {
-                let app = env.macos_tailscale_app.display();
+            if macos_app_present {
+                let app = macos_app_path.display();
                 format!(
                     "tailscale CLI was not found in PATH, but {app} is installed. \
                      Enable CLI integration in Tailscale.app settings (or symlink {app}/Contents/MacOS/Tailscale into /usr/local/bin/tailscale), \
@@ -756,15 +776,16 @@ fn tailscale_missing_error(env: &SetupEnv, port: u16) -> String {
                 )
             } else {
                 format!(
-                    "tailscale CLI was not found in PATH. Install Tailscale from https://tailscale.com/download/mac \
-                     (or run 'brew install --cask tailscale' and enable the CLI in Tailscale settings), \
+                    "tailscale CLI was not found in PATH. Install Tailscale with 'brew install tailscale' \
+                     (or from https://tailscale.com/download/mac), \
                      authenticate with 'tailscale up', then re-run 'imp up --tailscale --port {port}'."
                 )
             }
         }
         ServicePlatform::Linux => format!(
-            "tailscale CLI was not found in PATH. Install Tailscale from https://tailscale.com/download/linux \
-             using your distribution's package repository, start and authenticate with \
+            "tailscale CLI was not found in PATH. Install Tailscale with \
+             'curl -fsSL {DEFAULT_TAILSCALE_INSTALL_URL} | sh' (or from https://tailscale.com/download/linux \
+             using your distribution's package repository), start and authenticate with \
              'sudo systemctl enable --now tailscaled && sudo tailscale up', \
              then re-run 'imp up --tailscale --port {port}'."
         ),
@@ -791,14 +812,27 @@ fn is_connection_refused(err: &reqwest::Error) -> bool {
     false
 }
 
-async fn read_bounded_json(mut resp: reqwest::Response) -> Result<Value, String> {
+async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    cap_label: &str,
+) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("read response: {e}"))? {
-        if buf.len().saturating_add(chunk.len()) > MAX_WELL_KNOWN_BYTES {
-            return Err("response exceeded 64 KiB cap".into());
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("read response: {}", e.without_url()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("response exceeded {cap_label} cap"));
         }
         buf.extend_from_slice(&chunk);
     }
+    Ok(buf)
+}
+
+async fn read_bounded_json(resp: reqwest::Response) -> Result<Value, String> {
+    let buf = read_bounded_bytes(resp, MAX_WELL_KNOWN_BYTES, "64 KiB").await?;
     serde_json::from_slice(&buf).map_err(|e| format!("invalid JSON: {e}"))
 }
 
@@ -1593,6 +1627,362 @@ async fn poll_tailscale_ready(
     last
 }
 
+/// Privilege mode used to execute the official Tailscale installer script on Linux.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinuxInstallPrivilege {
+    /// Already running as effective UID 0; invoke `sh` directly.
+    Root,
+    /// Non-root with verified `sudo -n true`; invoke `sudo -n sh` without prompting.
+    SudoPasswordless { sudo_bin: PathBuf },
+    /// Non-root on an interactive TTY; invoke `sudo sh` with inherited stdio.
+    SudoInteractive { sudo_bin: PathBuf },
+}
+
+/// Platform-native strategy selected to install Tailscale when no CLI binary is found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TailscaleInstallPlan {
+    /// macOS Homebrew formula (`brew install tailscale`), installing `tailscale` and `tailscaled`
+    /// without GUI approval prompts so daemon auto-start can follow with `brew services start`.
+    MacOsHomebrew { brew_bin: PathBuf },
+    /// Linux official Tailscale installer script fetched to a private temp file and run via `sh`.
+    LinuxOfficialScript {
+        sh_bin: PathBuf,
+        install_url: String,
+        privilege: LinuxInstallPrivilege,
+    },
+}
+
+impl TailscaleInstallPlan {
+    fn label(&self) -> String {
+        match self {
+            Self::MacOsHomebrew { .. } => "brew install tailscale".to_string(),
+            Self::LinuxOfficialScript { install_url, privilege, .. } => {
+                let prefix = match privilege {
+                    LinuxInstallPrivilege::Root => "sh",
+                    LinuxInstallPrivilege::SudoPasswordless { .. } => "sudo -n sh",
+                    LinuxInstallPrivilege::SudoInteractive { .. } => "sudo sh",
+                };
+                format!("{prefix} {}", sanitize_url_for_log(install_url))
+            }
+        }
+    }
+}
+
+struct TailscaleInstallProbe<'a> {
+    os: &'a str,
+    euid: u32,
+    allow_interactive: bool,
+    macos_app_present: bool,
+    macos_app_path: &'a Path,
+    brew_bin: Option<PathBuf>,
+    sh_bin: Option<PathBuf>,
+    sudo_bin: Option<PathBuf>,
+    sudo_passwordless: bool,
+    install_url: &'a str,
+    port: u16,
+}
+
+fn sanitize_url_for_log(raw: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(raw.trim()) else {
+        return "<invalid-url>".to_string();
+    };
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    parsed.to_string()
+}
+
+fn is_allowed_install_redirect(require_https: bool, next: &reqwest::Url) -> bool {
+    if require_https {
+        next.scheme() == "https" && next.host_str().is_some()
+    } else {
+        is_valid_https_probe_url(next.as_str())
+    }
+}
+
+fn validate_install_script_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("downloaded Tailscale installer script was empty".to_string());
+    }
+    if !bytes.starts_with(b"#!") {
+        return Err(
+            "downloaded Tailscale installer did not start with a '#!' shell header".to_string(),
+        );
+    }
+    if bytes.contains(&0) {
+        return Err("downloaded Tailscale installer contained unexpected NUL bytes".to_string());
+    }
+    Ok(())
+}
+
+fn select_tailscale_install_plan(
+    probe: &TailscaleInstallProbe<'_>,
+) -> Result<TailscaleInstallPlan, String> {
+    let platform = ServicePlatform::from_os(probe.os).map_err(|err| {
+        format!(
+            "{err}. Install Tailscale from https://tailscale.com/download, \
+             authenticate with 'tailscale up', then re-run 'imp up --tailscale --port {}'.",
+            probe.port
+        )
+    })?;
+    let missing = tailscale_missing_error_for(
+        platform,
+        probe.macos_app_present,
+        probe.macos_app_path,
+        probe.port,
+    );
+    match platform {
+        ServicePlatform::MacOs => {
+            if probe.macos_app_present {
+                return Err(missing);
+            }
+            if probe.euid == 0 {
+                return Err(format!(
+                    "cannot auto-install Tailscale with Homebrew while running as root; \
+                     re-run as a non-root user. {missing}"
+                ));
+            }
+            match probe.brew_bin.clone() {
+                Some(brew_bin) => Ok(TailscaleInstallPlan::MacOsHomebrew { brew_bin }),
+                None => Err(format!(
+                    "Homebrew ('brew') was not found, so Tailscale could not be installed automatically. {missing}"
+                )),
+            }
+        }
+        ServicePlatform::Linux => {
+            if !is_valid_https_probe_url(probe.install_url) {
+                return Err(format!(
+                    "invalid Tailscale installer URL: expected https:// or loopback http:// URL. {missing}"
+                ));
+            }
+            let privilege = if probe.euid == 0 {
+                LinuxInstallPrivilege::Root
+            } else {
+                match probe.sudo_bin.clone() {
+                    Some(sudo_bin) if probe.sudo_passwordless => {
+                        LinuxInstallPrivilege::SudoPasswordless { sudo_bin }
+                    }
+                    Some(sudo_bin) if probe.allow_interactive => {
+                        LinuxInstallPrivilege::SudoInteractive { sudo_bin }
+                    }
+                    Some(_) => {
+                        return Err(format!(
+                            "cannot auto-install Tailscale non-interactively without root or passwordless sudo. {missing}"
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "cannot auto-install Tailscale without root privileges or 'sudo' in PATH. {missing}"
+                        ));
+                    }
+                }
+            };
+            let Some(sh_bin) = probe.sh_bin.clone() else {
+                return Err(format!(
+                    "cannot auto-install Tailscale because 'sh' was not found in PATH. {missing}"
+                ));
+            };
+            Ok(TailscaleInstallPlan::LinuxOfficialScript {
+                sh_bin,
+                install_url: probe.install_url.trim().to_string(),
+                privilege,
+            })
+        }
+    }
+}
+
+async fn download_tailscale_install_script(install_url: &str) -> Result<Vec<u8>, String> {
+    let display_url = sanitize_url_for_log(install_url);
+    let parsed = reqwest::Url::parse(install_url)
+        .map_err(|e| format!("invalid Tailscale installer URL ({display_url}): {e}"))?;
+    let is_loopback_http = parsed.scheme() == "http"
+        && parsed
+            .host_str()
+            .is_some_and(|h| is_loopback_host(strip_brackets(h)));
+    let require_https = !is_loopback_http;
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= MAX_INSTALL_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        if is_allowed_install_redirect(require_https, attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.error("refusing redirect to disallowed installer URL scheme or host")
+        }
+    });
+    let mut builder = reqwest::Client::builder()
+        .redirect(redirect_policy)
+        .timeout(TAILSCALE_INSTALL_DOWNLOAD_TIMEOUT);
+    if is_loopback_http {
+        builder = builder.no_proxy();
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("failed to build Tailscale installer HTTP client: {e}"))?;
+    let resp = client.get(parsed).send().await.map_err(|e| {
+        let e = e.without_url();
+        let detail = match e.source() {
+            Some(src) => format!("{e} ({src})"),
+            None => e.to_string(),
+        };
+        format!("failed to download Tailscale installer from {display_url}: {detail}")
+    })?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "failed to download Tailscale installer from {display_url}: HTTP {}",
+            resp.status().as_u16()
+        ));
+    }
+    let bytes = read_bounded_bytes(resp, MAX_INSTALL_SCRIPT_BYTES, "1 MiB")
+        .await
+        .map_err(|e| format!("failed to download Tailscale installer from {display_url}: {e}"))?;
+    validate_install_script_bytes(&bytes)?;
+    Ok(bytes)
+}
+
+async fn run_install_cmd(
+    env: &SetupEnv,
+    program: &Path,
+    args: &[&OsStr],
+    label: &str,
+    interactive: bool,
+) -> Result<(), String> {
+    if interactive {
+        let code = run_interactive_cmd(env, program, args, label, TAILSCALE_INSTALL_TIMEOUT).await?;
+        if code != 0 {
+            return Err(format!("failed to install Tailscale via '{label}' (exit {code})"));
+        }
+        return Ok(());
+    }
+    let out = run_env_cmd(env, program, args, label, TAILSCALE_INSTALL_TIMEOUT).await?;
+    if out.code != 0 {
+        let detail = summarize_output(&out.stdout, &out.stderr);
+        if detail.is_empty() {
+            return Err(format!(
+                "failed to install Tailscale via '{label}' (exit {})",
+                out.code
+            ));
+        }
+        return Err(format!(
+            "failed to install Tailscale via '{label}' (exit {}: {detail})",
+            out.code
+        ));
+    }
+    Ok(())
+}
+
+async fn try_install_tailscale(
+    env: &SetupEnv,
+    policy: TailscaleExecPolicy,
+    port: u16,
+) -> Result<String, String> {
+    let install_url = env
+        .tailscale_install_url_override
+        .as_deref()
+        .unwrap_or(DEFAULT_TAILSCALE_INSTALL_URL);
+    let brew_bin = (env.platform == ServicePlatform::MacOs)
+        .then(|| env.find_executable_with_fallback("brew"))
+        .flatten();
+    let sh_bin = (env.platform == ServicePlatform::Linux)
+        .then(|| env.find_executable("sh"))
+        .flatten();
+    let sudo_bin = (env.platform == ServicePlatform::Linux && env.euid != 0)
+        .then(|| env.find_executable("sudo"))
+        .flatten();
+    let sudo_passwordless = match sudo_bin.as_deref() {
+        Some(sudo) if is_valid_https_probe_url(install_url) => run_env_cmd(
+            env,
+            sudo,
+            &[OsStr::new("-n"), OsStr::new("true")],
+            "sudo -n true",
+            TAILSCALE_QUERY_TIMEOUT,
+        )
+        .await
+        .is_ok_and(|out| out.code == 0),
+        _ => false,
+    };
+    let plan = select_tailscale_install_plan(&TailscaleInstallProbe {
+        os: env.platform.as_os_str(),
+        euid: env.euid,
+        allow_interactive: policy.allow_interactive,
+        macos_app_present: macos_tailscale_app_present(env),
+        macos_app_path: &env.macos_tailscale_app,
+        brew_bin,
+        sh_bin,
+        sudo_bin,
+        sudo_passwordless,
+        install_url,
+        port,
+    })?;
+    let label = plan.label();
+    emit_progress(
+        policy,
+        &format!("tailscale not found — installing Tailscale ({label})..."),
+    );
+    let missing = || tailscale_missing_error(env, port);
+    match plan {
+        TailscaleInstallPlan::MacOsHomebrew { brew_bin } => {
+            run_install_cmd(
+                env,
+                &brew_bin,
+                &[OsStr::new("install"), OsStr::new("tailscale")],
+                &label,
+                false,
+            )
+            .await
+            .map_err(|e| format!("{e}. {}", missing()))?;
+        }
+        TailscaleInstallPlan::LinuxOfficialScript {
+            sh_bin,
+            install_url,
+            privilege,
+        } => {
+            let script_bytes = download_tailscale_install_script(&install_url)
+                .await
+                .map_err(|e| format!("{e}. {}", missing()))?;
+            let tmp_dir = tempfile::tempdir().map_err(|e| {
+                format!(
+                    "failed to create temporary directory for Tailscale installer: {e}. {}",
+                    missing()
+                )
+            })?;
+            let script_path = tmp_dir.path().join("tailscale-install.sh");
+            write_file_atomic_mode(&script_path, &script_bytes, true).map_err(|e| {
+                format!("failed to write Tailscale installer script: {e}. {}", missing())
+            })?;
+            let exec_res = match privilege {
+                LinuxInstallPrivilege::Root => {
+                    run_install_cmd(env, &sh_bin, &[script_path.as_os_str()], &label, false).await
+                }
+                LinuxInstallPrivilege::SudoPasswordless { sudo_bin } => {
+                    run_install_cmd(
+                        env,
+                        &sudo_bin,
+                        &[OsStr::new("-n"), sh_bin.as_os_str(), script_path.as_os_str()],
+                        &label,
+                        false,
+                    )
+                    .await
+                }
+                LinuxInstallPrivilege::SudoInteractive { sudo_bin } => {
+                    run_install_cmd(
+                        env,
+                        &sudo_bin,
+                        &[sh_bin.as_os_str(), script_path.as_os_str()],
+                        &label,
+                        true,
+                    )
+                    .await
+                }
+            };
+            drop(tmp_dir);
+            exec_res.map_err(|e| format!("{e}. {}", missing()))?;
+        }
+    }
+    Ok(label)
+}
+
 struct DaemonStartOutcome {
     resolved: Option<(TailscaleTarget, Result<TsCmdResult, String>)>,
     hint_override: Option<String>,
@@ -1708,9 +2098,10 @@ async fn try_start_tailscale_daemon(
                         env.macos_tailscale_app.display()
                     ));
                 }
-            } else if let (Some(brew_bin), Some(_)) =
-                (env.find_executable("brew"), env.find_executable("tailscaled"))
-            {
+            } else if let (Some(brew_bin), Some(_)) = (
+                env.find_executable_with_fallback("brew"),
+                env.find_executable_with_fallback("tailscaled"),
+            ) {
                 let brew_args = [
                     OsStr::new("services"),
                     OsStr::new("start"),
@@ -1751,7 +2142,7 @@ async fn try_start_tailscale_daemon(
                         );
                     }
                 }
-            } else if env.find_executable("tailscaled").is_some() {
+            } else if env.find_executable_with_fallback("tailscaled").is_some() {
                 if Path::new(MACOS_TAILSCALED_LAUNCHD_PLIST).is_file() {
                     if let Some(launchctl_bin) = env.find_executable("launchctl") {
                         let args = [
@@ -2887,6 +3278,7 @@ pub async fn setup_tailscale_async(
         opts,
         TailscaleExecPolicy {
             rollback_on_unopened: false,
+            auto_install: true,
             auto_start: true,
             show_progress: false,
             allow_interactive: env.stdin_is_tty,
@@ -2911,6 +3303,7 @@ pub(crate) async fn setup_tailscale_cli_async(
         opts,
         TailscaleExecPolicy {
             rollback_on_unopened: false,
+            auto_install: true,
             auto_start: true,
             show_progress,
             allow_interactive: allow_interactive && env.stdin_is_tty,
@@ -2922,9 +3315,9 @@ pub(crate) async fn setup_tailscale_cli_async(
 
 /// Runs [`setup_tailscale_async`] for unrequested auto-Tailscale discovery, rolling back
 /// `config.toml` when no Serve route was opened (step-4b live-auth gate or non-zero
-/// `tailscale serve --bg` exit). Never starts daemons or runs `tailscale up`. On
-/// timeout/cancellation where `serve --bg` may have already applied, keeps the hardened
-/// config fail-closed and sets `config_changed = true`.
+/// `tailscale serve --bg` exit). Never installs Tailscale, starts daemons, or runs
+/// `tailscale up`. On timeout/cancellation where `serve --bg` may have already applied, keeps
+/// the hardened config fail-closed and sets `config_changed = true`.
 #[cfg(any(
     test,
     all(
@@ -2945,6 +3338,7 @@ pub(crate) async fn setup_tailscale_auto_async(
         opts,
         TailscaleExecPolicy {
             rollback_on_unopened: true,
+            auto_install: false,
             auto_start: false,
             show_progress: false,
             allow_interactive: false,
@@ -3038,11 +3432,25 @@ async fn setup_tailscale_inner(
         ));
     }
 
-    // 2. Tailscale binary/socket discovery, daemon auto-start, auth, MagicDNS & HTTPS preflight.
+    // 2. Tailscale binary/socket discovery, auto-install, daemon auto-start, auth, MagicDNS & HTTPS preflight.
+    let mut just_installed = false;
     let (mut tailscale_bin, mut status_res) =
-        resolve_tailscale_target_with_status(env, TAILSCALE_QUERY_TIMEOUT)
-            .await
-            .ok_or_else(|| tailscale_missing_error(env, port))?;
+        match resolve_tailscale_target_with_status(env, TAILSCALE_QUERY_TIMEOUT).await {
+            Some(found) => found,
+            None if policy.auto_install => {
+                let label = try_install_tailscale(env, policy, port).await?;
+                just_installed = true;
+                resolve_tailscale_target_with_status(env, TAILSCALE_QUERY_TIMEOUT)
+                    .await
+                    .ok_or_else(|| {
+                        format!(
+                            "Tailscale installer ('{label}') finished, but no executable 'tailscale' binary was found in PATH or standard install locations. {}",
+                            tailscale_missing_error(env, port)
+                        )
+                    })?
+            }
+            None => return Err(tailscale_missing_error(env, port)),
+        };
     let mut daemon_hint_override = None;
     let mut up_note = None;
     if policy.auto_start {
@@ -3053,9 +3461,9 @@ async fn setup_tailscale_inner(
                 tailscale_bin = new_target;
                 status_res = new_res;
             }
-        } else if is_status_transient_starting(&status_res, false) {
+        } else if is_status_transient_starting(&status_res, just_installed) {
             emit_progress(policy, "Waiting for Tailscale daemon to finish starting...");
-            if let Some((new_target, new_res)) = poll_tailscale_ready(env, false).await {
+            if let Some((new_target, new_res)) = poll_tailscale_ready(env, just_installed).await {
                 tailscale_bin = new_target;
                 status_res = new_res;
             }
@@ -3599,6 +4007,8 @@ mod rollback_tests {
             user: Some("tester".to_string()),
             has_env_ui_token: false,
             macos_tailscale_app: tmp.path().join("no-tailscale.app"),
+            tailscale_fallback_bin_dirs: Vec::new(),
+            tailscale_install_url_override: None,
             tailscale_known_sockets: Vec::new(),
             tailscale_proc_dir: None,
             tailscale_start_timeout: Duration::from_millis(200),
@@ -3673,6 +4083,8 @@ mod rollback_tests {
             user: Some("tester".to_string()),
             has_env_ui_token: false,
             macos_tailscale_app: tmp.path().join("no-tailscale.app"),
+            tailscale_fallback_bin_dirs: Vec::new(),
+            tailscale_install_url_override: None,
             tailscale_known_sockets: Vec::new(),
             tailscale_proc_dir: None,
             tailscale_start_timeout: Duration::from_millis(200),
@@ -3690,5 +4102,280 @@ mod rollback_tests {
         assert!(setup_tailscale_auto_async(&env, &opts, &mut changed).await.is_err());
         assert!(!up_called.exists(), "auto discovery must never invoke tailscale up");
         assert!(!changed);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn setup_tailscale_auto_never_installs() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let bin = tmp.path().join("bin");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        let marker = tmp.path().join("installer_called");
+        for tool in ["brew", "sudo", "sh"] {
+            let p = bin.join(tool);
+            fs::write(
+                &p,
+                format!("#!/bin/sh\nprintf '%s\\n' '{tool}' >> '{}'\nexit 0\n", marker.display()),
+            )
+            .unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        for platform in [ServicePlatform::MacOs, ServicePlatform::Linux] {
+            let env = SetupEnv {
+                platform,
+                home: Some(home.clone()),
+                xdg_config_home: None,
+                xdg_state_home: None,
+                path: Some(bin.clone().into_os_string()),
+                cwd: tmp.path().to_path_buf(),
+                euid: 1000,
+                user: Some("tester".to_string()),
+                has_env_ui_token: false,
+                macos_tailscale_app: tmp.path().join("no-tailscale.app"),
+                tailscale_fallback_bin_dirs: Vec::new(),
+                tailscale_install_url_override: Some("http://127.0.0.1:1/install.sh".to_string()),
+                tailscale_known_sockets: Vec::new(),
+                tailscale_proc_dir: None,
+                tailscale_start_timeout: Duration::from_millis(200),
+                tailscale_start_retry_delay: Duration::from_millis(20),
+                stdin_is_tty: true,
+                https_probe_url_override: None,
+                https_probe_timeout: Duration::from_millis(200),
+                https_probe_retry_delay: Duration::from_millis(20),
+            };
+            let mut changed = false;
+            let opts = TailscaleOpts { port: Some(port), ..Default::default() };
+            assert!(setup_tailscale_auto_async(&env, &opts, &mut changed).await.is_err());
+            assert!(!changed);
+        }
+        assert!(!marker.exists(), "auto discovery must never invoke brew, sudo, or sh");
+    }
+
+    fn base_install_probe<'a>(os: &'a str, app_path: &'a Path) -> TailscaleInstallProbe<'a> {
+        TailscaleInstallProbe {
+            os,
+            euid: 1000,
+            allow_interactive: false,
+            macos_app_present: false,
+            macos_app_path: app_path,
+            brew_bin: None,
+            sh_bin: Some(PathBuf::from("/bin/sh")),
+            sudo_bin: None,
+            sudo_passwordless: false,
+            install_url: DEFAULT_TAILSCALE_INSTALL_URL,
+            port: 7700,
+        }
+    }
+
+    #[test]
+    fn select_tailscale_install_plan_covers_platforms_and_privileges() {
+        let app = Path::new("/Applications/Tailscale.app");
+        let brew = PathBuf::from("/opt/homebrew/bin/brew");
+        let sh = PathBuf::from("/bin/sh");
+        let sudo = PathBuf::from("/usr/bin/sudo");
+
+        // macOS: with brew -> Homebrew formula; without brew, with app, or as root -> fail closed.
+        let mut mac = base_install_probe("macos", app);
+        mac.brew_bin = Some(brew.clone());
+        let plan = select_tailscale_install_plan(&mac).expect("macos brew plan");
+        assert_eq!(plan, TailscaleInstallPlan::MacOsHomebrew { brew_bin: brew.clone() });
+        assert_eq!(plan.label(), "brew install tailscale");
+
+        mac.brew_bin = None;
+        let err = select_tailscale_install_plan(&mac).expect_err("macos without brew");
+        assert!(err.contains("brew install tailscale"), "got: {err}");
+        assert!(err.contains("https://tailscale.com/download/mac"), "got: {err}");
+        assert!(err.contains("tailscale up"), "got: {err}");
+
+        mac.brew_bin = Some(brew.clone());
+        mac.macos_app_present = true;
+        let err = select_tailscale_install_plan(&mac).expect_err("macos existing app");
+        assert!(err.contains("Tailscale.app") && err.contains("Enable CLI integration"), "{err}");
+
+        mac.macos_app_present = false;
+        mac.euid = 0;
+        let err = select_tailscale_install_plan(&mac).expect_err("macos root brew");
+        assert!(err.contains("root") && err.contains("brew install tailscale"), "{err}");
+        assert!(err.contains("https://tailscale.com/download/mac"), "{err}");
+
+        // Linux: root, passwordless sudo -n, interactive TTY sudo.
+        let mut lin = base_install_probe("linux", app);
+        lin.euid = 0;
+        assert_eq!(
+            select_tailscale_install_plan(&lin).expect("linux root"),
+            TailscaleInstallPlan::LinuxOfficialScript {
+                sh_bin: sh.clone(),
+                install_url: DEFAULT_TAILSCALE_INSTALL_URL.to_string(),
+                privilege: LinuxInstallPrivilege::Root,
+            }
+        );
+
+        for interactive in [false, true] {
+            let mut p = base_install_probe("linux", app);
+            p.allow_interactive = interactive;
+            p.sudo_bin = Some(sudo.clone());
+            p.sudo_passwordless = true;
+            assert_eq!(
+                select_tailscale_install_plan(&p).expect("linux sudo -n"),
+                TailscaleInstallPlan::LinuxOfficialScript {
+                    sh_bin: sh.clone(),
+                    install_url: DEFAULT_TAILSCALE_INSTALL_URL.to_string(),
+                    privilege: LinuxInstallPrivilege::SudoPasswordless { sudo_bin: sudo.clone() },
+                }
+            );
+        }
+
+        let mut lin_tty = base_install_probe("linux", app);
+        lin_tty.allow_interactive = true;
+        lin_tty.sudo_bin = Some(sudo.clone());
+        assert_eq!(
+            select_tailscale_install_plan(&lin_tty).expect("linux tty sudo"),
+            TailscaleInstallPlan::LinuxOfficialScript {
+                sh_bin: sh.clone(),
+                install_url: DEFAULT_TAILSCALE_INSTALL_URL.to_string(),
+                privilege: LinuxInstallPrivilege::SudoInteractive { sudo_bin: sudo.clone() },
+            }
+        );
+
+        // Linux: non-TTY with password-required sudo, and missing sudo -> fail closed with command.
+        let mut lin_no_tty = base_install_probe("linux", app);
+        lin_no_tty.sudo_bin = Some(sudo);
+        let err = select_tailscale_install_plan(&lin_no_tty).expect_err("linux non-tty sudo");
+        assert!(err.contains("passwordless sudo"), "got: {err}");
+        assert!(err.contains("curl -fsSL https://tailscale.com/install.sh | sh"), "got: {err}");
+        assert!(err.contains("https://tailscale.com/download/linux"), "got: {err}");
+        assert!(err.contains("sudo tailscale up"), "got: {err}");
+
+        for interactive in [false, true] {
+            let mut p = base_install_probe("linux", app);
+            p.allow_interactive = interactive;
+            let err = select_tailscale_install_plan(&p).expect_err("linux missing sudo");
+            assert!(err.contains("'sudo' in PATH"), "got: {err}");
+            assert!(err.contains("curl -fsSL https://tailscale.com/install.sh | sh"), "got: {err}");
+            assert!(err.contains("https://tailscale.com/download/linux"), "got: {err}");
+        }
+
+        // Linux: missing sh and invalid installer URLs fail closed; loopback http allowed.
+        let mut lin_no_sh = base_install_probe("linux", app);
+        lin_no_sh.euid = 0;
+        lin_no_sh.sh_bin = None;
+        let err = select_tailscale_install_plan(&lin_no_sh).expect_err("linux missing sh");
+        assert!(err.contains("'sh' was not found"), "got: {err}");
+
+        for bad_url in [
+            "",
+            "http://example.com/install.sh",
+            "file:///tmp/install.sh",
+            "ftp://tailscale.com/install.sh",
+            "https://tailscale.com/install\n.sh",
+        ] {
+            let mut p = base_install_probe("linux", app);
+            p.euid = 0;
+            p.install_url = bad_url;
+            let err = select_tailscale_install_plan(&p).expect_err("invalid install url");
+            assert!(err.contains("invalid Tailscale installer URL"), "{bad_url:?}: {err}");
+        }
+
+        let mut lin_loopback = base_install_probe("linux", app);
+        lin_loopback.euid = 0;
+        lin_loopback.install_url = "  http://127.0.0.1:18080/install.sh  ";
+        assert_eq!(
+            select_tailscale_install_plan(&lin_loopback).expect("loopback http"),
+            TailscaleInstallPlan::LinuxOfficialScript {
+                sh_bin: sh,
+                install_url: "http://127.0.0.1:18080/install.sh".to_string(),
+                privilege: LinuxInstallPrivilege::Root,
+            }
+        );
+
+        // Unsupported OS fails closed.
+        for os in ["windows", "freebsd", ""] {
+            let p = base_install_probe(os, app);
+            let err = select_tailscale_install_plan(&p).expect_err("unsupported os");
+            assert!(err.contains("unsupported operating system"), "{os:?}: {err}");
+            assert!(err.contains("https://tailscale.com/download"), "{os:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn install_url_redirect_script_and_sanitization_guards() {
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        assert!(is_allowed_install_redirect(true, &u("https://pkgs.tailscale.com/install.sh")));
+        assert!(!is_allowed_install_redirect(true, &u("http://pkgs.tailscale.com/install.sh")));
+        assert!(!is_allowed_install_redirect(true, &u("http://127.0.0.1:8080/install.sh")));
+        assert!(!is_allowed_install_redirect(true, &u("file:///tmp/install.sh")));
+        assert!(is_allowed_install_redirect(false, &u("http://127.0.0.1:8080/next.sh")));
+        assert!(is_allowed_install_redirect(false, &u("https://tailscale.com/install.sh")));
+        assert!(!is_allowed_install_redirect(false, &u("http://example.invalid/evil.sh")));
+
+        assert!(validate_install_script_bytes(b"#!/bin/sh\nset -eu\n").is_ok());
+        assert!(validate_install_script_bytes(b"").unwrap_err().contains("empty"));
+        assert!(validate_install_script_bytes(b"<html>404</html>").unwrap_err().contains("#!"));
+        assert!(validate_install_script_bytes(b"#!/bin/sh\n\0bad").unwrap_err().contains("NUL"));
+
+        let plan = TailscaleInstallPlan::LinuxOfficialScript {
+            sh_bin: PathBuf::from("/bin/sh"),
+            install_url: format!(
+                "https://{}:{}@example.com/install.sh?token=abc#frag",
+                "alice", "redacted"
+            ),
+            privilege: LinuxInstallPrivilege::SudoPasswordless {
+                sudo_bin: PathBuf::from("/usr/bin/sudo"),
+            },
+        };
+        assert_eq!(plan.label(), "sudo -n sh https://example.com/install.sh");
+        assert_eq!(sanitize_url_for_log("not a url"), "<invalid-url>");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tailscale_candidates_uses_fallback_dirs_only_when_primary_missing() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let path_bin = tmp.path().join("path_bin");
+        let fb1 = tmp.path().join("fb1");
+        let fb2 = tmp.path().join("fb2");
+        for d in [&path_bin, &fb1, &fb2] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let fb1_ts = fb1.join("tailscale");
+        fs::write(&fb1_ts, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&fb1_ts, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&fb1_ts, fb2.join("tailscale")).unwrap();
+
+        let env = SetupEnv {
+            platform: ServicePlatform::MacOs,
+            home: None,
+            xdg_config_home: None,
+            xdg_state_home: None,
+            path: Some(path_bin.clone().into_os_string()),
+            cwd: tmp.path().to_path_buf(),
+            euid: 501,
+            user: None,
+            has_env_ui_token: false,
+            macos_tailscale_app: tmp.path().join("no-tailscale.app"),
+            tailscale_fallback_bin_dirs: vec![fb1, fb2],
+            tailscale_install_url_override: None,
+            tailscale_known_sockets: Vec::new(),
+            tailscale_proc_dir: None,
+            tailscale_start_timeout: Duration::from_millis(100),
+            tailscale_start_retry_delay: Duration::from_millis(10),
+            stdin_is_tty: false,
+            https_probe_url_override: None,
+            https_probe_timeout: Duration::from_millis(100),
+            https_probe_retry_delay: Duration::from_millis(10),
+        };
+        assert_eq!(env.tailscale_candidates(), vec![fb1_ts]);
+
+        let primary_ts = path_bin.join("tailscale");
+        fs::write(&primary_ts, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&primary_ts, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(env.tailscale_candidates(), vec![primary_ts]);
     }
 }

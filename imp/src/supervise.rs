@@ -4,7 +4,7 @@
 use crate::cli::OutputFormat;
 use crate::default_config::resolve_zero_config_runtime_defaults;
 use crate::store_seed::{compose_policy_docs, SeedApplyOpts, DEFAULT_SEED_PROFILE};
-use clap::Args;
+use clap::{ArgGroup, Args, ValueEnum};
 use crate::runtime::{
     scrub_child_env, wait_shutdown_signal, write_file_atomic_mode, ChildProcessGroup,
 };
@@ -66,9 +66,20 @@ const MAX_RESTARTS_IN_WINDOW: usize = 5;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Optional positional shorthand target for `imp up` (e.g. `imp up tailscale`).
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpTarget {
+    /// Shorthand for `--tailscale`.
+    Tailscale,
+}
+
 /// CLI arguments for `imp up` (`EngineCommand::Up`).
 #[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+#[command(group(ArgGroup::new("tailscale_mode").args(["tailscale", "target"]).multiple(true)))]
 pub struct UpArgs {
+    /// Optional positional shorthand (`tailscale` maps to `--tailscale`).
+    #[arg(value_enum, hide = true, conflicts_with = "no_tailscale")]
+    pub target: Option<UpTarget>,
     /// Run under OS service supervision (non-interactive foreground supervisor).
     #[arg(long)]
     pub supervised: bool,
@@ -118,7 +129,7 @@ pub struct UpArgs {
     #[arg(long, hide = true, value_name = "URL", requires = "setup")]
     pub url: Option<String>,
     /// Replace an existing conflicting Tailscale Serve mapping when used with `--tailscale`.
-    #[arg(long, hide = true, requires = "tailscale")]
+    #[arg(long, hide = true, requires = "tailscale_mode")]
     pub force: bool,
 }
 

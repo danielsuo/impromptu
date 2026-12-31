@@ -92,7 +92,7 @@ pub use cli::{
     VersionArgs,
 };
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
-pub use cli::{DownArgs, ServeStateArgs, StateArgs, StateSubcommand, UpArgs, UpgradeArgs};
+pub use cli::{DownArgs, ServeStateArgs, StateArgs, StateSubcommand, UpArgs, UpTarget, UpgradeArgs};
 #[cfg(feature = "pkg-turn")]
 pub use event_router::EventRouter;
 #[cfg(feature = "pkg-services")]
