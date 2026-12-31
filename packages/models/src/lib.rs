@@ -73,13 +73,16 @@ pub use catalog::{
     QUOTA_UPDATED_EVENT, USAGE_META_KEY,
 };
 pub use command_handlers::{
-    commit_models_and_quota_summary_nodes, extra_models_refresh_backends,
+    commit_models_and_quota_summary_nodes, commit_models_and_quota_summary_nodes_with_dial,
+    commit_models_and_quota_summary_nodes_with_marks,
+    commit_models_and_quota_summary_nodes_with_marks_and_dial, extra_models_refresh_backends,
     register_extra_models_refresh_backend, register_models_command_handlers,
-    CompositeModelsRefreshBackend, ModelsCommandContext, ModelsCommandError, ModelsListHandler,
-    ModelsListParams, ModelsQuotaStatusHandler, ModelsQuotaStatusParams, ModelsRefreshBackend,
-    ModelsRefreshBackendOutcome, ModelsRefreshHandler, ModelsRefreshParams, ModelsSummaryCommit,
-    ProviderRefreshFailure, MODELS_CATALOG_SUMMARY_STATE_KEY, MODELS_QUOTA_SUMMARY_STATE_KEY,
-    OP_MODELS_LIST, OP_MODELS_QUOTA_STATUS, OP_MODELS_REFRESH,
+    resolve_quota_top_headline, CompositeModelsRefreshBackend, ModelsCommandContext,
+    ModelsCommandError, ModelsListHandler, ModelsListParams, ModelsQuotaStatusHandler,
+    ModelsQuotaStatusParams, ModelsRefreshBackend, ModelsRefreshBackendOutcome,
+    ModelsRefreshHandler, ModelsRefreshParams, ModelsSummaryCommit, ProviderRefreshFailure,
+    QuotaTopHeadline, MODELS_CATALOG_SUMMARY_STATE_KEY, MODELS_QUOTA_SUMMARY_STATE_KEY,
+    MODELS_QUOTA_TOP_STATE_KEY, OP_MODELS_LIST, OP_MODELS_QUOTA_STATUS, OP_MODELS_REFRESH,
 };
 pub use models::{
     active_models_snapshot, effective_model_health, ensure_model_tables,

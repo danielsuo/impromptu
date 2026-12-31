@@ -652,3 +652,216 @@ async fn composite_refresh_emits_started_isolates_errors_and_roundtrips_provider
     register_extra_models_refresh_backend(Arc::clone(&extra));
     assert_eq!(impromptu_models::extra_models_refresh_backends().len(), before + 1);
 }
+
+#[tokio::test]
+async fn quota_top_publishes_compact_node_respects_dial_edges_and_preserves_dial_across_refresh() {
+    use impromptu_core::agent::models_wire::{CapabilityValue, QuotaDialSignal};
+    use impromptu_core::state::{format_state_node_id, Caller, StoreBackend};
+    use impromptu_models::{
+        commit_models_and_quota_summary_nodes_with_dial, resolve_quota_top_headline,
+        GuardrailAxis, GuardrailAxisKind, QuotaConstraint, QuotaPoolKind, QuotaProfile,
+        SharingScope, MODELS_QUOTA_SUMMARY_STATE_KEY, MODELS_QUOTA_TOP_STATE_KEY,
+    };
+
+    let now_ms: i64 = impromptu_core::state::epoch_now_ms();
+    let mk_slot = |key: &str, ratio: Option<f64>, cap: Option<f64>, overloaded: bool, circuit_until: Option<i64>| -> QuotaProfile {
+        let mut p = QuotaProfile {
+            bucket_key: key.into(),
+            provider: "pool-prov".into(),
+            display_name: key.into(),
+            pool_kind: QuotaPoolKind::Slot,
+            sharing_scope: SharingScope::SharedPool,
+            stale_after_ms: 900_000,
+            updated_ms: now_ms,
+            errors_429_tracked: false,
+            circuit_open_until_ms: circuit_until,
+            constraints: vec![QuotaConstraint::SharedPoolGuardrail {
+                id: "guardrail".into(),
+                window_ms: 300_000,
+                require_overload: true,
+                endpoint_overloaded: Some(overloaded),
+                overload_error_rate: None,
+                would_trigger: Some(false),
+                sample_ts_ms: Some(now_ms),
+                upstream_lag_ms: None,
+                clamp_hours: None,
+                volume_floor_met: None,
+                completeness: impromptu_models::GuardrailCompleteness::Complete,
+                axes: vec![GuardrailAxis::from_series(
+                    GuardrailAxisKind::Qps,
+                    Some("req/s".into()),
+                    CapabilityValue::reported(ratio.unwrap_or(0.0) * 100.0, now_ms),
+                    CapabilityValue::reported(ratio.unwrap_or(0.0) * 100.0, now_ms),
+                    CapabilityValue::reported(1000.0, now_ms),
+                    Some(0.1),
+                    None,
+                )],
+            }],
+            ..Default::default()
+        };
+        let dial = QuotaDialSignal {
+            source: "slot-max".into(),
+            value: ratio.map(|r| r * 100.0),
+            cap: cap.or(Some(100.0)),
+            ratio,
+            unit: Some("req/s".into()),
+            label: Some("QPS".into()),
+            window: Some("5m".into()),
+            ts_ms: Some(now_ms),
+            stale_after_ms: Some(900_000),
+            target_pool: Some(key.into()),
+            target_route: Some("?view=quota".into()),
+            warn_pct: Some(75.0),
+            danger_pct: Some(90.0),
+        };
+        p.meta = Some(json!({ "dial": dial }));
+        p.normalized().expect("valid slot profile")
+    };
+
+    let unrelated = QuotaProfile {
+        bucket_key: "other:primary:5m".into(),
+        provider: "other".into(),
+        display_name: "Other Pool".into(),
+        pool_kind: QuotaPoolKind::Account,
+        sharing_scope: SharingScope::SharedUser,
+        stale_after_ms: 900_000,
+        updated_ms: now_ms,
+        errors_429_tracked: false,
+        constraints: vec![QuotaConstraint::RollingBudget {
+            id: "5m".into(),
+            window_ms: 300_000,
+            unit: "tokens".into(),
+            remaining_fraction: Some(0.796), // 20.4% used
+            remaining_units: None,
+            limit_units: None,
+            reset_at_ms: Some(now_ms + 300_000),
+            burn_pct_per_hr: None,
+            eta_to_exhaust_ms: None,
+            scopes_sharing_cap: vec![],
+        }],
+        ..Default::default()
+    }
+    .normalized()
+    .expect("valid unrelated profile");
+
+    // EC1: 10.5% healthy, 9.4% healthy, 0% healthy, 0% overloaded-but-unblocked, plus 20.4% unrelated.
+    let profiles_ec1 = vec![
+        mk_slot("slot:s1", Some(0.105), Some(100.0), false, None),
+        mk_slot("slot:s2", Some(0.094), Some(100.0), false, None),
+        mk_slot("slot:s3", Some(0.0), Some(100.0), false, None),
+        mk_slot("slot:s4", Some(0.0), Some(100.0), true, None),
+        unrelated.clone(),
+    ];
+    let top_ec1 = resolve_quota_top_headline(&profiles_ec1, &[], None, Some("slot-max"), now_ms)
+        .expect("ec1 headline");
+    assert_eq!(top_ec1.health, "ok");
+    assert_eq!(top_ec1.window, "5m");
+    assert_eq!(top_ec1.source.as_deref(), Some("slot-max"));
+    assert!((top_ec1.pct.unwrap() - 10.5).abs() < 1e-4, "expected 10.5%, got {:?}", top_ec1.pct);
+
+    // EC1: genuinely blocked (0-cap or active circuit) wins as blocked.
+    let mut with_zero_cap = profiles_ec1.clone();
+    with_zero_cap.push(mk_slot("slot:s5", None, Some(0.0), false, None));
+    let top_zero_cap =
+        resolve_quota_top_headline(&with_zero_cap, &[], None, Some("slot-max"), now_ms)
+            .expect("zero-cap headline");
+    assert_eq!(top_zero_cap.health, "blocked");
+
+    let mut with_circuit = profiles_ec1.clone();
+    with_circuit.push(mk_slot("slot:s6", Some(0.02), Some(100.0), false, Some(now_ms + 60_000)));
+    let top_circuit =
+        resolve_quota_top_headline(&with_circuit, &[], None, Some("slot-max"), now_ms)
+            .expect("circuit headline");
+    assert_eq!(top_circuit.health, "blocked");
+
+    // EC1: verified all-0% renders 0% (not missing/stale).
+    let all_zero = vec![
+        mk_slot("slot:z1", Some(0.0), Some(100.0), false, None),
+        mk_slot("slot:z2", Some(0.0), Some(100.0), true, None),
+    ];
+    let top_zero = resolve_quota_top_headline(&all_zero, &[], None, Some("slot-max"), now_ms)
+        .expect("all-zero headline");
+    assert_eq!(top_zero.health, "ok");
+    assert_eq!(top_zero.pct, Some(0.0));
+
+    // EC1: ratio > 1.0 + warnPct/dangerPct thresholds.
+    let over_100 = vec![mk_slot("slot:hot", Some(1.12), Some(100.0), false, None)];
+    let top_hot = resolve_quota_top_headline(&over_100, &[], None, Some("slot-max"), now_ms)
+        .expect("hot headline");
+    assert_eq!(top_hot.health, "danger");
+    assert!((top_hot.pct.unwrap() - 112.0).abs() < 1e-4);
+
+    // EC2: quota_dial = "default" forces generic max cap-proximity (20.4% unrelated wins).
+    let top_default =
+        resolve_quota_top_headline(&profiles_ec1, &[], None, Some("default"), now_ms)
+            .expect("default headline");
+    assert_eq!(top_default.health, "ok");
+    assert!((top_default.pct.unwrap() - 20.4).abs() < 1e-4, "got {:?}", top_default.pct);
+
+    // EC2: unknown quota_dial yields unmetered/empty (never falls back to unrelated provider).
+    let top_unknown =
+        resolve_quota_top_headline(&profiles_ec1, &[], None, Some("unknown-source"), now_ms)
+            .expect("unknown headline");
+    assert_eq!(top_unknown.health, "unmetered");
+    assert_eq!(top_unknown.pct, None);
+
+    // EC2: commit_models_and_quota_summary_nodes_with_dial publishes compact < 1 KB quota_top node
+    // and secondary models.refresh without explicit dial preserves configured quota_dial.
+    let store = in_memory_store();
+    let backend: Arc<dyn StoreBackend> = Arc::new(store.clone());
+    let caller_primary = Caller::new("collector-a");
+    let mut delta = sample_delta("other", "other:pro", true, 0.796);
+    delta.quota_profiles = profiles_ec1.clone();
+    impromptu_models::apply_catalog_delta(backend.as_ref(), &caller_primary, &delta)
+        .expect("apply delta");
+
+    let commit = commit_models_and_quota_summary_nodes_with_dial(
+        &backend,
+        &caller_primary,
+        now_ms,
+        Some("slot-max"),
+    )
+    .await
+    .expect("commit with dial");
+    assert_eq!(commit.quota_dial.as_deref(), Some("slot-max"));
+    assert_eq!(
+        commit.quota_top_id,
+        format_state_node_id(&caller_primary.principal, MODELS_QUOTA_TOP_STATE_KEY).unwrap()
+    );
+    let top_node = store
+        .node_get(&commit.quota_top_id)
+        .unwrap()
+        .expect("quota_top node");
+    assert!(top_node.tags.contains(&"state".to_string()));
+    assert!(top_node.tags.contains(&"quota_top".to_string()));
+    let top_bytes = serde_json::to_vec(&top_node.body).unwrap().len();
+    assert!(top_bytes < 1024, "quota_top body must be < 1 KB, got {top_bytes}B");
+    assert_eq!(top_node.body["kind"], "quota_top");
+    assert_eq!(top_node.body["quota_dial"], "slot-max");
+    assert!((top_node.body["quota_top"]["pct"].as_f64().unwrap() - 10.5).abs() < 1e-4);
+
+    let sum_id =
+        format_state_node_id(&caller_primary.principal, MODELS_QUOTA_SUMMARY_STATE_KEY).unwrap();
+    let sum_node = store.node_get(&sum_id).unwrap().expect("quota_summary node");
+    assert_eq!(sum_node.body["quota_dial"], "slot-max");
+    assert!((sum_node.body["quota_top"]["pct"].as_f64().unwrap() - 10.5).abs() < 1e-4);
+
+    // Secondary publisher (models.refresh via EXEC_AGENT) without explicit dial preserves "slot-max".
+    let exec = setup_executor(store.clone(), None);
+    let (out, cmd_node) = run_cmd(
+        &store,
+        &exec,
+        "cmd:m-refresh-preserve-dial",
+        "models.refresh",
+        DoorClass::TwoWay,
+        json!({ "force": true }),
+    )
+    .await;
+    assert!(matches!(out, CommandProcessOutcome::Executed { .. }), "{out:?}");
+    let res = cmd_node.result.expect("refresh result");
+    assert_eq!(res["quota_dial"], "slot-max");
+    let refresh_top_id = res["quota_top_node_id"].as_str().expect("quota_top_node_id");
+    let refresh_top = store.node_get(refresh_top_id).unwrap().expect("refresh quota_top");
+    assert_eq!(refresh_top.body["quota_dial"], "slot-max");
+    assert!((refresh_top.body["quota_top"]["pct"].as_f64().unwrap() - 10.5).abs() < 1e-4);
+}

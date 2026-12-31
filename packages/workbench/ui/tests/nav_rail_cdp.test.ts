@@ -2495,6 +2495,7 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
   it('renders cold quota_top as a centered radial gauge (not a badge), evicts stale L1 "22", handles More overflow, and upgrades cleanly', async () => {
     errors.length = 0;
     await dsEnsureTables(baseUrl, [QUOTA_PROFILES_TABLE_SPEC]);
+    let hasQuotaTopNode = false;
     const setQuota = async (rem: number | null, opts?: { stale?: boolean; blocked?: boolean }): Promise<void> => {
       const now = Date.now();
       const ops: unknown[] = [{ TableDelete: { table: 'quota_profiles', pk: { Text: 'nr-quota' } } }];
@@ -2524,37 +2525,37 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
           },
         });
       }
-      ops.push({ EmitEvent: { kind: 'quota.updated', target: 'quota', payload: {} } });
-      await dsCommit(baseUrl, ops);
-      // Direct-Store has no BFF chrome_summary SSE splice for quota_top; mirror the
-      // committed quota_profiles headline into chromeSummary (when mounted) while the
-      // live models.quota_pill upgrade below still reads quota_profiles from the Store.
-      const pct = rem === null ? null : Math.round(Math.max(0, Math.min(1, 1 - rem)) * 100);
+      const pct = rem === null ? null : Math.round(Math.max(0, Math.min(1, 1 - rem)) * 10_000) / 100;
+      const updated = opts?.stale ? now - 1_200_000 : now;
       const quotaTop = rem === null && !opts?.stale && !opts?.blocked
         ? null
         : opts?.stale
-          ? { health: 'stale', window: '5m', ...(pct !== null ? { pct } : {}) }
+          ? { health: 'stale', window: '5m', ts_ms: updated, stale_after_ms: 600_000, ...(pct !== null ? { pct } : {}) }
           : opts?.blocked
-            ? { health: 'blocked', window: '5m', pct: 100 }
-            : { health: pct !== null && pct >= 95 ? 'danger' : pct !== null && pct >= 80 ? 'warn' : 'ok', window: '5m', pct };
-      await ev(`
-        const wb = window.__impWorkbench;
-        if (!wb?.chromeSummary) return;
-        const prev = wb.chromeSummary.peek();
-        const qt = ${JSON.stringify(quotaTop)};
-        const extras = { ...(prev?.extras ?? {}) };
-        if (qt) extras.quota_top = qt; else delete extras.quota_top;
-        wb.chromeSummary.value = Object.freeze({
-          seq: (prev?.seq ?? 0) + 1,
-          storeId: prev?.storeId ?? 'default',
-          waitingCount: prev?.waitingCount ?? 0,
-          waitingForMeCount: prev?.waitingForMeCount ?? 0,
-          openApprovals: prev?.openApprovals ?? 0,
-          activeTasks: prev?.activeTasks ?? 0,
-          tasks: prev?.tasks ?? null,
-          ...(Object.keys(extras).length ? { extras: Object.freeze(extras) } : {}),
+            ? { health: 'blocked', window: '5m', pct: 100, ts_ms: updated, stale_after_ms: 600_000 }
+            : { health: pct !== null && pct >= 90 ? 'danger' : pct !== null && pct >= 75 ? 'warn' : 'ok', window: '5m', pct, ts_ms: updated, stale_after_ms: 600_000 };
+      if (quotaTop === null) {
+        if (hasQuotaTopNode) {
+          ops.push({ DeleteNode: { id: 'quota-top:primary' } });
+          hasQuotaTopNode = false;
+        }
+      } else {
+        ops.push({
+          PutNode: {
+            id: 'quota-top:primary',
+            tags: ['state', 'quota_top'],
+            body: {
+              kind: 'quota_top',
+              updated_at_ms: now,
+              quota_dial: 'default',
+              quota_top: quotaTop,
+            },
+          },
         });
-      `);
+        hasQuotaTopNode = true;
+      }
+      ops.push({ EmitEvent: { kind: 'quota.updated', target: 'quota', payload: {} } });
+      await dsCommit(baseUrl, ops);
     };
 
     let probeId = '';
@@ -2564,7 +2565,6 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
         await setVp(1440, 900, false);
         await cdp.send('Page.navigate', { url: `${baseUrl}/?view=agents` });
         await waitNavReady();
-        await waitFor(`Object.keys(localStorage).some((k) => k.startsWith('imp-ui-v2:badges:'))`, 'initial L1 badge key');
       }
       // Keep quota in visible slot 6 on 7-slot mobile (375/443) while still overflowing 5-slot 320px.
       await ev(`window.__impWorkbench.nav.move('quota', 6, { silent: true });`);
@@ -2607,7 +2607,7 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
       await waitNavReady();
       await waitFor(`location.search === '?view=agents' && Boolean(window.__impWorkbench)`, 'workbench ready on /?view=agents');
       await setQuota(null);
-      await waitFor(`Boolean(window.__impWorkbench?.chromeSummary.peek())`, 'chromeSummary ready on /?view=agents');
+      await waitFor(`document.querySelector('button[data-slot-id="quota"] [data-part="dial-pct"]')?.textContent?.trim() === '\\u2014'`, 'empty cold quota dial on /?view=agents');
 
       const inspectDial = () => ev<{
         text: string; fill: string | null; tone: string | null; badgeHidden: boolean; badgeText: string;
@@ -2787,6 +2787,19 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
       assert.equal(afterUp.stageW, beforeUp.stageW);
       assert.equal(afterUp.stageH, beforeUp.stageH);
       await shot('quota-gauge-443-upgraded.png');
+
+      // EC3: desktop 1440x900 upgraded screenshot + navigate-away live passive pill update.
+      await setVp(1440, 900, false);
+      await ev('await new Promise((r) => requestAnimationFrame(r));');
+      await shot('quota-gauge-1440-upgraded.png');
+      await clickSelector('button[data-slot-id="agents"]');
+      await waitFor(`location.search.includes('view=agents')`, 'navigated back to agents');
+      await setQuota(0.65); // 35% ok
+      await waitFor(
+        `document.querySelector('[data-widget="workbench.nav"] imp-models-quota-pill [data-part="dial-pct"]')?.textContent?.trim() === '35%'`,
+        'passive pill updated live after navigating away from Quota',
+      );
+      await setVp(443, 862, true);
 
       // top-status ChromeIndicator.gauge also renders [data-imp-dial] and hides static icon.
       const topGauge = await ev<{ text: string; iconHidden: boolean; pip: string; dx: number }>(`

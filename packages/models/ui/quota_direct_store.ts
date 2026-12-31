@@ -263,6 +263,29 @@ const profileUpdatedMs = (r: Record<string, unknown>): number => {
   return typeof v === 'number' && Number.isFinite(v) ? v : -1;
 };
 
+const summaryNodeTs = (n: Record<string, unknown>, body: Record<string, unknown>): number => {
+  const bTs = body['updated_at_ms'];
+  if (typeof bTs === 'number' && Number.isFinite(bTs)) return bTs;
+  const nTs = n['updated_at'];
+  return typeof nTs === 'number' && Number.isFinite(nTs) ? nTs : 0;
+};
+
+function pickNewestQuotaDial(nodes: readonly unknown[]): string {
+  let bestTs = -1;
+  let bestDial = '';
+  for (const n of nodes) {
+    if (!isObj(n) || n['deleted'] === true || !isObj(n['body'])) continue;
+    const dial = asStr(n['body']['quota_dial']);
+    if (!dial) continue;
+    const ts = summaryNodeTs(n, n['body']);
+    if (!bestDial || ts > bestTs) {
+      bestTs = ts;
+      bestDial = dial;
+    }
+  }
+  return bestDial;
+}
+
 // Merges primary `quota_profiles` rows with `quota_summary` state-node profiles (which surface
 // sibling `telemetry.db` rows over Direct-Store), keeping the newest `updated_ms` per `bucket_key`.
 function mergeQuotaProfilesByKey(
@@ -313,6 +336,7 @@ export async function getModelsViaDirectStore(
               { Node: { id: 'policy:store.settings' } },
               { Nodes: { tags: ['quota_profile'], limit: 100 } },
               { Nodes: { tags: ['quota_summary'], limit: 10 } },
+              { Nodes: { tags: ['quota_top'], limit: 4 } },
             ],
           },
         },
@@ -330,6 +354,7 @@ export async function getModelsViaDirectStore(
               { Node: { id: 'policy:store.settings' } },
               { Nodes: { tags: ['quota_profile'], limit: 100 } },
               { Nodes: { tags: ['quota_summary'], limit: 10 } },
+              { Nodes: { tags: ['quota_top'], limit: 4 } },
             ],
           },
         },
@@ -349,6 +374,7 @@ export async function getModelsViaDirectStore(
     const policy = isObj(results[1]) && isObj(results[1]['Node']) ? results[1]['Node'] : null;
     const nodeProfiles = isObj(results[2]) && Array.isArray(results[2]['Nodes']) ? results[2]['Nodes'] : [];
     const summaryNodes = isObj(results[3]) && Array.isArray(results[3]['Nodes']) ? results[3]['Nodes'] : [];
+    const topNodes = isObj(results[4]) && Array.isArray(results[4]['Nodes']) ? results[4]['Nodes'] : [];
     const baseProfiles = rows.length > 0
       ? rows.map(decodeRow).filter((r): r is Record<string, unknown> => r !== null)
       : nodeProfiles.filter((n): n is Record<string, unknown> => isObj(n) && n['deleted'] !== true && isObj(n['body'])).map((n) => n['body'] as Record<string, unknown>);
@@ -364,10 +390,13 @@ export async function getModelsViaDirectStore(
     const profiles = mergeQuotaProfilesByKey(baseProfiles, summaryProfiles);
     const pBody = policy && isObj(policy['body']) ? policy['body'] : {};
     const defaultModel = asStr(pBody['models.default']) || (isObj(pBody['models']) ? asStr(pBody['models']['default']) : '');
+    const policyDial = asStr(pBody['models.quota_dial']) || (isObj(pBody['models']) ? asStr(pBody['models']['quota_dial']) : '');
+    const quotaDial = policyDial || pickNewestQuotaDial([...topNodes, ...summaryNodes]);
     return {
       window: win,
       quota_profiles: profiles,
       ...(defaultModel ? { default_model: defaultModel } : {}),
+      ...(quotaDial ? { quota_dial: quotaDial } : {}),
       as_of_seq: isSafeInt(snap['seq']) ? snap['seq'] : headSeq,
     };
   }

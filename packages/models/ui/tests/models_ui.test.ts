@@ -7378,6 +7378,118 @@ describe('Shared-slot-only Quota & historical line plots (task-fw-15c64f614c0608
     assert.equal(blockedSnap.pill.tone, 'danger');
   });
 
+  it('EC1+EC2: selects max plugin-wired slot (ignoring overloaded-but-unblocked 0% and higher unrelated pool) and propagates summary.quota_dial with host setting precedence', async () => {
+    const mkSlot = (key: string, ratio: number | null, cap: number, overloaded = false, circuitOpen = false) => ({
+      bucket_key: key,
+      provider: 'slot-prov',
+      display_name: key,
+      pool_kind: 'slot',
+      sharing_scope: 'shared_pool',
+      stale_after_ms: 900_000,
+      updated_ms: NOW,
+      ...(circuitOpen ? { circuit_open_until_ms: NOW + 60_000 } : {}),
+      constraints: [
+        {
+          kind: 'shared_pool_guardrail',
+          id: 'guardrail',
+          window_ms: 300_000,
+          require_overload: true,
+          endpoint_overloaded: overloaded,
+          would_trigger: false,
+          sample_ts_ms: NOW,
+          axes: [],
+        },
+      ],
+      meta: {
+        dial: {
+          source: 'slot-max',
+          ...(ratio !== null ? { value: ratio * 100, ratio } : {}),
+          cap,
+          unit: 'req/s',
+          label: 'QPS',
+          window: '5m',
+          tsMs: NOW,
+          staleAfterMs: 900_000,
+          warnPct: 75,
+          dangerPct: 90,
+        },
+      },
+    });
+    const unrelated = {
+      bucket_key: 'other:primary:5m',
+      provider: 'other',
+      display_name: 'Other Pool',
+      pool_kind: 'account',
+      sharing_scope: 'shared_user',
+      stale_after_ms: 900_000,
+      updated_ms: NOW,
+      constraints: [{ kind: 'rolling_budget', id: '5m', window_ms: 300_000, unit: 'tokens', remaining_fraction: 0.796 }],
+    };
+    const profiles = [
+      mkSlot('slot:s1', 0.105, 100, false),
+      mkSlot('slot:s2', 0.094, 100, false),
+      mkSlot('slot:s3', 0, 100, false),
+      mkSlot('slot:s4', 0, 100, true),
+      unrelated,
+    ];
+
+    const snap = evaluateQuotaRisk(
+      { profiles, routing: { defaultModel: null, fallbacks: [], disabledProviders: [], quotaDial: 'slot-max' } },
+      { nowMs: NOW, window: '5m' },
+    );
+    assert.equal(snap.pill.health, 'ok');
+    assert.equal(snap.pill.windowLabel, '5m');
+    assert.equal(snap.pill.capProximityPct, 10.5);
+    assert.equal(snap.pill.dialSource, 'slot-max');
+
+    // Genuinely blocked (0-cap) still wins as blocked.
+    const blockedZeroCap = evaluateQuotaRisk(
+      { profiles: [...profiles, mkSlot('slot:s5', null, 0, false)], routing: { defaultModel: null, fallbacks: [], disabledProviders: [], quotaDial: 'slot-max' } },
+      { nowMs: NOW, window: '5m' },
+    );
+    assert.equal(blockedZeroCap.pill.health, 'blocked');
+
+    // Verified all-0% renders 0% (not missing).
+    const allZero = evaluateQuotaRisk(
+      { profiles: [mkSlot('slot:z1', 0, 100, false), mkSlot('slot:z2', 0, 100, true)], routing: { defaultModel: null, fallbacks: [], disabledProviders: [], quotaDial: 'slot-max' } },
+      { nowMs: NOW, window: '5m' },
+    );
+    assert.equal(allZero.pill.health, 'ok');
+    assert.equal(allZero.pill.capProximityPct, 0);
+
+    // createHttpQuotaTransport: summary.quota_dial drives routing when host setting absent; host setting wins when present.
+    const { createImpClient } = await import('@imp/core/host/client');
+    const mockClient = createImpClient({
+      fetch: async (input) => {
+        const u = String(input);
+        if (u.includes('/api/quota/summary')) {
+          return new Response(JSON.stringify({ window: '5m', quota_profiles: profiles, quota_dial: 'slot-max' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ models: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    });
+    const trFromSummary = createHttpQuotaTransport({ client: mockClient });
+    const loadedSummary = await trFromSummary.load('5m');
+    assert.equal(loadedSummary.routing?.quotaDial, 'slot-max');
+    const summarySnap = evaluateQuotaRisk(loadedSummary, { nowMs: NOW, window: '5m' });
+    assert.equal(summarySnap.pill.capProximityPct, 10.5);
+
+    const trHostWins = createHttpQuotaTransport({
+      client: mockClient,
+      getRouting: () => ({ quota_dial: 'default' }),
+    });
+    const loadedHost = await trHostWins.load('5m');
+    assert.equal(loadedHost.routing?.quotaDial, 'default');
+    const hostSnap = evaluateQuotaRisk(loadedHost, { nowMs: NOW, window: '5m' });
+    assert.equal(hostSnap.pill.capProximityPct, 20.4);
+  });
+
   it('registers models.quota, models.quota_detail & models.quota_pill via dist/index.js registerWidgets and tolerates standalone quota_model hooks', async () => {
     const idxMod = await import('../dist/index.js');
     const qmMod = await import('../dist/quota_model.js');

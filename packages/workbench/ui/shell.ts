@@ -10733,6 +10733,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
               signal: ac.signal,
               onAuthRequired,
               onConnectionState: onConnState,
+              chromeSummary: chromeSummary as never,
+              sync: state.sync,
               onStoreEvent: (sid, ev) => {
                 if (ac.signal.aborted || signedOut || forcedOffline) return;
                 void readCache?.applyStoreEvents([ev], { storeId: sid });

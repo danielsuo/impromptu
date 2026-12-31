@@ -3137,4 +3137,230 @@ describe('workbench Direct-Store adapter (Option B)', () => {
     restartOk = false;
     assert.equal(await httpBackend.settings.requestRestart!(), false);
   });
+
+  it('EC2-EC5: hydrates compact quota_top in Direct-Store, refreshes race-safely, enforces client-side staleness, isolates stores/auth/offline, and preserves non-quota chromeSummary counts', async () => {
+    const { signal } = await import('@imp/core/reactive');
+    const {
+      applyDirectQuotaTopToSignal,
+      fetchBootstrapDirect,
+      mergeQuotaTopIntoChromeSummary,
+      normalizeQuotaTopPayload,
+      selectNewestQuotaTopFromNodes,
+    } = await import('../direct_store.ts');
+    const { formatQuotaSummaryIndicator } = await import('../shell.ts');
+
+    const nowMs = 1_750_000_000_000;
+    const binding = {
+      config: {
+        stores: [
+          { id: 'main', url: 'http://127.0.0.1:19991' },
+          { id: 'other', url: 'http://127.0.0.1:19992' },
+        ],
+        activeStoreId: 'main',
+      },
+      activeStoreId: 'main',
+      basePath: '',
+    };
+
+    // EC2: deleted & older updated_at_ms quota_top nodes are ignored; newest wins.
+    const picked = selectNewestQuotaTopFromNodes(
+      [
+        { id: 'state:a:quota_top', deleted: false, updated_at: 100, body: { kind: 'quota_top', updated_at_ms: 100, quota_dial: 'lsp', quota_top: { pct: 4.2, window: '5m', health: 'ok', ts_ms: nowMs, stale_after_ms: 900_000 } } },
+        { id: 'state:b:quota_top', deleted: true, updated_at: 999, body: { kind: 'quota_top', updated_at_ms: 999, quota_dial: 'lsp', quota_top: { pct: 99, window: '5m', health: 'danger', ts_ms: nowMs, stale_after_ms: 900_000 } } },
+        { id: 'state:c:quota_top', deleted: false, updated_at: 500, body: { kind: 'quota_top', updated_at_ms: 500, quota_dial: 'lsp', quota_top: { pct: 10.5, window: '5m', health: 'ok', ts_ms: nowMs, stale_after_ms: 900_000 } } },
+      ],
+      nowMs,
+    );
+    assert.equal(picked.quotaTop?.pct, 10.5);
+    assert.equal(picked.quotaTop?.health, 'ok');
+    assert.equal(picked.quotaTop?.window, '5m');
+
+    // EC4: missing node -> null (-> '—'), expired ts_ms + stale_after_ms < now -> stale ring with null pct.
+    assert.equal(selectNewestQuotaTopFromNodes([], nowMs).quotaTop, null);
+    assert.equal(formatQuotaSummaryIndicator(null, 'Quota').gauge, null);
+    const expired = normalizeQuotaTopPayload(
+      { pct: 10.5, window: '5m', health: 'ok', ts_ms: nowMs - 950_000, stale_after_ms: 900_000 },
+      nowMs,
+    );
+    assert.equal(expired?.health, 'stale');
+    assert.equal(expired?.pct, null);
+    const staleInd = formatQuotaSummaryIndicator(expired, 'Quota');
+    assert.equal(staleInd.gauge, null);
+    assert.equal(staleInd.glyph, 'ring');
+    assert.equal(staleInd.tone, 'neutral');
+
+    // EC5: mergeQuotaTopIntoChromeSummary preserves existing non-quota counts/tasks/extras without zeroing.
+    const existingCs = Object.freeze({
+      seq: 10,
+      storeId: 'main',
+      waitingCount: 3,
+      waitingForMeCount: 2,
+      openApprovals: 1,
+      activeTasks: 7,
+      tasks: { count: 7 },
+      extras: { diff_attention: 4 },
+    });
+    const merged = mergeQuotaTopIntoChromeSummary(existingCs, {
+      storeId: 'main',
+      seq: 12,
+      quotaTop: picked.quotaTop,
+      updatedAtMs: 500,
+    }) as Record<string, unknown>;
+    assert.equal(merged['waitingCount'], 3);
+    assert.equal(merged['waitingForMeCount'], 2);
+    assert.equal(merged['openApprovals'], 1);
+    assert.equal(merged['activeTasks'], 7);
+    assert.deepEqual(merged['tasks'], { count: 7 });
+    assert.equal((merged['extras'] as Record<string, unknown>)['diff_attention'], 4);
+    assert.equal(((merged['extras'] as Record<string, unknown>)['quota_top'] as Record<string, unknown>)['pct'], 10.5);
+
+    // EC4: store switch, offline, and authPaused reject stale updates cleanly.
+    const csSig = signal<Readonly<Record<string, unknown>> | null>(existingCs);
+    assert.equal(
+      applyDirectQuotaTopToSignal(csSig, { storeId: 'other', seq: 20, quotaTop: { pct: 88, window: '5m', health: 'warn' }, updatedAtMs: 900 }, { activeStoreId: 'main', binding }),
+      false,
+    );
+    assert.equal(
+      applyDirectQuotaTopToSignal(csSig, { storeId: 'main', seq: 21, quotaTop: { pct: 88, window: '5m', health: 'warn' }, updatedAtMs: 900 }, { activeStoreId: 'main', binding, authPaused: true }),
+      false,
+    );
+    assert.equal(
+      applyDirectQuotaTopToSignal(csSig, { storeId: 'main', seq: 22, quotaTop: { pct: 88, window: '5m', health: 'warn' }, updatedAtMs: 900 }, { activeStoreId: 'main', binding, offline: true }),
+      false,
+    );
+
+    // EC3: fetchBootstrapDirect piggybacks { Nodes: { tags: ['quota_top'], limit: 4 } } and never pulls quota_summary.
+    const readBodies: unknown[] = [];
+    let quotaTopReadCount = 0;
+    let delayedNodeReady = false;
+    const sseHandlers = new Map<string, Array<(ev: MessageEvent<string>) => void>>();
+    const dsClient = createImpClient({
+      fetch: async (input, init) => {
+        const u = String(input);
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+        const read = body?.read ?? body;
+        readBodies.push(read);
+        if (u.endsWith('/api/v1/read') && read?.Snapshot) {
+          return jsonRes({
+            head_seq: 100,
+            result: {
+              Snapshot: {
+                seq: 100,
+                results: [
+                  { Nodes: [] },
+                  { Nodes: [] },
+                  {
+                    Nodes: [
+                      {
+                        id: 'state:agent:discover:models.quota_top',
+                        tags: ['state', 'quota_top'],
+                        version: 1,
+                        updated_at: nowMs,
+                        deleted: false,
+                        body: { kind: 'quota_top', updated_at_ms: nowMs, quota_dial: 'lsp', quota_top: { pct: 10.5, window: '5m', health: 'ok', ts_ms: nowMs, stale_after_ms: 900_000 } },
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          });
+        }
+        if (u.endsWith('/api/v1/read') && read?.Nodes?.tags?.includes('quota_top')) {
+          quotaTopReadCount += 1;
+          const pct = delayedNodeReady ? 33.2 : 10.5;
+          const upd = delayedNodeReady ? nowMs + 5_000 : nowMs;
+          return jsonRes({
+            head_seq: delayedNodeReady ? 105 : 101,
+            result: {
+              Nodes: [
+                {
+                  id: 'state:agent:discover:models.quota_top',
+                  tags: ['state', 'quota_top'],
+                  version: delayedNodeReady ? 2 : 1,
+                  updated_at: upd,
+                  deleted: false,
+                  body: { kind: 'quota_top', updated_at_ms: upd, quota_dial: 'lsp', quota_top: { pct, window: '5m', health: 'ok', ts_ms: upd, stale_after_ms: 900_000 } },
+                },
+              ],
+            },
+          });
+        }
+        return jsonRes({ error: 'unexpected' }, 404);
+      },
+      createEventSource: () => ({
+        onopen: null,
+        onerror: null,
+        addEventListener(type, fn) {
+          const arr = sseHandlers.get(type) ?? [];
+          arr.push(fn as (ev: MessageEvent<string>) => void);
+          sseHandlers.set(type, arr);
+        },
+        close() {},
+      }),
+    });
+
+    const boot = await fetchBootstrapDirect(dsClient, binding, { includeMessages: false, now: () => nowMs });
+    assert.equal(boot.quotaTop?.pct, 10.5);
+    const snapReads = (readBodies[0] as { Snapshot: { reads: Array<{ Nodes?: { tags?: string[]; limit?: number } }> } }).Snapshot.reads;
+    assert.ok(snapReads.some((r) => r.Nodes?.tags?.includes('quota_top') && r.Nodes.limit === 4));
+    assert.equal(snapReads.some((r) => r.Nodes?.tags?.includes('quota_summary')), false);
+
+    // EC3: race-safe refresh when `quota.updated` precedes `PutNode` commit (bounded follow-up read catches 33.2%).
+    let clockMs = nowMs;
+    const liveCs = signal<Readonly<Record<string, unknown>> | null>(null);
+    const syncSig = signal({ storeId: 'main', phase: 'live', authRequired: false });
+    const ac = new AbortController();
+    const tr = createDirectStoreSyncTransport({
+      client: dsClient,
+      binding,
+      signal: ac.signal,
+      now: () => clockMs,
+      chromeSummary: liveCs,
+      sync: syncSig,
+    });
+    tr.connect({ storeId: 'main', sinceSeq: 0 }, () => {}, ac.signal);
+    for (const fn of sseHandlers.get('hello') ?? []) {
+      fn({ data: JSON.stringify({ head_seq: 100, store_uid: 'uid-1', schema_version: 1, events_floor_seq: 1 }) } as MessageEvent<string>);
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(((liveCs.peek()?.['extras'] as Record<string, unknown>)?.['quota_top'] as Record<string, unknown>)?.['pct'], 10.5);
+
+    // Emit `quota.updated` BEFORE the new node lands; flip delayedNodeReady right after the first read.
+    for (const fn of sseHandlers.get('store_event') ?? []) {
+      fn({ data: JSON.stringify({ seq: 102, kind: 'quota.updated', target: 'quota', payload: {} }) } as MessageEvent<string>);
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    delayedNodeReady = true;
+    await new Promise((r) => setTimeout(r, 320));
+    assert.ok(quotaTopReadCount >= 2, `expected follow-up read, got ${quotaTopReadCount}`);
+    assert.equal(((liveCs.peek()?.['extras'] as Record<string, unknown>)?.['quota_top'] as Record<string, unknown>)?.['pct'], 33.2);
+
+    // Direct `node.put` SSE frame updates immediately without extra read.
+    const readsBeforePut = quotaTopReadCount;
+    for (const fn of sseHandlers.get('store_event') ?? []) {
+      fn({
+        data: JSON.stringify({
+          seq: 106,
+          kind: 'node.put',
+          target: 'node:state:agent:discover:models.quota_top',
+          payload: {
+            node: {
+              id: 'state:agent:discover:models.quota_top',
+              tags: ['state', 'quota_top'],
+              version: 3,
+              updated_at: nowMs + 10_000,
+              body: { kind: 'quota_top', updated_at_ms: nowMs + 10_000, quota_dial: 'lsp', quota_top: { pct: 77.4, window: '5m', health: 'warn', ts_ms: nowMs + 10_000, stale_after_ms: 900_000 } },
+            },
+          },
+        }),
+      } as MessageEvent<string>);
+    }
+    assert.equal(quotaTopReadCount, readsBeforePut);
+    assert.equal(((liveCs.peek()?.['extras'] as Record<string, unknown>)?.['quota_top'] as Record<string, unknown>)?.['pct'], 77.4);
+    assert.equal(((liveCs.peek()?.['extras'] as Record<string, unknown>)?.['quota_top'] as Record<string, unknown>)?.['health'], 'warn');
+
+    ac.abort();
+    tr.close();
+  });
 });

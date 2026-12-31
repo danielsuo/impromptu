@@ -1163,6 +1163,194 @@ const awaitWithAbort = <T>(
   });
 };
 
+const DEFAULT_QUOTA_TOP_STALE_AFTER_MS = 900_000;
+const QUOTA_TOP_FUTURE_SKEW_MS = 60_000;
+const QUOTA_TOP_REFRESH_FOLLOWUP_MS = 250;
+
+export interface DirectQuotaTopHeadline {
+  readonly pct: number | null;
+  readonly window: string;
+  readonly health: string;
+  readonly ts_ms?: number;
+  readonly stale_after_ms?: number;
+  readonly source?: string;
+}
+
+export interface DirectQuotaTopUpdate {
+  readonly storeId: string;
+  readonly seq: number;
+  readonly quotaTop: DirectQuotaTopHeadline | null;
+  readonly updatedAtMs: number;
+}
+
+const VALID_QUOTA_TOP_HEALTH = new Set([
+  'ok',
+  'warn',
+  'danger',
+  'blocked',
+  'exhausted',
+  'stale',
+  'unmetered',
+]);
+
+function quotaTopNodeTs(node: Record<string, unknown>, body: Record<string, unknown>): number {
+  const bTs = body['updated_at_ms'];
+  if (typeof bTs === 'number' && Number.isFinite(bTs) && bTs > 0) return Math.trunc(bTs);
+  const nTs = node['updated_at'];
+  return typeof nTs === 'number' && Number.isFinite(nTs) && nTs > 0 ? Math.trunc(nTs) : 0;
+}
+
+export function normalizeQuotaTopPayload(
+  raw: unknown,
+  nowMs: number = Date.now(),
+  fallbackTsMs = 0,
+): DirectQuotaTopHeadline | null {
+  if (!isObj(raw)) return null;
+  const healthRaw = asTrim(raw['health']).toLowerCase();
+  if (!VALID_QUOTA_TOP_HEALTH.has(healthRaw)) return null;
+  const win = asTrim(raw['window']);
+  const src = asTrim(raw['source']);
+  const tsRaw = raw['ts_ms'];
+  const tsMs = typeof tsRaw === 'number' && Number.isFinite(tsRaw) && tsRaw > 0
+    ? Math.trunc(tsRaw)
+    : (fallbackTsMs > 0 ? Math.trunc(fallbackTsMs) : undefined);
+  const staleRaw = raw['stale_after_ms'];
+  const staleAfterMs = typeof staleRaw === 'number' && Number.isFinite(staleRaw) && staleRaw > 0
+    ? Math.trunc(staleRaw)
+    : DEFAULT_QUOTA_TOP_STALE_AFTER_MS;
+
+  if (healthRaw === 'unmetered') {
+    return {
+      pct: null,
+      window: '',
+      health: 'unmetered',
+      ...(tsMs !== undefined ? { ts_ms: tsMs } : {}),
+      ...(src ? { source: src } : {}),
+    };
+  }
+
+  const isExpired = tsMs !== undefined && (
+    nowMs - tsMs > staleAfterMs || tsMs > nowMs + QUOTA_TOP_FUTURE_SKEW_MS
+  );
+  if (healthRaw === 'stale' || isExpired) {
+    return {
+      pct: null,
+      window: win,
+      health: 'stale',
+      ...(tsMs !== undefined ? { ts_ms: tsMs } : {}),
+      stale_after_ms: staleAfterMs,
+      ...(src ? { source: src } : {}),
+    };
+  }
+
+  const pctRaw = raw['pct'];
+  const pct = typeof pctRaw === 'number' && Number.isFinite(pctRaw) && pctRaw >= 0
+    ? Math.round(pctRaw * 10_000) / 10_000
+    : (healthRaw === 'blocked' || healthRaw === 'exhausted' ? 100 : null);
+  if (pct === null) return null;
+  return {
+    pct,
+    window: win,
+    health: healthRaw,
+    ...(tsMs !== undefined ? { ts_ms: tsMs } : {}),
+    stale_after_ms: staleAfterMs,
+    ...(src ? { source: src } : {}),
+  };
+}
+
+export function selectNewestQuotaTopFromNodes(
+  nodes: readonly unknown[],
+  nowMs: number = Date.now(),
+): { readonly quotaTop: DirectQuotaTopHeadline | null; readonly updatedAtMs: number } {
+  let bestTs = -1;
+  let bestRaw: unknown = null;
+  let bestFallbackTs = 0;
+  let sawValid = false;
+  for (const n of nodes) {
+    if (!isObj(n) || n['deleted'] === true || !isObj(n['body'])) continue;
+    const body = n['body'];
+    const inner = 'quota_top' in body ? body['quota_top'] : (typeof body['health'] === 'string' ? body : undefined);
+    if (inner === undefined) continue;
+    const ts = quotaTopNodeTs(n, body);
+    if (!sawValid || ts > bestTs) {
+      sawValid = true;
+      bestTs = ts;
+      bestRaw = inner;
+      bestFallbackTs = ts;
+    }
+  }
+  if (!sawValid) return { quotaTop: null, updatedAtMs: 0 };
+  return {
+    quotaTop: normalizeQuotaTopPayload(bestRaw, nowMs, bestFallbackTs),
+    updatedAtMs: bestTs > 0 ? bestTs : 0,
+  };
+}
+
+export function mergeQuotaTopIntoChromeSummary(
+  prev: Readonly<Record<string, unknown>> | null,
+  update: DirectQuotaTopUpdate,
+): Readonly<Record<string, unknown>> | null {
+  const prevExtras = prev && isObj(prev['extras']) ? prev['extras'] : null;
+  const nextExtras: Record<string, unknown> = prevExtras ? { ...prevExtras } : {};
+  if (update.quotaTop) nextExtras['quota_top'] = Object.freeze({ ...update.quotaTop });
+  else delete nextExtras['quota_top'];
+  const hasExtras = Object.keys(nextExtras).length > 0;
+  const sameStore = Boolean(prev && prev['storeId'] === update.storeId);
+  if (!sameStore && !hasExtras) return null;
+  const prevSeq = sameStore && typeof prev?.['seq'] === 'number' && Number.isFinite(prev['seq']) ? prev['seq'] : 0;
+  const nextSeq = Math.max(prevSeq, update.seq);
+  const prevQt = prevExtras?.['quota_top'] ?? null;
+  const nextQt = update.quotaTop ?? null;
+  if (sameStore && JSON.stringify(prevQt) === JSON.stringify(nextQt)) return prev;
+  return Object.freeze({
+    seq: nextSeq,
+    storeId: update.storeId,
+    waitingCount: sameStore && typeof prev?.['waitingCount'] === 'number' ? prev['waitingCount'] : 0,
+    waitingForMeCount: sameStore && typeof prev?.['waitingForMeCount'] === 'number' ? prev['waitingForMeCount'] : 0,
+    openApprovals: sameStore && typeof prev?.['openApprovals'] === 'number' ? prev['openApprovals'] : 0,
+    activeTasks: sameStore && typeof prev?.['activeTasks'] === 'number' ? prev['activeTasks'] : 0,
+    tasks: sameStore && isObj(prev?.['tasks']) ? prev['tasks'] : null,
+    ...(hasExtras ? { extras: Object.freeze(nextExtras) } : {}),
+  });
+}
+
+export function applyDirectQuotaTopToSignal(
+  sig: { peek(): Readonly<Record<string, unknown>> | null; value: Readonly<Record<string, unknown>> | null },
+  update: DirectQuotaTopUpdate,
+  opts: {
+    readonly activeStoreId: string;
+    readonly binding?: DirectStoreBinding | null;
+    readonly aborted?: boolean;
+    readonly offline?: boolean;
+    readonly authPaused?: boolean;
+    readonly now?: () => number;
+  },
+): boolean {
+  if (opts.aborted || opts.offline || opts.authPaused) return false;
+  const activeSid = opts.activeStoreId.trim() || 'default';
+  const matchesStore = (raw: string): boolean => {
+    if (!raw || raw === activeSid) return true;
+    if (opts.binding) {
+      try {
+        return resolveStoreEntry(opts.binding, raw).entry.id === resolveStoreEntry(opts.binding, activeSid).entry.id;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  };
+  if (!matchesStore(update.storeId)) return false;
+  const normalized = update.quotaTop ? normalizeQuotaTopPayload(update.quotaTop, (opts.now ?? Date.now)()) : null;
+  const next = mergeQuotaTopIntoChromeSummary(sig.peek(), {
+    ...update,
+    storeId: activeSid,
+    quotaTop: normalized,
+  });
+  if (next === sig.peek()) return false;
+  sig.value = next;
+  return true;
+}
+
 /** Direct-Store `StoreTransport` over Store HTTP v1 primitives. */
 export function createDirectStoreSyncTransport(opts: {
   readonly client: ImpClient;
@@ -1172,7 +1360,10 @@ export function createDirectStoreSyncTransport(opts: {
   readonly onAuthRequired?: () => void;
   readonly onConnectionState?: (state: ConnectionState) => void;
   readonly onStoreEvent?: (storeId: string, event: StoreEventLike) => void;
-}): StoreTransport {
+  readonly onQuotaTop?: (update: DirectQuotaTopUpdate) => void;
+  readonly chromeSummary?: { peek(): Readonly<Record<string, unknown>> | null; value: Readonly<Record<string, unknown>> | null };
+  readonly sync?: { peek(): { readonly storeId?: string; readonly phase?: string; readonly authRequired?: boolean } };
+}): StoreTransport & { readonly seedQuotaTop?: (storeId: string, nodes: readonly unknown[], seq: number) => void } {
   const { client, binding } = opts;
   const now = opts.now ?? Date.now;
   const tabId = mintClientOpId();
@@ -1287,6 +1478,180 @@ export function createDirectStoreSyncTransport(opts: {
     streamAcs.clear();
   };
 
+  interface QuotaTopStoreState {
+    nodes: Map<string, Record<string, unknown>>;
+    latestSeq: number;
+    latestHeadline: DirectQuotaTopHeadline | null;
+    latestUpdatedAtMs: number;
+    inflight: Promise<void> | null;
+    trailing: boolean;
+    followupTimer: ReturnType<typeof setTimeout> | null;
+    staleTimer: ReturnType<typeof setTimeout> | null;
+    gen: number;
+  }
+  const quotaTopByStore = new Map<string, QuotaTopStoreState>();
+  const getQuotaTopState = (storeId: string): QuotaTopStoreState => {
+    const sid = canonicalStoreId(storeId);
+    let st = quotaTopByStore.get(sid);
+    if (!st) {
+      st = {
+        nodes: new Map(),
+        latestSeq: 0,
+        latestHeadline: null,
+        latestUpdatedAtMs: 0,
+        inflight: null,
+        trailing: false,
+        followupTimer: null,
+        staleTimer: null,
+        gen: 0,
+      };
+      quotaTopByStore.set(sid, st);
+    }
+    return st;
+  };
+  const clearQuotaTopTimers = (st: QuotaTopStoreState): void => {
+    if (st.followupTimer !== null) {
+      clearTimeout(st.followupTimer);
+      st.followupTimer = null;
+    }
+    if (st.staleTimer !== null) {
+      clearTimeout(st.staleTimer);
+      st.staleTimer = null;
+    }
+  };
+  const clearAllQuotaTopState = (): void => {
+    for (const st of quotaTopByStore.values()) {
+      st.gen++;
+      st.trailing = false;
+      clearQuotaTopTimers(st);
+    }
+    quotaTopByStore.clear();
+  };
+  const dispatchQuotaTop = (u: DirectQuotaTopUpdate): void => {
+    if (opts.onQuotaTop) {
+      opts.onQuotaTop(u);
+      return;
+    }
+    if (opts.chromeSummary) {
+      const s = opts.sync?.peek();
+      applyDirectQuotaTopToSignal(opts.chromeSummary, u, {
+        activeStoreId: (s?.storeId ?? '').trim() || binding.activeStoreId,
+        aborted: Boolean(opts.signal?.aborted),
+        offline: s?.phase === 'offline',
+        authPaused: s?.authRequired === true || s?.phase === 'paused_auth',
+        binding,
+        now,
+      });
+    }
+  };
+  const hasQuotaTopSink = Boolean(opts.onQuotaTop || opts.chromeSummary);
+  const scheduleQuotaTopExpiry = (sid: string, st: QuotaTopStoreState): void => {
+    if (st.staleTimer !== null) {
+      clearTimeout(st.staleTimer);
+      st.staleTimer = null;
+    }
+    const h = st.latestHeadline;
+    if (!hasQuotaTopSink || closed || paused || authPaused || !h) return;
+    if (h.health === 'stale' || h.health === 'unmetered' || h.ts_ms === undefined) return;
+    const staleAfter = h.stale_after_ms ?? DEFAULT_QUOTA_TOP_STALE_AFTER_MS;
+    const delayMs = Math.max(10, h.ts_ms + staleAfter - now() + 25);
+    const gen0 = st.gen;
+    st.staleTimer = setTimeout(() => {
+      st.staleTimer = null;
+      if (closed || paused || authPaused || opts.signal?.aborted || st.gen !== gen0) return;
+      emitQuotaTopSnapshot(sid, st, st.latestSeq);
+    }, Math.min(delayMs, 2_147_483_647));
+  };
+  const emitQuotaTopSnapshot = (sid: string, st: QuotaTopStoreState, seq: number): void => {
+    if (!hasQuotaTopSink || closed || authPaused || opts.signal?.aborted) return;
+    const next = selectNewestQuotaTopFromNodes([...st.nodes.values()], now());
+    const nextSeq = Math.max(st.latestSeq, seq);
+    st.latestSeq = nextSeq;
+    st.latestHeadline = next.quotaTop;
+    st.latestUpdatedAtMs = next.updatedAtMs;
+    dispatchQuotaTop({
+      storeId: sid,
+      seq: nextSeq,
+      quotaTop: next.quotaTop,
+      updatedAtMs: next.updatedAtMs,
+    });
+    scheduleQuotaTopExpiry(sid, st);
+  };
+  const seedQuotaTop = (storeId: string, nodes: readonly unknown[], seq: number): void => {
+    const sid = canonicalStoreId(storeId);
+    const st = getQuotaTopState(sid);
+    if (st.latestSeq > seq && st.nodes.size > 0) return;
+    st.nodes.clear();
+    for (const item of nodes) {
+      if (isObj(item) && typeof item['id'] === 'string' && item['deleted'] !== true) {
+        st.nodes.set(item['id'], item);
+      }
+    }
+    emitQuotaTopSnapshot(sid, st, seq);
+  };
+  const refreshQuotaTop = (storeId: string, minSeq: number, scheduleFollowup: boolean): void => {
+    if (!hasQuotaTopSink || closed || paused || authPaused || opts.signal?.aborted) return;
+    const sid = canonicalStoreId(storeId);
+    const st = getQuotaTopState(sid);
+    if (minSeq > st.latestSeq) st.latestSeq = minSeq;
+    if (st.inflight) {
+      st.trailing = true;
+      return;
+    }
+    const gen0 = st.gen;
+    const prevUpdatedAt = st.latestUpdatedAtMs;
+    const prevDigest = JSON.stringify(st.latestHeadline);
+    let run!: Promise<void>;
+    run = (async (): Promise<void> => {
+      try {
+        const { result, asOfSeq } = await directStoreRead<Record<string, unknown>>(
+          client,
+          binding,
+          { Nodes: { tags: ['quota_top'], limit: 4 } },
+          { storeId: sid, ...(opts.signal ? { signal: opts.signal } : {}) },
+        );
+        if (closed || authPaused || opts.signal?.aborted || st.gen !== gen0) return;
+        const list = Array.isArray(result['Nodes']) ? result['Nodes'] : [];
+        st.nodes.clear();
+        for (const item of list) {
+          if (isObj(item) && typeof item['id'] === 'string' && item['deleted'] !== true) {
+            st.nodes.set(item['id'], item);
+          }
+        }
+        emitQuotaTopSnapshot(sid, st, Math.max(st.latestSeq, asOfSeq));
+        // Race guard: if `quota.updated` arrived before the `quota_top` PutNode committed,
+        // schedule a single bounded follow-up read when neither `updated_at_ms` nor the
+        // resolved headline changed.
+        if (
+          scheduleFollowup
+          && st.latestUpdatedAtMs <= prevUpdatedAt
+          && JSON.stringify(st.latestHeadline) === prevDigest
+          && st.followupTimer === null
+          && !closed
+          && !paused
+          && !authPaused
+          && !opts.signal?.aborted
+        ) {
+          st.followupTimer = setTimeout(() => {
+            st.followupTimer = null;
+            if (!closed && !paused && !authPaused && !opts.signal?.aborted && st.gen === gen0) {
+              refreshQuotaTop(sid, st.latestSeq, false);
+            }
+          }, QUOTA_TOP_REFRESH_FOLLOWUP_MS);
+        }
+      } catch (err) {
+        if (isObj(err) && err['status'] === 401) tripAuth();
+      } finally {
+        if (st.inflight === run) st.inflight = null;
+        if (st.trailing && !closed && !paused && !authPaused && !opts.signal?.aborted && st.gen === gen0) {
+          st.trailing = false;
+          refreshQuotaTop(sid, st.latestSeq, false);
+        }
+      }
+    })();
+    st.inflight = run;
+  };
+
   let authProbeInflight = false;
   let authProbeGen = 0;
   const makeAuthErr = (): Error =>
@@ -1375,6 +1740,19 @@ export function createDirectStoreSyncTransport(opts: {
           if (revEpoch) tb.revEpoch = revEpoch;
           if (schemaVersion) tb.schemaVersion = schemaVersion;
           invalidateStoreTables(sid, resetPresent);
+          if (hasQuotaTopSink) {
+            const st = getQuotaTopState(sid);
+            if (resetPresent) {
+              st.gen++;
+              st.nodes.clear();
+              st.latestSeq = 0;
+              st.latestHeadline = null;
+              st.latestUpdatedAtMs = 0;
+            }
+            if (resetPresent || st.latestSeq === 0 || (hasSince && p['head_seq'] > st.latestSeq)) {
+              refreshQuotaTop(sid, p['head_seq'], false);
+            }
+          }
           const floor = isSafeInt(p['events_floor_seq']) ? p['events_floor_seq'] : 0;
           // Without `since_seq` (or a prior `Last-Event-ID`), `/api/v1/events`
           // starts streaming at `head_seq` without replaying `1..head_seq`; lift
@@ -1411,6 +1789,17 @@ export function createDirectStoreSyncTransport(opts: {
           if (revEpoch) tb.revEpoch = revEpoch;
           if (schemaVersion) tb.schemaVersion = schemaVersion;
           invalidateStoreTables(sid, resetPresent);
+          if (hasQuotaTopSink && (resetPresent || reason === 'gap_exceeded' || reason === 'cursor_ahead')) {
+            const st = getQuotaTopState(sid);
+            st.gen++;
+            if (resetPresent) {
+              st.nodes.clear();
+              st.latestSeq = 0;
+              st.latestHeadline = null;
+              st.latestUpdatedAtMs = 0;
+            }
+            refreshQuotaTop(sid, isSafeInt(p['head_seq']) ? p['head_seq'] : 0, false);
+          }
           onEvent({
             kind: 'resync',
             storeId: sid,
@@ -1459,22 +1848,43 @@ export function createDirectStoreSyncTransport(opts: {
         const ops: SyncDeltaOp[] = [];
         if (kind === 'node.put') {
           const n = toNodeRecord(payload['node'] ?? payload);
-          if (n) ops.push({ kind: 'put_node', node: n });
+          if (n) {
+            ops.push({ kind: 'put_node', node: n });
+            if (hasQuotaTopSink && (n.tags.includes('quota_top') || getQuotaTopState(sid).nodes.has(n.id))) {
+              const st = getQuotaTopState(sid);
+              if (n.tags.includes('quota_top') && n.deleted !== true) {
+                st.nodes.set(n.id, n as unknown as Record<string, unknown>);
+              } else {
+                st.nodes.delete(n.id);
+              }
+              emitQuotaTopSnapshot(sid, st, p['seq']);
+            }
+          }
         } else if (kind === 'node.deleted') {
           const id = asStr(payload['id']) || target.replace(/^node:/, '');
-          if (id) ops.push({ kind: 'delete_node', id });
+          if (id) {
+            ops.push({ kind: 'delete_node', id });
+            if (hasQuotaTopSink) {
+              const st = getQuotaTopState(sid);
+              if (st.nodes.delete(id)) emitQuotaTopSnapshot(sid, st, p['seq']);
+            }
+          }
         } else if (kind.startsWith('node.tags_')) {
           const id = asStr(payload['id']) || target.replace(/^node:/, '');
           const ver = payload['version'];
           if (id && Array.isArray(payload['tags']) && isSafeInt(ver) && ver >= 0) {
+            const nextTags = payload['tags'].filter((t): t is string => typeof t === 'string');
             ops.push({
               kind: 'set_tags',
               id,
-              tags: payload['tags'].filter((t): t is string => typeof t === 'string'),
+              tags: nextTags,
               ...(Array.isArray(payload['delta']) ? { delta: payload['delta'].filter((t): t is string => typeof t === 'string') } : {}),
               version: ver,
               updated_at: createdAt,
             });
+            if (hasQuotaTopSink && (nextTags.includes('quota_top') || getQuotaTopState(sid).nodes.has(id))) {
+              refreshQuotaTop(sid, p['seq'], false);
+            }
           }
         } else if (kind.startsWith('edge.') && isObj(payload)) {
           const src = asStr(payload['src']);
@@ -1487,6 +1897,9 @@ export function createDirectStoreSyncTransport(opts: {
           }
         } else {
           ops.push({ kind: 'emit_event', eventKind: kind, target, payload: payload as JsonObject });
+          if (hasQuotaTopSink && kind === 'quota.updated') {
+            refreshQuotaTop(sid, p['seq'], true);
+          }
         }
         const echoed = asTrim(p['client_op_id']);
         onEvent({
@@ -1530,8 +1943,9 @@ export function createDirectStoreSyncTransport(opts: {
     connect: (c, f, s) => connectMany([c], f, s),
     connectMany,
     subscribeTraces: () => () => {},
-    pause() { paused = true; stopStreams(); },
-    pauseAuth() { latchAuthPaused(false); },
+    seedQuotaTop,
+    pause() { paused = true; stopStreams(); for (const st of quotaTopByStore.values()) clearQuotaTopTimers(st); },
+    pauseAuth() { latchAuthPaused(false); clearAllQuotaTopState(); },
     reopen() {
       paused = false;
       if (!authPaused && !closed && lastHandler) connectMany(lastCursors, lastHandler, opts.signal ?? new AbortController().signal);
@@ -1541,7 +1955,7 @@ export function createDirectStoreSyncTransport(opts: {
       authProbeGen++;
       if (!paused && !closed && lastHandler) connectMany(lastCursors, lastHandler, opts.signal ?? new AbortController().signal);
     },
-    close() { closed = true; authProbeGen++; stopStreams(); tableBuckets.clear(); },
+    close() { closed = true; authProbeGen++; stopStreams(); tableBuckets.clear(); clearAllQuotaTopState(); },
     async read<Q extends TransportReadQuery>(storeId: string, query: Q, signal: AbortSignal): Promise<ReadResultFor<Q>> {
       if (authPaused) throw makeAuthErr();
       try {
@@ -1720,18 +2134,23 @@ export function createDirectStoreSyncTransport(opts: {
 export async function fetchBootstrapDirect(
   client: ImpClient,
   binding: DirectStoreBinding,
-  opts?: { readonly includeMessages?: boolean; readonly storeId?: string; readonly signal?: AbortSignal },
+  opts?: { readonly includeMessages?: boolean; readonly storeId?: string; readonly signal?: AbortSignal; readonly now?: () => number },
 ): Promise<{
   readonly lastSeq?: number;
   readonly nodesAgents: readonly unknown[];
   readonly nodesMessages: readonly unknown[];
   readonly uiConstructions: readonly unknown[];
+  readonly quotaTop?: DirectQuotaTopHeadline | null;
+  readonly quotaTopUpdatedAtMs?: number;
+  readonly quotaTopNodes?: readonly unknown[];
 }> {
   const includeMessages = opts?.includeMessages !== false;
   const reads: unknown[] = [{ Nodes: { tags: ['actor', 'agent'], limit: 200 } }];
   if (includeMessages) reads.push({ Nodes: { tags: ['message'], limit: 200 } });
   const cIdx = reads.length;
   reads.push({ Nodes: { tags: ['ui_construction'], limit: 64 } });
+  const qIdx = reads.length;
+  reads.push({ Nodes: { tags: ['quota_top'], limit: 4 } });
   const { result, asOfSeq } = await directStoreRead<Record<string, unknown>>(
     client,
     binding,
@@ -1743,12 +2162,17 @@ export async function fetchBootstrapDirect(
   const r0 = isObj(results[0]) && Array.isArray(results[0]['Nodes']) ? results[0]['Nodes'] : [];
   const r1 = includeMessages && isObj(results[1]) && Array.isArray(results[1]['Nodes']) ? results[1]['Nodes'] : [];
   const rc = isObj(results[cIdx]) && Array.isArray(results[cIdx]['Nodes']) ? results[cIdx]['Nodes'] : [];
+  const rq = isObj(results[qIdx]) && Array.isArray(results[qIdx]['Nodes']) ? results[qIdx]['Nodes'] : [];
+  const { quotaTop, updatedAtMs } = selectNewestQuotaTopFromNodes(rq, (opts?.now ?? Date.now)());
   const snapSeq = isSafeInt(snap['seq']) ? snap['seq'] : asOfSeq;
   return {
     ...(snapSeq > 0 ? { lastSeq: snapSeq } : {}),
     nodesAgents: r0,
     nodesMessages: r1,
     uiConstructions: rc,
+    quotaTop,
+    quotaTopUpdatedAtMs: updatedAtMs,
+    quotaTopNodes: rq,
   };
 }
 

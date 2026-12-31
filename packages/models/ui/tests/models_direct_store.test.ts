@@ -513,6 +513,53 @@ describe('models Direct-Store adapter (Option B)', () => {
     assert.equal(byKey.has('ghost:provider:quota'), false);
   });
 
+  it('propagates quota_dial from newest non-deleted quota_top/quota_summary node and lets policy override', async () => {
+    const { getModelsViaDirectStore } = await import('../quota_direct_store.ts');
+    const cfg = { stores: [{ id: 'dial-test', url: 'http://127.0.0.1:19999' }], activeStoreId: 'dial-test' };
+
+    // 1. No policy:store.settings -> picks newest non-deleted quota_dial across quota_top & quota_summary.
+    let policyNode: Record<string, unknown> | null = null;
+    const client = createImpClient({
+      fetch: async (input) => {
+        const url = String(input);
+        if (url.endsWith('/api/v1/table_revs')) return jsonRes({ revs: { quota_profiles: 1 } });
+        return jsonRes({
+          head_seq: 50,
+          result: {
+            Snapshot: {
+              seq: 50,
+              results: [
+                { TableRows: [] },
+                { Node: policyNode },
+                { Nodes: [] },
+                {
+                  Nodes: [
+                    { id: 'state:old:summary', deleted: false, updated_at: 100, body: { updated_at_ms: 100, quota_dial: 'old-dial', profiles: [] } },
+                    { id: 'state:del:summary', deleted: true, updated_at: 999, body: { updated_at_ms: 999, quota_dial: 'ghost-dial', profiles: [] } },
+                  ],
+                },
+                {
+                  Nodes: [
+                    { id: 'state:new:top', deleted: false, updated_at: 500, body: { updated_at_ms: 500, quota_dial: 'slot-max', quota_top: { pct: 10.5, window: '5m', health: 'ok' } } },
+                    { id: 'state:older:top', deleted: false, updated_at: 200, body: { updated_at_ms: 200, quota_dial: 'stale-dial', quota_top: { pct: 4.0, window: '5m', health: 'ok' } } },
+                  ],
+                },
+              ],
+            },
+          },
+        });
+      },
+    });
+
+    const out1 = (await getModelsViaDirectStore(client, cfg, '/api/quota/summary?window=5m')) as Record<string, unknown>;
+    assert.equal(out1['quota_dial'], 'slot-max');
+
+    // 2. Explicit policy:store.settings models.quota_dial overrides summary/top quota_dial.
+    policyNode = { id: 'policy:store.settings', deleted: false, body: { models: { quota_dial: 'default' } } };
+    const out2 = (await getModelsViaDirectStore(client, cfg, '/api/quota/summary?window=5m')) as Record<string, unknown>;
+    assert.equal(out2['quota_dial'], 'default');
+  });
+
   it('preserves quota_endpoints.ts and quota_slots.ts re-export entrypoint parity with quota_model.ts', async () => {
     const [modelMod, endpointsMod, slotsMod] = await Promise.all([
       import('../quota_model.ts'),

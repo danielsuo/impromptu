@@ -11470,6 +11470,7 @@ export function createHttpQuotaTransport(opts: HttpQuotaTransportOptions = {}): 
         trimStr(catalog['default_model']) ||
         baseRouting?.defaultModel ||
         null;
+      const quotaDial = baseRouting?.quotaDial || trimStr(summary['quota_dial']) || null;
       return {
         profiles: recordList(summary['quota_profiles']),
         models: recordList(catalog['models']),
@@ -11478,6 +11479,7 @@ export function createHttpQuotaTransport(opts: HttpQuotaTransportOptions = {}): 
         routing: {
           ...baseRouting,
           defaultModel,
+          ...(quotaDial ? { quotaDial } : {}),
         },
       };
     },
@@ -11716,9 +11718,14 @@ function extractRoutingFromRow(row: JsonObject | undefined): RoutingContext | un
   };
 }
 
-function mergeRouting(base: RoutingContext | undefined, defaultModel: string | null): RoutingContext | undefined {
-  return base || defaultModel
-    ? { fallbacks: [], disabledProviders: [], ...base, defaultModel }
+function mergeRouting(
+  base: RoutingContext | undefined,
+  defaultModel: string | null,
+  fallbackQuotaDial?: string | null,
+): RoutingContext | undefined {
+  const quotaDial = base?.quotaDial || fallbackQuotaDial || null;
+  return base || defaultModel || quotaDial
+    ? { fallbacks: [], disabledProviders: [], ...base, defaultModel, ...(quotaDial ? { quotaDial } : {}) }
     : undefined;
 }
 
@@ -11732,6 +11739,8 @@ interface HttpQuotaFeedSource {
   readonly historyLoading: Signal<boolean>;
   readonly historyError: Signal<string>;
   readonly defaultModel: Signal<string | null>;
+  readonly quotaDial: Signal<string | null>;
+  readonly asOfSeq: Signal<number>;
   readonly optDefault: DefaultOverlay;
   readonly hasLoaded: Signal<boolean>;
   readonly loading: Signal<boolean>;
@@ -11790,6 +11799,8 @@ export function createHttpQuotaFeedSource(opts: {
   const historyLoadingSig = signal<boolean>(false);
   const historyErrorSig = signal<string>('');
   const defaultModelSig = signal<string | null>(null);
+  const quotaDialSig = signal<string | null>(null);
+  const asOfSeqSig = signal<number>(0);
   const optDefault = createDefaultOverlay();
   const hasLoadedSig = signal<boolean>(false);
   const loadingSig = signal<boolean>(true);
@@ -11868,6 +11879,7 @@ export function createHttpQuotaFeedSource(opts: {
   let hasLoadedCatalog = false;
   let lastSummaryDefault = '';
   let lastCatalogDefault = '';
+  let lastSummaryDial = '';
   let lastCatalogVersion = -1;
   let lastQuotaVersion = -1;
   let lastSummaryGen = -1;
@@ -11975,6 +11987,7 @@ export function createHttpQuotaFeedSource(opts: {
     hasLoadedCatalog = false;
     lastSummaryDefault = '';
     lastCatalogDefault = '';
+    lastSummaryDial = '';
     lastCatalogVersion = -1;
     lastQuotaVersion = -1;
     lastSummaryGen = -1;
@@ -11991,6 +12004,8 @@ export function createHttpQuotaFeedSource(opts: {
       historyLoadingSig.value = false;
       historyErrorSig.value = '';
       defaultModelSig.value = null;
+      quotaDialSig.value = null;
+      asOfSeqSig.value = 0;
       optDefault.clear();
       hasLoadedSig.value = false;
       loadingSig.value = nextLoading;
@@ -12010,10 +12025,12 @@ export function createHttpQuotaFeedSource(opts: {
     const cModels = recordList(payload['models']);
     if (cBuckets.length === 0 && cModels.length === 0) return false;
     const cDefault = trimStr(payload['default_model']) || null;
+    const cDial = trimStr(payload['quota_dial']) || null;
     batch(() => {
       bucketsSig.value = cBuckets;
       modelsSig.value = cModels;
       defaultModelSig.value = cDefault;
+      quotaDialSig.value = cDial;
       hasLoadedSig.value = true;
       loadingSig.value = false;
       fetchErrorSig.value = '';
@@ -12058,11 +12075,13 @@ export function createHttpQuotaFeedSource(opts: {
       const lModels = catL1 ? recordList(catL1.data['models']) : [];
       if (lBuckets.length === 0 && lModels.length === 0) return false;
       const lDefault = trimStr(sumL1?.data['default_model']) || trimStr(catL1?.data['default_model']) || null;
+      const lDial = trimStr(sumL1?.data['quota_dial']) || null;
       if (sumL1?.persistedInOc && sumL1.cacheRef === cache) ocPersistedRef = cache;
       batch(() => {
         bucketsSig.value = lBuckets;
         modelsSig.value = lModels;
         defaultModelSig.value = lDefault;
+        quotaDialSig.value = lDial;
         hasLoadedSig.value = true;
         loadingSig.value = false;
         fetchErrorSig.value = '';
@@ -12357,9 +12376,18 @@ export function createHttpQuotaFeedSource(opts: {
         if (isStale()) return;
         const nextBuckets = summary ? recordList(summary['quota_profiles']) : bucketsSig.peek();
         const nextModels = catalog ? recordList(catalog['models']) : modelsSig.peek();
-        if (summary) lastSummaryDefault = trimStr(summary['default_model']);
+        if (summary) {
+          lastSummaryDefault = trimStr(summary['default_model']);
+          lastSummaryDial = trimStr(summary['quota_dial']);
+        }
+        const rawSummarySeq = summary?.['as_of_seq'];
+        const nextSummarySeq =
+          typeof rawSummarySeq === 'number' && Number.isFinite(rawSummarySeq) && rawSummarySeq > 0
+            ? Math.trunc(rawSummarySeq)
+            : 0;
         if (catalog) lastCatalogDefault = trimStr(catalog['default_model']);
         const nextDefault = lastSummaryDefault || lastCatalogDefault || null;
+        const nextDial = lastSummaryDial || null;
         const clearHist = Boolean(summary) && (qVer !== lastQuotaVersion || force) && historyByBucket.size > 0;
         if (clearHist) {
           const keptSlots = historyByBucket.get(SLOTS_HISTORY_KEY);
@@ -12391,6 +12419,8 @@ export function createHttpQuotaFeedSource(opts: {
           if (summary) bucketsSig.value = nextBuckets;
           if (catalog) modelsSig.value = nextModels;
           defaultModelSig.value = nextDefault;
+          quotaDialSig.value = nextDial;
+          if (summary && nextSummarySeq > 0) asOfSeqSig.value = Math.max(asOfSeqSig.peek(), nextSummarySeq);
           if (loadedFresh) optDefault.prune(startedOptGen);
           hasLoadedSig.value = true;
           loadingSig.value = false;
@@ -12421,6 +12451,7 @@ export function createHttpQuotaFeedSource(opts: {
                     quota_profiles: nextBuckets,
                     models: nextModels,
                     default_model: nextDefault,
+                    ...(nextDial ? { quota_dial: nextDial } : {}),
                   },
                 }),
               )
@@ -12840,6 +12871,8 @@ export function createHttpQuotaFeedSource(opts: {
     historyLoading: historyLoadingSig,
     historyError: historyErrorSig,
     defaultModel: defaultModelSig,
+    quotaDial: quotaDialSig,
+    asOfSeq: asOfSeqSig,
     optDefault,
     hasLoaded: hasLoadedSig,
     loading: loadingSig,
@@ -13179,8 +13212,9 @@ function createStateFeed(
 
     const baseRouting = extractRoutingFromRow(cfg);
     const httpDefault = http?.defaultModel.value ?? null;
+    const httpDial = http?.quotaDial.value ?? null;
     const optModel = optDefault.model.value;
-    const routing = mergeRouting(baseRouting, optModel ?? baseRouting?.defaultModel ?? httpDefault);
+    const routing = mergeRouting(baseRouting, optModel ?? baseRouting?.defaultModel ?? httpDefault, httpDial);
 
     const next = evaluateQuotaRisk(
       {
@@ -13394,11 +13428,19 @@ function createPassiveChromePillFeed(
     }
     const baseRouting = extractRoutingFromRow(opts.getRouting?.());
     const optModel = optDefault.model.value;
-    const routing = mergeRouting(baseRouting, optModel ?? baseRouting?.defaultModel ?? http.defaultModel.value);
+    const routing = mergeRouting(
+      baseRouting,
+      optModel ?? baseRouting?.defaultModel ?? http.defaultModel.value,
+      http.quotaDial.value,
+    );
     const loaded = !auth && http.hasLoaded.value;
     const models = loaded ? stripDefaultFlag(http.models.value, optModel) : [];
+    const httpActive = http.isActive();
+    const httpSeq = http.asOfSeq.value;
+    const validQt = readChromeQuotaTop(validCs);
+    const chromeNewerThanHttp = Boolean(validCs && validQt && httpSeq > 0 && validCs.seq > httpSeq);
     const useHttpBuckets =
-      loaded && (http.isActive() || !validCs || (demandSeq >= 0 && validCs.seq <= demandSeq));
+      loaded && !chromeNewerThanHttp && (httpActive || !validCs || (demandSeq >= 0 && validCs.seq <= demandSeq));
     const nowMs = opts.now();
     const next = useHttpBuckets
       ? evaluateQuotaRisk(

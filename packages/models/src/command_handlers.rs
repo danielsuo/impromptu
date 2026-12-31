@@ -15,12 +15,15 @@ use crate::models::{
 };
 use crate::policy::{read_shared_quota_marks, QuotaMark};
 use crate::quota_io::query_quota_profiles_and_snapshots;
-use crate::wire::{CatalogDelta, QuotaProfile, QuotaSnapshot, RegisteredModelOption};
+use crate::wire::{
+    CatalogDelta, QuotaConstraint, QuotaDialSignal, QuotaProfile, QuotaSnapshot,
+    RegisteredModelOption, QUOTA_DIAL_DEFAULT_MODE,
+};
 use async_trait::async_trait;
 use impromptu_core::redact::{redact_json, redact_secrets};
 use impromptu_core::state::{
     format_state_node_id, resolve_command_backend, AgentCommandError, AgentCommandResult, Caller,
-    CommandContext, CommandHandler, CommandHandlerRegistry, CommitOp, StoreBackend,
+    CommandContext, CommandHandler, CommandHandlerRegistry, CommitOp, NodeQuery, StoreBackend,
     StoreBackendExt, VersionedRow, E_CANCELLED, E_HANDLER_FAILED, E_INVALID_COMMAND,
 };
 use impromptu_core::tool::DoorClass;
@@ -39,6 +42,11 @@ pub const OP_MODELS_QUOTA_STATUS: &str = "models.quota.status";
 
 pub const MODELS_CATALOG_SUMMARY_STATE_KEY: &str = "models.catalog_summary";
 pub const MODELS_QUOTA_SUMMARY_STATE_KEY: &str = "models.quota_summary";
+pub const MODELS_QUOTA_TOP_STATE_KEY: &str = "models.quota_top";
+
+const DEFAULT_DIAL_WARN_PCT: f64 = 75.0;
+const DEFAULT_DIAL_DANGER_PCT: f64 = 90.0;
+const DIAL_FUTURE_SKEW_MS: i64 = 60_000;
 
 pub const DEFAULT_MODELS_COMMAND_TIMEOUT_MS: u64 = 60_000;
 const MAX_SNAPSHOT_QUERY_LIMIT: usize = 500;
@@ -410,29 +418,590 @@ fn summarize_catalog_rows(
     )
 }
 
+/// Compact topbar quota headline (`chrome_summary.extras.quota_top` / `["state", "quota_top"]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct QuotaTopHeadline {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub window: String,
+    pub health: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ts_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_after_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+fn round4_pct(v: f64) -> f64 {
+    (v.max(0.0) * 10_000.0).round() / 10_000.0
+}
+
+fn round2_pct(v: f64) -> f64 {
+    (v.max(0.0) * 100.0).round() / 100.0
+}
+
+fn normalize_quota_dial_opt(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .map(redact_secrets)
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_profile_dial_signal(profile: &QuotaProfile) -> Option<QuotaDialSignal> {
+    let raw = profile
+        .meta
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("dial"))?;
+    serde_json::from_value::<QuotaDialSignal>(raw.clone())
+        .ok()
+        .and_then(|sig| sig.normalized().ok())
+}
+
+fn profile_window_label(profile: &QuotaProfile) -> String {
+    if let Some(w) = profile
+        .meta
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("window"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return w.to_string();
+    }
+    let ms = profile
+        .primary_rolling_budget()
+        .and_then(QuotaConstraint::window_ms)
+        .or_else(|| profile.constraints.iter().find_map(QuotaConstraint::window_ms));
+    match ms {
+        Some(ms) if ms > 0 => format_window_ms_compact(ms),
+        _ => String::new(),
+    }
+}
+
+fn format_window_ms_compact(ms: i64) -> String {
+    if ms <= 0 {
+        return String::new();
+    }
+    if ms % 86_400_000 == 0 {
+        return format!("{}d", ms / 86_400_000);
+    }
+    if ms % 3_600_000 == 0 {
+        return format!("{}h", ms / 3_600_000);
+    }
+    if ms % 60_000 == 0 {
+        return format!("{}m", ms / 60_000);
+    }
+    format!("{}s", (ms / 1_000).max(1))
+}
+
+#[derive(Debug, Clone)]
+struct ProjectedDialCandidate {
+    bucket_key: String,
+    source: String,
+    window: String,
+    ts_ms: Option<i64>,
+    stale_after_ms: i64,
+    is_fresh: bool,
+    blocked: bool,
+    ratio_pct: Option<f64>,
+    state: &'static str,
+}
+
+fn project_profile_dial_candidate(
+    profile: &QuotaProfile,
+    sig: &QuotaDialSignal,
+    now_ms: i64,
+) -> ProjectedDialCandidate {
+    let stale_after_ms = sig.stale_after_ms.unwrap_or_else(|| profile.effective_stale_after_ms());
+    let ts_ms = sig.ts_ms.or_else(|| (profile.updated_ms > 0).then_some(profile.updated_ms));
+    let is_fresh = ts_ms.is_some_and(|t| {
+        t > 0 && t <= now_ms.saturating_add(DIAL_FUTURE_SKEW_MS) && now_ms.saturating_sub(t) <= stale_after_ms
+    });
+    let danger_pct = sig
+        .danger_pct
+        .unwrap_or_else(|| DEFAULT_DIAL_DANGER_PCT.max(sig.warn_pct.unwrap_or(0.0)));
+    let warn_pct = sig.warn_pct.unwrap_or(DEFAULT_DIAL_WARN_PCT).min(danger_pct);
+    let window = sig
+        .window
+        .clone()
+        .unwrap_or_else(|| profile_window_label(profile));
+    let circuit_blocked = profile.active_block_until_ms(now_ms).is_some();
+    let guardrail_would_trigger = profile.constraints.iter().any(|c| {
+        matches!(
+            c,
+            QuotaConstraint::SharedPoolGuardrail {
+                would_trigger: Some(true),
+                ..
+            }
+        )
+    });
+    let zero_cap_blocked = sig.is_blocked();
+    let raw_ratio = sig.resolved_ratio().filter(|r| r.is_finite() && *r >= 0.0);
+    let has_sample = zero_cap_blocked || raw_ratio.is_some();
+
+    let (state, blocked, ratio_pct) = if circuit_blocked || (is_fresh && (zero_cap_blocked || guardrail_would_trigger))
+    {
+        (
+            "blocked",
+            true,
+            raw_ratio.map(|r| round4_pct(r * 100.0)).or(Some(100.0)),
+        )
+    } else if !has_sample && ts_ms.is_none() {
+        ("unknown", false, None)
+    } else if !is_fresh {
+        ("stale", false, None)
+    } else if let Some(r) = raw_ratio {
+        let pct_check = round2_pct(r * 100.0);
+        let st = if pct_check >= danger_pct {
+            "danger"
+        } else if pct_check >= warn_pct {
+            "warn"
+        } else {
+            "ok"
+        };
+        (st, false, Some(round4_pct(r * 100.0)))
+    } else {
+        ("unknown", false, None)
+    };
+
+    ProjectedDialCandidate {
+        bucket_key: profile.bucket_key.clone(),
+        source: sig.source.clone(),
+        window,
+        ts_ms,
+        stale_after_ms,
+        is_fresh,
+        blocked,
+        ratio_pct,
+        state,
+    }
+}
+
+fn compare_dial_candidates(a: &ProjectedDialCandidate, b: &ProjectedDialCandidate) -> std::cmp::Ordering {
+    let rank = |c: &ProjectedDialCandidate| -> u8 {
+        if c.blocked || c.state == "blocked" {
+            3
+        } else if c.is_fresh && c.ratio_pct.is_some() {
+            2
+        } else if c.state == "stale" {
+            1
+        } else {
+            0
+        }
+    };
+    rank(b)
+        .cmp(&rank(a))
+        .then_with(|| {
+            let ap = a.ratio_pct.unwrap_or(-1.0);
+            let bp = b.ratio_pct.unwrap_or(-1.0);
+            if (bp - ap).abs() > 1e-6 {
+                bp.partial_cmp(&ap).unwrap_or(std::cmp::Ordering::Equal)
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .then_with(|| b.ts_ms.unwrap_or(0).cmp(&a.ts_ms.unwrap_or(0)))
+        .then_with(|| a.bucket_key.cmp(&b.bucket_key))
+}
+
+fn build_plugin_wired_quota_top(
+    source: &str,
+    profiles: &[(&QuotaProfile, QuotaDialSignal)],
+    now_ms: i64,
+) -> QuotaTopHeadline {
+    let mut cands: Vec<ProjectedDialCandidate> = profiles
+        .iter()
+        .map(|(p, sig)| project_profile_dial_candidate(p, sig, now_ms))
+        .collect();
+    cands.sort_by(compare_dial_candidates);
+
+    if let Some(win) = cands
+        .iter()
+        .find(|c| c.blocked || (c.is_fresh && c.ratio_pct.is_some()))
+    {
+        let health = if win.blocked {
+            "blocked"
+        } else if win.state == "danger" || win.state == "warn" {
+            win.state
+        } else {
+            "ok"
+        };
+        return QuotaTopHeadline {
+            pct: if win.blocked {
+                Some(win.ratio_pct.unwrap_or(100.0))
+            } else {
+                win.ratio_pct
+            },
+            window: win.window.clone(),
+            health: health.to_string(),
+            ts_ms: win.ts_ms,
+            stale_after_ms: Some(win.stale_after_ms),
+            source: Some(win.source.clone()),
+        };
+    }
+
+    if let Some(stale) = cands.iter().find(|c| c.state == "stale") {
+        return QuotaTopHeadline {
+            pct: None,
+            window: stale.window.clone(),
+            health: "stale".to_string(),
+            ts_ms: stale.ts_ms,
+            stale_after_ms: Some(stale.stale_after_ms),
+            source: Some(stale.source.clone()),
+        };
+    }
+
+    let primary = cands.first();
+    QuotaTopHeadline {
+        pct: None,
+        window: primary.map(|c| c.window.clone()).unwrap_or_default(),
+        health: "unmetered".to_string(),
+        ts_ms: primary.and_then(|c| c.ts_ms),
+        stale_after_ms: primary.map(|c| c.stale_after_ms),
+        source: Some(primary.map(|c| c.source.clone()).unwrap_or_else(|| source.to_string())),
+    }
+}
+
+fn resolve_auto_plugin_dial_source(
+    profiles: &[QuotaProfile],
+    models: &[VersionedRow<Model>],
+    default_model: Option<&str>,
+) -> Option<String> {
+    let def_id = default_model.map(str::trim).filter(|s| !s.is_empty())?;
+    let def_row = models.iter().find(|r| {
+        r.record.id.eq_ignore_ascii_case(def_id)
+            || r.record
+                .id
+                .strip_prefix("model:")
+                .is_some_and(|s| s.eq_ignore_ascii_case(def_id))
+    });
+    let with_dial: Vec<(&QuotaProfile, QuotaDialSignal)> = profiles
+        .iter()
+        .filter_map(|p| parse_profile_dial_signal(p).map(|sig| (p, sig)))
+        .collect();
+    if with_dial.is_empty() {
+        return None;
+    }
+
+    if let Some(row) = def_row {
+        let typed = row.record.typed_meta();
+        if let Some(bkey) = typed
+            .bucket_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some((_, sig)) = with_dial.iter().find(|(p, _)| p.bucket_key == bkey) {
+                return Some(sig.source.clone());
+            }
+        }
+        if let Some(slot_id) = typed
+            .slot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let slot_bkey = format!("slot:{slot_id}");
+            if let Some((_, sig)) = with_dial.iter().find(|(p, _)| p.bucket_key == slot_bkey) {
+                return Some(sig.source.clone());
+            }
+        }
+    }
+
+    let def_provider = def_row
+        .map(|r| r.record.provider.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            def_id
+                .split_once(':')
+                .or_else(|| def_id.split_once('/'))
+                .map(|(p, _)| p.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        })?;
+
+    if let Some((_, sig)) = with_dial
+        .iter()
+        .find(|(_, sig)| sig.source.eq_ignore_ascii_case(&def_provider))
+    {
+        return Some(sig.source.clone());
+    }
+
+    if let Some(row) = def_row {
+        let typed = row.record.typed_meta();
+        if let Some(bkey) = typed.bucket_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(own) = profiles.iter().find(|p| p.bucket_key == bkey) {
+                if !own.is_purely_unmetered() && !own.constraints.is_empty() {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let mut sources = BTreeSet::new();
+    let mut canonical: Option<String> = None;
+    for (p, sig) in &with_dial {
+        if p.provider.eq_ignore_ascii_case(&def_provider) {
+            sources.insert(sig.source.to_ascii_lowercase());
+            canonical = Some(sig.source.clone());
+        }
+    }
+    (sources.len() == 1).then_some(canonical).flatten()
+}
+
+fn resolve_generic_quota_top(profiles: &[QuotaProfile], now_ms: i64) -> Option<QuotaTopHeadline> {
+    if profiles.is_empty() {
+        return None;
+    }
+    if profiles.iter().all(QuotaProfile::is_purely_unmetered) {
+        return Some(QuotaTopHeadline {
+            pct: None,
+            window: String::new(),
+            health: "unmetered".to_string(),
+            ts_ms: profiles.iter().map(|p| p.updated_ms).filter(|&t| t > 0).max(),
+            stale_after_ms: None,
+            source: None,
+        });
+    }
+
+    let mut best_blocked: Option<(f64, &QuotaProfile)> = None;
+    let mut best_fresh: Option<(f64, bool, &QuotaProfile)> = None;
+    let mut best_stale: Option<&QuotaProfile> = None;
+
+    for p in profiles {
+        if p.is_purely_unmetered() {
+            continue;
+        }
+        if p.active_block_until_ms(now_ms).is_some() {
+            let pct = p
+                .headline_pressure_at(now_ms)
+                .map(|hp| round4_pct(hp.used_fraction * 100.0))
+                .unwrap_or(100.0);
+            if best_blocked
+                .as_ref()
+                .is_none_or(|(bp, _)| pct > *bp + 1e-6)
+            {
+                best_blocked = Some((pct, p));
+            }
+            continue;
+        }
+        if p.is_stale_at(now_ms) {
+            if best_stale.is_none_or(|prev| p.updated_ms > prev.updated_ms) {
+                best_stale = Some(p);
+            }
+            continue;
+        }
+        if let Some(hp) = p.headline_pressure_at(now_ms) {
+            let pct = round4_pct(hp.used_fraction * 100.0);
+            let exhausted = hp.remaining_fraction <= 0.0;
+            let replace = match best_fresh {
+                None => true,
+                Some((bp, bex, _)) => {
+                    (exhausted && !bex) || (exhausted == bex && pct > bp + 1e-6)
+                }
+            };
+            if replace {
+                best_fresh = Some((pct, exhausted, p));
+            }
+        }
+    }
+
+    if let Some((pct, p)) = best_blocked {
+        return Some(QuotaTopHeadline {
+            pct: Some(pct),
+            window: profile_window_label(p),
+            health: "blocked".to_string(),
+            ts_ms: (p.updated_ms > 0).then_some(p.updated_ms),
+            stale_after_ms: Some(p.effective_stale_after_ms()),
+            source: None,
+        });
+    }
+
+    if let Some((pct, exhausted, p)) = best_fresh {
+        let pct_check = round2_pct(pct);
+        let health = if exhausted {
+            "exhausted"
+        } else if pct_check >= DEFAULT_DIAL_DANGER_PCT {
+            "danger"
+        } else if pct_check >= DEFAULT_DIAL_WARN_PCT {
+            "warn"
+        } else {
+            "ok"
+        };
+        return Some(QuotaTopHeadline {
+            pct: Some(pct),
+            window: profile_window_label(p),
+            health: health.to_string(),
+            ts_ms: (p.updated_ms > 0).then_some(p.updated_ms),
+            stale_after_ms: Some(p.effective_stale_after_ms()),
+            source: None,
+        });
+    }
+
+    best_stale.map(|p| QuotaTopHeadline {
+        pct: None,
+        window: profile_window_label(p),
+        health: "stale".to_string(),
+        ts_ms: (p.updated_ms > 0).then_some(p.updated_ms),
+        stale_after_ms: Some(p.effective_stale_after_ms()),
+        source: None,
+    })
+}
+
+/// Resolves the compact topbar `quota_top` headline across `profiles` with parity against
+/// `packages/models/ui/quota_model.ts` (`resolveConfiguredPillOverride` / `buildPluginWiredPill`).
+pub fn resolve_quota_top_headline(
+    profiles: &[QuotaProfile],
+    models: &[VersionedRow<Model>],
+    default_model: Option<&str>,
+    quota_dial: Option<&str>,
+    now_ms: i64,
+) -> Option<QuotaTopHeadline> {
+    let explicit = normalize_quota_dial_opt(quota_dial);
+    let force_default = explicit
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case(QUOTA_DIAL_DEFAULT_MODE));
+
+    if let Some(ref spec) = explicit {
+        if !force_default {
+            let by_source: Vec<(&QuotaProfile, QuotaDialSignal)> = profiles
+                .iter()
+                .filter_map(|p| {
+                    let sig = parse_profile_dial_signal(p)?;
+                    sig.source.eq_ignore_ascii_case(spec).then_some((p, sig))
+                })
+                .collect();
+            if !by_source.is_empty() {
+                return Some(build_plugin_wired_quota_top(spec, &by_source, now_ms));
+            }
+            let by_prov: Vec<&QuotaProfile> = profiles
+                .iter()
+                .filter(|p| p.provider.eq_ignore_ascii_case(spec))
+                .collect();
+            let by_prov_dial: Vec<(&QuotaProfile, QuotaDialSignal)> = by_prov
+                .iter()
+                .filter_map(|p| parse_profile_dial_signal(p).map(|sig| (*p, sig)))
+                .collect();
+            if !by_prov_dial.is_empty() {
+                let src = by_prov_dial[0].1.source.clone();
+                return Some(build_plugin_wired_quota_top(&src, &by_prov_dial, now_ms));
+            }
+            if by_prov.is_empty() {
+                return Some(build_plugin_wired_quota_top(spec, &[], now_ms));
+            }
+            let owned: Vec<QuotaProfile> = by_prov.into_iter().cloned().collect();
+            return resolve_generic_quota_top(&owned, now_ms);
+        }
+    } else if !force_default {
+        if let Some(auto) = resolve_auto_plugin_dial_source(profiles, models, default_model) {
+            let matched: Vec<(&QuotaProfile, QuotaDialSignal)> = profiles
+                .iter()
+                .filter_map(|p| {
+                    let sig = parse_profile_dial_signal(p)?;
+                    sig.source.eq_ignore_ascii_case(&auto).then_some((p, sig))
+                })
+                .collect();
+            if !matched.is_empty() {
+                return Some(build_plugin_wired_quota_top(&auto, &matched, now_ms));
+            }
+        }
+    }
+
+    resolve_generic_quota_top(profiles, now_ms)
+}
+
+fn read_existing_configured_quota_dial(store: &dyn StoreBackend) -> Option<String> {
+    let mut best: Option<(i64, String)> = None;
+    for tag in ["quota_top", "quota_summary"] {
+        let Ok(nodes) = store.node_query(NodeQuery {
+            tags: vec!["state".into(), tag.into()],
+            limit: Some(8),
+            ..Default::default()
+        }) else {
+            continue;
+        };
+        for node in nodes {
+            if node.deleted {
+                continue;
+            }
+            let Some(dial) = normalize_quota_dial_opt(
+                node.body.get("quota_dial").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let ts = node
+                .body
+                .get("updated_at_ms")
+                .and_then(Value::as_i64)
+                .unwrap_or(node.updated_at);
+            if best.as_ref().is_none_or(|(prev_ts, _)| ts > *prev_ts) {
+                best = Some((ts, dial));
+            }
+        }
+    }
+    best.map(|(_, d)| d)
+}
+
 /// Summary metadata returned after committing refreshed model and quota summary nodes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ModelsSummaryCommit {
     pub catalog_summary_id: String,
     pub quota_summary_id: String,
+    pub quota_top_id: String,
     pub default_model: Option<String>,
+    pub quota_dial: Option<String>,
     pub model_count: usize,
     pub available_count: usize,
     pub profile_count: usize,
 }
 
-/// Commits refreshed `models.catalog_summary` and `models.quota_summary` state nodes under
-/// `state:<caller>:<key>` into `store`.
+/// Commits refreshed `models.catalog_summary`, `models.quota_summary`, and compact
+/// `models.quota_top` state nodes under `state:<caller>:<key>` into `store`.
 pub fn commit_models_and_quota_summary_nodes_with_marks(
     store: &dyn StoreBackend,
     caller: &Caller,
     now_ms: i64,
     shared_marks: &BTreeMap<String, QuotaMark>,
 ) -> Result<ModelsSummaryCommit, String> {
+    commit_models_and_quota_summary_nodes_with_marks_and_dial(
+        store,
+        caller,
+        now_ms,
+        shared_marks,
+        None,
+    )
+}
+
+/// Commits refreshed `models.catalog_summary`, `models.quota_summary`, and compact
+/// `models.quota_top` state nodes with an optional explicit `quota_dial` override.
+///
+/// When `quota_dial` is `None`, preserves the newest non-deleted configured `quota_dial` already
+/// published on `quota_top` / `quota_summary` state nodes so secondary publishers (e.g.
+/// `models.refresh`) do not clobber or mask a configured dial source.
+pub fn commit_models_and_quota_summary_nodes_with_marks_and_dial(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    now_ms: i64,
+    shared_marks: &BTreeMap<String, QuotaMark>,
+    quota_dial: Option<&str>,
+) -> Result<ModelsSummaryCommit, String> {
     let rows = list_active_models(store, now_ms)?;
     let (default_model, available_count, model_count, providers, models_json) =
         summarize_catalog_rows(&rows, "", now_ms);
     let (profiles, _) = query_quota_profiles_and_snapshots(store, None, None, false, 0)?;
+
+    let effective_quota_dial = normalize_quota_dial_opt(quota_dial)
+        .or_else(|| read_existing_configured_quota_dial(store));
+    let quota_top = resolve_quota_top_headline(
+        &profiles,
+        &rows,
+        default_model.as_deref(),
+        effective_quota_dial.as_deref(),
+        now_ms,
+    );
 
     let mut stale_profiles = 0usize;
     let mut blocked_profiles = 0usize;
@@ -453,6 +1022,7 @@ pub fn commit_models_and_quota_summary_nodes_with_marks(
         format_state_node_id(&caller.principal, MODELS_CATALOG_SUMMARY_STATE_KEY)?;
     let quota_summary_id =
         format_state_node_id(&caller.principal, MODELS_QUOTA_SUMMARY_STATE_KEY)?;
+    let quota_top_id = format_state_node_id(&caller.principal, MODELS_QUOTA_TOP_STATE_KEY)?;
 
     let compact_models: Vec<Value> = models_json
         .into_iter()
@@ -483,16 +1053,35 @@ pub fn commit_models_and_quota_summary_nodes_with_marks(
         .filter(|m| m.is_active(now_u64))
         .collect();
 
-    let quota_body = redact_json(&json!({
-        "kind": "models_quota_summary",
-        "updated_at_ms": now_ms,
-        "total_profiles": profiles.len(),
-        "stale_profiles": stale_profiles,
-        "blocked_profiles": blocked_profiles,
-        "shared_marks_count": active_marks.len(),
-        "shared_marks": active_marks,
-        "profiles": profile_views,
-    }));
+    let mut quota_body_map = serde_json::Map::new();
+    quota_body_map.insert("kind".into(), json!("models_quota_summary"));
+    quota_body_map.insert("updated_at_ms".into(), json!(now_ms));
+    quota_body_map.insert("total_profiles".into(), json!(profiles.len()));
+    quota_body_map.insert("stale_profiles".into(), json!(stale_profiles));
+    quota_body_map.insert("blocked_profiles".into(), json!(blocked_profiles));
+    quota_body_map.insert("shared_marks_count".into(), json!(active_marks.len()));
+    quota_body_map.insert("shared_marks".into(), json!(active_marks));
+    if let Some(ref dial) = effective_quota_dial {
+        quota_body_map.insert("quota_dial".into(), json!(dial));
+    }
+    if let Some(ref top) = quota_top {
+        quota_body_map.insert("quota_top".into(), json!(top));
+    }
+    quota_body_map.insert("profiles".into(), json!(profile_views));
+    let quota_body = redact_json(&Value::Object(quota_body_map));
+
+    let mut quota_top_map = serde_json::Map::new();
+    quota_top_map.insert("kind".into(), json!("quota_top"));
+    quota_top_map.insert("updated_at_ms".into(), json!(now_ms));
+    if let Some(ref dial) = effective_quota_dial {
+        quota_top_map.insert("quota_dial".into(), json!(dial));
+    }
+    if let Some(ref top) = quota_top {
+        quota_top_map.insert("quota_top".into(), json!(top));
+    } else {
+        quota_top_map.insert("quota_top".into(), Value::Null);
+    }
+    let quota_top_body = redact_json(&Value::Object(quota_top_map));
 
     store
         .commit_as(
@@ -511,6 +1100,12 @@ pub fn commit_models_and_quota_summary_nodes_with_marks(
                     owner: caller.principal.clone(),
                     body: quota_body,
                 },
+                CommitOp::PutNode {
+                    id: Some(quota_top_id.clone()),
+                    tags: vec!["state".into(), "quota_top".into()],
+                    owner: caller.principal.clone(),
+                    body: quota_top_body,
+                },
             ],
         )
         .map_err(|e| redact_secrets(&e.to_string()))?;
@@ -518,19 +1113,32 @@ pub fn commit_models_and_quota_summary_nodes_with_marks(
     Ok(ModelsSummaryCommit {
         catalog_summary_id,
         quota_summary_id,
+        quota_top_id,
         default_model,
+        quota_dial: effective_quota_dial,
         model_count,
         available_count,
         profile_count: profiles.len(),
     })
 }
 
-/// Async convenience wrapper reading shared [`QuotaMark`]s before committing refreshed model and
-/// quota summary nodes into `store`.
+/// Async convenience wrapper reading shared [`QuotaMark`]s before committing refreshed model,
+/// quota summary, and compact `quota_top` nodes into `store`.
 pub async fn commit_models_and_quota_summary_nodes(
     store: &Arc<dyn StoreBackend>,
     caller: &Caller,
     now_ms: i64,
+) -> Result<ModelsSummaryCommit, String> {
+    commit_models_and_quota_summary_nodes_with_dial(store, caller, now_ms, None).await
+}
+
+/// Async convenience wrapper reading shared [`QuotaMark`]s and committing refreshed model,
+/// quota summary, and compact `quota_top` nodes with an optional explicit `quota_dial` override.
+pub async fn commit_models_and_quota_summary_nodes_with_dial(
+    store: &Arc<dyn StoreBackend>,
+    caller: &Caller,
+    now_ms: i64,
+    quota_dial: Option<&str>,
 ) -> Result<ModelsSummaryCommit, String> {
     let store_list = Arc::clone(store);
     let model_ids: Vec<String> = tokio::task::spawn_blocking(move || {
@@ -542,8 +1150,15 @@ pub async fn commit_models_and_quota_summary_nodes(
     let marks = read_shared_quota_marks(&None, Some(store), &model_ids).await?;
     let store_c = Arc::clone(store);
     let caller_c = caller.clone();
+    let dial_owned = quota_dial.map(str::to_string);
     tokio::task::spawn_blocking(move || {
-        commit_models_and_quota_summary_nodes_with_marks(store_c.as_ref(), &caller_c, now_ms, &marks)
+        commit_models_and_quota_summary_nodes_with_marks_and_dial(
+            store_c.as_ref(),
+            &caller_c,
+            now_ms,
+            &marks,
+            dial_owned.as_deref(),
+        )
     })
     .await
     .map_err(|e| format!("commit_models_and_quota_summary_nodes join error: {e}"))?
@@ -858,7 +1473,9 @@ impl ModelsRefreshHandler {
             },
             "summary_node_id": summary.catalog_summary_id,
             "quota_summary_node_id": summary.quota_summary_id,
+            "quota_top_node_id": summary.quota_top_id,
             "default_model": summary.default_model,
+            "quota_dial": summary.quota_dial,
             "model_count": summary.model_count,
             "available_count": summary.available_count,
             "profile_count": summary.profile_count,
