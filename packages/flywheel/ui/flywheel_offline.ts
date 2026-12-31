@@ -2,12 +2,14 @@ import { type CommandCommitTransport, type ProtocolVerbTransport, dispatchComman
 import type { ImpClient } from '@imp/core/host/client';
 import type { CommitOp, JsonObject, OutboxEntry, Precondition } from '@imp/core/idb';
 import type { TransportCommitResult } from '@imp/core/state';
-import type {
-  FlywheelAttentionItem,
-  FlywheelAttentionKind,
-  FlywheelDashboardData,
-  FlywheelHealthData,
-  FlywheelHealthSuite,
+import {
+  resolveFlywheelVerdict,
+  summarizeHealthOverview,
+  type FlywheelAttentionItem,
+  type FlywheelAttentionKind,
+  type FlywheelDashboardData,
+  type FlywheelHealthData,
+  type FlywheelHealthSuite,
 } from './flywheel_render.js';
 
 export * from './index.js';
@@ -598,9 +600,10 @@ function projectDashboardFromNodes(
     const st = strOf(hs.body['last_status']).toLowerCase();
     if (st === 'fail' || st === 'error') healthSuitesFailing += 1;
   }
+  const healthOv = summarizeHealthOverview(healthSnaps.map((s) => mapHealthSuiteNode(s, false)));
   const trainRev = numOf(trainNode?.body['last_promoted_rev'], 0);
   const dispatchPaused = pauseNode?.body['paused'] === true || pauseNode?.tags.includes('status:paused') === true;
-  return {
+  const dash = {
     window: windowId,
     executor: executorFilter,
     source: sourceFilter,
@@ -634,6 +637,33 @@ function projectDashboardFromNodes(
     sources: [...srcMap.values()],
     executors: [],
   } as unknown as FlywheelDashboardData;
+  return {
+    ...dash,
+    verdict: {
+      ...resolveFlywheelVerdict(dash),
+      active_suites_count: healthOv.active.length,
+      clean_suites_count: healthOv.passingCount,
+    },
+  };
+}
+
+function mapHealthSuiteNode(n: StoreRawNode, isArchived: boolean): FlywheelHealthSuite {
+  const b = n.body;
+  return {
+    suite_id: strOf(b['suite_id'], n.id.replace(/^flywheel_health_snapshot(?:_archived)?:/, '')),
+    label: strOf(b['label'], strOf(b['suite_id'], n.id)),
+    kind: (strOf(b['kind'], 'static') as FlywheelHealthSuite['kind']),
+    gate: (strOf(b['gate'], 'triage') as FlywheelHealthSuite['gate']),
+    last_status: (strOf(b['last_status'], 'pass') as FlywheelHealthSuite['last_status']),
+    display_status: (strOf(b['display_status'], strOf(b['last_status'], 'pass')) as FlywheelHealthSuite['display_status']),
+    ratchet_ok: b['ratchet_ok'] !== false,
+    last_run_at_ms: numOf(b['last_run_at_ms'], n.updated_at || null as unknown as number),
+    ...(typeof b['last_promoted_rev'] === 'number' ? { last_promoted_rev: b['last_promoted_rev'] } : {}),
+    metrics: Array.isArray(b['metrics']) ? b['metrics'] as FlywheelHealthSuite['metrics'] : [],
+    open_violations: Array.isArray(b['open_violations']) ? b['open_violations'] as FlywheelHealthSuite['open_violations'] : [],
+    history: Array.isArray(b['history']) ? b['history'] as FlywheelHealthSuite['history'] : [],
+    ...(isArchived ? { retired: true } : {}),
+  } as FlywheelHealthSuite;
 }
 
 function projectHealthFromNodes(
@@ -644,29 +674,11 @@ function projectHealthFromNodes(
 ): FlywheelHealthData {
   const openTriage = bindings.filter((b) => bindingStatusFromNode(b) === 'pending').length;
   const liveRev = numOf(trainNode?.body['last_promoted_rev'], 0) || null;
-  const mapSuite = (n: StoreRawNode, isArchived: boolean): FlywheelHealthSuite => {
-    const b = n.body;
-    return {
-      suite_id: strOf(b['suite_id'], n.id.replace(/^flywheel_health_snapshot(?:_archived)?:/, '')),
-      label: strOf(b['label'], strOf(b['suite_id'], n.id)),
-      kind: (strOf(b['kind'], 'static') as FlywheelHealthSuite['kind']),
-      gate: (strOf(b['gate'], 'triage') as FlywheelHealthSuite['gate']),
-      last_status: (strOf(b['last_status'], 'pass') as FlywheelHealthSuite['last_status']),
-      display_status: (strOf(b['display_status'], strOf(b['last_status'], 'pass')) as FlywheelHealthSuite['display_status']),
-      ratchet_ok: b['ratchet_ok'] !== false,
-      last_run_at_ms: numOf(b['last_run_at_ms'], n.updated_at || null as unknown as number),
-      ...(typeof b['last_promoted_rev'] === 'number' ? { last_promoted_rev: b['last_promoted_rev'] } : {}),
-      metrics: Array.isArray(b['metrics']) ? b['metrics'] as FlywheelHealthSuite['metrics'] : [],
-      open_violations: Array.isArray(b['open_violations']) ? b['open_violations'] as FlywheelHealthSuite['open_violations'] : [],
-      history: Array.isArray(b['history']) ? b['history'] as FlywheelHealthSuite['history'] : [],
-      ...(isArchived ? { retired: true } : {}),
-    } as FlywheelHealthSuite;
-  };
   return {
     now_ms: Date.now(),
     suites: [
-      ...snaps.map((s) => mapSuite(s, false)),
-      ...archived.map((s) => mapSuite(s, true)),
+      ...snaps.map((s) => mapHealthSuiteNode(s, false)),
+      ...archived.map((s) => mapHealthSuiteNode(s, true)),
     ],
     open_triage_count: openTriage,
     live_revision: liveRev,

@@ -580,6 +580,11 @@ describe(
         shared: { '--imp-radius-md': '8px' },
       };
       T.registerTheme(custom);
+      T.applyTheme('warm-paper');
+      getComputedStyle(document.body).backgroundColor;
+      T.applyTheme('default');
+      getComputedStyle(document.body).backgroundColor;
+      events.length = 0;
 
       const timings = [];
       for (const id of ['warm-paper', 'terminal', 'terminal-one-dark', 'harbor-blue', 'default']) {

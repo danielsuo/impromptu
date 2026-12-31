@@ -856,7 +856,8 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
       await waitFor(`document.querySelector('[data-part="waiting-section"]')?.title === 'Needs you (2)' && document.querySelector('[data-part="waiting-section"]')?.hidden === false && document.querySelector('[data-part="zero-state"]')?.hidden === true`, 'triage snoozed & zero-state stays hidden');
       await waitFor(`Boolean([...document.querySelectorAll('imp-toast[undo]')].find((t) => !t.dismissed && (t.message || '').includes('Snoozed')))`, 'Snoozed Undo toast');
       await ev(`[...document.querySelectorAll('imp-toast[undo]')].find((t) => !t.dismissed && (t.message || '').includes('Snoozed')).triggerUndo();`);
-      await waitFor(`document.querySelector('[data-part="waiting-section"]')?.title === 'Needs you (3)' && document.querySelectorAll(${JSON.stringify(ROW_SEL)}).length === 3`, 'Snooze Undo restored triage row');
+      await waitFor(`document.querySelector('[data-part="waiting-section"]')?.title === 'Needs you (3)' && document.querySelectorAll(${JSON.stringify(ROW_SEL)}).length === 3 && Boolean([...document.querySelectorAll('imp-toast')].find((t) => !t.dismissed && (t.message || '').includes('Restored')))`, 'Snooze Undo restored triage row & settled');
+      await ev(`for (const t of document.querySelectorAll('imp-toast')) t.dismiss?.();`);
 
       const refreshBrief = async (): Promise<void> => {
         await ev(`
@@ -1082,7 +1083,7 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
       pausedPost = null;
       await waitFor(`Boolean([...document.querySelectorAll('imp-toast[undo]')].find((t) => !t.dismissed && (t.message || '').includes('Snoozed (1h)')))`, 'Snoozed Undo toast');
       await ev(`[...document.querySelectorAll('imp-toast[undo]')].find((t) => !t.dismissed && (t.message || '').includes('Snoozed (1h)')).triggerUndo();`);
-      await waitFor(`document.querySelectorAll('[data-part="waiting-list"] .sb-row').length === 3 && document.querySelector('[data-part="waiting-section"]')?.title === 'Needs you (3)'`, 'Undo restored t-10 to Needs you');
+      await waitFor(`document.querySelectorAll('[data-part="waiting-list"] .sb-row').length === 3 && document.querySelector('[data-part="waiting-section"]')?.title === 'Needs you (3)' && Boolean([...document.querySelectorAll('imp-toast')].find((t) => !t.dismissed && (t.message || '').includes('Restored')))`, 'Undo restored t-10 to Needs you & settled');
 
       // 500 & 409 & 403 rollback restores row into original section and updates counts & badge.
       allowHttpErr = true;

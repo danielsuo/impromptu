@@ -1351,6 +1351,60 @@ export function applyDirectQuotaTopToSignal(
   return true;
 }
 
+interface QuotaTopSeed {
+  readonly nodes: readonly unknown[];
+  readonly seq: number;
+}
+
+interface QuotaTopBindingHub {
+  readonly seeds: Map<string, QuotaTopSeed>;
+  readonly inflight: Map<string, Promise<void>>;
+  readonly listeners: Set<(storeId: string, nodes: readonly unknown[], seq: number) => void>;
+  gen: number;
+}
+
+const quotaTopHubs = new WeakMap<DirectStoreBinding, QuotaTopBindingHub>();
+
+function getQuotaTopHub(binding: DirectStoreBinding): QuotaTopBindingHub {
+  let hub = quotaTopHubs.get(binding);
+  if (!hub) {
+    hub = { seeds: new Map(), inflight: new Map(), listeners: new Set(), gen: 0 };
+    quotaTopHubs.set(binding, hub);
+  }
+  return hub;
+}
+
+/** Shares a piggybacked `quota_top` Snapshot slot with sync transports on the same binding. */
+function trackQuotaTopSnapshot(
+  binding: DirectStoreBinding,
+  storeId: string | undefined,
+  readPromise: Promise<{ readonly result: Record<string, unknown>; readonly asOfSeq: number }>,
+  slotIdx: number,
+): void {
+  const sid = resolveStoreEntry(binding, storeId).entry.id;
+  const hub = getQuotaTopHub(binding);
+  const gen = hub.gen;
+  const track = readPromise.then(
+    ({ result, asOfSeq }) => {
+      if (hub.gen !== gen) return;
+      const snap = isObj(result['Snapshot']) ? result['Snapshot'] : {};
+      const results = Array.isArray(snap['results']) ? snap['results'] : [];
+      const slot = results[slotIdx];
+      if (!isObj(slot) || !Array.isArray(slot['Nodes'])) return;
+      const seq = isSafeInt(snap['seq']) ? snap['seq'] : asOfSeq;
+      const prev = hub.seeds.get(sid);
+      if (prev && prev.seq > seq) return;
+      hub.seeds.set(sid, { nodes: slot['Nodes'], seq });
+      for (const fn of hub.listeners) fn(sid, slot['Nodes'], seq);
+    },
+    () => undefined,
+  );
+  hub.inflight.set(sid, track);
+  void track.then(() => {
+    if (hub.inflight.get(sid) === track) hub.inflight.delete(sid);
+  });
+}
+
 /** Direct-Store `StoreTransport` over Store HTTP v1 primitives. */
 export function createDirectStoreSyncTransport(opts: {
   readonly client: ImpClient;
@@ -1580,7 +1634,7 @@ export function createDirectStoreSyncTransport(opts: {
   const seedQuotaTop = (storeId: string, nodes: readonly unknown[], seq: number): void => {
     const sid = canonicalStoreId(storeId);
     const st = getQuotaTopState(sid);
-    if (st.latestSeq > seq && st.nodes.size > 0) return;
+    if (st.latestSeq > seq) return;
     st.nodes.clear();
     for (const item of nodes) {
       if (isObj(item) && typeof item['id'] === 'string' && item['deleted'] !== true) {
@@ -1589,6 +1643,14 @@ export function createDirectStoreSyncTransport(opts: {
     }
     emitQuotaTopSnapshot(sid, st, seq);
   };
+  const quotaTopHub = getQuotaTopHub(binding);
+  const onQuotaTopHubSeed = (sid: string, nodes: readonly unknown[], seq: number): void => {
+    if (!closed && !authPaused && !opts.signal?.aborted) seedQuotaTop(sid, nodes, seq);
+  };
+  if (hasQuotaTopSink) {
+    quotaTopHub.listeners.add(onQuotaTopHubSeed);
+    opts.signal?.addEventListener('abort', () => quotaTopHub.listeners.delete(onQuotaTopHubSeed), { once: true });
+  }
   const refreshQuotaTop = (storeId: string, minSeq: number, scheduleFollowup: boolean): void => {
     if (!hasQuotaTopSink || closed || paused || authPaused || opts.signal?.aborted) return;
     const sid = canonicalStoreId(storeId);
@@ -1742,15 +1804,39 @@ export function createDirectStoreSyncTransport(opts: {
           invalidateStoreTables(sid, resetPresent);
           if (hasQuotaTopSink) {
             const st = getQuotaTopState(sid);
+            const headSeq = p['head_seq'];
             if (resetPresent) {
               st.gen++;
               st.nodes.clear();
               st.latestSeq = 0;
               st.latestHeadline = null;
               st.latestUpdatedAtMs = 0;
-            }
-            if (resetPresent || st.latestSeq === 0 || (hasSince && p['head_seq'] > st.latestSeq)) {
-              refreshQuotaTop(sid, p['head_seq'], false);
+              quotaTopHub.gen++;
+              quotaTopHub.seeds.delete(sid);
+              quotaTopHub.inflight.delete(sid);
+              refreshQuotaTop(sid, headSeq, false);
+            } else if (st.latestSeq === 0) {
+              const seed = quotaTopHub.seeds.get(sid);
+              if (seed && seed.seq >= headSeq) {
+                seedQuotaTop(sid, seed.nodes, seed.seq);
+              } else {
+                if (seed) seedQuotaTop(sid, seed.nodes, seed.seq);
+                const pending = quotaTopHub.inflight.get(sid);
+                if (pending) {
+                  const gen0 = st.gen;
+                  void pending.then(() => {
+                    if (!closed && !paused && !authPaused && !opts.signal?.aborted && st.gen === gen0 && st.latestSeq < headSeq && !hasSince) {
+                      refreshQuotaTop(sid, headSeq, false);
+                    }
+                  });
+                } else if (!hasSince) {
+                  // Warm resumes (`since_seq > 0`) replay post-cursor events (or emit `resync`)
+                  // and receive their initial `quota_top` seed piggybacked on `fetchSettingsValuesDirect`.
+                  refreshQuotaTop(sid, headSeq, false);
+                }
+              }
+            } else if (hasSince && headSeq > st.latestSeq && c!.sinceSeq > st.latestSeq) {
+              refreshQuotaTop(sid, headSeq, false);
             }
           }
           const floor = isSafeInt(p['events_floor_seq']) ? p['events_floor_seq'] : 0;
@@ -1797,6 +1883,9 @@ export function createDirectStoreSyncTransport(opts: {
               st.latestSeq = 0;
               st.latestHeadline = null;
               st.latestUpdatedAtMs = 0;
+              quotaTopHub.gen++;
+              quotaTopHub.seeds.delete(sid);
+              quotaTopHub.inflight.delete(sid);
             }
             refreshQuotaTop(sid, isSafeInt(p['head_seq']) ? p['head_seq'] : 0, false);
           }
@@ -1945,7 +2034,13 @@ export function createDirectStoreSyncTransport(opts: {
     subscribeTraces: () => () => {},
     seedQuotaTop,
     pause() { paused = true; stopStreams(); for (const st of quotaTopByStore.values()) clearQuotaTopTimers(st); },
-    pauseAuth() { latchAuthPaused(false); clearAllQuotaTopState(); },
+    pauseAuth() {
+      latchAuthPaused(false);
+      quotaTopHub.gen++;
+      quotaTopHub.seeds.clear();
+      quotaTopHub.inflight.clear();
+      clearAllQuotaTopState();
+    },
     reopen() {
       paused = false;
       if (!authPaused && !closed && lastHandler) connectMany(lastCursors, lastHandler, opts.signal ?? new AbortController().signal);
@@ -1955,7 +2050,7 @@ export function createDirectStoreSyncTransport(opts: {
       authProbeGen++;
       if (!paused && !closed && lastHandler) connectMany(lastCursors, lastHandler, opts.signal ?? new AbortController().signal);
     },
-    close() { closed = true; authProbeGen++; stopStreams(); tableBuckets.clear(); clearAllQuotaTopState(); },
+    close() { closed = true; authProbeGen++; stopStreams(); tableBuckets.clear(); quotaTopHub.listeners.delete(onQuotaTopHubSeed); clearAllQuotaTopState(); },
     async read<Q extends TransportReadQuery>(storeId: string, query: Q, signal: AbortSignal): Promise<ReadResultFor<Q>> {
       if (authPaused) throw makeAuthErr();
       try {
@@ -2151,12 +2246,14 @@ export async function fetchBootstrapDirect(
   reads.push({ Nodes: { tags: ['ui_construction'], limit: 64 } });
   const qIdx = reads.length;
   reads.push({ Nodes: { tags: ['quota_top'], limit: 4 } });
-  const { result, asOfSeq } = await directStoreRead<Record<string, unknown>>(
+  const readPromise = directStoreRead<Record<string, unknown>>(
     client,
     binding,
     { Snapshot: { reads } },
     { ...(opts?.storeId ? { storeId: opts.storeId } : {}), ...(opts?.signal ? { signal: opts.signal } : {}) },
   );
+  trackQuotaTopSnapshot(binding, opts?.storeId, readPromise, qIdx);
+  const { result, asOfSeq } = await readPromise;
   const snap = isObj(result['Snapshot']) ? result['Snapshot'] : {};
   const results = Array.isArray(snap['results']) ? snap['results'] : [];
   const r0 = isObj(results[0]) && Array.isArray(results[0]['Nodes']) ? results[0]['Nodes'] : [];
@@ -3330,7 +3427,7 @@ export async function fetchSettingsValuesDirect(
   const navSt = getNavRailSyncState(binding);
   const navStartGen = navSt.writeGen;
   const readOpts = { ...(storeId ? { storeId } : {}), ...(signal ? { signal } : {}) };
-  const { result } = await directStoreRead<Record<string, unknown>>(
+  const readPromise = directStoreRead<Record<string, unknown>>(
     client,
     binding,
     {
@@ -3339,11 +3436,14 @@ export async function fetchSettingsValuesDirect(
           { Node: { id: 'policy:store.settings' } },
           { Nodes: { tags: [...USER_PREFS_TAGS], limit: USER_PREFS_SCAN_LIMIT } },
           { Nodes: { tags: ['actor', 'agent'], limit: 20 } },
+          { Nodes: { tags: ['quota_top'], limit: 4 } },
         ],
       },
     },
     readOpts,
   );
+  trackQuotaTopSnapshot(binding, storeId, readPromise, 3);
+  const { result } = await readPromise;
   const snap = isObj(result['Snapshot']) ? result['Snapshot'] : {};
   const results = Array.isArray(snap['results']) ? snap['results'] : [];
   const policyNode = isObj(results[0]) && isObj(results[0]['Node']) ? results[0]['Node'] : null;

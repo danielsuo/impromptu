@@ -332,6 +332,7 @@ async function startServer(opts: StartServerOptions = {}): Promise<StartedServer
 }
 
 const MODELS_DISABLE_GROUPS = ['models', 'quota_guard'] as const;
+const AUTOMATIONS_DISABLE_GROUPS = ['automations', 'cron'] as const;
 
 function disableToml(plugins: readonly string[]): string {
   return plugins.map((name) => `[plugins.${name}]\nenabled = false\n`).join('\n');
@@ -1111,7 +1112,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
       const hasViews = serverMvp.enabled.some((e) => e.name === 'views');
       const viewsSlot = hasViews ? ['views'] : [];
       assert.deepEqual([...(snap.inlinePages ?? [])].sort(), serverPages, '#imp-mvp-plugins pages match /api/mvp/plugins');
-      for (const pid of ['chat', 'brief', 'drafts', 'tasks', 'flywheel', 'agents', ...viewsSlot, 'quota', 'settings']) {
+      for (const pid of ['chat', 'brief', 'drafts', 'tasks', 'flywheel', 'agents', 'automations', ...viewsSlot, 'quota', 'settings']) {
         assert.ok(snap.pages.includes(pid), `full stack missing page ${pid}`);
         assert.ok(snap.domViews.includes(pid), `full stack missing DOM view ${pid}`);
         assert.ok(snap.viewCommands.includes(`workbench.view.${pid}`), `full stack missing workbench.view.${pid}`);
@@ -1480,7 +1481,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
   });
 
   it('4. workbench-only boot (settings + empty-workbench notice, feedback iff enabled, stale links, 3-viewport audit)', async () => {
-    const disabledAll = ['swarm', 'tasks', 'flywheel', ...MODELS_DISABLE_GROUPS, 'gemini', 'agents', 'diff', 'views', 'speech2text', 'feedback'];
+    const disabledAll = ['swarm', 'tasks', 'flywheel', ...MODELS_DISABLE_GROUPS, ...AUTOMATIONS_DISABLE_GROUPS, 'gemini', 'agents', 'diff', 'views', 'speech2text', 'feedback'];
     await withServer({ hotReload: true, extraToml: disableToml(disabledAll) }, async (srv) => {
       await setVp(1440, 900, false);
       clearTelemetry();
@@ -1514,6 +1515,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
         { plugin: 'models', pages: ['quota'], aliases: ['guardrails', 'slots', 'models'], slashes: ['quota', 'guardrails', 'slots', 'models', 'model'], navWidgets: ['models.quota_pill'], commandPrefix: 'models.' },
         { plugin: 'diff', pages: ['diff'], slashes: ['diff'], commandPrefix: 'diff.' },
         { plugin: 'views', pages: ['views'], slashes: ['views'], commandPrefix: 'views.' },
+        { plugin: 'automations', pages: ['automations'], slashes: ['automations'], commandPrefix: 'automations.' },
       ] as const) {
         assertPluginAbsent(snap, exp, 'workbench-only');
       }
@@ -1838,7 +1840,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
         };
       `);
       assert.equal(warm.ok, true, `SW + snap:mvp_plugins did not finish warming: ${warm.diag}`);
-      assert.deepEqual(warm.cachedPages, ['agents', 'brief', 'chat', 'drafts', 'flywheel', 'settings', 'tasks']);
+      assert.deepEqual(warm.cachedPages, ['agents', 'automations', 'brief', 'chat', 'drafts', 'flywheel', 'settings', 'tasks']);
 
       // Go fully offline and cold-boot /?view=tasks from cached /shell.html + snap:mvp_plugins:<ver>.
       await setOffline(true);
@@ -1852,10 +1854,10 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
         assert.equal(offSnap.isStaticShell, true, 'offline boot must serve cached static /shell.html');
         assert.deepEqual(
           [...(offSnap.inlinePages ?? [])].sort(),
-          ['agents', 'brief', 'chat', 'drafts', 'flywheel', 'settings', 'tasks'],
+          ['agents', 'automations', 'brief', 'chat', 'drafts', 'flywheel', 'settings', 'tasks'],
           'StaticUiHost /shell.html inlines only enabled pages in #imp-mvp-plugins',
         );
-        assert.deepEqual([...offSnap.pages].sort(), ['agents', 'brief', 'chat', 'drafts', 'flywheel', 'settings', 'tasks']);
+        assert.deepEqual([...offSnap.pages].sort(), ['agents', 'automations', 'brief', 'chat', 'drafts', 'flywheel', 'settings', 'tasks']);
         assert.deepEqual(offSnap.navSlots, ['chat', 'brief', 'tasks', 'agents', 'settings']);
         assert.equal(offSnap.view, 'tasks');
         assertPluginAbsent(offSnap, {
@@ -1877,7 +1879,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
         assert.equal(fallbackSnap.isStaticShell, true);
         assert.equal(fallbackSnap.view, 'chat');
         assert.equal(fallbackSnap.search, '');
-        assert.deepEqual([...fallbackSnap.pages].sort(), ['agents', 'brief', 'chat', 'drafts', 'flywheel', 'settings', 'tasks']);
+        assert.deepEqual([...fallbackSnap.pages].sort(), ['agents', 'automations', 'brief', 'chat', 'drafts', 'flywheel', 'settings', 'tasks']);
         assertNoErrors('cold-offline');
       } finally {
         await setOffline(false);

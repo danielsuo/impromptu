@@ -911,6 +911,15 @@ describe('Offline M3.1–M3.3 real headless Chrome CDP resilience suite', { skip
     const res = await t.evalJs<Record<string, unknown>>(`(async () => {
       const { wb, wbSettings, reactive, idbMod, dispatchMod, doorsMod, models, modelsPill, modelsDrawer, s2t, swarmCh, swarmAgentCrud, swarmAgentDetail, swarmAgentLife, widgetsMod, clientMod } = window.__m3;
       const wait = (ms = 35) => new Promise((r) => setTimeout(r, ms));
+      const waitFor = async (fn, label, ms = 5000) => {
+        const dl = Date.now() + ms;
+        while (Date.now() < dl) {
+          const v = fn();
+          if (v) return v;
+          await wait(15);
+        }
+        throw new Error('timed out waiting for ' + label);
+      };
       const app = document.getElementById('app');
       app.replaceChildren();
       const ac = new AbortController();
@@ -1121,7 +1130,10 @@ describe('Offline M3.1–M3.3 real headless Chrome CDP resilience suite', { skip
       const s2tHandle = s2t.mountSpeech2Text(handle);
       const unregModels = models.registerWorkbenchPlugin(handle);
       handle.setOnline(false);
-      await wait(60);
+      await waitFor(
+        () => wbRoot.querySelector('[data-part="sections"] imp-state-card') && wbRoot.querySelector('[data-part="offline-shell"]'),
+        'lazy uncached settings offline card & Offline & Storage',
+      );
 
       // Commands reject with E_OFFLINE_ONE_WAY, zero network, zero enqueue.
       const cmdRefresh = await handle.dispatcher.dispatch('models.refresh');
@@ -1138,18 +1150,23 @@ describe('Offline M3.1–M3.3 real headless Chrome CDP resilience suite', { skip
       settingsReady = true;
       const getsBeforeLive = settingsGets;
       handle.setOnline(true);
-      await wait(80);
+      await waitFor(
+        () => handle.settingsSnapshot.peek() !== null && wbRoot.querySelector('[data-disc-key="cat:general"], [data-setting-path="models.default"]'),
+        'uncached settings re-hydrate on live',
+      );
       const getsAfterLive = settingsGets;
       const hydrated = handle.settingsSnapshot.peek() !== null;
       const micOnTitle = s2tHandle?.micButton.title ?? '';
 
       // Flip offline again -> server field & restart disabled with "Unavailable offline"; ui.theme stays editable.
       handle.setOnline(false);
-      await wait(40);
       for (const k of ['cat:general', 'sec:general']) {
         wbRoot.querySelector('[data-disc-key="' + k + '"][aria-expanded="false"]')?.click();
       }
-      const modelCtl = wbRoot.querySelector('[data-setting-path="models.default"] .imp-wb-setting-ctl');
+      const modelCtl = await waitFor(() => {
+        const el = wbRoot.querySelector('[data-setting-path="models.default"] .imp-wb-setting-ctl');
+        return el?.dataset.offlineDisabled === 'true' ? el : null;
+      }, 'server setting locked offline');
       const themeCtl = wbRoot.querySelector('[data-setting-path="ui.theme"] .imp-wb-setting-ctl');
       const restartBtn = wbRoot.querySelector('[data-action="restart-server"]');
       const serverLocked = { off: modelCtl?.dataset.offlineDisabled, title: modelCtl?.title };

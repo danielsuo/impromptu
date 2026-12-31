@@ -733,6 +733,11 @@ describe('M2a live headless Chrome CDP suite', () => {
 
       const purgeCheck = await cdp!.eval<{ purgeMs: number; remainingDbs: string[]; unrelated: string | null; impKey: string | null }>(tabA.sessionId, `(async () => {
         const IDB = await import('/core/idb.js');
+        // Wait for Tab B's localStorage writes to reach Tab A's renderer before purging.
+        for (let i = 0; i < 200; i++) {
+          if (localStorage.getItem('imp-ui-v1:test') === 'wipe' && localStorage.getItem('unrelated') === 'keep') break;
+          await new Promise((r) => setTimeout(r, 10));
+        }
         sessionStorage.setItem('tok', 'secret');
         const t0 = performance.now();
         await IDB.purgeAll();

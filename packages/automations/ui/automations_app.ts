@@ -104,6 +104,20 @@ type DrawerState =
 
 const SSE_DEBOUNCE_MS = 25;
 
+function parseRouteParams(obj: Record<string, unknown> | null | undefined): {
+  readonly view: string | null;
+  readonly status: AutomationStatusFilter;
+  readonly query: string;
+  readonly automation: string;
+} {
+  const view = obj && typeof obj['view'] === 'string' ? obj['view'] : null;
+  const st = obj && typeof obj['status'] === 'string' ? obj['status'] : 'all';
+  const status: AutomationStatusFilter = st === 'enabled' || st === 'paused' ? st : 'all';
+  const query = obj && typeof obj['q'] === 'string' ? obj['q'] : '';
+  const automation = obj && typeof obj['automation'] === 'string' ? obj['automation'].trim() : '';
+  return { view, status, query, automation };
+}
+
 function readInitialParams(ctx: WidgetContext): {
   readonly status: AutomationStatusFilter;
   readonly query: string;
@@ -114,11 +128,7 @@ function readInitialParams(ctx: WidgetContext): {
     raw && typeof raw === 'object' && 'peek' in raw && typeof (raw as { peek?: unknown }).peek === 'function'
       ? ((raw as { peek: () => unknown }).peek() as Record<string, unknown> | null)
       : (raw as Record<string, unknown> | null);
-  const st = obj && typeof obj['status'] === 'string' ? obj['status'] : 'all';
-  const status: AutomationStatusFilter = st === 'enabled' || st === 'paused' ? st : 'all';
-  const query = obj && typeof obj['q'] === 'string' ? obj['q'] : '';
-  const automation = obj && typeof obj['automation'] === 'string' ? obj['automation'].trim() : '';
-  return { status, query, automation };
+  return parseRouteParams(obj);
 }
 
 function errorMessage(err: unknown, fallback: string): string {
@@ -193,7 +203,19 @@ export function mountAutomationsView(
   let refreshQueued = false;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let unsubSse: (() => void) | null = null;
+  let unsubParams: (() => void) | null = null;
   let disposed = false;
+
+  const navigate = (next: Record<string, unknown>, replace = false): void => {
+    if (host.navigate) {
+      host.navigate(next, { replace });
+    } else if (typeof (ctx as { readonly dispatch?: unknown }).dispatch === 'function') {
+      void ctx.dispatch('workbench.navigate', replace ? { ...next, replace: true } : next);
+    }
+  };
+  const syncFilterUrl = (): void => {
+    navigate({ view: 'automations', q: searchQuery || null, status: statusFilter }, true);
+  };
 
   // ── Static DOM shell ──────────────────────────────────────────────────────
   const shell = mkEl(doc, 'div', 'auto-root');
@@ -241,6 +263,7 @@ export function mountAutomationsView(
   const onFilterValue = (next: string): void => {
     if (next === searchQuery) return;
     searchQuery = next;
+    syncFilterUrl();
     renderList();
   };
   filterBox.addEventListener('imp-input', (ev) => {
@@ -248,6 +271,7 @@ export function mountAutomationsView(
     onFilterValue(typeof v === 'string' ? v : filterBox.value);
   }, { signal: ac.signal });
   filterBox.addEventListener('imp-clear', () => onFilterValue(''), { signal: ac.signal });
+  filterBox.addEventListener('imp-close', (ev) => ev.preventDefault(), { signal: ac.signal });
   toolbar.append(chipsWrap, filterBox);
 
   const bannerWrap = mkEl(doc, 'div', 'auto-banners');
@@ -322,6 +346,7 @@ export function mountAutomationsView(
       chip.addEventListener('imp-change', () => {
         if (statusFilter !== id) {
           statusFilter = id;
+          syncFilterUrl();
           renderHeaderAndChips();
           renderList();
         } else {
@@ -558,6 +583,7 @@ export function mountAutomationsView(
                 statusFilter = 'all';
                 searchQuery = '';
                 filterBox.value = '';
+                syncFilterUrl();
                 renderHeaderAndChips();
                 renderList();
               },
@@ -1056,6 +1082,8 @@ export function mountAutomationsView(
     runsAc = null;
     unsubSse?.();
     unsubSse = null;
+    unsubParams?.();
+    unsubParams = null;
     toasts.clear();
     if (drawer.open) {
       syncingDrawer = true;
@@ -1067,6 +1095,22 @@ export function mountAutomationsView(
   }
 
   // ── Initial mount & live SSE subscription ─────────────────────────────────
+  const rawParams = (ctx as unknown as { readonly params?: { readonly subscribe?: (fn: (p: Record<string, unknown>) => void) => () => void } }).params;
+  if (rawParams && typeof rawParams.subscribe === 'function') {
+    unsubParams = rawParams.subscribe((next) => {
+      if (disposed || ac.signal.aborted) return;
+      const parsed = parseRouteParams(next);
+      if (parsed.view !== null && parsed.view !== 'automations') return;
+      const statusChanged = parsed.status !== statusFilter;
+      const queryChanged = parsed.query !== searchQuery;
+      if (!statusChanged && !queryChanged) return;
+      statusFilter = parsed.status;
+      searchQuery = parsed.query;
+      if (queryChanged && filterBox.value !== searchQuery) filterBox.value = searchQuery;
+      if (statusChanged) renderHeaderAndChips();
+      renderList();
+    });
+  }
   renderHeaderAndChips();
   renderList();
   void refresh().then(() => {

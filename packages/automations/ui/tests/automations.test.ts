@@ -662,12 +662,25 @@ describe('packages/automations/ui — automations_api & SSE', () => {
       }],
     });
     const toasts: string[] = [];
+    const navCalls: Array<{ readonly params: Record<string, unknown>; readonly replace?: boolean }> = [];
+    let paramsState: Record<string, unknown> = { view: 'automations', status: 'all', q: '' };
+    const paramSubs = new Set<(p: Record<string, unknown>) => void>();
     const handle = appMod.mountAutomationsView(
       root as unknown as HTMLElement,
-      { signal: ac.signal } as never,
+      {
+        signal: ac.signal,
+        params: {
+          peek: () => paramsState,
+          subscribe: (fn: (p: Record<string, unknown>) => void) => {
+            paramSubs.add(fn);
+            return () => { paramSubs.delete(fn); };
+          },
+        },
+      } as never,
       {
         now: () => NOW,
         notify: (o) => { toasts.push(String(o.title ?? o.message ?? '')); },
+        navigate: (params, opts) => { navCalls.push({ params, ...(opts?.replace !== undefined ? { replace: opts.replace } : {}) }); },
         confirm: async () => true,
         subscribeStoreDelta: () => () => {},
         fetch: async (url, init) => {
@@ -718,6 +731,20 @@ describe('packages/automations/ui — automations_api & SSE', () => {
       });
       assert.equal(bodyEl.findAll((n) => n.dataset['part'] === 'source-config')[0]!.dataset['sourceKind'], sk);
     }
+    // Route param q syncs into <imp-filter-box> and imp-clear clears q via replace navigation.
+    const fb = root.findAll((n) => n.tagName === 'IMP-FILTER-BOX')[0]!;
+    paramsState = { view: 'automations', status: 'all', q: 'zzz-roundtrip' };
+    for (const fn of paramSubs) fn(paramsState);
+    assert.equal(fb.value, 'zzz-roundtrip');
+    assert.equal(root.findAll((n) => n.dataset['part'] === 'automation-row').length, 0);
+    // Params for an inactive view are ignored.
+    for (const fn of paramSubs) fn({ view: 'tasks', q: 'other' });
+    assert.equal(fb.value, 'zzz-roundtrip');
+    fb.emit('imp-clear');
+    assert.deepEqual(navCalls.at(-1), { params: { view: 'automations', q: null, status: 'all' }, replace: true });
+    assert.equal(root.findAll((n) => n.dataset['part'] === 'automation-row').length, 1);
+
     handle.dispose();
+    assert.equal(paramSubs.size, 0);
   });
 });

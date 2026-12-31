@@ -3325,6 +3325,7 @@ describe('workbench Direct-Store adapter (Option B)', () => {
     }
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(((liveCs.peek()?.['extras'] as Record<string, unknown>)?.['quota_top'] as Record<string, unknown>)?.['pct'], 10.5);
+    assert.equal(quotaTopReadCount, 0, 'cold hello reuses fetchBootstrapDirect quota_top seed without extra read');
 
     // Emit `quota.updated` BEFORE the new node lands; flip delayedNodeReady right after the first read.
     for (const fn of sseHandlers.get('store_event') ?? []) {
@@ -3359,6 +3360,124 @@ describe('workbench Direct-Store adapter (Option B)', () => {
     assert.equal(quotaTopReadCount, readsBeforePut);
     assert.equal(((liveCs.peek()?.['extras'] as Record<string, unknown>)?.['quota_top'] as Record<string, unknown>)?.['pct'], 77.4);
     assert.equal(((liveCs.peek()?.['extras'] as Record<string, unknown>)?.['quota_top'] as Record<string, unknown>)?.['health'], 'warn');
+
+    ac.abort();
+    tr.close();
+  });
+
+  it('skips standalone quota_top read on warm hello, seeds from fetchSettingsValuesDirect, and clears seed on pauseAuth', async () => {
+    const { signal } = await import('@imp/core/reactive');
+    const { fetchSettingsValuesDirect } = await import('../direct_store.ts');
+
+    const nowMs = 1_750_000_000_000;
+    const binding = {
+      config: { stores: [{ id: 'main', url: 'http://127.0.0.1:19993' }], activeStoreId: 'main' },
+      activeStoreId: 'main',
+      basePath: '',
+    };
+    let standaloneReads = 0;
+    let snapSeq = 200;
+    let snapPct = 42.5;
+    const snapReadsSeen: unknown[][] = [];
+    const sseHandlers = new Map<string, Array<(ev: MessageEvent<string>) => void>>();
+    const dsClient = createImpClient({
+      fetch: async (input, init) => {
+        const u = String(input);
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+        const read = body?.read ?? body;
+        if (u.endsWith('/api/v1/read') && read?.Snapshot) {
+          snapReadsSeen.push(read.Snapshot.reads);
+          return jsonRes({
+            head_seq: snapSeq,
+            result: {
+              Snapshot: {
+                seq: snapSeq,
+                results: [
+                  { Node: null },
+                  { Nodes: [] },
+                  { Nodes: [] },
+                  {
+                    Nodes: [{
+                      id: 'state:agent:discover:models.quota_top',
+                      tags: ['state', 'quota_top'],
+                      version: 1,
+                      updated_at: nowMs,
+                      deleted: false,
+                      body: { kind: 'quota_top', updated_at_ms: nowMs, quota_top: { pct: snapPct, window: '5m', health: 'ok', ts_ms: nowMs, stale_after_ms: 900_000 } },
+                    }],
+                  },
+                ],
+              },
+            },
+          });
+        }
+        if (u.endsWith('/api/v1/read') && read?.Nodes?.tags?.includes('quota_top')) {
+          standaloneReads += 1;
+          return jsonRes({ head_seq: 210, result: { Nodes: [] } });
+        }
+        return jsonRes({ error: 'unexpected' }, 404);
+      },
+      createEventSource: () => ({
+        onopen: null,
+        onerror: null,
+        addEventListener(type, fn) {
+          const arr = sseHandlers.get(type) ?? [];
+          arr.push(fn as (ev: MessageEvent<string>) => void);
+          sseHandlers.set(type, arr);
+        },
+        close() {},
+      }),
+    });
+
+    const liveCs = signal<Readonly<Record<string, unknown>> | null>(null);
+    const syncSig = signal({ storeId: 'main', phase: 'live', authRequired: false });
+    const ac = new AbortController();
+    const tr = createDirectStoreSyncTransport({
+      client: dsClient,
+      binding,
+      signal: ac.signal,
+      now: () => nowMs,
+      chromeSummary: liveCs,
+      sync: syncSig,
+    });
+    tr.connect({ storeId: 'main', sinceSeq: 200 }, () => {}, ac.signal);
+    for (const fn of sseHandlers.get('hello') ?? []) {
+      fn({ data: JSON.stringify({ head_seq: 200, store_uid: 'uid-w', schema_version: 1, events_floor_seq: 1 }) } as MessageEvent<string>);
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(standaloneReads, 0, 'warm hello must not issue a standalone quota_top read');
+
+    await fetchSettingsValuesDirect(dsClient, binding);
+    assert.equal(standaloneReads, 0);
+    assert.ok((snapReadsSeen[0] as Array<{ Nodes?: { tags?: string[]; limit?: number } }>).some(
+      (r) => r.Nodes?.tags?.includes('quota_top') && r.Nodes.limit === 4,
+    ));
+    assert.equal(((liveCs.peek()?.['extras'] as Record<string, unknown>)?.['quota_top'] as Record<string, unknown>)?.['pct'], 42.5);
+
+    // Newer node.deleted (seq 205) must not be clobbered by a stale snapshot seed (seq 202).
+    for (const fn of sseHandlers.get('store_event') ?? []) {
+      fn({
+        data: JSON.stringify({ seq: 205, kind: 'node.deleted', target: 'node:state:agent:discover:models.quota_top', payload: { id: 'state:agent:discover:models.quota_top' } }),
+      } as MessageEvent<string>);
+    }
+    assert.equal((liveCs.peek()?.['extras'] as Record<string, unknown> | undefined)?.['quota_top'], undefined);
+    snapSeq = 202;
+    snapPct = 99;
+    await fetchSettingsValuesDirect(dsClient, binding);
+    assert.equal((liveCs.peek()?.['extras'] as Record<string, unknown> | undefined)?.['quota_top'], undefined);
+
+    // pauseAuth clears the shared binding seed so a subsequent cold connect cannot reuse it.
+    tr.pauseAuth();
+    sseHandlers.clear();
+    liveCs.value = null;
+    tr.resumeAuth();
+    tr.connect({ storeId: 'main', sinceSeq: 0 }, () => {}, ac.signal);
+    for (const fn of sseHandlers.get('hello') ?? []) {
+      fn({ data: JSON.stringify({ head_seq: 202, store_uid: 'uid-w', schema_version: 1, events_floor_seq: 1 }) } as MessageEvent<string>);
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(standaloneReads, 1, 'cold hello after pauseAuth refreshes instead of reusing stale seed');
+    assert.equal((liveCs.peek()?.['extras'] as Record<string, unknown> | undefined)?.['quota_top'], undefined);
 
     ac.abort();
     tr.close();
