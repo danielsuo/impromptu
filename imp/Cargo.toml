@@ -121,6 +121,11 @@ path = "tests/cli_pair_test.rs"
 required-features = ["default"]
 
 [[test]]
+name = "automation_e2e_test"
+path = "tests/automation_e2e_test.rs"
+required-features = ["default"]
+
+[[test]]
 name = "cos_sweep_test"
 path = "tests/cos_sweep_test.rs"
 required-features = ["default"]

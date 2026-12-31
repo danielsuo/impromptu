@@ -75,6 +75,11 @@ pub use builtins::{
 };
 #[cfg(feature = "pkg-cos")]
 pub use builtins::{bind_cos_protocol_if_enabled, BoundCosProtocol};
+#[cfg(feature = "pkg-cron")]
+pub use builtins::{
+    bind_automation_host_context, build_builtin_cron_runtime, is_cron_enabled_for_config,
+    resolve_automation_tool_ceiling, AutomationHostContextGuard,
+};
 #[cfg(feature = "pkg-store")]
 pub use builtins::{
     builtin_strict_graph_schema_registry, configure_builtin_store_schemas,
@@ -91,6 +96,8 @@ pub use cli::{
     OutputFormat, PkgCommand, RunOpts, ServeSubcommand, ServeUiArgs, StatusArgs, UiCommand,
     VersionArgs,
 };
+#[cfg(feature = "pkg-cron")]
+pub use cli::{AutomationArgs, AutomationCommand};
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
 pub use cli::{DownArgs, ServeStateArgs, StateArgs, StateSubcommand, UpArgs, UpTarget, UpgradeArgs};
 #[cfg(feature = "pkg-turn")]
@@ -906,6 +913,8 @@ impl Agent {
         if let Some(ref sh) = spawn_handle {
             sh.sync_context(&ctx);
         }
+        #[cfg(feature = "pkg-cron")]
+        let automation_ctx_guard = builtins::bind_automation_host_context(&ctx);
         let run_hb = wiring::start_run_heartbeat(&cmd, &mut ctx, &w);
         let opts = EngineRunOpts {
             bin_name: bin,
@@ -924,6 +933,8 @@ impl Agent {
         if let Some(hb) = run_hb {
             hb.shutdown().await;
         }
+        #[cfg(feature = "pkg-cron")]
+        drop(automation_ctx_guard);
         if let Some(sh) = spawn_handle {
             sh.clear_base_context();
         }
@@ -1024,6 +1035,24 @@ pub async fn execute_engine_command(
         EngineCommand::Pkg { command } => {
             return cli::pkg::run_pkg_command(&command, opts.cfg_path, opts.output_format, &[])
                 .await;
+        }
+        #[cfg(feature = "pkg-cron")]
+        EngineCommand::Automation(args) => {
+            let engine = EngineOpts {
+                config: opts.cfg_path.map(Path::to_path_buf),
+                output_format: opts.output_format,
+                ..EngineOpts::default()
+            };
+            return builtins::run_automation_cli_command(&args, &engine).await;
+        }
+        #[cfg(not(feature = "pkg-cron"))]
+        EngineCommand::Automation(_) => {
+            return Err(cli::emit_missing_provider(
+                "automation",
+                "contract:cron@1",
+                "pkg-cron",
+                opts.output_format,
+            ));
         }
         EngineCommand::Status(args) => {
             return cli::lifecycle::run_unified_status_command(

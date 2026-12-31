@@ -15,7 +15,7 @@ config-loaded `packages/*` (`plugin.toml` and v2 `package.toml`) +
     `AgentCliWith`, `EngineCommand`, `GlobalOpts`, `RunOpts`, `EngineOpts`,
     `PkgCommand`, `InspectArgs`, `OutputFormat`, `is_headless`) exposing four
     visible global flags (`--config`, `--json`, `--agent`, `-v`/`--verbose`)
-    and 12 top-level commands in three `imp --help` groups:
+    and 13 top-level commands in three `imp --help` groups:
     -   **Lifecycle:** `imp up` (clean `(re)start` of the supervised `state`,
         `ui`, and live `lead` agent triad; auto-configures on first run;
         `--detach`, `--service`, `--tailscale`, `--no-tailscale`, `--pair`,
@@ -41,9 +41,12 @@ config-loaded `packages/*` (`plugin.toml` and v2 `package.toml`) +
         default; `--no-qr`, `--native-qr`, `--list`, `--revoke`, `--revoke-all`,
         `--read-only`, `--ttl`, `--label`, `--url`, `--open`), `imp secret
         {set,list,delete}` (OS keychain or `0600` AEAD vault; hidden prompt or
-        `--stdin`, scoped via `--pkg` or `--global`), and `imp pkg
+        `--stdin`, scoped via `--pkg` or `--global`), `imp pkg
         {install,uninstall,list,enable,disable,init,setup,check,codegen,pack,
-        test,schema,sync-manifest,compat}`.
+        test,schema,sync-manifest,compat}`, and `imp automation
+        {create,list,get,update,pause,resume,delete,run-now,runs}` (manage and
+        run Store-backed automations via the `cron` package; `run` aliases
+        `run-now`).
     -   **Hidden diagnostic & compatibility commands:** `imp run` (alias
         `spawn`, single-turn or `--keep-alive` loop), `imp inspect`
         (`plugins`, `hooks`, `tools`, `methods`, `config`, `stack`, `graph`,

@@ -85,6 +85,7 @@ use std::path::PathBuf;
     feature = "pkg-swarm",
     feature = "pkg-agents",
     feature = "pkg-turn",
+    feature = "pkg-cron",
 )))]
 #[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct DisabledCommandArgs {
@@ -101,6 +102,7 @@ pub struct DisabledCommandArgs {
     feature = "pkg-agents",
     feature = "pkg-turn",
     feature = "pkg-models",
+    feature = "pkg-cron",
 )))]
 pub(crate) fn missing_provider_error(command: &str, contract: &str, features: &str) -> String {
     format!(
@@ -117,6 +119,7 @@ pub(crate) fn missing_provider_error(command: &str, contract: &str, features: &s
     feature = "pkg-agents",
     feature = "pkg-turn",
     feature = "pkg-models",
+    feature = "pkg-cron",
 )))]
 pub(crate) fn emit_missing_provider(
     command: &str,
@@ -584,6 +587,172 @@ impl std::fmt::Debug for EngineOpts {
     }
 }
 
+/// CLI arguments for `imp automation` (`EngineCommand::Automation`).
+#[cfg(feature = "pkg-cron")]
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct AutomationArgs {
+    /// Connect to a running State daemon Unix socket (or IMP_STORE_SOCKET).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub socket: Option<PathBuf>,
+    /// Tenant ID (default: default).
+    #[arg(long, global = true, value_name = "ID")]
+    pub tenant: Option<String>,
+    /// Caller principal (defaults to IMP_PRINCIPAL or cron).
+    #[arg(long, global = true, value_name = "ID")]
+    pub principal: Option<String>,
+    #[command(subcommand)]
+    pub command: AutomationCommand,
+}
+
+/// Subcommands for `imp automation`, forwarded to the `cron` package CLI.
+#[cfg(feature = "pkg-cron")]
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum AutomationCommand {
+    /// Create an automation rule from a JSON file.
+    Create {
+        #[arg(long, value_name = "FILE", help = "Path to automation rule JSON")]
+        file: PathBuf,
+    },
+    /// List persisted automation rules.
+    List {
+        #[arg(long, value_name = "STATUS", help = "Filter: enabled, paused, or all")]
+        status: Option<String>,
+        #[arg(long, value_name = "KIND", help = "Filter by source kind")]
+        source: Option<String>,
+        #[arg(long, value_name = "QUERY", help = "Substring filter on ID or title")]
+        query: Option<String>,
+        #[arg(long, value_name = "N", help = "Maximum rules to return")]
+        limit: Option<usize>,
+        #[arg(long, value_name = "CURSOR", help = "Pagination cursor")]
+        cursor: Option<String>,
+    },
+    /// Fetch one automation rule and optional recent runs.
+    Get {
+        #[arg(value_name = "ID")]
+        id: String,
+        #[arg(long, value_name = "N", help = "Include up to N recent runs")]
+        runs: Option<usize>,
+    },
+    /// Update an automation rule from a JSON patch file.
+    Update {
+        #[arg(value_name = "ID")]
+        id: String,
+        #[arg(long, value_name = "FILE", help = "Path to automation patch JSON")]
+        file: PathBuf,
+        #[arg(long, value_name = "V", help = "Expected CAS node version")]
+        expected_version: Option<u64>,
+    },
+    /// Pause an automation rule (idempotent).
+    Pause {
+        #[arg(value_name = "ID")]
+        id: String,
+        #[arg(long, value_name = "V", help = "Expected CAS node version")]
+        expected_version: Option<u64>,
+    },
+    /// Resume a paused automation rule.
+    Resume {
+        #[arg(value_name = "ID")]
+        id: String,
+        #[arg(long, value_name = "V", help = "Expected CAS node version")]
+        expected_version: Option<u64>,
+    },
+    /// Soft-delete an automation rule while retaining run history.
+    Delete {
+        #[arg(value_name = "ID")]
+        id: String,
+        #[arg(long, value_name = "V", help = "Expected CAS node version")]
+        expected_version: Option<u64>,
+        #[arg(short = 'y', long, help = "Confirm deletion")]
+        yes: bool,
+    },
+    /// Evaluate and run an automation rule once immediately.
+    #[command(name = "run-now", alias = "run")]
+    RunNow {
+        #[arg(value_name = "ID")]
+        id: String,
+        #[arg(long, value_name = "JSON", help = "Trigger event payload JSON")]
+        event: Option<String>,
+        #[arg(long, help = "Skip the `when` predicate and run `do` directly")]
+        skip_when: bool,
+    },
+    /// List recorded runs for an automation rule.
+    Runs {
+        #[arg(value_name = "ID")]
+        id: String,
+        #[arg(long, value_name = "N", help = "Maximum runs to return")]
+        limit: Option<usize>,
+    },
+}
+
+#[cfg(feature = "pkg-cron")]
+impl AutomationArgs {
+    /// Serializes parsed `imp automation` arguments for the `cron` package CLI.
+    pub(crate) fn to_forwarded_argv(&self, as_json: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        let push_opt = |v: &mut Vec<String>, flag: &str, val: Option<String>| {
+            if let Some(s) = val {
+                v.push(flag.to_string());
+                v.push(s);
+            }
+        };
+        push_opt(&mut out, "--tenant", self.tenant.clone());
+        push_opt(&mut out, "--principal", self.principal.clone());
+        if as_json {
+            out.push("--json".to_string());
+        }
+        match &self.command {
+            AutomationCommand::Create { file } => {
+                out.push("create".to_string());
+                push_opt(&mut out, "--file", Some(file.to_string_lossy().into_owned()));
+            }
+            AutomationCommand::List { status, source, query, limit, cursor } => {
+                out.push("list".to_string());
+                push_opt(&mut out, "--status", status.clone());
+                push_opt(&mut out, "--source", source.clone());
+                push_opt(&mut out, "--query", query.clone());
+                push_opt(&mut out, "--limit", limit.map(|n| n.to_string()));
+                push_opt(&mut out, "--cursor", cursor.clone());
+            }
+            AutomationCommand::Get { id, runs } => {
+                out.extend(["get".to_string(), id.clone()]);
+                push_opt(&mut out, "--runs", runs.map(|n| n.to_string()));
+            }
+            AutomationCommand::Update { id, file, expected_version } => {
+                out.extend(["update".to_string(), id.clone()]);
+                push_opt(&mut out, "--file", Some(file.to_string_lossy().into_owned()));
+                push_opt(&mut out, "--expected-version", expected_version.map(|v| v.to_string()));
+            }
+            AutomationCommand::Pause { id, expected_version } => {
+                out.extend(["pause".to_string(), id.clone()]);
+                push_opt(&mut out, "--expected-version", expected_version.map(|v| v.to_string()));
+            }
+            AutomationCommand::Resume { id, expected_version } => {
+                out.extend(["resume".to_string(), id.clone()]);
+                push_opt(&mut out, "--expected-version", expected_version.map(|v| v.to_string()));
+            }
+            AutomationCommand::Delete { id, expected_version, yes } => {
+                out.extend(["delete".to_string(), id.clone()]);
+                push_opt(&mut out, "--expected-version", expected_version.map(|v| v.to_string()));
+                if *yes {
+                    out.push("--yes".to_string());
+                }
+            }
+            AutomationCommand::RunNow { id, event, skip_when } => {
+                out.extend(["run-now".to_string(), id.clone()]);
+                push_opt(&mut out, "--event", event.clone());
+                if *skip_when {
+                    out.push("--skip-when".to_string());
+                }
+            }
+            AutomationCommand::Runs { id, limit } => {
+                out.extend(["runs".to_string(), id.clone()]);
+                push_opt(&mut out, "--limit", limit.map(|n| n.to_string()));
+            }
+        }
+        out
+    }
+}
+
 #[derive(Subcommand, Clone, PartialEq, Eq)]
 pub enum EngineCommand {
     /// Run a single agent turn or keep-alive event loop.
@@ -663,6 +832,14 @@ pub enum EngineCommand {
         #[command(subcommand)]
         command: PkgCommand,
     },
+    /// Create, run, and manage automations.
+    #[cfg(feature = "pkg-cron")]
+    #[command(display_order = 33)]
+    Automation(AutomationArgs),
+    /// Create, run, and manage automations (needs cron).
+    #[cfg(not(feature = "pkg-cron"))]
+    #[command(display_order = 33)]
+    Automation(DisabledCommandArgs),
     /// Show running processes, URLs, version, and health.
     #[command(display_order = 12)]
     Status(StatusArgs),
@@ -727,6 +904,7 @@ impl std::fmt::Debug for EngineCommand {
             Self::Up(args) => f.debug_tuple("Up").field(args).finish(),
             Self::Down(args) => f.debug_tuple("Down").field(args).finish(),
             Self::Pkg { command } => f.debug_struct("Pkg").field("command", command).finish(),
+            Self::Automation(args) => f.debug_tuple("Automation").field(args).finish(),
             Self::Status(args) => f.debug_tuple("Status").field(args).finish(),
             Self::Inspect(args) => f.debug_tuple("Inspect").field(args).finish(),
             Self::Pair(args) => f.debug_tuple("Pair").field(args).finish(),
@@ -817,7 +995,7 @@ const SUBCOMMAND_HELP_TEMPLATE: &str =
 const ROOT_AFTER_HELP: &str = "Run `imp <command> --help` for details.";
 
 const STORE_VISIBLE_SUBCOMMANDS: &[&str] = &[
-    "up", "status", "pair", "run", "state", "inspect", "agent", "mcp",
+    "up", "status", "pair", "run", "state", "inspect", "agent", "mcp", "automation",
 ];
 
 const SCOPE_RUNTIME_ARG_IDS: &[&str] = &["principal", "scope_id", "scope_token_env"];
@@ -1232,6 +1410,7 @@ pub fn is_headless(cmd: &EngineCommand, fmt: OutputFormat) -> bool {
             | EngineCommand::Up(_)
             | EngineCommand::Down(_)
             | EngineCommand::Pkg { .. }
+            | EngineCommand::Automation(_)
             | EngineCommand::Status(_)
             | EngineCommand::Pair(_)
             | EngineCommand::Secret { .. }
@@ -1304,6 +1483,17 @@ pub async fn dispatch_cli_command(
                 .await,
             )
         }
+        #[cfg(feature = "pkg-cron")]
+        EngineCommand::Automation(args) => {
+            Some(crate::builtins::run_automation_cli_command(args, &cli.opts).await)
+        }
+        #[cfg(not(feature = "pkg-cron"))]
+        EngineCommand::Automation(_) => Some(Err(emit_missing_provider(
+            "automation",
+            "contract:cron@1",
+            "pkg-cron",
+            cli.opts.output_format,
+        ))),
         EngineCommand::Status(args) => Some(
             lifecycle::run_unified_status_command(
                 args,

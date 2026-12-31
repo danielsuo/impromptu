@@ -80,6 +80,7 @@ pub const DEFAULT_DEFERRED_TOOL_PATTERNS: &[&str] = &[
     "fs_list_watches",
     "shell_dry_run",
     "cron_trigger_*",
+    "automation.*",
     "mcp_*",
     "workspace_*",
     "feedback_*",

@@ -1150,7 +1150,9 @@ impl CronRuntime {
         self.attach_store_inner(store, true, meta)
     }
 
-    pub(crate) fn attach_store_without_seed(
+    /// Attaches a primary Store backend without seeding legacy `[[cron.jobs]]` entries from config
+    /// (used by read/CLI entrypoints and host command-registry wiring).
+    pub fn attach_store_without_seed(
         &self,
         store: Arc<dyn StoreBackend>,
     ) -> Result<(), String> {

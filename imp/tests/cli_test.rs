@@ -2124,8 +2124,8 @@ fn cli_help_is_commands_first_concise_and_preserves_runtime_flags() {
         );
         let line_count = text.lines().count();
         assert!(
-            line_count <= 30,
-            "imp --help at COLUMNS={cols} should fit in <= 30 lines, got {line_count}:\n{text}"
+            line_count <= 31,
+            "imp --help at COLUMNS={cols} should fit in <= 31 lines, got {line_count}:\n{text}"
         );
         if cols == "80" {
             for (idx, line) in text.lines().enumerate() {
@@ -2157,13 +2157,27 @@ fn cli_help_is_commands_first_concise_and_preserves_runtime_flags() {
             vec!["up", "down", "status", "upgrade", "version"]
         );
         assert_eq!(section_cmds(&text[svc_pos..cfg_pos]), vec!["state", "ui", "agent", "mcp"]);
-        assert_eq!(section_cmds(&text[cfg_pos..opt_pos]), vec!["pair", "secret", "pkg"]);
+        assert_eq!(
+            section_cmds(&text[cfg_pos..opt_pos]),
+            vec!["pair", "secret", "pkg", "automation"]
+        );
         let visible_cmds = section_cmds(&text[cmd_pos..opt_pos]);
         assert_eq!(
             visible_cmds,
             vec![
-                "up", "down", "status", "upgrade", "version", "state", "ui", "agent", "mcp",
-                "pair", "secret", "pkg",
+                "up",
+                "down",
+                "status",
+                "upgrade",
+                "version",
+                "state",
+                "ui",
+                "agent",
+                "mcp",
+                "pair",
+                "secret",
+                "pkg",
+                "automation",
             ],
             "unexpected visible commands in imp --help:\n{text}"
         );
@@ -2561,8 +2575,19 @@ fn cli_cl3_help_has_zero_store_flags_or_deleted_commands_and_redacts_debug() {
     assert_eq!(
         visible,
         [
-            "agent", "down", "mcp", "pair", "pkg", "secret", "state", "status", "ui", "up",
-            "upgrade", "version",
+            "agent",
+            "automation",
+            "down",
+            "mcp",
+            "pair",
+            "pkg",
+            "secret",
+            "state",
+            "status",
+            "ui",
+            "up",
+            "upgrade",
+            "version",
         ]
     );
     let mut hidden: Vec<&str> = root

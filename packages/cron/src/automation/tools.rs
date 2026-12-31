@@ -18,7 +18,8 @@ use crate::CronRuntime;
 use impromptu_core::plugin::PluginBuilder;
 use impromptu_core::rpc::{MethodSpec, RpcError};
 use impromptu_core::state::{
-    AgentCommandResult, Caller, CommandContext, CommandHandler, CommandHandlerRegistry,
+    resolve_command_backend, AgentCommandResult, Caller, CommandContext, CommandHandler,
+    CommandHandlerRegistry,
 };
 use impromptu_core::tool::{DoorClass, FuncToolExt};
 use impromptu_core::{Func, Input, Output, RefFut};
@@ -317,7 +318,7 @@ impl CommandHandler for AutomationRunNowCommandHandler {
             let res = self
                 .runtime
                 .run_automation_now_on_store(
-                    Arc::clone(&ctx.store),
+                    resolve_command_backend(&ctx.store),
                     caller,
                     req,
                     ctx.cancellation.child_token(),

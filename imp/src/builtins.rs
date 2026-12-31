@@ -12,7 +12,7 @@ use impromptu_core::plugin::{register_builtin_plugins, BuiltinEntry};
 #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models", feature = "pkg-net"))]
 use impromptu_turn::ContextToolExt;
 use std::path::{Path, PathBuf};
-#[cfg(feature = "pkg-store")]
+#[cfg(any(feature = "pkg-store", feature = "pkg-cron"))]
 use std::sync::Arc;
 use std::sync::Once;
 
@@ -191,13 +191,8 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
             Some(include_str!("../../packages/cron/plugin.toml")),
             |launch, r, w| async move {
                 let cfg = launch_cfg_path(&launch);
-                #[cfg(feature = "pkg-store")]
-                let rt = impromptu_cron::CronRuntime::from_config_path_with_host(
-                    cfg.as_deref(),
-                    Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
-                );
-                #[cfg(not(feature = "pkg-store"))]
-                let rt = impromptu_cron::CronRuntime::from_config_path(cfg.as_deref());
+                let role = launch.spec.host.role.as_deref();
+                let rt = build_builtin_cron_runtime(cfg.as_deref(), role, None)?;
                 impromptu_cron::run_plugin_io(r, w, rt).await
             },
         ),
@@ -685,12 +680,18 @@ const AGENTS_MANIFEST_ONLY_ASSETS: EmbeddedUiAssetList = &[
     ("plugin.toml", include_bytes!("../../agent/plugin.toml")),
 ];
 
+/// Manifest-only placeholder for `cron` (full UI pack lives in `impromptu_ui_assets`).
+#[cfg(feature = "pkg-cron")]
+const CRON_MANIFEST_ONLY_ASSETS: EmbeddedUiAssetList = &[
+    ("plugin.toml", include_bytes!("../../packages/cron/plugin.toml")),
+];
+
 /// Returns compile-time embedded UI asset entries `(plugin_name, &[(rel_path, bytes)])` for OSS
 /// built-in plugins that ship v2 `/plugin-assets/<plugin>/<sha16>/*` modules.
 ///
-/// All first-party OSS UI plugins (`agents`, `flywheel`, `models`, `speech2text`, `swarm`, `tasks`,
-/// `workbench`) live in the zero-dependency `impromptu_ui_assets` leaf crate and carry only
-/// `plugin.toml` here so `impromptu` stays free of compiled frontend assets while
+/// All first-party OSS UI plugins (`agents`, `cron`, `flywheel`, `models`, `speech2text`, `swarm`,
+/// `tasks`, `workbench`) live in the zero-dependency `impromptu_ui_assets` leaf crate and carry
+/// only `plugin.toml` here so `impromptu` stays free of compiled frontend assets while
 /// [`resolve_oss_static_plugin_packs`] still evaluates manifest policy; UI hosts hydrate the full
 /// compiled pack at the binary boundary via `impromptu_ui_assets::lookup_plugin_pack` or
 /// `impromptu_ui::EmbeddedPluginAssetPack::lookup_registered_assets`.
@@ -710,6 +711,8 @@ pub const fn oss_embedded_plugin_ui_assets() -> EmbeddedPluginUiAssetTable {
         (impromptu_swarm::PLUGIN_NAME, SWARM_MANIFEST_ONLY_ASSETS),
         #[cfg(feature = "pkg-agents")]
         (impromptu_agents::PLUGIN_NAME, AGENTS_MANIFEST_ONLY_ASSETS),
+        #[cfg(feature = "pkg-cron")]
+        ("cron", CRON_MANIFEST_ONLY_ASSETS),
     ];
     ASSETS
 }
@@ -1645,6 +1648,8 @@ pub fn register_builtin_graph_schemas(
     impromptu_slack::register_slack_graph_schemas(reg)?;
     #[cfg(feature = "pkg-agents")]
     impromptu_agents::register_agent_graph_schemas(reg)?;
+    #[cfg(feature = "pkg-cron")]
+    impromptu_cron::register_automation_graph_schemas(reg)?;
     for kind in [
         #[cfg(feature = "pkg-cron")]
         impromptu_cron::trigger::CRON_TRIGGER_KIND,
@@ -1725,7 +1730,10 @@ fn configure_sqlite_rpc_store_schemas(
     configure_builtin_store_schemas(store, cfg_path).map(|_| ())
 }
 
-#[cfg(all(feature = "pkg-store", split_store_sqlite))]
+#[cfg(any(
+    all(feature = "pkg-store", split_store_sqlite),
+    all(feature = "pkg-cron", feature = "pkg-codemode"),
+))]
 fn split_serde_map<T: serde::Serialize + ?Sized, U: serde::de::DeserializeOwned>(
     value: &T,
 ) -> Result<U, String> {
@@ -2213,6 +2221,8 @@ impl crate::agent_cli::AgentCommandRunner for RunnerHandle {
     ) {
         #[cfg(feature = "pkg-models")]
         let mut models_refresh_rt: Option<Arc<dyn impromptu_models::ModelsRefreshBackend>> = None;
+        #[cfg(feature = "pkg-cron")]
+        let mut cron_daemon_rt: Option<(Arc<impromptu_cron::CronRuntime>, bool)> = None;
         let (commands, services_rt, agents_rt): (
             Arc<dyn impromptu_agents::CommandHandlerRegistry>,
             Option<Arc<impromptu_services::PluginCommandRuntime>>,
@@ -2238,6 +2248,10 @@ impl crate::agent_cli::AgentCommandRunner for RunnerHandle {
                         #[cfg(feature = "pkg-models")]
                         {
                             models_refresh_rt = Some(bundle.models_refresh);
+                        }
+                        #[cfg(feature = "pkg-cron")]
+                        {
+                            cron_daemon_rt = Some((bundle.cron, bundle.cron_enabled));
                         }
                         (
                             Arc::new(bundle.registry),
@@ -2428,6 +2442,28 @@ impl crate::agent_cli::AgentCommandRunner for RunnerHandle {
                         shutdown: shutdown.clone(),
                     });
                     impromptu_core::lock_or_recover(&tasks).push(quota_handle);
+                }
+                #[cfg(feature = "pkg-cron")]
+                if let Some((cron_rt, true)) = cron_daemon_rt {
+                    let cron_store = primary.store().as_hooked_backend();
+                    let cron_stop = shutdown.clone();
+                    let cron_handle = tokio::spawn(async move {
+                        let rt_attach = Arc::clone(&cron_rt);
+                        let attached = tokio::task::spawn_blocking(move || {
+                            rt_attach.attach_store_without_seed(cron_store)
+                        })
+                        .await
+                        .map_err(|e| format!("cron store attach panicked: {e}"))
+                        .and_then(|r| r);
+                        if let Err(err) = attached {
+                            eprintln!("[imp agent] failed to attach automation store: {err}");
+                            return;
+                        }
+                        if !cron_stop.is_cancelled() {
+                            cron_rt.run_automation_daemon(cron_stop).await;
+                        }
+                    });
+                    impromptu_core::lock_or_recover(&tasks).push(cron_handle);
                 }
             }
         }
@@ -2651,8 +2687,8 @@ pub(crate) fn resolve_default_diff_workspace_roots(cfg_path: Option<&Path>) -> V
 
 /// Builds the full builtin [`impromptu_agents::DefaultCommandHandlerRegistry`] wiring all
 /// `W3b` (`agent.ping`, `session.*`, `models.*`), `W3c` (`flywheel.*`), `W3d` (`computer.*`,
-/// `diff.*`), `W3e` (`tasks.*`, `plugin.*`, `skills.*`), and `W3f` (`attachments.*`,
-/// `inspect.*`, `upgrade.*`) `agent_command` handlers.
+/// `diff.*`), `W3e` (`tasks.*`, `plugin.*`, `skills.*`), `W3f` (`attachments.*`, `inspect.*`,
+/// `upgrade.*`), and `automation.run_now` `agent_command` handlers.
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
 pub fn build_default_builtin_command_registry(
     store: Arc<impromptu_store::Store>,
@@ -2684,6 +2720,10 @@ struct BuiltinCommandBundle {
     standing: impromptu_agents::StandingSupervisor,
     #[cfg(feature = "pkg-models")]
     models_refresh: Arc<dyn impromptu_models::ModelsRefreshBackend>,
+    #[cfg(feature = "pkg-cron")]
+    cron: Arc<impromptu_cron::CronRuntime>,
+    #[cfg(feature = "pkg-cron")]
+    cron_enabled: bool,
 }
 
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
@@ -2705,6 +2745,18 @@ fn build_default_builtin_command_registry_with_services(
     // registered so `setup.*` and `plugin.*` commands discover them.
     register_oss_builtins();
     let mut reg = impromptu_agents::DefaultCommandHandlerRegistry::new();
+    #[cfg(feature = "pkg-cron")]
+    let (cron_rt, cron_enabled) = {
+        let enabled = is_cron_enabled_for_config(cfg_path.as_deref())?;
+        let rt = Arc::new(build_builtin_cron_runtime_for_store(
+            cfg_path.as_deref(),
+            None,
+            (*store).clone(),
+            caller.clone(),
+        )?);
+        impromptu_cron::register_automation_command_handlers(&mut reg, Arc::clone(&rt))?;
+        (rt, enabled)
+    };
     let coordinator =
         Arc::new(impromptu_agents::AgentCoordinator::new(Arc::clone(&store), caller)?);
     coordinator.set_waiting_handler(Arc::new(SwarmMcpWaitingHandler(store)));
@@ -2795,6 +2847,10 @@ fn build_default_builtin_command_registry_with_services(
         standing,
         #[cfg(feature = "pkg-models")]
         models_refresh,
+        #[cfg(feature = "pkg-cron")]
+        cron: cron_rt,
+        #[cfg(feature = "pkg-cron")]
+        cron_enabled,
     })
 }
 
@@ -2808,6 +2864,1112 @@ fn load_builtin_flywheel_runtime(
     };
     Ok(Arc::new(impromptu_flywheel::FlywheelCommandRuntime::new(flywheel_cfg)))
 }
+
+#[cfg(feature = "pkg-cron")]
+mod automation_host {
+    use super::resolve_config_path;
+    use impromptu_core::config::load_config_json;
+    use impromptu_core::plugin::{
+        inproc::registered_builtin_plugins, is_spec_enabled_in_config,
+        plugin_spec_from_manifest_toml, PluginPolicyConfig,
+    };
+    use impromptu_core::redact::redact_secrets;
+    use impromptu_core::tool::{ContextToolExt as _, DoorClass, FuncToolExt as _};
+    use impromptu_core::Context;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, OnceLock, RwLock};
+
+    const CRON_PLUGIN_TOML: &str = include_str!("../../packages/cron/plugin.toml");
+
+    type HostCtxSlot = RwLock<Option<(u64, Arc<Context>)>>;
+
+    fn host_ctx_slot() -> &'static HostCtxSlot {
+        static SLOT: OnceLock<HostCtxSlot> = OnceLock::new();
+        SLOT.get_or_init(|| RwLock::new(None))
+    }
+
+    /// RAII guard clearing the live automation host [`Context`] when the owning run exits.
+    pub struct AutomationHostContextGuard {
+        token: u64,
+    }
+
+    impl Drop for AutomationHostContextGuard {
+        fn drop(&mut self) {
+            let mut guard = host_ctx_slot().write().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_some_and(|(tok, _)| *tok == self.token) {
+                *guard = None;
+            }
+        }
+    }
+
+    /// Binds the active `Agent::run` [`Context`] snapshot for in-process `cron` automation
+    /// `Callable` dispatch (cleared automatically when the returned guard drops).
+    pub fn bind_automation_host_context(ctx: &Context) -> AutomationHostContextGuard {
+        static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+        let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        *host_ctx_slot().write().unwrap_or_else(|e| e.into_inner()) =
+            Some((token, Arc::new(ctx.clone())));
+        AutomationHostContextGuard { token }
+    }
+
+    #[cfg(feature = "pkg-codemode")]
+    fn current_host_context() -> Option<Arc<Context>> {
+        host_ctx_slot()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, ctx)| Arc::clone(ctx))
+    }
+
+    fn load_config_root(
+        cfg_existing: Option<&Path>,
+    ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, String> {
+        let Some(cp) = cfg_existing else {
+            return Ok(None);
+        };
+        let val = load_config_json(cp).map_err(|e| redact_secrets(&e))?;
+        let root = val.as_object().cloned().ok_or_else(|| {
+            format!("plugin config {} must contain a top-level table", cp.display())
+        })?;
+        Ok(Some(root))
+    }
+
+    /// Returns whether the `cron` builtin plugin is enabled in `cfg_path` (default `true`).
+    pub fn is_cron_enabled_for_config(cfg_path: Option<&Path>) -> Result<bool, String> {
+        let root = load_config_root(cfg_path.filter(|p| p.is_file()))?;
+        let policy = PluginPolicyConfig { grant_manifest: true, ..Default::default() };
+        let spec = plugin_spec_from_manifest_toml("cron", CRON_PLUGIN_TOML, PathBuf::new(), &policy)
+            .map_err(|e| redact_secrets(&e))?;
+        Ok(is_spec_enabled_in_config(&spec, root.as_ref(), None, None))
+    }
+
+    fn is_allowed_ceiling_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= impromptu_cron::automation::MAX_TOOL_NAME_LEN
+            && name != "*"
+            // Never expose OOP codemode entrypoints inside automation callables (non-reentrancy).
+            && !matches!(name, "tool_search" | "tool_execute")
+            && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+    }
+
+    #[cfg(feature = "pkg-services")]
+    fn load_tool_policy(
+        cfg_existing: Option<&Path>,
+        role: Option<&str>,
+    ) -> Result<impromptu_services::ToolPolicy, String> {
+        let role_policy = impromptu_services::load_role_tool_policy_from_path(cfg_existing, role)?;
+        impromptu_services::ToolPolicy::from_role_and_env(role, role_policy.as_ref(), false)
+            .apply_config_path(cfg_existing)
+    }
+
+    #[cfg(feature = "pkg-codemode")]
+    fn load_codemode_cfg(
+        cfg_existing: Option<&Path>,
+    ) -> Result<(bool, impromptu_codemode::CodeModeConfig), String> {
+        impromptu_codemode::resolve_codemode_config(
+            cfg_existing,
+            &serde_json::Value::Null,
+            &BTreeMap::new(),
+        )
+    }
+
+    fn resolve_ceiling_inner(
+        cfg_existing: Option<&Path>,
+        role: Option<&str>,
+        explicit_ctx: Option<&Context>,
+        program_enabled: bool,
+    ) -> Result<BTreeSet<String>, String> {
+        let mut candidates: BTreeMap<String, DoorClass> = BTreeMap::new();
+        if let Some(ctx) = explicit_ctx {
+            let auth = ctx.authorized_tool_names();
+            for f in &ctx.funcs {
+                if f.is_tool()
+                    && auth.as_ref().is_none_or(|names| names.iter().any(|n| n == &f.name))
+                {
+                    candidates.insert(f.name.clone(), f.door());
+                }
+            }
+        } else {
+            let root = load_config_root(cfg_existing)?;
+            #[cfg(feature = "pkg-store")]
+            {
+                let mut scratch = Context::default();
+                let router = impromptu_store::StoreRouter::new(
+                    impromptu_store::Store::noop(),
+                    impromptu_store::Caller::default(),
+                );
+                router.clone().register(&mut scratch);
+                #[cfg(feature = "pkg-swarm")]
+                impromptu_swarm::register_agent_tools(&mut scratch, &router);
+                for f in &scratch.funcs {
+                    if f.is_tool() {
+                        candidates.insert(f.name.clone(), f.door());
+                    }
+                }
+            }
+            let manifest_policy =
+                PluginPolicyConfig { grant_manifest: true, ..Default::default() };
+            for entry in registered_builtin_plugins() {
+                let Some(raw) = entry.manifest_toml else {
+                    continue;
+                };
+                let spec = plugin_spec_from_manifest_toml(
+                    &entry.name,
+                    raw,
+                    PathBuf::new(),
+                    &manifest_policy,
+                )
+                .map_err(|e| redact_secrets(&e))?;
+                if !is_spec_enabled_in_config(&spec, root.as_ref(), None, None) {
+                    continue;
+                }
+                for decl in &spec.tools {
+                    let door = DoorClass::from_slug(decl.effective_door_slug())
+                        .unwrap_or(DoorClass::OneWay);
+                    candidates.insert(decl.name.clone(), door);
+                }
+            }
+        }
+        #[cfg(feature = "pkg-codemode")]
+        {
+            candidates.insert(
+                impromptu_codemode::TOOL_AGENT_INVOKE.to_string(),
+                DoorClass::TwoWay,
+            );
+            if program_enabled {
+                candidates.insert(
+                    impromptu_codemode::DEFAULT_PROGRAM_TOOL_NAME.to_string(),
+                    DoorClass::TwoWay,
+                );
+            }
+        }
+        #[cfg(not(feature = "pkg-codemode"))]
+        let _ = program_enabled;
+
+        #[cfg(feature = "pkg-services")]
+        let policy = load_tool_policy(cfg_existing, role)?;
+        #[cfg(not(feature = "pkg-services"))]
+        let _ = role;
+
+        let mut ceiling = BTreeSet::new();
+        for (name, door) in candidates {
+            if !is_allowed_ceiling_name(&name) {
+                continue;
+            }
+            #[cfg(feature = "pkg-services")]
+            if policy.enabled && !impromptu_services::check_tool_policy(&policy, &name, door).0 {
+                continue;
+            }
+            #[cfg(not(feature = "pkg-services"))]
+            let _ = door;
+            ceiling.insert(name);
+        }
+        Ok(ceiling)
+    }
+
+    /// Computes the host-authoritative automation tool ceiling from `explicit_ctx` (when supplied)
+    /// or from enabled registered builtin/Store tools and the operator's `ToolPolicy`.
+    pub fn resolve_automation_tool_ceiling(
+        cfg_path: Option<&Path>,
+        role: Option<&str>,
+        explicit_ctx: Option<&Context>,
+    ) -> Result<BTreeSet<String>, String> {
+        let cfg_existing = cfg_path.filter(|p| p.is_file());
+        #[cfg(feature = "pkg-codemode")]
+        let program_enabled = load_codemode_cfg(cfg_existing)?.0;
+        #[cfg(not(feature = "pkg-codemode"))]
+        let program_enabled = false;
+        resolve_ceiling_inner(cfg_existing, role, explicit_ctx, program_enabled)
+    }
+
+    #[cfg(all(feature = "pkg-codemode", feature = "pkg-store"))]
+    fn build_store_fallback_context(
+        store: impromptu_store::Store,
+        caller: impromptu_store::Caller,
+        cfg_existing: Option<&Path>,
+        role: Option<&str>,
+    ) -> Result<Arc<Context>, String> {
+        let mut ctx = Context::default();
+        let router = impromptu_store::StoreRouter::new(store, caller);
+        router.clone().register(&mut ctx);
+        #[cfg(feature = "pkg-swarm")]
+        impromptu_swarm::register_agent_tools(&mut ctx, &router);
+        #[cfg(feature = "pkg-services")]
+        {
+            let policy = load_tool_policy(cfg_existing, role)?;
+            ctx.install(&policy)?;
+        }
+        #[cfg(not(feature = "pkg-services"))]
+        let _ = (cfg_existing, role);
+        Ok(Arc::new(ctx))
+    }
+
+    #[cfg(feature = "pkg-codemode")]
+    mod bridge {
+        use super::super::split_serde_map;
+        use super::current_host_context;
+        use impromptu_codemode::{
+            AgentInvokeOutput, AgentInvokeRequest, AgentInvoker, BoxFuture, CallContext, CallError,
+            CallErrorCode, CallResult, Callable, CallableExecutor, CodeModeConfig, CodeModeError,
+            ErrorCode, HostToolClient, RunBudgetLedger, ToolDescriptor,
+        };
+        use impromptu_core::protocol::ScopeBudget;
+        use impromptu_core::{Context, RefFut};
+        use impromptu_cron::automation::{
+            self as cron_auto, CallableDispatchRequest, CallableDispatcher,
+        };
+        use std::sync::Arc;
+        use tokio_util::sync::CancellationToken;
+
+        #[cfg(feature = "pkg-turn")]
+        const PARENT_ONLY_LIFECYCLE_FUNCS: &[&str] = &[
+            "spawn.lifecycle",
+            "spawn.escalation",
+            "spawn.inproc_reply",
+            "spawn_limits",
+            "agent-store-lifecycle",
+            "agent-store-cursor",
+            "store:error_escalation",
+            "store:error_escalation_turn_start",
+            "actor_bridge",
+            "net-events.lifecycle",
+            "imp.run.idle",
+            "imp.run.usage",
+            "imp.run.heartbeat_stop",
+            "swarm.pause_checkpoint.write",
+        ];
+
+        fn tighten_budget(a: &ScopeBudget, b: &ScopeBudget) -> ScopeBudget {
+            ScopeBudget {
+                tokens: a.tokens.min(b.tokens),
+                cost_micros: a.cost_micros.min(b.cost_micros),
+                steps: a.steps.min(b.steps),
+                agents: a.agents.min(b.agents),
+                global_repairs: a.global_repairs.min(b.global_repairs),
+                deadline_ms: a.deadline_ms.min(b.deadline_ms),
+                max_depth: a.max_depth.min(b.max_depth),
+            }
+        }
+
+        fn budget_delta_cron(before: &ScopeBudget, after: &ScopeBudget) -> cron_auto::BudgetUsage {
+            cron_auto::BudgetUsage {
+                tokens: before.tokens.saturating_sub(after.tokens).max(0),
+                cost_micros: before.cost_micros.saturating_sub(after.cost_micros).max(0),
+                steps: before.steps.saturating_sub(after.steps).max(0),
+                agents: before.agents.saturating_sub(after.agents).max(0),
+                repairs: before.global_repairs.saturating_sub(after.global_repairs).max(0),
+            }
+        }
+
+        fn map_cm_error(err: CallError) -> cron_auto::CallError {
+            let fallback = err.to_string();
+            split_serde_map(&err).unwrap_or_else(|_| {
+                cron_auto::CallError::new(cron_auto::CallErrorCode::ExecutionFailed, fallback)
+            })
+        }
+
+        #[cfg(feature = "pkg-turn")]
+        fn fork_scoped_context(
+            base: &Context,
+            run_id: &str,
+            call_ctx: &CallContext,
+            cancel: &CancellationToken,
+            exclude_agent_invoke: bool,
+        ) -> Result<Context, CallError> {
+            use impromptu_core::matches_event_pattern;
+            use impromptu_core::tool::FuncToolExt as _;
+            use impromptu_turn::ContextTurnExt as _;
+
+            let mut child = base.fork();
+            child.cancel = cancel.child_token();
+            let mut kept = Vec::with_capacity(child.funcs.len());
+            for mut f in child.funcs.drain(..) {
+                if f.is_tool() {
+                    let blocked = matches!(f.name.as_str(), "tool_search" | "tool_execute")
+                        || (exclude_agent_invoke
+                            && impromptu_codemode::is_reserved_tool(&f.name));
+                    if !blocked && call_ctx.allowed_tools.contains(&f.name) {
+                        kept.push(f);
+                    }
+                } else {
+                    if PARENT_ONLY_LIFECYCLE_FUNCS.contains(&f.name.as_str()) {
+                        continue;
+                    }
+                    f.on.retain(|p| {
+                        !matches_event_pattern(p, "app.start")
+                            && !matches_event_pattern(p, "app.shutdown")
+                    });
+                    if !f.on.is_empty() {
+                        kept.push(f);
+                    }
+                }
+            }
+            child.funcs = kept;
+            let specs: Vec<serde_json::Value> =
+                child.funcs.iter().filter_map(|f| f.tool_schema().cloned()).collect();
+            child.update_turn_state(|st| {
+                st.messages = Arc::new(Vec::new());
+                st.turns = 0;
+                st.shutting_down = false;
+                st.preserve_wire_tool_specs = false;
+                st.tool_specs = specs;
+            });
+            impromptu_codemode::attach_trusted_call_context(&mut child, run_id, call_ctx.clone())?;
+            Ok(child)
+        }
+
+        #[cfg(feature = "pkg-turn")]
+        struct ScopedToolSession {
+            ctx: tokio::sync::Mutex<Context>,
+            queue: impromptu_core::EventQueue,
+            cancel: CancellationToken,
+            allowed: std::collections::BTreeSet<String>,
+            next_step: std::sync::atomic::AtomicU64,
+        }
+
+        struct ScopedContextToolClient {
+            #[cfg(feature = "pkg-turn")]
+            session: Option<Arc<ScopedToolSession>>,
+        }
+
+        impl HostToolClient for ScopedContextToolClient {
+            fn list_tools(&self) -> BoxFuture<'_, Result<Vec<ToolDescriptor>, CodeModeError>> {
+                #[cfg(feature = "pkg-turn")]
+                {
+                    let session = self.session.clone();
+                    Box::pin(async move {
+                        use impromptu_core::tool::FuncToolExt as _;
+                        use impromptu_turn::ContextToolExt as _;
+                        let Some(sess) = session else {
+                            return Ok(Vec::new());
+                        };
+                        let ctx = sess.ctx.lock().await;
+                        let auth = ctx.authorized_tool_names();
+                        let mut out: Vec<ToolDescriptor> = ctx
+                            .funcs
+                            .iter()
+                            .filter(|f| f.is_tool() && sess.allowed.contains(&f.name))
+                            .filter(|f| !impromptu_codemode::is_reserved_tool(&f.name))
+                            .filter(|f| {
+                                auth.as_ref().is_none_or(|names| names.iter().any(|n| n == &f.name))
+                            })
+                            .map(impromptu_codemode::descriptor_from_func)
+                            .collect();
+                        out.sort_by(|a, b| a.name.cmp(&b.name));
+                        Ok(out)
+                    })
+                }
+                #[cfg(not(feature = "pkg-turn"))]
+                Box::pin(async { Ok(Vec::new()) })
+            }
+
+            fn call_tool(
+                &self,
+                name: String,
+                args: serde_json::Value,
+            ) -> BoxFuture<'_, Result<String, CodeModeError>> {
+                #[cfg(feature = "pkg-turn")]
+                {
+                    let session = self.session.clone();
+                    Box::pin(async move {
+                        use impromptu_core::tool::FuncToolExt as _;
+                        use impromptu_turn::{ContextToolExt as _, ToolCall};
+                        use std::sync::atomic::Ordering;
+                        let tname = name.trim().to_string();
+                        if impromptu_codemode::is_reserved_tool(&tname) {
+                            return Err(CodeModeError::for_tool(
+                                ErrorCode::RecursiveCall,
+                                &tname,
+                                format!("recursive call to '{tname}' is forbidden"),
+                            ));
+                        }
+                        let Some(sess) = session else {
+                            return Err(CodeModeError::for_tool(
+                                ErrorCode::UnknownTool,
+                                &tname,
+                                format!("no host tool context attached for '{tname}'"),
+                            ));
+                        };
+                        if !sess.allowed.contains(&tname) {
+                            return Err(CodeModeError::for_tool(
+                                ErrorCode::Forbidden,
+                                &tname,
+                                format!("tool '{tname}' is outside CallContext.allowed_tools"),
+                            ));
+                        }
+                        let mut ctx = sess.ctx.lock().await;
+                        if !ctx.funcs.iter().any(|f| f.is_tool() && f.name == tname) {
+                            return Err(CodeModeError::for_tool(
+                                ErrorCode::UnknownTool,
+                                &tname,
+                                format!("unknown tool '{tname}'"),
+                            ));
+                        }
+                        let step = sess.next_step.fetch_add(1, Ordering::Relaxed) + 1;
+                        let call = ToolCall {
+                            id: format!("automation-{step}"),
+                            name: tname.clone(),
+                            args,
+                            signature: None,
+                        };
+                        let res = ctx
+                            .invoke_tool_checked(call, 0, step, &sess.queue, &sess.cancel)
+                            .await
+                            .map_err(|p| {
+                                CodeModeError::for_tool(
+                                    ErrorCode::Cancelled,
+                                    &tname,
+                                    p.reason.halt_error().unwrap_or("tool invocation preempted"),
+                                )
+                            })?;
+                        res.output.map_err(|err| {
+                            let lc = err.to_ascii_lowercase();
+                            let is_policy = lc.contains("blocked by")
+                                || lc.contains("tainted turn")
+                                || lc.contains("not allowed")
+                                || lc.contains("max_door")
+                                || lc.contains("one-way")
+                                || lc.contains("denied")
+                                || lc.contains("forbidden");
+                            let code = if is_policy {
+                                ErrorCode::Forbidden
+                            } else {
+                                ErrorCode::ToolError
+                            };
+                            CodeModeError::for_tool(code, &tname, err)
+                        })
+                    })
+                }
+                #[cfg(not(feature = "pkg-turn"))]
+                {
+                    let _ = args;
+                    Box::pin(async move {
+                        Err(CodeModeError::for_tool(
+                            ErrorCode::UnknownTool,
+                            &name,
+                            "host tool execution requires Cargo feature pkg-turn",
+                        ))
+                    })
+                }
+            }
+        }
+
+        #[cfg(feature = "pkg-turn")]
+        struct LedgerReleaseGuard {
+            ledger: RunBudgetLedger,
+            trace_id: String,
+            run_id: String,
+        }
+
+        #[cfg(feature = "pkg-turn")]
+        impl Drop for LedgerReleaseGuard {
+            fn drop(&mut self) {
+                self.ledger.release_run(&self.trace_id, &self.run_id);
+            }
+        }
+
+        #[cfg(feature = "pkg-turn")]
+        #[derive(Default)]
+        struct NestedCallAcc {
+            children: Vec<impromptu_codemode::CallTraceEntry>,
+            usage: impromptu_codemode::BudgetUsage,
+        }
+
+        #[cfg(feature = "pkg-turn")]
+        fn record_nested_output(
+            acc: &std::sync::Mutex<NestedCallAcc>,
+            out: &impromptu_core::Output,
+            child_depth: u32,
+        ) {
+            use impromptu_codemode::CallableKind;
+            let Some(text) = out.as_text() else {
+                return;
+            };
+            let Ok(res) = serde_json::from_str::<CallResult>(text) else {
+                return;
+            };
+            let mut g = impromptu_core::lock_or_recover(acc);
+            g.children.push(res.to_trace_entry(child_depth));
+            g.usage.tokens = g.usage.tokens.saturating_add(res.usage.tokens);
+            g.usage.cost_micros = g.usage.cost_micros.saturating_add(res.usage.cost_micros);
+            g.usage.steps = g
+                .usage
+                .steps
+                .saturating_add(res.usage.steps)
+                .saturating_add(i64::from(res.kind == CallableKind::Program));
+            g.usage.agents = g
+                .usage
+                .agents
+                .saturating_add(res.usage.agents)
+                .saturating_add(i64::from(res.kind == CallableKind::Agent));
+            g.usage.repairs = g.usage.repairs.saturating_add(res.usage.repairs);
+        }
+
+        #[cfg(feature = "pkg-turn")]
+        fn format_agent_prompt(spec: &impromptu_codemode::AgentInvokeSpec) -> Result<String, CallError> {
+            let mut prompt = spec.prompt.clone();
+            if let Some(ref input) = spec.input {
+                let raw = serde_json::to_string(input)
+                    .map_err(|e| CallError::new(CallErrorCode::InvalidArguments, e.to_string()))?;
+                prompt.push_str("\n\nInput (JSON):\n");
+                prompt.push_str(&raw);
+            }
+            if let Some(ref schema) = spec.output_schema {
+                let raw = serde_json::to_string(schema)
+                    .map_err(|e| CallError::new(CallErrorCode::InvalidSchema, e.to_string()))?;
+                prompt.push_str(
+                    "\n\nRespond with ONLY a single valid JSON value matching this JSON Schema \
+                     (no markdown fences or surrounding prose):\n",
+                );
+                prompt.push_str(&raw);
+            }
+            Ok(prompt)
+        }
+
+        #[cfg(feature = "pkg-turn")]
+        fn u64_to_i64_sat(v: u64) -> i64 {
+            i64::try_from(v).unwrap_or(i64::MAX)
+        }
+
+        struct ScopedContextAgentInvoker {
+            #[cfg(feature = "pkg-turn")]
+            dispatcher: HostCallableDispatcher,
+            #[cfg(feature = "pkg-turn")]
+            base_ctx: Option<Arc<Context>>,
+        }
+
+        impl AgentInvoker for ScopedContextAgentInvoker {
+            fn invoke(
+                &self,
+                req: AgentInvokeRequest,
+                cancel: CancellationToken,
+            ) -> BoxFuture<'_, Result<AgentInvokeOutput, CallError>> {
+                #[cfg(feature = "pkg-turn")]
+                {
+                    let dispatcher = self.dispatcher.clone();
+                    let base_ctx = self.base_ctx.clone();
+                    Box::pin(async move {
+                        run_scoped_agent_hop(dispatcher, base_ctx, req, cancel).await
+                    })
+                }
+                #[cfg(not(feature = "pkg-turn"))]
+                {
+                    let _ = (req, cancel);
+                    Box::pin(async {
+                        Err(CallError::new(
+                            CallErrorCode::InvokerUnavailable,
+                            "automation Agent callable requires Cargo feature pkg-turn",
+                        ))
+                    })
+                }
+            }
+        }
+
+        #[cfg(feature = "pkg-turn")]
+        async fn run_scoped_agent_hop(
+            dispatcher: HostCallableDispatcher,
+            base_ctx: Option<Arc<Context>>,
+            req: AgentInvokeRequest,
+            cancel: CancellationToken,
+        ) -> Result<AgentInvokeOutput, CallError> {
+            use impromptu_codemode::{
+                BudgetUsage, ProgramSpec, DEFAULT_PROGRAM_TOOL_NAME, TOOL_AGENT_INVOKE,
+            };
+            use impromptu_core::{lock_or_recover, Event, EventQueue, Func, Output};
+            use impromptu_turn::{
+                output_to_tool_text, run_turn_loop_with, ContextToolExt as _, ContextTurnExt as _,
+                TurnConfig, TurnRetry,
+            };
+            use serde_json::{json, Value};
+            use std::sync::Mutex;
+
+            let Some(base) = base_ctx else {
+                return Err(CallError::new(
+                    CallErrorCode::InvokerUnavailable,
+                    "no live agent context attached for automation Agent callable",
+                ));
+            };
+            if base.model().is_none() {
+                return Err(CallError::new(
+                    CallErrorCode::InvokerUnavailable,
+                    "no live agent model configured for automation Agent callable",
+                ));
+            }
+            if req.context.budget.is_some_and(|b| b.steps == 0) {
+                return Err(CallError::new(
+                    CallErrorCode::BudgetExceeded,
+                    "agent callable budget has 0 remaining steps",
+                ));
+            }
+
+            let mut child =
+                fork_scoped_context(&base, &req.run_id, &req.context, &cancel, false)?;
+            if let Some(ref model) = req.spec.model {
+                child.set_trusted("model", json!(model));
+                if let Some(slot) = child.extensions.get::<impromptu_turn::plugin::ActiveModelSlot>()
+                {
+                    slot.set(Some(model.clone()));
+                }
+            }
+
+            let _release = LedgerReleaseGuard {
+                ledger: dispatcher.ledger.clone(),
+                trace_id: req.context.trace_id.clone(),
+                run_id: req.run_id.clone(),
+            };
+            let nested_acc = Arc::new(Mutex::new(NestedCallAcc::default()));
+            let child_depth = req.context.remaining_depth.saturating_sub(1);
+            let want_prog = dispatcher.program_enabled
+                && req.context.allowed_tools.contains(DEFAULT_PROGRAM_TOOL_NAME);
+            let want_agent = req.context.allowed_tools.contains(TOOL_AGENT_INVOKE);
+            if want_prog || want_agent {
+                let mut nested_tool_ctx = req.context.clone();
+                nested_tool_ctx.remaining_depth = child_depth;
+                nested_tool_ctx.parent_run_id = Some(req.run_id.clone());
+                if let Some(ref mut b) = nested_tool_ctx.budget {
+                    b.max_depth = b.max_depth.saturating_sub(1).max(0).min(i64::from(child_depth));
+                }
+                let nested_exec = Arc::new(dispatcher.build_executor_for_hop(
+                    Some(Arc::clone(&base)),
+                    &req.run_id,
+                    &nested_tool_ctx,
+                    &cancel,
+                )?);
+                if want_prog {
+                    let proto = nested_exec.program_tool_func(DEFAULT_PROGRAM_TOOL_NAME);
+                    let (name, on, meta, prio) =
+                        (proto.name.clone(), proto.on.clone(), proto.meta.clone(), proto.priority);
+                    let (disp_p, base_p, parent_ctx, parent_run, cancel_p, acc_p) = (
+                        dispatcher.clone(),
+                        Arc::clone(&base),
+                        req.context.clone(),
+                        req.run_id.clone(),
+                        cancel.clone(),
+                        Arc::clone(&nested_acc),
+                    );
+                    let prog_fn = Func::on(name, on, move |inp, st| {
+                        let (proto, disp, base, pctx, prun, tok, acc) = (
+                            proto.clone(),
+                            disp_p.clone(),
+                            Arc::clone(&base_p),
+                            parent_ctx.clone(),
+                            parent_run.clone(),
+                            cancel_p.clone(),
+                            Arc::clone(&acc_p),
+                        );
+                        async move {
+                            // Narrow trusted `call_context` inside the nested Program's tool bus
+                            // to the exact derived child scope when the spec is valid.
+                            let target = match serde_json::from_value::<ProgramSpec>(
+                                inp.event.payload.clone(),
+                            )
+                            .ok()
+                            .and_then(|spec| {
+                                pctx.derive_child(&prun, &Callable::Program(spec)).ok()
+                            }) {
+                                Some((derived, _)) => Arc::new(
+                                    disp.build_executor_for_hop(Some(base), &prun, &derived, &tok)
+                                        .map_err(|e| e.to_json_string())?,
+                                )
+                                .program_tool_func(DEFAULT_PROGRAM_TOOL_NAME),
+                                None => proto,
+                            };
+                            let out = target.invoke(inp, st).await?;
+                            record_nested_output(&acc, &out, child_depth);
+                            Ok(out)
+                        }
+                    })
+                    .with_meta(meta)
+                    .with_priority(prio);
+                    child.tool(prog_fn);
+                }
+                if want_agent {
+                    let acc_a = Arc::clone(&nested_acc);
+                    let agent_fn = nested_exec.agent_invoke_tool_func().map_output(move |out| {
+                        record_nested_output(&acc_a, &out, child_depth);
+                        Ok(out)
+                    });
+                    child.tool(agent_fn);
+                }
+            }
+            child.apply_tool_policy_now();
+
+            let own_usage = Arc::new(Mutex::new((0u64, 0.0f64, 0u64)));
+            let u_obs = Arc::clone(&own_usage);
+            child.on("imp.automation.usage", ["step.done"], move |inp, _| {
+                let p = &inp.event.payload;
+                let mut g = lock_or_recover(&u_obs);
+                for key in ["tokens_in", "tokens_out", "tokens_thought"] {
+                    g.0 = g.0.saturating_add(p[key].as_u64().unwrap_or(0));
+                }
+                if let Some(c) = p["cost_usd"].as_f64().filter(|c| c.is_finite() && *c >= 0.0) {
+                    g.1 += c;
+                }
+                g.2 = g.2.saturating_add(1);
+                async { Ok(Output::default()) }
+            });
+
+            let mut turn_cfg = TurnConfig {
+                max_model_retries: child
+                    .extensions
+                    .get::<TurnRetry>()
+                    .map_or(0, |r| r.max_model_retries),
+                model_timeout_secs: req.context.timeout_s,
+                effort: req.spec.effort,
+                ..TurnConfig::default()
+            };
+            if let Some(b) = req.context.budget {
+                turn_cfg.max_steps_per_turn = turn_cfg
+                    .max_steps_per_turn
+                    .min(u32::try_from(b.steps).unwrap_or(u32::MAX));
+            }
+
+            let prompt = format_agent_prompt(&req.spec)?;
+            let q = child.event_queue.get_or_insert_with(EventQueue::default).clone();
+            q.push(Event::new("external", json!({ "source": "automation", "text": prompt })));
+            q.push(Event::new("shutdown", Value::Null));
+
+            let run_out = run_turn_loop_with(&mut child, turn_cfg).await.map_err(|err| {
+                if cancel.is_cancelled() {
+                    CallError::new(CallErrorCode::Cancelled, err)
+                } else {
+                    CallError::new(CallErrorCode::ExecutionFailed, err)
+                }
+            })?;
+            let text = output_to_tool_text(run_out.value);
+            let mut out = if req.spec.output_schema.is_some() {
+                AgentInvokeOutput::from_json_text(text.trim())?
+            } else {
+                let val = serde_json::from_str::<Value>(text.trim())
+                    .unwrap_or_else(|_| Value::String(text));
+                AgentInvokeOutput::new(val)
+            };
+
+            let (tokens, cost_usd, steps) = *lock_or_recover(&own_usage);
+            let cost_micros = (cost_usd * 1_000_000.0).ceil();
+            let own_cost = if cost_micros.is_finite() && cost_micros >= 0.0 {
+                cost_micros.min(i64::MAX as f64) as i64
+            } else {
+                i64::MAX
+            };
+            let nested = std::mem::take(&mut *lock_or_recover(&nested_acc));
+            let nested_usage = match (
+                req.context.budget,
+                dispatcher.ledger.remaining(&req.context.trace_id, &req.run_id),
+            ) {
+                (Some(before), Some(after)) => BudgetUsage {
+                    tokens: before.tokens.saturating_sub(after.tokens).max(0),
+                    cost_micros: before.cost_micros.saturating_sub(after.cost_micros).max(0),
+                    steps: before.steps.saturating_sub(after.steps).max(0),
+                    agents: before.agents.saturating_sub(after.agents).max(0),
+                    repairs: before.global_repairs.saturating_sub(after.global_repairs).max(0),
+                },
+                _ => nested.usage,
+            };
+            out.usage = BudgetUsage {
+                tokens: u64_to_i64_sat(tokens).saturating_add(nested_usage.tokens),
+                cost_micros: own_cost.saturating_add(nested_usage.cost_micros),
+                steps: u64_to_i64_sat(steps).saturating_add(nested_usage.steps),
+                agents: nested_usage.agents,
+                repairs: nested_usage.repairs,
+            };
+            out.children = nested.children;
+            Ok(out)
+        }
+
+        /// L3 host bridge adapting `impromptu_codemode::CallableExecutor` to
+        /// `impromptu_cron::CallableDispatcher` with zero L2 sibling crate edges.
+        #[derive(Clone)]
+        pub(super) struct HostCallableDispatcher {
+            program_enabled: bool,
+            cfg: CodeModeConfig,
+            fallback_ctx: Option<Arc<Context>>,
+            use_global_host_ctx: bool,
+            ledger: RunBudgetLedger,
+        }
+
+        impl HostCallableDispatcher {
+            pub(super) fn new(
+                program_enabled: bool,
+                cfg: CodeModeConfig,
+                fallback_ctx: Option<Arc<Context>>,
+                use_global_host_ctx: bool,
+            ) -> Self {
+                Self {
+                    program_enabled,
+                    cfg,
+                    fallback_ctx,
+                    use_global_host_ctx,
+                    ledger: RunBudgetLedger::default(),
+                }
+            }
+
+            fn resolve_base_ctx(&self) -> Option<Arc<Context>> {
+                if self.use_global_host_ctx {
+                    current_host_context().or_else(|| self.fallback_ctx.clone())
+                } else {
+                    self.fallback_ctx.clone()
+                }
+            }
+
+            fn build_executor_for_hop(
+                &self,
+                base_ctx: Option<Arc<Context>>,
+                run_id: &str,
+                call_ctx: &CallContext,
+                cancel: &CancellationToken,
+            ) -> Result<CallableExecutor, CallError> {
+                #[cfg(feature = "pkg-turn")]
+                let tools = {
+                    let session = match base_ctx.as_deref() {
+                        Some(base) => Some(Arc::new(ScopedToolSession {
+                            ctx: tokio::sync::Mutex::new(fork_scoped_context(
+                                base, run_id, call_ctx, cancel, true,
+                            )?),
+                            queue: impromptu_core::EventQueue::default(),
+                            cancel: cancel.child_token(),
+                            allowed: call_ctx.allowed_tools.clone(),
+                            next_step: std::sync::atomic::AtomicU64::new(0),
+                        })),
+                        None => None,
+                    };
+                    Arc::new(ScopedContextToolClient { session })
+                };
+                #[cfg(not(feature = "pkg-turn"))]
+                let tools = {
+                    let _ = (run_id, call_ctx, cancel);
+                    Arc::new(ScopedContextToolClient {})
+                };
+                let invoker = Arc::new(ScopedContextAgentInvoker {
+                    #[cfg(feature = "pkg-turn")]
+                    dispatcher: self.clone(),
+                    #[cfg(feature = "pkg-turn")]
+                    base_ctx,
+                });
+                #[cfg(not(feature = "pkg-turn"))]
+                let _ = base_ctx;
+                Ok(CallableExecutor::new(self.cfg.clone(), tools, invoker)?
+                    .with_budget_ledger(self.ledger.clone()))
+            }
+        }
+
+        impl CallableDispatcher for HostCallableDispatcher {
+            fn dispatch<'a>(
+                &'a self,
+                req: CallableDispatchRequest,
+                cancel: CancellationToken,
+            ) -> RefFut<'a, Result<cron_auto::CallResult, cron_auto::CallError>> {
+                Box::pin(async move {
+                    if !self.program_enabled
+                        && matches!(req.callable, cron_auto::Callable::Program(_))
+                    {
+                        return Err(cron_auto::CallError::new(
+                            cron_auto::CallErrorCode::InvokerUnavailable,
+                            "automation Program callable disabled by [codemode].enabled = false",
+                        ));
+                    }
+                    let cm_callable: Callable = split_serde_map(&req.callable).map_err(|e| {
+                        cron_auto::CallError::new(cron_auto::CallErrorCode::InvalidArguments, e)
+                    })?;
+                    let mut cm_ctx: CallContext = split_serde_map(&req.context).map_err(|e| {
+                        cron_auto::CallError::new(cron_auto::CallErrorCode::InvalidArguments, e)
+                    })?;
+                    if let (Some(cur), Some(rem)) = (
+                        cm_ctx.budget,
+                        req.ledger.remaining(&req.context.trace_id, &req.run_id),
+                    ) {
+                        cm_ctx.budget = Some(tighten_budget(&cur, &rem));
+                    }
+                    let base_ctx = self.resolve_base_ctx();
+                    let exec = self
+                        .build_executor_for_hop(base_ctx, &req.run_id, &cm_ctx, &cancel)
+                        .map_err(map_cm_error)?;
+                    let cm_res = exec
+                        .execute(&cm_callable, &cm_ctx, cancel)
+                        .await
+                        .map_err(map_cm_error)?;
+                    self.ledger.release_run(&cm_res.trace_id, &cm_res.run_id);
+                    if let (Some(phase_b), Some(phase_rem)) =
+                        (cm_ctx.budget, cm_res.remaining_budget)
+                    {
+                        let spent = budget_delta_cron(&phase_b, &phase_rem);
+                        if let Some(root_rem) =
+                            req.ledger.remaining(&req.context.trace_id, &req.run_id)
+                        {
+                            let next = cron_auto::debit_usage(&root_rem, &spent)?;
+                            let _ =
+                                req.ledger.seed_run(&req.context.trace_id, &req.run_id, next);
+                        }
+                    }
+                    split_serde_map(&cm_res).map_err(|e| {
+                        cron_auto::CallError::new(cron_auto::CallErrorCode::ExecutionFailed, e)
+                    })
+                })
+            }
+        }
+    }
+
+    fn build_cron_runtime_inner(
+        cfg_path: Option<&Path>,
+        role: Option<&str>,
+        ceiling_ctx: Option<&Context>,
+        fallback_ctx: Option<Arc<Context>>,
+        use_global_host_ctx: bool,
+    ) -> Result<impromptu_cron::CronRuntime, String> {
+        let cfg_existing = cfg_path.filter(|p| p.is_file());
+        #[cfg(feature = "pkg-codemode")]
+        let (program_enabled, codemode_cfg) = load_codemode_cfg(cfg_existing)?;
+        #[cfg(not(feature = "pkg-codemode"))]
+        let program_enabled = false;
+        let ceiling = resolve_ceiling_inner(cfg_existing, role, ceiling_ctx, program_enabled)?;
+
+        #[cfg(feature = "pkg-store")]
+        let rt = impromptu_cron::CronRuntime::from_config_path_with_host(
+            cfg_path,
+            Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+        );
+        #[cfg(not(feature = "pkg-store"))]
+        let rt = impromptu_cron::CronRuntime::from_config_path(cfg_path);
+        let rt = rt.with_automation_tool_ceiling(ceiling);
+
+        #[cfg(feature = "pkg-codemode")]
+        let rt = rt.with_callable_dispatcher(Arc::new(bridge::HostCallableDispatcher::new(
+            program_enabled,
+            codemode_cfg,
+            fallback_ctx,
+            use_global_host_ctx,
+        )));
+        #[cfg(not(feature = "pkg-codemode"))]
+        let _ = (fallback_ctx, use_global_host_ctx);
+        Ok(rt)
+    }
+
+    /// Builds a host-wired [`impromptu_cron::CronRuntime`] with the enforced automation tool
+    /// ceiling and (when `pkg-codemode` is enabled) the `CallableExecutor` bridge.
+    ///
+    /// When `explicit_ctx` is `Some`, both the tool ceiling and callable dispatch bind strictly to
+    /// that [`Context`]; when `None`, dispatch reads the active [`bind_automation_host_context`]
+    /// snapshot (if any) and the ceiling derives from enabled builtin/Store tools and `ToolPolicy`.
+    pub fn build_builtin_cron_runtime(
+        cfg_path: Option<&Path>,
+        role: Option<&str>,
+        explicit_ctx: Option<&Context>,
+    ) -> Result<impromptu_cron::CronRuntime, String> {
+        let fallback = explicit_ctx.map(|c| Arc::new(c.clone()));
+        let use_global = explicit_ctx.is_none();
+        build_cron_runtime_inner(cfg_path, role, explicit_ctx, fallback, use_global)
+    }
+
+    /// Builds a host-wired [`impromptu_cron::CronRuntime`] backed by `store` and `caller` as the
+    /// fallback tool context when no live `Agent::run` [`Context`] is bound.
+    #[cfg(feature = "pkg-store")]
+    pub(super) fn build_builtin_cron_runtime_for_store(
+        cfg_path: Option<&Path>,
+        role: Option<&str>,
+        store: impromptu_store::Store,
+        caller: impromptu_store::Caller,
+    ) -> Result<impromptu_cron::CronRuntime, String> {
+        #[cfg(feature = "pkg-codemode")]
+        let fallback = Some(build_store_fallback_context(
+            store,
+            caller.clone(),
+            cfg_path.filter(|p| p.is_file()),
+            role,
+        )?);
+        #[cfg(not(feature = "pkg-codemode"))]
+        let fallback = {
+            let _ = store;
+            None
+        };
+        Ok(build_cron_runtime_inner(cfg_path, role, None, fallback, true)?
+            .with_default_caller(caller))
+    }
+
+    /// Executes `imp automation <subcommand>` against a host-wired [`impromptu_cron::CronRuntime`].
+    pub(crate) async fn run_automation_cli_command(
+        args: &crate::cli::AutomationArgs,
+        opts: &crate::cli::EngineOpts,
+    ) -> Result<(), String> {
+        use crate::cli::OutputFormat;
+        let as_json = matches!(opts.output_format, OutputFormat::Json | OutputFormat::Jsonl);
+        let cfg_path = resolve_config_path(opts.config.as_deref());
+
+        #[cfg(feature = "pkg-store")]
+        let out = {
+            use impromptu_core::pkg::runtime::opt_trimmed;
+            use impromptu_core::state::{
+                redact_uri_passwords_in_text, Caller, PluginStoreHost, StoreTarget,
+                STORE_BACKEND_ENV_TARGET, STORE_SOCKET_ENV,
+            };
+            let explicit_store = opts
+                .store
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .or_else(|| opt_trimmed(std::env::var(STORE_BACKEND_ENV_TARGET).ok().as_deref()))
+                .or_else(|| opt_trimmed(std::env::var("IMP_STORE_PATH").ok().as_deref()));
+            let socket = args.socket.clone().or_else(|| {
+                opt_trimmed(std::env::var(STORE_SOCKET_ENV).ok().as_deref()).map(PathBuf::from)
+            });
+            let principal = opt_trimmed(args.principal.as_deref())
+                .or_else(|| opt_trimmed(opts.principal.as_deref()))
+                .or_else(|| opt_trimmed(std::env::var("IMP_PRINCIPAL").ok().as_deref()))
+                .unwrap_or_else(|| "cron".to_string());
+            let argv = args.to_forwarded_argv(as_json);
+            let rt = tokio::task::spawn_blocking(move || {
+                let cfg_ref = cfg_path.as_deref();
+                let raw_target = impromptu_store::resolve_configured_store_target(
+                    explicit_store.as_deref(),
+                    cfg_ref,
+                )
+                .map_err(|e| redact_uri_passwords_in_text(&e).replace("--store", "--state"))?;
+                let tgt = StoreTarget::parse(&raw_target)
+                    .map_err(|e| redact_uri_passwords_in_text(&e))?;
+                let host = impromptu_store::tools::DefaultPluginStoreHost;
+                let backend = host
+                    .open_from_config_with_socket(&tgt, cfg_ref, socket.as_deref())
+                    .map_err(|e| redact_uri_passwords_in_text(&e))?;
+                let caller = Caller::new(principal);
+                let store = impromptu_store::Store::from_backend_unhooked(Arc::clone(&backend));
+                let rt = build_builtin_cron_runtime_for_store(cfg_ref, None, store, caller)?;
+                rt.attach_store_without_seed(backend)?;
+                Ok::<Arc<impromptu_cron::CronRuntime>, String>(Arc::new(rt))
+            })
+            .await
+            .map_err(|e| format!("automation CLI init failed: {e}"))??;
+            impromptu_cron::run_automation_cli_with_runtime(&argv, &rt).await?
+        };
+
+        #[cfg(not(feature = "pkg-store"))]
+        let out = {
+            let mut argv = args.to_forwarded_argv(as_json);
+            if let Some(ref s) = opts.store {
+                argv.extend(["--store".to_string(), s.to_string_lossy().into_owned()]);
+            }
+            if let Some(ref sock) = args.socket {
+                argv.extend(["--socket".to_string(), sock.to_string_lossy().into_owned()]);
+            }
+            if let Some(ref cfg) = cfg_path {
+                argv.extend(["--config".to_string(), cfg.to_string_lossy().into_owned()]);
+            }
+            impromptu_cron::run_automation_cli(&argv).await?
+        };
+
+        println!("{out}");
+        Ok(())
+    }
+}
+
+#[cfg(feature = "pkg-cron")]
+pub use automation_host::{
+    bind_automation_host_context, build_builtin_cron_runtime, is_cron_enabled_for_config,
+    resolve_automation_tool_ceiling, AutomationHostContextGuard,
+};
+#[cfg(all(feature = "pkg-cron", feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+use automation_host::build_builtin_cron_runtime_for_store;
+#[cfg(feature = "pkg-cron")]
+pub(crate) use automation_host::run_automation_cli_command;
 
 /// Builds the full builtin [`impromptu_agents::AfterCommitRegistry`] wiring
 /// [`impromptu_store::TtlSweepAfterCommitHandler`], `W3c` `PathLocksAfterCommitHandler`, and
