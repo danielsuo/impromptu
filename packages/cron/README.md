@@ -53,7 +53,9 @@ true`, and blocking callbacks on `turn.start` and `cron._fire` with
     push-based daemon dispatch across `cron`, `store_event` (live
     `Store::subscribe_all` + bounded `events_since` catch-up, including in-band
     `store.emit` topics), `git_commit`, `webhook` (via `cron/signal_ingest`,
-    payload strictly nested), and `manual` (`run_now`), deterministic guardrails
+    payload strictly nested), `conversation` (in-turn agentic trigger indexed by
+    `packages/turn` and invoked via `automation.run_now`, never cron-polled),
+    and `manual` (`run_now`), deterministic guardrails
     (`ignore_self_runs`, `one_shot`, `cooldown_s`, `max_fires_per_hour`,
     `max_depth`, `dedup_key` Store `Lease`, `max_consecutive_failures` emitting
     `cron.automation_alert`, `next_check_after_s` adaptive backoff, bounded

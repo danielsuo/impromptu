@@ -232,6 +232,12 @@ enum PrimarySync {
     Opened,
 }
 
+struct RunNowOpts {
+    caller_bounds: Option<(Option<String>, CallerScope)>,
+    from_turn: bool,
+    sync_primary_cache: bool,
+}
+
 /// Active one-shot `lease:cron:<trigger_id>:<slot_ms>` token held by a [`CronRuntime`] instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronSlotLease {
@@ -2856,6 +2862,7 @@ impl CronRuntime {
         let rt_c = self.clone();
         let req_store = req.store.clone();
         let req_tenant = req.tenant_id.clone();
+        let from_turn = inp.is_some();
         let inp_owned = inp.cloned();
         let (store, caller, sync) = tokio::task::spawn_blocking(move || {
             rt_c.resolve_automation_store(
@@ -2871,8 +2878,11 @@ impl CronRuntime {
             store,
             caller,
             req,
-            caller_bounds,
-            sync != PrimarySync::None,
+            RunNowOpts {
+                caller_bounds,
+                from_turn,
+                sync_primary_cache: sync != PrimarySync::None,
+            },
             cancel,
         )
         .await
@@ -2887,8 +2897,18 @@ impl CronRuntime {
         req: AutomationRunNowReq,
         cancel: CancellationToken,
     ) -> Result<AutomationRunNowRes, AutomationError> {
-        self.run_automation_now_inner(store, caller, req, None, false, cancel)
-            .await
+        self.run_automation_now_inner(
+            store,
+            caller,
+            req,
+            RunNowOpts {
+                caller_bounds: None,
+                from_turn: false,
+                sync_primary_cache: false,
+            },
+            cancel,
+        )
+        .await
     }
 
     async fn run_automation_now_inner(
@@ -2896,14 +2916,13 @@ impl CronRuntime {
         store: Arc<dyn StoreBackend>,
         caller: Caller,
         req: AutomationRunNowReq,
-        caller_bounds: Option<(Option<String>, CallerScope)>,
-        sync_primary_cache: bool,
+        opts: RunNowOpts,
         cancel: CancellationToken,
     ) -> Result<AutomationRunNowRes, AutomationError> {
         let tenant = normalize_tenant_id(req.tenant_id.as_deref())
             .map_err(AutomationError::InvalidArguments)?;
         let id = crate::automation::validate_automation_id(&req.id)?;
-        let (origin_automation_id, caller_scope) = match caller_bounds {
+        let (origin_automation_id, caller_scope) = match opts.caller_bounds {
             Some((orig, scope)) => (orig, Some(scope)),
             None => (None, None),
         };
@@ -2917,14 +2936,15 @@ impl CronRuntime {
             origin_automation_id,
             origin_chain,
             is_manual: true,
+            from_turn: opts.from_turn,
             skip_when: req.skip_when.unwrap_or(false),
             suppress_self_run_record: false,
             now_override_ms: None,
             caller_scope,
         };
-        match dispatch_envelope(self, store, caller, env, sync_primary_cache, cancel).await? {
+        match dispatch_envelope(self, store, caller, env, opts.sync_primary_cache, cancel).await? {
             DispatchOutcome::Executed(run) => Ok(AutomationRunNowRes { run: *run }),
-            DispatchOutcome::Gated(reason) => Err(AutomationError::Internal(format!(
+            DispatchOutcome::Gated(reason) => Err(AutomationError::Conflict(format!(
                 "automation.run_now gated: {reason:?}"
             ))),
         }
@@ -2962,6 +2982,7 @@ impl CronRuntime {
             origin_automation_id: None,
             origin_chain: Vec::new(),
             is_manual: false,
+            from_turn: false,
             skip_when: false,
             suppress_self_run_record: false,
             now_override_ms: Some(now_ms),
@@ -3021,6 +3042,7 @@ impl CronRuntime {
                 origin_automation_id: sig.origin_automation_id.clone(),
                 origin_chain: sig.origin_chain.clone(),
                 is_manual: false,
+                from_turn: false,
                 skip_when: false,
                 suppress_self_run_record: false,
                 now_override_ms: Some(now_ms),
@@ -3092,6 +3114,7 @@ impl CronRuntime {
                 origin_automation_id: sig.origin_automation_id.clone(),
                 origin_chain: sig.origin_chain.clone(),
                 is_manual: false,
+                from_turn: false,
                 skip_when: false,
                 suppress_self_run_record: false,
                 now_override_ms: Some(now_ms),

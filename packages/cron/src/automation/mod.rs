@@ -96,6 +96,9 @@ pub const RPC_AUTOMATION_RUNS: &str = "cron/automation_runs";
 
 /// Maximum title length in Unicode scalar values (`specs/automations.md` §3.1).
 pub const MAX_AUTOMATION_TITLE_CHARS: usize = 160;
+/// Maximum `source.hint` length in Unicode scalar values for `conversation` rules
+/// (`specs/automations.md` §3.2).
+pub const MAX_CONVERSATION_HINT_CHARS: usize = 240;
 /// Default `automation.list` page size.
 pub const DEFAULT_LIST_LIMIT: usize = 50;
 /// Maximum `automation.list` page size.

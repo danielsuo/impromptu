@@ -1020,9 +1020,18 @@ async fn step_start_turn_event(
     }
     // Re-baseline after `turn.start` in case a plugin hydrated persisted compaction state on start.
     t.reset_turn_guards(read_compaction_count(ctx).await);
+    let conv_section = if ts.is_ok() {
+        crate::turn::load_turn_conversation_automations(ctx, &ev, num).await
+    } else {
+        None
+    };
+    t.conversation_automations = conv_section.clone();
     let trig = json!(&ev);
     let parts = ev.take_parts();
     ctx.update_turn_state(|s| {
+        if let Some(ref sec) = conv_section {
+            impromptu_core::pkg::runtime::append_system_prompt(&mut s.system_prompt, sec);
+        }
         let sys = s.system_prompt.trim().to_string();
         if !sys.is_empty() {
             let msgs = Arc::make_mut(&mut s.messages);
@@ -1031,6 +1040,10 @@ async fn step_start_turn_event(
             } else {
                 msgs.insert(0, Message { role: "system".into(), ..Message::user(sys) });
             }
+        } else if s.messages.first().is_some_and(|m| {
+            m.role == "system" && crate::turn::is_only_conversation_automations_section(&m.content)
+        }) {
+            Arc::make_mut(&mut s.messages).remove(0);
         }
         Arc::make_mut(&mut s.messages).push(Message { parts, ..Message::user(text) });
     });
@@ -1469,6 +1482,7 @@ async fn drive_turn_loop(
         steps_since_write: 0,
         last_tool_batch_sig: None,
         identical_tool_streak: 0,
+        conversation_automations: None,
     };
     let raw_bt = ctx.base_tool_specs();
     let had_pinned = ctx.pinned_wire_tool_specs().is_some();

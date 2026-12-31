@@ -68,6 +68,7 @@ import {
   runVerdictSummary,
   sortAutomations,
   sourceLabel,
+  sourceTone,
   summarizeSource,
   validateAndBuildAutomation,
   withAutomationEnabled,
@@ -393,6 +394,7 @@ export function mountAutomationsView(
     badges.append(
       mkBadge(doc, sourceLabel(b.source.kind), {
         variant: 'outline',
+        tone: sourceTone(b.source.kind),
         part: 'source-badge',
         title: summarizeSource(b.source),
       }),

@@ -19,6 +19,8 @@ export const MAX_SNAPSHOT_BATCH = 64;
 
 export const MAX_ID_BYTES = 128;
 export const MAX_TITLE_CHARS = 160;
+/** Maximum Unicode scalar length for `conversation` trigger hints (specs/automations.md §3.2). */
+export const MAX_CONVERSATION_HINT_CHARS = 240;
 export const MAX_DEPTH = 16;
 export const DEFAULT_MAX_DEPTH = 2;
 export const MIN_TIMEOUT_S = 1;
@@ -35,7 +37,14 @@ export type CallableKind = 'program' | 'agent';
 export type DoMode = 'program' | 'agent' | 'nested';
 export type CallStatus = 'succeeded' | 'failed' | 'timed_out' | 'cancelled' | 'skipped';
 export type WhenDecision = 'fired' | 'skipped' | 'skipped_self_run';
-export type SourceKind = 'cron' | 'store_event' | 'git_commit' | 'webhook' | 'manual';
+/** Closed discriminator of supported `AutomationSource` variants (specs/automations.md §3.2). */
+export type SourceKind =
+  | 'cron'
+  | 'store_event'
+  | 'git_commit'
+  | 'webhook'
+  | 'conversation'
+  | 'manual';
 export type AutomationNodeStatus = 'enabled' | 'paused' | 'deleted';
 export type AutomationStatusFilter = 'all' | 'enabled' | 'paused';
 
@@ -57,6 +66,7 @@ export const SOURCE_KINDS: readonly SourceKind[] = [
   'store_event',
   'git_commit',
   'webhook',
+  'conversation',
   'manual',
 ];
 
@@ -128,6 +138,7 @@ export type AutomationSource =
       readonly path_glob?: string;
     }
   | { readonly kind: 'webhook'; readonly provider: string; readonly event?: string }
+  | { readonly kind: 'conversation'; readonly hint?: string; readonly channel?: string }
   | { readonly kind: 'manual' };
 
 interface CallableShared {
@@ -270,6 +281,8 @@ export interface AutomationDraft {
   gitPathGlob: string;
   webhookProvider: string;
   webhookEvent: string;
+  conversationHint: string;
+  conversationChannel: string;
   whenKind: CallableKind;
   whenCode: string;
   whenPrompt: string;
@@ -403,6 +416,15 @@ function parseSource(raw: unknown): AutomationSource | null {
     if (!provider) return null;
     const event = asTrimmed(raw['event']);
     return event ? { kind: 'webhook', provider, event } : { kind: 'webhook', provider };
+  }
+  if (kind === 'conversation') {
+    const hint = asTrimmed(raw['hint']);
+    const channel = asTrimmed(raw['channel']);
+    return {
+      kind: 'conversation',
+      ...(hint ? { hint } : {}),
+      ...(channel ? { channel } : {}),
+    };
   }
   if (kind === 'manual') return { kind: 'manual' };
   return null;
@@ -732,6 +754,12 @@ function serializeSource(src: AutomationSource): Record<string, unknown> {
       return src.event
         ? { kind: 'webhook', provider: src.provider, event: src.event }
         : { kind: 'webhook', provider: src.provider };
+    case 'conversation':
+      return {
+        kind: 'conversation',
+        ...(src.hint ? { hint: src.hint } : {}),
+        ...(src.channel ? { channel: src.channel } : {}),
+      };
     case 'manual':
       return { kind: 'manual' };
   }
@@ -805,6 +833,8 @@ export function buildAutomationDraft(existing?: AutomationRecord): AutomationDra
       gitPathGlob: '',
       webhookProvider: '',
       webhookEvent: '',
+      conversationHint: '',
+      conversationChannel: '',
       whenKind: 'program',
       whenCode: 'return { fire: true, reason: "Ready to run" };',
       whenPrompt: '',
@@ -843,6 +873,8 @@ export function buildAutomationDraft(existing?: AutomationRecord): AutomationDra
     gitPathGlob: s.kind === 'git_commit' ? (s.path_glob ?? '') : '',
     webhookProvider: s.kind === 'webhook' ? s.provider : '',
     webhookEvent: s.kind === 'webhook' ? (s.event ?? '') : '',
+    conversationHint: s.kind === 'conversation' ? (s.hint ?? '') : '',
+    conversationChannel: s.kind === 'conversation' ? (s.channel ?? '') : '',
     whenKind: b.when.kind,
     whenCode: b.when.kind === 'program' ? b.when.code : '',
     whenPrompt: b.when.kind === 'agent' ? b.when.prompt : '',
@@ -1123,6 +1155,28 @@ export function validateAndBuildAutomation(
       source = event ? { kind: 'webhook', provider, event } : { kind: 'webhook', provider };
       break;
     }
+    case 'conversation': {
+      const hint = draft.conversationHint.trim();
+      if ([...hint].length > MAX_CONVERSATION_HINT_CHARS) {
+        errors.push({
+          field: 'conversationHint',
+          message: `Trigger hint must be ${MAX_CONVERSATION_HINT_CHARS} characters or fewer.`,
+        });
+      }
+      const channel = draft.conversationChannel.trim();
+      if (channel && !channel.replace(/^(?:channel:|#)/, '').trim()) {
+        errors.push({
+          field: 'conversationChannel',
+          message: 'Channel name is required after # or channel:.',
+        });
+      }
+      source = {
+        kind: 'conversation',
+        ...(hint ? { hint } : {}),
+        ...(channel ? { channel } : {}),
+      };
+      break;
+    }
     case 'manual':
       source = { kind: 'manual' };
       break;
@@ -1265,11 +1319,18 @@ export function sourceLabel(kind: SourceKind | string): string {
       return 'git_commit';
     case 'webhook':
       return 'webhook';
+    case 'conversation':
+      return 'Conversation';
     case 'manual':
       return 'manual';
     default:
       return kind;
   }
+}
+
+/** Returns the badge tone used to distinguish in-conversation triggers from background sources. */
+export function sourceTone(kind: SourceKind | string): BadgeTone {
+  return kind === 'conversation' ? 'info' : 'neutral';
 }
 
 export function summarizeSource(source: AutomationSource): string {
@@ -1284,6 +1345,13 @@ export function summarizeSource(source: AutomationSource): string {
       return [source.repo, source.branch ?? '', source.path_glob ?? ''].filter(Boolean).join(' · ');
     case 'webhook':
       return source.event ? `${source.provider} · ${source.event}` : source.provider;
+    case 'conversation': {
+      const ch = source.channel
+        ? `#${source.channel.replace(/^(?:channel:|#)/, '')}`
+        : '';
+      const parts = [source.hint ?? '', ch].filter(Boolean);
+      return parts.length > 0 ? parts.join(' · ') : 'In-conversation trigger';
+    }
     case 'manual':
       return 'Manual trigger only';
   }

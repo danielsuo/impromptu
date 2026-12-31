@@ -259,6 +259,7 @@ Tagged union (`kind`):
 | `git_commit` | `repo: string`, `branch?: string`, `path_glob?: string` | Git post-commit hook or `packages/github` push event ingested into Store. |
 | `store_event` | `event_kind: string`, `channel?: string`, `topic?: string` | Live Store SSE / `store/watch` subscription (includes in-band `store.emit` topics; `event_kind` avoids colliding with the `kind` tag). |
 | `webhook` | `provider: string`, `event?: string` | Authenticated inbound webhook routed through `cron/signal_ingest` (payload nested, never flattened). |
+| `conversation` | `hint?: string` (non-empty, `<= 240` chars), `channel?: string` (non-empty) | In-conversation agentic trigger (`[Slice D]`). Never cron-polled or event-dispatched by the daemon; `packages/turn` injects a compact, bounded, sanitized 1-line-per-rule index of active (`source:conversation` + `status:enabled`) rules into owner/trusted turn context (filtered by `channel` when set, omitted when empty, preserved across compaction), and the live chat agent invokes `automation.run_now(id, event)` mid-turn (or a user runs it via UI/CLI **Run now**). |
 | `manual` | *(none)* | Explicit `automation.run_now` from Chat, UI, or CLI only. |
 
 <!-- mdformat on -->
@@ -340,7 +341,7 @@ Tagged union (`kind`):
     -   `disabled_after_run: bool` (`true` when `one_shot` or circuit breaker
         auto-paused the rule)
 
-## 4. Push-Based Dispatch & Three Agentic-Trigger Modes
+## 4. Push-Based Dispatch & Four Agentic-Trigger Modes
 
 **Agents never poll or check for triggers.** The deterministic automation daemon
 in `packages/cron` `[Slice B]` owns every timer, subscription, lease, and
@@ -367,7 +368,7 @@ wakeup; idle agents stay asleep at `0` tokens:
     `automation_run` `Node` + `automation.run` `Edge`, and if `one_shot` and
     `do` succeeded, atomically CAS `enabled = false` (`status:paused`).
 
-### 4.1 Three Agentic-Trigger Modes
+### 4.1 Four Agentic-Trigger Modes
 
 <!-- mdformat off -->
 
@@ -376,6 +377,7 @@ wakeup; idle agents stay asleep at `0` tokens:
 | **1. Event-driven push** | `store_event`, `git_commit`, `webhook` | Stateless, read-only `Agent` (typically `allowed_tools: []`) classifying each pushed event into `WhenVerdict`. | **None.** Daemon pushes on arrival. |
 | **2. External / world-state check** | `cron` (daemon-scheduled tick) | Optional zero-token deterministic pre-filter `Program` (e.g., ETag/hash/status diff) that returns `{ fire: false, reason, next_check_after_s }` immediately or calls `await agent.invoke(...)` only when state changed. Pair with `next_check_after_s` for adaptive backoff and `guardrails.one_shot: true` for auto-disabling one-shot watches. | **Daemon timer only.** Zero long-lived polling agent. |
 | **3. In-band agent-emitted event** | `store_event(topic)` | Any active agent calls `store.emit(topic, payload)` (`CommitOp::EmitEvent`, carrying its `origin_automation_id` when inside a run); the daemon receives it over SSE and evaluates subscribed automations. | **None.** Transactional-outbox push. |
+| **4. In-conversation trigger** `[Slice D]` | `conversation` (`hint?`, `channel?`) | Any `Program` or `Agent` `when` predicate evaluated when a live chat agent matches the compact turn-context index and calls `automation.run_now(id, event)` mid-turn. | **None.** One bounded Store query per turn start (never cron-polled). |
 
 <!-- mdformat on -->
 
@@ -403,7 +405,7 @@ Chat, the Automations UI view, and the CLI all read and mutate the exact same
 | `automation.pause` | `two_way` | `id`, `expected_version?` | `{ automation, version }` (idempotent) |
 | `automation.resume` | `two_way` | `id`, `expected_version?` | `{ automation, version }` (clears `consecutive_failures` and `next_check_at_ms`) |
 | `automation.delete` | `one_way` | `id`, `expected_version?` | `{ id, deleted: true }` (tombstones rule; retains historical `automation_run` audit nodes) |
-| `automation.run_now` | `two_way` | `id`, `event?` (default `{}`), `skip_when?` (default `false`) | `{ run: AutomationRun }` (respects `allowed_tools`, `max_depth`, `timeout_s`, `budget`, and `one_shot`) |
+| `automation.run_now` | `two_way` | `id`, `event?` (default `{}`), `skip_when?` (default `false`) | `{ run: AutomationRun }` (respects `allowed_tools`, `max_depth`, `timeout_s`, `budget`, `ignore_self_runs`, `max_consecutive_failures`, and `one_shot`; when invoked from a live agent turn on a `conversation` rule, records `source_kind: "conversation"` and also enforces `enabled`, `next_check_at_ms`, `cooldown_s`, `max_fires_per_hour`, and `dedup_key`, while UI/CLI **Run now** preserves manual override with `source_kind: "manual"`) |
 
 <!-- mdformat on -->
 
@@ -438,7 +440,7 @@ Every `create`/`update` `MUST` validate `source` (including `CronExpr` and IANA
 
 ```text
 imp automation create --file <rule.json>
-imp automation list [--status enabled|paused|all] [--json]
+imp automation list [--status enabled|paused|all] [--source cron|git_commit|store_event|webhook|conversation|manual] [--json]
 imp automation get <id> [--runs <n>] [--json]
 imp automation update <id> --file <patch.json> [--expected-version <v>]
 imp automation pause <id>
@@ -469,3 +471,10 @@ on `impromptu_core` in `[dependencies]`:
     `core::protocol` or CLI wiring in `imp/` takes explicit protected-root
     approval), `automation.*` Chat tools, Automations UI view, and
     `imp automation` CLI.
+-   **Slice D:** `AutomationSource::Conversation` (`hint?`, `channel?`) in
+    `packages/cron` and `packages/cron/ui`, plus automatic compact, bounded
+    (`<= 24` rules, `<= 4096` B, scan `<= 256`), sanitized, compaction-proof
+    turn-context injection in `packages/turn` reading `automation` `Node`s
+    directly via `impromptu_core::state` (`StoreBackend` / `TurnStoreResolver` /
+    `PluginStoreHost` / `AttachedBackend`) with zero `core/` or `imp/` edits and
+    zero new normal sibling crate edges.

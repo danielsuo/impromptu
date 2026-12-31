@@ -926,9 +926,36 @@ describe(
       assert.equal((body2['when'] as Record<string, unknown>)['kind'], 'agent');
       assert.equal((body2['do'] as Record<string, unknown>)['kind'], 'agent');
 
-      const rowModes = await evalJs<Array<{ title: string; when: string; doMode: string; oneShot: boolean }>>(`
+      // Create in-conversation automation (conversation, optional hint + channel).
+      await waitFor(`document.querySelector('imp-toast')?.textContent?.includes('Created') === true`);
+      await evalJs(`window.__clearToasts()`);
+      await waitFor(`document.querySelector('.auto-drawer')?.dataset.state === 'closed'`);
+      await clickSelector('imp-button[data-action="new-automation"]');
+      await waitFor(`document.querySelector('.auto-drawer')?.dataset.mode === 'create' && document.querySelector('.auto-drawer')?.dataset.state === 'open'`);
+      await setControlValue('imp-input[name="title"]', 'Capture UI screenshots');
+      await clickSelector('imp-select[name="source_kind"] [data-part="trigger"]');
+      await waitFor(`Boolean(document.querySelector('.imp-select-option[data-value="conversation"]'))`);
+      await clickSelector('.imp-select-option[data-value="conversation"]');
+      await waitFor(`document.querySelector('[data-part="source-config"]')?.dataset.sourceKind === 'conversation'`);
+      await setControlValue('imp-input[name="conversation_hint"]', 'When discussing a UI change');
+      await setControlValue('imp-input[name="conversation_channel"]', 'design');
+      await clickSelector('imp-button[data-action="form-submit"]');
+      await waitFor(`document.querySelectorAll('[data-part="automation-row"]').length === 3`);
+
+      const put3 = ((commits[2]!['ops'] as Array<Record<string, unknown>>)[0]!['PutNode']) as Record<string, unknown>;
+      const body3 = put3['body'] as Record<string, unknown>;
+      assert.deepEqual(body3['source'], {
+        kind: 'conversation',
+        hint: 'When discussing a UI change',
+        channel: 'design',
+      });
+      assert.ok((put3['tags'] as string[]).includes('source:conversation'));
+
+      const rowModes = await evalJs<Array<{ title: string; sourceKind: string; sourceBadge: string; when: string; doMode: string; oneShot: boolean }>>(`
         Array.from(document.querySelectorAll('[data-part="automation-row"]')).map((r) => ({
           title: r.querySelector('.auto-row-title').textContent,
+          sourceKind: r.dataset.sourceKind,
+          sourceBadge: r.querySelector('[data-part="source-badge"]')?.textContent?.trim() ?? '',
           when: r.dataset.whenKind,
           doMode: r.dataset.doMode,
           oneShot: Boolean(r.querySelector('[data-part="one-shot-badge"]')),
@@ -936,6 +963,22 @@ describe(
       `);
       assert.ok(rowModes.some((r) => r.title === 'Nightly digest check' && r.when === 'program' && r.doMode === 'nested' && r.oneShot));
       assert.ok(rowModes.some((r) => r.title === 'Triage blocked tasks' && r.when === 'agent' && r.doMode === 'agent' && !r.oneShot));
+      assert.ok(rowModes.some((r) => r.title === 'Capture UI screenshots' && r.sourceKind === 'conversation' && r.sourceBadge === 'Conversation' && r.when === 'program'));
+
+      // Re-open Edit drawer on the conversation rule to confirm hint/channel round-trip.
+      await waitFor(`document.querySelector('.auto-drawer')?.dataset.state === 'closed'`);
+      await evalJs(`window.__clearToasts()`);
+      await maybeShot('02a-conversation-list-desktop-dark');
+      await clickSelector('[data-source-kind="conversation"] imp-button[data-action="edit"]');
+      await waitFor(`document.querySelector('.auto-drawer')?.dataset.mode === 'edit' && document.querySelector('[data-part="source-config"]')?.dataset.sourceKind === 'conversation'`);
+      const editVals = await evalJs<{ hint: string; channel: string }>(`({
+        hint: document.querySelector('imp-input[name="conversation_hint"]')?.value ?? '',
+        channel: document.querySelector('imp-input[name="conversation_channel"]')?.value ?? '',
+      })`);
+      assert.deepEqual(editVals, { hint: 'When discussing a UI change', channel: 'design' });
+      await evalJs(`document.querySelector('.auto-drawer').scrollTop = 0; window.__clearToasts();`);
+      await new Promise((r) => setTimeout(r, 200));
+      await maybeShot('02b-conversation-drawer-desktop-dark');
     });
 
     it('2. inspects edge-backed run history (skipped + backoff, fired + nested trace, failed, self-run) and triggers Run now', async () => {

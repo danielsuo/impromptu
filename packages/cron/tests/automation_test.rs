@@ -2267,3 +2267,573 @@ async fn run_now_self_call_no_deadlock_and_scoped_caller_bounds() {
         .next_check_at_ms;
     assert_eq!(after_backoff, before_backoff);
 }
+
+#[tokio::test]
+async fn conversation_source_crud_cli_non_polling_and_guardrails() {
+    use impromptu_core::state::StoreEvent;
+    use impromptu_cron::automation::{
+        matches_git_commit, matches_store_event, matches_webhook, AutomationSourceKind,
+        MAX_CONVERSATION_HINT_CHARS,
+    };
+
+    let store: Arc<dyn StoreBackend> = impromptu_store::in_memory_store().as_hooked_backend();
+    let t0 = 1_700_000_000_000_i64;
+    let clock = Arc::new(AtomicI64::new(t0));
+    let clk = Arc::clone(&clock);
+    let dispatcher = always_fire_dispatcher();
+    let rt = Arc::new(
+        CronRuntime::with_store(Vec::new(), 60, Arc::clone(&store))
+            .unwrap()
+            .with_callable_dispatcher(Arc::clone(&dispatcher) as _)
+            .with_automation_tool_ceiling(BTreeSet::from(["read_file".to_string()]))
+            .with_automation_clock(Arc::new(move || clk.load(Ordering::SeqCst))),
+    );
+    let tools = tool_map(&rt);
+
+    // 1. Validation: blank hint, blank channel, oversized hint, unknown field rejected.
+    for bad_source in [
+        json!({ "kind": "conversation", "hint": "   " }),
+        json!({ "kind": "conversation", "channel": "   " }),
+        json!({ "kind": "conversation", "channel": "#" }),
+        json!({ "kind": "conversation", "channel": "channel:" }),
+        json!({ "kind": "conversation", "hint": "x".repeat(MAX_CONVERSATION_HINT_CHARS + 1) }),
+        json!({ "kind": "conversation", "extra": true }),
+    ] {
+        let err = call_tool(
+            &tools,
+            TOOL_AUTOMATION_CREATE,
+            json!({
+                "id": "bad-conv",
+                "title": "Bad",
+                "source": bad_source,
+                "when": { "kind": "program", "code": "WHEN" },
+                "do": { "kind": "program", "code": "return 1;" }
+            }),
+            None,
+        )
+        .await;
+        assert!(err.is_err(), "expected rejection for {bad_source}");
+    }
+
+    // 2. Full CRUD via `automation.*` tools + `source:conversation` tag.
+    let created: AutomationVersionedRes = serde_json::from_value(
+        call_tool(
+            &tools,
+            TOOL_AUTOMATION_CREATE,
+            json!({
+                "id": "conv-ui",
+                "title": "Capture UI shots",
+                "source": {
+                    "kind": "conversation",
+                    "hint": "  When discussing a UI change  ",
+                    "channel": "  design  "
+                },
+                "when": { "kind": "agent", "prompt": "WHEN: verify UI topic" },
+                "do": { "kind": "program", "code": "return input;" },
+                "guardrails": {
+                    "cooldown_s": 60,
+                    "max_fires_per_hour": 2,
+                    "dedup_key": "key"
+                }
+            }),
+            None,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        created.automation.source,
+        AutomationSource::Conversation {
+            hint: Some("When discussing a UI change".into()),
+            channel: Some("design".into()),
+        }
+    );
+    let raw_node = store
+        .node_get(&automation_node_id("default", "conv-ui"))
+        .unwrap()
+        .unwrap();
+    assert!(raw_node.has_tag("source:conversation"));
+    assert!(raw_node.has_tag("status:enabled"));
+
+    let listed: AutomationListRes = serde_json::from_value(
+        call_tool(
+            &tools,
+            TOOL_AUTOMATION_LIST,
+            json!({ "source_kind": "conversation", "status": "enabled" }),
+            None,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(listed.items.len(), 1);
+    assert_eq!(listed.items[0].automation.id, "conv-ui");
+
+    // 3. Never cron-polled or event-dispatched.
+    let src = &created.automation.source;
+    let ev = StoreEvent {
+        seq: 1,
+        kind: EVENT_STORE_EMIT.into(),
+        actor: "lead".into(),
+        target: "channel:design".into(),
+        payload: json!({ "channel": "design", "topic": "ui" }),
+        created_at: t0,
+        client_op_id: None,
+    };
+    assert!(!matches_store_event(src, &ev));
+    assert!(!matches_git_commit(src, "org/repo", Some("main"), &[]));
+    assert!(!matches_webhook(src, "github", Some("push")));
+    assert_eq!(
+        rt.dispatch_cron_tick_at("default", "conv-ui", t0 as u64, t0, CancellationToken::new())
+            .await
+            .unwrap(),
+        DispatchOutcome::Gated(GateReason::SourceMismatch)
+    );
+    let sig_err = rt.ingest_signal_req(
+        SignalIngestReq {
+            trigger_id: Some(automation_node_id("default", "conv-ui")),
+            payload: Some(json!({ "source_kind": "conversation" })),
+            ..Default::default()
+        },
+        t0 as u64,
+    );
+    assert!(sig_err.is_err(), "signal_ingest must reject conversation automation");
+
+    // Flipping a cron rule to conversation gates stale cron ticks with SourceMismatch.
+    call_tool(
+        &tools,
+        TOOL_AUTOMATION_CREATE,
+        json!({
+            "id": "flip-me",
+            "title": "Flip rule",
+            "source": { "kind": "cron", "expr": "* * * * *" },
+            "when": { "kind": "program", "code": "WHEN" },
+            "do": { "kind": "program", "code": "return 1;" }
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+    call_tool(
+        &tools,
+        TOOL_AUTOMATION_UPDATE,
+        json!({
+            "id": "flip-me",
+            "source": { "kind": "conversation", "hint": "Now conversational" }
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rt.dispatch_cron_tick_at("default", "flip-me", t0 as u64, t0, CancellationToken::new())
+            .await
+            .unwrap(),
+        DispatchOutcome::Gated(GateReason::SourceMismatch)
+    );
+
+    // 4. In-turn `automation.run_now` records `source_kind: conversation` and enforces
+    //    cooldown, dedup_key, max_fires_per_hour, and enabled; CLI/UI keeps manual override.
+    let r1: AutomationRunNowRes = serde_json::from_value(
+        call_tool(
+            &tools,
+            TOOL_AUTOMATION_RUN_NOW,
+            json!({ "id": "conv-ui", "event": { "key": "k1" } }),
+            None,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r1.run.source_kind, AutomationSourceKind::Conversation);
+    assert_eq!(r1.run.when_decision, WhenDecision::Fired);
+    assert_eq!(r1.run.do_status, CallStatus::Succeeded);
+
+    // Within 60s cooldown -> gated.
+    clock.store(t0 + 10_000, Ordering::SeqCst);
+    let cd_err = call_tool(
+        &tools,
+        TOOL_AUTOMATION_RUN_NOW,
+        json!({ "id": "conv-ui", "event": { "key": "k2" } }),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(cd_err.contains("Cooldown"), "expected Cooldown, got: {cd_err}");
+
+    // Past cooldown, duplicate dedup_key -> gated.
+    clock.store(t0 + 61_000, Ordering::SeqCst);
+    let dup_err = call_tool(
+        &tools,
+        TOOL_AUTOMATION_RUN_NOW,
+        json!({ "id": "conv-ui", "event": { "key": "k1" } }),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(dup_err.contains("Duplicate"), "expected Duplicate, got: {dup_err}");
+
+    // Fresh key succeeds (2nd fire in hour).
+    let r2: AutomationRunNowRes = serde_json::from_value(
+        call_tool(
+            &tools,
+            TOOL_AUTOMATION_RUN_NOW,
+            json!({ "id": "conv-ui", "event": { "key": "k2" } }),
+            None,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r2.run.source_kind, AutomationSourceKind::Conversation);
+
+    // 3rd fire within the hour -> RateLimited.
+    clock.store(t0 + 125_000, Ordering::SeqCst);
+    let rl_err = call_tool(
+        &tools,
+        TOOL_AUTOMATION_RUN_NOW,
+        json!({ "id": "conv-ui", "event": { "key": "k3" } }),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(rl_err.contains("RateLimited"), "expected RateLimited, got: {rl_err}");
+
+    // Pause blocks in-turn `automation.run_now`, while manual CLI/UI `run_now` still runs.
+    let paused: AutomationVersionedRes = serde_json::from_value(
+        call_tool(&tools, TOOL_AUTOMATION_PAUSE, json!({ "id": "conv-ui" }), None)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!paused.automation.enabled);
+    let dis_err = call_tool(
+        &tools,
+        TOOL_AUTOMATION_RUN_NOW,
+        json!({ "id": "conv-ui", "event": { "key": "k4" } }),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(dis_err.contains("Disabled"), "expected Disabled, got: {dis_err}");
+
+    let manual_res = rt
+        .run_automation_now(
+            AutomationRunNowReq {
+                store: None,
+                tenant_id: None,
+                id: "conv-ui".into(),
+                event: Some(json!({ "key": "manual-override" })),
+                skip_when: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(manual_res.run.source_kind, AutomationSourceKind::Manual);
+    assert_eq!(manual_res.run.do_status, CallStatus::Succeeded);
+
+    // Resume, update (bare conversation), and delete via tools.
+    let resumed: AutomationVersionedRes = serde_json::from_value(
+        call_tool(&tools, TOOL_AUTOMATION_RESUME, json!({ "id": "conv-ui" }), None)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(resumed.automation.enabled);
+    let updated: AutomationVersionedRes = serde_json::from_value(
+        call_tool(
+            &tools,
+            TOOL_AUTOMATION_UPDATE,
+            json!({
+                "id": "conv-ui",
+                "expected_version": resumed.version,
+                "source": { "kind": "conversation" }
+            }),
+            None,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        updated.automation.source,
+        AutomationSource::Conversation {
+            hint: None,
+            channel: None,
+        }
+    );
+    let deleted: AutomationDeleteRes = serde_json::from_value(
+        call_tool(&tools, TOOL_AUTOMATION_DELETE, json!({ "id": "conv-ui" }), None)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(deleted.deleted);
+
+    // 5. Full CLI round-trip (help, create, list --source conversation, update, pause, resume,
+    //    run-now, runs, delete --yes).
+    let tmp = tempfile::tempdir().unwrap();
+    let rule_path = tmp.path().join("conv.json");
+    std::fs::write(
+        &rule_path,
+        serde_json::to_string(&json!({
+            "id": "cli-conv",
+            "title": "CLI perf check",
+            "source": { "kind": "conversation", "hint": "When citing a speedup", "channel": "perf" },
+            "when": { "kind": "program", "code": "WHEN" },
+            "do": { "kind": "program", "code": "return { ok: true };" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let patch_path = tmp.path().join("patch.json");
+    std::fs::write(
+        &patch_path,
+        serde_json::to_string(&json!({
+            "source": { "kind": "conversation", "hint": "When citing any benchmark" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cli = |args: &[&str]| {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let rt_c = Arc::clone(&rt);
+        async move { run_automation_cli_with_runtime(&owned, &rt_c).await }
+    };
+    let help = cli(&["--help"]).await.unwrap();
+    assert!(help.contains("conversation"));
+    let rule_s = rule_path.to_string_lossy().into_owned();
+    let patch_s = patch_path.to_string_lossy().into_owned();
+    assert!(cli(&["create", "--file", &rule_s]).await.unwrap().contains("cli-conv"));
+    let list_out = cli(&["list", "--source", "conversation"]).await.unwrap();
+    assert!(list_out.contains("cli-conv\tenabled\tconversation\t"));
+    assert!(cli(&["update", "cli-conv", "--file", &patch_s]).await.unwrap().contains("cli-conv"));
+    assert!(cli(&["pause", "cli-conv"]).await.unwrap().contains("cli-conv"));
+    assert!(cli(&["resume", "cli-conv"]).await.unwrap().contains("cli-conv"));
+    let run_out = cli(&["run-now", "cli-conv", "--event", r#"{"metric":"p99"}"#, "--json"])
+        .await
+        .unwrap();
+    assert!(run_out.contains("\"succeeded\""));
+    assert!(cli(&["runs", "cli-conv"]).await.unwrap().contains("when=fired"));
+    assert!(cli(&["delete", "cli-conv", "--yes"]).await.unwrap().contains("cli-conv"));
+    assert!(!cli(&["list", "--source", "conversation"]).await.unwrap().contains("cli-conv"));
+}
+
+struct ScriptedTurnModel {
+    requests: Mutex<Vec<Vec<impromptu_turn::Message>>>,
+    replies: Mutex<std::collections::VecDeque<impromptu_turn::ModelReply>>,
+}
+
+impl impromptu_turn::Model for ScriptedTurnModel {
+    fn complete<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        msgs: &'life1 [impromptu_turn::Message],
+        _tools: &'life2 [Value],
+        _sink: impromptu_turn::ChunkSink<'life3>,
+    ) -> RefFut<'async_trait, Result<impromptu_turn::ModelReply, String>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.requests.lock().unwrap().push(msgs.to_vec());
+        let next = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| "script exhausted".to_string());
+        Box::pin(async move { next })
+    }
+}
+
+#[tokio::test]
+async fn conversation_automation_live_turn_run_now_one_shot_disappears_next_turn() {
+    use impromptu_cron::automation::AutomationSourceKind;
+    use impromptu_turn::{
+        ContextToolExt, ContextTurnExt, ModelReply, ToolCall, Turn,
+        CONVERSATION_AUTOMATIONS_HEADER,
+    };
+
+    let mem_store = impromptu_store::in_memory_store();
+    let store: Arc<dyn StoreBackend> = mem_store.as_hooked_backend();
+    let dispatcher = always_fire_dispatcher();
+    let rt = Arc::new(
+        CronRuntime::with_store(Vec::new(), 60, Arc::clone(&store))
+            .unwrap()
+            .with_callable_dispatcher(Arc::clone(&dispatcher) as _),
+    );
+    let tools = tool_map(&rt);
+
+    // One-shot rule in #design, persistent global rule, and unrelated #ops rule.
+    call_tool(
+        &tools,
+        TOOL_AUTOMATION_CREATE,
+        json!({
+            "id": "auto-ui-once",
+            "title": "Capture UI screenshots",
+            "source": {
+                "kind": "conversation",
+                "hint": "When discussing a UI change",
+                "channel": "design"
+            },
+            "when": { "kind": "agent", "prompt": "WHEN: UI change mentioned" },
+            "do": { "kind": "program", "code": "return { captured: true };" },
+            "guardrails": { "one_shot": true }
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+    call_tool(
+        &tools,
+        TOOL_AUTOMATION_CREATE,
+        json!({
+            "id": "auto-perf-keep",
+            "title": "Verify perf claim",
+            "source": { "kind": "conversation", "hint": "When citing a benchmark" },
+            "when": { "kind": "program", "code": "WHEN" },
+            "do": { "kind": "program", "code": "return { verified: true };" }
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+    call_tool(
+        &tools,
+        TOOL_AUTOMATION_CREATE,
+        json!({
+            "id": "auto-ops-hidden",
+            "title": "Ops only",
+            "source": { "kind": "conversation", "hint": "On release", "channel": "ops" },
+            "when": { "kind": "program", "code": "WHEN" },
+            "do": { "kind": "program", "code": "return 1;" }
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let model = Arc::new(ScriptedTurnModel {
+        requests: Mutex::new(Vec::new()),
+        replies: Mutex::new(std::collections::VecDeque::from([
+            // Turn 1, step 1: invoke `automation.run_now` mid-conversation.
+            ModelReply {
+                calls: vec![ToolCall {
+                    id: "tc-1".into(),
+                    name: TOOL_AUTOMATION_RUN_NOW.into(),
+                    args: json!({
+                        "id": "auto-ui-once",
+                        "event": { "topic": "button spacing", "channel": "design" }
+                    }),
+                    signature: None,
+                }],
+                ..Default::default()
+            },
+            // Turn 1, step 2: finish reply after tool result.
+            ModelReply {
+                text: "Captured screenshots.".into(),
+                ..Default::default()
+            },
+            // Turn 2, step 1: reply on follow-up turn.
+            ModelReply {
+                text: "Looks good.".into(),
+                ..Default::default()
+            },
+        ])),
+    });
+
+    let mut ctx = Context::with_model(Arc::clone(&model) as _);
+    Turn::default().register(&mut ctx);
+    ctx.set_system_prompt("You are a helpful assistant.");
+    // Register via `StoreRouter::register` to exercise the live `PluginStoreHost` path.
+    impromptu_store::StoreRouter::new(mem_store, Caller::new("lead")).register(&mut ctx);
+    for func in automation_tool_funcs(Arc::clone(&rt)) {
+        ctx.tool(func);
+    }
+
+    let done = Arc::new(AtomicUsize::new(0));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let (dc, dn) = (Arc::clone(&done), Arc::clone(&notify));
+    ctx.on("track-done", ["turn.done"], move |_, _| {
+        dc.fetch_add(1, Ordering::Release);
+        dn.notify_one();
+        async { Ok(impromptu_core::Output::default()) }
+    });
+    ctx.source(move |sink, _| {
+        let (done, notify) = (Arc::clone(&done), Arc::clone(&notify));
+        async move {
+            sink.push(Event::new(
+                "external",
+                json!({ "source": "u", "text": "Let us adjust the button UI", "channel": "design" }),
+            ));
+            while done.load(Ordering::Acquire) < 1 {
+                notify.notified().await;
+            }
+            sink.push(Event::new(
+                "external",
+                json!({ "source": "u", "text": "Follow-up UI tweak", "channel": "design" }),
+            ));
+            while done.load(Ordering::Acquire) < 2 {
+                notify.notified().await;
+            }
+            sink.push(Event::new("shutdown", Value::Null));
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), ctx.run())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Verify `when` + `do` ran, `AutomationRun` + `automation.run` Edge persisted, and
+    // `one_shot` auto-disabled the rule.
+    let runs = store_list_automation_runs(store.as_ref(), None, "auto-ui-once", Some(10)).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].source_kind, AutomationSourceKind::Conversation);
+    assert_eq!(runs[0].when_decision, WhenDecision::Fired);
+    assert_eq!(runs[0].do_status, CallStatus::Succeeded);
+    assert_eq!(runs[0].do_output, Some(json!({ "done": true })));
+    assert_eq!(
+        runs[0].trigger_payload,
+        json!({ "topic": "button spacing", "channel": "design" })
+    );
+    assert!(runs[0].disabled_after_run);
+
+    let auto_nid = automation_node_id("default", "auto-ui-once");
+    let edges = store
+        .edge_list_kind(Some(&auto_nid), None, Some(AutomationRunEdge::KIND))
+        .unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(
+        edges[0].dst,
+        format!("node:{}", automation_run_node_id("auto-ui-once", &runs[0].run_id))
+    );
+
+    let after_node = store.node_get(&auto_nid).unwrap().unwrap();
+    assert!(after_node.has_tag("status:paused"));
+    assert!(!after_node.has_tag("status:enabled"));
+    assert_eq!(after_node.body["enabled"], json!(false));
+
+    // Turn 1 saw `auto-ui-once` + `auto-perf-keep` (not `auto-ops-hidden`);
+    // Turn 2 immediately omits `auto-ui-once` while retaining `auto-perf-keep`.
+    let reqs = model.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3);
+    let t1_sys = &reqs[0][0].content;
+    assert!(t1_sys.contains(CONVERSATION_AUTOMATIONS_HEADER), "{t1_sys}");
+    assert!(
+        t1_sys.contains("- auto-ui-once: Capture UI screenshots — Trigger: When discussing a UI change"),
+        "{t1_sys}"
+    );
+    assert!(t1_sys.contains("- auto-perf-keep: Verify perf claim — Trigger: When citing a benchmark"));
+    assert!(!t1_sys.contains("auto-ops-hidden"));
+
+    let t2_sys = &reqs[2][0].content;
+    assert!(t2_sys.contains(CONVERSATION_AUTOMATIONS_HEADER), "{t2_sys}");
+    assert!(!t2_sys.contains("auto-ui-once"), "one_shot rule must disappear on next turn: {t2_sys}");
+    assert!(t2_sys.contains("auto-perf-keep"));
+}

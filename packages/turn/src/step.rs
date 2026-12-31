@@ -690,6 +690,7 @@ pub(crate) struct TurnCursor {
     pub steps_since_write: u32,
     pub last_tool_batch_sig: Option<u64>,
     pub identical_tool_streak: u32,
+    pub conversation_automations: Option<String>,
 }
 
 impl TurnCursor {
@@ -701,6 +702,7 @@ impl TurnCursor {
         self.steps_since_write = 0;
         self.last_tool_batch_sig = None;
         self.identical_tool_streak = 0;
+        self.conversation_automations = None;
     }
 
     pub(crate) fn flush_partial_tool_results(&mut self, ctx: &mut Context) {
@@ -1555,6 +1557,9 @@ pub(crate) async fn step_model(
         let has_file_write_tool =
             specs.iter().filter_map(|s| s["name"].as_str()).any(is_file_write_tool);
         let mut wire_msgs = stamp_wire_messages(&msgs, &current_wire_now_stamp(&eff_cfg.timezone));
+        if let Some(ref sec) = t.conversation_automations {
+            crate::turn::ensure_wire_conversation_automations(&mut wire_msgs, sec);
+        }
         if let Some(notice) = compaction_progress_notice(
             t.compactions_since_progress,
             eff_cfg.max_compactions_per_turn,

@@ -2,10 +2,22 @@
 //! `ModelReply`, `StreamChunk`, `DoorClass`, `StatePatch`, `TurnState`, `TurnDirective`) and
 //! `Context` / `Input` / `Output` / `Event` extension traits extracted from `impromptu_core`.
 
+mod automations;
 mod context;
 mod model;
 mod state;
 mod wire;
+
+pub(crate) use automations::{
+    ensure_wire_conversation_automations, is_only_conversation_automations_section,
+    load_turn_conversation_automations,
+};
+pub use automations::{
+    load_conversation_automations_section, render_conversation_automations_section,
+    ConversationAutomationFilter, CONVERSATION_AUTOMATIONS_HEADER, MAX_CONVERSATION_AUTOMATIONS,
+    MAX_CONVERSATION_AUTOMATIONS_BYTES, MAX_CONVERSATION_AUTOMATION_SCAN,
+    MAX_CONVERSATION_AUTOMATION_TITLE_CHARS, MAX_CONVERSATION_AUTOMATION_TRIGGER_CHARS,
+};
 
 pub(crate) use context::{
     mark_tool_specs_explicit, merge_core_tool_auth_specs, record_explicit_tool_name,

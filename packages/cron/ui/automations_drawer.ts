@@ -39,6 +39,7 @@ import {
   formatJsonPreview,
   hasNonDefaultAdvanced,
   sourceLabel,
+  sourceTone,
   summarizeSource,
   whenDecisionMeta,
 } from './automations_model.js';
@@ -48,6 +49,7 @@ const SOURCE_OPTIONS: readonly SelectOption[] = [
   { value: 'store_event', label: 'Store event (store_event)', description: 'Live SSE / store.emit push' },
   { value: 'git_commit', label: 'Git commit (git_commit)', description: 'Repository push or commit hook' },
   { value: 'webhook', label: 'Webhook (webhook)', description: 'Authenticated inbound signal' },
+  { value: 'conversation', label: 'Conversation (conversation)', description: 'In-turn trigger invoked by the live agent' },
   { value: 'manual', label: 'Manual (manual)', description: 'Run now from Chat, UI, or CLI only' },
 ];
 
@@ -530,7 +532,11 @@ export function renderHistoryDrawer(
       dot: true,
       part: 'detail-status',
     }),
-    mkBadge(doc, sourceLabel(b.source.kind), { variant: 'outline', part: 'detail-source' }),
+    mkBadge(doc, sourceLabel(b.source.kind), {
+      variant: 'outline',
+      tone: sourceTone(b.source.kind),
+      part: 'detail-source',
+    }),
     mkBadge(doc, `when: ${wm.label}`, { tone: wm.tone, part: 'detail-when' }),
     mkBadge(doc, `do: ${dm.label}`, { tone: dm.tone, part: 'detail-do' }),
   );
@@ -940,6 +946,43 @@ export function renderFormDrawer(
         ),
       );
       nodes.push(grid);
+    } else if (draft.sourceKind === 'conversation') {
+      const he = errOf('conversationHint');
+      const ce = errOf('conversationChannel');
+      nodes.push(
+        mkField(
+          doc,
+          'Trigger hint',
+          mkInput(doc, {
+            name: 'conversation_hint',
+            value: draft.conversationHint,
+            placeholder: 'Optional (e.g. When discussing a UI change)',
+            disabled: saving,
+            invalid: Boolean(he),
+            onInput: (v) => { draft.conversationHint = v; },
+          }),
+          { fieldKey: 'conversationHint', ...(he ? { error: he } : {}) },
+        ),
+        mkField(
+          doc,
+          'Channel',
+          mkInput(doc, {
+            name: 'conversation_channel',
+            value: draft.conversationChannel,
+            placeholder: 'Optional (all channels if empty)',
+            disabled: saving,
+            invalid: Boolean(ce),
+            onInput: (v) => { draft.conversationChannel = v; },
+          }),
+          { fieldKey: 'conversationChannel', ...(ce ? { error: ce } : {}) },
+        ),
+        mkEl(
+          doc,
+          'p',
+          'auto-muted-note',
+          'Indexed into active chat turns with no polling. Fires when the agent calls automation.run_now or via Run now.',
+        ),
+      );
     } else {
       nodes.push(
         mkEl(doc, 'p', 'auto-muted-note', 'Fires only when triggered via Run now, Chat, or CLI.'),
@@ -955,6 +998,7 @@ export function renderFormDrawer(
       val === 'store_event' ||
       val === 'git_commit' ||
       val === 'webhook' ||
+      val === 'conversation' ||
       val === 'manual'
     ) {
       draft.sourceKind = val as SourceKind;

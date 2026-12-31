@@ -37,6 +37,7 @@ Usage: impromptu-cron automation <subcommand> [options]
 Subcommands:
   create   --file <rule.json> [--json]
   list     [--status enabled|paused|all] [--source <kind>] [--query <q>] [--limit <n>] [--cursor <c>] [--json]
+           (source kinds: cron|git_commit|store_event|webhook|conversation|manual)
   get      <id> [--runs <n>] [--json]
   update   <id> --file <patch.json> [--expected-version <v>] [--json]
   pause    <id> [--expected-version <v>] [--json]

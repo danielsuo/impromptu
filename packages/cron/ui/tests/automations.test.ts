@@ -274,12 +274,14 @@ describe('packages/cron/ui — manifest, budgets & hygiene', () => {
 });
 
 describe('packages/cron/ui — automations_model', () => {
-  it('parses all 5 source kinds, hides tombstones/deleted/malformed, and serializes strict §3.1 keys', () => {
+  it('parses all 6 source kinds, hides tombstones/deleted/malformed, and serializes strict §3.1 keys', () => {
     const sources = [
       { kind: 'cron', expr: '0 9 * * mon-fri', tz: 'America/Los_Angeles' },
       { kind: 'store_event', event_kind: 'task.updated', channel: 'ops', topic: 'deploy' },
       { kind: 'git_commit', repo: 'org/repo', branch: 'main', path_glob: 'src/**' },
       { kind: 'webhook', provider: 'github', event: 'push' },
+      { kind: 'conversation', hint: 'When discussing a UI change', channel: 'design' },
+      { kind: 'conversation' },
       { kind: 'manual' },
     ];
     for (const source of sources) {
@@ -295,6 +297,65 @@ describe('packages/cron/ui — automations_model', () => {
       }
       assert.equal('extra_unknown_field' in ser, false);
       assert.ok(model.summarizeSource(rec.body.source).length > 0);
+    }
+
+    assert.equal(model.sourceLabel('conversation'), 'Conversation');
+    assert.equal(model.sourceTone('conversation'), 'info');
+    assert.equal(model.sourceTone('manual'), 'neutral');
+    assert.equal(
+      model.summarizeSource({ kind: 'conversation', hint: 'When citing perf', channel: '#perf' }),
+      'When citing perf · #perf',
+    );
+    assert.equal(model.summarizeSource({ kind: 'conversation' }), 'In-conversation trigger');
+
+    // Conversation draft validation, trimming, hint cap, and edit round-trip.
+    const convDraft = model.buildAutomationDraft();
+    convDraft.title = 'Capture UI shots';
+    convDraft.sourceKind = 'conversation';
+    convDraft.conversationHint = '  When discussing a UI change  ';
+    convDraft.conversationChannel = '  design  ';
+    const convBuilt = model.validateAndBuildAutomation(convDraft, { nowMs: 1_700_000_000_000 });
+    assert.equal(convBuilt.ok, true);
+    if (convBuilt.ok) {
+      assert.deepEqual(convBuilt.body.source, {
+        kind: 'conversation',
+        hint: 'When discussing a UI change',
+        channel: 'design',
+      });
+      assert.deepEqual(
+        model.projectAutomationTags(convBuilt.body, 'default', 'enabled'),
+        ['automation', 'tenant:default', 'source:conversation', 'status:enabled'],
+      );
+      const convRec = model.parseAutomationNode(makeRawRule({
+        tags: ['automation', 'tenant:default', 'source:conversation', 'status:enabled'],
+        body: model.serializeAutomationBody(convBuilt.body),
+      }))!;
+      const editDraft = model.buildAutomationDraft(convRec);
+      assert.equal(editDraft.sourceKind, 'conversation');
+      assert.equal(editDraft.conversationHint, 'When discussing a UI change');
+      assert.equal(editDraft.conversationChannel, 'design');
+    }
+    const bareConv = model.buildAutomationDraft();
+    bareConv.title = 'Bare conversation rule';
+    bareConv.sourceKind = 'conversation';
+    bareConv.conversationHint = '   ';
+    bareConv.conversationChannel = '   ';
+    const bareBuilt = model.validateAndBuildAutomation(bareConv, { nowMs: 1_700_000_000_000 });
+    assert.equal(bareBuilt.ok, true);
+    if (bareBuilt.ok) {
+      assert.deepEqual(bareBuilt.body.source, { kind: 'conversation' });
+      assert.deepEqual(model.serializeAutomationBody(bareBuilt.body)['source'], { kind: 'conversation' });
+    }
+    const longConv = model.buildAutomationDraft();
+    longConv.title = 'Too long hint';
+    longConv.sourceKind = 'conversation';
+    longConv.conversationHint = 'x'.repeat(model.MAX_CONVERSATION_HINT_CHARS + 1);
+    longConv.conversationChannel = '#';
+    const longBuilt = model.validateAndBuildAutomation(longConv, { nowMs: 1_700_000_000_000 });
+    assert.equal(longBuilt.ok, false);
+    if (!longBuilt.ok) {
+      assert.ok(longBuilt.errors.some((e) => e.field === 'conversationHint'));
+      assert.ok(longBuilt.errors.some((e) => e.field === 'conversationChannel'));
     }
 
     // Tombstone, deleted flag, wrong tag, and corrupt body return null.
@@ -643,7 +704,7 @@ describe('packages/cron/ui — automations_api & SSE', () => {
     assert.equal(root.findAll((n) => n.dataset['part'] === 'automation-row')[0]!.dataset['enabled'], 'true');
     assert.ok(toasts.some((t) => t.includes('changed elsewhere')));
 
-    // Render create form across all 5 source kinds.
+    // Render create form across all 6 source kinds.
     const bodyEl = doc.createElement('div');
     const footEl = doc.createElement('div');
     for (const sk of model.SOURCE_KINDS) {

@@ -10,6 +10,7 @@ use super::{
     AutomationError, AUTOMATION_ID_PREFIX, AUTOMATION_KIND, AUTOMATION_ONE_SHOT_TAG,
     AUTOMATION_RUN_EDGE_KIND, AUTOMATION_RUN_ID_PREFIX, AUTOMATION_RUN_KIND,
     DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_MAX_FIRES_PER_HOUR, MAX_AUTOMATION_TITLE_CHARS,
+    MAX_CONVERSATION_HINT_CHARS,
 };
 use crate::epoch_now_ms;
 use crate::schedule::{parse_iana_tz, CronExpr};
@@ -229,6 +230,7 @@ pub enum AutomationSourceKind {
     GitCommit,
     StoreEvent,
     Webhook,
+    Conversation,
     Manual,
 }
 
@@ -239,6 +241,7 @@ impl AutomationSourceKind {
             Self::GitCommit => "git_commit",
             Self::StoreEvent => "store_event",
             Self::Webhook => "webhook",
+            Self::Conversation => "conversation",
             Self::Manual => "manual",
         }
     }
@@ -249,9 +252,10 @@ impl AutomationSourceKind {
             "git_commit" => Ok(Self::GitCommit),
             "store_event" => Ok(Self::StoreEvent),
             "webhook" => Ok(Self::Webhook),
+            "conversation" => Ok(Self::Conversation),
             "manual" => Ok(Self::Manual),
             other => Err(AutomationError::InvalidArguments(format!(
-                "invalid source_kind '{other}' (expected cron, git_commit, store_event, webhook, or manual)"
+                "invalid source_kind '{other}' (expected cron, git_commit, store_event, webhook, conversation, or manual)"
             ))),
         }
     }
@@ -287,6 +291,12 @@ pub enum AutomationSource {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         event: Option<String>,
     },
+    Conversation {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
+    },
     Manual,
 }
 
@@ -314,6 +324,7 @@ impl AutomationSource {
             Self::GitCommit { .. } => AutomationSourceKind::GitCommit,
             Self::StoreEvent { .. } => AutomationSourceKind::StoreEvent,
             Self::Webhook { .. } => AutomationSourceKind::Webhook,
+            Self::Conversation { .. } => AutomationSourceKind::Conversation,
             Self::Manual => AutomationSourceKind::Manual,
         }
     }
@@ -360,6 +371,32 @@ impl AutomationSource {
                 provider: require_non_empty("source.provider", provider)?,
                 event: opt_non_empty("source.event", event.as_deref())?,
             }),
+            Self::Conversation { hint, channel } => {
+                let hint = opt_non_empty("source.hint", hint.as_deref())?;
+                if let Some(ref h) = hint {
+                    let count = h.chars().count();
+                    if count > MAX_CONVERSATION_HINT_CHARS {
+                        return Err(AutomationError::InvalidArguments(format!(
+                            "source.hint exceeds {MAX_CONVERSATION_HINT_CHARS} chars (got {count})"
+                        )));
+                    }
+                }
+                let channel = opt_non_empty("source.channel", channel.as_deref())?;
+                if let Some(ref ch) = channel {
+                    let stripped = ch
+                        .strip_prefix("channel:")
+                        .or_else(|| ch.strip_prefix('#'))
+                        .unwrap_or(ch)
+                        .trim();
+                    if stripped.is_empty() {
+                        return Err(AutomationError::InvalidArguments(
+                            "source.channel must be non-empty after removing any '#' or 'channel:' prefix"
+                                .into(),
+                        ));
+                    }
+                }
+                Ok(Self::Conversation { hint, channel })
+            }
             Self::Manual => Ok(Self::Manual),
         }
     }

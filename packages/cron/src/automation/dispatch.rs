@@ -195,6 +195,7 @@ pub enum AutomationSignal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateReason {
     Disabled,
+    SourceMismatch,
     SelfRun,
     OriginChainLimit,
     Backoff { next_check_at_ms: i64 },
@@ -239,10 +240,34 @@ pub(crate) struct TriggerEnvelope {
     pub origin_automation_id: Option<String>,
     pub origin_chain: Vec<String>,
     pub is_manual: bool,
+    pub from_turn: bool,
     pub skip_when: bool,
     pub suppress_self_run_record: bool,
     pub now_override_ms: Option<i64>,
     pub caller_scope: Option<CallerScope>,
+}
+
+impl TriggerEnvelope {
+    /// True when a live agent turn invokes `automation.run_now` on a `conversation` rule.
+    fn is_conversation_turn_trigger(&self, automation: &Automation) -> bool {
+        self.is_manual
+            && self.from_turn
+            && automation.source.kind() == AutomationSourceKind::Conversation
+    }
+
+    /// True when pre-gate guardrails (`enabled`, backoff, rate limit, cooldown, dedup) apply.
+    fn enforces_pre_gates(&self, automation: &Automation) -> bool {
+        !self.is_manual || self.is_conversation_turn_trigger(automation)
+    }
+
+    /// Source kind recorded on the resulting `AutomationRun` audit node.
+    fn effective_source_kind(&self, automation: &Automation) -> AutomationSourceKind {
+        if self.is_conversation_turn_trigger(automation) {
+            AutomationSourceKind::Conversation
+        } else {
+            self.source_kind
+        }
+    }
 }
 
 fn event_target_node_id(ev: &StoreEvent) -> &str {
@@ -523,6 +548,7 @@ pub fn matches_store_event(source: &AutomationSource, ev: &StoreEvent) -> bool {
         }
         AutomationSource::Cron { .. }
         | AutomationSource::Webhook { .. }
+        | AutomationSource::Conversation { .. }
         | AutomationSource::Manual => false,
     }
 }
@@ -842,7 +868,10 @@ struct PreGateReady {
 
 enum PreGateResult {
     Ready(Box<PreGateReady>),
-    SelfRun { now_ms: i64 },
+    SelfRun {
+        now_ms: i64,
+        source_kind: AutomationSourceKind,
+    },
     Gated(GateReason),
 }
 
@@ -865,7 +894,11 @@ fn run_pre_gate_blocking(
         .now_override_ms
         .unwrap_or_else(|| rt.automation.now_ms(Some(store)));
 
-    if !env.is_manual && !automation.enabled {
+    if !env.is_manual && automation.source.kind() != env.source_kind {
+        return Ok(PreGateResult::Gated(GateReason::SourceMismatch));
+    }
+    let enforce_gates = env.enforces_pre_gates(&automation);
+    if enforce_gates && !automation.enabled {
         return Ok(PreGateResult::Gated(GateReason::Disabled));
     }
 
@@ -875,7 +908,10 @@ fn run_pre_gate_blocking(
         if env.suppress_self_run_record {
             return Ok(PreGateResult::Gated(GateReason::SelfRun));
         }
-        return Ok(PreGateResult::SelfRun { now_ms });
+        return Ok(PreGateResult::SelfRun {
+            now_ms,
+            source_kind: env.effective_source_kind(&automation),
+        });
     }
 
     if env.origin_chain.len() >= MAX_ORIGIN_CHAIN_LEN {
@@ -887,7 +923,7 @@ fn run_pre_gate_blocking(
             .map_err(AutomationError::CapabilityEscalation)?;
     }
 
-    if !env.is_manual {
+    if enforce_gates {
         if let Some(next_ms) = automation.next_check_at_ms {
             if now_ms < next_ms {
                 return Ok(PreGateResult::Gated(GateReason::Backoff {
@@ -939,7 +975,7 @@ fn run_pre_gate_blocking(
 
     let mut leases = Vec::new();
     let auto_node_id = automation_node_id(&env.tenant_id, &automation.id);
-    if !env.is_manual {
+    if enforce_gates {
         if let Some(ref dk) = resolved_dedup {
             let digest = sha256_hex_json(&json!([auto_node_id, dk]));
             let lease_key = format!("auto_dedup:{digest}");
@@ -1008,6 +1044,7 @@ async fn evaluate_when_and_do(ec: EvalContext<'_>) -> EvalOutcome {
     let trace_id = run_id.clone();
     let automation = ec.automation;
 
+    let run_source_kind = ec.env.effective_source_kind(automation);
     let (remaining_depth, timeout_s) = match ec.env.caller_scope {
         Some(ref scope) => (
             automation.guardrails.max_depth.min(scope.max_remaining_depth),
@@ -1052,7 +1089,12 @@ async fn evaluate_when_and_do(ec: EvalContext<'_>) -> EvalOutcome {
     };
 
     let (do_reason, do_args) = if ec.env.is_manual && ec.env.skip_when {
-        ("manual run_now (skip_when)".to_string(), json!({}))
+        let reason = if ec.env.is_conversation_turn_trigger(automation) {
+            "conversation run_now (skip_when)"
+        } else {
+            "manual run_now (skip_when)"
+        };
+        (reason.to_string(), json!({}))
     } else {
         let mut when_callable = automation.when.clone();
         let when_input = match when_callable.input() {
@@ -1108,7 +1150,7 @@ async fn evaluate_when_and_do(ec: EvalContext<'_>) -> EvalOutcome {
                         run_id,
                         automation_id: automation.id.clone(),
                         trace_id,
-                        source_kind: ec.env.source_kind,
+                        source_kind: run_source_kind,
                         trigger_payload: ec.env.payload.clone(),
                         dedup_key: ec.resolved_dedup,
                         started_at_ms: ec.started_at_ms,
@@ -1145,7 +1187,7 @@ async fn evaluate_when_and_do(ec: EvalContext<'_>) -> EvalOutcome {
                         run_id,
                         automation_id: automation.id.clone(),
                         trace_id,
-                        source_kind: ec.env.source_kind,
+                        source_kind: run_source_kind,
                         trigger_payload: ec.env.payload.clone(),
                         dedup_key: ec.resolved_dedup,
                         started_at_ms: ec.started_at_ms,
@@ -1176,7 +1218,7 @@ async fn evaluate_when_and_do(ec: EvalContext<'_>) -> EvalOutcome {
                         .unwrap_or(i64::MAX)
                         .saturating_mul(1_000),
                 )),
-                None if ec.env.is_manual => automation.next_check_at_ms,
+                None if !ec.env.enforces_pre_gates(automation) => automation.next_check_at_ms,
                 None => None,
             };
             ec.ledger.release_run(&trace_id, &run_id);
@@ -1185,7 +1227,7 @@ async fn evaluate_when_and_do(ec: EvalContext<'_>) -> EvalOutcome {
                     run_id,
                     automation_id: automation.id.clone(),
                     trace_id,
-                    source_kind: ec.env.source_kind,
+                    source_kind: run_source_kind,
                     trigger_payload: ec.env.payload.clone(),
                     dedup_key: ec.resolved_dedup,
                     started_at_ms: ec.started_at_ms,
@@ -1226,7 +1268,7 @@ async fn evaluate_when_and_do(ec: EvalContext<'_>) -> EvalOutcome {
                             run_id,
                             automation_id: automation.id.clone(),
                             trace_id,
-                            source_kind: ec.env.source_kind,
+                            source_kind: run_source_kind,
                             trigger_payload: ec.env.payload.clone(),
                             dedup_key: ec.resolved_dedup,
                             started_at_ms: ec.started_at_ms,
@@ -1333,7 +1375,7 @@ async fn evaluate_when_and_do(ec: EvalContext<'_>) -> EvalOutcome {
             run_id,
             automation_id: automation.id.clone(),
             trace_id,
-            source_kind: ec.env.source_kind,
+            source_kind: run_source_kind,
             trigger_payload: ec.env.payload.clone(),
             dedup_key: ec.resolved_dedup,
             started_at_ms: ec.started_at_ms,
@@ -1359,6 +1401,7 @@ fn commit_self_run_skip_blocking(
     store: &dyn StoreBackend,
     caller: &Caller,
     env: &TriggerEnvelope,
+    source_kind: AutomationSourceKind,
     now_ms: i64,
     origin_chain: &[String],
 ) -> Result<AutomationRun, AutomationError> {
@@ -1367,7 +1410,7 @@ fn commit_self_run_skip_blocking(
         run_id: run_id.clone(),
         automation_id: env.automation_id.clone(),
         trace_id: run_id,
-        source_kind: env.source_kind,
+        source_kind,
         trigger_payload: env.payload.clone(),
         dedup_key: None,
         started_at_ms: now_ms,
@@ -1438,7 +1481,10 @@ pub(crate) async fn dispatch_envelope(
                     env_s.automation_id
                 )));
             };
-            if !env_s.is_manual && !automation.enabled {
+            if !env_s.is_manual && automation.source.kind() != env_s.source_kind {
+                return Ok(Some(DispatchOutcome::Gated(GateReason::SourceMismatch)));
+            }
+            if env_s.enforces_pre_gates(&automation) && !automation.enabled {
                 return Ok(Some(DispatchOutcome::Gated(GateReason::Disabled)));
             }
             if !automation.guardrails.ignore_self_runs {
@@ -1454,6 +1500,7 @@ pub(crate) async fn dispatch_envelope(
                 store_s.as_ref(),
                 &caller_s,
                 &env_s,
+                env_s.effective_source_kind(&automation),
                 now_ms,
                 &chain_s,
             )?;
@@ -1493,7 +1540,10 @@ pub(crate) async fn dispatch_envelope(
 
     let ready = match gate {
         PreGateResult::Gated(reason) => return Ok(DispatchOutcome::Gated(reason)),
-        PreGateResult::SelfRun { now_ms } => {
+        PreGateResult::SelfRun {
+            now_ms,
+            source_kind,
+        } => {
             let store_c = Arc::clone(&store);
             let caller_c = caller.clone();
             let env_c = Arc::clone(&env_arc);
@@ -1502,6 +1552,7 @@ pub(crate) async fn dispatch_envelope(
                     store_c.as_ref(),
                     &caller_c,
                     &env_c,
+                    source_kind,
                     now_ms,
                     &next_chain,
                 )
@@ -1725,6 +1776,7 @@ pub(crate) async fn dispatch_store_event(
             origin_automation_id: origin_id.clone(),
             origin_chain: origin_chain.clone(),
             is_manual: false,
+            from_turn: false,
             skip_when: false,
             suppress_self_run_record: internal_node,
             now_override_ms: None,
@@ -1995,7 +2047,7 @@ async fn run_single_cron_automation(
             Ok(DispatchOutcome::Gated(GateReason::Backoff { next_check_at_ms })) => {
                 backoff_ms = Some(next_check_at_ms);
             }
-            Ok(DispatchOutcome::Gated(GateReason::Disabled))
+            Ok(DispatchOutcome::Gated(GateReason::Disabled | GateReason::SourceMismatch))
             | Err(AutomationError::NotFound(_)) => break,
             Ok(DispatchOutcome::Gated(_)) => {
                 backoff_ms = None;

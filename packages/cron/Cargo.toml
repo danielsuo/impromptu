@@ -45,6 +45,7 @@ tokio-util.workspace = true
 
 [dev-dependencies]
 impromptu_store.workspace = true
+impromptu_turn.workspace = true
 schemars.workspace = true
 tempfile.workspace = true
 toml.workspace = true
