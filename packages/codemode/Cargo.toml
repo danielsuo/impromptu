@@ -20,6 +20,10 @@ path = "tests/codemode_test.rs"
 name = "rpc_contract_test"
 path = "tests/rpc_contract_test.rs"
 
+[[test]]
+name = "callable_test"
+path = "tests/callable_test.rs"
+
 [dependencies]
 boa_engine.workspace = true
 dirs.workspace = true

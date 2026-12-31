@@ -9,11 +9,23 @@
 #![forbid(unsafe_code)]
 
 pub mod bridge;
+pub mod callable;
 pub mod contract;
 pub mod sandbox;
 pub mod search;
 
-pub use bridge::{BoxFuture, HostToolClient, PeerToolClient};
+pub use bridge::{BoxFuture, HostToolClient, PeerAgentInvoker, PeerToolClient};
+pub use callable::{
+    attach_trusted_call_context, extract_trusted_call_envelope, narrow_allowed_tools,
+    settle_child_budget, validate_output_schema, validate_output_value, when_verdict_schema,
+    AgentInvokeOutput, AgentInvokeRequest, AgentInvokeSpec, AgentInvoker, BudgetUsage, CallContext,
+    CallError, CallErrorCode, CallResult, CallStatus, CallTraceEntry, Callable, CallableExecutor,
+    CallableKind, ProgramSpec, TrustedCallEnvelope, WhenDecision, WhenDoOptions, WhenDoRequest,
+    WhenDoResult, WhenVerdict, DEFAULT_CALL_DEPTH, DEFAULT_CALL_TIMEOUT_S,
+    DEFAULT_PROGRAM_TOOL_NAME, MAX_CALL_DEPTH, MAX_CALL_ID_LEN, MAX_CALL_TIMEOUT_S,
+    MAX_NEXT_CHECK_AFTER_S, MAX_OUTPUT_SCHEMA_BYTES, MAX_OUTPUT_SCHEMA_DEPTH, MAX_TOOL_NAME_LEN,
+    MIN_CALL_TIMEOUT_S, TRUSTED_CALL_CONTEXT_KEY,
+};
 pub use contract::{
     codemode_host_methods, codemode_plugin_methods, format_bounded_execute_result,
     format_bounded_search_result, is_reserved_tool, methods, CodeModeConfig, CodeModeError,
@@ -26,10 +38,13 @@ pub use contract::{
     MAX_MAX_OUTPUT_BYTES, MAX_MAX_RECURSION_DEPTH, MAX_MAX_SEARCHES, MAX_MAX_STACK_SIZE,
     MAX_SEARCH_LIMIT, MAX_TIMEOUT_MS, MIN_MAX_CALLS, MIN_MAX_CODE_BYTES, MIN_MAX_LOOP_ITERATIONS,
     MIN_MAX_MEMORY_BYTES, MIN_MAX_OUTPUT_BYTES, MIN_MAX_RECURSION_DEPTH, MIN_MAX_SEARCHES,
-    MIN_MAX_STACK_SIZE, MIN_TIMEOUT_MS, PLUGIN_NAME, PLUGIN_VERSION, RPC_VERSION, TOOL_EXECUTE,
-    TOOL_EXECUTE_DESCRIPTION, TOOL_SEARCH, TOOL_SEARCH_DESCRIPTION,
+    MIN_MAX_STACK_SIZE, MIN_TIMEOUT_MS, PLUGIN_NAME, PLUGIN_VERSION, RPC_VERSION,
+    TOOL_AGENT_INVOKE, TOOL_EXECUTE, TOOL_EXECUTE_DESCRIPTION, TOOL_SEARCH,
+    TOOL_SEARCH_DESCRIPTION,
 };
-pub use sandbox::{evaluate_predicate_sync, run_tool_execute, run_tool_search};
+pub use sandbox::{
+    evaluate_predicate_sync, run_tool_execute, run_tool_execute_with_callable, run_tool_search,
+};
 pub use search::{
     descriptor_from_decl, descriptor_from_func, filter_tools_structured, paginate_tools,
 };
@@ -90,12 +105,14 @@ fn oop_tools(cfg: CodeModeConfig, slot: PluginPeerSlot) -> BTreeMap<String, Func
         },
     );
 
+    let invoker: Arc<dyn AgentInvoker> = Arc::new(PeerAgentInvoker::new(slot.clone()));
     let execute = Func::tool_typed_with_door(
         TOOL_EXECUTE,
         TOOL_EXECUTE_DESCRIPTION,
         DoorClass::TwoWay,
         move |args: ToolExecuteArgs, inp: Input| {
-            let (cfg, client, stop) = (cfg.clone(), client.clone(), stop.clone());
+            let (cfg, client, invoker, stop) =
+                (cfg.clone(), client.clone(), invoker.clone(), stop.clone());
             async move {
                 let cancel = inp
                     .ctx()
@@ -104,9 +121,16 @@ fn oop_tools(cfg: CodeModeConfig, slot: PluginPeerSlot) -> BTreeMap<String, Func
                 let cap = cfg
                     .effective_max_output_bytes(args.max_output_bytes)
                     .map_err(|e| e.to_json_string())?;
-                let outcome = run_tool_execute(&args, &cfg, client, cancel)
-                    .await
-                    .map_err(|e| e.to_json_string())?;
+                let call_env = extract_trusted_call_envelope(inp.ctx())
+                    .map_err(|e| CodeModeError::from(e).to_json_string())?;
+                let outcome = match call_env {
+                    Some(env) => {
+                        run_tool_execute_with_callable(&args, &cfg, client, invoker, env, cancel)
+                            .await
+                    }
+                    None => run_tool_execute(&args, &cfg, client, cancel).await,
+                }
+                .map_err(|e| e.to_json_string())?;
                 let text = format_bounded_execute_result(outcome, cap)?;
                 Ok(Output::text(text))
             }

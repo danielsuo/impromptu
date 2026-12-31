@@ -108,6 +108,7 @@ Backlog items inside roadmap specs use the following priority markers:
 | [`agent-runtimes.md`](agent-runtimes.md) | Peer agent runtimes, agent_runtime = 1 wire seam, plugin-vs-agent composition, and unified usage/quota. | 2026-12-30 |
 | [`agent-types.md`](agent-types.md) | Open-ended agent types, deployment bindings, and Chief of Staff RFC. | 2026-12-30 |
 | [`architecture-roadmap.md`](architecture-roadmap.md) | Approved runtime architecture queue and human-gated harness backlog. | 2026-12-30 |
+| [`automations.md`](automations.md) | Symmetric Callable (Program or Agent) boundary, bounded agent.invoke, and push-based Store Automations. | 2026-12-31 |
 | [`brief.md`](brief.md) | Zero-token Brief projection, overlay actions, and narrative contract. | 2026-12-28 |
 | [`canonical-view-state.md`](canonical-view-state.md) | Read-only presents overlays, canonical protocol verbs, and bidirectional lifecycle-edge propagation across views. | 2026-12-29 |
 | [`cloud.md`](cloud.md) | One-click AWS, GCP, and Azure free-tier deployment with tuned PostgreSQL 16, zero-SSH Tailscale and one-time pairing, in-browser provider auth, zero-downtime state mirror and cutover, Workbench and demo UI launcher, and three-tier anti-staleness verification. | 2026-12-30 |

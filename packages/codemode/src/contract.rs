@@ -24,6 +24,7 @@ pub const RPC_VERSION: u32 = CORE_PLUGIN_RPC_VERSION;
 
 pub const TOOL_SEARCH: &str = "tool_search";
 pub const TOOL_EXECUTE: &str = "tool_execute";
+pub const TOOL_AGENT_INVOKE: &str = "agent.invoke";
 pub const CODEMODE_TOOL_NAMES: &[&str] = &[TOOL_SEARCH, TOOL_EXECUTE];
 
 pub const TOOL_SEARCH_DESCRIPTION: &str =
@@ -81,10 +82,10 @@ pub const PREDICATE_MAX_LOOP_ITERATIONS: u64 = 10_000;
 pub const PREDICATE_MAX_TIMEOUT_MS: u64 = 1_000;
 pub const PREDICATE_MAX_BYTES: usize = 8 * 1024;
 
-/// Returns `true` for tools owned by `packages/codemode/` that cannot be invoked recursively.
+/// Returns `true` for tools reserved by `packages/codemode/` that cannot be invoked via `call()`.
 #[inline]
 pub fn is_reserved_tool(name: &str) -> bool {
-    matches!(name.trim(), TOOL_SEARCH | TOOL_EXECUTE)
+    matches!(name.trim(), TOOL_SEARCH | TOOL_EXECUTE | TOOL_AGENT_INVOKE)
 }
 
 /// Operator-configured sandbox limits for `packages/codemode/`.
@@ -251,6 +252,11 @@ pub enum ErrorCode {
     RecursionLimitExceeded,
     StackLimitExceeded,
     MemoryLimitExceeded,
+    DepthLimitExceeded,
+    CapabilityEscalation,
+    BudgetExceeded,
+    InvalidSchema,
+    SchemaValidationFailed,
     CodeTooLarge,
     Timeout,
     Cancelled,
@@ -272,6 +278,11 @@ impl ErrorCode {
             Self::RecursionLimitExceeded => "recursion_limit_exceeded",
             Self::StackLimitExceeded => "stack_limit_exceeded",
             Self::MemoryLimitExceeded => "memory_limit_exceeded",
+            Self::DepthLimitExceeded => "depth_limit_exceeded",
+            Self::CapabilityEscalation => "capability_escalation",
+            Self::BudgetExceeded => "budget_exceeded",
+            Self::InvalidSchema => "invalid_schema",
+            Self::SchemaValidationFailed => "schema_validation_failed",
             Self::CodeTooLarge => "code_too_large",
             Self::Timeout => "timeout",
             Self::Cancelled => "cancelled",
@@ -293,6 +304,11 @@ impl ErrorCode {
             "recursion_limit_exceeded" => Some(Self::RecursionLimitExceeded),
             "stack_limit_exceeded" => Some(Self::StackLimitExceeded),
             "memory_limit_exceeded" => Some(Self::MemoryLimitExceeded),
+            "depth_limit_exceeded" => Some(Self::DepthLimitExceeded),
+            "capability_escalation" => Some(Self::CapabilityEscalation),
+            "budget_exceeded" => Some(Self::BudgetExceeded),
+            "invalid_schema" => Some(Self::InvalidSchema),
+            "schema_validation_failed" => Some(Self::SchemaValidationFailed),
             "code_too_large" => Some(Self::CodeTooLarge),
             "timeout" => Some(Self::Timeout),
             "cancelled" => Some(Self::Cancelled),
@@ -302,7 +318,7 @@ impl ErrorCode {
         }
     }
 
-    /// Returns `true` for sandbox budget/lifecycle errors that JS `try/catch` must not swallow.
+    /// Returns `true` for sandbox budget/lifecycle/security errors that JS `try/catch` must not swallow.
     pub const fn is_uncatchable(self) -> bool {
         matches!(
             self,
@@ -312,6 +328,9 @@ impl ErrorCode {
                 | Self::RecursionLimitExceeded
                 | Self::StackLimitExceeded
                 | Self::MemoryLimitExceeded
+                | Self::DepthLimitExceeded
+                | Self::CapabilityEscalation
+                | Self::BudgetExceeded
                 | Self::Timeout
                 | Self::Cancelled
         )

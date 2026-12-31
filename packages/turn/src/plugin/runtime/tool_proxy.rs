@@ -41,6 +41,7 @@ const FORWARDED_TRUSTED_KEYS: &[&str] = &[
     "timeout_secs",
     "trace_id",
     "turn_store",
+    "call_context",
 ];
 
 fn sanitize_spawn_env_value(val: &Value) -> Option<Value> {

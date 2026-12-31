@@ -1,29 +1,41 @@
 //! Bounded pure-Rust `boa_engine` JavaScript sandbox for `tool_execute` and `tool_search`
 //! predicates.
 //!
-//! Exposes zero ambient filesystem, network, process, timer, or console globals. In
-//! `tool_execute`, only `search(filter?)` and `call(tool_name, args?)` are registered; in
-//! `tool_search` predicates, zero host bindings are registered.
+//! Exposes zero ambient filesystem, network, process, timer, or console globals. In plain
+//! `tool_execute`, only `search(filter?)` and `call(tool_name, args?)` are registered; when a
+//! host-authoritative [`CallContext`] and [`AgentInvoker`] are attached, a frozen `agent.invoke`
+//! binding (and optional read-only `input` global) are also exposed. In `tool_search` predicates,
+//! zero host bindings are registered.
 
 use crate::bridge::HostToolClient;
+use crate::callable::{
+    effective_deadline_duration, epoch_now_ms, invoke_agent_bounded, next_run_id,
+    settle_child_budget, AgentInvokeFailure, AgentInvokeSpec, AgentInvoker, BudgetUsage,
+    CallContext, CallError, CallErrorCode, CallTraceEntry, Callable, CallableKind,
+};
 use crate::contract::{
     CodeModeConfig, CodeModeError, ErrorCode, ExecutionOutcome, ToolDescriptor, ToolExecuteArgs,
     ToolSearchArgs, ToolSearchResult, PREDICATE_MAX_LOOP_ITERATIONS, PREDICATE_MAX_TIMEOUT_MS,
-    TOOL_EXECUTE, TOOL_SEARCH,
+    TOOL_AGENT_INVOKE, TOOL_EXECUTE, TOOL_SEARCH,
 };
 use crate::search::{filter_tools_structured, paginate_tools};
+use boa_engine::builtins::promise::PromiseState;
 use boa_engine::context::time::FixedClock;
 use boa_engine::context::{ContextBuilder, HostHooks};
+use boa_engine::job::{IdleJobExecutor, Job, JobExecutor, PromiseJob};
 use boa_engine::module::IdleModuleLoader;
-use boa_engine::object::JsObject;
+use boa_engine::object::builtins::JsPromise;
+use boa_engine::object::{IntegrityLevel, JsObject, ObjectInitializer};
 use boa_engine::property::Attribute;
 use boa_engine::realm::Realm;
 use boa_engine::{
     js_string, Context as JsContext, JsArgs, JsError, JsNativeError, JsResult, JsString, JsValue,
     NativeFunction, Script, Source,
 };
+use impromptu_core::protocol::ScopeBudget;
 use serde_json::Value;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 use std::sync::{mpsc, Arc};
@@ -70,6 +82,91 @@ impl HostHooks for SandboxHooks {
     }
 }
 
+/// FIFO `PromiseJob`-only executor enforcing `max_jobs`, wall-clock `deadline`, and cancellation
+/// so `await` / `Promise.then` microtask loops cannot spin the sandbox thread unboundedly.
+struct BoundedJobExecutor {
+    queue: RefCell<VecDeque<PromiseJob>>,
+    max_jobs: u64,
+    deadline: Instant,
+    cancel: CancellationToken,
+}
+
+impl BoundedJobExecutor {
+    fn new(max_jobs: u64, deadline: Instant, cancel: CancellationToken) -> Self {
+        Self {
+            queue: RefCell::new(VecDeque::new()),
+            max_jobs,
+            deadline,
+            cancel,
+        }
+    }
+}
+
+impl JobExecutor for BoundedJobExecutor {
+    fn enqueue_job(self: Rc<Self>, job: Job, _context: &mut JsContext) {
+        if let Job::PromiseJob(pj) = job {
+            let mut q = self.queue.borrow_mut();
+            if (q.len() as u64) >= self.max_jobs {
+                let _ = record_fatal(CodeModeError::new(
+                    ErrorCode::LoopLimitExceeded,
+                    format!(
+                        "codemode promise microtask queue limit ({}) exceeded",
+                        self.max_jobs
+                    ),
+                ));
+                return;
+            }
+            q.push_back(pj);
+        }
+    }
+
+    fn run_jobs(self: Rc<Self>, context: &mut JsContext) -> JsResult<()> {
+        let mut ran = 0u64;
+        loop {
+            if let Some(fatal) = ACTIVE_FATAL.with(|c| c.borrow().clone()) {
+                return Err(JsNativeError::runtime_limit()
+                    .with_message(fatal.message)
+                    .into());
+            }
+            if self.cancel.is_cancelled() {
+                return Err(record_fatal(CodeModeError::new(
+                    ErrorCode::Cancelled,
+                    "codemode execution cancelled",
+                )));
+            }
+            if Instant::now() >= self.deadline {
+                return Err(record_fatal(CodeModeError::new(
+                    ErrorCode::Timeout,
+                    "codemode execution timed out",
+                )));
+            }
+            let Some(job) = self.queue.borrow_mut().pop_front() else {
+                return Ok(());
+            };
+            if ran >= self.max_jobs {
+                return Err(record_fatal(CodeModeError::new(
+                    ErrorCode::LoopLimitExceeded,
+                    format!(
+                        "codemode promise microtask limit ({}) exceeded",
+                        self.max_jobs
+                    ),
+                )));
+            }
+            ran += 1;
+            let _ = job.call(context)?;
+        }
+    }
+}
+
+struct SandboxCallState {
+    invoker: Arc<dyn AgentInvoker>,
+    run_id: String,
+    context: CallContext,
+    children: Vec<CallTraceEntry>,
+    usage: BudgetUsage,
+    evidence_blobs: Vec<String>,
+}
+
 struct ThreadSandbox {
     client: Arc<dyn HostToolClient>,
     rt: TokioHandle,
@@ -80,6 +177,7 @@ struct ThreadSandbox {
     payload_bytes: usize,
     deadline: Instant,
     cancel: CancellationToken,
+    call_state: Option<SandboxCallState>,
 }
 
 thread_local! {
@@ -120,6 +218,11 @@ fn with_sandbox<R>(f: impl FnOnce(&mut ThreadSandbox) -> JsResult<R>) -> JsResul
 }
 
 fn remaining_budget(sb: &ThreadSandbox) -> JsResult<Duration> {
+    if let Some(fatal) = ACTIVE_FATAL.with(|c| c.borrow().clone()) {
+        return Err(JsNativeError::runtime_limit()
+            .with_message(fatal.message)
+            .into());
+    }
     if sb.cancel.is_cancelled() {
         return Err(record_fatal(CodeModeError::new(
             ErrorCode::Cancelled,
@@ -180,8 +283,9 @@ where
     F: std::future::Future<Output = Result<T, CodeModeError>> + Send + 'static,
 {
     let (tx, rx) = mpsc::sync_channel(1);
-    rt.spawn(async move {
+    let handle = rt.spawn(async move {
         let res = tokio::select! {
+            biased;
             _ = cancel.cancelled() => {
                 Err(CodeModeError::new(ErrorCode::Cancelled, "codemode execution cancelled"))
             }
@@ -194,10 +298,13 @@ where
     });
     match rx.recv_timeout(remaining.saturating_add(RECV_GRACE)) {
         Ok(res) => res,
-        Err(_) => Err(CodeModeError::new(
-            ErrorCode::Timeout,
-            "codemode execution timed out",
-        )),
+        Err(_) => {
+            handle.abort();
+            Err(CodeModeError::new(
+                ErrorCode::Timeout,
+                "codemode execution timed out",
+            ))
+        }
     }
 }
 
@@ -243,7 +350,7 @@ fn parse_search_arg(args: &[JsValue], ctx: &mut JsContext) -> JsResult<ToolSearc
 
 fn js_search(_: &JsValue, args: &[JsValue], ctx: &mut JsContext) -> JsResult<JsValue> {
     let search_args = parse_search_arg(args, ctx)?;
-    let (client, rt, remaining, cfg, deadline, cancel) = with_sandbox(|sb| {
+    let (client, rt, remaining, cfg, deadline, cancel, allowed_tools) = with_sandbox(|sb| {
         let rem = remaining_budget(sb)?;
         if sb.searches >= sb.cfg.max_searches {
             return Err(record_fatal(CodeModeError::new(
@@ -255,6 +362,10 @@ fn js_search(_: &JsValue, args: &[JsValue], ctx: &mut JsContext) -> JsResult<JsV
             )));
         }
         sb.searches += 1;
+        let allowed = sb
+            .call_state
+            .as_ref()
+            .map(|cs| cs.context.allowed_tools.clone());
         Ok((
             sb.client.clone(),
             sb.rt.clone(),
@@ -262,13 +373,17 @@ fn js_search(_: &JsValue, args: &[JsValue], ctx: &mut JsContext) -> JsResult<JsV
             sb.cfg.clone(),
             sb.deadline,
             sb.cancel.clone(),
+            allowed,
         ))
     })?;
 
-    let catalog = run_host_future(&rt, remaining, cancel.clone(), async move {
+    let mut catalog = run_host_future(&rt, remaining, cancel.clone(), async move {
         client.list_tools().await
     })
     .map_err(|e| structured_js_error(e, ctx))?;
+    if let Some(ref allowed) = allowed_tools {
+        catalog.retain(|t| allowed.contains(t.name.trim()));
+    }
 
     let (total_available, mut candidates) =
         filter_tools_structured(&catalog, &search_args).map_err(|e| structured_js_error(e, ctx))?;
@@ -327,6 +442,16 @@ fn js_call(_: &JsValue, args: &[JsValue], ctx: &mut JsContext) -> JsResult<JsVal
             ctx,
         ));
     }
+    if name == TOOL_AGENT_INVOKE {
+        return Err(structured_js_error(
+            CodeModeError::for_tool(
+                ErrorCode::RecursiveCall,
+                TOOL_AGENT_INVOKE,
+                "calling 'agent.invoke' via call() is forbidden; use await agent.invoke(...) instead",
+            ),
+            ctx,
+        ));
+    }
 
     let arg_val = match args.get(1) {
         None => Value::Object(Default::default()),
@@ -347,6 +472,18 @@ fn js_call(_: &JsValue, args: &[JsValue], ctx: &mut JsContext) -> JsResult<JsVal
 
     let (client, rt, remaining, cancel) = with_sandbox(|sb| {
         let rem = remaining_budget(sb)?;
+        if let Some(ref cs) = sb.call_state {
+            if !cs.context.allowed_tools.contains(&name) {
+                return Err(structured_js_error(
+                    CodeModeError::for_tool(
+                        ErrorCode::Forbidden,
+                        &name,
+                        format!("tool '{name}' is not in CallContext.allowed_tools"),
+                    ),
+                    ctx,
+                ));
+            }
+        }
         if sb.calls >= sb.max_calls {
             return Err(record_fatal(CodeModeError::for_tool(
                 ErrorCode::CallLimitExceeded,
@@ -369,6 +506,227 @@ fn js_call(_: &JsValue, args: &[JsValue], ctx: &mut JsContext) -> JsResult<JsVal
     match serde_json::from_str::<Value>(&text) {
         Ok(parsed) => JsValue::from_json(&parsed, ctx),
         Err(_) => Ok(JsValue::from(js_string!(text))),
+    }
+}
+
+fn reject_or_fatal(err: CodeModeError, ctx: &mut JsContext) -> JsResult<JsValue> {
+    if err.code.is_uncatchable() {
+        return Err(record_fatal(err));
+    }
+    let js_err = structured_js_error(err, ctx);
+    Ok(JsPromise::reject(js_err, ctx).into())
+}
+
+struct PreparedAgentCall {
+    invoker: Arc<dyn AgentInvoker>,
+    rt: TokioHandle,
+    child_ctx: CallContext,
+    child_run_id: String,
+    child_timeout: Duration,
+    child_reserved: Option<ScopeBudget>,
+    parent_rem: Option<ScopeBudget>,
+    cancel: CancellationToken,
+}
+
+fn js_agent_invoke(_: &JsValue, args: &[JsValue], ctx: &mut JsContext) -> JsResult<JsValue> {
+    if args.len() != 1 {
+        return reject_or_fatal(
+            CodeModeError::for_tool(
+                ErrorCode::InvalidArguments,
+                TOOL_AGENT_INVOKE,
+                "agent.invoke(spec) expects exactly one JSON object argument",
+            ),
+            ctx,
+        );
+    }
+    let arg_val = args[0].to_json(ctx)?.unwrap_or(Value::Null);
+    if !arg_val.is_object() {
+        return reject_or_fatal(
+            CodeModeError::for_tool(
+                ErrorCode::InvalidArguments,
+                TOOL_AGENT_INVOKE,
+                "agent.invoke(spec) requires spec to be a JSON object",
+            ),
+            ctx,
+        );
+    }
+    let arg_bytes = serde_json::to_vec(&arg_val).map_or(0, |b| b.len());
+    let spec: AgentInvokeSpec = match serde_json::from_value(arg_val) {
+        Ok(s) => s,
+        Err(e) => {
+            return reject_or_fatal(
+                CodeModeError::for_tool(
+                    ErrorCode::InvalidArguments,
+                    TOOL_AGENT_INVOKE,
+                    format!("invalid agent.invoke spec: {e}"),
+                ),
+                ctx,
+            );
+        }
+    };
+
+    let prep_res = with_sandbox(|sb| {
+        let rem = remaining_budget(sb)?;
+        if sb.calls >= sb.max_calls {
+            return Err(record_fatal(CodeModeError::for_tool(
+                ErrorCode::CallLimitExceeded,
+                TOOL_AGENT_INVOKE,
+                format!("codemode max_calls limit ({}) exceeded", sb.max_calls),
+            )));
+        }
+        charge_payload_bytes(sb, arg_bytes, "agent.invoke() arguments")?;
+        let Some(ref mut cs) = sb.call_state else {
+            return Ok(Err(CallError::new(
+                CallErrorCode::Forbidden,
+                "agent.invoke is unavailable without an active CallContext",
+            )));
+        };
+        let (child_ctx, parent_rem) =
+            match cs.context.derive_child(&cs.run_id, &Callable::Agent(spec.clone())) {
+                Ok(pair) => pair,
+                Err(err) => return Ok(Err(err)),
+            };
+        let child_timeout = match effective_deadline_duration(
+            child_ctx.timeout_s,
+            child_ctx.budget.as_ref(),
+            epoch_now_ms(),
+        ) {
+            Ok(d) => d.min(rem),
+            Err(err) => return Ok(Err(err)),
+        };
+        sb.calls += 1;
+        let child_reserved = child_ctx.budget;
+        if parent_rem.is_some() {
+            cs.context.budget = parent_rem;
+        }
+        let child_run_id = next_run_id(&child_ctx.trace_id);
+        Ok(Ok(PreparedAgentCall {
+            invoker: cs.invoker.clone(),
+            rt: sb.rt.clone(),
+            child_ctx,
+            child_run_id,
+            child_timeout,
+            child_reserved,
+            parent_rem,
+            cancel: sb.cancel.clone(),
+        }))
+    })?;
+
+    let prep = match prep_res {
+        Ok(p) => p,
+        Err(err) => return reject_or_fatal(CodeModeError::from(err), ctx),
+    };
+
+    let child_depth = prep.child_ctx.remaining_depth;
+    let trace_meta = (
+        prep.child_run_id.clone(),
+        prep.child_ctx.parent_run_id.clone(),
+        prep.child_ctx.trace_id.clone(),
+        prep.child_ctx.origin_automation_id.clone(),
+    );
+    let call_cancel = prep.cancel.child_token();
+    let _call_cancel_guard = CancelOnDrop(call_cancel.clone());
+    let fut_cancel = call_cancel.clone();
+    let invoker = prep.invoker;
+    let child_ctx = prep.child_ctx;
+    let child_run_id = prep.child_run_id;
+    let child_timeout = prep.child_timeout;
+    let started = Instant::now();
+
+    let host_res = run_host_future(
+        &prep.rt,
+        child_timeout.saturating_add(RECV_GRACE),
+        prep.cancel,
+        async move {
+            Ok(invoke_agent_bounded(
+                &invoker,
+                spec,
+                child_ctx,
+                child_run_id,
+                child_timeout,
+                &fut_cancel,
+            )
+            .await)
+        },
+    );
+
+    let invoke_res = match host_res {
+        Ok(inner) => inner,
+        Err(cm_err) => {
+            call_cancel.cancel();
+            Err(AgentInvokeFailure {
+                error: CallError::from(cm_err),
+                observed_usage: None,
+                duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            })
+        }
+    };
+
+    match invoke_res {
+        Ok(res) => {
+            let out_bytes = serde_json::to_vec(&res.output).map_or(0, |b| b.len());
+            with_sandbox(|sb| {
+                charge_payload_bytes(sb, out_bytes, "agent.invoke() response")?;
+                if let Some(ref mut cs) = sb.call_state {
+                    if let (Some(ref rem), Some(ref reserved)) =
+                        (prep.parent_rem, prep.child_reserved)
+                    {
+                        let settled = settle_child_budget(rem, reserved, &res.usage)
+                            .map_err(|e| record_fatal(CodeModeError::from(e)))?;
+                        cs.context.budget = Some(settled);
+                    }
+                    cs.usage = cs
+                        .usage
+                        .checked_add_child_agent(&res.usage)
+                        .map_err(|e| record_fatal(CodeModeError::from(e)))?;
+                    cs.evidence_blobs.extend(res.evidence_blobs.iter().cloned());
+                    cs.children.push(res.to_trace_entry(child_depth));
+                }
+                Ok(())
+            })?;
+            let js_val = JsValue::from_json(&res.output, ctx)?;
+            Ok(JsPromise::resolve(js_val, ctx).into())
+        }
+        Err(fail) => {
+            with_sandbox(|sb| {
+                if let Some(ref mut cs) = sb.call_state {
+                    let charged = match (
+                        prep.parent_rem.as_ref(),
+                        prep.child_reserved.as_ref(),
+                        fail.observed_usage.as_ref(),
+                    ) {
+                        (Some(rem), Some(reserved), Some(obs)) => {
+                            if let Ok(settled) = settle_child_budget(rem, reserved, obs) {
+                                cs.context.budget = Some(settled);
+                                *obs
+                            } else {
+                                BudgetUsage::from_reserved(reserved)
+                            }
+                        }
+                        (Some(_), Some(reserved), None) => BudgetUsage::from_reserved(reserved),
+                        _ => fail.observed_usage.unwrap_or_default(),
+                    };
+                    cs.children.push(CallTraceEntry {
+                        run_id: trace_meta.0,
+                        parent_run_id: trace_meta.1,
+                        trace_id: trace_meta.2,
+                        origin_automation_id: trace_meta.3,
+                        kind: CallableKind::Agent,
+                        remaining_depth: child_depth,
+                        status: fail.error.code.to_status(),
+                        duration_ms: fail.duration_ms,
+                        error_code: Some(fail.error.code),
+                        children: Vec::new(),
+                    });
+                    cs.usage = cs
+                        .usage
+                        .checked_add_child_agent(&charged)
+                        .map_err(|e| record_fatal(CodeModeError::from(e)))?;
+                }
+                Ok(())
+            })?;
+            reject_or_fatal(CodeModeError::from(fail.error), ctx)
+        }
     }
 }
 
@@ -520,29 +878,39 @@ fn install_allocation_guards(ctx: &mut JsContext, max_memory_bytes: usize) -> Re
     Ok(())
 }
 
-fn build_js_context(
-    cfg: &CodeModeConfig,
+struct JsContextOptions<'a> {
     loop_limit: u64,
     with_host_bindings: bool,
+    with_agent_binding: bool,
+    input: Option<&'a Value>,
+    job_executor: Option<Rc<BoundedJobExecutor>>,
+}
+
+fn build_js_context(
+    cfg: &CodeModeConfig,
+    opts: JsContextOptions<'_>,
 ) -> Result<JsContext, CodeModeError> {
     let hooks = Rc::new(SandboxHooks {
         max_buffer_bytes: cfg.max_memory_bytes as u64,
     });
-    let mut ctx = ContextBuilder::default()
+    let builder = ContextBuilder::default()
         .host_hooks(hooks)
         .clock(Rc::new(FixedClock::from_millis(0)))
         .module_loader(Rc::new(IdleModuleLoader))
-        .can_block(false)
-        .build()
-        .map_err(|e| {
-            CodeModeError::new(
-                ErrorCode::InternalError,
-                format!("failed to initialize JS sandbox: {e}"),
-            )
-        })?;
+        .can_block(false);
+    let builder = match opts.job_executor {
+        Some(exec) => builder.job_executor(exec),
+        None => builder.job_executor(Rc::new(IdleJobExecutor)),
+    };
+    let mut ctx = builder.build().map_err(|e| {
+        CodeModeError::new(
+            ErrorCode::InternalError,
+            format!("failed to initialize JS sandbox: {e}"),
+        )
+    })?;
 
     let limits = ctx.runtime_limits_mut();
-    limits.set_loop_iteration_limit(loop_limit);
+    limits.set_loop_iteration_limit(opts.loop_limit);
     limits.set_recursion_limit(cfg.max_recursion_depth);
     limits.set_stack_size_limit(cfg.max_stack_size);
     limits.set_backtrace_limit(SANDBOX_BACKTRACE_LIMIT);
@@ -571,7 +939,7 @@ fn build_js_context(
     install_allocation_guards(&mut ctx, cfg.max_memory_bytes)
         .map_err(|e| CodeModeError::new(ErrorCode::InternalError, e))?;
 
-    if with_host_bindings {
+    if opts.with_host_bindings {
         let search_fn = NativeFunction::from_fn_ptr(js_search).to_js_function(ctx.realm());
         let call_fn = NativeFunction::from_fn_ptr(js_call).to_js_function(ctx.realm());
         let attrs = Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::PERMANENT;
@@ -589,6 +957,43 @@ fn build_js_context(
                     format!("register call failed: {e}"),
                 )
             })?;
+        if opts.with_agent_binding {
+            let invoke_fn =
+                NativeFunction::from_fn_ptr(js_agent_invoke).to_js_function(ctx.realm());
+            let agent_obj = ObjectInitializer::new(&mut ctx)
+                .property(
+                    js_string!("invoke"),
+                    invoke_fn,
+                    Attribute::READONLY | Attribute::PERMANENT,
+                )
+                .build();
+            agent_obj
+                .set_integrity_level(IntegrityLevel::Frozen, &mut ctx)
+                .map_err(|e| {
+                    CodeModeError::new(
+                        ErrorCode::InternalError,
+                        format!("freeze agent binding failed: {e}"),
+                    )
+                })?;
+            ctx.register_global_property(js_string!("agent"), agent_obj, attrs)
+                .map_err(|e| {
+                    CodeModeError::new(
+                        ErrorCode::InternalError,
+                        format!("register agent failed: {e}"),
+                    )
+                })?;
+        }
+        if let Some(input_val) = opts.input {
+            let input_js =
+                JsValue::from_json(input_val, &mut ctx).map_err(|e| classify_js_error(&e, &mut ctx))?;
+            ctx.register_global_property(js_string!("input"), input_js, attrs)
+                .map_err(|e| {
+                    CodeModeError::new(
+                        ErrorCode::InternalError,
+                        format!("register input failed: {e}"),
+                    )
+                })?;
+        }
     }
 
     Ok(ctx)
@@ -670,24 +1075,57 @@ fn parse_script_allowing_return(ctx: &mut JsContext, code: &str) -> Result<Scrip
         Ok(script) => Ok(script),
         Err(first_err) => {
             let msg = first_err.to_string();
+            let mut last_err = first_err;
             if msg.contains("return") {
                 let wrapped = format!("(function() {{\n{code}\n}})()");
-                Script::parse(Source::from_bytes(wrapped.as_bytes()), None, ctx)
-                    .map_err(|e| classify_js_error(&e, ctx))
-            } else {
-                Err(classify_js_error(&first_err, ctx))
+                match Script::parse(Source::from_bytes(wrapped.as_bytes()), None, ctx) {
+                    Ok(script) => return Ok(script),
+                    Err(e) => last_err = e,
+                }
             }
+            if code.contains("await") {
+                let async_expr = format!("(async function() {{\nreturn (\n{code}\n);\n}})()");
+                if let Ok(script) =
+                    Script::parse(Source::from_bytes(async_expr.as_bytes()), None, ctx)
+                {
+                    return Ok(script);
+                }
+                let async_body = format!("(async function() {{\n{code}\n}})()");
+                match Script::parse(Source::from_bytes(async_body.as_bytes()), None, ctx) {
+                    Ok(script) => return Ok(script),
+                    Err(e) => last_err = e,
+                }
+            }
+            Err(classify_js_error(&last_err, ctx))
         }
     }
 }
 
 fn eval_script(ctx: &mut JsContext, code: &str) -> Result<Value, CodeModeError> {
     let script = parse_script_allowing_return(ctx, code)?;
-    let val = script
+    let mut val = script
         .evaluate(ctx)
         .map_err(|e| classify_js_error(&e, ctx))?;
     if let Some(fatal) = ACTIVE_FATAL.with(|c| c.borrow().clone()) {
         return Err(fatal);
+    }
+    ctx.run_jobs().map_err(|e| classify_js_error(&e, ctx))?;
+    if let Some(fatal) = ACTIVE_FATAL.with(|c| c.borrow().clone()) {
+        return Err(fatal);
+    }
+    if let Some(promise) = val.as_object().and_then(|o| JsPromise::from_object(o).ok()) {
+        match promise.state() {
+            PromiseState::Fulfilled(resolved) => val = resolved,
+            PromiseState::Rejected(reason) => {
+                return Err(classify_js_error(&JsError::from_opaque(reason), ctx));
+            }
+            PromiseState::Pending => {
+                return Err(CodeModeError::new(
+                    ErrorCode::ScriptError,
+                    "JS script returned an unsettled Promise",
+                ));
+            }
+        }
     }
     if val.is_undefined() {
         return Ok(Value::Null);
@@ -738,7 +1176,16 @@ pub fn evaluate_predicate_sync(
         ));
     }
     let loop_limit = cfg.max_loop_iterations.min(PREDICATE_MAX_LOOP_ITERATIONS);
-    let mut ctx = build_js_context(cfg, loop_limit, false)?;
+    let mut ctx = build_js_context(
+        cfg,
+        JsContextOptions {
+            loop_limit,
+            with_host_bindings: false,
+            with_agent_binding: false,
+            input: None,
+            job_executor: None,
+        },
+    )?;
     let src = format!("(function(tool) {{ \"use strict\"; return (\n{predicate}\n); }})");
     let script = Script::parse(Source::from_bytes(src.as_bytes()), None, &mut ctx)
         .map_err(|e| classify_js_error(&e, &mut ctx))?;
@@ -859,42 +1306,84 @@ pub async fn run_tool_search(
     paginate_tools(total_available, filtered, args)
 }
 
-/// Executes a bounded JavaScript snippet on a dedicated OS thread with strict `RuntimeLimits`,
-/// memory guards, wall-clock timeout, cancellation, and `search`/`call` bindings only.
-pub async fn run_tool_execute(
-    args: &ToolExecuteArgs,
-    cfg: &CodeModeConfig,
+pub(crate) struct ProgramSandboxRequest {
+    pub code: String,
+    pub input: Option<Value>,
+    pub cfg: CodeModeConfig,
+    pub timeout: Duration,
+    pub max_calls: u32,
+    pub client: Arc<dyn HostToolClient>,
+    pub invoker: Arc<dyn AgentInvoker>,
+    pub run_id: String,
+    pub context: CallContext,
+    pub cancel: CancellationToken,
+}
+
+pub(crate) struct ProgramSandboxOutcome {
+    pub outcome: ExecutionOutcome,
+    pub children: Vec<CallTraceEntry>,
+    pub usage: BudgetUsage,
+    pub remaining_budget: Option<ScopeBudget>,
+    pub evidence_blobs: Vec<String>,
+}
+
+struct ExecuteRequest {
+    code: String,
+    input: Option<Value>,
+    cfg: CodeModeConfig,
+    timeout: Duration,
+    max_calls: u32,
     client: Arc<dyn HostToolClient>,
+    call_state: Option<SandboxCallState>,
     cancel: CancellationToken,
-) -> Result<ExecutionOutcome, CodeModeError> {
-    cfg.validate()
+}
+
+async fn run_execute_inner(req: ExecuteRequest) -> Result<ProgramSandboxOutcome, CodeModeError> {
+    req.cfg
+        .validate()
         .map_err(|e| CodeModeError::new(ErrorCode::InvalidArguments, e))?;
-    if args.code.trim().is_empty() {
+    if req.code.trim().is_empty() {
         return Err(CodeModeError::new(
             ErrorCode::InvalidArguments,
             "tool_execute 'code' must be non-empty",
         ));
     }
-    if args.code.len() > cfg.max_code_bytes {
+    if req.code.len() > req.cfg.max_code_bytes {
         return Err(CodeModeError::new(
             ErrorCode::CodeTooLarge,
             format!(
                 "tool_execute 'code' exceeds max_code_bytes ({} > {})",
-                args.code.len(),
-                cfg.max_code_bytes
+                req.code.len(),
+                req.cfg.max_code_bytes
             ),
         ));
     }
-    let timeout_ms = cfg.effective_timeout_ms(args.timeout_ms)?;
-    let max_calls = cfg.effective_max_calls(args.max_calls)?;
-    let _ = cfg.effective_max_output_bytes(args.max_output_bytes)?;
+    let input_bytes = match req.input.as_ref() {
+        Some(v) => serde_json::to_vec(v).map_or(0, |b| b.len()),
+        None => 0,
+    };
+    if input_bytes > req.cfg.max_memory_bytes {
+        return Err(CodeModeError::new(
+            ErrorCode::MemoryLimitExceeded,
+            format!(
+                "codemode memory limit ({} bytes) exceeded by program input ({input_bytes} bytes)",
+                req.cfg.max_memory_bytes
+            ),
+        ));
+    }
 
-    let timeout = Duration::from_millis(timeout_ms);
+    let timeout = req.timeout;
+    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
     let deadline = Instant::now() + timeout;
-    let code = args.code.clone();
-    let cfg_owned = cfg.clone();
+    let code = req.code;
+    let input = req.input;
+    let cfg_owned = req.cfg;
+    let max_calls = req.max_calls;
+    let client = req.client;
+    let call_state = req.call_state;
+    let with_agent_binding = call_state.is_some();
     let rt = TokioHandle::current();
-    let run_cancel = cancel.child_token();
+    let run_cancel = req.cancel.child_token();
     let _cancel_guard = CancelOnDrop(run_cancel.clone());
     let cancel_thread = run_cancel.clone();
 
@@ -904,6 +1393,7 @@ pub async fn run_tool_execute(
         .stack_size(SANDBOX_THREAD_STACK_BYTES)
         .spawn(move || {
             let _clear = ClearThreadState;
+            let job_cancel = cancel_thread.clone();
             ACTIVE_SANDBOX.with(|cell| {
                 *cell.borrow_mut() = Some(ThreadSandbox {
                     client,
@@ -912,23 +1402,64 @@ pub async fn run_tool_execute(
                     max_calls,
                     calls: 0,
                     searches: 0,
-                    payload_bytes: 0,
+                    payload_bytes: input_bytes,
                     deadline,
                     cancel: cancel_thread,
+                    call_state,
                 });
             });
             let outcome = catch_unwind(AssertUnwindSafe(|| {
-                let mut ctx = build_js_context(&cfg_owned, cfg_owned.max_loop_iterations, true)?;
+                let job_executor = Rc::new(BoundedJobExecutor::new(
+                    cfg_owned.max_loop_iterations,
+                    deadline,
+                    job_cancel,
+                ));
+                let mut ctx = build_js_context(
+                    &cfg_owned,
+                    JsContextOptions {
+                        loop_limit: cfg_owned.max_loop_iterations,
+                        with_host_bindings: true,
+                        with_agent_binding,
+                        input: input.as_ref(),
+                        job_executor: Some(job_executor),
+                    },
+                )?;
                 let result = eval_script(&mut ctx, &code)?;
-                let (calls, searches) = ACTIVE_SANDBOX.with(|cell| {
-                    cell.borrow()
-                        .as_ref()
-                        .map_or((0, 0), |sb| (sb.calls, sb.searches))
-                });
-                Ok(ExecutionOutcome {
-                    result,
-                    calls,
-                    searches,
+                let (calls, searches, children, usage, remaining_budget, evidence_blobs) =
+                    ACTIVE_SANDBOX.with(|cell| {
+                        let mut guard = cell.borrow_mut();
+                        let Some(sb) = guard.as_mut() else {
+                            return (0, 0, Vec::new(), BudgetUsage::default(), None, Vec::new());
+                        };
+                        match sb.call_state.take() {
+                            Some(cs) => (
+                                sb.calls,
+                                sb.searches,
+                                cs.children,
+                                cs.usage,
+                                cs.context.budget,
+                                cs.evidence_blobs,
+                            ),
+                            None => (
+                                sb.calls,
+                                sb.searches,
+                                Vec::new(),
+                                BudgetUsage::default(),
+                                None,
+                                Vec::new(),
+                            ),
+                        }
+                    });
+                Ok(ProgramSandboxOutcome {
+                    outcome: ExecutionOutcome {
+                        result,
+                        calls,
+                        searches,
+                    },
+                    children,
+                    usage,
+                    remaining_budget,
+                    evidence_blobs,
                 })
             }))
             .unwrap_or_else(|_| {
@@ -947,6 +1478,7 @@ pub async fn run_tool_execute(
         })?;
 
     tokio::select! {
+        biased;
         _ = run_cancel.cancelled() => {
             Err(CodeModeError::new(ErrorCode::Cancelled, "codemode execution cancelled"))
         }
@@ -961,4 +1493,93 @@ pub async fn run_tool_execute(
             CodeModeError::new(ErrorCode::InternalError, "codemode sandbox exited unexpectedly")
         })?,
     }
+}
+
+pub(crate) async fn run_program_sandbox(
+    req: ProgramSandboxRequest,
+) -> Result<ProgramSandboxOutcome, CodeModeError> {
+    run_execute_inner(ExecuteRequest {
+        code: req.code,
+        input: req.input,
+        cfg: req.cfg,
+        timeout: req.timeout,
+        max_calls: req.max_calls,
+        client: req.client,
+        call_state: Some(SandboxCallState {
+            invoker: req.invoker,
+            run_id: req.run_id,
+            context: req.context,
+            children: Vec::new(),
+            usage: BudgetUsage::default(),
+            evidence_blobs: Vec::new(),
+        }),
+        cancel: req.cancel,
+    })
+    .await
+}
+
+/// Executes a bounded JavaScript snippet on a dedicated OS thread with strict `RuntimeLimits`,
+/// memory guards, wall-clock timeout, cancellation, and `search`/`call` bindings only.
+pub async fn run_tool_execute(
+    args: &ToolExecuteArgs,
+    cfg: &CodeModeConfig,
+    client: Arc<dyn HostToolClient>,
+    cancel: CancellationToken,
+) -> Result<ExecutionOutcome, CodeModeError> {
+    cfg.validate()
+        .map_err(|e| CodeModeError::new(ErrorCode::InvalidArguments, e))?;
+    let timeout_ms = cfg.effective_timeout_ms(args.timeout_ms)?;
+    let max_calls = cfg.effective_max_calls(args.max_calls)?;
+    let _ = cfg.effective_max_output_bytes(args.max_output_bytes)?;
+    let out = run_execute_inner(ExecuteRequest {
+        code: args.code.clone(),
+        input: None,
+        cfg: cfg.clone(),
+        timeout: Duration::from_millis(timeout_ms),
+        max_calls,
+        client,
+        call_state: None,
+        cancel,
+    })
+    .await?;
+    Ok(out.outcome)
+}
+
+/// Executes `tool_execute` with a host-authoritative [`CallContext`] and [`AgentInvoker`],
+/// enabling bounded `await agent.invoke(...)` and enforcing `CallContext.allowed_tools` while
+/// still keeping `CodeModeConfig.timeout_ms` as an upper bound.
+pub async fn run_tool_execute_with_callable(
+    args: &ToolExecuteArgs,
+    cfg: &CodeModeConfig,
+    client: Arc<dyn HostToolClient>,
+    invoker: Arc<dyn AgentInvoker>,
+    envelope: crate::callable::TrustedCallEnvelope,
+    cancel: CancellationToken,
+) -> Result<ExecutionOutcome, CodeModeError> {
+    cfg.validate()
+        .map_err(|e| CodeModeError::new(ErrorCode::InvalidArguments, e))?;
+    envelope.validate().map_err(CodeModeError::from)?;
+    let timeout_ms = cfg.effective_timeout_ms(args.timeout_ms)?;
+    let ctx_timeout = effective_deadline_duration(
+        envelope.context.timeout_s,
+        envelope.context.budget.as_ref(),
+        epoch_now_ms(),
+    )
+    .map_err(CodeModeError::from)?;
+    let max_calls = cfg.effective_max_calls(args.max_calls)?;
+    let _ = cfg.effective_max_output_bytes(args.max_output_bytes)?;
+    let out = run_program_sandbox(ProgramSandboxRequest {
+        code: args.code.clone(),
+        input: None,
+        cfg: cfg.clone(),
+        timeout: Duration::from_millis(timeout_ms).min(ctx_timeout),
+        max_calls,
+        client,
+        invoker,
+        run_id: envelope.run_id,
+        context: envelope.context,
+        cancel,
+    })
+    .await?;
+    Ok(out.outcome)
 }

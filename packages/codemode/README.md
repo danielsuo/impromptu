@@ -33,6 +33,16 @@ Runs over `core::rpc` (`impromptu-codemode` NDJSON binary and
         raw UTF-8 string otherwise. Catchable tool failures throw an `Error`
         carrying `.code`, `.tool`, and `.message`.
 
+    -   When executed with a host-authoritative `CallContext` and `AgentInvoker`
+        (`CallableExecutor`, `run_tool_execute_with_callable`, or OOP
+        `Context::trusted()["call_context"]`; see `specs/automations.md`), the
+        sandbox also exposes a frozen `await agent.invoke(spec)` binding (plus a
+        read-only `input` global for `Callable::Program`) backed by a bounded
+        FIFO Promise microtask executor, strict `remaining_depth` decrement,
+        `allowed_tools` subset enforcement (default-deny `[]`), linear
+        `ScopeBudget` split/settle, and `core::rpc` JSON Schema validation.
+        Direct `call("agent.invoke", ...)` is rejected with `recursive_call`.
+
 ## Security & Sandbox Bounds
 
 -   **No permission bypass**: Every `call(tool_name, args)` routes over

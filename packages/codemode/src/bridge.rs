@@ -1,7 +1,13 @@
 //! Host tool-bus contract and `core::rpc` client (`PeerToolClient` over `Capability::ToolsInvoke`)
 //! for `packages/codemode/`.
 
-use crate::contract::{is_reserved_tool, CodeModeError, ErrorCode, ToolDescriptor};
+use crate::callable::{
+    AgentInvokeOutput, AgentInvokeRequest, AgentInvoker, CallError, CallErrorCode, CallResult,
+    CallStatus,
+};
+use crate::contract::{
+    is_reserved_tool, CodeModeError, ErrorCode, ToolDescriptor, TOOL_AGENT_INVOKE,
+};
 use crate::search::descriptor_from_decl;
 use impromptu_core::plugin::{
     PluginPeerSlot,
@@ -16,6 +22,8 @@ use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use serde_json::Value;
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -127,6 +135,84 @@ impl HostToolClient for PeerToolClient {
                 .await
                 .map_err(|e| map_rpc_error(Some(&name), e))?;
             Ok(res.text.unwrap_or_default())
+        })
+    }
+}
+
+/// `core::rpc` [`AgentInvoker`] forwarding `AgentInvokeSpec` (never a client-writable
+/// `CallContext`) to the host `agent.invoke` tool over `tools/call`.
+///
+/// The host re-derives the child `CallContext` from its own `Context::trusted()["call_context"]`
+/// so neither depth nor capabilities can be spoofed or double-decremented.
+#[derive(Clone)]
+pub struct PeerAgentInvoker {
+    slot: PluginPeerSlot,
+}
+
+impl PeerAgentInvoker {
+    pub fn new(slot: PluginPeerSlot) -> Self {
+        Self { slot }
+    }
+}
+
+impl AgentInvoker for PeerAgentInvoker {
+    fn invoke(
+        &self,
+        req: AgentInvokeRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<AgentInvokeOutput, CallError>> {
+        let slot = self.slot.clone();
+        Box::pin(async move {
+            let peer = slot.wait().await.ok_or_else(|| {
+                CallError::new(
+                    CallErrorCode::InvokerUnavailable,
+                    "codemode host RPC peer unavailable for agent.invoke",
+                )
+            })?;
+            let args = serde_json::to_value(&req.spec)
+                .map_err(|e| CallError::new(CallErrorCode::InvalidArguments, e.to_string()))?;
+            let params = ToolCallParams {
+                name: TOOL_AGENT_INVOKE.to_string(),
+                args,
+                turn: 0,
+            };
+            let timeout = Duration::from_secs(req.context.timeout_s);
+            let res: ToolCallResult = peer
+                .call_typed(METHOD_TOOLS_CALL, &params, Some(timeout), Some(cancel))
+                .await
+                .map_err(|err| {
+                    serde_json::from_str::<CallError>(&err.message)
+                        .unwrap_or_else(|_| CallError::from(map_rpc_error(Some(TOOL_AGENT_INVOKE), err)))
+                })?;
+            let text = res.text.ok_or_else(|| {
+                CallError::new(
+                    CallErrorCode::SchemaValidationFailed,
+                    "host agent.invoke returned empty response",
+                )
+            })?;
+            let call_res: CallResult = serde_json::from_str(&text).map_err(|e| {
+                CallError::new(
+                    CallErrorCode::SchemaValidationFailed,
+                    format!("host agent.invoke returned invalid CallResult JSON: {e}"),
+                )
+            })?;
+            if call_res.status != CallStatus::Succeeded {
+                let code = match call_res.status {
+                    CallStatus::TimedOut => CallErrorCode::Timeout,
+                    CallStatus::Cancelled => CallErrorCode::Cancelled,
+                    _ => CallErrorCode::ExecutionFailed,
+                };
+                return Err(CallError::new(
+                    code,
+                    format!("host agent.invoke finished with status {:?}", call_res.status),
+                ));
+            }
+            Ok(AgentInvokeOutput {
+                output: call_res.output,
+                evidence_blobs: call_res.evidence_blobs,
+                usage: call_res.usage,
+                children: call_res.children,
+            })
         })
     }
 }

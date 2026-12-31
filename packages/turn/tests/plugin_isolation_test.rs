@@ -1163,6 +1163,17 @@ mode = "blocking"
 
     ctx.set_trusted("principal", json!("agent:lead"));
     ctx.set_trusted("trace_id", json!("trace-obs-1"));
+    let call_ctx = json!({
+        "run_id": "trace-obs-1:r1",
+        "context": {
+            "remaining_depth": 2,
+            "trace_id": "trace-obs-1",
+            "origin_automation_id": "auto-1",
+            "allowed_tools": ["read_file"],
+            "timeout_s": 30
+        }
+    });
+    ctx.set_trusted("call_context", call_ctx.clone());
     ctx.set_trusted("store_auth_token", json!("tok-top-secret"));
     ctx.set_trusted(
         "spawn_env",
@@ -1315,6 +1326,7 @@ mode = "blocking"
             assert_eq!(&trusted["turn_store"], expected_scope, "({tag}, {kind})");
             assert_eq!(trusted["principal"], json!("agent:lead"), "({tag}, {kind})");
             assert_eq!(trusted["trace_id"], json!("trace-obs-1"), "({tag}, {kind})");
+            assert_eq!(&trusted["call_context"], &call_ctx, "({tag}, {kind})");
             assert_eq!(trusted["spawn_env"], json!({"SAFE_FLAG": "1"}), "({tag}, {kind})");
             assert!(trusted.get("stores").is_none(), "stores leaked on ({tag}, {kind})");
             assert!(
