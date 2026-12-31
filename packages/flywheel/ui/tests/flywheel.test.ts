@@ -4361,6 +4361,94 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
       assert.equal(res?.status, status);
     }
     assert.equal(calls.some((c) => c.path.startsWith('/api/flywheel') || c.path.startsWith('/api/tasks')), false);
+
+    // 7. flywheel.health.run, flywheel.health.finding_triage, and task.decide (success + 404/409/500 errors).
+    const hrPayload = { scope: 'full', client_op_id: 'op-fw-hr-1' };
+    const hrRes = await fwOff.flywheelDirectFetch(dsClient, '/api/flywheel/health/run', {
+      method: 'POST',
+      body: JSON.stringify(hrPayload),
+    });
+    assert.equal(hrRes?.status, 200);
+    assert.deepEqual(await hrRes!.json(), { ok: true, head_seq: 88, receipt: { store_seq: 88 } });
+    const hrCommit = calls.find((c) => (c.body as { client_op_id?: string } | null)?.client_op_id === 'op-fw-hr-1')!;
+    const hrCmd = ((hrCommit.body as { ops: Array<{ PutNode?: { id: string; body: Record<string, unknown> } }> }).ops)
+      .map((o) => o.PutNode).find((p) => p?.id.startsWith('cmd:'))!;
+    assert.equal(hrCmd.body['op'], 'flywheel.health.run');
+    assert.equal(hrCmd.body['door'], 'two_way');
+    assert.deepEqual(hrCmd.body['params'], hrPayload);
+
+    const ftPayload = { fingerprint: 'fp-1', action: 'ack', reason: 'tracked', client_op_id: 'op-fw-ft-1' };
+    const ftRes = await fwOff.flywheelDirectFetch(dsClient, '/api/flywheel/health/findings', {
+      method: 'POST',
+      body: JSON.stringify(ftPayload),
+    });
+    assert.equal(ftRes?.status, 200);
+    assert.deepEqual(await ftRes!.json(), { ok: true, head_seq: 88, receipt: { store_seq: 88 } });
+    const ftCommit = calls.find((c) => (c.body as { client_op_id?: string } | null)?.client_op_id === 'op-fw-ft-1')!;
+    const ftCmd = ((ftCommit.body as { ops: Array<{ PutNode?: { id: string; body: Record<string, unknown> } }> }).ops)
+      .map((o) => o.PutNode).find((p) => p?.id.startsWith('cmd:'))!;
+    assert.equal(ftCmd.body['op'], 'flywheel.health.finding_triage');
+    assert.equal(ftCmd.body['door'], 'two_way');
+    assert.deepEqual(ftCmd.body['params'], ftPayload);
+
+    const decPayload = { decision: 'approve', option_id: 'ship', expected_version: 4, client_op_id: 'op-fw-dec-1' };
+    const decRes = await fwOff.flywheelDirectFetch(dsClient, '/api/tasks/task-99/decide', {
+      method: 'POST',
+      body: JSON.stringify(decPayload),
+    });
+    assert.equal(decRes?.status, 200);
+    const decJson = await decRes!.json() as { ok: boolean; head_seq: number; task: { id: string; version?: number } };
+    assert.equal(decJson.ok, true);
+    assert.equal(decJson.head_seq, 88);
+    assert.equal(decJson.task.id, 'task-99');
+    const decCommit = calls.find((c) => (c.body as { client_op_id?: string } | null)?.client_op_id === 'op-fw-dec-1')!;
+    const decOps = (decCommit.body as { ops: Array<{ PutNode?: { id: string; body: Record<string, unknown> } }> }).ops;
+    const decApproval = decOps.map((o) => o.PutNode).find((p) => p?.id.startsWith('approval:'))!;
+    const decCmd = decOps.map((o) => o.PutNode).find((p) => p?.id.startsWith('cmd:'))!;
+    const decTaskPut = decOps.map((o) => o.PutNode).find((p) => p?.id === 'task-99')!;
+    assert.equal(decApproval.body['op'], 'task.decide');
+    assert.equal(decApproval.body['params_sha256'], createHash('sha256').update(canon({ task_id: 'task-99', ...decPayload })).digest('hex'));
+    assert.equal(decCmd.body['op'], 'task.decide');
+    assert.equal(decCmd.body['door'], 'one_way');
+    assert.deepEqual(decCmd.body['params'], { task_id: 'task-99', ...decPayload });
+    assert.ok(decTaskPut);
+    assert.ok(
+      ((decCommit.body as { preconditions: Array<{ NodeVersion?: { id: string; expected: number } }> }).preconditions)
+        .some((p) => p.NodeVersion?.id === 'task-99' && p.NodeVersion.expected === 4),
+    );
+
+    const decStale = await fwOff.flywheelDirectFetch(dsClient, '/api/tasks/task-99/decide', {
+      method: 'POST',
+      body: JSON.stringify({ decision: 'approve', expected_version: 2, client_op_id: 'op-fw-dec-stale' }),
+    });
+    assert.equal(decStale?.status, 409);
+    assert.equal((await decStale!.json() as { code: string }).code, 'E_CAS_CONFLICT');
+    const decMissing = await fwOff.flywheelDirectFetch(dsClient, '/api/tasks/task-missing/decide', {
+      method: 'POST',
+      body: JSON.stringify({ decision: 'approve', client_op_id: 'op-fw-dec-miss' }),
+    });
+    assert.equal(decMissing?.status, 404);
+
+    const failCommitClient = {
+      baseUrl: '',
+      directStore: { mode: 'direct' as const, storeBaseUrl: '/stores/s1', principal: 'human:alice' },
+      fetch: async (p: string) => p.endsWith('/api/v1/read')
+        ? new Response(JSON.stringify({ result: { Node: { id: 'task-99', owner: 'agent:tasks', tags: ['task'], body: { title: 'B' }, version: 4, updated_at: 2000 } } }), { status: 200 })
+        : new Response(JSON.stringify({ ok: false, code: 'E_STORE_DOWN', error: 'down' }), { status: 503 }),
+    } as unknown as Parameters<typeof fwOff.flywheelDirectFetch>[0];
+    assert.equal((await fwOff.flywheelDirectFetch(failCommitClient, '/api/flywheel/health/run', { method: 'POST', body: '{}' }))?.status, 503);
+    assert.equal((await fwOff.flywheelDirectFetch(failCommitClient, '/api/flywheel/health/findings', { method: 'POST', body: '{}' }))?.status, 503);
+    assert.equal((await fwOff.flywheelDirectFetch(failCommitClient, '/api/tasks/task-99/decide', { method: 'POST', body: '{"decision":"reject"}' }))?.status, 503);
+
+    // 8. flywheel_glance_render.ts re-export shim preserves flywheel_render.ts entrypoint contract.
+    const [glanceMod, renderMod] = await Promise.all([
+      import('../flywheel_glance_render.ts'),
+      import('../flywheel_render.ts'),
+    ]);
+    assert.deepEqual(Object.keys(glanceMod).sort(), Object.keys(renderMod).sort());
+    assert.equal(glanceMod.clampCount, renderMod.clampCount);
+    assert.equal(glanceMod.clampCount(-3), 0);
+    assert.equal(glanceMod.plural(2, 'finding'), renderMod.plural(2, 'finding'));
   });
 
   it('adopts shared @imp/components/decision_card and retires bespoke setLabeledLine / .fw-att-k', () => {

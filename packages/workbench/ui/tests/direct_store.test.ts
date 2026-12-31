@@ -2797,4 +2797,282 @@ describe('workbench Direct-Store adapter (Option B)', () => {
       delete (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
     }
   });
+
+  it('routes settings.patch, host.restart, plugin.widget_action, attachments.source_*, and /api/settings/raw with error handling', async () => {
+    const cmds: Array<{ op: string; door: string; params: Record<string, unknown>; clientOpId: string }> = [];
+    const patches: Array<Record<string, unknown>> = [];
+    const blobUploads: Array<{ contentType: string | null; size: number }> = [];
+    const sha = 'a'.repeat(64);
+    let failOp = '';
+    let failBlob = false;
+    let failStorePatch = false;
+    const dsClient = createImpClient({
+      fetch: async (input, init) => {
+        const u = String(input);
+        const m = (init?.method ?? 'GET').toUpperCase();
+        if (u === 'http://127.0.0.1:7710/api/v1/blobs' && m === 'POST') {
+          if (failBlob) return jsonRes({ error: 'quota exceeded' }, 413, { 'retry-after': '5' });
+          const ct = new Headers(init?.headers).get('content-type');
+          const file = init?.body as Blob | undefined;
+          const size = file?.size ?? 0;
+          blobUploads.push({ contentType: ct, size });
+          return jsonRes({ id: sha, sha256: sha, mime_type: ct ?? 'application/octet-stream', size_bytes: size }, 200);
+        }
+        if (u === `http://127.0.0.1:7710/api/v1/blobs/${sha}` && m === 'HEAD') {
+          return new Response(null, { status: 200 });
+        }
+        if (u === 'http://127.0.0.1:7710/api/v1/read') {
+          const b = JSON.parse(String(init?.body ?? '{}')) as { read?: Record<string, unknown> };
+          const nodeId = (b.read?.['Node'] as { id?: string } | undefined)?.id;
+          if (nodeId === 'policy:store.settings') {
+            return jsonRes({
+              result: {
+                Node: { id: 'policy:store.settings', tags: ['policy'], body: { 'models.default': 'claude/opus' }, version: 3, updated_at: 1000 },
+              },
+            }, 200, { 'x-imp-store-seq': '60' });
+          }
+          const tags = (b.read?.['Nodes'] as { tags?: string[] } | undefined)?.tags ?? [];
+          if (tags.includes('blob_ref')) {
+            return jsonRes({
+              result: {
+                Nodes: [
+                  { id: `blob:${sha}`, body: { sha256: sha, mime_type: 'text/plain', name: 'note.txt', size_bytes: 5 }, updated_at: 1234 },
+                  { id: 'blob:bad', body: { sha256: 'not-hex' } },
+                  { id: `blob:${'b'.repeat(64)}`, deleted: true, body: { sha256: 'b'.repeat(64) } },
+                ],
+              },
+            });
+          }
+          if (tags.includes('attachment_source')) {
+            return jsonRes({
+              result: {
+                Nodes: [
+                  { id: 'src:1', body: { plugin: 'fs', id: 'workspace' } },
+                  { id: 'src:bad', body: { plugin: 'fs' } },
+                ],
+              },
+            });
+          }
+          return jsonRes({ result: { Node: null, Nodes: [] } }, 200, { 'x-imp-store-seq': '60' });
+        }
+        if (u === 'http://127.0.0.1:7710/api/v1/commit') {
+          const b = JSON.parse(String(init?.body ?? '{}')) as { client_op_id: string; ops: Array<Record<string, unknown>> };
+          const patchOp = b.ops.find((o) => 'PatchNode' in o)?.['PatchNode'] as Record<string, unknown> | undefined;
+          if (patchOp) {
+            if (failStorePatch) return jsonRes({ error: 'stale hash', code: 'E_CAS_CONFLICT', server_version: 9 }, 409);
+            patches.push(patchOp);
+            return jsonRes({ head_seq: 61, nodes: [] }, 200);
+          }
+          const cmdPut = b.ops
+            .map((o) => o['PutNode'] as { id: string; tags?: string[]; body: Record<string, unknown> } | undefined)
+            .find((p) => p && (p.id.startsWith('cmd:') || p.tags?.includes('agent_command')))!;
+          const op = String(cmdPut.body['op']);
+          const door = String(cmdPut.body['door']);
+          const params = (cmdPut.body['params'] as Record<string, unknown>) ?? {};
+          cmds.push({ op, door, params, clientOpId: b.client_op_id });
+          if (failOp === op) {
+            return jsonRes({
+              head_seq: 62,
+              nodes: [{
+                id: cmdPut.id,
+                tags: ['agent_command', 'status:failed', `op:${op}`],
+                owner: 'host',
+                body: { error: { code: 'E_CMD_DENIED', message: `${op} rejected` } },
+                version: 2,
+                updated_at: 2000,
+              }],
+            });
+          }
+          let result: unknown = { ok: true };
+          if (op === 'plugin.widget_action') result = { echoed: params['action'], door };
+          else if (op === 'attachments.source_items') result = { path: params['path'], items: [{ id: 'item-1', name: 'README.md' }] };
+          else if (op === 'attachments.source_attach') result = { blobId: sha, name: 'README.md', mime: 'text/markdown', sizeBytes: 12 };
+          else if (op === 'attachments.source_upload') result = { blobId: params['blobId'], name: params['name'], mime: params['mime'], sizeBytes: params['sizeBytes'] };
+          return jsonRes({
+            head_seq: 63,
+            nodes: [{
+              id: cmdPut.id,
+              tags: ['agent_command', 'status:succeeded', `op:${op}`],
+              owner: 'host',
+              body: { result },
+              version: 2,
+              updated_at: 2000,
+            }],
+          });
+        }
+        return jsonRes({ error: `unexpected ${m} ${u}` }, 404);
+      },
+    });
+
+    const binding = bindDirectStoreConfig(dsClient, { stores: [{ id: 'main', url: 'http://127.0.0.1:7710' }], activeStoreId: 'main' });
+    const backend = createHttpWorkbenchBackend(dsClient, binding.config);
+    const sig = new AbortController().signal;
+
+    // 1. settings.patch (mixed store + host op, validateOnly, store 409 conflict, and failed host command).
+    const patched = await backend.settings.patchSettings('v3', [
+      { op: 'set', path: 'models.default', value: 'claude/sonnet' },
+      { op: 'set', path: 'ui.theme', value: 'warm-paper' },
+    ], { signal: sig });
+    assert.equal(patched.ok, true);
+    if (patched.ok) {
+      assert.equal(patched.wrote, true);
+      assert.deepEqual(patched.changedPaths, ['models.default', 'ui.theme']);
+    }
+    assert.deepEqual(patches[0], { id: 'policy:store.settings', patch: { 'models.default': 'claude/sonnet' } });
+    assert.equal(cmds.at(-1)?.op, 'settings.patch');
+    assert.equal(cmds.at(-1)?.door, 'two_way');
+    assert.deepEqual(cmds.at(-1)?.params, {
+      baseHash: 'v3',
+      ops: [{ op: 'set', path: 'ui.theme', value: 'warm-paper' }],
+    });
+
+    const validated = await backend.settings.patchSettings('v3', [
+      { op: 'set', path: 'ui.density', value: 'compact' },
+    ], { validateOnly: true, signal: sig });
+    assert.equal(validated.ok, true);
+    if (validated.ok) assert.equal(validated.wrote, false);
+    assert.equal(cmds.at(-1)?.params['validateOnly'], true);
+
+    failStorePatch = true;
+    const conflict = await backend.settings.patchSettings('v2', [{ op: 'unset', path: 'store.label' }], { signal: sig });
+    assert.equal(conflict.ok, false);
+    if (!conflict.ok) {
+      assert.equal(conflict.status, 409);
+      assert.equal(conflict.currentBaseHash, 'v9');
+    }
+    failStorePatch = false;
+
+    failOp = 'settings.patch';
+    await assert.rejects(
+      () => backend.settings.patchSettings('v3', [{ op: 'set', path: 'ui.theme', value: 'default' }], { signal: sig }),
+      (err: unknown) => (err as { code?: string }).code === 'E_CMD_DENIED',
+    );
+    failOp = '';
+
+    // 2. host.restart over Direct-Store (success -> true, failed command -> false).
+    assert.equal(await backend.settings.requestRestart!(), true);
+    assert.equal(cmds.at(-1)?.op, 'host.restart');
+    assert.equal(cmds.at(-1)?.door, 'one_way');
+    assert.deepEqual(cmds.at(-1)?.params, {});
+    failOp = 'host.restart';
+    assert.equal(await backend.settings.requestRestart!(), false);
+    failOp = '';
+
+    // 3. plugin.widget_action (read, default two_way, one-way normalization, optional fields, and error).
+    const waRead = await backend.callAction!({
+      clientOpId: 'op-wa-1',
+      plugin: 'cos',
+      action: 'inspect',
+      commandId: 'cos.inspect',
+      method: 'cos/control',
+      blockKind: 'cos.cockpit',
+      scopeId: 'proj-alpha',
+      door: 'read',
+      args: { id: 'd-1' },
+      signal: sig,
+    });
+    assert.deepEqual(waRead, { echoed: 'inspect', door: 'read' });
+    assert.equal(cmds.at(-1)?.op, 'plugin.widget_action');
+    assert.equal(cmds.at(-1)?.clientOpId, 'op-wa-1');
+    assert.deepEqual(cmds.at(-1)?.params, {
+      plugin: 'cos',
+      action: 'inspect',
+      commandId: 'cos.inspect',
+      method: 'cos/control',
+      blockKind: 'cos.cockpit',
+      scopeId: 'proj-alpha',
+      args: { id: 'd-1' },
+    });
+    const waOneWay = await backend.callAction!({ plugin: 'cos', action: 'purge', door: 'one-way', signal: sig });
+    assert.deepEqual(waOneWay, { echoed: 'purge', door: 'one_way' });
+    const waDefault = await backend.callAction!({ plugin: 'cos', action: 'toggle', signal: sig });
+    assert.deepEqual(waDefault, { echoed: 'toggle', door: 'two_way' });
+    failOp = 'plugin.widget_action';
+    await assert.rejects(
+      () => backend.callAction!({ plugin: 'cos', action: 'toggle', signal: sig }),
+      /plugin\.widget_action rejected/,
+    );
+    failOp = '';
+
+    // 4. attachments.source_items, attachments.source_attach, attachments.source_upload (+ blob/source helpers).
+    const src: Parameters<NonNullable<typeof backend.listAttachmentSourceItems>>[0] = { plugin: 'fs', id: 'workspace', label: 'Workspace' };
+    const items = await backend.listAttachmentSourceItems!(src, { path: '/docs', query: 'read', limit: 15, signal: sig });
+    assert.deepEqual(items, { path: '/docs', items: [{ id: 'item-1', name: 'README.md' }] });
+    assert.equal(cmds.at(-1)?.op, 'attachments.source_items');
+    assert.equal(cmds.at(-1)?.door, 'read');
+    assert.deepEqual(cmds.at(-1)?.params, { plugin: 'fs', id: 'workspace', path: '/docs', query: 'read', limit: 15 });
+
+    const attached = await backend.attachSourceItem!(src, 'item-1', sig);
+    assert.deepEqual(attached, { blobId: sha, name: 'README.md', mime: 'text/markdown', sizeBytes: 12 });
+    assert.equal(cmds.at(-1)?.op, 'attachments.source_attach');
+    assert.equal(cmds.at(-1)?.door, 'two_way');
+    assert.deepEqual(cmds.at(-1)?.params, { plugin: 'fs', id: 'workspace', itemId: 'item-1' });
+
+    const file = new File(['hello'], 'hello.txt', { type: 'text/plain' });
+    const uploaded = await backend.uploadSourceAttachment!(src, file, sig);
+    assert.deepEqual(uploaded, { blobId: sha, name: 'hello.txt', mime: 'text/plain', sizeBytes: 5 });
+    assert.deepEqual(blobUploads, [{ contentType: 'text/plain', size: 5 }]);
+    assert.equal(cmds.at(-1)?.op, 'attachments.source_upload');
+    assert.equal(cmds.at(-1)?.door, 'two_way');
+    assert.deepEqual(cmds.at(-1)?.params, {
+      plugin: 'fs', id: 'workspace', blobId: sha, name: 'hello.txt', mime: 'text/plain', sizeBytes: 5,
+    });
+
+    failBlob = true;
+    const cmdsBeforeFail = cmds.length;
+    await assert.rejects(
+      () => backend.uploadSourceAttachment!(src, file, sig),
+      (err: unknown) => (err as { status?: number; retryAfterMs?: number }).status === 413
+        && (err as { retryAfterMs?: number }).retryAfterMs === 5000,
+    );
+    assert.equal(cmds.length, cmdsBeforeFail, 'failed blob upload must not dispatch attachments.source_upload');
+    failBlob = false;
+
+    failOp = 'attachments.source_attach';
+    await assert.rejects(() => backend.attachSourceItem!(src, 'item-1', sig), /attachments\.source_attach rejected/);
+    failOp = '';
+
+    const { checkBlobExistsDirect, fetchRecentAttachmentsDirect, fetchAttachmentSourcesDirect } = await import('../direct_store.ts');
+    assert.equal(await checkBlobExistsDirect(dsClient, binding, 'not-a-sha', { signal: sig }), false);
+    assert.equal(await checkBlobExistsDirect(dsClient, binding, sha, { signal: sig }), true);
+    const recent = await fetchRecentAttachmentsDirect(dsClient, binding, { limit: 500, signal: sig });
+    assert.equal(recent.length, 1);
+    assert.equal(recent[0]?.name, 'note.txt');
+    const sources = await fetchAttachmentSourcesDirect(dsClient, binding, { signal: sig });
+    assert.deepEqual(sources, [{ plugin: 'fs', id: 'workspace', label: 'fs:workspace' }]);
+
+    // 5. getRawSettings fails closed in Direct-Store mode and fetches GET /api/settings/raw in HTTP mode.
+    await assert.rejects(
+      () => backend.settings.getRawSettings(),
+      (err: unknown) => (err as { status?: number; code?: string }).status === 403
+        && (err as { code?: string }).code === 'E_DIRECT_STORE_NO_RAW_SETTINGS',
+    );
+
+    const httpSeen: Array<{ url: string; method: string; cache?: string }> = [];
+    let rawOk = true;
+    let restartOk = true;
+    const httpBackend = createHttpWorkbenchBackend(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      httpSeen.push({ url, method, ...(init?.cache ? { cache: init.cache } : {}) });
+      if (url === '/api/settings/raw') {
+        return rawOk
+          ? jsonRes({ path: '/etc/impromptu/config.toml', baseHash: 'h-raw', content: '[ui]\ntheme = "default"\n' })
+          : jsonRes({ error: 'raw settings forbidden' }, 403);
+      }
+      if (url === '/api/restart' && method === 'POST') {
+        return new Response('{}', { status: restartOk ? 200 : 503 });
+      }
+      return jsonRes({ error: 'unexpected' }, 404);
+    }, false);
+
+    const raw = await httpBackend.settings.getRawSettings();
+    assert.equal((raw as unknown as Record<string, unknown>)['baseHash'], 'h-raw');
+    assert.deepEqual(httpSeen[0], { url: '/api/settings/raw', method: 'GET' });
+    rawOk = false;
+    await assert.rejects(() => httpBackend.settings.getRawSettings(), /raw settings forbidden/);
+    assert.equal(await httpBackend.settings.requestRestart!(), true);
+    restartOk = false;
+    assert.equal(await httpBackend.settings.requestRestart!(), false);
+  });
 });

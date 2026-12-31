@@ -607,4 +607,79 @@ describe('packages/computer/ui watch contract & budgets', () => {
     assert.ok(bad);
     assert.equal(bad?.frame_url, undefined);
   });
+
+  it('boots lazy watch.ts entry: touches ready synchronously, injects watch.css once, calls bootWatch, and reports errors', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const bootCalls: Array<{ doc: unknown; frame: unknown; url: string }> = [];
+    g['__watchBootCalls'] = bootCalls;
+    const stubUrl = `data:text/javascript,${encodeURIComponent(
+      'export function bootWatch(doc, frame, url) { globalThis.__watchBootCalls.push({ doc, frame, url }); }',
+    )}`;
+    registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (specifier === './watch_app' && context.parentURL?.includes('/packages/computer/ui/watch.ts')) {
+          return { url: stubUrl, shortCircuit: true };
+        }
+        return nextResolve(specifier, context);
+      },
+    });
+
+    const prevDoc = g['document'];
+    const prevFrame = g['impFrame'];
+    try {
+      const links: Array<{ rel: string; crossOrigin: string; href: string }> = [];
+      const fakeDoc = {
+        querySelector: (sel: string) => links.find((l) => sel === `link[href="${l.href}"]`) ?? null,
+        createElement: () => ({ rel: '', crossOrigin: '', href: '' }),
+        head: { append: (l: { rel: string; crossOrigin: string; href: string }) => { links.push(l); } },
+      };
+      let readyReads = 0;
+      const errors: string[] = [];
+      const okFrame = {
+        get ready() { readyReads += 1; return Promise.resolve(); },
+        reportError: (msg: string) => { errors.push(msg); },
+      };
+      g['document'] = fakeDoc;
+      g['impFrame'] = okFrame;
+      await import('../watch.ts');
+      assert.equal(readyReads, 1, 'watch.ts must touch impFrame.ready synchronously on evaluation');
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(links.length, 1);
+      assert.equal(links[0]?.rel, 'stylesheet');
+      assert.equal(links[0]?.crossOrigin, 'anonymous');
+      assert.ok(links[0]?.href.endsWith('/watch.css'));
+      assert.equal(bootCalls.length, 1);
+      assert.equal(bootCalls[0]?.doc, fakeDoc);
+      assert.equal(bootCalls[0]?.frame, okFrame);
+      assert.deepEqual(errors, []);
+
+      // Existing stylesheet is not duplicated; Error and non-Error ready rejections call reportError.
+      g['impFrame'] = {
+        get ready() { return Promise.reject(new Error('bridge lost')); },
+        reportError: (msg: string) => { errors.push(msg); },
+      };
+      await import('../watch.ts?case=err');
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(links.length, 1);
+      assert.deepEqual(errors, ['bridge lost']);
+
+      g['impFrame'] = {
+        get ready() { return Promise.reject('raw-failure'); },
+        reportError: (msg: string) => { errors.push(msg); },
+      };
+      await import('../watch.ts?case=non-err');
+      await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual(errors, ['bridge lost', 'Failed to load Computer view']);
+
+      // Without document/impFrame, watch.ts is a clean no-op.
+      delete g['document'];
+      delete g['impFrame'];
+      await import('../watch.ts?case=noop');
+      assert.equal(bootCalls.length, 1);
+    } finally {
+      if (prevDoc === undefined) delete g['document']; else g['document'] = prevDoc;
+      if (prevFrame === undefined) delete g['impFrame']; else g['impFrame'] = prevFrame;
+      delete g['__watchBootCalls'];
+    }
+  });
 });

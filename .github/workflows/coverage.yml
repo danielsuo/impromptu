@@ -464,6 +464,25 @@ jobs:
           IMP_UI_ASSETS_ROOT="${PWD}" node --experimental-strip-types --no-warnings \
             --test clients/web/tests/invariants.test.ts
 
+      - name: Run exhaustive UI CDP surface crawler
+        if: >-
+          needs.coverage.outputs.changed_ui == 'true' ||
+          needs.coverage.outputs.below_target == 'true' ||
+          needs.coverage.outputs.has_gaps == 'true' ||
+          github.event_name == 'schedule' ||
+          github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          CHROME_BIN="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
+          if [[ -z "${CHROME_BIN}" ]]; then
+            echo "No headless Chrome/Chromium binary found on runner" >&2
+            exit 1
+          fi
+          "${CHROME_BIN}" --version
+          IMP_REQUIRE_CDP=1 IMP_CHROME_BIN="${CHROME_BIN}" IMP_UI_ASSETS_ROOT="${PWD}" \
+            node --experimental-strip-types --no-warnings \
+            --test --test-timeout=180000 clients/web/tests/surface_crawler_cdp.test.ts
+
       - name: Run proptest & stateright property/variant suites
         env:
           EVENT_NAME: ${{ github.event_name }}

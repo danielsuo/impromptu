@@ -3478,4 +3478,136 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
     assert.equal(nonActorDel?.status, 200);
     assert.equal((commits[0]!['ops'] as Array<Record<string, unknown>>).some((o) => 'DeleteNode' in o), false);
   });
+
+  it('routes channel.rename (two_way), description-only PATCH, and channel.delete (one_way) with approval & error propagation', async () => {
+    const { createHash } = await import('node:crypto');
+    const commits: Array<Record<string, unknown>> = [];
+    const seenPaths: string[] = [];
+    let commitStatus = 200;
+    let commitErr: Record<string, unknown> = {};
+    let hasChannelNode = true;
+    const mkChanClient = (principal?: string) => ({
+      baseUrl: '',
+      directStore: { mode: 'direct' as const, storeBaseUrl: '/stores/s1', ...(principal ? { principal } : {}) },
+      async fetch(p: string, init?: RequestInit): Promise<Response> {
+        seenPaths.push(p);
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+        if (p === '/stores/s1/api/v1/read') {
+          const id = ((body['read'] as { Node?: { id?: string } } | undefined)?.Node)?.id;
+          if (id === 'channel:design' && hasChannelNode) {
+            return new Response(JSON.stringify({
+              result: {
+                Node: {
+                  id: 'channel:design',
+                  owner: 'human:alice',
+                  tags: ['channel', 'user_channel', 'channel:design'],
+                  body: { name: 'design', label: 'design', description: 'Old', source: 'user', created_at: 100, updated_at: 100 },
+                  version: 3,
+                  updated_at: 100,
+                },
+              },
+            }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ result: { Node: null } }), { status: 200 });
+        }
+        if (p === '/stores/s1/api/v1/commit') {
+          commits.push(body);
+          if (commitStatus !== 200) return new Response(JSON.stringify(commitErr), { status: commitStatus });
+          return new Response(JSON.stringify({ head_seq: 91, deduped: false }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 });
+      },
+    }) as unknown as Parameters<typeof directMod.swarmDirectFetch>[0];
+
+    const client = mkChanClient('human:alice');
+
+    // 1. PATCH with a new name dispatches two_way channel.rename and normalizes '#'/case in response.
+    const renBody = { name: '  #Design-V2 ', description: 'New desc', client_op_id: 'op-ch-ren-1' };
+    const renRes = await directMod.swarmDirectFetch(client, '/api/channels/design', {
+      method: 'PATCH',
+      body: JSON.stringify(renBody),
+    });
+    assert.equal(renRes?.status, 200);
+    const renJson = await renRes!.json() as {
+      ok: boolean; renamed: boolean; previous_id: string; head_seq: number;
+      channel: { id: string; label: string; description: string; editable: boolean };
+    };
+    assert.equal(renJson.ok, true);
+    assert.equal(renJson.renamed, true);
+    assert.equal(renJson.previous_id, 'design');
+    assert.equal(renJson.head_seq, 91);
+    assert.deepEqual(renJson.channel, {
+      id: 'design-v2', label: 'design-v2', description: 'New desc', source: 'user', editable: true,
+    });
+    const renOps = commits.at(-1)!['ops'] as Array<{ PutNode?: { id: string; tags?: string[]; body: Record<string, unknown> } }>;
+    const renCmd = renOps.map((o) => o.PutNode).find((p) => p?.id.startsWith('cmd:'))!;
+    assert.equal(renCmd.body['op'], 'channel.rename');
+    assert.equal(renCmd.body['door'], 'two_way');
+    assert.deepEqual(renCmd.body['params'], { id: 'design', ...renBody });
+    assert.equal(commits.at(-1)!['client_op_id'], 'op-ch-ren-1');
+
+    // 2. Rename commit failure propagates status and body.
+    commitStatus = 409;
+    commitErr = { ok: false, code: 'E_CHANNEL_EXISTS', error: 'already exists' };
+    const renFail = await directMod.swarmDirectFetch(client, '/api/channels/design', {
+      method: 'PATCH',
+      body: JSON.stringify({ name: 'ops', client_op_id: 'op-ch-ren-fail' }),
+    });
+    assert.equal(renFail?.status, 409);
+    assert.equal((await renFail!.json() as { code: string }).code, 'E_CHANNEL_EXISTS');
+    commitStatus = 200;
+
+    // 3. Description-only PATCH (same name) updates channel node directly without channel.rename; missing -> 404.
+    const descRes = await directMod.swarmDirectFetch(client, '/api/channels/design', {
+      method: 'PATCH',
+      body: JSON.stringify({ name: 'design', description: 'Updated only', expected_version: 3, client_op_id: 'op-ch-desc-1' }),
+    });
+    assert.equal(descRes?.status, 200);
+    assert.equal((await descRes!.json() as { renamed: boolean }).renamed, false);
+    assert.deepEqual(commits.at(-1)!['preconditions'], [{ NodeVersion: { id: 'channel:design', expected: 3 } }]);
+    hasChannelNode = false;
+    const missRes = await directMod.swarmDirectFetch(client, '/api/channels/design', {
+      method: 'PATCH',
+      body: JSON.stringify({ description: 'Nope' }),
+    });
+    assert.equal(missRes?.status, 404);
+    hasChannelNode = true;
+
+    // 4. DELETE dispatches one_way channel.delete with approval node + params_sha256 and URL-decoded id.
+    const delRes = await directMod.swarmDirectFetch(client, '/api/channels/old%2Froom', {
+      method: 'DELETE',
+      headers: { 'x-client-op-id': 'op-ch-del-1' },
+    });
+    assert.equal(delRes?.status, 200);
+    const delJson = await delRes!.json() as Record<string, unknown>;
+    assert.equal(delJson['ok'], true);
+    assert.equal(delJson['id'], 'old/room');
+    assert.equal(delJson['deleted'], true);
+    assert.equal(delJson['head_seq'], 91);
+    const delOps = commits.at(-1)!['ops'] as Array<{ PutNode?: { id: string; tags?: string[]; body: Record<string, unknown> } }>;
+    const delApproval = delOps.map((o) => o.PutNode).find((p) => p?.id.startsWith('approval:'))!;
+    const delCmd = delOps.map((o) => o.PutNode).find((p) => p?.id.startsWith('cmd:'))!;
+    assert.equal(delApproval.body['op'], 'channel.delete');
+    assert.equal(delApproval.body['params_sha256'], createHash('sha256').update('{"id":"old/room"}').digest('hex'));
+    assert.equal(delCmd.body['op'], 'channel.delete');
+    assert.equal(delCmd.body['door'], 'one_way');
+    assert.deepEqual(delCmd.body['params'], { id: 'old/room' });
+
+    // 5. DELETE propagates 403 commit failure and fails closed without a resolvable principal.
+    commitStatus = 403;
+    commitErr = { ok: false, code: 'E_FORBIDDEN', error: 'owner only' };
+    const delFail = await directMod.swarmDirectFetch(client, '/api/channels/design', {
+      method: 'DELETE',
+      body: JSON.stringify({ client_op_id: 'op-ch-del-fail' }),
+    });
+    assert.equal(delFail?.status, 403);
+    assert.equal((await delFail!.json() as { code: string }).code, 'E_FORBIDDEN');
+    commitStatus = 200;
+
+    const beforeAnon = commits.length;
+    const anonDel = await directMod.swarmDirectFetch(mkChanClient(undefined), '/api/channels/design', { method: 'DELETE' });
+    assert.ok(anonDel && anonDel.status >= 400);
+    assert.equal(commits.length, beforeAnon);
+    assert.equal(seenPaths.some((p) => p.startsWith('/api/channels')), false);
+  });
 });

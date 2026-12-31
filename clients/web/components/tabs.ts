@@ -56,6 +56,24 @@ export function resolveActiveTabId(tabs: readonly TabItem[], current: string, pr
   return '';
 }
 
+/** Updates `data-fade-start` / `data-fade-end` overflow-cue attributes on a horizontal tablist. */
+export function syncTablistFade(
+  el: Pick<HTMLElement, 'clientWidth' | 'scrollWidth' | 'scrollLeft' | 'hasAttribute' | 'toggleAttribute' | 'removeAttribute'>,
+  horizontal = true,
+): void {
+  const cw = el.clientWidth ?? 0;
+  const sw = el.scrollWidth ?? 0;
+  if (!horizontal || cw <= 0 || sw <= cw + 1) {
+    if (el.hasAttribute('data-fade-start')) el.removeAttribute('data-fade-start');
+    if (el.hasAttribute('data-fade-end')) el.removeAttribute('data-fade-end');
+    return;
+  }
+  const s = Math.abs(el.scrollLeft ?? 0);
+  const e = sw - cw - s;
+  if (el.hasAttribute('data-fade-start') !== (s > 1)) el.toggleAttribute('data-fade-start', s > 1);
+  if (el.hasAttribute('data-fade-end') !== (e > 1)) el.toggleAttribute('data-fade-end', e > 1);
+}
+
 export class ImpTabs extends Host {
   static readonly observedAttributes = ['value', 'variant', 'orientation', 'activation', 'keep-alive', 'lazy', 'disabled', 'loading', 'dir'] as const;
   private readonly _uid = `imp-tabs-${++seq}`;
@@ -153,6 +171,9 @@ export class ImpTabs extends Host {
     if (!this._tabs.length) this._inferTabs();
     this._val = resolveActiveTabId(this._ord, this._val, -1, this._dis);
     this._render(true);
+    this._list?.addEventListener('scroll', () => {
+      if (this._list) syncTablistFade(this._list, this._ori === 'horizontal');
+    }, { passive: true, signal: ac.signal });
     if (typeof ResizeObserver === 'function' && this._list) {
       const ro = new ResizeObserver((entries) => {
         if (ac.signal.aborted) return;
@@ -441,6 +462,7 @@ export class ImpTabs extends Host {
       const rtl = d === 'rtl' || (d !== 'ltr' && this.ownerDocument.defaultView?.getComputedStyle?.(list)?.direction === 'rtl');
       const x = rtl ? lr.right - ar.right - list.scrollLeft : ar.left - lr.left + list.scrollLeft;
       const y = ar.top - lr.top + list.scrollTop;
+      syncTablistFade(list, this._ori === 'horizontal');
       if (ind.hidden) ind.hidden = false;
       if (ind.style.transform) ind.style.transform = '';
       ind.style.setProperty('--_ind-x', `${x}px`);
@@ -450,6 +472,7 @@ export class ImpTabs extends Host {
       this._ready = true;
       return;
     }
+    syncTablistFade(list, this._ori === 'horizontal');
     if (ind.hidden) ind.hidden = false;
     if (!this._gac) {
       const gac = (this._gac = new AbortController());

@@ -441,4 +441,32 @@ describe('M3-C <imp-table> pure sort, resize, TSV, and QueryCompleteness', () =>
       assert.deepEqual(missing, [], `${rel} references undefined ui/theme/ tokens: ${missing.join(', ')}`);
     }
   });
+
+  it('toggles LTR/RTL horizontal tablist edge-fade cues via syncTablistFade and clears when fitting or vertical', async () => {
+    const { syncTablistFade } = await import('../components/dist/tabs.js');
+    const attrs = new Set<string>();
+    const el = {
+      clientWidth: 350,
+      scrollWidth: 460,
+      scrollLeft: 0,
+      hasAttribute: (k: string) => attrs.has(k),
+      toggleAttribute: (k: string, f?: boolean) => { const n = f ?? !attrs.has(k); if (n) attrs.add(k); else attrs.delete(k); return n; },
+      removeAttribute: (k: string) => { attrs.delete(k); },
+    };
+    syncTablistFade(el, true);
+    assert.deepEqual([...attrs].sort(), ['data-fade-end']);
+    el.scrollLeft = 50;
+    syncTablistFade(el, true);
+    assert.deepEqual([...attrs].sort(), ['data-fade-end', 'data-fade-start']);
+    el.scrollLeft = -110; // RTL scrolled to end
+    syncTablistFade(el, true);
+    assert.deepEqual([...attrs].sort(), ['data-fade-start']);
+    syncTablistFade(el, false); // vertical clears
+    assert.deepEqual([...attrs], []);
+    el.scrollLeft = 40;
+    syncTablistFade(el, true);
+    el.scrollWidth = 350; // fits cleanly
+    syncTablistFade(el, true);
+    assert.deepEqual([...attrs], []);
+  });
 });

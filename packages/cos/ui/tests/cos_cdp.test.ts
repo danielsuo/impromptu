@@ -1142,4 +1142,90 @@ describe('packages/cos/ui headless Chrome CDP', { skip: !CHROME && !REQUIRE_CDP 
     }
     assert.deepEqual(await evalJs<string[]>(`window.__errors`), []);
   });
+
+  it('registers and lazily mounts block cos.cockpit and page cos via /cos/index.js in Chrome', async () => {
+    const manifestToml = readFileSync(resolve(REPO_ROOT, 'packages/cos/ui/plugin.toml'), 'utf8');
+    assert.match(manifestToml, /kind = "cos\.cockpit"/);
+    assert.match(manifestToml, /id = "cos"/);
+    assert.match(manifestToml, /widget = "cos\.cockpit"/);
+
+    const out = await evalJs<{
+      pluginName: string;
+      widgetKind: string;
+      registeredPlugin: string;
+      unregistered: boolean;
+      manifestKind: string;
+      manifestMode: string;
+      abortedReturnedUndefined: boolean;
+      mountedRoot: boolean;
+      sectionCount: number;
+      afterDisposeChildren: number;
+    }>(`(async () => {
+      if (window.__handle) { window.__handle.dispose(); window.__handle = null; }
+      const idx = await import('/cos/index.js');
+      let registeredPlugin = '';
+      let unregistered = false;
+      const undo = idx.registerWorkbenchPlugin({
+        registerPlugin(c) {
+          registeredPlugin = c.plugin;
+          return () => { unregistered = true; };
+        },
+      });
+      undo();
+
+      const defs = new Map();
+      const hostAc = new AbortController();
+      idx.registerWidgets(
+        { register(manifest, opts) { defs.set(manifest.kind, { manifest, opts }); } },
+        { signal: hostAc.signal, viewerPrincipal: 'human:carol', now: () => ${NOW}, confirmGuardMs: 0 },
+      );
+      const entry = defs.get('cos.cockpit');
+      const app = document.getElementById('app');
+      app.replaceChildren();
+      app.dataset.view = 'cos';
+
+      const abortedAc = new AbortController();
+      abortedAc.abort();
+      const abortedRes = entry.opts.factory(app, { signal: abortedAc.signal, dispatch: () => {} });
+
+      const mountAc = new AbortController();
+      const dispose = await entry.opts.factory(app, {
+        signal: mountAc.signal,
+        dispatch: (cmd, args) => { window.__navs.push({ cmd, args }); },
+      });
+      const end = Date.now() + 5000;
+      while (Date.now() < end && app.querySelectorAll('imp-section').length < 5) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const mountedRoot = app.children.length > 0;
+      const sectionCount = app.querySelectorAll('imp-section').length;
+      if (typeof dispose === 'function') dispose();
+      mountAc.abort();
+      hostAc.abort();
+      return {
+        pluginName: idx.COS_PLUGIN_NAME,
+        widgetKind: idx.COS_WIDGET_KIND,
+        registeredPlugin,
+        unregistered,
+        manifestKind: entry.manifest.kind,
+        manifestMode: entry.manifest.mode,
+        abortedReturnedUndefined: abortedRes === undefined,
+        mountedRoot,
+        sectionCount,
+        afterDisposeChildren: app.children.length,
+      };
+    })()`);
+
+    assert.equal(out.pluginName, 'cos');
+    assert.equal(out.widgetKind, 'cos.cockpit');
+    assert.equal(out.registeredPlugin, 'cos');
+    assert.equal(out.unregistered, true);
+    assert.equal(out.manifestKind, 'cos.cockpit');
+    assert.equal(out.manifestMode, 'module');
+    assert.equal(out.abortedReturnedUndefined, true);
+    assert.equal(out.mountedRoot, true);
+    assert.ok(out.sectionCount >= 5, `expected >= 5 CoS cockpit bands, got ${out.sectionCount}`);
+    assert.equal(out.afterDisposeChildren, 0);
+    assert.deepEqual(await evalJs<string[]>(`window.__errors`), []);
+  });
 });

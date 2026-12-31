@@ -512,4 +512,19 @@ describe('models Direct-Store adapter (Option B)', () => {
     assert.equal(byKey.get('gemini:provider:quota'), 'Gemini');
     assert.equal(byKey.has('ghost:provider:quota'), false);
   });
+
+  it('preserves quota_endpoints.ts and quota_slots.ts re-export entrypoint parity with quota_model.ts', async () => {
+    const [modelMod, endpointsMod, slotsMod] = await Promise.all([
+      import('../quota_model.ts'),
+      import('../quota_endpoints.ts'),
+      import('../quota_slots.ts'),
+    ]);
+    const expectedKeys = Object.keys(modelMod).sort();
+    assert.deepEqual(Object.keys(endpointsMod).sort(), expectedKeys);
+    assert.deepEqual(Object.keys(slotsMod).sort(), expectedKeys);
+    assert.equal(endpointsMod.createHttpQuotaTransport, modelMod.createHttpQuotaTransport);
+    assert.equal(slotsMod.DEFAULT_QUOTA_WINDOW, '5m');
+    assert.equal(endpointsMod.isRecord({ ok: true }), true);
+    assert.equal(slotsMod.isRecord(null), false);
+  });
 });

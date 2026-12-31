@@ -19,19 +19,19 @@ min_function_pct = 67.48
 min_region_pct = 70.94
 
 [ui]
-min_line_pct = 72.49
-min_function_pct = 71.91
-min_branch_pct = 76.58
-min_file_pct = 95.90
-min_all_files_line_pct = 71.84
+min_line_pct = 73.01
+min_function_pct = 72.29
+min_branch_pct = 76.71
+min_file_pct = 100.00
+min_all_files_line_pct = 73.01
 
 [surface]
 min_view_pct = 100.00
 max_uncovered_views = 0
 min_component_pct = 100.00
 max_uncovered_components = 0
-min_rpc_action_pct = 74.05
-max_uncovered_rpc_actions = 41
+min_rpc_action_pct = 100.00
+max_uncovered_rpc_actions = 0
 
 [assurance]
 min_fuzz_targets = 27

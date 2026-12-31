@@ -185,4 +185,123 @@ describe('diff Direct-Store adapter (Option B)', () => {
       delete (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
     }
   });
+
+  it('dispatches diff.snapshot_capture via captureSnapshot & pre-review outbox and preserves diff_media_render exports', async () => {
+    const cmds: Array<{ op: string; door: string; params: Record<string, unknown> }> = [];
+    let failCapture = false;
+    const client = createImpClient({
+      fetch: async (input, init) => {
+        const u = String(input);
+        const b = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+        if (u === 'http://127.0.0.1:7710/api/v1/commit') {
+          const putNode = ((b['ops'] as Array<{ PutNode: { id: string; body: Record<string, unknown> } }>)[0]!).PutNode;
+          const op = String(putNode.body['op']);
+          cmds.push({ op, door: String(putNode.body['door']), params: (putNode.body['params'] as Record<string, unknown>) ?? {} });
+          if (op === 'diff.snapshot_capture' && failCapture) {
+            return jsonRes({ error: 'snapshot busy', code: 'E_SNAPSHOT_BUSY' }, 503);
+          }
+          const result = op === 'diff.snapshot_capture'
+            ? { snapshot_hash: 'snap-cap-1', label: (putNode.body['params'] as Record<string, unknown>)['label'] }
+            : { ok: true };
+          return jsonRes({
+            head_seq: 95,
+            nodes: [{ id: putNode.id, tags: ['agent_command', 'status:succeeded'], body: { result }, version: 2, updated_at: 200 }],
+          });
+        }
+        return jsonRes({ error: `unexpected ${u}` }, 500);
+      },
+    });
+    const cfg = { stores: [{ id: 'main', url: 'http://127.0.0.1:7710' }], activeStoreId: 'main' };
+    (globalThis as Record<string, unknown>)['__impDirectStoreConfig'] = cfg;
+    try {
+      const api = createDiffApi(client, () => 'main', {});
+      const sig = new AbortController().signal;
+      const cap = await api.captureSnapshot('git:HEAD', 'before-edit', sig);
+      assert.deepEqual(cap, { snapshot_hash: 'snap-cap-1', label: 'before-edit' });
+      assert.deepEqual(cmds.at(-1), {
+        op: 'diff.snapshot_capture',
+        door: 'two_way',
+        params: { change_ref: 'git:HEAD', label: 'before-edit' },
+      });
+
+      // Direct captureSnapshot propagates backend failure.
+      failCapture = true;
+      await assert.rejects(() => api.captureSnapshot('git:HEAD', 'retry', sig), /snapshot busy|503/);
+
+      // Pre-review executeDiffOutboxDirect still attempts diff.snapshot_capture and proceeds best-effort on failure.
+      const { executeDiffOutboxDirect } = await import('../diff_direct_store.ts');
+      cmds.length = 0;
+      const out = await executeDiffOutboxDirect(
+        { clientOpId: 'op-rev-1', createdAt: 1_700_000_000_000 } as Parameters<typeof executeDiffOutboxDirect>[0],
+        { storeId: 'main', signal: sig, getBlob: async () => null, resolveId: (id) => id },
+        client,
+        cfg,
+        '/api/diff/reviews',
+        { change_ref: 'git:HEAD', verdict: 'approve' },
+        'git:HEAD',
+      );
+      assert.equal(out.ok, true);
+      assert.deepEqual(cmds.map((c) => c.op), ['diff.snapshot_capture', 'diff.reviews']);
+      assert.deepEqual(cmds[0]?.params, { change_ref: 'git:HEAD', label: 'pre-review' });
+      api.dispose();
+    } finally {
+      delete (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
+    }
+
+    // Verify diff_media_render.ts entrypoint re-export parity and basic DOM rendering.
+    const [mediaMod, reviewMod] = await Promise.all([
+      import('../diff_media_render.ts'),
+      import('../diff_review_render.ts'),
+    ]);
+    for (const key of ['DiffPickerDom', 'mkCallout', 'mkStateCard', 'renderBinaryOrImage', 'renderVisualChecks', 'syncCoverageMeter'] as const) {
+      assert.equal(mediaMod[key], reviewMod[key]);
+    }
+    const mkFake = (tag: string) => {
+      const attrs = new Map<string, string>();
+      const children: unknown[] = [];
+      return {
+        tagName: tag.toUpperCase(),
+        className: '',
+        title: '',
+        textContent: '',
+        hidden: false,
+        dataset: {} as Record<string, string>,
+        children,
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        setAttribute: (k: string, v: string) => { attrs.set(k, v); },
+        removeAttribute: (k: string) => { attrs.delete(k); },
+        appendChild: (c: unknown) => { children.push(c); return c; },
+      };
+    };
+    const doc = { createElement: mkFake } as unknown as Document;
+    const action = mkFake('imp-button');
+    const sc = mediaMod.mkStateCard(doc, 'offline', 'Offline', 'Reconnect to retry', action as unknown as HTMLElement);
+    assert.equal(sc.getAttribute('kind'), 'offline');
+    assert.equal(sc.getAttribute('description'), 'Reconnect to retry');
+    assert.equal(action.dataset['slot'], 'actions');
+    const co = mediaMod.mkCallout(doc, 'warning', 'Stale', 'Refresh snapshot');
+    assert.equal(co.getAttribute('tone'), 'warning');
+    assert.equal((co as unknown as { children: Array<{ textContent: string }> }).children[0]?.textContent, 'Refresh snapshot');
+    const meter = mkFake('imp-meter');
+    const lbl = mkFake('span');
+    type SyncArgs = Parameters<typeof mediaMod.syncCoverageMeter>;
+    mediaMod.syncCoverageMeter(
+      meter as unknown as SyncArgs[0],
+      lbl as unknown as SyncArgs[1],
+      { tour: null } as unknown as SyncArgs[2],
+    );
+    assert.equal(meter.hidden, true);
+    assert.equal(lbl.hidden, true);
+    mediaMod.syncCoverageMeter(
+      meter as unknown as SyncArgs[0],
+      lbl as unknown as SyncArgs[1],
+      {
+        tour: {
+          coverage: { total_hunks: 3, total_file_only: 1, covered_hunks: 3, covered_file_only: 1, uncovered_hunks: [], uncovered_file_only: [], verified: true },
+        },
+      } as unknown as SyncArgs[2],
+    );
+    assert.equal(meter.hidden, false);
+    assert.equal(meter.getAttribute('max'), '4');
+  });
 });

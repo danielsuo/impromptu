@@ -15243,6 +15243,14 @@
           }
         },
         {
+          "kind": "js",
+          "name": "syncTablistFade",
+          "declaration": {
+            "name": "syncTablistFade",
+            "module": "ui/components/tabs.js"
+          }
+        },
+        {
           "kind": "custom-element-definition",
           "name": "imp-tabs",
           "declaration": {

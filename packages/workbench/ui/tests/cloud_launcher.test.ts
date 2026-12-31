@@ -1621,4 +1621,364 @@ describe('Cloud C6 — Workbench & Demo Cloud UI (T-CLOUD-13, T-CLOUD-14)', () =
     );
     ac2.abort();
   });
+
+  it('10. routes every createHttpCloudLauncherApi & createHttpCloudSettingsApi action over HTTP and Direct-Store with payloads, DOM transitions & errors', async () => {
+    const diskManifest = JSON.parse(readFileSync(resolve(REPO_ROOT, 'tools/deploy/cloud/manifest.json'), 'utf8')) as Record<string, unknown>;
+    const jsonResp = (body: unknown, status = 200): Response =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+    // --- Part A: HTTP transport (all launcher + settings endpoints, errors, and live DOM wiring) ---
+    const httpReqs: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+    let failHttpPath = '';
+    const sseListeners = new Map<string, Array<(ev: Event) => void>>();
+    let sseClosed = false;
+    const httpClient = createImpClient({
+      baseUrl: '',
+      fetch: async (input, init) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
+        httpReqs.push({ url, method, ...(body ? { body } : {}) });
+        if (failHttpPath && url === failHttpPath) {
+          return jsonResp({ error: `boom on ${url}`, code: 'E_CLOUD_FAIL' }, 502);
+        }
+        if (url === '/api/cloud/catalog' && method === 'GET') return jsonResp(diskManifest);
+        if (url === '/api/cloud/targets/probe' && method === 'POST') {
+          return jsonResp({
+            target_url: body?.['target_url'],
+            ready: true,
+            readyz_status: 200,
+            hello_status: 200,
+            store_ok: true,
+            instance_id: 'inst-http-1',
+            store_uid: 'uid-http-1',
+          });
+        }
+        if (url === '/api/cloud/targets/connect' && method === 'POST') {
+          return jsonResp({
+            target_url: body?.['target_url'],
+            instance_id: 'inst-http-1',
+            store_uid: 'uid-http-1',
+            secret_key: 'cloud.target.inst-http-1',
+            connected_at_utc: '2026-12-30T00:00:00Z',
+          });
+        }
+        if (url === '/api/cloud/health' && method === 'GET') return jsonResp(makeHealth());
+        if (url === '/api/cloud/health' && method === 'PATCH') return jsonResp(makeHealth({ zram_active: true }));
+        if (url.startsWith('/api/state/mirror') && method === 'GET') return jsonResp(makeMirror({ mirror_id: 'mir-http-1' }));
+        if (url === '/api/state/mirror/stop' && method === 'POST') return jsonResp(makeMirror({ mirror_id: 'mir-http-1', phase: 'stopped' }));
+        if (url === '/api/state/migrate' && method === 'GET') return jsonResp({ phase: 'planned', target_url: 'https://imp.example.ts.net' });
+        if (url === '/api/state/migrate/plan' && method === 'POST') {
+          return jsonResp({ ready: true, target_url: body?.['target_url'], estimated_bytes: 4096, secrets: body?.['secrets'] });
+        }
+        if (url === '/api/state/migrate/rollback' && method === 'POST') {
+          return jsonResp({ ok: true, status: 'rolled_back', manifest: body?.['manifest'], read_only_fenced: false });
+        }
+        return jsonResp({ error: `unexpected ${method} ${url}` }, 404);
+      },
+      createEventSource: () => ({
+        addEventListener(name: string, fn: (ev: Event) => void) {
+          const list = sseListeners.get(name) ?? [];
+          list.push(fn);
+          sseListeners.set(name, list);
+        },
+        removeEventListener() {},
+        close() { sseClosed = true; },
+      }) as unknown as EventSource,
+    });
+
+    const httpApi = cloudSettings.createHttpCloudSettingsApi(httpClient, { ssePath: '/api/events?cloud=1' });
+    const sig = new AbortController().signal;
+
+    const cat = await httpApi.getCatalog!(sig);
+    assert.equal(cat.schema_version, diskManifest['schema_version']);
+    assert.equal(httpReqs.at(-1)?.url, '/api/cloud/catalog');
+    assert.equal(httpReqs.at(-1)?.method, 'GET');
+
+    const probe = await httpApi.probeTarget('https://imp.example.ts.net', sig);
+    assert.equal(probe.instance_id, 'inst-http-1');
+    assert.deepEqual(httpReqs.at(-1), {
+      url: '/api/cloud/targets/probe',
+      method: 'POST',
+      body: { target_url: 'https://imp.example.ts.net' },
+    });
+
+    const conn = await httpApi.connectTarget({
+      target_url: 'https://imp.example.ts.net',
+      expected_instance_id: 'inst-http-1',
+      expected_store_uid: 'uid-http-1',
+      label: 'Prod',
+      pairing_token: 'PAIR_HTTP_ONLY',
+    }, sig);
+    assert.equal(conn.store_uid, 'uid-http-1');
+    assert.equal(httpReqs.at(-1)?.url, '/api/cloud/targets/connect');
+    assert.equal(httpReqs.at(-1)?.body?.['label'], 'Prod');
+    assert.equal(httpReqs.at(-1)?.body?.['pairing_token'], 'PAIR_HTTP_ONLY');
+
+    const health = await httpApi.getHealth(sig);
+    assert.equal(health.schema_version, makeHealth().schema_version);
+    assert.deepEqual(httpReqs.at(-1), { url: '/api/cloud/health', method: 'GET' });
+    const patched = await httpApi.patchHealth!(
+      { max_concurrent_agents: 2 } as unknown as Parameters<NonNullable<typeof httpApi.patchHealth>>[0],
+      sig,
+    );
+    assert.equal(patched.zram_active, true);
+    assert.deepEqual(httpReqs.at(-1), { url: '/api/cloud/health', method: 'PATCH', body: { max_concurrent_agents: 2 } });
+
+    const mir = await httpApi.getMirrorStatus({ verifyDigest: true, mirrorId: 'mir-http-1' }, sig);
+    assert.equal(mir?.mirror_id, 'mir-http-1');
+    assert.equal(httpReqs.at(-1)?.url, '/api/state/mirror?verify_digest=true&mirror_id=mir-http-1');
+
+    const stopped = await httpApi.stopMirror('mir-http-1', sig);
+    assert.equal(stopped?.phase, 'stopped');
+    assert.deepEqual(httpReqs.at(-1), { url: '/api/state/mirror/stop', method: 'POST', body: { mirror_id: 'mir-http-1' } });
+    await httpApi.stopMirror(undefined, sig);
+    assert.deepEqual(httpReqs.at(-1), { url: '/api/state/mirror/stop', method: 'POST', body: {} });
+
+    const mig = await httpApi.getMigrationStatus!(sig);
+    assert.equal(mig?.status, 'planned');
+
+    const plan = await httpApi.planMigration({ target_url: 'https://imp.example.ts.net', secrets: 'skip' }, sig);
+    assert.equal((plan as Record<string, unknown>)['estimated_bytes'], 4096);
+    assert.deepEqual(httpReqs.at(-1), {
+      url: '/api/state/migrate/plan',
+      method: 'POST',
+      body: { target_url: 'https://imp.example.ts.net', secrets: 'skip' },
+    });
+
+    const rbParams = { manifest: '/var/lib/impromptu/backups/cutover-1/manifest.json' };
+    const rbAp = await cloudSettings.computeCloudOneWayApproval(rbParams, { approvedBy: 'alice', clientOpId: 'op-rb-1' });
+    const rb = await httpApi.rollbackMigration(rbParams, rbAp, sig);
+    assert.equal(rb.status, 'rolled_back');
+    assert.deepEqual(httpReqs.at(-1), {
+      url: '/api/state/migrate/rollback',
+      method: 'POST',
+      body: {
+        manifest: rbParams.manifest,
+        approval_ref: 'confirm-gate:op-rb-1',
+        params_sha256: await sha256HexCanonicalJson(rbParams),
+        confirmed: true,
+      },
+    });
+
+    // HTTP error propagation across catalog, probe, connect, health, stop, plan, rollback.
+    for (const [path, invoke] of [
+      ['/api/cloud/catalog', () => httpApi.getCatalog!(sig)],
+      ['/api/cloud/targets/probe', () => httpApi.probeTarget('https://imp.example.ts.net', sig)],
+      ['/api/cloud/targets/connect', () => httpApi.connectTarget({ target_url: 'https://imp.example.ts.net' }, sig)],
+      ['/api/cloud/health', () => httpApi.getHealth(sig)],
+      ['/api/state/mirror/stop', () => httpApi.stopMirror('mir-http-1', sig)],
+      ['/api/state/migrate/plan', () => httpApi.planMigration({ target_url: 'https://imp.example.ts.net' }, sig)],
+      ['/api/state/migrate/rollback', () => httpApi.rollbackMigration(rbParams, rbAp, sig)],
+    ] as const) {
+      failHttpPath = path;
+      await assert.rejects(invoke, /502|boom/);
+    }
+    failHttpPath = '';
+
+    // SSE subscription delivers parsed store_migrated event and closes on unsubscribe.
+    const sseEvents: CloudSseEvent[] = [];
+    const sseAc = new AbortController();
+    const unsub = httpApi.subscribeEvents!((ev) => sseEvents.push(ev), sseAc.signal);
+    try {
+      for (const fn of sseListeners.get('store_migrated') ?? []) {
+        fn({ data: JSON.stringify({ status: 'completed', target_url: 'https://imp.example.ts.net' }) } as unknown as Event);
+      }
+      assert.equal(sseEvents.length, 1);
+      assert.equal(sseEvents[0]?.kind, 'store_migrated');
+    } finally {
+      unsub();
+      sseAc.abort();
+    }
+    assert.equal(sseClosed, true);
+
+    // Drive mountCloudSettings DOM directly against createHttpCloudSettingsApi (health + probe + connect + error).
+    const fdoc = new FakeDocument();
+    const domHost = fdoc.createElement('div');
+    fdoc.body.append(domHost);
+    const domAc = new AbortController();
+    httpReqs.length = 0;
+    cloudSettings.mountCloudSettings(domHost as unknown as HTMLElement, { api: httpApi, signal: domAc.signal });
+    await flush(20);
+    assert.ok(byPart(domHost, 'cloud-health-card'));
+    assert.equal(byPart(domHost, 'cloud-health-error'), undefined);
+    assert.ok(httpReqs.some((r) => r.url === '/api/cloud/health' && r.method === 'GET'));
+    byPart(domHost, 'cloud-settings-target-input')!.value = 'https://imp.example.ts.net';
+    byAction(domHost, 'connect-cloud-target')!.click();
+    await flush(20);
+    assert.ok(httpReqs.some((r) => r.url === '/api/cloud/targets/probe' && r.method === 'POST'));
+    assert.ok(httpReqs.some((r) => r.url === '/api/cloud/targets/connect' && r.method === 'POST'));
+    assert.equal(domHost.textContent.includes('inst-http-1'), true);
+    domAc.abort();
+
+    // --- Part B: Direct-Store transport (all cloud.* and state.* agent_command ops + fail-closed guards) ---
+    const dsCmds: Array<{ op: string; door: string; params: Record<string, unknown>; ops: Array<Record<string, unknown>> }> = [];
+    const dsUrls: string[] = [];
+    let failDsOp = '';
+    let emptyMirror = false;
+    const dsClient = createImpClient({
+      baseUrl: '',
+      createEventSource: () => ({ addEventListener() {}, removeEventListener() {}, close() {} }) as unknown as EventSource,
+      fetch: async (input, init) => {
+        const url = String(input);
+        dsUrls.push(url);
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+        if (url === 'http://127.0.0.1:7710/api/v1/commit') {
+          const ops = (body['ops'] as Array<Record<string, unknown>>) ?? [];
+          const cmdPut = ops
+            .map((o) => o['PutNode'] as { id: string; tags?: string[]; body: Record<string, unknown> } | undefined)
+            .find((p) => p && (p.id.startsWith('cmd:') || p.tags?.includes('agent_command')))!;
+          const op = String(cmdPut.body['op']);
+          const door = String(cmdPut.body['door']);
+          const params = (cmdPut.body['params'] as Record<string, unknown>) ?? {};
+          dsCmds.push({ op, door, params, ops });
+          if (failDsOp === op) {
+            return jsonResp({
+              head_seq: 77,
+              nodes: [{
+                id: cmdPut.id,
+                tags: ['agent_command', 'status:failed', `op:${op}`],
+                owner: 'host',
+                body: { error: { code: 'E_CLOUD_CMD_FAILED', message: `failed ${op}` } },
+                version: 2,
+                updated_at: 2000,
+              }],
+            });
+          }
+          let result: unknown = {};
+          if (op === 'cloud.launch_catalog') result = diskManifest;
+          else if (op === 'cloud.target_probe') {
+            result = { target_url: params['target_url'], ready: true, readyz_status: 200, hello_status: 200, store_ok: true, instance_id: 'inst-ds-1', store_uid: 'uid-ds-1' };
+          } else if (op === 'cloud.target_connect') {
+            result = { target_url: params['target_url'], instance_id: 'inst-ds-1', store_uid: 'uid-ds-1', secret_key: 'k-ds', connected_at_utc: '2026-12-30T00:00:00Z' };
+          } else if (op === 'cloud.health') result = makeHealth();
+          else if (op === 'state.mirror_status') result = emptyMirror ? {} : makeMirror({ mirror_id: 'mir-ds-1' });
+          else if (op === 'state.mirror_stop') result = makeMirror({ mirror_id: 'mir-ds-1', phase: 'stopped' });
+          else if (op === 'state.migrate_plan') result = { ready: true, target_url: params['target_url'], estimated_bytes: 8192 };
+          else if (op === 'state.migrate_rollback') result = { ok: true, status: 'rolled_back' };
+          return jsonResp({
+            head_seq: 78,
+            nodes: [{
+              id: cmdPut.id,
+              tags: ['agent_command', 'status:succeeded', `op:${op}`],
+              owner: 'host',
+              body: { result },
+              version: 2,
+              updated_at: 2000,
+            }],
+          });
+        }
+        return jsonResp({ error: `unexpected DS ${url}` }, 500);
+      },
+    });
+    const dsCfg = { stores: [{ id: 'main', url: 'http://127.0.0.1:7710' }], activeStoreId: 'main' };
+    dsMod.bindDirectStoreConfig(dsClient, dsCfg);
+    g['__impDirectStoreConfig'] = dsCfg;
+    try {
+      const dsApi = cloudSettings.createHttpCloudSettingsApi(dsClient);
+      const dsCat = await dsApi.getCatalog!(sig);
+      assert.equal(dsCat.release_tag, diskManifest['release_tag']);
+      assert.deepEqual(dsCmds.at(-1) && { op: dsCmds.at(-1)!.op, door: dsCmds.at(-1)!.door, params: dsCmds.at(-1)!.params }, {
+        op: 'cloud.launch_catalog', door: 'read', params: {},
+      });
+
+      const dsProbe = await dsApi.probeTarget('https://imp.example.ts.net', sig);
+      assert.equal(dsProbe.instance_id, 'inst-ds-1');
+      assert.deepEqual(dsCmds.at(-1) && { op: dsCmds.at(-1)!.op, door: dsCmds.at(-1)!.door, params: dsCmds.at(-1)!.params }, {
+        op: 'cloud.target_probe', door: 'read', params: { target_url: 'https://imp.example.ts.net' },
+      });
+
+      // Plaintext pairing_token / bearer_token are blocked before touching Store.
+      const beforeBlocked = dsCmds.length;
+      for (const secretField of [{ pairing_token: 'TOK_1' }, { bearer_token: 'TOK_2' }] as const) {
+        await assert.rejects(
+          () => dsApi.connectTarget({ target_url: 'https://imp.example.ts.net', ...secretField }, sig),
+          (err: unknown) => (err as { code?: string; status?: number }).code === 'E_DIRECT_STORE_SECRET_BLOCKED'
+            && (err as { status?: number }).status === 400,
+        );
+      }
+      assert.equal(dsCmds.length, beforeBlocked);
+
+      const dsConn = await dsApi.connectTarget({
+        target_url: 'https://imp.example.ts.net',
+        expected_instance_id: 'inst-ds-1',
+        expected_store_uid: 'uid-ds-1',
+        label: 'DS Prod',
+      }, sig);
+      assert.equal(dsConn.instance_id, 'inst-ds-1');
+      assert.deepEqual(dsCmds.at(-1) && { op: dsCmds.at(-1)!.op, door: dsCmds.at(-1)!.door, params: dsCmds.at(-1)!.params }, {
+        op: 'cloud.target_connect',
+        door: 'two_way',
+        params: {
+          target_url: 'https://imp.example.ts.net',
+          expected_instance_id: 'inst-ds-1',
+          expected_store_uid: 'uid-ds-1',
+          label: 'DS Prod',
+        },
+      });
+
+      const dsHealth = await dsApi.getHealth(sig);
+      assert.equal(dsHealth.schema_version, makeHealth().schema_version);
+      assert.deepEqual(dsCmds.at(-1) && { op: dsCmds.at(-1)!.op, door: dsCmds.at(-1)!.door, params: dsCmds.at(-1)!.params }, {
+        op: 'cloud.health', door: 'read', params: {},
+      });
+
+      const dsMir = await dsApi.getMirrorStatus({ verifyDigest: true, mirrorId: 'mir-ds-1' }, sig);
+      assert.equal(dsMir?.mirror_id, 'mir-ds-1');
+      assert.deepEqual(dsCmds.at(-1) && { op: dsCmds.at(-1)!.op, door: dsCmds.at(-1)!.door, params: dsCmds.at(-1)!.params }, {
+        op: 'state.mirror_status', door: 'read', params: { verify_digest: true, mirror_id: 'mir-ds-1' },
+      });
+      emptyMirror = true;
+      assert.equal(await dsApi.getMirrorStatus(undefined, sig), null);
+      emptyMirror = false;
+
+      const dsStop = await dsApi.stopMirror('mir-ds-1', sig);
+      assert.equal(dsStop?.phase, 'stopped');
+      assert.deepEqual(dsCmds.at(-1) && { op: dsCmds.at(-1)!.op, door: dsCmds.at(-1)!.door, params: dsCmds.at(-1)!.params }, {
+        op: 'state.mirror_stop', door: 'two_way', params: { mirror_id: 'mir-ds-1' },
+      });
+
+      assert.equal(await dsApi.getMigrationStatus!(sig), null);
+
+      const dsPlan = await dsApi.planMigration({ target_url: 'https://imp.example.ts.net', secrets: 'skip' }, sig);
+      assert.equal((dsPlan as Record<string, unknown>)['estimated_bytes'], 8192);
+      assert.deepEqual(dsCmds.at(-1) && { op: dsCmds.at(-1)!.op, door: dsCmds.at(-1)!.door, params: dsCmds.at(-1)!.params }, {
+        op: 'state.migrate_plan', door: 'read', params: { target_url: 'https://imp.example.ts.net', secrets: 'skip' },
+      });
+
+      // One-way Direct-Store rollback requires approved_by and forwards store approval_ref.
+      await assert.rejects(
+        () => dsApi.rollbackMigration(rbParams, { ...rbAp, approved_by: undefined } as unknown as OneWayApprovalMeta, sig),
+        (err: unknown) => (err as { code?: string; status?: number }).code === 'E_APPROVAL_REQUIRED'
+          && (err as { status?: number }).status === 403,
+      );
+      const dsRb = await dsApi.rollbackMigration(rbParams, { ...rbAp, approval_ref: 'approval:rb-1', client_op_id: 'op-rb-ds-1' }, sig);
+      assert.equal(dsRb.status, 'rolled_back');
+      assert.equal(dsCmds.at(-1)?.op, 'state.migrate_rollback');
+      assert.equal(dsCmds.at(-1)?.door, 'one_way');
+      assert.ok(
+        JSON.stringify(dsCmds.at(-1)?.ops).includes('approval:rb-1'),
+        `expected approval:rb-1 in rollback commit ops: ${JSON.stringify(dsCmds.at(-1)?.ops)}`,
+      );
+
+      // Failed Direct-Store command propagates error code and renders cloud-health-error in DOM.
+      failDsOp = 'cloud.health';
+      const errHost = fdoc.createElement('div');
+      fdoc.body.append(errHost);
+      const errAc = new AbortController();
+      cloudSettings.mountCloudSettings(errHost as unknown as HTMLElement, { api: dsApi, signal: errAc.signal });
+      await flush(20);
+      assert.ok(byPart(errHost, 'cloud-health-error')?.textContent.includes('failed cloud.health'));
+      errAc.abort();
+
+      failDsOp = 'state.mirror_stop';
+      await assert.rejects(
+        () => dsApi.stopMirror('mir-ds-1', sig),
+        (err: unknown) => (err as { code?: string }).code === 'E_CLOUD_CMD_FAILED',
+      );
+      assert.equal(dsUrls.some((u) => u.includes('/api/cloud/') || u.includes('/api/state/')), false);
+    } finally {
+      delete g['__impDirectStoreConfig'];
+    }
+  });
 });
