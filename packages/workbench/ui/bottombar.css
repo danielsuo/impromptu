@@ -432,6 +432,11 @@
         padding-block: var(--imp-space-1) var(--imp-space-3);
       }
 
+      /* Keep the floating omnibox inside short landscape keyboard-open rows without overlapping topbar. */
+      > .imp-wb-bottombar[data-kb-open='true'] {
+        padding-block: var(--imp-space-0h) var(--imp-space-1);
+      }
+
       .imp-wb-omnibox > imp-omnibox {
         pointer-events: auto;
 

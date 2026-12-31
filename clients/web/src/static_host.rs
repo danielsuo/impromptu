@@ -75,6 +75,7 @@ const PERMISSIONS_POLICY: &str = "camera=(), microphone=(), geolocation=(), paym
 const PERMISSIONS_POLICY_MIC_SELF: &str = "camera=(), microphone=(self), geolocation=(), payment=(), usb=()";
 const PERM_HDR: HeaderName = HeaderName::from_static("permissions-policy");
 const CORP_HDR: HeaderName = HeaderName::from_static("cross-origin-resource-policy");
+const UI_BUILD_ID_HDR: HeaderName = HeaderName::from_static("x-imp-ui-build-id");
 const DEFAULT_MANIFEST_BYTES: &[u8] = include_bytes!("../static/manifest.webmanifest");
 /// Exact legacy 96-byte iconless manifest stub previously embedded by host wrappers; upgraded to
 /// [`DEFAULT_MANIFEST_BYTES`] while preserving any other custom manifest verbatim.
@@ -1694,6 +1695,9 @@ async fn serve_resolved_asset(state: &Arc<HostState>, method: &Method, headers: 
             h.insert(header::CONTENT_SECURITY_POLICY, csp);
             h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
             h.insert(PERM_HDR, HeaderValue::from_static(shell_pp));
+            if let Ok(v) = HeaderValue::from_str(&active_mf.ui_version) {
+                h.insert(UI_BUILD_ID_HDR, v);
+            }
         }
         AssetKind::Sandboxed => {
             if is_host_worker_asset(&rel) {

@@ -2738,10 +2738,12 @@ export function mountWorkbenchBottombar(
       ? effect(reconcileNav)
       : null;
 
-  doc.defaultView?.addEventListener('resize', () => syncLayoutAndKb(opts.keyboardOpen.peek()), {
-    passive: true,
-    signal: opts.signal,
-  });
+  // iOS 27 WebKit can emit window.resize with the pre-rotation innerWidth and only fire
+  // visualViewport.resize once innerWidth flips to the new orientation.
+  const onResize = (): void => syncLayoutAndKb(opts.keyboardOpen.peek());
+  const resizeOpts = { passive: true, signal: opts.signal } as const;
+  doc.defaultView?.addEventListener('resize', onResize, resizeOpts);
+  doc.defaultView?.visualViewport?.addEventListener?.('resize', onResize, resizeOpts);
 
   const stopSync = effect(() => {
     const v = opts.view.value;

@@ -1901,7 +1901,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             let promoted = instanceManager.promoteOptimisticOpen(
                 pairingId: instance.pairingId,
                 generation: generation,
-                bufferedRoutes: bufferedRoutes
+                bufferedRoutes: bufferedRoutes,
+                uiVersion: instance.handshake.uiVersion
             )
             if !promoted {
                 await instanceManager.openOnline(

@@ -2953,8 +2953,14 @@ async fn static_host_overlay_rewrites_shell_meta_preserves_frame_excluded_and_40
     let v_boot = ver_boot["ui_version"].as_str().unwrap();
     assert_ne!(h_boot, base_hash);
     assert_ne!(v_boot, base_ver);
-    for path in ["/", "/shell.html"] {
-        let html = client.get(format!("{origin}{path}")).send().await.unwrap().text().await.unwrap();
+    for path in ["/", "/index.html", "/shell.html"] {
+        let resp = client.get(format!("{origin}{path}")).send().await.unwrap();
+        assert_eq!(
+            resp.headers().get("x-imp-ui-build-id").and_then(|v| v.to_str().ok()),
+            Some(v_boot),
+            "{path} missing or stale x-imp-ui-build-id header"
+        );
+        let html = resp.text().await.unwrap();
         assert!(
             html.contains(&format!("<meta name=\"imp-asset-manifest\" content=\"{h_boot}\">")),
             "{path} stale imp-asset-manifest: {html}"
@@ -2992,7 +2998,13 @@ async fn static_host_overlay_rewrites_shell_meta_preserves_frame_excluded_and_40
     assert_eq!(ver_plug["asset_manifest_hash"].as_str().unwrap(), base_hash);
     let v_plug = ver_plug["ui_version"].as_str().unwrap();
     assert_ne!(v_plug, base_ver);
-    let html_plug = client.get(format!("{origin}/")).send().await.unwrap().text().await.unwrap();
+    let resp_plug = client.get(format!("{origin}/")).send().await.unwrap();
+    assert_eq!(
+        resp_plug.headers().get("x-imp-ui-build-id").and_then(|v| v.to_str().ok()),
+        Some(v_plug),
+        "/ missing or stale x-imp-ui-build-id after plugin-only overlay"
+    );
+    let html_plug = resp_plug.text().await.unwrap();
     assert!(html_plug.contains(&format!("content=\"{v_plug}\" name=\"imp-ui-build-id\"")));
     assert!(html_plug.contains(&format!("name=\"imp-asset-manifest\" content=\"{base_hash}\"")));
 

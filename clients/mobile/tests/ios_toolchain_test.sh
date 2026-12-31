@@ -3521,10 +3521,18 @@ import plistlib
 shell = (ios_app / "WebViewShell.swift").read_text(encoding="utf-8")
 for needle in (
     "UIScrollViewDelegate",
+    "scrollPinner.attach(to: wv)",
+    "scrollPinner?.detach(from: webView)",
     "wv.scrollView.delegate = scrollPinner",
     "webView.scrollView.delegate = nil",
     "func scrollViewDidScroll(_ scrollView: UIScrollView)",
+    "func scrollViewDidChangeAdjustedContentInset(_ scrollView: UIScrollView)",
+    "func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool)",
+    "func scrollViewDidEndDecelerating(_ scrollView: UIScrollView)",
+    "panGestureRecognizer.addTarget(",
+    "panGestureRecognizer.removeTarget(",
     "isResettingScrollOffset",
+    "isFlushingLayout",
     "SafeInsets.isOuterScrollUnzoomed(",
     "SafeInsets.shouldPinOuterScrollOffset(",
     "UIView.performWithoutAnimation",
@@ -3537,7 +3545,7 @@ for needle in (
     "webView.endEditing(true)",
 ):
     assert needle in shell, f"WebViewShell.swift missing shared shell guard: {needle}"
-for forbidden in ("applyKeyboardOverlap", "obscuredContentInsets", "clampedKeyboardOverlap", "bottomConstraint"):
+for forbidden in ("applyKeyboardOverlap", "obscuredContentInsets", "clampedKeyboardOverlap", "bottomConstraint", "UIResponder.keyboard"):
     assert forbidden not in shell, f"WebViewShell.swift must stay a thin full-bleed PWA view (found {forbidden})"
 
 info_plist = plistlib.loads((root / "clients/mobile/ios/Info.plist").read_bytes())

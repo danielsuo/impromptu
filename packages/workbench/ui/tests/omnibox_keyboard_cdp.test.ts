@@ -1926,6 +1926,65 @@ new PerformanceObserver((l) => {
             const closed = await snapIos();
             assert.deepEqual(closed, baseline, `vv c${cycle}: post-dismiss matches baseline bit-for-bit`);
           }
+          // iOS 27 rotation: window.resize can fire with stale portrait innerWidth (402) and only
+          // visualViewport.resize fires once innerWidth reaches 874; bottombar must switch to rail,
+          // and a short landscape keyboard-open viewport (874x402, vv=110) must keep the floating
+          // omnibox strictly below the topbar and above the keyboard without occlusion.
+          const rotModes = await evalJs<{ stale: string; afterVv: string; back: string }>(c, `(() => {
+            const bb = document.querySelector('.imp-wb-bottombar');
+            const origDesc = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+            const setIw = (v) => Object.defineProperty(window, 'innerWidth', { configurable: true, get: () => v });
+            const restoreIw = () => { if (origDesc) Object.defineProperty(window, 'innerWidth', origDesc); else delete window.innerWidth; };
+            const vv = window.__realVv || window.visualViewport;
+            try {
+              setIw(402);
+              window.dispatchEvent(new Event('resize'));
+              const stale = bb.dataset.navMode;
+              setIw(874);
+              vv.dispatchEvent(new Event('resize'));
+              const afterVv = bb.dataset.navMode;
+              setIw(390);
+              vv.dispatchEvent(new Event('resize'));
+              return { stale, afterVv, back: bb.dataset.navMode };
+            } finally {
+              restoreIw();
+              window.dispatchEvent(new Event('resize'));
+            }
+          })()`);
+          assert.deepEqual(rotModes, { stale: 'bottom', afterVv: 'rail', back: 'bottom' }, 'bottombar must track visualViewport.resize-only innerWidth rotation');
+
+          await c.send('Emulation.setDeviceMetricsOverride', { width: 874, height: 402, deviceScaleFactor: 2, mobile: true });
+          await c.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, right: 62, bottom: 20, left: 62 } });
+          await evalJs(c, `(() => {
+            window.__vvState.width = 874;
+            window.__vvState.height = 110;
+            window.__vvState.offsetTop = 0;
+            window.dispatchEvent(new Event('resize'));
+            window.__vvTarget.dispatchEvent(new Event('resize'));
+          })()`);
+          await raf2();
+          const landKb = await evalJs<{ kbOpen: boolean; navMode: string; tbBot: number; bbTop: number; barTop: number; barBot: number; hitOk: boolean }>(c, `(() => {
+            const sh = document.getElementById('shell');
+            const tb = document.getElementById('pane-topbar').getBoundingClientRect();
+            const bb = document.getElementById('pane-bottombar').getBoundingClientRect();
+            const bar = document.querySelector('#workbench-omnibox [data-part="bar"]').getBoundingClientRect();
+            const topEl = document.elementFromPoint(bar.left + bar.width / 2, bar.top + bar.height / 2);
+            return {
+              kbOpen: sh.hasAttribute('data-kb-open'),
+              navMode: document.querySelector('.imp-wb-bottombar').dataset.navMode,
+              tbBot: Math.round(tb.bottom),
+              bbTop: Math.round(bb.top),
+              barTop: Math.round(bar.top),
+              barBot: Math.round(bar.bottom),
+              hitOk: Boolean(topEl && topEl.closest('#workbench-omnibox')),
+            };
+          })()`);
+          assert.equal(landKb.kbOpen, true, 'landscape 874x402 vv=110 sets data-kb-open');
+          assert.equal(landKb.navMode, 'rail', 'landscape 874x402 uses rail nav');
+          assert.ok(landKb.barTop >= landKb.tbBot, `landscape kb omnibox must not overlap topbar: ${JSON.stringify(landKb)}`);
+          assert.ok(landKb.barBot <= 110, `landscape kb omnibox must stay above keyboard: ${JSON.stringify(landKb)}`);
+          assert.equal(landKb.hitOk, true, `landscape kb omnibox must not be occluded: ${JSON.stringify(landKb)}`);
+
           await evalJs(c, `(() => { if (window.__realVv) Object.defineProperty(window, 'visualViewport', { configurable: true, get: () => window.__realVv }); })()`);
           await c.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, right: 0, bottom: 0, left: 0 } });
         } finally {

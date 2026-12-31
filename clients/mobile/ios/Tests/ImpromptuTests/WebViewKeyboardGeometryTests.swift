@@ -122,6 +122,10 @@ private final class BundledUISchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
         let rel = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if rel == "ui/bundle.css", let bundled = bundledCSS() {
+            respond(urlSchemeTask, url: url, data: bundled, mime: "text/css; charset=utf-8")
+            return
+        }
         guard let fileURL = resolve(relativePath: rel),
               let data = try? Data(contentsOf: fileURL) else {
             missingPaths.append(rel)
@@ -137,6 +141,10 @@ private final class BundledUISchemeHandler: NSObject, WKURLSchemeHandler {
         case "svg": mime = "image/svg+xml"
         default: mime = "application/octet-stream"
         }
+        respond(urlSchemeTask, url: url, data: data, mime: mime)
+    }
+
+    private func respond(_ task: WKURLSchemeTask, url: URL, data: Data, mime: String) {
         let response = HTTPURLResponse(
             url: url,
             statusCode: 200,
@@ -148,10 +156,30 @@ private final class BundledUISchemeHandler: NSObject, WKURLSchemeHandler {
                 "Cache-Control": "no-store",
             ]
         )!
-        urlSchemeTask.didReceive(response)
-        urlSchemeTask.didReceive(data)
-        urlSchemeTask.didFinish()
+        task.didReceive(response)
+        task.didReceive(data)
+        task.didFinish()
         servedCount += 1
+    }
+
+    private func bundledCSS() -> Data? {
+        var out = Data()
+        for fixed in ["ui/dist/theme.css", "ui/dist/boot.css"] {
+            guard let data = try? Data(contentsOf: bundleRoot.appendingPathComponent(fixed)) else { return nil }
+            out.append(data)
+            out.append(0x0A)
+        }
+        let compDir = bundleRoot.appendingPathComponent("ui/components", isDirectory: true)
+        let names = ((try? FileManager.default.contentsOfDirectory(atPath: compDir.path)) ?? [])
+            .filter { $0.hasSuffix(".css") }
+            .sorted()
+        for name in names {
+            if let data = try? Data(contentsOf: compDir.appendingPathComponent(name)) {
+                out.append(data)
+                out.append(0x0A)
+            }
+        }
+        return out
     }
 
     func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
@@ -159,15 +187,16 @@ private final class BundledUISchemeHandler: NSObject, WKURLSchemeHandler {
     private func resolve(relativePath: String) -> URL? {
         guard !relativePath.isEmpty, !relativePath.contains("..") else { return nil }
         var candidates: [String] = []
-        if relativePath.hasPrefix("ui/components/") && relativePath.hasSuffix(".js") {
-            let tail = String(relativePath.dropFirst("ui/components/".count))
-            candidates.append("ui/components/dist/\(tail)")
-        } else if relativePath.hasPrefix("ui/core/") && relativePath.hasSuffix(".js") {
-            let tail = String(relativePath.dropFirst("ui/core/".count))
-            candidates.append("ui/core/dist/\(tail)")
-        } else if relativePath.hasPrefix("ui/theme/") && relativePath.hasSuffix(".js") {
-            let tail = String(relativePath.dropFirst("ui/theme/".count))
-            candidates.append("ui/theme/dist/\(tail)")
+        if relativePath.hasSuffix(".js") {
+            for prefix in ["ui/components/", "ui/core/", "ui/theme/"] where relativePath.hasPrefix(prefix) {
+                let tail = String(relativePath.dropFirst(prefix.count))
+                if let slash = tail.lastIndex(of: "/") {
+                    let dir = tail[..<slash]
+                    let file = tail[tail.index(after: slash)...]
+                    candidates.append("\(prefix)\(dir)/dist/\(file)")
+                }
+                candidates.append("\(prefix)dist/\(tail)")
+            }
         }
         candidates.append(relativePath)
         let rootPrefix = bundleRoot.path.hasSuffix("/") ? bundleRoot.path : bundleRoot.path + "/"
@@ -1477,5 +1506,388 @@ final class WebViewKeyboardGeometryTests: XCTestCase {
         let normal = InstanceViewManager.onlineLoadPolicy(forceReload: false)
         XCTAssertTrue(normal.reuseIfWarm)
         XCTAssertEqual(normal.cachePolicy, .useProtocolCachePolicy)
+        let rewarm = InstanceViewManager.onlineLoadPolicy(forceReload: false, needsRewarm: true, loadedUIVersion: "v1", targetUIVersion: "v1")
+        XCTAssertFalse(rewarm.reuseIfWarm)
+        XCTAssertEqual(rewarm.cachePolicy, .reloadIgnoringLocalCacheData)
+        let versionBump = InstanceViewManager.onlineLoadPolicy(forceReload: false, needsRewarm: false, loadedUIVersion: "v1", targetUIVersion: "v2")
+        XCTAssertFalse(versionBump.reuseIfWarm)
+        XCTAssertEqual(versionBump.cachePolicy, .reloadIgnoringLocalCacheData)
+        let sameVersion = InstanceViewManager.onlineLoadPolicy(forceReload: false, needsRewarm: false, loadedUIVersion: "v2", targetUIVersion: "v2")
+        XCTAssertTrue(sameVersion.reuseIfWarm)
+        XCTAssertEqual(sameVersion.cachePolicy, .useProtocolCachePolicy)
+        let emptyVersion = InstanceViewManager.onlineLoadPolicy(forceReload: false, needsRewarm: false, loadedUIVersion: "", targetUIVersion: "v2")
+        XCTAssertTrue(emptyVersion.reuseIfWarm)
+        XCTAssertEqual(emptyVersion.cachePolicy, .useProtocolCachePolicy)
     }
+
+    func testPinnedScrollDelegateFlushesViewportLayoutOnInsetChangeAndPanEnd() async throws {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let wv = LayoutCountingWebView(frame: CGRect(x: 0, y: 0, width: 402, height: 874), configuration: config)
+        let pinner = PinnedWebViewScrollDelegate()
+        pinner.attach(to: wv)
+        wv.scrollView.delegate = pinner
+        wv.layoutCount = 0
+
+        let drainMainQueue: () async -> Void = {
+            await withCheckedContinuation { cont in
+                DispatchQueue.main.async { cont.resume() }
+            }
+        }
+
+        // Re-entrant adjustedContentInset notification during layout must not recurse, and must
+        // schedule exactly one coalesced next-turn flush after tracking/dragging settles.
+        var triggeredReentry = false
+        wv.onLayout = { [weak pinner, weak wv] in
+            guard !triggeredReentry, let pinner, let wv else { return }
+            triggeredReentry = true
+            pinner.scrollViewDidChangeAdjustedContentInset(wv.scrollView)
+        }
+        pinner.scrollViewDidChangeAdjustedContentInset(wv.scrollView)
+        XCTAssertEqual(wv.layoutCount, 1, "inset change must flush once synchronously without recursing")
+        await drainMainQueue()
+        XCTAssertEqual(wv.layoutCount, 2, "inset change must schedule one coalesced async flush")
+        wv.onLayout = nil
+
+        // Non-terminal pan states must not flush layout.
+        let pan = StubPanGestureRecognizer()
+        for state in [UIGestureRecognizer.State.possible, .began, .changed] {
+            pan.stubState = state
+            pinner.handlePanGesture(pan)
+        }
+        await drainMainQueue()
+        XCTAssertEqual(wv.layoutCount, 2, "non-terminal pan states must not flush layout")
+
+        // Simultaneous endDrag + pan.ended (iOS 26/27 drag-dismiss sequence) flushes synchronously
+        // and coalesces to a single next-turn flush after UIScrollView clears isTracking/isDragging.
+        pinner.scrollViewDidEndDragging(wv.scrollView, willDecelerate: false)
+        pan.stubState = .ended
+        pinner.handlePanGesture(pan)
+        XCTAssertEqual(wv.layoutCount, 4)
+        await drainMainQueue()
+        XCTAssertEqual(wv.layoutCount, 5, "endDrag + pan.ended must coalesce to one async flush")
+
+        for state in [UIGestureRecognizer.State.cancelled, .failed] {
+            let before = wv.layoutCount
+            pan.stubState = state
+            pinner.handlePanGesture(pan)
+            await drainMainQueue()
+            XCTAssertEqual(wv.layoutCount, before + 2, "pan state \(state.rawValue) must flush sync + async")
+        }
+
+        let beforeDecel = wv.layoutCount
+        pinner.scrollViewDidEndDecelerating(wv.scrollView)
+        await drainMainQueue()
+        XCTAssertEqual(wv.layoutCount, beforeDecel + 2)
+
+        // Detaching via teardown cancels any pending async flush and ignores later callbacks.
+        pinner.scrollViewDidChangeAdjustedContentInset(wv.scrollView)
+        let atTeardown = wv.layoutCount
+        WebViewShell.teardown(wv, handlerNames: [], scrollPinner: pinner)
+        await drainMainQueue()
+        pan.stubState = .ended
+        pinner.handlePanGesture(pan)
+        pinner.scrollViewDidChangeAdjustedContentInset(wv.scrollView)
+        await drainMainQueue()
+        XCTAssertEqual(wv.layoutCount, atTeardown, "detached pinner must not flush layout")
+        XCTAssertEqual(wv.frame.size, CGSize(width: 402, height: 874), "layout flush must never resize WKWebView")
+    }
+
+    func testRealFullWorkbenchBootTypingKeyboardAndRotation() async throws {
+        let root = try bundledUIRoot()
+        let shellHTML = try String(contentsOf: root.appendingPathComponent("ui/dist/shell.html"), encoding: .utf8)
+        XCTAssertTrue(shellHTML.contains("viewport-fit=cover"))
+        XCTAssertFalse(shellHTML.contains("interactive-widget=resizes-content"))
+        let manifestData = try Data(contentsOf: root.appendingPathComponent("ui/dist/asset_manifest.json"))
+        let manifestObj = try XCTUnwrap(JSONSerialization.jsonObject(with: manifestData) as? [String: Any])
+        let assetHash = try XCTUnwrap(manifestObj["asset_manifest_hash"] as? String)
+        XCTAssertTrue(shellHTML.contains("name=\"imp-ui-build-id\" content=\"\(assetHash)\""))
+
+        let scene = try await activeWindowScene()
+        let prevKey = scene.windows.first(where: \.isKeyWindow)
+        let win = UIWindow(windowScene: scene)
+        let vc = UIViewController()
+        win.rootViewController = vc
+        win.makeKeyAndVisible()
+        defer {
+            win.isHidden = true
+            prevKey?.makeKeyAndVisible()
+        }
+
+        let paired = try NormalizedServerURL.parse("http://127.0.0.1:45124", requireExplicitScheme: true)
+        let ucc = WKUserContentController()
+        ucc.addScriptMessageHandler(NoOpImpHostHandler(), contentWorld: .page, name: ImpromptuConstants.impHostHandlerName)
+        let bootstrap = ImpHostScripts.makeBootstrapScript(
+            pairedServer: paired,
+            eventChannel: "imp-test-full-wb",
+            eventToken: "tok-full-wb",
+            initialInsets: SafeInsets(top: 62, right: 0, bottom: 34, left: 0, keyboard: 0),
+            enableOfflineBootGuard: false
+        )
+        ucc.addUserScript(WKUserScript(source: bootstrap, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        let config = WebViewShell.makeConfiguration(dataStore: .nonPersistent(), userContentController: ucc)
+        let scheme = BundledUISchemeHandler(bundleRoot: root)
+        config.setURLSchemeHandler(scheme, forURLScheme: BundledUISchemeHandler.scheme)
+        let nav = NavigationTracker()
+        let pinner = PinnedWebViewScrollDelegate()
+        let wv = WebViewShell.makeWebView(
+            configuration: config,
+            surfaceColor: .black,
+            navigationDelegate: nav,
+            uiDelegate: nav,
+            scrollPinner: pinner
+        )
+        wv.translatesAutoresizingMaskIntoConstraints = true
+        wv.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        vc.view.addSubview(wv)
+        defer {
+            WebViewShell.teardown(wv, handlerNames: [ImpromptuConstants.impHostHandlerName], scrollPinner: pinner)
+        }
+
+        let base = "\(BundledUISchemeHandler.scheme)://bundle"
+        let wbCSS = ["shell", "topbar", "bottombar", "omnibox", "settings", "feedback"]
+            .map { "<link rel=\"stylesheet\" href=\"\(base)/plugins/workbench/ui/\($0).css\">" }
+            .joined(separator: "\n")
+        let html = """
+        <!doctype html>
+        <html lang="en" dir="ltr" data-theme="terminal-one-dark" data-scheme="dark">
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+          <meta name="imp-ui-build-id" content="\(assetHash)">
+          <meta name="imp-asset-manifest" content="\(assetHash)">
+          <meta name="imp-instance-id" content="ios-full-wb-test">
+          <link rel="stylesheet" href="\(base)/ui/bundle.css" data-imp-ui-bundle="1">
+          \(wbCSS)
+          <script type="importmap">{"imports":{"@imp/theme":"\(base)/ui/theme/index.js","@imp/core/":"\(base)/ui/core/","@imp/components/":"\(base)/ui/components/"}}</script>
+          <script type="application/json" id="imp-mvp-plugins">{"ui_version":"\(assetHash)","asset_manifest_hash":"\(assetHash)","shell_url":"/shell.html","disabled":[],"enabled":[{"name":"workbench","sha16":"\(assetHash)","trust":"first-party","ring":"ring1a","omnibox":{"enabled":true},"pages":[{"id":"settings","plugin":"workbench","title":"Settings","description":"Open Settings.","icon":"settings","ariaLabel":"Settings","nav":"actions","navOrder":100,"defaultPriority":1000,"mode":"module","layout":"pane","widget":"workbench.settings","params":["section","q","modified"],"filterParams":["q","modified"],"unwindParams":["section"],"slash":"settings","slashArgParam":"section","omnibox":true,"focus":true}]}]}</script>
+          <script>
+            window.__errs = [];
+            window.addEventListener('error', (e) => { window.__errs.push(String(e.message || (e.target && (e.target.src || e.target.href)) || e)); }, true);
+            window.addEventListener('unhandledrejection', (e) => { window.__errs.push('rej:' + String(e.reason)); });
+            const mf = JSON.parse(document.getElementById('imp-mvp-plugins').textContent);
+            const origFetch = window.fetch.bind(window);
+            window.fetch = async (input, init) => {
+              const raw = typeof input === 'string' ? input : (input && input.url) || '';
+              if (raw.startsWith('\(base)/')) return origFetch(input, init);
+              const p = new URL(raw, location.origin).pathname;
+              const json = (obj) => new Response(JSON.stringify(obj), { status: 200, headers: { 'content-type': 'application/json' } });
+              if (p === '/api/mvp/plugins') return json(mf);
+              if (p === '/api/version') return json({ ui_version: '\(assetHash)', ui_build_id: '\(assetHash)', asset_manifest_hash: '\(assetHash)', schema_version: 1, min_client_schema: 1 });
+              if (p === '/api/hello') return json({ ok: true, capabilities: [], auth_required: false, principal: 'user', instance_id: 'ios-full-wb-test' });
+              if (p === '/api/settings') return json({ file: { path: '/tmp/t.toml', exists: true, writable: false, baseHash: 'h1', overrideCount: 0 }, sections: [], pendingRestartKeys: [], allowRestart: false, unmodeledSections: [] });
+              return json({ ok: true, seq: 1, results: [], nodes: [], edges: [], items: [], messages: [], channels: [], stores: [], has_more: false });
+            };
+            window.EventSource = class {
+              constructor() { this.readyState = 1; }
+              addEventListener() {}
+              removeEventListener() {}
+              close() { this.readyState = 2; }
+            };
+            const realVv = window.visualViewport;
+            const vvState = { width: 402, height: 874, offsetTop: 0, offsetLeft: 0, scale: 1 };
+            const vvTarget = new EventTarget();
+            Object.defineProperties(vvTarget, {
+              width: { get: () => vvState.width },
+              height: { get: () => vvState.height },
+              offsetTop: { get: () => vvState.offsetTop },
+              offsetLeft: { get: () => vvState.offsetLeft },
+              pageTop: { get: () => vvState.offsetTop + window.scrollY },
+              pageLeft: { get: () => vvState.offsetLeft + window.scrollX },
+              scale: { get: () => vvState.scale },
+            });
+            window.__realVv = realVv;
+            window.__vvState = vvState;
+            window.__vvTarget = vvTarget;
+            Object.defineProperty(window, 'visualViewport', { configurable: true, get: () => vvTarget });
+          </script>
+        </head>
+        <body>
+          <div id="imp-root"></div>
+          <script type="module" src="\(base)/plugins/workbench/ui/dist/boot.js"></script>
+        </body>
+        </html>
+        """
+        nav.begin(wv.loadHTMLString(html, baseURL: URL(string: "http://127.0.0.1:45124/")!))
+
+        let deadline = Date().addingTimeInterval(45)
+        var ready = false
+        while Date() < deadline {
+            if nav.finished,
+               let ok = try? await wv.evaluateJavaScript("Boolean(window.__impWorkbench && document.querySelector('#shell[data-widget=\"workbench.shell\"]') && document.querySelector('.imp-wb-bottombar') && document.querySelector('#workbench-omnibox .imp-omnibox-input'))") as? Bool,
+               ok {
+                ready = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertTrue(ready, "Real full Workbench failed to boot: \(nav.stateDescription) missing=\(scheme.missingPaths)")
+        if !ready { return }
+
+        let portraitRaw = try await wv.callAsyncJavaScript("""
+        const raf = () => new Promise((r) => requestAnimationFrame(() => r()));
+        await raf(); await raf();
+        const om = document.getElementById('workbench-omnibox');
+        const bar = om.querySelector('[data-part="bar"]');
+        const inp = om.inputElement || om.querySelector('.imp-omnibox-input');
+        const bb = document.querySelector('.imp-wb-bottombar');
+        const hit = () => {
+          const r = bar.getBoundingClientRect();
+          const el = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          return Boolean(el && el.closest('#workbench-omnibox'));
+        };
+        const stepVv = async (h) => {
+          const tops = [Math.round(om.getBoundingClientRect().top)];
+          const rec = () => { const t = Math.round(om.getBoundingClientRect().top); if (tops[tops.length - 1] !== t) tops.push(t); };
+          window.__vvState.height = h;
+          window.__vvTarget.dispatchEvent(new Event('resize'));
+          rec(); await raf(); rec(); await raf(); rec();
+          return tops;
+        };
+        const baseHit = hit();
+        const openTops = await stepVv(478);
+        const openHit = hit();
+        const openBarBot = Math.round(bar.getBoundingClientRect().bottom);
+        const openKb = document.getElementById('shell').hasAttribute('data-kb-open');
+        om.value = '';
+        inp.focus();
+        const sel = window.getSelection();
+        const rng = document.createRange(); rng.setStart(inp, 0); rng.collapse(true);
+        sel.removeAllRanges(); sel.addRange(rng);
+        for (const ch of 'Hello world') document.execCommand('insertText', false, ch);
+        const typedValue = om.value;
+        const pCount = inp.querySelectorAll('p').length;
+        inp.blur();
+        const closeTops = await stepVv(874);
+        const closeHit = hit();
+        // iOS 27 rotation: stale window.resize at 402, then visualViewport.resize-only at 874.
+        const origIw = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+        const setIw = (v) => Object.defineProperty(window, 'innerWidth', { configurable: true, get: () => v });
+        setIw(402); window.dispatchEvent(new Event('resize'));
+        const staleMode = bb.dataset.navMode;
+        setIw(874); window.__vvTarget.dispatchEvent(new Event('resize'));
+        const landMode = bb.dataset.navMode;
+        setIw(402); window.__vvTarget.dispatchEvent(new Event('resize'));
+        const backMode = bb.dataset.navMode;
+        if (origIw) Object.defineProperty(window, 'innerWidth', origIw); else delete window.innerWidth;
+        window.dispatchEvent(new Event('resize'));
+        return JSON.stringify({
+          hasImpHost: Boolean(window.ImpHost),
+          errors: window.__errs.slice(),
+          baseHit, openHit, closeHit, openKb, openBarBot,
+          openTops, closeTops, typedValue, pCount,
+          staleMode, landMode, backMode,
+        });
+        """, contentWorld: .page)
+        let portraitJSON = try XCTUnwrap(portraitRaw as? String)
+        let rep = try JSONDecoder().decode(FullWorkbenchReport.self, from: Data(portraitJSON.utf8))
+        XCTAssertTrue(rep.hasImpHost)
+        XCTAssertEqual(rep.errors, [], "unexpected errors: \(rep.errors) missing=\(scheme.missingPaths)")
+        XCTAssertTrue(rep.baseHit && rep.openHit && rep.closeHit, "omnibox must never be occluded")
+        XCTAssertTrue(rep.openKb)
+        XCTAssertLessThanOrEqual(rep.openBarBot, 478)
+        XCTAssertEqual(rep.openTops.count, 2, "open must be 1 atomic transition: \(rep.openTops)")
+        XCTAssertEqual(rep.closeTops.count, 2, "close must be 1 atomic transition: \(rep.closeTops)")
+        XCTAssertEqual(rep.typedValue, "Hello world")
+        XCTAssertEqual(rep.pCount, 1)
+        XCTAssertEqual([rep.staleMode, rep.landMode, rep.backMode], ["bottom", "rail", "bottom"])
+
+        // Short landscape keyboard-open viewport (874x402, vv=110): place below the portrait
+        // window's top safe area so env(safe-area-inset-top) is 0 like a real landscape iPhone.
+        wv.frame = CGRect(x: 0, y: 100, width: 874, height: 402)
+        wv.setNeedsLayout()
+        wv.layoutIfNeeded()
+        let landDeadline = Date().addingTimeInterval(10)
+        while Date() < landDeadline {
+            if let ok = try? await wv.evaluateJavaScript("window.innerWidth === 874 && window.innerHeight === 402 && Math.abs(document.getElementById('shell').getBoundingClientRect().bottom - 402) <= 1") as? Bool, ok {
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let landRaw = try await wv.callAsyncJavaScript("""
+        const raf = () => new Promise((r) => requestAnimationFrame(() => r()));
+        const sh = document.getElementById('shell');
+        window.__vvState.width = 874;
+        window.__vvState.height = 110;
+        window.dispatchEvent(new Event('resize'));
+        window.__vvTarget.dispatchEvent(new Event('resize'));
+        for (let i = 0; i < 10; i += 1) {
+          await raf();
+          if (sh.hasAttribute('data-kb-open') && i >= 1) break;
+        }
+        const tb = document.getElementById('pane-topbar').getBoundingClientRect();
+        const bar = document.querySelector('#workbench-omnibox [data-part="bar"]').getBoundingClientRect();
+        const el = document.elementFromPoint(bar.left + bar.width / 2, bar.top + bar.height / 2);
+        const cs = getComputedStyle(sh);
+        return JSON.stringify({
+          tbBot: Math.round(tb.bottom),
+          barTop: Math.round(bar.top),
+          barBot: Math.round(bar.bottom),
+          shBot: Math.round(sh.getBoundingClientRect().bottom),
+          ih: window.innerHeight,
+          vvH: Math.round(window.visualViewport ? window.visualViewport.height : -1),
+          kbOpen: sh.hasAttribute('data-kb-open'),
+          kb: sh.style.getPropertyValue('--imp-inset-kb'),
+          rows: cs.gridTemplateRows,
+          navMode: document.querySelector('.imp-wb-bottombar').dataset.navMode,
+          hitOk: Boolean(el && el.closest('#workbench-omnibox')),
+        });
+        """, contentWorld: .page)
+        let landJSON = try XCTUnwrap(landRaw as? String)
+        let land = try JSONDecoder().decode(LandscapeKbReport.self, from: Data(landJSON.utf8))
+        XCTAssertEqual(land.navMode, "rail")
+        XCTAssertGreaterThanOrEqual(land.barTop, land.tbBot, "landscape kb omnibox overlaps topbar: \(land)")
+        XCTAssertLessThanOrEqual(land.barBot, 110, "landscape kb omnibox extends below keyboard: \(land)")
+        XCTAssertTrue(land.hitOk, "landscape kb omnibox occluded: \(land)")
+    }
+}
+
+private final class LayoutCountingWebView: WKWebView {
+    var layoutCount = 0
+    var onLayout: (() -> Void)?
+
+    override func layoutSubviews() {
+        layoutCount += 1
+        super.layoutSubviews()
+        onLayout?()
+    }
+}
+
+private final class StubPanGestureRecognizer: UIPanGestureRecognizer {
+    var stubState: UIGestureRecognizer.State = .possible
+    override var state: UIGestureRecognizer.State {
+        get { stubState }
+        set { stubState = newValue }
+    }
+}
+
+private struct FullWorkbenchReport: Decodable {
+    let hasImpHost: Bool
+    let errors: [String]
+    let baseHit: Bool
+    let openHit: Bool
+    let closeHit: Bool
+    let openKb: Bool
+    let openBarBot: Int
+    let openTops: [Int]
+    let closeTops: [Int]
+    let typedValue: String
+    let pCount: Int
+    let staleMode: String
+    let landMode: String
+    let backMode: String
+}
+
+private struct LandscapeKbReport: Decodable {
+    let tbBot: Int
+    let barTop: Int
+    let barBot: Int
+    let shBot: Int
+    let ih: Int
+    let vvH: Int
+    let kbOpen: Bool
+    let kb: String
+    let rows: String
+    let navMode: String
+    let hitOk: Bool
 }

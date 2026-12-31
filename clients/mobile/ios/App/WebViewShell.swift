@@ -39,7 +39,7 @@ enum WebViewShell {
         wv.translatesAutoresizingMaskIntoConstraints = false
         wv.navigationDelegate = navigationDelegate
         wv.uiDelegate = uiDelegate
-        scrollPinner.webView = wv
+        scrollPinner.attach(to: wv)
         wv.scrollView.delegate = scrollPinner
         wv.allowsBackForwardNavigationGestures = false
         wv.scrollView.contentInsetAdjustmentBehavior = .never
@@ -73,7 +73,7 @@ enum WebViewShell {
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
         webView.scrollView.delegate = nil
-        scrollPinner?.webView = nil
+        scrollPinner?.detach(from: webView)
         let ucc = webView.configuration.userContentController
         for name in handlerNames {
             ucc.removeScriptMessageHandler(forName: name, contentWorld: .page)
@@ -114,10 +114,38 @@ enum WebViewShell {
 /// Pins unzoomed outer `WKScrollView` offsets to `(0, 0)` on `100dvh` shells that scroll inside
 /// inner containers, preventing WebKit's input-focus pan from pushing the header off-screen while
 /// preserving inner scrolling, interactive keyboard dismiss, and pinch-zoom.
+///
+/// Also flushes `WKWebView` layout (without resizing frames or mutating insets/DOM) when
+/// `adjustedContentInset` changes or an outer pan gesture finishes. On iOS 26/27, WebKit delays
+/// `visualViewport.resize` after `adjustedContentInset` changes on keyboard open and drops it
+/// permanently when a drag-dismiss clears the inset while the outer scroll view is still
+/// tracking/dragging.
 @MainActor
 final class PinnedWebViewScrollDelegate: NSObject, UIScrollViewDelegate {
     weak var webView: WKWebView?
     private var isResettingScrollOffset = false
+    private var isFlushingLayout = false
+    private var isLayoutFlushScheduled = false
+
+    func attach(to webView: WKWebView) {
+        if self.webView !== webView {
+            if let previous = self.webView {
+                detach(from: previous)
+            }
+            isLayoutFlushScheduled = false
+        }
+        self.webView = webView
+        webView.scrollView.panGestureRecognizer.removeTarget(self, action: #selector(handlePanGesture(_:)))
+        webView.scrollView.panGestureRecognizer.addTarget(self, action: #selector(handlePanGesture(_:)))
+    }
+
+    func detach(from webView: WKWebView) {
+        webView.scrollView.panGestureRecognizer.removeTarget(self, action: #selector(handlePanGesture(_:)))
+        if self.webView === webView {
+            self.webView = nil
+            isLayoutFlushScheduled = false
+        }
+    }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard let wv = webView, scrollView === wv.scrollView, !isResettingScrollOffset else {
@@ -126,6 +154,55 @@ final class PinnedWebViewScrollDelegate: NSObject, UIScrollViewDelegate {
         isResettingScrollOffset = true
         defer { isResettingScrollOffset = false }
         wv.resetKeyboardScrollOffsetIfUnzoomed()
+    }
+
+    func scrollViewDidChangeAdjustedContentInset(_ scrollView: UIScrollView) {
+        guard let wv = webView, scrollView === wv.scrollView else { return }
+        flushVisibleViewportLayout(wv)
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        guard let wv = webView, scrollView === wv.scrollView else { return }
+        flushVisibleViewportLayout(wv)
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        guard let wv = webView, scrollView === wv.scrollView else { return }
+        flushVisibleViewportLayout(wv)
+    }
+
+    @objc func handlePanGesture(_ gesture: UIPanGestureRecognizer) {
+        guard let wv = webView else { return }
+        switch gesture.state {
+        case .ended, .cancelled, .failed:
+            flushVisibleViewportLayout(wv)
+        default:
+            break
+        }
+    }
+
+    private func flushVisibleViewportLayout(_ wv: WKWebView) {
+        performLayoutFlush(wv)
+        guard !isLayoutFlushScheduled else { return }
+        isLayoutFlushScheduled = true
+        // Re-flush on the next main-queue turn after UIScrollView clears isTracking/isDragging.
+        DispatchQueue.main.async { [weak self, weak wv] in
+            guard let self else { return }
+            guard let wv, self.webView === wv else {
+                if self.webView == nil { self.isLayoutFlushScheduled = false }
+                return
+            }
+            self.isLayoutFlushScheduled = false
+            self.performLayoutFlush(wv)
+        }
+    }
+
+    private func performLayoutFlush(_ wv: WKWebView) {
+        guard !isFlushingLayout else { return }
+        isFlushingLayout = true
+        defer { isFlushingLayout = false }
+        wv.setNeedsLayout()
+        wv.layoutIfNeeded()
     }
 }
 

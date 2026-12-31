@@ -260,6 +260,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     private var scriptOfflineGuardEnabled = false
     private var loadedFromCachedShell = false
     private var hasCompletedOnlineLoad = false
+    private(set) var loadedUIVersion: String?
     private var nativeIntakeState = NativeIntakeSlotState()
     private var isPaused = false
     private var watchdogTask: Task<Void, Never>?
@@ -426,10 +427,15 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         insets: SafeInsets,
         route: InstanceRoute?,
         reuseIfWarm: Bool,
-        cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy
+        cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
+        uiVersion: String? = nil
     ) {
         cancelWatchdog()
+        let normalizedVersion = uiVersion.flatMap { $0.isEmpty ? nil : $0 }
         if reuseIfWarm, isWarmOnline {
+            if loadedUIVersion == nil {
+                loadedUIVersion = normalizedVersion
+            }
             isOptimisticBootActive = false
             isBootCancelled = false
             bootGeneration = nil
@@ -449,6 +455,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         isOptimisticBootActive = false
         isBootCancelled = false
         hasCompletedOnlineLoad = false
+        loadedUIVersion = normalizedVersion
         nativeIntakeState.beginOnlineLoad()
         loadedFromCachedShell = false
         isPaused = false
@@ -554,7 +561,8 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     func promoteToOnline(
         generation: UInt64,
         bufferedRoutes: [InstanceRoute],
-        insets: SafeInsets
+        insets: SafeInsets,
+        uiVersion: String? = nil
     ) -> Bool {
         guard webView != nil,
               !isBootCancelled,
@@ -565,6 +573,9 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         cancelWatchdog()
         isOptimisticBootActive = false
         hasCompletedOnlineLoad = true
+        if let uiVersion, !uiVersion.isEmpty {
+            loadedUIVersion = uiVersion
+        }
         setLoadingMask(visible: false)
         // Disarm the offline guard in the live document and for any future in-page reload while
         // preserving the live document's eventChannel/eventToken (zero reload).
@@ -1395,9 +1406,19 @@ final class InstanceViewManager {
     }
 
     static func onlineLoadPolicy(
-        forceReload: Bool
+        forceReload: Bool,
+        needsRewarm: Bool = false,
+        loadedUIVersion: String? = nil,
+        targetUIVersion: String? = nil
     ) -> (reuseIfWarm: Bool, cachePolicy: URLRequest.CachePolicy) {
-        forceReload
+        let versionChanged: Bool
+        if let loaded = loadedUIVersion, !loaded.isEmpty,
+           let target = targetUIVersion, !target.isEmpty {
+            versionChanged = loaded != target
+        } else {
+            versionChanged = false
+        }
+        return (forceReload || needsRewarm || versionChanged)
             ? (reuseIfWarm: false, cachePolicy: .reloadIgnoringLocalCacheData)
             : (reuseIfWarm: true, cachePolicy: .useProtocolCachePolicy)
     }
@@ -1428,14 +1449,21 @@ final class InstanceViewManager {
         } else {
             resolvedEntryURL = entryURL
         }
-        let policy = Self.onlineLoadPolicy(forceReload: forceReload)
+        let targetUIVersion = instance.handshake.uiVersion
+        let policy = Self.onlineLoadPolicy(
+            forceReload: forceReload,
+            needsRewarm: instance.offlineShell?.needsRewarm == true,
+            loadedUIVersion: slot.loadedUIVersion,
+            targetUIVersion: targetUIVersion
+        )
         slot.loadOnline(
             entryURL: resolvedEntryURL,
             proxyHeaders: proxy,
             insets: currentInsets(),
             route: route,
             reuseIfWarm: policy.reuseIfWarm,
-            cachePolicy: policy.cachePolicy
+            cachePolicy: policy.cachePolicy,
+            uiVersion: targetUIVersion
         )
     }
 
@@ -1524,14 +1552,16 @@ final class InstanceViewManager {
     func promoteOptimisticOpen(
         pairingId: String,
         generation: UInt64,
-        bufferedRoutes: [InstanceRoute]
+        bufferedRoutes: [InstanceRoute],
+        uiVersion: String? = nil
     ) -> Bool {
         let key = pairingId.lowercased()
         guard activePairingId == key, let slot = slots[key] else { return false }
         return slot.promoteToOnline(
             generation: generation,
             bufferedRoutes: bufferedRoutes,
-            insets: currentInsets()
+            insets: currentInsets(),
+            uiVersion: uiVersion
         )
     }
 
