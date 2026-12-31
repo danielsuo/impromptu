@@ -864,4 +864,476 @@ describe('Swarm Chat Thread inline permission card, 90s stall banner & omnibox c
     await ev(`window.__tp.destroy();`);
     assert.deepEqual(errors, []);
   });
+
+  it('gates inline one_way/policy_grant and Cancel behind confirmGate, focuses [data-decision-id] on 409, and passes 375/443/1440 LTR/RTL light/dark', async () => {
+    const trustedClick = async (selector: string): Promise<void> => {
+      const pt = await ev<{ x: number; y: number } | null>(`
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return null;
+        el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
+      `);
+      assert.ok(pt, `clickable element not found: ${selector}`);
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y });
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+    };
+    const pressKey = async (key: string, code = key): Promise<void> => {
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code });
+    };
+    const setDir = async (dir: 'ltr' | 'rtl'): Promise<void> => {
+      await ev(`
+        document.documentElement.dir = ${JSON.stringify(dir)};
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      `);
+    };
+
+    errors.length = 0;
+    await setVp(1440, 900, false, 'dark');
+    await setDir('ltr');
+    await cdp.send('Page.navigate', { url: `${origin}/?view=chat&thread=` });
+    await ev(`
+      const end = Date.now() + 8000;
+      while (Date.now() < end && !document.getElementById('thread-slot')) await new Promise((r) => setTimeout(r, 20));
+    `);
+
+    await ev(`
+      const [reactive, dispatch, widgets, theme, swarm, waiting, busMod, toastMod] = await Promise.all([
+        import('@imp/core/reactive.js'),
+        import('@imp/core/dispatch.js'),
+        import('@imp/core/widgets.js'),
+        import('@imp/theme'),
+        import('@plugin/swarm/index.js'),
+        import('@plugin/swarm/waiting.js'),
+        import('@plugin/swarm/bus.js'),
+        import('@imp/components/toast.js'),
+      ]);
+      const now = () => Date.now();
+      const base = now();
+      const mkMsg = (id, author, seq, text, replyTo = null, extra = {}) => ({
+        id, tags: ['message'], owner: author,
+        body: { body: text, author, channel: 'main', created_at: base - (10 - seq) * 10_000, seq, ...(replyTo ? { thread_id: 'th-dec', reply_to: replyTo } : {}), ...extra },
+        version: 1, created_at: base - (10 - seq) * 10_000, updated_at: base - (10 - seq) * 10_000, deleted: false,
+      });
+      const msgs = [
+        mkMsg('th-dec', 'human:user', 1, 'Please review the protected-root change and deployment options.'),
+        mkMsg('rep-pg', 'agent:lead', 2, 'Need your approval before editing core.', 'th-dec', { decision_id: 'inb-pg' }),
+        mkMsg('rep-six', 'agent:lead', 3, 'Also pick a rollout region.', 'th-dec', { decision_id: 'inb-six' }),
+      ];
+      const edgesSig = reactive.signal([
+        { src: 'rep-pg', dst: 'node:th-dec', kind: 'replies_to' },
+        { src: 'rep-six', dst: 'node:th-dec', kind: 'replies_to' },
+      ]);
+      const pgNode = {
+        id: 'inb-pg',
+        tags: ['inbox', 'decision:v1', 'status:pending', 'attention:decision'],
+        owner: 'agent:lead', version: 3, updated_at: base - 2_000, deleted: false,
+        body: {
+          inbox_kind: 'decision_request', blocked_kind: 'decision_request',
+          status: 'pending', decision_status: 'open',
+          requested_by: 'agent:lead', principal: 'agent:lead',
+          target_ref: 'task-901', thread_id: 'th-dec', created_at: base - 2_000,
+          metadata: {
+            source: 'swarm.reply', message_id: 'rep-pg',
+            policy_grant: {
+              task_id: 'task-901', origin_message_id: 'msg-origin-901',
+              roots: ['core', 'imp'], reason: 'Expose typed hook handle', option_id: 'grant_core',
+            },
+          },
+          decision_packet: {
+            headline: 'Approve protected-root edit for task-901?',
+            context: 'Allows editing core and imp strictly for this task.',
+            recommended_option_id: 'grant_core',
+            options: [
+              { id: 'grant_core', label: 'Approve core & imp', what_happens_next: 'Writes approval grant and unblocks worker.', door: 'one_way' },
+              { id: 'keep_local', label: 'Keep outside core', summary: 'Use plugin-only path.', door: 'two_way' },
+            ],
+          },
+        },
+      };
+      const sixNode = {
+        id: 'inb-six',
+        tags: ['inbox', 'decision:v1', 'status:pending', 'attention:decision'],
+        owner: 'agent:lead', version: 2, updated_at: base - 1_000, deleted: false,
+        body: {
+          inbox_kind: 'decision_request', blocked_kind: 'decision_request',
+          status: 'pending', decision_status: 'open',
+          requested_by: 'agent:lead', principal: 'agent:lead',
+          thread_id: 'th-dec', created_at: base - 1_000,
+          metadata: { source: 'swarm.reply', message_id: 'rep-six' },
+          decision_packet: {
+            headline: 'Choose a deployment region',
+            context: 'Pick one of six supported regions.',
+            options: [
+              { id: 'r1', label: 'Region 1 (us-west primary with extended replication)', door: 'two_way' },
+              { id: 'r2', label: 'Region 2', door: 'two_way' },
+              { id: 'r3', label: 'Region 3', door: 'two_way' },
+              { id: 'r4', label: 'Region 4', door: 'two_way' },
+              { id: 'r5', label: 'Region 5', door: 'two_way' },
+              { id: 'r6', label: 'Region 6 (permanent)', door: 'one_way' },
+            ],
+          },
+        },
+      };
+      const nodesSig = reactive.signal([...msgs]);
+      const syncSig = reactive.signal({
+        storeId: 'default', phase: 'live', lastSeq: 1, storeEpoch: 1,
+        pendingCount: 0, conflictCount: 0, unknownCount: 0, uiUpdateAvailable: null, authRequired: false,
+      });
+      const locals = new Map();
+      const state = {
+        sync: syncSig,
+        self: reactive.signal({ id: 'human:user', handle: 'user' }),
+        outbox: reactive.signal([]),
+        async mutate() { return { ok: true, head_seq: 2 }; },
+        query(spec) {
+          return reactive.computed(() => ({
+            items: nodesSig.value.filter((n) => !n.deleted
+              && (!spec.tags || spec.tags.every((t) => n.tags.includes(t)))
+              && (!spec.anyTags || spec.anyTags.some((t) => n.tags.includes(t)))),
+            completeness: 'complete', hasMore: false, nextCursor: null,
+          }));
+        },
+        node(id) { return reactive.computed(() => nodesSig.value.find((n) => n.id === id) ?? null); },
+        local(scope, key, fb) {
+          const k = scope + ':' + key;
+          if (!locals.has(k)) locals.set(k, reactive.signal(fb));
+          return locals.get(k);
+        },
+      };
+      const rpcCalls = [];
+      const waitCalls = [];
+      let nextHandler = null;
+      let nextWaitDecId = 'inb-pg';
+      const fetchFn = async (url, init) => {
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        rpcCalls.push({ url: String(url), method: init?.method ?? 'GET', body });
+        if (nextHandler) { const h = nextHandler; nextHandler = null; return h(url, body); }
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+      };
+      const navCalls = [];
+      const dispatcher = dispatch.createDispatcher();
+      const origDispatch = dispatcher.dispatch.bind(dispatcher);
+      dispatcher.dispatch = (cmd, args, ...rest) => {
+        if (cmd === 'workbench.navigate') { navCalls.push(args); return Promise.resolve({ ok: true }); }
+        return origDispatch(cmd, args, ...rest);
+      };
+      const registry = widgets.createWidgetRegistry({ state, theme: reactive.signal(theme.resolveTheme()), dispatcher, allowFirstParty: true });
+      swarm.registerSwarmWidgets(registry, { getEdges: () => edgesSig.value, fetchFn, now, getViewerUserName: () => 'user' });
+      const rootAc = new AbortController();
+      let threadAc = null;
+      const mountThread = async (tid) => {
+        threadAc?.abort();
+        const slot = document.getElementById('thread-slot');
+        slot.replaceChildren();
+        threadAc = new AbortController();
+        await registry.mount({ kind: 'swarm.thread', paneId: 'thread', root: slot, signal: threadAc.signal, params: { view: 'chat', thread: tid } });
+      };
+      const bus = busMod.acquireSwarmBus(document, rootAc.signal);
+      const ws = waiting.acquireWaitingStore(bus);
+      ws.configure({
+        autoSync: false,
+        api: waiting.createHttpWaitingApi({
+          fetchFn: async (url, init) => {
+            const body = JSON.parse(String(init?.body ?? '{}'));
+            waitCalls.push({ url: String(url), body });
+            if (body.cancel_linked_decision) {
+              return new Response(JSON.stringify({ ok: true, version: 5, changed: true, waiting_on: [] }), { status: 200 });
+            }
+            return new Response(JSON.stringify({ ok: false, code: 'E_LINKED_DECISION_OPEN', decision_id: nextWaitDecId }), { status: 409 });
+          },
+        }),
+      });
+      ws.applySnapshot({
+        asOfSeq: 1,
+        items: [{ nodeId: 'rep-pg', version: 1, kind: 'message', threadId: 'th-dec', linkedMessageIds: [], waitingOn: [{ kind: 'human', id: 'user', wait_target: 'human:user' }] }],
+      });
+      const feedStub = document.getElementById('feed-stub');
+      const art = document.createElement('article');
+      art.className = 'swarm-entry';
+      art.dataset.messageId = 'th-dec';
+      feedStub.appendChild(art);
+      const emptyQ = reactive.signal({ items: [] });
+      const activated = [];
+      const fPane = waiting.bindFeedWaiting({
+        doc: document, feed: feedStub,
+        ctx: { state, signal: rootAc.signal, dispatch: (c, a) => dispatcher.dispatch(c, a) },
+        bus, getSelf: () => 'user',
+        onActivateWait: (_rw, mid) => { activated.push(mid); void mountThread(mid); },
+      }, undefined, emptyQ);
+      fPane.start(
+        emptyQ, emptyQ,
+        reactive.signal({ graph: { messagesById: new Map([['th-dec', { id: 'th-dec', rootId: 'th-dec' }]]) }, selfId: 'user' }),
+        reactive.signal({}),
+        reactive.signal({ byMessage: new Map(), byThread: new Map() }),
+        () => {},
+      );
+      const settle = async (ms = 60) => {
+        await new Promise((r) => setTimeout(r, ms));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      };
+      await settle(80);
+      window.__td = {
+        msgs, pgNode, sixNode, nodesSig, syncSig, rpcCalls, waitCalls, navCalls, activated, ws, mountThread, settle, toastMod,
+        setNextHandler: (fn) => { nextHandler = fn; },
+        setNextWaitDecId: (id) => { nextWaitDecId = id; },
+        destroy: () => { threadAc?.abort(); rootAc.abort(); toastMod.clearToasts(document); },
+      };
+    `);
+
+    // 1. Feed clear-wait 409 opens thread, shows 6000ms actionable toast, and focuses [data-decision-id="inb-pg"] once inbox loads.
+    await trustedClick('#feed-stub .swarm-wait-clear');
+    const toastInfo = await ev<{ msg: string; dur: number; action: string; activated: string[] }>(`
+      const T = window.__td;
+      const end = Date.now() + 5000;
+      let t = null;
+      while (Date.now() < end) {
+        t = [...document.querySelectorAll('imp-toast')].find((e) => !e.dismissed && e.message.includes('linked decision'));
+        if (t && T.activated.length > 0 && document.querySelector('.swarm-thread')) break;
+        await T.settle(30);
+      }
+      return { msg: t?.message ?? '', dur: t?.duration ?? 0, action: t?.action ?? '', activated: [...T.activated] };
+    `);
+    assert.equal(toastInfo.msg, 'Resolve or cancel linked decision first');
+    assert.equal(toastInfo.dur, 6000);
+    assert.ok(toastInfo.action === 'Open' || toastInfo.action === 'Cancel decision', `unexpected toast action: ${toastInfo.action}`);
+    assert.deepEqual(toastInfo.activated, ['th-dec']);
+
+    // Now deliver inbox nodes; [data-decision-id="inb-pg"] must be focused once, and unrelated SSE must not steal focus.
+    const focusInfo = await ev<{ focusedId: string | null; afterSseFocusedTag: string; sixCount: number }>(`
+      const T = window.__td;
+      T.nodesSig.value = [...T.msgs, T.pgNode, T.sixNode];
+      const end = Date.now() + 5000;
+      while (Date.now() < end && !document.querySelector('[data-decision-id="inb-pg"]')) await T.settle(30);
+      await T.settle(60);
+      const focusedId = document.activeElement?.getAttribute('data-decision-id') ?? null;
+      const stubBtn = document.createElement('button');
+      stubBtn.id = 'focus-probe';
+      stubBtn.textContent = 'probe';
+      document.getElementById('topbar').appendChild(stubBtn);
+      stubBtn.focus();
+      T.nodesSig.value = [...T.msgs, { ...T.pgNode, updated_at: Date.now() }, T.sixNode];
+      await T.settle(60);
+      const afterSseFocusedTag = document.activeElement?.id ?? '';
+      stubBtn.remove();
+      const sixCount = document.querySelectorAll('[data-decision-id="inb-six"] imp-button').length;
+      return { focusedId, afterSseFocusedTag, sixCount };
+    `);
+    assert.equal(focusInfo.focusedId, 'inb-pg', 'pending linked decision card must receive focus once loaded');
+    assert.equal(focusInfo.afterSseFocusedTag, 'focus-probe', 'unrelated SSE update must not steal focus');
+    assert.equal(focusInfo.sixCount, 7, '6 options + Cancel reachable');
+    await shot('1440x900_dark_decision_toast');
+
+    // 2. Responsive layout, >= 44px coarse hit targets, 0px overflow across 375x812, 443x862, 1440x900, LTR/RTL, light/dark.
+    for (const [w, h, mob, scheme, dir] of [
+      [1440, 900, false, 'dark', 'ltr'],
+      [1440, 900, false, 'light', 'rtl'],
+      [443, 862, true, 'dark', 'ltr'],
+      [443, 862, true, 'light', 'rtl'],
+      [375, 812, true, 'dark', 'ltr'],
+      [375, 812, true, 'light', 'rtl'],
+    ] as const) {
+      await setVp(w, h, mob, scheme);
+      await setDir(dir);
+      const ov = await checkOverflow();
+      for (const [sel, px] of Object.entries(ov)) {
+        assert.equal(px, 0, `${w}x${h} ${scheme} ${dir} overflow on ${sel}: ${px}px`);
+      }
+      if (mob) {
+        const small = await ev<Array<{ action: string; w: number; h: number }>>(`
+          return [...document.querySelectorAll('.swarm-thread-perm imp-button')].map((b) => {
+            const r = b.getBoundingClientRect();
+            return { action: b.dataset.action || '', w: Math.round(r.width), h: Math.round(r.height) };
+          }).filter((x) => x.w < 44 || x.h < 44);
+        `);
+        assert.deepEqual(small, [], `${w}x${h} ${scheme} ${dir} coarse hit targets < 44px`);
+      }
+      if ((w === 375 && scheme === 'dark') || (w === 443 && scheme === 'light')) {
+        await shot(`${w}x${h}_${scheme}_${dir}_decisions`);
+      }
+    }
+
+    // 3. one_way policy_grant confirmGate round-trip: Cancel (0 POSTs), Escape (0 POSTs), focus restore, 0 stuck inert/scroll-lock, then Confirm (1 POST).
+    await setVp(1440, 900, false, 'dark');
+    await setDir('ltr');
+    await ev(`window.__td.toastMod.clearToasts(document); window.__td.rpcCalls.length = 0;`);
+    const grantSel = '[data-decision-id="inb-pg"] [data-action="choose-grant_core"]';
+    await trustedClick(grantSel);
+    await ev(`await window.__td.settle(60);`);
+    const gateInfo = await ev<{ open: boolean; text: string; calls: number }>(`
+      const g = document.querySelector('imp-confirm-gate[open]');
+      return { open: Boolean(g), text: g?.textContent ?? '', calls: window.__td.rpcCalls.length };
+    `);
+    assert.equal(gateInfo.open, true, 'one_way policy_grant must open imp-confirm-gate');
+    assert.equal(gateInfo.calls, 0, '0 POSTs before confirming');
+    for (const needle of ['task-901', 'core, imp', 'msg-origin-901', 'Expose typed hook handle']) {
+      assert.ok(gateInfo.text.includes(needle), `confirmGate missing '${needle}': ${gateInfo.text}`);
+    }
+    assert.equal(gateInfo.text.includes('\\n'), false, `confirmGate must not show literal \\n: ${gateInfo.text}`);
+    await shot('1440x900_dark_policy_grant_gate');
+
+    const visInertExpr = `[...document.querySelectorAll('[inert]')].filter((el) => {
+      if (el.hidden || el.closest('[hidden]')) return false;
+      const cs = getComputedStyle(el);
+      return cs.display !== 'none' && cs.visibility !== 'hidden';
+    }).map((el) => el.tagName + (el.id ? '#' + el.id : '') + (el.className ? '.' + el.className : ''))`;
+
+    // Cancel button -> 0 POSTs, focus restored, button enabled, 0 stuck visible inert/scroll-lock.
+    await trustedClick('imp-confirm-gate [data-part="cancel"]');
+    const afterCancel = await ev<{ gates: number; calls: number; focused: boolean; disabled: boolean; inert: string[]; locked: boolean }>(`
+      await window.__td.settle(60);
+      const btn = document.querySelector(${JSON.stringify(grantSel)});
+      return {
+        gates: document.querySelectorAll('imp-confirm-gate').length,
+        calls: window.__td.rpcCalls.length,
+        focused: document.activeElement === btn,
+        disabled: Boolean(btn?.disabled),
+        inert: ${visInertExpr},
+        locked: document.documentElement.hasAttribute('data-scroll-locked') || document.body.hasAttribute('data-scroll-locked'),
+      };
+    `);
+    assert.deepEqual(afterCancel, { gates: 0, calls: 0, focused: true, disabled: false, inert: [], locked: false });
+
+    // Reopen via keyboard Enter, dismiss via Escape -> 0 POSTs, focus restored, 0 stuck inert.
+    await pressKey('Enter');
+    await ev(`await window.__td.settle(60);`);
+    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('imp-confirm-gate[open]'));`), true, 'Enter opens confirmGate');
+    await pressKey('Escape');
+    const afterEsc = await ev<{ gates: number; calls: number; focused: boolean; disabled: boolean; inert: string[] }>(`
+      await window.__td.settle(60);
+      const btn = document.querySelector(${JSON.stringify(grantSel)});
+      return {
+        gates: document.querySelectorAll('imp-confirm-gate').length,
+        calls: window.__td.rpcCalls.length,
+        focused: document.activeElement === btn,
+        disabled: Boolean(btn?.disabled),
+        inert: ${visInertExpr},
+      };
+    `);
+    assert.deepEqual(afterEsc, { gates: 0, calls: 0, focused: true, disabled: false, inert: [] });
+
+    // Reopen and confirm (trusted click) -> 1 POST /api/inbox/inb-pg/respond, card removed.
+    await trustedClick(grantSel);
+    await ev(`await window.__td.settle(60);`);
+    await trustedClick('imp-confirm-gate [data-part="confirm"]');
+    const afterConfirm = await ev<{ calls: Array<{ url: string; body: Record<string, unknown> }>; exists: boolean; inert: string[] }>(`
+      await window.__td.settle(80);
+      return {
+        calls: [...window.__td.rpcCalls],
+        exists: Boolean(document.querySelector('[data-decision-id="inb-pg"]')),
+        inert: ${visInertExpr},
+      };
+    `);
+    assert.equal(afterConfirm.calls.length, 1);
+    assert.equal(afterConfirm.calls[0]!.url, '/api/inbox/inb-pg/respond');
+    assert.equal(afterConfirm.calls[0]!.body['option_id'], 'grant_core');
+    assert.equal(afterConfirm.exists, false);
+    assert.deepEqual(afterConfirm.inert, []);
+
+    // 4. Explicit Cancel on inb-six: 403 shows inline error & keeps card; retry 200 sends action='cancel' + reason, no chosen_option_id.
+    await ev(`
+      window.__td.rpcCalls.length = 0;
+      window.__td.setNextHandler(() => new Response(JSON.stringify({ error: 'Only a human may cancel' }), { status: 403 }));
+    `);
+    const cancelSel = '[data-decision-id="inb-six"] [data-action="cancel-decision"]';
+    await trustedClick(cancelSel);
+    await ev(`await window.__td.settle(60);`);
+    await trustedClick('imp-confirm-gate [data-part="confirm"]');
+    const err403 = await ev<{ err: string; disabled: boolean }>(`
+      await window.__td.settle(60);
+      const card = document.querySelector('[data-decision-id="inb-six"]');
+      return {
+        err: card?.querySelector('[role="alert"]')?.textContent?.trim() ?? '',
+        disabled: Boolean(card?.querySelector('[data-action="cancel-decision"]')?.disabled),
+      };
+    `);
+    assert.deepEqual(err403, { err: 'Only a human may cancel', disabled: false });
+
+    await trustedClick(cancelSel);
+    await ev(`await window.__td.settle(60);`);
+    await trustedClick('imp-confirm-gate [data-part="confirm"]');
+    const afterCancelOk = await ev<{ body: Record<string, unknown>; exists: boolean }>(`
+      await window.__td.settle(80);
+      return {
+        body: window.__td.rpcCalls.at(-1)?.body ?? {},
+        exists: Boolean(document.querySelector('[data-decision-id="inb-six"]')),
+      };
+    `);
+    assert.equal(afterCancelOk.body['action'], 'cancel');
+    assert.ok(String(afterCancelOk.body['reason'] ?? '').trim().length > 0);
+    assert.equal('chosen_option_id' in afterCancelOk.body, false);
+    assert.equal(afterCancelOk.exists, false);
+
+    // 5. Open-thread 409 focuses an already-mounted card, and remounting cleans up imp:open-decision listener (no duplicates).
+    const remountInfo = await ev<{ oldCalls: number; newCalls: number; focusedId: string | null; reactivated: number }>(`
+      const T = window.__td;
+      const d3 = { ...T.sixNode, id: 'inb-open', body: { ...T.sixNode.body, metadata: { source: 'swarm.reply', message_id: 'rep-pg' } } };
+      T.nodesSig.value = [...T.msgs, d3];
+      await T.settle(60);
+      const oldCard = document.querySelector('[data-decision-id="inb-open"]');
+      let oldCalls = 0;
+      const origOld = oldCard.focus.bind(oldCard);
+      oldCard.focus = (...a) => { oldCalls++; return origOld(...a); };
+      await T.mountThread('th-dec');
+      const end = Date.now() + 5000;
+      while (Date.now() < end && !document.querySelector('[data-decision-id="inb-open"]')) await T.settle(30);
+      await T.settle(60);
+      const newCard = document.querySelector('[data-decision-id="inb-open"]');
+      let newCalls = 0;
+      const origNew = newCard.focus.bind(newCard);
+      newCard.focus = (...a) => { newCalls++; return origNew(...a); };
+      T.activated.length = 0;
+      T.setNextWaitDecId('inb-open');
+      document.querySelector('#feed-stub .swarm-wait-clear').click();
+      await T.settle(100);
+      return {
+        oldCalls,
+        newCalls,
+        focusedId: document.activeElement?.getAttribute('data-decision-id') ?? null,
+        reactivated: T.activated.length,
+      };
+    `);
+    assert.deepEqual(remountInfo, { oldCalls: 0, newCalls: 1, focusedId: 'inb-open', reactivated: 0 });
+    await ev(`window.__td.toastMod.clearToasts(document);`);
+
+    // 6. Offline one_way fails closed with inline error and 0 POSTs.
+    const offlineInfo = await ev<{ err: string; calls: number; gates: number }>(`
+      const T = window.__td;
+      T.rpcCalls.length = 0;
+      T.syncSig.value = { ...T.syncSig.peek(), phase: 'offline' };
+      document.querySelector('[data-decision-id="inb-open"] [data-action="choose-r6"]').click();
+      await T.settle(40);
+      const err = document.querySelector('[data-decision-id="inb-open"] [role="alert"]')?.textContent?.trim() ?? '';
+      const res = { err, calls: T.rpcCalls.length, gates: document.querySelectorAll('imp-confirm-gate').length };
+      T.syncSig.value = { ...T.syncSig.peek(), phase: 'live' };
+      return res;
+    `);
+    assert.deepEqual(offlineInfo, { err: 'Unavailable offline (E_OFFLINE_ONE_WAY).', calls: 0, gates: 0 });
+
+    // 7. Excluded decision 409 toast -> Cancel decision -> confirmGate -> cancel_linked_decision: true.
+    await ev(`window.__td.setNextWaitDecId('inbox_decision_fw_42'); window.__td.waitCalls.length = 0;`);
+    await trustedClick('#feed-stub .swarm-wait-clear');
+    await ev(`
+      const end = Date.now() + 5000;
+      while (Date.now() < end && !document.querySelector('imp-toast[action="Cancel decision"]')) await window.__td.settle(30);
+    `);
+    await trustedClick('imp-toast[action="Cancel decision"] button[data-kind="action"]');
+    await ev(`await window.__td.settle(60);`);
+    await trustedClick('imp-confirm-gate [data-part="confirm"]');
+    const afterFwCancel = await ev<{ last: Record<string, unknown> | null; pillGone: boolean }>(`
+      await window.__td.settle(80);
+      return {
+        last: window.__td.waitCalls.at(-1)?.body ?? null,
+        pillGone: !document.querySelector('#feed-stub .swarm-wait-pill'),
+      };
+    `);
+    assert.equal(afterFwCancel.last?.['cancel_linked_decision'], true);
+    assert.equal(afterFwCancel.pillGone, true);
+
+    await ev(`window.__td.destroy();`);
+    assert.deepEqual(errors, []);
+  });
 });

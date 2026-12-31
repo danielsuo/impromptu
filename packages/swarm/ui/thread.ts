@@ -151,7 +151,7 @@ import {
 import { bindLiveHistory, isAbortError } from './history_cache.js';
 import { createSwarmReactionsController, seedEmbeddedReactions } from './reactions.js';
 import { createThreadSearch, resolveFeedMessageTarget } from './search_tags.js';
-import { bindThreadPrompts, buildThreadCloseCommand, createRepliesTailEl } from './thread_prompts.js';
+import { bindThreadPrompts } from './thread_prompts.js';
 
 import {
   SWARM_THREAD_KIND,
@@ -225,9 +225,9 @@ export function buildThreadOmniboxContext(threadId: string): ThreadOmniboxContex
   });
 }
 
-const KNOWLEDGE_ANY_TAGS = Object.freeze([
-  'knowledge', 'artifact', 'aux', 'doc', 'report', 'plot', 'dataset', 'snapshot', 'decision', 'runbook', 'note',
-]);
+const KNOWLEDGE_ANY_TAGS = Object.freeze(
+  'knowledge artifact aux doc report plot dataset snapshot decision runbook note'.split(' '),
+);
 
 const EMPTY_MESSAGES: ReadonlyMap<string, GraphMessage> = new Map();
 const EMPTY_REPLIES: readonly GraphMessage[] = [];
@@ -380,7 +380,10 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       },
     });
     const offlineOlderEl = createOfflineOlderNote(doc);
-    const repliesTailEl = createRepliesTailEl(doc);
+    const repliesTailEl = createOfflineOlderNote(doc);
+    repliesTailEl.dataset['part'] = 'thread-loading-replies';
+    repliesTailEl.setAttribute('aria-live', 'polite');
+    repliesTailEl.textContent = 'Loading replies…';
     const loader = createDelayedLoader(doc, 3, true, sig, wrap);
     wrap.append(header, prov.bar, offlineOlderEl, loader.el, stateCard, feed, repliesTailEl, activityBar.el);
     bindIosFeedFlush(doc, wrap, feed, sig);
@@ -1046,7 +1049,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
 
     const syncThreadCrumb = (vm: ReturnType<typeof viewModel.peek>, mentions = 0): void => {
       if (!vm.open) return;
-      const crumbKeys = [vm.requestedId, vm.rootId].filter((k, idx, arr) => k.length > 0 && arr.indexOf(k) === idx);
+      const crumbKeys = [...new Set([vm.requestedId, vm.rootId])].filter(Boolean);
       emitThreadCrumb(crumbKeys, vm.rootChannel, vm.visibleCount, vm.title, mentions);
     };
 
@@ -1590,7 +1593,17 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       });
     }, { signal: sig, owner: ctx.owner });
 
-    ctx.registerCommand(buildThreadCloseCommand(closeThread));
+    ctx.registerCommand({
+      id: 'swarm.thread.close',
+      title: 'Close reply thread',
+      description: 'Closes the active reply thread and restores focus to the originating message.',
+      category: 'Chat',
+      icon: 'x-circle',
+      door: 'two-way',
+      capabilities: ['ui.navigate'],
+      argsSchema: { type: 'object', additionalProperties: false, properties: { restoreFocus: { type: 'boolean' } } },
+      run: (args) => ({ closed: closeThread(args['restoreFocus'] !== false) }),
+    });
   };
 }
 

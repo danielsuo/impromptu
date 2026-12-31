@@ -1,7 +1,8 @@
 // Typed waiting_on store, query matcher, rollup, and preserveDom UI (zero raw tag-string parsing).
 
+import type { ConfirmGateOptions } from '@imp/components/confirm_gate.js';
 import type { ImpIcon } from '@imp/components/icon.js';
-import type { ImpToast, WorkingToastScope } from '@imp/components/toast.js';
+import type { ImpToast, ToastAction, ToastOptions, WorkingToastScope } from '@imp/components/toast.js';
 import { type ImpClient, createImpClient, getDefaultImpClient } from '@imp/core/host/client.js';
 import { type ReadonlySignal, computed, effect, signal } from '@imp/core/reactive.js';
 import type { EdgeRecord, NodeRecord, SyncDeltaOp } from '@imp/core/state.js';
@@ -30,30 +31,26 @@ import {
   parseWaitingOn,
   peekSwarmSnap,
   EMPTY_WAITING_PROJECTION,
-  readBusWaiting,
   readNodeWaiting,
   registerSwarmWipeHook,
   registerWaitingBridge,
-  resolveBusWaiting,
   resolveSwarmPartition,
-  sameBusWait,
   setWaitingProjectionOf,
   swarmFetch,
-  trackBusWait,
   waitingProjSigOf as projSigOf,
-  waitingProjectionOf,
   wipeSwarmAuth,
 } from './channel_mute.js';
 import { EDGE_DERIVED_FROM, type GraphMessage, type ReplySummary } from './graph.js';
 import {
   type AgentLinkOptions,
   createAgentLink,
+  createMentionChip,
   isGenericHumanHandle,
   normalizeUserHandle,
 } from './tokens.js';
 
 export type { WaitTargetKind, WaitTargetView };
-export { attachNodeWaiting, parseWaitTargetView, parseWaitingOn, readNodeWaiting };
+export { attachNodeWaiting, parseWaitingOn, readNodeWaiting };
 export type ActiveWaitNodeKind = 'message' | 'task' | 'goal' | 'other';
 
 export interface ActiveWaitNode {
@@ -148,6 +145,12 @@ export interface WaitingStoreState {
 
 export { type WaitingStoreDeltaEvent, type WaitingSubscribeStoreDelta, isWaitingRelevantDelta };
 
+export interface OpenDecisionDetail {
+  readonly decisionId: string;
+  readonly nodeId: string;
+  readonly storeId?: string;
+}
+
 export interface WaitingStoreConfig {
   readonly client?: ImpClient | undefined;
   readonly api?: WaitingApiClient | undefined;
@@ -156,6 +159,8 @@ export interface WaitingStoreConfig {
   readonly fastDebounceMs?: number | undefined;
   readonly seqDebounceMs?: number | undefined;
   readonly minIntervalMs?: number | undefined;
+  readonly confirm?: ((opts: ConfirmGateOptions) => Promise<boolean>) | undefined;
+  readonly onToast?: ((opts: ToastOptions) => void) | undefined;
 }
 
 export interface WaitingStore {
@@ -168,8 +173,17 @@ export interface WaitingStore {
   refresh(storeId?: string): Promise<boolean>;
   clearSources(sources: readonly WaitSource[], opts?: {
     readonly reason?: string;
+    readonly cancelLinkedDecision?: boolean;
     readonly storeId?: string;
     readonly doc?: Document;
+    readonly signal?: AbortSignal;
+    readonly nav?: {
+      readonly getNode?: ((id: string) => unknown) | undefined;
+      readonly threadId?: string | undefined;
+      readonly isThread?: boolean | undefined;
+      readonly dispatch?: ((cmd: string, args: Record<string, unknown>) => unknown) | undefined;
+      readonly openThread?: ((tid: string) => void) | undefined;
+    };
   }): Promise<boolean>;
   watch(opts: {
     readonly doc: Document;
@@ -181,33 +195,18 @@ export interface WaitingStore {
 
 export type NodeItemsSig = ReadonlySignal<{ readonly items: readonly NodeRecord[] }>;
 
-export const TERMINAL_WORK_STATUSES: ReadonlySet<string> = new Set([
-  'done', 'closed', 'resolved', 'completed', 'shipped', 'cancelled', 'canceled', 'archived', 'superseded',
-]);
-export const WORK_LINK_KEYS = [
-  'thread_id', 'threadId', 'origin_message_id', 'origin_thread_id', 'origin_node',
-  'origin_thread', 'source_message_id', 'feedback_id', 'message_id', 'node_id',
-] as const;
+const TERMINAL_WORK_STATUSES: ReadonlySet<string> = new Set(
+  'done closed resolved completed shipped cancelled canceled archived superseded'.split(' '),
+);
+export const WORK_LINK_KEYS = 'thread_id threadId origin_message_id origin_thread_id origin_node origin_thread source_message_id feedback_id message_id node_id'.split(' ');
 export const WORK_LINK_EDGE_KINDS: ReadonlySet<string> = new Set([EDGE_DERIVED_FROM, 'about', 'relates_to', 'origin']);
 
-const frz = Object.freeze;
-const isArr = Array.isArray;
-const trunc = Math.trunc;
+const frz = Object.freeze, isArr = Array.isArray, trunc = Math.trunc, max = Math.max, from = Array.from;
 const NKINDS = new Set(['message', 'task', 'goal', 'other']);
 const EMPTY_ARR: readonly never[] = frz([]);
 const EMPTY_MAP: ReadonlyMap<string, never> = new Map<string, never>();
 const EMPTY_SET: ReadonlySet<string> = new Set();
-const Q_PFX = 'waiting:';
-const Q_RE = /(?:^|\s)waiting:\S*/i;
-
-export {
-  EMPTY_WAITING_PROJECTION,
-  readBusWaiting,
-  resolveBusWaiting,
-  sameBusWait,
-  trackBusWait,
-  waitingProjectionOf,
-};
+const Q_PFX = 'waiting:', Q_RE = /(?:^|\s)waiting:\S*/i, CANCEL_DEC_REASON = 'cancelled from chat';
 
 const EMPTY_STATE: WaitingStoreState = frz({
   snapshotLoaded: false, snapshotSeq: 0, byNode: EMPTY_MAP, overrides: EMPTY_MAP, pendingClears: EMPTY_SET,
@@ -226,7 +225,7 @@ export type ThreadWaitTarget =
 
 const pillMeta = new WeakMap<HTMLElement, {
   rw: RolledWait;
-  onClear: (rw: RolledWait) => void;
+  onClear: (rw: RolledWait, messageId?: string) => void;
   linkOpts: AgentLinkOptions | undefined;
   onActivate: WaitPillActionOptions['onActivate'] | undefined;
   messageId: string | undefined;
@@ -246,7 +245,7 @@ const isWorkNode = (n: NodeRecord): boolean => (n.tags ?? []).some((t) => isWork
 const isStatusActive = (s: string): boolean => { const l = low(s); return !l || !TERMINAL_WORK_STATUSES.has(l); };
 const cmpT = (a: WaitTargetView, b: WaitTargetView): number => RANK[a.kind] - RANK[b.kind] || cmp(a.wait_target, b.wait_target);
 const nonNeg = (v: unknown): number => (isFin(v) && v >= 0 ? trunc(v) : 0);
-const uniqSort = (xs: Iterable<string>): string[] => Array.from(new Set(xs)).filter(Boolean).sort(cmp);
+const uniqSort = (xs: Iterable<string>): string[] => from(new Set(xs)).filter(Boolean).sort(cmp);
 const mapOrEmpty = <V>(m: Map<string, V>): ReadonlyMap<string, V> => (m.size ? m : EMPTY_MAP);
 const mergeLists = (a: readonly NodeRecord[], b: readonly NodeRecord[]): readonly NodeRecord[] =>
   (!b.length ? a : !a.length ? b : [...a, ...b]);
@@ -284,8 +283,6 @@ export function isWaitingOnViewer(target: WaitTargetView, selfId?: string): bool
   const v = normalizeUserHandle(selfId ?? '');
   return Boolean(v) && !isGenericHumanHandle(v) && tid === v;
 }
-
-export const hasWaitingQueryToken = (q: string): boolean => Q_RE.test(q);
 
 export function splitWaitingQuery(rawQuery: string): { readonly tokens: readonly string[]; readonly rest: string } {
   const t = rawQuery.trim();
@@ -362,10 +359,10 @@ export function parseActiveWaitsSnapshot(raw: unknown): ActiveWaitsSnapshot | nu
 }
 
 /** Canonical `ScopedDeltaFilter` paired with `isWaitingRelevantDelta` (keeps `agent:*` wait-tag transitions). */
-export const WAITING_SCOPED_FILTER = frz({
-  prefixes: ['task:', 'task-', 'proposal:', 'goal:', 'goal-', 'triage:', 'inbox:', 'wait:', 'approval:', 'approve:', 'decision:', 'msg:', 'post-'],
-  excludePrefixes: ['presence:', 'wm:', 'read_marker:', 'trace:', 'telemetry:', 'heartbeat:', 'quota:', 'usage:'],
-  tags: ['waiting:', 'attention:', 'inbox', 'input_request', 'task', 'proposal', 'task_proposal', 'goal', 'tool_access_request', 'approval', 'review', 'decision', 'triage', 'flywheel_triage'],
+const WAITING_SCOPED_FILTER = frz({
+  prefixes: 'task: task- proposal: goal: goal- triage: inbox: wait: approval: approve: decision: msg: post-'.split(' '),
+  excludePrefixes: 'presence: wm: read_marker: trace: telemetry: heartbeat: quota: usage:'.split(' '),
+  tags: 'waiting: attention: inbox input_request task proposal task_proposal goal tool_access_request approval review decision triage flywheel_triage'.split(' '),
   edgeKinds: [...WAIT_EDGES],
   eventKinds: ['wait.'],
 });
@@ -408,7 +405,8 @@ export function createHttpWaitingApi(opts: {
     },
     async clearNode({ nodeId, remove, reason, cancelLinkedDecision, storeId, signal: sig }) {
       const cl = getCl(), url = withSid(`/api/nodes/${encodeURIComponent(nodeId)}/waiting`, storeId);
-      const body = JSON.stringify({ remove, reason: reason || 'cleared', ...(cancelLinkedDecision ? { cancel_linked_decision: true } : {}) });
+      const rsn = reason?.trim() || (cancelLinkedDecision ? CANCEL_DEC_REASON : 'cleared');
+      const body = JSON.stringify({ remove, reason: rsn, ...(cancelLinkedDecision ? { cancel_linked_decision: true } : {}) });
       for (let i = 0; i < 2; i++) {
         const res = await swarmFetch(cl, url, {
           method: 'POST', cache: 'no-store', body,
@@ -461,7 +459,7 @@ const dropKeys = (set: ReadonlySet<string>, keys: readonly string[]): ReadonlySe
 
 export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore {
   const state = signal<WaitingStoreState>(EMPTY_STATE);
-  let client = init.client, api = init.api, autoSync = init.autoSync, getSid = init.getStoreId;
+  let client = init.client, api = init.api, autoSync = init.autoSync, getSid = init.getStoreId, confirmFn = init.confirm, onToast = init.onToast;
   let fastMs = init.fastDebounceMs ?? 50;
   let minMs = init.minIntervalMs, lastFetchAt = 0, deltaSubs = 0;
   const deltaVersion = signal(0);
@@ -530,7 +528,7 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
     let same = byNode.size === cur.byNode.size;
     if (same) for (const [id, it] of byNode) if (!sameEntry(cur.byNode.get(id), it)) { same = false; break; }
     const ovSame = ovs.size === cur.overrides.size;
-    snapSeq = Math.max(snapSeq, snap.asOfSeq);
+    snapSeq = max(snapSeq, snap.asOfSeq);
     if (cur.snapshotLoaded && same && ovSame) return false;
     state.value = frz({
       snapshotLoaded: true, snapshotSeq: snapSeq,
@@ -558,15 +556,15 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
     const next = open ? parseWaitingOn([...base, view]) : frz(base.filter((w) => w.wait_target !== view.wait_target));
     const evVer = nonNeg(ev.version) || nonNeg(p['version']);
     const seen = nodeVersions.get(nodeId);
-    const baseVer = Math.max(prev?.version ?? 0, ent?.version ?? 0);
+    const baseVer = max(prev?.version ?? 0, ent?.version ?? 0);
     const seenMatch = Boolean(!evVer && seen && seen.v > baseVer && seen.hasWait === (next.length > 0));
-    const ver = Math.max(evVer, seenMatch ? seen!.v : 0, baseVer);
+    const ver = max(evVer, seenMatch ? seen!.v : 0, baseVer);
     const exact = evVer > 0 || seenMatch || Boolean(prev?.exact && seq > 0 && seq === prev.seq && ver === prev.version);
     if (sameWaits(base, next) && (open || (cur.snapshotLoaded && !prev) || (prev && !(ver > prev.version || (exact && !prev.exact))))) return false;
     const ovs = new Map(cur.overrides).set(nodeId, frz({
       version: ver,
       ...(exact ? { exact: true } : {}),
-      seq: Math.max(prev?.seq ?? 0, seq),
+      seq: max(prev?.seq ?? 0, seq),
       waitingOn: next.length ? next : EMPTY_ARR,
     }));
     state.value = frz({ ...cur, overrides: ovs });
@@ -613,9 +611,9 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
       if (queueAgain || force) { rerun = true; if (force) rerunForce = true; }
       return;
     }
-    let d = Math.max(0, ms);
+    let d = max(0, ms);
     const effMin = minMs ?? (deltaSubs > 0 ? 1_200 : 0);
-    if (respectMin && effMin > 0 && lastFetchAt > 0) d = Math.max(d, effMin - (Date.now() - lastFetchAt));
+    if (respectMin && effMin > 0 && lastFetchAt > 0) d = max(d, effMin - (Date.now() - lastFetchAt));
     const at = Date.now() + d;
     if (timer !== null && due <= at) {
       if (queueAgain) dueRerun = true;
@@ -648,35 +646,25 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
     if (ev.kind === 'delta') {
       const seq = 'lastSeq' in ev ? nonNeg(ev.lastSeq) : 0;
       const dVers = new Map<string, { readonly v: number; readonly hasWait: boolean; readonly waitDelta: boolean }>();
+      const waitEvs: Array<readonly [Extract<SyncDeltaOp, { kind: 'emit_event' }>, string]> = [];
       const waitEvIds = new Set<string>();
       for (const op of ev.ops) {
         if (op.kind === 'emit_event' && (op.eventKind === 'wait.opened' || op.eventKind === 'wait.resolved')) {
           const nid = refId(str(op.payload?.['node_id']) || str(op.target));
           if (nid) waitEvIds.add(nid);
+          waitEvs.push([op, nid]);
         } else if (op.kind === 'set_tags' || op.kind === 'put_node' || op.kind === 'delete_node') {
-          const id = op.kind === 'put_node' ? op.node.id : op.id;
-          const v = nonNeg(op.kind === 'put_node' ? op.node.version : op.version);
+          const put = op.kind === 'put_node', src = put ? op.node : op, id = src.id, v = nonNeg(src.version);
           if (!id || !v) continue;
-          const tags = op.kind === 'put_node' ? op.node.tags : op.tags;
-          const hw = op.kind !== 'delete_node' && Boolean(tags && hasWaitingTag(tags));
-          const wd = hw || Boolean(op.kind === 'set_tags' && op.delta && hasWaitingTag(op.delta))
-            || Boolean(op.kind === 'delete_node' && tags && hasWaitingTag(tags));
+          const tags = src.tags, th = Boolean(tags && hasWaitingTag(tags)), hw = op.kind !== 'delete_node' && th;
+          const wd = th || Boolean(op.kind === 'set_tags' && op.delta && hasWaitingTag(op.delta));
           const prev = dVers.get(id);
           if (!prev || v >= prev.v) dVers.set(id, { v, hasWait: hw, waitDelta: wd || Boolean(prev?.waitDelta) });
         }
       }
-      for (const op of ev.ops) {
-        if (op.kind === 'emit_event' && (op.eventKind === 'wait.opened' || op.eventKind === 'wait.resolved')) {
-          const nid = refId(str(op.payload?.['node_id']) || str(op.target));
-          const ver = dVers.get(nid)?.v;
-          ingestEvent({
-            kind: op.eventKind,
-            seq,
-            target: op.target,
-            ...(ver ? { version: ver } : {}),
-            ...(op.payload ? { payload: op.payload } : {}),
-          });
-        }
+      for (const [op, nid] of waitEvs) {
+        const ver = dVers.get(nid)?.v;
+        ingestEvent({ kind: op.eventKind as WaitStoreEvent['kind'], seq, target: op.target, ...(ver ? { version: ver } : {}), ...(op.payload ? { payload: op.payload } : {}) });
       }
       if (dVers.size) {
         const cur = state.peek();
@@ -706,7 +694,7 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
     const detach = (): void => {
       if (!active) return;
       active = false;
-      deltaSubs = Math.max(0, deltaSubs - 1);
+      deltaSubs = max(0, deltaSubs - 1);
       agentWaitTags.clear();
       sig?.removeEventListener('abort', detach);
       unsub();
@@ -715,19 +703,19 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
     return detach;
   };
 
-  const clearOne = (nodeId: string, targets: readonly string[], reason: string | undefined, sid: string, onDec?: (did: string, nid: string) => void): Promise<boolean> => {
+  const clearOne = (nodeId: string, targets: readonly string[], reason: string | undefined, sid: string, cancelDec: boolean, onDec?: (did: string, nid: string) => void): Promise<boolean> => {
     const remove = uniqSort(targets);
     if (!nodeId || !remove.length) return Promise.resolve(true);
-    const key = `${sid}\0${nodeId}\0${remove.join(',')}`, hit = clearing.get(key);
+    const key = `${sid}\0${nodeId}\0${remove.join(',')}\0${cancelDec ? 1 : 0}`, hit = clearing.get(key);
     if (hit) return hit;
     const keys = remove.map((t) => skey(nodeId, t)), b = state.peek(), ep = epoch;
     state.value = frz({ ...b, pendingClears: new Set([...b.pendingClears, ...keys]) });
     const run = (async (): Promise<boolean> => {
       try {
-        const res = await apiOf().clearNode({ nodeId, remove, ...(reason ? { reason } : {}), ...(sid ? { storeId: sid } : {}) });
+        const res = await apiOf().clearNode({ nodeId, remove, ...(reason ? { reason } : {}), ...(cancelDec ? { cancelLinkedDecision: true } : {}), ...(sid ? { storeId: sid } : {}) });
         if (epoch !== ep) return true;
         const cur = state.peek(), prev = cur.overrides.get(nodeId), ent = cur.byNode.get(nodeId);
-        const ovs = new Map(cur.overrides), ver = Math.max(res.version, prev?.version ?? 0, ent?.version ?? 0);
+        const ovs = new Map(cur.overrides), ver = max(res.version, prev?.version ?? 0, ent?.version ?? 0);
         if (res.notFound || ((!prev || res.version >= prev.version) && (!ent || !res.version || res.version >= ent.version))) {
           const exact = res.notFound || res.version > 0;
           ovs.set(nodeId, frz({
@@ -763,30 +751,59 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
       if (nid && wt) grp.set(nid, [...(grp.get(nid) ?? []), wt]);
     }
     if (!grp.size) return true;
-    const sid = (opts?.storeId ?? getSid?.() ?? '').trim(), ep = epoch;
-    const fresh = Array.from(grp).some(([n, ts]) => !clearing.has(`${sid}\0${n}\0${uniqSort(ts).join(',')}`));
-    const d = fresh && opts?.doc?.defaultView && opts.doc.body ? opts.doc : null;
+    const sid = (opts?.storeId ?? getSid?.() ?? '').trim(), ep = epoch, cd = Boolean(opts?.cancelLinkedDecision), doc = opts?.doc;
+    const rsn = opts?.reason?.trim() || (cd ? CANCEL_DEC_REASON : undefined);
+    const fresh = from(grp).some(([n, ts]) => !clearing.has(`${sid}\0${n}\0${uniqSort(ts).join(',')}\0${cd ? 1 : 0}`));
+    const d = fresh && doc?.defaultView && doc.body ? doc : null;
     let done = false, wt: ImpToast | null = null;
-    if (d) {
+    if (d && !onToast) {
       const s = scopeOf(d);
       if (s) wt = s.open('Clearing wait\u2026');
       else void loadToasts().then(() => { if (!done && epoch === ep) wt = scopeOf(d)?.open('Clearing wait\u2026') ?? null; });
     }
-    let linkedDec = '';
-    const ok = (await Promise.all(Array.from(grp, ([n, ts]) => clearOne(n, ts, opts?.reason, sid, (did, nid) => {
-      linkedDec = did;
-      const CE = opts?.doc?.defaultView?.CustomEvent ?? (typeof CustomEvent === 'function' ? CustomEvent : null);
-      if (opts?.doc && CE) opts.doc.dispatchEvent(new CE('imp:open-decision', { bubbles: true, detail: { decisionId: did, nodeId: nid } }));
+    const linked: OpenDecisionDetail[] = [];
+    const ok = (await Promise.all(from(grp, ([n, ts]) => clearOne(n, ts, rsn, sid, cd, (did, nid) => {
+      linked.push({ decisionId: did, nodeId: nid, ...(sid ? { storeId: sid } : {}) });
     })))).every(Boolean);
     done = true;
-    if (d) {
-      const fin = (): void => {
-        if (epoch !== ep) { toastScopes.get(d)?.dismiss(wt); return; }
-        scopeOf(d)?.settle(wt, ok
-          ? { message: 'Wait cleared', tone: 'neutral', durationMs: 2_000 }
-          : { message: linkedDec ? 'Resolve or cancel linked decision first' : 'Could not clear wait', tone: 'warn', durationMs: 2_500 });
-      };
-      if (mkToasts) fin(); else if (epoch === ep) void loadToasts().then(fin);
+    const ld = linked[0];
+    let act: ToastAction | undefined;
+    if (ld) {
+      const bs = await import('./brief_sources.js');
+      for (const det of linked) {
+        if (doc && det === ld) bs.pendingDecisionFocus(doc, sid, det);
+        bs.emitDocEvent(doc, 'imp:open-decision', det);
+      }
+      if (epoch === ep && !opts?.signal?.aborted) {
+        const tp = await import('./thread_prompts.js');
+        if (epoch === ep && !opts?.signal?.aborted) {
+          const ent = state.peek().byNode.get(ld.nodeId), nv = opts?.nav;
+          act = tp.buildLinkedDecisionAction({
+            det: ld, doc, signal: opts?.signal, alive: () => epoch === ep, confirm: confirmFn,
+            node: nv?.getNode?.(ld.decisionId), channel: ent?.channel,
+            threadId: nv?.threadId || ent?.threadId, isThread: nv?.isThread,
+            dispatch: nv?.dispatch, openThread: nv?.openThread,
+            runCancel: () => clearSources(sources.filter((s) => s.nodeId.trim() === ld.nodeId), {
+              reason: CANCEL_DEC_REASON, cancelLinkedDecision: true, ...(sid ? { storeId: sid } : {}), ...(doc ? { doc } : {}),
+            }),
+          });
+        }
+      }
+    }
+    if (d || (fresh && onToast)) {
+      const to: ToastOptions = ok
+        ? { message: 'Wait cleared', tone: 'neutral', durationMs: 2_000 }
+        : ld
+          ? { message: 'Resolve or cancel linked decision first', tone: 'warn', durationMs: 6_000, ...(act ? { action: act } : {}) }
+          : { message: 'Could not clear wait', tone: 'warn', durationMs: 2_500 };
+      if (onToast) { if (epoch === ep) onToast(to); }
+      else if (d) {
+        const fin = (): void => {
+          if (epoch !== ep) { toastScopes.get(d)?.dismiss(wt); return; }
+          scopeOf(d)?.settle(wt, to);
+        };
+        if (mkToasts) fin(); else if (epoch === ep) void loadToasts().then(fin);
+      }
     }
     return ok;
   };
@@ -834,7 +851,7 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
       const s = ctx.state.sync?.peek();
       if ((s?.phase ?? 'live') === 'live' && !isSwarmAuthBlocked(s)) schedule(0, sidOf(s?.storeId), false, true, f);
     }, { signal: sig });
-    sig.addEventListener('abort', () => { if (localUnsub) localUnsub(); if ((watchers = Math.max(0, watchers - 1)) === 0) reset(); }, { once: true });
+    sig.addEventListener('abort', () => { if (localUnsub) localUnsub(); if ((watchers = max(0, watchers - 1)) === 0) reset(); }, { once: true });
 
     effect(() => {
       const s = ctx.state.sync?.value, sid = sidOf(s?.storeId), ep = s?.storeEpoch ?? 0, on = canSync();
@@ -882,6 +899,8 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
       if (c.getStoreId) getSid = c.getStoreId;
       if (c.fastDebounceMs !== undefined) fastMs = c.fastDebounceMs;
       if (c.minIntervalMs !== undefined) minMs = c.minIntervalMs;
+      if (c.confirm !== undefined) confirmFn = c.confirm;
+      if (c.onToast !== undefined) onToast = c.onToast;
     },
     attachStoreDelta,
     reset, applySnapshot, ingestEvent, refresh, clearSources, watch,
@@ -926,11 +945,11 @@ function finish(raw: Buckets): ReadonlyMap<string, readonly RolledWait[]> {
   if (!raw.size) return EMPTY_MAP;
   const out = new Map<string, readonly RolledWait[]>();
   for (const [id, m] of raw) {
-    out.set(id, frz(Array.from(m, ([key, b]) => frz({
+    out.set(id, frz(from(m, ([key, b]) => frz({
       key, target: b.target, isMe: b.isMe,
-      targets: frz(Array.from(b.targets.values()).sort(cmpT)),
+      targets: frz(from(b.targets.values()).sort(cmpT)),
       ...(b.sinceMs !== undefined ? { sinceMs: b.sinceMs } : {}),
-      sources: frz(Array.from(b.sources.values()).sort((x, y) => cmp(x.nodeId, y.nodeId) || cmp(x.waitTarget, y.waitTarget))),
+      sources: frz(from(b.sources.values()).sort((x, y) => cmp(x.nodeId, y.nodeId) || cmp(x.waitTarget, y.waitTarget))),
     })).sort((a, b) => Number(b.isMe) - Number(a.isMe) || cmpT(a.target, b.target))));
   }
   return out;
@@ -938,7 +957,7 @@ function finish(raw: Buckets): ReadonlyMap<string, readonly RolledWait[]> {
 
 const hasSeeded = (i: ProjectWaitingInput): boolean =>
   [i.seededNodes, i.liveMsgNodes, i.workNodes].some((xs) => xs?.some((n) => readNodeWaiting(n)?.length))
-  || [i.derivedByThread, i.derivedByMessage].some((m) => m && Array.from(m.values()).some((xs) => xs.some((r) => r.waitingOn?.length)));
+  || [i.derivedByThread, i.derivedByMessage].some((m) => m && from(m.values()).some((xs) => xs.some((r) => r.waitingOn?.length)));
 
 export function projectWaiting(input: ProjectWaitingInput): WaitingProjection {
   const st = input.storeState ?? EMPTY_STATE, msgs = input.messagesById;
@@ -1097,41 +1116,23 @@ const setData = (el: HTMLElement, k: string, v: string): boolean => {
   return true;
 };
 const stop = (ev: Event): void => ev.stopPropagation();
-const isActKey = (k: string): boolean => k === 'Enter' || k === ' ';
-const stopKey = (ev: KeyboardEvent): void => { if (isActKey(ev.key)) ev.stopPropagation(); };
-const isolate = (el: HTMLElement): void => {
-  el.addEventListener('pointerdown', stop);
-  el.addEventListener('dblclick', stop);
-  el.addEventListener('keyup', stopKey);
-};
-const isMod = (ev: { metaKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean; altKey?: boolean; button?: number }): boolean =>
-  Boolean(ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || (typeof ev.button === 'number' && ev.button !== 0));
+const stopKey = (ev: KeyboardEvent): void => { if (ev.key === 'Enter' || ev.key === ' ') ev.stopPropagation(); };
 const mk = <K extends keyof HTMLElementTagNameMap>(doc: Document, tag: K, cls = ''): HTMLElementTagNameMap[K] => {
   const el = doc.createElement(tag);
   if (cls) el.className = cls;
   return el;
 };
 
-function mkHumanLink(doc: Document, id: string, pill: HTMLElement): HTMLAnchorElement {
-  const a = mk(doc, 'a', 'swarm-agent-ref');
-  a.setAttribute('href', `/?view=agents&human=${encodeURIComponent(id)}`);
-  a.dataset['human'] = id;
-  a.setAttribute('aria-label', `Open profile @${id}`);
-  a.textContent = `@${id}`;
-  const run = (): boolean => {
-    const o = pillMeta.get(pill)?.linkOpts;
-    if (!o?.onOpenHuman && !o?.onOpenProfile) return false;
-    o.onBeforeNavigate?.();
-    if (o.onOpenHuman) o.onOpenHuman(id); else o.onOpenProfile!(id, 'human');
-    return true;
-  };
-  isolate(a);
-  a.addEventListener('click', (ev) => { stop(ev); if (!isMod(ev) && run()) ev.preventDefault(); });
-  a.addEventListener('keydown', (ev) => {
-    if (!isActKey(ev.key)) return;
-    stop(ev);
-    if (!(ev.key === 'Enter' && isMod(ev)) && run()) ev.preventDefault();
+function mkHumanLink(doc: Document, id: string, pill: HTMLElement): HTMLElement {
+  const a = createMentionChip(doc, `@${id}`, `human:${id}`, false, {
+    onOpenHuman: () => {
+      const o = pillMeta.get(pill)?.linkOpts;
+      if (!o?.onOpenHuman && !o?.onOpenProfile) return;
+      o.onBeforeNavigate?.();
+      if (o.onOpenHuman) o.onOpenHuman(id); else o.onOpenProfile!(id, 'human');
+    },
   });
+  a.className = 'swarm-agent-ref';
   return a;
 }
 
@@ -1146,7 +1147,7 @@ export function resolveThreadWaitTarget(
   },
 ): ThreadWaitTarget | null {
   const { rootId, messagesById, rowMessageId, getNodeKind } = opts;
-  const ids = Array.from(new Set(rw.sources.map((s) => s.nodeId))).filter(Boolean);
+  const ids = from(new Set(rw.sources.map((s) => s.nodeId))).filter(Boolean);
   const msgIds = ids.filter((id) => messagesById.has(id) || getNodeKind?.(id) === 'message');
   if (msgIds.length) {
     if (rowMessageId && msgIds.includes(rowMessageId)) return { kind: 'message', messageId: rowMessageId };
@@ -1178,34 +1179,28 @@ function mkIcon(doc: Document, name: string, size: string, cls = ''): ImpIcon {
   return ic;
 }
 
-function mkActBtn(doc: Document, pill: HTMLElement): HTMLButtonElement {
-  const act = mk(doc, 'button', 'swarm-wait-action');
-  act.type = 'button';
-  act.dataset['part'] = 'waiting-action';
-  act.dataset['action'] = 'open-waiting';
-  isolate(act);
-  act.addEventListener('keydown', stopKey);
-  act.addEventListener('click', (ev) => { stop(ev); const m = pillMeta.get(pill); m?.onActivate?.(m.rw, m.messageId); });
-  return act;
+function mkPillBtn(doc: Document, pill: HTMLElement, cls: string, part: string, act: string, isAct: boolean): HTMLButtonElement {
+  const b = mk(doc, 'button', cls);
+  b.type = 'button';
+  b.dataset['part'] = part;
+  b.dataset['action'] = act;
+  for (const e of ['pointerdown', 'dblclick'] as const) b.addEventListener(e, stop);
+  for (const e of ['keyup', 'keydown'] as const) b.addEventListener(e, stopKey);
+  b.addEventListener('click', (ev) => { stop(ev); const m = pillMeta.get(pill); (isAct ? m?.onActivate : m?.onClear)?.(m!.rw, m!.messageId); });
+  return b;
 }
 
 function mkPill(doc: Document): HTMLElement {
   const pill = mk(doc, 'span', 'swarm-wait-pill');
   pill.dataset['part'] = 'waiting-pill';
-  const btn = mk(doc, 'button', 'swarm-wait-clear');
-  btn.type = 'button';
-  btn.dataset['part'] = 'waiting-clear';
-  btn.dataset['action'] = 'clear-waiting';
+  const btn = mkPillBtn(doc, pill, 'swarm-wait-clear', 'waiting-clear', 'clear-waiting', false);
   btn.appendChild(mkIcon(doc, 'x', 'sm'));
-  isolate(btn);
-  btn.addEventListener('keydown', stopKey);
-  btn.addEventListener('click', (ev) => { stop(ev); const m = pillMeta.get(pill); m?.onClear(m.rw); });
   pill.append(mkIcon(doc, 'hourglass', '12', 'swarm-wait-icon'), mk(doc, 'span', 'swarm-prov-label swarm-wait-label'), btn);
   return pill;
 }
 
 function patchPill(
-  pill: HTMLElement, rw: RolledWait, onClear: (rw: RolledWait) => void,
+  pill: HTMLElement, rw: RolledWait, onClear: (rw: RolledWait, messageId?: string) => void,
   linkOpts?: AgentLinkOptions, actOpts?: WaitPillActionOptions, messageId?: string,
 ): boolean {
   const onActivate = rw.isMe ? actOpts?.onActivate : undefined;
@@ -1219,7 +1214,7 @@ function patchPill(
   let actBtn: HTMLButtonElement | null = isBtn ? (pill.children[0] as HTMLButtonElement) : null;
   if (wantBtn !== isBtn) {
     if (wantBtn) {
-      actBtn = mkActBtn(pill.ownerDocument, pill);
+      actBtn = mkPillBtn(pill.ownerDocument, pill, 'swarm-wait-action', 'waiting-action', 'open-waiting', true);
       actBtn.append(icon, lbl);
       pill.insertBefore(actBtn, btn);
     } else {
@@ -1262,11 +1257,11 @@ function patchPill(
 }
 
 function reconcile(
-  slot: HTMLElement, waits: readonly RolledWait[], onClear: (rw: RolledWait) => void,
+  slot: HTMLElement, waits: readonly RolledWait[], onClear: (rw: RolledWait, messageId?: string) => void,
   linkOpts?: AgentLinkOptions, actOpts?: WaitPillActionOptions, messageId?: string,
 ): boolean {
   const byKey = new Map<string, HTMLElement>();
-  for (const ch of Array.from(slot.children) as HTMLElement[]) if (ch.dataset['waitKey']) byKey.set(ch.dataset['waitKey'], ch);
+  for (const ch of from(slot.children) as HTMLElement[]) if (ch.dataset['waitKey']) byKey.set(ch.dataset['waitKey'], ch);
   let c = false;
   const want = waits.map((rw) => {
     let p = byKey.get(rw.key);
@@ -1275,7 +1270,7 @@ function reconcile(
     return p;
   });
   const keep = new Set(want);
-  for (const ch of Array.from(slot.children) as HTMLElement[]) if (!keep.has(ch)) { pillMeta.delete(ch); ch.remove(); c = true; }
+  for (const ch of from(slot.children) as HTMLElement[]) if (!keep.has(ch)) { pillMeta.delete(ch); ch.remove(); c = true; }
   const act = slot.ownerDocument.activeElement;
   for (let i = 0; i < want.length; i++) {
     const n = want[i]!, cur = slot.children[i];
@@ -1289,7 +1284,7 @@ function reconcile(
 
 export function applyEntryWaiting(
   article: HTMLElement, waits: readonly RolledWait[] | null | undefined,
-  onClear: (rw: RolledWait) => void, linkOpts?: AgentLinkOptions,
+  onClear: (rw: RolledWait, messageId?: string) => void, linkOpts?: AgentLinkOptions,
   actOpts?: WaitPillActionOptions, messageId = article.dataset['messageId'],
 ): boolean {
   const list = article.dataset['status'] === 'failed' || !waits?.length ? null : waits;
@@ -1313,7 +1308,7 @@ export function applyEntryWaiting(
 
 export function syncMountedWaiting(
   container: ParentNode, prev: ReadonlyMap<string, readonly RolledWait[]>, next: ReadonlyMap<string, readonly RolledWait[]>,
-  onClear: (rw: RolledWait) => void, linkOpts?: AgentLinkOptions, actOpts?: WaitPillActionOptions,
+  onClear: (rw: RolledWait, messageId?: string) => void, linkOpts?: AgentLinkOptions, actOpts?: WaitPillActionOptions,
 ): boolean {
   if (!prev.size && !next.size) return false;
   let c = false;
@@ -1329,7 +1324,7 @@ export function syncMountedWaiting(
 export interface PaneWaitingOptions {
   readonly doc: Document;
   readonly feed: ParentNode;
-  readonly ctx: Pick<WidgetContext, 'state' | 'signal' | 'owner'>;
+  readonly ctx: Pick<WidgetContext, 'state' | 'signal' | 'owner'> & { readonly dispatch?: WidgetContext['dispatch'] };
   readonly bus: SwarmSharedBus;
   readonly getSelf: () => string;
   readonly getEdges?: (() => readonly EdgeRecord[]) | undefined;
@@ -1345,16 +1340,23 @@ interface ProvLike {
 }
 interface HistLike { readonly nodes?: readonly NodeRecord[]; }
 
-function makePane(opts: PaneWaitingOptions, linkOpts: AgentLinkOptions | undefined, goalQ: NodeItemsSig) {
+function makePane(opts: PaneWaitingOptions, linkOpts: AgentLinkOptions | undefined, goalQ: NodeItemsSig, isThread = false) {
   const store = acquireWaitingStore(opts.bus);
   store.configure({ client: opts.client, getStoreId: opts.getStoreId });
   let latest: ReadonlyMap<string, readonly RolledWait[]> = EMPTY_MAP;
   const actOpts: WaitPillActionOptions | undefined = opts.onActivateWait
     ? { onActivate: opts.onActivateWait, getLabel: opts.getWaitActionLabel }
     : undefined;
-  const onClear = (rw: RolledWait): void => {
+  const onClear = (rw: RolledWait, mid?: string): void => {
     const sid = opts.getStoreId?.().trim() || opts.ctx.state.sync?.peek().storeId?.trim() || '';
-    void store.clearSources(rw.sources, { reason: 'cleared', doc: opts.doc, ...(sid ? { storeId: sid } : {}) });
+    void store.clearSources(rw.sources, {
+      reason: 'cleared', doc: opts.doc, signal: opts.ctx.signal, ...(sid ? { storeId: sid } : {}),
+      nav: {
+        getNode: (id) => opts.ctx.state.node?.(id).peek(),
+        threadId: mid, isThread, dispatch: opts.ctx.dispatch,
+        openThread: opts.onActivateWait ? (tid) => opts.onActivateWait!(rw, tid) : undefined,
+      },
+    });
   };
   return {
     onClear,
@@ -1427,7 +1429,7 @@ export const readThreadWaiting = (host: ParentNode): ReadonlyMap<string, readonl
 export function bindThreadWaiting(
   opts: PaneWaitingOptions, linkOpts: AgentLinkOptions | undefined, goalQ: NodeItemsSig, barEl: HTMLElement,
 ) {
-  const pane = makePane(opts, linkOpts, goalQ);
+  const pane = makePane(opts, linkOpts, goalQ, true);
   const projSig = signal<WaitingProjection>(EMPTY_WAITING_PROJECTION);
   threadWaitHosts.set(opts.feed, projSig);
   const slot = mk(opts.doc, 'span', 'swarm-wait-list');

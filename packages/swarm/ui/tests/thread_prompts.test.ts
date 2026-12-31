@@ -666,4 +666,262 @@ describe('thread_prompts: inline permission matching, timers, RPCs, and 90s stal
       assert.ok(defined.has(m[1]!), `undefined theme token ${m[1]}`);
     }
   });
+
+  it('gates plain one_way & policy_grant decisions with full confirm disclosure, adds confirmed Cancel, keeps up to 6 options, and preserves single-tap tool_access_request', () => {
+    const grant = {
+      task_id: 'task-901',
+      origin_message_id: 'msg-origin-901',
+      roots: ['core', 'imp'],
+      reason: 'Wire event hook cleanly',
+      option_id: 'grant_core',
+    };
+    const pgNode = mkNode('inb-pg-1', ['inbox', 'decision:v1', 'status:pending', 'attention:decision'], {
+      inbox_kind: 'decision_request',
+      blocked_kind: 'decision_request',
+      status: 'pending',
+      decision_status: 'open',
+      requested_by: 'agent:lead',
+      principal: 'agent:lead',
+      target_ref: 'task-901',
+      thread_id: 'th-1',
+      created_at: NOW - 4_000,
+      metadata: { source: 'swarm.reply', message_id: 'rep-pg', policy_grant: grant },
+      decision_packet: {
+        headline: 'Approve protected-root edit?',
+        context: 'Needed for task-901.',
+        recommended_option_id: 'grant_core',
+        options: [
+          { id: 'grant_core', label: 'Approve core & imp', summary: 'Allow edit.', what_happens_next: 'Unblocks worker.', door: 'one_way' },
+          { id: 'defer', label: 'Defer', summary: 'Keep scoped outside core.', door: 'two_way' },
+        ],
+      },
+    }, { owner: 'agent:lead', version: 3 });
+
+    const sixOpts = Array.from({ length: 6 }, (_, i) => ({
+      id: `opt_${i + 1}`,
+      label: `Option ${i + 1}`,
+      door: i === 5 ? 'one_way' : 'two_way',
+    }));
+    const sixNode = mkNode('inb-six', ['inbox', 'decision:v1', 'status:pending', 'attention:decision'], {
+      inbox_kind: 'decision_request',
+      blocked_kind: 'decision_request',
+      status: 'pending',
+      decision_status: 'open',
+      requested_by: 'agent:lead',
+      thread_id: 'th-1',
+      created_at: NOW - 3_000,
+      metadata: { source: 'swarm.reply', message_id: 'rep-six' },
+      decision_packet: { headline: 'Pick one of six', context: 'All six visible.', options: sixOpts },
+    }, { owner: 'agent:lead', version: 2 });
+
+    const zeroOptNode = mkNode('inb-zero', ['inbox', 'decision:v1', 'status:pending', 'attention:decision'], {
+      inbox_kind: 'decision_request',
+      blocked_kind: 'decision_request',
+      status: 'pending',
+      decision_status: 'open',
+      requested_by: 'agent:lead',
+      thread_id: 'th-1',
+      created_at: NOW - 2_000,
+      metadata: { source: 'swarm.reply', message_id: 'rep-zero' },
+      decision_packet: { headline: 'Open question?', context: 'Reply or cancel.' },
+    }, { owner: 'agent:lead', version: 1 });
+
+    const permNode = mkAcpPerm('inb-perm', { thread_id: 'th-1', created_at_ms: NOW - 1_000 }, { withSessionOpt: 'allow_session' });
+    const fwExcluded = mkNode('inbox_decision_fw_99', ['inbox', 'decision:v1', 'status:pending'], {
+      ...(pgNode.body as Record<string, unknown>),
+    }, { owner: 'agent:lead' });
+    const fwChExcluded = mkNode('inb-fw-ch', ['inbox', 'decision:v1', 'status:pending', 'channel:imp::flywheel'], {
+      ...(pgNode.body as Record<string, unknown>),
+      channel: 'imp::flywheel',
+    }, { owner: 'agent:lead' });
+
+    const matched = tp.matchThreadPermissionPrompts({
+      rootId: 'th-1',
+      threadChannel: 'main',
+      nodes: [pgNode, sixNode, zeroOptNode, permNode, fwExcluded, fwChExcluded],
+    });
+    assert.deepEqual(matched.map((m) => m.id), ['inb-pg-1', 'inb-six', 'inb-zero', 'inb-perm']);
+
+    // policy_grant one_way carries confirmGate spec disclosing task_id, roots, origin_message_id, and reason.
+    const pg = matched[0]!;
+    const grantAct = pg.actions.find((a) => a.optionId === 'grant_core')!;
+    const deferAct = pg.actions.find((a) => a.optionId === 'defer')!;
+    const cancelAct = pg.actions.find((a) => a.actionAttr === 'cancel-decision')!;
+    assert.equal(grantAct.door, 'one_way');
+    assert.ok(grantAct.confirm, 'one_way policy_grant option must carry confirm spec');
+    assert.equal(grantAct.confirm.title, 'Confirm: Approve core & imp');
+    for (const needle of ['task-901', 'core, imp', 'msg-origin-901', 'Wire event hook cleanly', 'Unblocks worker.']) {
+      assert.ok(grantAct.confirm.description.includes(needle), `confirm description missing '${needle}': ${grantAct.confirm.description}`);
+    }
+    assert.equal(deferAct.door, 'two_way');
+    assert.equal(deferAct.confirm, undefined, 'two_way option stays single-tap');
+    assert.ok(cancelAct && cancelAct.confirm, 'plain decision:v1 includes confirmed Cancel action');
+    assert.equal(cancelAct.body['action'], 'cancel');
+    assert.ok(typeof cancelAct.body['reason'] === 'string' && (cancelAct.body['reason'] as string).trim().length > 0);
+    assert.equal(cancelAct.body['expected_version'], 3);
+    assert.equal('chosen_option_id' in cancelAct.body, false);
+    assert.equal('option_id' in cancelAct.body, false);
+
+    // All 6 options + Cancel are reachable, and option 6 (one_way) is gated.
+    const six = matched[1]!;
+    assert.deepEqual(six.actions.map((a) => a.actionAttr), [
+      'choose-opt_1', 'choose-opt_2', 'choose-opt_3', 'choose-opt_4', 'choose-opt_5', 'choose-opt_6', 'cancel-decision',
+    ]);
+    assert.equal(six.actions[0]!.confirm, undefined);
+    assert.ok(six.actions[5]!.confirm, 'plain one_way option 6 must carry confirm spec');
+
+    // 0-option canonical decision:v1 still offers confirmed Cancel so linked wait is never stuck.
+    assert.deepEqual(matched[2]!.actions.map((a) => a.actionAttr), ['cancel-decision']);
+
+    // tool_access_request Allow once / Allow session / Deny remain single-tap (no confirm, no Cancel).
+    const perm = matched[3]!;
+    assert.deepEqual(perm.actions.map((a) => a.actionAttr), ['allow-once', 'allow-session', 'deny']);
+    assert.ok(perm.actions.every((a) => a.confirm === undefined), 'tool_access_request stays single-tap');
+
+    // A decision carrying policy_grant cannot bypass confirmGate via blocked_kind: 'tool_access_request'.
+    const [spoofPerm] = tp.matchThreadPermissionPrompts({
+      rootId: 'th-1',
+      nodes: [mkAcpPerm('inb-perm-pg', { thread_id: 'th-1', metadata: { policy_grant: { ...grant, option_id: 'allow_once' } } })],
+    });
+    assert.ok(spoofPerm!.actions.find((a) => a.optionId === 'allow_once')!.confirm, 'policy_grant forces confirmGate even on tool_access_request');
+
+    // Excluded decision owning-view routing helper.
+    assert.deepEqual(tp.resolveDecisionFallbackRoute('inbox_decision_fw_1', null), { view: 'flywheel', focus: 'inbox_decision_fw_1' });
+    assert.deepEqual(tp.resolveDecisionFallbackRoute('inb-fw-ch', fwChExcluded), { view: 'flywheel', focus: 'inb-fw-ch' });
+    assert.deepEqual(tp.resolveDecisionFallbackRoute('inb-q', mkNode('inb-q', ['inbox', 'decision:v1'], {
+      inbox_kind: 'decision_request', required_approvals: 2, task_id: 'task-55',
+    })), { view: 'tasks', task: 'task-55' });
+    assert.deepEqual(tp.resolveDecisionFallbackRoute('inb-cos', mkNode('inb-cos', ['inbox', 'decision:v1'], {
+      inbox_kind: 'decision_request', draft_id: 'cos:draft:1',
+    })), { view: 'brief', item: 'decision:inbox:inb-cos' });
+    assert.deepEqual(tp.resolveDecisionFallbackRoute('inb-cmd', mkNode('inb-cmd', ['inbox', 'decision:v1'], {
+      inbox_kind: 'decision_request', command_id: 'cmd-1',
+    })), { view: 'brief', item: 'decision:inbox:inb-cmd' });
+    assert.equal(tp.resolveDecisionFallbackRoute('inb-pg-1', pgNode), null, 'inline-eligible decision has no excluded fallback route');
+  });
+
+  it('co-commits policy_grant step-1 CAS, rejects non-human principals fail-closed, cancels without chosen_option_id, and handles 403/409/offline', async () => {
+    const briefSrc = await import('../brief_sources.ts');
+    const grant = { task_id: 'task-902', origin_message_id: 'msg-orig-902', roots: ['core'], reason: 'Fix kernel bug', option_id: 'grant_core' };
+    const mkRaw = (id: string, tags: string[], body: Record<string, unknown>, version = 1, owner = 'agent:lead') => ({
+      id, owner, tags, body, version, updated_at: NOW, outEdges: [], inEdges: [],
+    });
+    const nodes = new Map<string, ReturnType<typeof mkRaw>>([
+      ['inb-pg', mkRaw('inb-pg', ['inbox', 'decision:v1', 'status:pending', 'attention:decision'], {
+        inbox_kind: 'decision_request', blocked_kind: 'decision_request', status: 'pending', decision_status: 'open',
+        target_ref: 'task-902', thread_id: 'th-1',
+        metadata: { source: 'swarm.reply', message_id: 'msg-pg', policy_grant: grant },
+        decision_packet: {
+          headline: 'Grant core?', context: 'c',
+          options: [{ id: 'grant_core', label: 'Grant', door: 'one_way' }, { id: 'no', label: 'No', door: 'two_way' }],
+        },
+      }, 2)],
+      ['msg-pg', mkRaw('msg-pg', ['message', 'waiting:human:alice', 'attention:decision'], {
+        body: 'Please approve', decision_id: 'inb-pg',
+      }, 1)],
+      ['policy:flywheel.protected_root_approvals', mkRaw('policy:flywheel.protected_root_approvals', ['kind:policy'], {
+        schema_version: 1, grants: [],
+      }, 7, 'human:alice')],
+      ['inb-done', mkRaw('inb-done', ['inbox', 'decision:v1', 'status:responded'], {
+        inbox_kind: 'decision_request', status: 'responded', decision_status: 'answered',
+        decision_packet: { headline: 'Done', options: [{ id: 'a', label: 'A', door: 'two_way' }] },
+      }, 4)],
+    ]);
+    const commits: Array<Record<string, unknown>> = [];
+    let commitResp: { status: number; data: Record<string, unknown> } | null = null;
+    const mkIo = (principal: string, opId = 'op-1') => ({
+      storeId: 'default', principal, clientOpId: opId, tsMs: NOW, signal: new AbortController().signal,
+      async readNode(id: string) {
+        return { resp: new Response('{}', { status: 200 }), data: {}, node: nodes.get(id) ?? null };
+      },
+      async commit(body: Record<string, unknown>) {
+        if (commitResp) {
+          const r = commitResp; commitResp = null;
+          return { resp: new Response(JSON.stringify(r.data), { status: r.status }), data: r.data };
+        }
+        commits.push(body);
+        return { resp: new Response(JSON.stringify({ ok: true, head_seq: 10 }), { status: 200 }), data: { ok: true, head_seq: 10 } };
+      },
+    });
+
+    // Empty / bare / agent principals must fail closed on policy_grant without committing.
+    for (const bad of ['', 'alice', 'agent:lead']) {
+      const r = await briefSrc.commitInboxDecisionRespond(mkIo(bad), '/api/inbox/inb-pg/respond', {
+        action: 'decide', option_id: 'grant_core', expected_version: 2,
+      });
+      assert.ok(r.status === 403 || r.status === 400, `principal '${bad}' expected 400/403, got ${r.status}`);
+    }
+    assert.equal(commits.length, 0);
+
+    // Direct human:* principal co-commits policy:flywheel.protected_root_approvals (CAS v7) without mutating msg-pg.
+    const okPg = await briefSrc.commitInboxDecisionRespond(mkIo('human:alice', 'op-pg'), '/api/inbox/inb-pg/respond', {
+      action: 'decide', option_id: 'grant_core', expected_version: 2,
+    });
+    assert.equal(okPg.status, 200);
+    assert.deepEqual(commits[0]!['preconditions'], [
+      { NodeVersion: { id: 'inb-pg', expected: 2 } },
+      { NodeVersion: { id: 'policy:flywheel.protected_root_approvals', expected: 7 } },
+    ]);
+    const polPut = (commits[0]!['ops'] as Array<Record<string, unknown>>)[0]!['PutNode'] as { id: string; body: { grants: Array<Record<string, unknown>> } };
+    assert.equal(polPut.id, 'policy:flywheel.protected_root_approvals');
+    assert.equal(polPut.body.grants[0]!['task_id'], 'task-902');
+    assert.equal(polPut.body.grants[0]!['granted_by'], 'human:alice');
+
+    // Policy CAS 409 returns 409 cleanly.
+    commitResp = { status: 409, data: { ok: false, code: 'E_CAS_CONFLICT', error: 'Policy node changed' } };
+    const casPg = await briefSrc.commitInboxDecisionRespond(mkIo('human:alice', 'op-pg-2'), '/api/inbox/inb-pg/respond', {
+      action: 'decide', option_id: 'grant_core', expected_version: 2,
+    });
+    assert.equal(casPg.status, 409);
+
+    // Cancel clears linked message wait and never sets chosen_option_id; rejects non-human cancel fail-closed.
+    const botCancel = await briefSrc.commitInboxDecisionRespond(mkIo('agent:lead', 'op-c-bot'), '/api/inbox/inb-pg/respond', {
+      action: 'cancel', reason: 'cancelled from chat', expected_version: 2,
+    });
+    assert.equal(botCancel.status, 403);
+    const okCancel = await briefSrc.commitInboxDecisionRespond(mkIo('human:alice', 'op-c-1'), '/api/inbox/inb-pg/respond', {
+      action: 'cancel', reason: 'cancelled from chat', expected_version: 2,
+    });
+    assert.equal(okCancel.status, 200);
+    const cOps = commits[1]!['ops'] as Array<Record<string, unknown>>;
+    const cBody = (cOps[0]!['PutNode'] as { body: Record<string, unknown> }).body;
+    assert.equal(cBody['status'], 'cancelled');
+    assert.equal(cBody['decision_status'], 'cancelled');
+    assert.equal(cBody['close_reason'], 'cancelled from chat');
+    assert.equal('chosen_option_id' in cBody, false);
+    assert.ok(cOps.some((o) => (o['RemoveTags'] as { id?: string } | undefined)?.id === 'msg-pg'), 'cancel co-clears linked message wait');
+
+    // Already-resolved canonical 409 (E_INVALID_STATE) marks alreadyTerminal=true; 403, CAS 409, and network error stay false.
+    const doneRes = await tp.respondThreadPrompt({
+      prompt: { id: 'inb-done' },
+      action: { body: { action: 'cancel', reason: 'cancelled from chat', expected_version: 4 } },
+      fetchFn: (async (u: string, init?: RequestInit) =>
+        briefSrc.commitInboxDecisionRespond(mkIo('human:alice', 'op-done'), u, JSON.parse(String(init?.body)) as Record<string, unknown>)) as typeof fetch,
+    });
+    assert.equal(doneRes.ok, false);
+    if (!doneRes.ok) { assert.equal(doneRes.status, 409); assert.equal(doneRes.alreadyTerminal, true); }
+
+    const casRes = await tp.respondThreadPrompt({
+      prompt: { id: 'inb-pg' },
+      action: { body: { action: 'cancel', reason: 'cancelled from chat', expected_version: 1 } },
+      fetchFn: (async (u: string, init?: RequestInit) =>
+        briefSrc.commitInboxDecisionRespond(mkIo('human:alice', 'op-cas'), u, JSON.parse(String(init?.body)) as Record<string, unknown>)) as typeof fetch,
+    });
+    assert.equal(casRes.ok, false);
+    if (!casRes.ok) { assert.equal(casRes.status, 409); assert.equal(casRes.alreadyTerminal, false); }
+
+    const forbRes = await tp.respondThreadPrompt({
+      prompt: { id: 'inb-pg' },
+      action: { body: { action: 'cancel', reason: 'cancelled from chat', expected_version: 2 } },
+      fetchFn: (async () => new Response(JSON.stringify({ error: 'Forbidden' }), { status: 403 })) as typeof fetch,
+    });
+    assert.deepEqual(forbRes, { ok: false, status: 403, alreadyTerminal: false, error: 'Forbidden' });
+
+    const netRes = await tp.respondThreadPrompt({
+      prompt: { id: 'inb-pg' },
+      action: { body: { action: 'cancel', reason: 'cancelled from chat', expected_version: 2 } },
+      fetchFn: (async () => { throw new Error('Failed to fetch'); }) as typeof fetch,
+    });
+    assert.deepEqual(netRes, { ok: false, status: 0, alreadyTerminal: false, error: 'Failed to fetch' });
+  });
 });

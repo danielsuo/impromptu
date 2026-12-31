@@ -4,8 +4,15 @@
 
 import { type ProtocolVerbTransport, dispatchProtocolVerb } from '@imp/core/commands.js';
 import type { CommitOp, JsonObject, NodeRecord, Precondition } from '@imp/core/idb.js';
+import { isProtoKey } from '@imp/core/layout.js';
 import { effect, untrack } from '@imp/core/reactive.js';
 import type { JsonValue } from '@imp/core/state.js';
+import {
+  PROTECTED_ROOT_APPROVALS_NODE_ID,
+  buildCanonicalDecisionRespondCommit,
+  isCanonicalNoticeDismissed as isNoticeDismissed,
+  parseCanonicalDecisionRespondPath,
+} from '@imp/components/decision_commit.js';
 import type { ImpBadge } from '@imp/components/badge.js';
 import type { ImpButton } from '@imp/components/button.js';
 import type { ImpIcon } from '@imp/components/icon.js';
@@ -19,12 +26,25 @@ import {
 } from './channel_mute.js';
 import type { StoreRawNode } from './swarm_aux.js';
 
-const isRec = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+export { isNoticeDismissed };
+
+const isArr = Array.isArray;
+const isFin = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const isRec = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !isArr(v);
 const strOf = (v: unknown, fb = ''): string => (typeof v === 'string' ? v : fb);
-const numOf = (v: unknown, fb = 0): number => (typeof v === 'number' && Number.isFinite(v) ? v : fb);
-const strArr = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+const numOf = (v: unknown, fb = 0): number => (isFin(v) ? v : fb);
+const strArr = (v: unknown): string[] => (isArr(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+const tStr = (v: unknown, fb = ''): string => strOf(v, fb).trim();
+const lStr = (v: unknown, fb = ''): string => tStr(v, fb).toLowerCase();
+const refOf = (v: unknown): string => tStr(v).replace(/^node:/, '');
+const sw = (s: string, p: string): boolean => s.startsWith(p);
 const jsonResp = (status: number, body: unknown): Response =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const errResp = (status: number, code: string, error: string, extra?: Record<string, unknown>): Response =>
+  jsonResp(status, { ok: false, code, error, ...extra });
+const expRevOf = (body: Record<string, unknown>, fb: number): number =>
+  typeof body['expected_rev'] === 'number' ? body['expected_rev']
+    : (typeof body['expected_version'] === 'number' ? body['expected_version'] : fb);
 
 /** Centralized Brief labels kept consistent with Chat (`Needs you`). */
 export const BRIEF_WAITING_LABEL = 'Needs you' as const;
@@ -33,7 +53,7 @@ export const BRIEF_EMPTY_TITLE = 'Nothing needs you' as const;
 /** Persisted `ctx.state.local('persisted', ...)` key for per-store Brief source selection. */
 export const BRIEF_SOURCES_STORAGE_KEY = 'swarm.brief.sources' as const;
 /** Shared cross-plugin registry symbol so opt-in sources register with zero cross-plugin TS imports. */
-export const BRIEF_SOURCES_SYMBOL = Symbol.for('imp.briefSources.v1');
+const BRIEF_SOURCES_SYMBOL = Symbol.for('imp.briefSources.v1');
 /** Default Brief surfaces strictly user-from-chat tasks; extra sources opt in explicitly. */
 export const DEFAULT_BRIEF_SOURCES: readonly string[] = Object.freeze(['chat_tasks']);
 
@@ -81,10 +101,9 @@ export interface BriefActiveItem {
 }
 
 const SRC_ID_RE = /^[a-z0-9][a-z0-9._:-]{0,63}$/;
-const PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const normSrcId = (raw: string): string => {
-  const k = raw.trim().toLowerCase();
-  return k && k !== 'none' && !PROTO_KEYS.has(k) && SRC_ID_RE.test(k) ? k : '';
+  const k = lStr(raw);
+  return k && k !== 'none' && !isProtoKey(k) && SRC_ID_RE.test(k) ? k : '';
 };
 const normSrcList = (xs: readonly unknown[]): string[] => {
   const s = new Set<string>();
@@ -120,9 +139,7 @@ const BUILTIN_OPT_IN_SOURCES: readonly (readonly [string, string, string])[] = [
 export function registerBriefSource(id: string, opts?: BriefSourceRegistration): () => void {
   const key = normSrcId(id);
   if (!key || key === 'chat_tasks') return () => {};
-  const label = strOf(opts?.label).trim();
-  const description = strOf(opts?.description).trim();
-  const plugin = strOf(opts?.plugin).trim().toLowerCase();
+  const label = tStr(opts?.label), description = tStr(opts?.description), plugin = lStr(opts?.plugin);
   const entry: BriefSourceRegistration = {
     enabled: false,
     ...(label ? { label } : {}),
@@ -136,7 +153,7 @@ export function registerBriefSource(id: string, opts?: BriefSourceRegistration):
   return () => { if (reg.get(key) === entry) { reg.delete(key); notifyRegistry(); } };
 }
 
-export function readBootPluginsRaw(): unknown {
+function readBootPluginsRaw(): unknown {
   let raw: unknown = (globalThis as Record<string, unknown>)['__impBootPlugins'];
   if (raw === undefined && typeof document !== 'undefined') {
     try {
@@ -156,18 +173,18 @@ export function readBootPluginsRaw(): unknown {
 
 const BRIEF_PLUGIN_KEYS = ['swarm', 'tasks', 'flywheel', 'models', 'diff', 'views'] as const;
 
-export function isBriefPluginEnabled(name: string, plugins?: BriefPlugins | null, rawOverride?: unknown): boolean {
-  const k = name.trim().toLowerCase();
+function isBriefPluginEnabled(name: string, plugins?: BriefPlugins | null, rawOverride?: unknown): boolean {
+  const k = lStr(name);
   if (!k) return false;
   if (plugins && Object.hasOwn(plugins, k) && typeof (plugins as unknown as Record<string, unknown>)[k] === 'boolean') {
     return (plugins as unknown as Record<string, boolean>)[k] === true;
   }
   const raw = rawOverride !== undefined ? rawOverride : readBootPluginsRaw();
   if (isRec(raw)) {
-    const en = Array.isArray(raw['enabled'])
-      ? new Set(raw['enabled'].map((e) => (typeof e === 'string' ? e : isRec(e) ? strOf(e['name'], strOf(e['id'])) : '').trim().toLowerCase()).filter(Boolean))
+    const en = isArr(raw['enabled'])
+      ? new Set(raw['enabled'].map((e) => lStr(isRec(e) ? strOf(e['name'], strOf(e['id'])) : e)).filter(Boolean))
       : null;
-    const dis = new Set(strArr(raw['disabled']).map((s) => s.trim().toLowerCase()).filter(Boolean));
+    const dis = new Set(strArr(raw['disabled']).map((s) => lStr(s)).filter(Boolean));
     if (en || dis.size) return !dis.has(k) && (en ? en.has(k) : !OPT_IN_DEFAULT_OFF_PLUGINS.has(k));
     if (typeof raw[k] === 'boolean') return raw[k] === true;
     if (BRIEF_PLUGIN_KEYS.some((pk) => typeof raw[pk] === 'boolean')) return false;
@@ -177,8 +194,7 @@ export function isBriefPluginEnabled(name: string, plugins?: BriefPlugins | null
 
 export function readBriefPlugins(): BriefPlugins {
   const raw = readBootPluginsRaw();
-  const has = (k: string): boolean => isBriefPluginEnabled(k, null, raw);
-  return { swarm: has('swarm'), tasks: has('tasks'), flywheel: has('flywheel'), models: has('models'), diff: has('diff'), views: has('views') };
+  return Object.fromEntries(BRIEF_PLUGIN_KEYS.map((k) => [k, isBriefPluginEnabled(k, null, raw)])) as unknown as BriefPlugins;
 }
 
 export function buildModelCatalogPayload(
@@ -196,48 +212,35 @@ export function buildModelCatalogPayload(
   const readyProviders: Array<{ readonly id: string; readonly label: string; readonly order: number }> = [];
   const readySetups: Array<{ readonly plugin: string; readonly provider: string; readonly order: number; readonly models: readonly unknown[] }> = [];
   for (const n of setups) {
-    if (n.owner.trim() !== 'agent:lead' || !n.id.startsWith('plugin_setup:')) continue;
+    if (n.owner.trim() !== 'agent:lead' || !sw(n.id, 'plugin_setup:')) continue;
     const b = n.body;
     if (b['body_truncated'] === true) continue;
-    const idName = n.id.slice('plugin_setup:'.length).trim();
-    const plugin = strOf(b['plugin'], idName).trim();
+    const idName = n.id.slice(13).trim(), plugin = tStr(b['plugin'], idName);
     if (!plugin || plugin !== idName) continue;
     if (b['enabled'] !== true) {
       if (plugin !== 'models') disabledProviders.add(plugin);
       continue;
     }
-    if (Array.isArray(b['models'])) {
-      for (const raw of b['models']) {
-        if (isRec(raw) && raw['enabled'] === false) {
-          const id = strOf(raw['id']).trim();
-          if (id) disabledModels.add(id);
-        }
-      }
-    }
+    const mods = isArr(b['models']) ? b['models'] : null;
+    if (mods) for (const raw of mods) if (isRec(raw) && raw['enabled'] === false) { const id = tStr(raw['id']); if (id) disabledModels.add(id); }
     if (b['state'] !== 'ready') continue;
-    const provider = strOf(b['display_name']).trim() || plugin;
-    const order = typeof b['sort_order'] === 'number' && Number.isFinite(b['sort_order']) ? b['sort_order'] : Number.MAX_SAFE_INTEGER;
-    if (b['is_harness_provider'] === true || Array.isArray(b['models'])) {
-      readyProviders.push({ id: plugin, label: provider, order });
-    }
-    if (b['models_exposed'] === false || !Array.isArray(b['models'])) continue;
-    readySetups.push({ plugin, provider, order, models: b['models'] });
+    const provider = tStr(b['display_name']) || plugin, order = numOf(b['sort_order'], Number.MAX_SAFE_INTEGER);
+    if (b['is_harness_provider'] === true || mods) readyProviders.push({ id: plugin, label: provider, order });
+    if (b['models_exposed'] !== false && mods) readySetups.push({ plugin, provider, order, models: mods });
   }
   readyProviders.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
   readySetups.sort((a, b) => a.order - b.order);
   const addSource = (prev: Record<string, unknown>, src: string): void => {
-    const srcs = Array.isArray(prev['sources']) ? prev['sources'] as string[] : [strOf(prev['source_plugin'], src)];
+    const srcs = isArr(prev['sources']) ? prev['sources'] as string[] : [strOf(prev['source_plugin'], src)];
     if (!srcs.includes(src)) prev['sources'] = [...srcs, src];
   };
   for (const r of rows) {
-    const id = strOf(r['id']).trim();
+    const id = tStr(r['id']);
     if (!id || disabledModels.has(id)) continue;
     const meta = isRec(r['meta']) ? r['meta'] : null;
-    const label = strOf(r['display_name']).trim() || strOf(r['label']).trim() || id;
-    const provider = strOf(r['provider']).trim();
-    const tier = strOf(r['tier']).trim();
-    const status = strOf(r['status']).trim();
-    const src = strOf(r['source_plugin']).trim() || strOf(meta?.['source_plugin']).trim() || 'models';
+    const label = tStr(r['display_name']) || tStr(r['label']) || id;
+    const provider = tStr(r['provider']), tier = tStr(r['tier']), status = tStr(r['status']);
+    const src = tStr(r['source_plugin']) || tStr(meta?.['source_plugin']) || 'models';
     if (disabledProviders.has(src)) continue;
     const av = r['available'];
     byId.set(id, {
@@ -250,7 +253,7 @@ export function buildModelCatalogPayload(
     });
   }
   for (const n of runtimes) {
-    const src = strOf(n.body['plugin_id'], 'agents').trim() || 'agents';
+    const src = tStr(n.body['plugin_id'], 'agents') || 'agents';
     if (disabledProviders.has(src)) continue;
     for (const raw of strArr(n.body['models'])) {
       const id = raw.trim();
@@ -265,11 +268,11 @@ export function buildModelCatalogPayload(
   for (const s of readySetups) {
     for (const raw of s.models) {
       if (!isRec(raw) || raw['enabled'] === false) continue;
-      const id = strOf(raw['id']).trim();
+      const id = tStr(raw['id']);
       if (!id) continue;
       if (!activeDefault && raw['is_active_default'] === true) activeDefault = id;
       if (!fallbackDefault && raw['is_default'] === true) fallbackDefault = id;
-      const label = strOf(raw['label']).trim() || id;
+      const label = tStr(raw['label']) || id;
       const prev = byId.get(id);
       if (prev) {
         addSource(prev, s.plugin);
@@ -322,7 +325,7 @@ export function resolveBriefSources(
   }
   for (const [rawId, ent] of getRegistry()) {
     const id = normSrcId(rawId);
-    const pkg = isRec(ent) ? strOf(ent.plugin).trim().toLowerCase() : '';
+    const pkg = isRec(ent) ? lStr(ent.plugin) : '';
     if (id && pkg && out.has(id) && !isBriefPluginEnabled(pkg, opts?.plugins, raw)) out.delete(id);
   }
   return out;
@@ -358,13 +361,13 @@ export function listBriefSources(
   for (const [rawId, ent] of getRegistry()) {
     const id = normSrcId(rawId);
     if (!id || id === 'chat_tasks' || !isRec(ent)) continue;
-    const pkg = strOf(ent.plugin).trim().toLowerCase() || (OPT_IN_DEFAULT_OFF_PLUGINS.has(id) ? id : '');
+    const pkg = lStr(ent.plugin) || (OPT_IN_DEFAULT_OFF_PLUGINS.has(id) ? id : '');
     if (pkg && !isBriefPluginEnabled(pkg, plugins, raw)) continue;
     const prev = byId.get(id);
     byId.set(id, {
       id,
-      label: strOf(ent.label).trim() || prev?.label || humanizeId(id),
-      description: strOf(ent.description).trim() || prev?.description || 'Opt-in source',
+      label: tStr(ent.label) || prev?.label || humanizeId(id),
+      description: tStr(ent.description) || prev?.description || 'Opt-in source',
       enabled: selected.has(id),
       builtin: false,
     });
@@ -382,37 +385,39 @@ export function wantsBriefBindings(sources: ReadonlySet<string>): boolean {
   return false;
 }
 
-function chOf(n: StoreRawNode): string {
-  const b = strOf(n.body['channel']).trim();
-  if (b) return b;
-  const t = n.tags.find((x) => x.startsWith('channel:') && x.length > 8);
-  return t ? t.slice(8) : '';
+export function chOf(n: StoreRawNode): string {
+  return tStr(n.body['channel']) || (n.tags.find((x) => sw(x, 'channel:') && x.length > 8)?.slice(8) ?? '');
 }
+const isIntCh = (c: string): boolean => sw(c, 'imp::') || c === 'flywheel' || c === 'cos';
+const isAutoBody = (b: Record<string, unknown>): boolean =>
+  b['synthetic'] === true || b['automated'] === true || b['external'] === true;
+const metaOf = (b: Record<string, unknown>): Record<string, unknown> | null => (isRec(b['metadata']) ? b['metadata'] : null);
+const srcOf = (b: Record<string, unknown>, m: Record<string, unknown> | null): string =>
+  lStr(b['source'], strOf(b['source_plugin'], strOf(m?.['source'])));
+export const inboxKindOf = (n: StoreRawNode): string =>
+  lStr(tStr(n.body['inbox_kind']) || n.tags.find((t) => sw(t, 'inbox_kind:'))?.slice(11) || n.body['kind']);
 
 export function isFlywheelTask(n: StoreRawNode): boolean {
-  const b = n.body, m = isRec(b['metadata']) ? b['metadata'] : null;
-  const s = strOf(b['source'], strOf(b['source_plugin'], strOf(m?.['source']))).trim().toLowerCase();
-  return s.startsWith('flywheel') || Boolean(strOf(b['binding_id'], strOf(b['flywheel_binding_id'], strOf(m?.['binding_id']))).trim())
-    || n.tags.some((t) => { const l = t.toLowerCase(); return l === 'flywheel' || l.startsWith('flywheel:') || l.startsWith('binding:') || l === 'source:flywheel' || l === 'origin:flywheel'; });
+  const b = n.body, m = metaOf(b);
+  return sw(srcOf(b, m), 'flywheel') || Boolean(tStr(b['binding_id'], strOf(b['flywheel_binding_id'], strOf(m?.['binding_id']))))
+    || n.tags.some((t) => { const l = t.toLowerCase(); return l === 'flywheel' || sw(l, 'flywheel:') || sw(l, 'binding:') || l === 'source:flywheel' || l === 'origin:flywheel'; });
 }
 
 export function isCosTask(n: StoreRawNode): boolean {
-  const b = n.body, m = isRec(b['metadata']) ? b['metadata'] : null;
-  const s = strOf(b['source'], strOf(b['source_plugin'], strOf(m?.['source']))).trim().toLowerCase();
-  return s === 'cos' || s.startsWith('cos.') || Boolean(strOf(b['loop_run_id'], strOf(b['loop_def_id'], strOf(b['draft_id']))).trim())
-    || n.tags.some((t) => { const l = t.toLowerCase(); return l === 'cos' || l.startsWith('cos.') || l.startsWith('cos:') || l.startsWith('loop:') || l === 'source:cos' || l === 'origin:cos'; });
+  const b = n.body, m = metaOf(b), s = srcOf(b, m);
+  return s === 'cos' || sw(s, 'cos.') || Boolean(tStr(b['loop_run_id'], strOf(b['loop_def_id'], strOf(b['draft_id']))))
+    || n.tags.some((t) => { const l = t.toLowerCase(); return l === 'cos' || sw(l, 'cos.') || sw(l, 'cos:') || sw(l, 'loop:') || l === 'source:cos' || l === 'origin:cos'; });
 }
 
-/** Returns the first non-chat source/origin identifier declared on a task, or `''` for chat-native/unset tasks. */
-export function externalTaskSource(n: StoreRawNode): string {
-  const b = n.body, m = isRec(b['metadata']) ? b['metadata'] : null;
+function externalTaskSource(n: StoreRawNode): string {
+  const b = n.body, m = metaOf(b);
   for (const raw of [b['source'], b['source_plugin'], b['origin'], b['origin_kind'], m?.['source'], m?.['origin']]) {
-    const s = strOf(raw).trim().toLowerCase();
+    const s = lStr(raw);
     if (s && !CHAT_NATIVE_SOURCES.has(s)) return s;
   }
   for (const t of n.tags) {
     const l = t.toLowerCase();
-    if (l.startsWith('source:') || l.startsWith('origin:')) {
+    if (sw(l, 'source:') || sw(l, 'origin:')) {
       const v = l.slice(7).trim();
       if (v && !CHAT_NATIVE_SOURCES.has(v)) return v;
     }
@@ -422,96 +427,62 @@ export function externalTaskSource(n: StoreRawNode): string {
 
 /** True strictly for tasks originated by a human user from Chat (fail-closed against exogenous/plugin/automated sources). */
 export function isUserChatTask(n: StoreRawNode): boolean {
-  const b = n.body, m = isRec(b['metadata']) ? b['metadata'] : null;
-  if (b['synthetic'] === true || b['automated'] === true || b['external'] === true) return false;
-  if (isFlywheelTask(n) || isCosTask(n) || externalTaskSource(n)) return false;
-  if (strOf(b['trigger_id'], strOf(b['source_item_id'], strOf(m?.['source_item_id']))).trim()) return false;
+  const b = n.body, m = metaOf(b);
+  if (isAutoBody(b) || isFlywheelTask(n) || isCosTask(n) || externalTaskSource(n)) return false;
+  if (tStr(b['trigger_id'], strOf(b['source_item_id'], strOf(m?.['source_item_id'])))) return false;
   const tagsLc = n.tags.map((t) => t.toLowerCase());
-  if (tagsLc.some((t) => AUTO_BARE_TAGS.has(t) || t.startsWith('channel:imp::'))) return false;
+  if (tagsLc.some((t) => AUTO_BARE_TAGS.has(t) || sw(t, 'channel:imp::'))) return false;
   const ch = chOf(n).toLowerCase();
-  if (ch.startsWith('imp::') || ch === 'flywheel' || ch === 'cos') return false;
-  const creator = strOf(b['created_by'], strOf(b['requested_by'], strOf(b['requester'], strOf(b['author'], n.owner)))).trim().toLowerCase();
-  if (creator === 'agent:flywheel' || creator === 'agent:cos' || creator === 'system' || creator.startsWith('system:')) return false;
-  const originAuthor = strOf(b['origin_author'], strOf(m?.['origin_author'])).trim().toLowerCase();
-  if (originAuthor && !originAuthor.startsWith('human:')) return false;
-  const originMsg = strOf(b['origin_message_id']).trim();
-  const originThread = strOf(b['origin_thread_id']).trim();
-  const threadId = strOf(b['thread_id']).trim();
-  const src = strOf(b['source'], strOf(m?.['source'], strOf(b['origin']))).trim().toLowerCase();
-  const srcView = strOf(b['source_view'], strOf(m?.['source_view'])).trim().toLowerCase();
+  if (isIntCh(ch)) return false;
+  const creator = lStr(b['created_by'], strOf(b['requested_by'], strOf(b['requester'], strOf(b['author'], n.owner))));
+  if (creator === 'agent:flywheel' || creator === 'agent:cos' || creator === 'system' || sw(creator, 'system:')) return false;
+  const originAuthor = lStr(b['origin_author'], strOf(m?.['origin_author']));
+  if (originAuthor && !sw(originAuthor, 'human:')) return false;
+  const originMsg = tStr(b['origin_message_id']), originThread = tStr(b['origin_thread_id']), threadId = tStr(b['thread_id']);
+  const src = lStr(b['source'], strOf(m?.['source'], strOf(b['origin'])));
+  const srcView = lStr(b['source_view'], strOf(m?.['source_view']));
   if (srcView && srcView !== 'chat' && !originMsg && !originThread && !threadId) return false;
   const isExplicitChat = src === 'chat' || src === 'user_chat' || srcView === 'chat' || tagsLc.includes('origin:chat') || tagsLc.includes('source:chat') || tagsLc.includes('origin:user_chat');
   if (originMsg || src === 'user_chat' || tagsLc.includes('origin:user_chat')) return true;
-  return creator.startsWith('human:') && Boolean(originThread || threadId || isExplicitChat || ch);
+  return sw(creator, 'human:') && Boolean(originThread || threadId || isExplicitChat || ch);
 }
 
-export function isInternalPermissionActor(raw: string): boolean {
-  const s = raw.trim().toLowerCase();
-  if (!s) return false;
-  if (s === 'system' || s.startsWith('system:')) return true;
-  const bare = s.startsWith('agent:') ? s.slice(6) : s;
-  return bare === 'system' || bare.startsWith('system:')
-    || bare === 'flywheel' || bare.startsWith('flywheel-') || bare.startsWith('flywheel:')
-    || bare === 'fw' || bare.startsWith('fw-')
-    || bare === 'lead-flywheel' || bare.startsWith('lead-flywheel-')
-    || bare === 'cos' || bare.startsWith('cos-') || bare.startsWith('cos:')
-    || bare === 'lead-cos' || bare.startsWith('lead-cos-');
+const INT_ACTOR_RE = /^(?:system(?::|$)|(?:flywheel|cos)(?:[-:]|$)|(?:fw|lead-flywheel|lead-cos)(?:-|$))/;
+function isInternalPermissionActor(raw: string): boolean {
+  const s = lStr(raw);
+  return Boolean(s) && INT_ACTOR_RE.test(sw(s, 'agent:') ? s.slice(6) : s);
 }
 
 export function isStandingLeadActor(raw: string): boolean {
-  const s = raw.trim().toLowerCase();
+  const s = lStr(raw);
   if (!s || isInternalPermissionActor(s)) return false;
-  const bare = s.startsWith('agent:') ? s.slice(6) : (s.includes(':') ? '' : s);
-  return bare === 'lead' || bare.startsWith('lead-');
+  const bare = sw(s, 'agent:') ? s.slice(6) : (s.includes(':') ? '' : s);
+  return bare === 'lead' || sw(bare, 'lead-');
 }
 
 /** True for genuine tool-access / agent-permission inbox prompts eligible under `chat_tasks`. */
 export function isChatPermissionInbox(n: StoreRawNode, kind: string, hasTaskId: boolean, allowPlainDecision = false): boolean {
-  const b = n.body;
-  const m = isRec(b['metadata']) ? b['metadata'] : null;
-  const ik = (
-    strOf(b['inbox_kind']).trim()
-    || n.tags.find((t) => t.startsWith('inbox_kind:'))?.slice(11).trim()
-    || strOf(b['kind']).trim()
-    || ''
-  ).toLowerCase();
-  const bk = strOf(b['blocked_kind']).trim().toLowerCase();
-  const isPerm = (kind === 'decision' && ik === 'decision_request' && (bk === 'tool_access_request' || allowPlainDecision))
+  const b = n.body, m = metaOf(b), ik = inboxKindOf(n);
+  const isPerm = (kind === 'decision' && ik === 'decision_request' && (lStr(b['blocked_kind']) === 'tool_access_request' || allowPlainDecision))
     || (kind === 'approval' && (ik === 'tool_access_request' || ik === 'agent_permission'));
-  if (!isPerm) return false;
-  if (b['synthetic'] === true || b['automated'] === true || b['external'] === true) return false;
-  if (isFlywheelTask(n) || isCosTask(n)) return false;
-  for (const rawSrc of [b['source'], b['source_plugin'], m?.['source']]) {
-    const s = strOf(rawSrc).trim().toLowerCase();
-    if (s && s !== 'inbox' && !CHAT_NATIVE_SOURCES.has(s)) return false;
-  }
+  if (!isPerm || isAutoBody(b) || isFlywheelTask(n) || isCosTask(n)) return false;
+  const okSrc = (s: string): boolean => !s || s === 'inbox' || CHAT_NATIVE_SOURCES.has(s);
+  if (![b['source'], b['source_plugin'], m?.['source']].every((r) => okSrc(lStr(r)))) return false;
   for (const rawOrigin of [b['origin'], m?.['origin']]) {
-    const origin = strOf(rawOrigin).trim().toLowerCase();
-    // InboxBroker stamps `origin: "agent:<runtime_id>"` (e.g. `agent:acp`) on live session prompts.
-    if (origin && !CHAT_NATIVE_SOURCES.has(origin) && (!origin.startsWith('agent:') || origin.length <= 6 || isInternalPermissionActor(origin))) {
-      return false;
-    }
+    const o = lStr(rawOrigin);
+    if (o && !CHAT_NATIVE_SOURCES.has(o) && (!sw(o, 'agent:') || o.length <= 6 || isInternalPermissionActor(o))) return false;
   }
   for (const t of n.tags) {
     const l = t.toLowerCase();
-    if (AUTO_BARE_TAGS.has(l) || l.startsWith('channel:imp::')) return false;
-    if (l.startsWith('source:') || l.startsWith('origin:')) {
-      const v = l.slice(7).trim();
-      if (v && v !== 'inbox' && !CHAT_NATIVE_SOURCES.has(v)) return false;
-    }
+    if (AUTO_BARE_TAGS.has(l) || sw(l, 'channel:imp::')) return false;
+    if ((sw(l, 'source:') || sw(l, 'origin:')) && !okSrc(l.slice(7).trim())) return false;
   }
   const ch = chOf(n).toLowerCase();
-  if (ch.startsWith('imp::') || ch === 'flywheel' || ch === 'cos') return false;
-  const agentId = strOf(b['agent_id']).trim() || strOf(m?.['agent_id']).trim();
-  const reqBy = strOf(b['requested_by']).trim();
-  const requester = strOf(b['requester']).trim();
-  const principal = strOf(b['principal']).trim();
-  if ([agentId, strOf(m?.['agent_id']), reqBy, requester, principal, n.owner].some(isInternalPermissionActor)) return false;
-  if (hasTaskId) return true;
-  if (strOf(b['thread_id']).trim() || strOf(b['origin_thread_id']).trim() || strOf(b['origin_message_id']).trim() || ch) {
-    return true;
-  }
-  return isStandingLeadActor(agentId || reqBy || requester || principal || n.owner);
+  if (isIntCh(ch)) return false;
+  const actors = [tStr(b['agent_id']), tStr(m?.['agent_id']), tStr(b['requested_by']), tStr(b['requester']), tStr(b['principal']), n.owner];
+  if (actors.some(isInternalPermissionActor)) return false;
+  if (hasTaskId || tStr(b['thread_id']) || tStr(b['origin_thread_id']) || tStr(b['origin_message_id']) || ch) return true;
+  return isStandingLeadActor(actors.find(Boolean) ?? '');
 }
 
 export function allowBriefInbox(
@@ -525,8 +496,8 @@ export function allowBriefInbox(
   targetRef: string,
 ): boolean {
   const b = n.body, srcLc = src.toLowerCase();
-  const isFw = srcLc === 'flywheel' || Boolean(bindingId) || n.id.startsWith('inbox_decision_fw_') || targetRef.startsWith('lane:');
-  const isCos = srcLc === 'cos' || Boolean(strOf(b['draft_id']) || strOf(b['loop_run_id'])) || targetRef.startsWith('cos:');
+  const isFw = srcLc === 'flywheel' || Boolean(bindingId) || sw(n.id, 'inbox_decision_fw_') || sw(targetRef, 'lane:');
+  const isCos = srcLc === 'cos' || Boolean(strOf(b['draft_id']) || strOf(b['loop_run_id'])) || sw(targetRef, 'cos:');
   const chatSrc = !isFw && !isCos && (!srcLc || srcLc === 'inbox' || CHAT_NATIVE_SOURCES.has(srcLc));
   const gatesChat = chatSrc && (
     taskId
@@ -552,7 +523,7 @@ export function allowBriefTask(sources: ReadonlySet<string>, chatTaskIds: Readon
 
 export function allowBriefBinding(sources: ReadonlySet<string>, src: string, isFlywheel = false): boolean {
   const lc = src.toLowerCase();
-  if (isFlywheel || lc === 'flywheel' || lc.startsWith('flywheel.')) return sources.has('flywheel');
+  if (isFlywheel || lc === 'flywheel' || sw(lc, 'flywheel.')) return sources.has('flywheel');
   return sources.has('flywheel') || sources.has('triage') || (lc !== 'chat_tasks' && sources.has(lc));
 }
 
@@ -577,21 +548,11 @@ export function appendBriefContributors(
   }
 }
 
-/** Revision-fenced canonical dismissal check matching `packages/swarm/src/waiting.rs::is_notice_dismissed`. */
-export function isNoticeDismissed(body: Record<string, unknown>, version: number): boolean {
-  const at = body['dismissed_at_ms'], rev = body['dismissed_rev'];
-  if (typeof at !== 'number' || !Number.isSafeInteger(at) || at <= 0) return false;
-  if (typeof rev !== 'number' || !Number.isSafeInteger(rev) || rev < 1) return false;
-  if (version > rev) return false;
-  const se = body['stage_entered_ms'];
-  return typeof se !== 'number' || !Number.isFinite(se) || se <= at;
-}
-
 /** Extracts the canonical Store node ID from a Brief `item_id` (`<kind>:<entity>:<id>`) or raw ID. */
 export function canonicalIdFromBriefItemId(itemId: string): string {
-  const t = itemId.trim().replace(/^node:/, '');
-  const m = /^(?:decision|approval|review|blocked|triage):(?:inbox|task|binding|message|draft|commitment):(.+)$/.exec(t);
-  return (m ? m[1]! : t).trim();
+  const id = refOf(itemId);
+  const m = /^(?:decision|approval|review|blocked|triage):(?:inbox|task|binding|message|draft|commitment):(.+)$/.exec(id);
+  return (m ? m[1]! : id).trim();
 }
 
 export interface SwarmVerbIo {
@@ -625,8 +586,45 @@ function mkTx(io: SwarmVerbIo) {
     },
   };
   const fail = (vr: { readonly status: number; readonly code: string; readonly message: string }): Response =>
-    last && !last.resp.ok ? jsonResp(last.resp.status, last.data) : jsonResp(vr.status, { ok: false, code: vr.code, error: vr.message });
+    last && !last.resp.ok ? jsonResp(last.resp.status, last.data) : errResp(vr.status, vr.code, vr.message);
   return { tx, fail };
+}
+
+const E_VAL = 'E_VALIDATION', E_FORB = 'E_FORBIDDEN', E_UNSUP = 'E_UNSUPPORTED_ACTION';
+/** Appends `?store_id=` when `storeId` is non-empty and not `'default'`. */
+export const withStoreParam = (path: string, storeId?: string): string => {
+  const s = tStr(storeId);
+  return !s || s === 'default' ? path : `${path}${path.includes('?') ? '&' : '?'}store_id=${encodeURIComponent(s)}`;
+};
+const CANCEL_DEC_LABEL = 'Cancel decision';
+const pendingDec = new WeakMap<object, { readonly decisionId: string; readonly nodeId: string; readonly storeId?: string; readonly at: number }>();
+
+/** Builds the shared `confirmGate` copy for cancelling a Chat decision without picking an option. */
+export const cancelDecisionConfirm = (headline?: string) => ({
+  title: `${CANCEL_DEC_LABEL}?`,
+  description: `Cancels ${headline ? `"${headline}"` : 'the linked decision'} without choosing an option and clears its wait.`,
+  confirmLabel: CANCEL_DEC_LABEL,
+  tone: 'warn' as const,
+  reversibility: 'one-way' as const,
+});
+
+/** Records, reads, or clears a recent `imp:open-decision` target for `doc` and `storeId`. */
+export function pendingDecisionFocus(
+  doc: Document,
+  storeId?: string,
+  op?: string | { readonly decisionId: string; readonly nodeId: string; readonly storeId?: string },
+): { readonly decisionId: string; readonly nodeId: string; readonly storeId?: string } | null {
+  if (op && typeof op === 'object') { pendingDec.set(doc, { ...op, at: Date.now() }); return op; }
+  const p = pendingDec.get(doc);
+  if (!p) return null;
+  if (Date.now() - p.at > 15_000 || (op && p.decisionId === op)) { pendingDec.delete(doc); return null; }
+  return p.storeId && storeId && normSid(p.storeId) !== normSid(storeId) ? null : p;
+}
+
+/** Dispatches a `CustomEvent` on `doc` when supported (safe on minimal DOM shims). */
+export function emitDocEvent(doc: Document | undefined, type: string, detail: unknown): void {
+  const CE = doc?.defaultView?.CustomEvent ?? (typeof CustomEvent === 'function' ? CustomEvent : null);
+  if (doc && CE) doc.dispatchEvent?.(new CE(type, { bubbles: true, detail }));
 }
 
 /** Commits `wait.clear` with the fail-closed linked-decision guard (specs/canonical-view-state.md). */
@@ -640,39 +638,26 @@ export async function commitWaitClear(
   nextWaits: readonly Record<string, unknown>[],
 ): Promise<Response> {
   const extraPre: Record<string, unknown>[] = [];
-  const linkedDecId = strOf(node.body['decision_id']).trim().replace(/^node:/, '');
+  const linkedDecId = refOf(node.body['decision_id']);
   if (linkedDecId && hasRemovedWait) {
     const decRd = await io.readNode(linkedDecId, io.signal);
     if (!decRd.resp.ok) return jsonResp(decRd.resp.status, decRd.data);
     const dn = decRd.node;
     if (dn) {
-      const db = dn.body, dm = isRec(db['metadata']) ? db['metadata'] : null;
-      const dSt = strOf(db['status'], 'pending').trim().toLowerCase();
-      const dDs = strOf(db['decision_status']).trim().toLowerCase();
-      const dMsg = strOf(dm?.['message_id']).trim().replace(/^node:/, '');
-      const hasTermTag = dn.tags.some((t) => t === 'status:responded' || t === 'status:resolved' || t === 'status:cancelled' || t === 'status:archived');
-      const isOpen = !hasTermTag && dSt === 'pending' && db['resolved'] !== true && (dDs === '' || dDs === 'open' || dDs === 'clarifying');
+      const db = dn.body, dDs = lStr(db['decision_status']), dMsg = refOf(metaOf(db)?.['message_id']);
+      const hasTermTag = dn.tags.some((t) => /^status:(?:responded|resolved|cancelled|archived)$/.test(t));
+      const isOpen = !hasTermTag && lStr(db['status'], 'pending') === 'pending' && db['resolved'] !== true && (!dDs || dDs === 'open' || dDs === 'clarifying');
       if (isOpen && (!dMsg || dMsg === node.id)) {
         if (body['cancel_linked_decision'] !== true) {
-          return jsonResp(409, {
-            ok: false,
-            code: 'E_LINKED_DECISION_OPEN',
-            error: `Cannot clear wait while linked decision '${linkedDecId}' is open`,
-            decision_id: linkedDecId,
-          });
+          return errResp(409, 'E_LINKED_DECISION_OPEN', `Cannot clear wait while linked decision '${linkedDecId}' is open`, { decision_id: linkedDecId });
         }
-        if (!io.principal.startsWith('human:')) {
-          return jsonResp(403, { ok: false, code: 'E_FORBIDDEN', error: 'Only a human principal may cancel a linked decision' });
-        }
-        const cancelReason = strOf(body['reason']).trim();
-        if (!cancelReason) {
-          return jsonResp(400, { ok: false, code: 'E_VALIDATION', error: 'reason is required when cancel_linked_decision is true' });
-        }
-        const dcMod = await import('@imp/components/decision_card.js');
-        const built = dcMod.buildCanonicalDecisionRespondCommit(
+        if (!sw(io.principal, 'human:')) return errResp(403, E_FORB, 'Only a human principal may cancel a linked decision');
+        const cancelReason = tStr(body['reason']);
+        if (!cancelReason) return errResp(400, E_VAL, 'reason is required when cancel_linked_decision is true');
+        const built = buildCanonicalDecisionRespondCommit(
           dn, { action: 'cancel', reason: cancelReason, expected_version: dn.version }, io.principal, io.tsMs,
         );
-        if (!built.ok) return jsonResp(built.status, { ok: false, code: built.code, error: built.error });
+        if (!built.ok) return errResp(built.status, built.code, built.error);
         if (built.changed) {
           extraPre.push(...(built.preconditions as unknown as Record<string, unknown>[]));
           ops.push(...(built.ops as unknown as Record<string, unknown>[]));
@@ -704,95 +689,74 @@ export async function commitBriefCanonicalAction(
   body: Record<string, unknown>,
 ): Promise<Response> {
   const targetRef = canonicalIdFromBriefItemId(strOf(body['target_ref'], itemId));
-  if (!targetRef) return jsonResp(400, { ok: false, code: 'E_INVALID_TARGET', error: 'Missing canonical target_ref/item_id' });
+  if (!targetRef) return errResp(400, 'E_INVALID_TARGET', 'Missing canonical target_ref/item_id');
   const rd = await io.readNode(targetRef, io.signal);
   if (!rd.resp.ok) return jsonResp(rd.resp.status, rd.data);
   const n = rd.node;
-  if (!n) return jsonResp(404, { ok: false, code: 'E_NOT_FOUND', error: `Node '${targetRef}' not found` });
-  const expRev = typeof body['expected_rev'] === 'number'
-    ? body['expected_rev']
-    : (typeof body['expected_version'] === 'number' ? body['expected_version'] : n.version);
+  if (!n) return errResp(404, 'E_NOT_FOUND', `Node '${targetRef}' not found`);
+  const expRev = expRevOf(body, n.version);
   const untilMs = numOf(body['until_ms'], io.tsMs + 86_400_000);
-  const reason = strOf(body['reason']).trim() || 'dismissed from brief';
+  const reason = tStr(body['reason']) || 'dismissed from brief';
   const isInbox = n.tags.includes('inbox') || n.tags.includes('decision:v1') || /^(?:decision|approval):inbox:/.test(itemId);
-  const isBinding = n.tags.includes('flywheel_binding') || n.tags.some((t) => t.startsWith('triage:')) || itemId.startsWith('triage:binding:');
-  const isDraft = n.tags.includes('cos.draft') || targetRef.startsWith('cos:draft:');
-  const isCommit = n.tags.includes('cos.commitment') || targetRef.startsWith('cos:commitment:');
+  const isBinding = n.tags.includes('flywheel_binding') || n.tags.some((t) => sw(t, 'triage:')) || sw(itemId, 'triage:binding:');
+  const isDraft = n.tags.includes('cos.draft') || sw(targetRef, 'cos:draft:');
+  const isCommit = n.tags.includes('cos.commitment') || sw(targetRef, 'cos:commitment:');
   const { tx, fail } = mkTx(io);
   const base = { storeId: io.storeId || 'default', target_ref: n.id, expected_rev: expRev, actor: io.principal, clientOpId: io.clientOpId, nowMs: io.tsMs };
+  const run = (extra: Record<string, unknown>) => dispatchProtocolVerb(tx, { ...base, door: 'two_way', ...extra } as never, io.signal);
+  const isSnz = action === 'snooze' || action === 'unsnooze';
+  const snzVal = action === 'snooze' ? untilMs : null;
+  const snz = () => run({ verb: 'decision.snooze', params: { snoozed_until_ms: snzVal } });
   let vr;
   if (isInbox) {
-    if (action === 'undismiss') return jsonResp(400, { ok: false, code: 'E_UNSUPPORTED_ACTION', error: 'Cancelled decisions cannot be undismissed' });
+    if (action === 'undismiss') return errResp(400, E_UNSUP, 'Cancelled decisions cannot be undismissed');
     if (action === 'dismiss') {
-      const dcMod = await import('@imp/components/decision_card.js');
       const linkedMessage = await readLinkedDecisionMessage(io, n);
-      vr = await dispatchProtocolVerb(tx, {
-        ...base, verb: 'decision.cancel', door: 'two_way', node: n, params: { reason },
+      vr = await run({
+        verb: 'decision.cancel', node: n, params: { reason },
         ...(linkedMessage ? {
-          buildCommit: () => {
-            const r = dcMod.buildCanonicalDecisionRespondCommit(
-              n, { action: 'cancel', reason, expected_version: expRev }, io.principal, io.tsMs, { linkedMessage },
-            );
-            return r.ok
-              ? { ok: true as const, changed: r.changed, ops: r.ops as unknown as readonly CommitOp[], preconditions: r.preconditions as unknown as readonly Precondition[] }
-              : { ok: false as const, status: r.status, code: r.code, error: r.error };
-          },
+          buildCommit: () => buildCanonicalDecisionRespondCommit(
+            n, { action: 'cancel', reason, expected_version: expRev }, io.principal, io.tsMs, { linkedMessage },
+          ) as never,
         } : {}),
-      }, io.signal);
-    } else {
-      vr = await dispatchProtocolVerb(tx, { ...base, verb: 'decision.snooze', door: 'two_way', params: { snoozed_until_ms: action === 'snooze' ? untilMs : null } }, io.signal);
-    }
+      });
+    } else vr = await snz();
   } else if (isBinding) {
     const fwAct = action === 'snooze' ? 'defer' : action === 'dismiss' ? 'reject' : 'reopen';
     const isExt = Boolean(n.body['external']) || (strOf(n.body['executor']) !== '' && strOf(n.body['executor']) !== 'impromptu');
     const door = fwAct === 'reject' && isExt ? 'one_way' : 'two_way';
     const params: JsonObject = {
-      binding_id: n.id,
-      action: fwAct,
-      expected_version: expRev,
+      binding_id: n.id, action: fwAct, expected_version: expRev,
       ...(fwAct === 'defer' ? { until_ms: untilMs, snoozed_until_ms: untilMs } : {}),
       ...(fwAct === 'reject' ? { reason } : {}),
     };
-    vr = await dispatchProtocolVerb(tx, {
-      ...base, verb: 'flywheel.triage', door, assignee: 'agent:flywheel', params,
+    vr = await run({
+      verb: 'flywheel.triage', door, assignee: 'agent:flywheel', params,
       ...(door === 'one_way' && body['confirmed'] === true ? { confirmed: true, approval: { approvedBy: io.principal, approvedAtMs: io.tsMs } } : {}),
-    }, io.signal);
+    });
   } else if (isDraft) {
     if (action === 'dismiss') {
-      vr = await dispatchProtocolVerb(tx, {
-        ...base, verb: 'cos.control', door: 'two_way', assignee: 'agent:cos',
+      vr = await run({
+        verb: 'cos.control', assignee: 'agent:cos',
         params: { action: 'reject_draft', draft_id: n.id, caller_principal: io.principal, provenance: 'directive', expected_version: expRev, reason },
-      }, io.signal);
-    } else if (action === 'snooze' || action === 'unsnooze') {
-      vr = await dispatchProtocolVerb(tx, {
-        ...base, verb: 'decision.snooze', door: 'two_way',
-        params: { snoozed_until_ms: action === 'snooze' ? untilMs : null },
-      }, io.signal);
-    } else {
-      return jsonResp(400, { ok: false, code: 'E_UNSUPPORTED_ACTION', error: 'Rejected drafts cannot be undismissed' });
-    }
+      });
+    } else if (isSnz) vr = await snz();
+    else return errResp(400, E_UNSUP, 'Rejected drafts cannot be undismissed');
   } else if (isCommit) {
-    vr = await dispatchProtocolVerb(tx, {
-      ...base, verb: 'cos.commitment.update', door: 'two_way', assignee: 'agent:cos',
+    vr = await run({
+      verb: 'cos.commitment.update', assignee: 'agent:cos',
       params: {
-        commitment_id: n.id,
-        caller_principal: io.principal,
-        provenance: 'directive',
-        expected_version: expRev,
-        ...(action === 'snooze' || action === 'unsnooze'
-          ? { snoozed_until_ms: action === 'snooze' ? untilMs : null }
-          : { resolved_at_ms: action === 'dismiss' ? io.tsMs : null }),
+        commitment_id: n.id, caller_principal: io.principal, provenance: 'directive', expected_version: expRev,
+        ...(isSnz ? { snoozed_until_ms: snzVal } : { resolved_at_ms: action === 'dismiss' ? io.tsMs : null }),
       },
-    }, io.signal);
+    });
   } else {
-    const params: JsonObject = action === 'snooze'
-      ? { snoozed_until_ms: untilMs }
-      : action === 'unsnooze'
-        ? { snoozed_until_ms: null }
-        : action === 'dismiss'
-          ? { dismissed_at_ms: io.tsMs, dismissed_rev: expRev + 1 }
-          : { dismissed_at_ms: null, dismissed_rev: null };
-    vr = await dispatchProtocolVerb(tx, { ...base, verb: 'task.snooze', door: 'two_way', params }, io.signal);
+    const params: JsonObject = isSnz
+      ? { snoozed_until_ms: snzVal }
+      : action === 'dismiss'
+        ? { dismissed_at_ms: io.tsMs, dismissed_rev: expRev + 1 }
+        : { dismissed_at_ms: null, dismissed_rev: null };
+    vr = await run({ verb: 'task.snooze', params });
   }
   if (!vr.ok) return fail(vr);
   return jsonResp(200, { ok: true, head_seq: vr.commit.ok ? vr.commit.headSeq : 0, ...(vr.commandId ? { command_id: vr.commandId } : {}) });
@@ -807,16 +771,14 @@ export async function commitTaskPatchTransition(
   const rd = await io.readNode(tid, io.signal);
   if (!rd.resp.ok) return jsonResp(rd.resp.status, rd.data);
   if (!rd.node) return jsonResp(404, { error: `Task '${tid}' not found` });
-  const expRev = typeof body['expected_rev'] === 'number'
-    ? body['expected_rev']
-    : (typeof body['expected_version'] === 'number' ? body['expected_version'] : rd.node.version);
+  const expRev = expRevOf(body, rd.node.version);
   const cleanBody = { ...body };
   delete cleanBody['expected_rev'];
   delete cleanBody['expected_version'];
   delete cleanBody['client_op_id'];
-  const nextStatus = typeof cleanBody['status'] === 'string' ? cleanBody['status'].trim().toLowerCase() : '';
+  const nextStatus = lStr(cleanBody['status']);
   const nextTags = nextStatus
-    ? [...rd.node.tags.filter((t) => !t.startsWith('status:')), `status:${nextStatus}`]
+    ? [...rd.node.tags.filter((t) => !sw(t, 'status:')), `status:${nextStatus}`]
     : rd.node.tags;
   const nextBody = { ...rd.node.body, ...cleanBody, ...(nextStatus ? { status: nextStatus } : {}), updated_at_ms: io.tsMs };
   const { tx, fail } = mkTx(io);
@@ -836,10 +798,8 @@ export async function commitTaskPatchTransition(
 
 async function readLinkedDecisionMessage(io: SwarmVerbIo, n: StoreRawNode | null): Promise<StoreRawNode | null> {
   if (!n) return null;
-  const meta = isRec(n.body['metadata']) ? n.body['metadata'] : null;
-  const mid = strOf(meta?.['message_id']).trim().replace(/^node:/, '')
-    || n.outEdges.find((e) => e.kind === 'inbox_for' && e.dst.trim().replace(/^node:/, '').startsWith('msg-'))?.dst.trim().replace(/^node:/, '')
-    || '';
+  const mid = refOf(metaOf(n.body)?.['message_id'])
+    || refOf(n.outEdges.find((e) => e.kind === 'inbox_for' && sw(refOf(e.dst), 'msg-'))?.dst);
   if (!mid || mid === n.id) return null;
   const mrd = await io.readNode(mid, io.signal);
   return mrd.resp.ok ? mrd.node : null;
@@ -851,22 +811,21 @@ export async function commitInboxDecisionRespond(
   path: string,
   body: Record<string, unknown>,
 ): Promise<Response> {
-  const dcMod = await import('@imp/components/decision_card.js');
-  const inboxId = dcMod.parseCanonicalDecisionRespondPath(path);
-  if (!inboxId) return jsonResp(400, { ok: false, code: 'E_VALIDATION', error: 'Invalid decision inbox path' });
+  const inboxId = parseCanonicalDecisionRespondPath(path);
+  if (!inboxId) return errResp(400, E_VAL, 'Invalid decision inbox path');
   const rd = await io.readNode(inboxId, io.signal);
   if (!rd.resp.ok) return jsonResp(rd.resp.status, rd.data);
-  if (rd.node && strOf(body['decision']).trim()) {
-    const ik = (strOf(rd.node.body['inbox_kind']) || rd.node.tags.find((t) => t.startsWith('inbox_kind:'))?.slice(11) || strOf(rd.node.body['kind'])).trim().toLowerCase();
+  if (rd.node && tStr(body['decision'])) {
+    const ik = inboxKindOf(rd.node);
     if (ik === 'tool_access_request' || ik === 'agent_permission') {
       return (await import('./swarm_aux.js')).commitToolAccessRespond(io, rd.node, body);
     }
   }
-  const action = strOf(body['action'], 'decide').trim().toLowerCase();
-  const opId = strOf(body['client_op_id']).trim() || io.clientOpId;
-  const effBody = action === 'decide' && opId && !strOf(body['client_op_id']).trim()
-    ? { ...body, client_op_id: opId }
-    : body;
+  const action = lStr(body['action'], 'decide');
+  const isHuman = sw(io.principal.trim(), 'human:');
+  if (action === 'cancel' && !isHuman) return errResp(403, E_FORB, 'Only a human principal may cancel a decision');
+  const rawOp = tStr(body['client_op_id']), opId = rawOp || io.clientOpId;
+  const effBody = action === 'decide' && opId && !rawOp ? { ...body, client_op_id: opId } : body;
   const linkedMessage = action === 'start_discussion' ? null : await readLinkedDecisionMessage(io, rd.node);
   const baseOpts = { allowLegacy: true, ...(linkedMessage ? { linkedMessage } : {}) };
   const withExistingChannel = async (
@@ -874,21 +833,24 @@ export async function commitInboxDecisionRespond(
     tid: string | undefined,
     deduped = false,
   ): Promise<Response> => {
-    let ch = strOf(resBody['channel']).trim();
+    let ch = tStr(resBody['channel']);
     if (tid) {
       const trd = await io.readNode(tid, io.signal);
-      const saved = trd.resp.ok && trd.node ? strOf(trd.node.body['channel']).trim() : '';
-      if (saved) ch = saved;
+      ch = (trd.resp.ok && trd.node && tStr(trd.node.body['channel'])) || ch;
     }
     return jsonResp(200, { ...resBody, ...(ch ? { channel: ch } : {}), ...(deduped ? { deduped: true } : {}) });
   };
-  let built = dcMod.buildCanonicalDecisionRespondCommit(rd.node, effBody, io.principal, io.tsMs, baseOpts);
+  let built = buildCanonicalDecisionRespondCommit(rd.node, effBody, io.principal, io.tsMs, baseOpts);
   if (!built.ok && built.code === 'E_POLICY_NODE_REQUIRED') {
-    const prd = await io.readNode(dcMod.PROTECTED_ROOT_APPROVALS_NODE_ID, io.signal);
+    if (!isHuman) return errResp(403, E_FORB, 'policy_grant requires an explicit human:* actor');
+    const prd = await io.readNode(PROTECTED_ROOT_APPROVALS_NODE_ID, io.signal);
     if (!prd.resp.ok) return jsonResp(prd.resp.status, prd.data);
-    built = dcMod.buildCanonicalDecisionRespondCommit(rd.node, effBody, io.principal, io.tsMs, { ...baseOpts, policyNode: prd.node });
+    built = buildCanonicalDecisionRespondCommit(rd.node, effBody, io.principal, io.tsMs, { ...baseOpts, policyNode: prd.node });
   }
-  if (!built.ok) return jsonResp(built.status, { ok: false, code: built.code, error: built.error });
+  if (!built.ok) {
+    const st = built.code === 'E_INVALID_STATE' && rd.node ? lStr(rd.node.body['status']) : '';
+    return errResp(built.status, built.code, built.error, st ? { status: st } : undefined);
+  }
   if (!built.changed) {
     return action === 'start_discussion'
       ? withExistingChannel(built.responseBody, built.discussionThreadId)
@@ -903,7 +865,7 @@ export async function commitInboxDecisionRespond(
     if (resp.status === 409 && (action === 'start_discussion' || (action === 'decide' && Boolean(opId)))) {
       const fresh = await io.readNode(inboxId, io.signal);
       if (fresh.resp.ok && fresh.node) {
-        const retry = dcMod.buildCanonicalDecisionRespondCommit(fresh.node, effBody, io.principal, io.tsMs, baseOpts);
+        const retry = buildCanonicalDecisionRespondCommit(fresh.node, effBody, io.principal, io.tsMs, baseOpts);
         if (retry.ok && !retry.changed) {
           return withExistingChannel(retry.responseBody, retry.discussionThreadId, true);
         }
@@ -915,17 +877,15 @@ export async function commitInboxDecisionRespond(
   return jsonResp(200, { ...built.responseBody, seq: headSeq, head_seq: headSeq, deduped: data['deduped'] === true });
 }
 
+const Q_META = ['Queued', 'neutral', 5] as const, R_META = ['In progress', 'accent', 0] as const;
 const ACTIVE_STATUS_META: Readonly<Record<string, readonly [string, BriefActiveTone, number]>> = {
-  in_progress: ['In progress', 'accent', 0],
-  running: ['In progress', 'accent', 0],
+  in_progress: R_META, running: R_META,
   in_review: ['In review', 'warn', 1],
   approved: ['Approved', 'ok', 2],
   submitted: ['Submitted', 'ok', 3],
   blocked: ['Blocked', 'danger', 4],
   needs_decision: ['Pending', 'warn', 4],
-  todo: ['Queued', 'neutral', 5],
-  queued: ['Queued', 'neutral', 5],
-  ready: ['Queued', 'neutral', 5],
+  todo: Q_META, queued: Q_META, ready: Q_META,
 };
 const activeRank = (st: string): number => ACTIVE_STATUS_META[st]?.[2] ?? 6;
 
@@ -933,15 +893,16 @@ const activeRank = (st: string): number => ACTIVE_STATUS_META[st]?.[2] ?? 6;
 export function projectBriefActiveTask(tn: StoreRawNode, status: string, ch: string): BriefActiveItem {
   const b = tn.body;
   const [status_label, tone] = ACTIVE_STATUS_META[status] ?? [humanizeId(status || 'open'), 'neutral'];
-  const tid = strOf(b['origin_thread_id'], strOf(b['thread_id'])).trim();
+  const tid = tStr(b['origin_thread_id'], strOf(b['thread_id']));
+  const enc = encodeURIComponent;
   const route = tid
-    ? `/?view=chat&thread=${encodeURIComponent(tid)}${ch ? `&channel=${encodeURIComponent(ch)}` : ''}`
-    : `/?view=tasks&task=${encodeURIComponent(tn.id)}`;
-  const note = strOf(b['active_form']).trim();
+    ? `/?view=chat&thread=${enc(tid)}${ch ? `&channel=${enc(ch)}` : ''}`
+    : `/?view=tasks&task=${enc(tn.id)}`;
+  const note = tStr(b['active_form']);
   const src = externalTaskSource(tn) || 'chat_tasks';
   return {
     id: tn.id,
-    title: strOf(b['title'], tn.id).trim() || tn.id,
+    title: tStr(b['title'], tn.id) || tn.id,
     status,
     status_label,
     tone,
@@ -961,7 +922,7 @@ export function sortBriefActive(items: BriefActiveItem[]): BriefActiveItem[] {
     .slice(0, 50);
 }
 
-export const activeItemTags = (a: BriefActiveItem): string[] =>
+const activeItemTags = (a: BriefActiveItem): string[] =>
   ['active', a.status, `p${a.priority}`, a.source, ...(a.channel ? [a.channel] : [])];
 
 export function filterBriefActive(
@@ -981,14 +942,14 @@ export function filterBriefActive(
 
 const normSid = (raw?: string): string => {
   const s = raw?.trim() || 'default';
-  return PROTO_KEYS.has(s) ? 'default' : s.slice(0, 128);
+  return isProtoKey(s) ? 'default' : s.slice(0, 128);
 };
 
 function parseSourcesPref(raw: unknown): Record<string, string[]> {
   if (!isRec(raw) || raw['v'] !== 1 || !isRec(raw['s'])) return {};
   const out: Record<string, string[]> = {};
   for (const [k, v] of Object.entries(raw['s']).slice(0, 32)) {
-    if (!k || PROTO_KEYS.has(k) || !Array.isArray(v)) continue;
+    if (!k || isProtoKey(k) || !isArr(v)) continue;
     out[k] = normSrcList(v);
   }
   return out;
@@ -1081,19 +1042,23 @@ imp-popover.sb-src-pop{inline-size:20rem;max-inline-size:calc(100% - var(--imp-s
 
 const srcStyledDocs = new WeakSet<Document>();
 let srcElsLoaded = false;
+/** Attaches a stylesheet string once per Document via `adoptedStyleSheets`. */
+export function adoptCssOnce(doc: Document, seen: WeakSet<Document>, css: string): void {
+  if (seen.has(doc)) return;
+  const C = doc.defaultView?.CSSStyleSheet ?? (typeof CSSStyleSheet === 'function' ? CSSStyleSheet : null);
+  if (!C || !isArr(doc.adoptedStyleSheets)) return;
+  try {
+    const s = new C(); s.replaceSync(css);
+    doc.adoptedStyleSheets = [...doc.adoptedStyleSheets, s]; seen.add(doc);
+  } catch { /* shim */ }
+}
 function ensureSourcesUi(doc: Document): void {
   if (!srcElsLoaded && typeof HTMLElement !== 'undefined' && typeof customElements !== 'undefined') {
     srcElsLoaded = true;
     void import('@imp/components/popover.js').catch(() => { srcElsLoaded = false; });
     void import('@imp/components/switch.js').catch(() => { srcElsLoaded = false; });
   }
-  if (srcStyledDocs.has(doc)) return;
-  const C = doc.defaultView?.CSSStyleSheet ?? (typeof CSSStyleSheet === 'function' ? CSSStyleSheet : null);
-  if (!C || !Array.isArray(doc.adoptedStyleSheets)) return;
-  try {
-    const s = new C(); s.replaceSync(BRIEF_SRC_CSS);
-    doc.adoptedStyleSheets = [...doc.adoptedStyleSheets, s]; srcStyledDocs.add(doc);
-  } catch { /* shim */ }
+  adoptCssOnce(doc, srcStyledDocs, BRIEF_SRC_CSS);
 }
 
 const el = <T extends HTMLElement = HTMLDivElement>(doc: Document, tag: string, cls = '', part = ''): T => {
@@ -1101,6 +1066,9 @@ const el = <T extends HTMLElement = HTMLDivElement>(doc: Document, tag: string, 
   if (cls) n.className = cls;
   if (part) n.dataset['part'] = part;
   return n;
+};
+const syncOrder = (parent: HTMLElement, ordered: readonly HTMLElement[]): void => {
+  for (let i = 0; i < ordered.length; i++) if (parent.children[i] !== ordered[i]) parent.insertBefore(ordered[i]!, parent.children[i] ?? null);
 };
 const setTxt = (n: Node, s: string): void => { if (n.textContent !== s) n.textContent = s; };
 
@@ -1196,7 +1164,7 @@ export function mountBriefSourcesBar(
       ordered.push(r.row);
     }
     for (const [id, r] of rows) if (!keep.has(id)) { r.row.remove(); rows.delete(id); }
-    for (let i = 0; i < ordered.length; i++) if (list.children[i] !== ordered[i]) list.insertBefore(ordered[i]!, list.children[i] ?? null);
+    syncOrder(list, ordered);
     foot.hidden = items.length > 1;
   };
 
@@ -1215,8 +1183,6 @@ export function mountBriefSourcesBar(
   };
 }
 
-const isFin = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
-
 export const BRIEF_SEARCH_TAGS: readonly PageSearchTag[] = Object.freeze(([
   ['waiting', 'Items that need you', 'message-circle'],
   ['active', 'Active work in progress', 'arrow-right'],
@@ -1232,7 +1198,7 @@ export function parseBriefResponse(r: unknown): BriefSnapshot | null {
   if (
     !isRec(r) || r['ok'] !== true || r['schema_version'] !== 1
     || !isFin(r['decide_count']) || !isFin(r['now_ms']) || !isFin(r['head_seq'])
-    || !isRec(r['plugins']) || !Array.isArray(r['decide'])
+    || !isRec(r['plugins']) || !isArr(r['decide'])
   ) return null;
   return r as unknown as BriefSnapshot;
 }
@@ -1243,13 +1209,14 @@ export function pickNextDecideId(ids: readonly string[], id: string): string {
 }
 
 export const isBriefDelta = (ev: WaitingStoreDeltaEvent): boolean => ev.kind === 'resync' || !!ev.ops?.some((op) => {
+  const skip = (id: string) => sw(id, 'blob:') || sw(id, 'lock-');
   if (op.kind === 'put_node') {
     const id = op.node.id;
-    if (id.startsWith('blob:') || id.startsWith('lock-')) return false;
-    if (id.startsWith('agent:')) return op.node.tags.some((t) => t.startsWith('waiting:') || t.startsWith('attention:'));
-    return !id.startsWith('state:') || /flywheel|merge_train|promote_train|task_dispatch/.test(id);
+    if (skip(id)) return false;
+    if (sw(id, 'agent:')) return op.node.tags.some((t) => sw(t, 'waiting:') || sw(t, 'attention:'));
+    return !sw(id, 'state:') || /flywheel|merge_train|promote_train|task_dispatch/.test(id);
   }
-  if (op.kind === 'set_tags' || op.kind === 'delete_node') return !op.id.startsWith('blob:') && !op.id.startsWith('lock-');
+  if (op.kind === 'set_tags' || op.kind === 'delete_node') return !skip(op.id);
   return op.kind === 'emit_event' && /^(?:wait|flywheel|task|review|plugin|decision)\./.test(op.eventKind);
 });
 
@@ -1267,9 +1234,7 @@ export function resolveBriefMountRefresh(
   if (isFin(snap.next_expiry_ms) && snap.next_expiry_ms <= nowMs) return 'invalidate';
   const cExt = cache as (SwarmOfflineCacheLike & { readonly isUrlFresh?: (u: string) => boolean }) | null;
   if (cacheMatchesStore(cache, storeId) && typeof cExt?.isUrlFresh === 'function') {
-    const s = storeId.trim();
-    const base = !s || s === 'default' ? '/api/brief' : `/api/brief?store_id=${encodeURIComponent(s)}`;
-    try { if (cExt.isUrlFresh(withBriefSources(base, sources))) return 'skip'; } catch {}
+    try { if (cExt.isUrlFresh(withBriefSources(withStoreParam('/api/brief', storeId), sources))) return 'skip'; } catch {}
   }
   return 'refresh';
 }
@@ -1348,5 +1313,5 @@ export function syncBriefActiveList(
     ordered.push(r.btn);
   }
   for (const [id, r] of map) if (!keep.has(id)) { r.btn.remove(); map.delete(id); }
-  for (let i = 0; i < ordered.length; i++) if (parent.children[i] !== ordered[i]) parent.insertBefore(ordered[i]!, parent.children[i] ?? null);
+  syncOrder(parent, ordered);
 }

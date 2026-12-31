@@ -1,31 +1,40 @@
 // Lazy inline Chat Thread permission card, 90s turn-stall banner, and floating-omnibox
 // bottom scroll clearance. Excluded from index.js static closure (+0 B entry JS, +0 B cold CSS).
 
-import { type CommandSpec, mintClientOpId } from '@imp/core/dispatch.js';
+import { mintClientOpId } from '@imp/core/dispatch.js';
 import { escapeApprovalText } from '@imp/core/format.js';
 import { type ImpClient, getDefaultImpClient } from '@imp/core/host/client.js';
 import type { QueryResult } from '@imp/core/mount.js';
 import { type ReadonlySignal, effect, signal } from '@imp/core/reactive.js';
 import type { NodeRecord } from '@imp/core/state.js';
 import type { WidgetContext } from '@imp/core/widgets.js';
-import { type BadgeTone, type ImpBadge, defineBadge } from '@imp/components/badge.js';
-import { type ButtonVariant, type ImpButton, defineButton } from '@imp/components/button.js';
+import type { BadgeTone, ImpBadge } from '@imp/components/badge.js';
+import '@imp/components/button.js';
+import type { ButtonVariant, ImpButton } from '@imp/components/button.js';
+import { type ConfirmGateOptions, type ConfirmGateTone, confirmGate } from '@imp/components/confirm_gate.js';
 import {
   type CanonicalDecisionData,
   type ImpDecisionCard,
   buildCanonicalDecisionAction,
-  defineDecisionCard,
   isCosDraftLinkedDecision,
   projectCanonicalDecisionNode,
   projectLegacyDecisionNode,
 } from '@imp/components/decision_card.js';
-import { type ImpIcon, defineIcon } from '@imp/components/icon.js';
+import type { ImpIcon } from '@imp/components/icon.js';
+import type { ToastAction } from '@imp/components/toast.js';
 import type { ActivityPreviewStore, OptimisticWake } from './activity_preview.js';
 import {
+  adoptCssOnce,
+  cancelDecisionConfirm,
+  chOf,
+  emitDocEvent,
+  inboxKindOf,
   isChatPermissionInbox,
   isCosTask,
   isFlywheelTask,
   isStandingLeadActor,
+  pendingDecisionFocus,
+  withStoreParam as withStore,
 } from './brief_sources.js';
 import { type AnyUiState, type SwarmSharedBus, enqueueSwarmMessage, queryNodes } from './bus.js';
 import { swarmFetch } from './channel_mute.js';
@@ -33,30 +42,20 @@ import type { GraphMessage } from './graph.js';
 import { isAbortError } from './history_cache.js';
 import type { ActiveTurnRef, ThreadActivity, ThreadWaiting } from './message_status.js';
 import { isSwarmOutboxState } from './outbox.js';
+import { cleanStr as str, isRec, makeIcon as mkIc, parseDetailTs, readTagValue as tagVal, setText, stripNodeRef as stripNode } from './task_blocker.js';
 import type { StoreRawNode } from './swarm_aux.js';
 
-export const DEFAULT_TURN_STALL_MS = 90_000 as const;
-export const TURN_STALL_EVENT = 'imp-turn-stall' as const;
-export const THREAD_TOOL_ACCESS_SYNC_EVENT = 'imp-tool-access-sync' as const;
-export const THREAD_INBOX_QUERY_LIMIT = 100 as const;
+const DEFAULT_TURN_STALL_MS = 90_000;
+const TURN_STALL_EVENT = 'imp-turn-stall';
+const THREAD_TOOL_ACCESS_SYNC_EVENT = 'imp-tool-access-sync';
+const THREAD_INBOX_QUERY_LIMIT = 100;
 
-const URGENT_COUNTDOWN_SECS = 15;
-const TRACE_SKEW_MS = 2_000;
-const MAX_TIMER_DELAY_MS = 60_000;
-const MAX_PLAIN_DECISION_OPTIONS = 4;
-const MAX_RESOLVED_CACHE = 128;
-const EPOCH_SEC_CUTOFF = 1e11;
-const JSON_HEADERS = Object.freeze({
-  accept: 'application/json',
-  'content-type': 'application/json',
-});
-const TERMINAL_STATUSES = new Set([
-  'responded', 'approved', 'denied', 'resolved', 'cancelled', 'canceled', 'expired', 'dropped', 'consumed',
-]);
-const CMD_PREVIEW_KEYS = [
-  'command', 'cmd', 'CommandLine', 'command_line', 'commandLine', 'script', 'shell_command',
-] as const;
-const TARGET_PREVIEW_KEYS = ['path', 'file_path', 'url', 'target', 'query'] as const;
+const OPEN_DECISION_EVENT = 'imp:open-decision';
+const JSON_CT = 'application/json';
+const JSON_HEADERS = Object.freeze({ accept: JSON_CT, 'content-type': JSON_CT });
+const TERMINAL_STATUSES = new Set('responded approved denied resolved cancelled canceled expired dropped consumed'.split(' '));
+const CMD_PREVIEW_KEYS = 'command cmd CommandLine command_line commandLine script shell_command'.split(' ');
+const TARGET_PREVIEW_KEYS = 'path file_path url target query'.split(' ');
 
 /**
  * Logical-CSS floating-omnibox clearance (matching quota.css desktop floor) plus
@@ -70,64 +69,31 @@ export const THREAD_PROMPTS_CSS = `@layer widgets{
 >.swarm-thread-activity{padding-block-end:calc(var(--_th-agap) + var(--_th-rb));&:has(~ .swarm-thread-prompts:not([hidden])){padding-block-end:var(--imp-space-2)}}
 >.swarm-thread-prompts{position:relative;flex:none;display:flex;flex-direction:column;gap:var(--imp-space-2);inline-size:100%;min-inline-size:0;max-block-size:60%;box-sizing:border-box;padding:var(--imp-space-2) var(--imp-space-3) calc(var(--_th-gap) + var(--_th-rb));scroll-padding-block-end:calc(var(--_th-sgap) + var(--_th-rb));border-block-start:var(--imp-border-width) solid var(--imp-border-subtle);background:var(--imp-surface-1);overflow:clip auto;overscroll-behavior-y:contain;font-variant-numeric:tabular-nums lining-nums;&[hidden],& [hidden]{display:none}}}
 @media (width > 768px){.swarm-thread[data-in-shell='true']:not([data-omnibox-docked] *){--_th-rb:max(var(--imp-reserve-bottom,0px),var(--imp-space-16));--_th-gap:var(--imp-space-8);--_th-sgap:var(--imp-space-6);--_th-agap:var(--imp-space-8)}}
-.swarm-thread-prompts-sr{position:absolute;inline-size:1px;block-size:1px;overflow:hidden;white-space:nowrap;clip-path:inset(50%)}
+.stp-sr{position:absolute;inline-size:1px;block-size:1px;overflow:hidden;white-space:nowrap;clip-path:inset(50%)}
 .swarm-thread-perm,.swarm-thread-stall{--_c:var(--imp-warn);flex:none;display:flex;flex-direction:column;gap:var(--imp-space-2);padding:var(--imp-space-3);border:var(--imp-border-width) solid color-mix(in oklab,var(--_c) 48%,var(--imp-border));border-inline-start:3px solid var(--_c);border-radius:var(--imp-radius-md);background:var(--imp-surface-2);color:var(--imp-fg);box-sizing:border-box;min-inline-size:0}
-.swarm-thread-perm[data-kind='decision']{--_c:var(--imp-accent);.swarm-thread-perm-cmd{font-family:var(--imp-font-sans);line-height:var(--imp-lh-control)}}
+.swarm-thread-perm{&:focus-visible{outline:2px solid var(--imp-focus-ring);outline-offset:-2px}&[data-kind='decision']{--_c:var(--imp-accent);.stp-cmd{font-family:var(--imp-font-sans);line-height:var(--imp-lh-control)}}}
 .swarm-thread-stall{padding-block:var(--imp-space-2);&[data-state='cancelled']{--_c:var(--imp-fg-muted);border-color:var(--imp-border);border-inline-start-color:var(--_c)}}
-.swarm-thread-perm-head,.swarm-thread-perm-actions{display:flex;align-items:center;gap:var(--imp-space-2);min-inline-size:0}
-.swarm-thread-perm-actions{flex-wrap:wrap}
-.swarm-thread-perm-icon{flex:none;color:var(--_c)}
-.swarm-thread-perm-title,.swarm-thread-stall-text{flex:1 1 auto;min-inline-size:0;font-size:var(--imp-fs-xs);font-weight:var(--imp-fw-semibold);line-height:var(--imp-lh-control);overflow-wrap:anywhere}
-.swarm-thread-stall-text{font-weight:var(--imp-fw-medium)}
-.swarm-thread-perm-timer{flex:none;white-space:nowrap}
-.swarm-thread-perm-cmd{display:block;margin:0;padding:calc(var(--imp-space-1) + var(--imp-space-0h)) var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-sm);background:var(--imp-surface-3);font:var(--imp-fs-xs)/var(--imp-lh-code) var(--imp-font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max-block-size:6.5rem;overflow-y:auto;min-inline-size:0}
-.swarm-thread-perm-meta,.swarm-thread-perm-err{margin:0;font-size:var(--imp-fs-2xs);line-height:var(--imp-lh-control);color:var(--imp-fg-muted);overflow-wrap:anywhere}
-.swarm-thread-perm-err{padding:var(--imp-space-1) var(--imp-space-2);border-radius:var(--imp-radius-sm);background:var(--imp-danger-soft);color:var(--imp-on-danger-soft)}
+.stp-hd,.stp-act{display:flex;align-items:center;gap:var(--imp-space-2);min-inline-size:0}
+.stp-act{flex-wrap:wrap;>imp-button{max-inline-size:100%;white-space:normal;overflow-wrap:anywhere;text-align:start}}
+.stp-ic{flex:none;color:var(--_c)}
+.stp-t,.stp-st{flex:1 1 auto;min-inline-size:0;font-size:var(--imp-fs-xs);font-weight:var(--imp-fw-semibold);line-height:var(--imp-lh-control);overflow-wrap:anywhere}
+.stp-st{font-weight:var(--imp-fw-medium)}
+.stp-tm{flex:none;white-space:nowrap}
+.stp-cmd{display:block;margin:0;padding:calc(var(--imp-space-1) + var(--imp-space-0h)) var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-sm);background:var(--imp-surface-3);font:var(--imp-fs-xs)/var(--imp-lh-code) var(--imp-font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max-block-size:6.5rem;overflow-y:auto;min-inline-size:0}
+.stp-m,.stp-e{margin:0;font-size:var(--imp-fs-2xs);line-height:var(--imp-lh-control);color:var(--imp-fg-muted);overflow-wrap:anywhere}
+.stp-e{padding:var(--imp-space-1) var(--imp-space-2);border-radius:var(--imp-radius-sm);background:var(--imp-danger-soft);color:var(--imp-on-danger-soft)}
 }`;
 
 const styledDocs = new WeakSet<Document>();
 
-/** Attaches `THREAD_PROMPTS_CSS` once per Document via `adoptedStyleSheets`. */
-export function ensureThreadPromptsCss(doc: Document): void {
-  if (styledDocs.has(doc)) return;
-  const C = doc.defaultView?.CSSStyleSheet ?? (typeof CSSStyleSheet === 'function' ? CSSStyleSheet : null);
-  if (!C || !Array.isArray(doc.adoptedStyleSheets)) return;
-  try {
-    const sheet = new C();
-    sheet.replaceSync(THREAD_PROMPTS_CSS);
-    doc.adoptedStyleSheets = [...doc.adoptedStyleSheets, sheet];
-    styledDocs.add(doc);
-  } catch { /* non-browser DOM shim */ }
-}
+const ensureThreadPromptsCss = (doc: Document): void => adoptCssOnce(doc, styledDocs, THREAD_PROMPTS_CSS);
 
-/** Creates the thread "Loading replies…" tail note and attaches thread clearance CSS before mount. */
-export function createRepliesTailEl(doc: Document): HTMLDivElement {
-  ensureThreadPromptsCss(doc);
-  const el = mkEl<HTMLDivElement>(doc, 'div', 'swarm-history-offline', 'thread-loading-replies');
-  el.setAttribute('aria-live', 'polite');
-  el.style.cssText = 'font-size:var(--imp-fs-xs);color:var(--imp-fg-muted);padding:var(--imp-space-1) var(--imp-space-3)';
-  el.textContent = 'Loading replies…';
-  el.hidden = true;
-  return el;
-}
-
-/** Builds the `swarm.thread.close` widget command spec. */
-export function buildThreadCloseCommand(closeThread: (restoreFocus?: boolean) => string): CommandSpec {
-  return {
-    id: 'swarm.thread.close',
-    title: 'Close reply thread',
-    description: 'Closes the active reply thread and restores focus to the originating message.',
-    category: 'Chat',
-    icon: 'x-circle',
-    door: 'two-way',
-    capabilities: ['ui.navigate'],
-    argsSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: { restoreFocus: { type: 'boolean' } },
-    },
-    run: (args) => ({ closed: closeThread(args['restoreFocus'] !== false) }),
-  };
+export interface ThreadPromptConfirm {
+  readonly title: string;
+  readonly description: string;
+  readonly confirmLabel: string;
+  readonly tone: ConfirmGateTone;
+  readonly reversibility: 'one-way' | 'two-way';
 }
 
 export interface ThreadPromptAction {
@@ -138,6 +104,8 @@ export interface ThreadPromptAction {
   readonly pendingLabel: string;
   readonly variant: ButtonVariant;
   readonly title?: string;
+  readonly door?: 'one_way' | 'two_way';
+  readonly confirm?: ThreadPromptConfirm;
   readonly body: Readonly<Record<string, unknown>>;
 }
 
@@ -266,6 +234,7 @@ export interface BindThreadPromptsOptions {
   readonly viewModel: ReadonlySignal<ThreadPromptsViewModel>;
   readonly preserveBottom: (mutate: () => boolean) => void;
   readonly onChange?: (() => void) | undefined;
+  readonly confirm?: ((opts: ConfirmGateOptions) => Promise<boolean>) | undefined;
 }
 
 export interface ThreadPromptsController {
@@ -276,10 +245,9 @@ export interface ThreadPromptsController {
 
 type Rec = Readonly<Record<string, unknown>>;
 
+const isArr = Array.isArray, trunc = Math.trunc, max = Math.max, flr = Math.floor;
 const isFin = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
-const isRec = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v);
-const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+const low = (v: unknown): string => str(v).toLowerCase();
 const pick = (r: Rec | null | undefined, ...ks: string[]): string => {
   if (r) for (const k of ks) { const s = str(r[k]); if (s) return s; }
   return '';
@@ -288,9 +256,6 @@ const pickTs = (r: Rec | null | undefined, ...ks: string[]): number | null => {
   if (r) for (const k of ks) { const t = parseEpochMs(r[k]); if (t !== null) return t; }
   return null;
 };
-const tagVal = (tags: readonly string[], pre: string): string =>
-  str(tags.find((t) => t.startsWith(pre))?.slice(pre.length));
-const stripNode = (v: string): string => v.replace(/^node:/, '').trim();
 const bareHandle = (raw: string): string => raw.trim().replace(/^@+/, '').replace(/^agent:/i, '').toLowerCase();
 const canonAgentId = (raw: string): string => {
   const s = raw.trim().replace(/^@+/, '');
@@ -298,35 +263,22 @@ const canonAgentId = (raw: string): string => {
 };
 const errText = (err: unknown, aborted: boolean | undefined, fb: string): string =>
   isAbortError(err) || aborted ? 'Cancelled' : (err instanceof Error && err.message.trim()) || fb;
-const withStore = (path: string, storeId: string): string => {
-  const s = storeId.trim();
-  return !s || s === 'default' ? path : `${path}${path.includes('?') ? '&' : '?'}store_id=${encodeURIComponent(s)}`;
-};
 
 /** Normalizes an epoch-ms, epoch-second, or ISO-8601 timestamp into positive epoch ms. */
-export function parseEpochMs(raw: unknown): number | null {
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-    return Math.trunc(raw < EPOCH_SEC_CUTOFF ? raw * 1000 : raw);
-  }
-  if (typeof raw === 'string') {
-    const s = raw.trim();
-    if (!s) return null;
-    if (/^\d+(?:\.\d+)?$/.test(s)) return parseEpochMs(Number(s));
-    const parsed = Date.parse(s);
-    if (Number.isFinite(parsed) && parsed > 0) return Math.trunc(parsed);
-  }
-  return null;
+function parseEpochMs(raw: unknown): number | null {
+  const s = str(raw);
+  const v = /^\d+(?:\.\d+)?$/.test(s) ? Number(s) : raw;
+  const p = parseDetailTs(v);
+  return p === null ? null : trunc(isFin(v) && p < 1e11 ? p * 1000 : p);
 }
 
 function fmtCompactSecs(secs: number, keepSecsUnder = 60): string {
-  const s = Math.max(0, Math.floor(secs));
+  const s = max(0, flr(secs));
   if (s < keepSecsUnder) return `${s}s`;
-  const m = Math.floor(s / 60);
-  const rem = s % 60;
-  if (m < 60) return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
-  const h = Math.floor(m / 60);
-  const rm = m % 60;
-  return rm > 0 ? `${h}h ${rm}m` : `${h}h`;
+  const m = flr(s / 60), rem = s % 60;
+  if (m < 60) return rem ? `${m}m ${rem}s` : `${m}m`;
+  const h = flr(m / 60), rm = m % 60;
+  return rm ? `${h}h ${rm}m` : `${h}h`;
 }
 
 /** Formats the live countdown or elapsed-wait badge for an inline permission prompt. */
@@ -338,63 +290,44 @@ export function formatPromptTimer(
     const remMs = item.deadlineMs - nowMs;
     if (remMs <= 0) return { text: 'Expiring…', mode: 'expired', tone: 'danger' };
     const remSec = Math.ceil(remMs / 1000);
-    return {
-      text: `${fmtCompactSecs(remSec)} left`,
-      mode: 'countdown',
-      tone: remSec <= URGENT_COUNTDOWN_SECS ? 'danger' : 'warn',
-    };
+    return { text: `${fmtCompactSecs(remSec)} left`, mode: 'countdown', tone: remSec <= 15 ? 'danger' : 'warn' };
   }
-  if (item.createdMs !== null && item.createdMs > 0) {
-    const elSec = Math.max(0, Math.floor((nowMs - item.createdMs) / 1000));
-    return { text: `Waiting ${fmtCompactSecs(elSec)}`, mode: 'elapsed', tone: 'warn' };
-  }
-  return { text: 'Waiting for you', mode: 'waiting', tone: 'warn' };
+  return item.createdMs && item.createdMs > 0
+    ? { text: `Waiting ${fmtCompactSecs((nowMs - item.createdMs) / 1000)}`, mode: 'elapsed', tone: 'warn' }
+    : { text: 'Waiting for you', mode: 'waiting', tone: 'warn' };
 }
 
 /** Formats the visible inline turn-stall banner copy (keeps `< 120s` in seconds, e.g. `90s`). */
 export function formatStallMessage(stall: Pick<ThreadTurnStall, 'handle' | 'quietMs'>): string {
-  const secs = Math.max(0, Math.floor(stall.quietMs / 1000));
-  return `${escapeApprovalText(stall.handle)} has been quiet for ${fmtCompactSecs(secs, 120)} — still waiting or stuck`;
+  return `${escapeApprovalText(stall.handle)} has been quiet for ${fmtCompactSecs(stall.quietMs / 1000, 120)} — still waiting or stuck`;
 }
 
 /** Mirrors `decision_commit.ts` quorum/command-policy guard so single-tap never bypasses policy. */
 export function hasQuorumOrCommandPolicy(body: Rec): boolean {
-  if (str(body['command_id'])) return true;
-  if (body['approval_policy'] !== undefined && body['approval_policy'] !== null) return true;
-  const rule = str(body['rule']).toLowerCase();
-  if (rule && rule !== 'first') return true;
-  const q = body['quorum_count'] ?? body['required_approvals'];
-  if (typeof q === 'number' && Number.isFinite(q) && q > 1) return true;
+  const rule = low(body['rule']), q = body['quorum_count'] ?? body['required_approvals'];
   const cands = body['candidate_approvers'] ?? body['approvers'];
-  if (Array.isArray(cands) && cands.length > 0) return true;
-  return Boolean(str(body['proposed_by']) || str(body['proposed_controller']));
+  return Boolean(
+    pick(body, 'command_id', 'proposed_by', 'proposed_controller')
+    || body['approval_policy'] != null
+    || (rule && rule !== 'first')
+    || (isFin(q) && q > 1)
+    || (isArr(cands) && cands.length),
+  );
 }
-
-const readInboxKind = (body: Rec, tags: readonly string[]): string =>
-  (str(body['inbox_kind']) || tagVal(tags, 'inbox_kind:') || str(body['kind'])).toLowerCase();
-const readNodeStatus = (body: Rec, tags: readonly string[]): string =>
-  (str(body['status']) || tagVal(tags, 'status:') || 'pending').toLowerCase();
-const readNodeChannel = (body: Rec, tags: readonly string[]): string =>
-  str(body['channel']) || tagVal(tags, 'channel:');
 
 function isUnresolvedInboxNode(body: Rec, tags: readonly string[]): boolean {
   if (tags.some((t) => { const l = t.toLowerCase(); return l.startsWith('status:') && TERMINAL_STATUSES.has(l.slice(7).trim()); })) return false;
-  const st = readNodeStatus(body, tags), ds = str(body['decision_status']).toLowerCase();
+  const st = (str(body['status']) || tagVal(tags, 'status:') || 'pending').toLowerCase(), ds = low(body['decision_status']);
   return (st === 'pending' || st === 'open') && (!ds || ds === 'open' || ds === 'clarifying');
 }
 
 function toStoreRaw(n: NodeRecord): StoreRawNode | null {
-  if (!n || n.deleted === true || !isRec(n.body) || !Array.isArray(n.tags)) return null;
-  const extra = n as unknown as { readonly outEdges?: StoreRawNode['outEdges']; readonly inEdges?: StoreRawNode['inEdges'] };
+  if (!n || n.deleted === true || !isRec(n.body) || !isArr(n.tags)) return null;
+  const e = n as unknown as { readonly outEdges?: StoreRawNode['outEdges']; readonly inEdges?: StoreRawNode['inEdges'] };
   return {
-    id: n.id,
-    owner: typeof n.owner === 'string' ? n.owner : '',
-    tags: n.tags,
-    body: n.body,
-    version: typeof n.version === 'number' && Number.isFinite(n.version) ? n.version : 0,
-    updated_at: typeof n.updated_at === 'number' && Number.isFinite(n.updated_at) ? n.updated_at : 0,
-    outEdges: Array.isArray(extra.outEdges) ? extra.outEdges : [],
-    inEdges: Array.isArray(extra.inEdges) ? extra.inEdges : [],
+    id: n.id, owner: typeof n.owner === 'string' ? n.owner : '', tags: n.tags, body: n.body,
+    version: isFin(n.version) ? n.version : 0, updated_at: isFin(n.updated_at) ? n.updated_at : 0,
+    outEdges: isArr(e.outEdges) ? e.outEdges : [], inEdges: isArr(e.inEdges) ? e.inEdges : [],
   };
 }
 
@@ -406,50 +339,31 @@ function isMessageInThread(
   if (!msgId || !rootId) return false;
   if (msgId === rootId) return true;
   const m = messagesById?.get(msgId);
-  if (!m) return false;
-  return (m.rootId ?? m.replyTo ?? m.id) === rootId;
+  return Boolean(m && (m.rootId ?? m.replyTo ?? m.id) === rootId);
 }
 
-function readActorMeta(actor: NodeRecord): Rec | null {
-  if (!actor || actor.deleted === true || !isRec(actor.body)) return null;
-  return isRec(actor.body['meta']) ? actor.body['meta'] : null;
-}
+const readActorMeta = (a: NodeRecord): Rec | null =>
+  a && a.deleted !== true && isRec(a.body) && isRec(a.body['meta']) ? a.body['meta'] : null;
 
-function actorHandleOf(actor: NodeRecord): string {
-  const b = isRec(actor.body) ? actor.body : null;
-  return bareHandle(str(b?.['principal']) || str(b?.['handle']) || actor.id);
-}
+const actorHandleOf = (a: NodeRecord): string =>
+  bareHandle(pick(isRec(a.body) ? a.body : null, 'principal', 'handle') || a.id);
 
 function actorActiveInThread(
   actor: NodeRecord,
   rootId: string,
   messagesById?: ReadonlyMap<string, Pick<GraphMessage, 'id' | 'rootId' | 'replyTo'>>,
 ): boolean {
-  const b = isRec(actor.body) ? actor.body : null;
   const m = readActorMeta(actor);
-  if (!b || !m) return false;
-  const active = m['active_turn'] === true
-    || str(b['status']).toLowerCase() === 'waiting_interaction'
-    || str(m['active_phase']).toLowerCase() === 'waiting';
-  if (!active) return false;
+  if (!m) return false;
+  const b = actor.body as Rec;
+  if (m['active_turn'] !== true && low(b['status']) !== 'waiting_interaction' && low(m['active_phase']) !== 'waiting') return false;
   const at = stripNode(str(m['active_thread']));
   if (at) return at === rootId;
-  const an = stripNode(str(m['active_node']));
-  if (an && isMessageInThread(an, rootId, messagesById)) return true;
-  if (Array.isArray(m['active_nodes'])) {
-    for (const raw of m['active_nodes']) {
-      if (isMessageInThread(stripNode(str(raw)), rootId, messagesById)) return true;
-    }
-  }
-  return false;
+  const ns = isArr(m['active_nodes']) ? m['active_nodes'] : [];
+  return [m['active_node'], ...ns].some((r) => isMessageInThread(stripNode(str(r)), rootId, messagesById));
 }
 
-interface LeadThreadPresence {
-  readonly activeHandles: ReadonlySet<string>;
-  readonly activeSessions: ReadonlySet<string>;
-  readonly otherThreadSessions: ReadonlySet<string>;
-  readonly otherThreadHandles: ReadonlySet<string>;
-}
+type LeadThreadPresence = readonly [Set<string>, Set<string>, Set<string>, Set<string>];
 
 function collectLeadPresence(
   rootId: string,
@@ -457,72 +371,45 @@ function collectLeadPresence(
   activity: ThreadActivitySnapshot | null | undefined,
   messagesById: ReadonlyMap<string, Pick<GraphMessage, 'id' | 'rootId' | 'replyTo'>> | undefined,
 ): LeadThreadPresence {
-  const activeHandles = new Set<string>();
-  const activeSessions = new Set<string>();
-  const otherThreadSessions = new Set<string>();
-  const otherThreadHandles = new Set<string>();
-  const addLead = (raw: string): void => {
-    if (isStandingLeadActor(raw)) activeHandles.add(bareHandle(raw));
-  };
-  if (activity && activity.rootId === rootId) {
+  const ah = new Set<string>(), as = new Set<string>(), os = new Set<string>(), oh = new Set<string>();
+  const addLead = (raw: string): void => { if (isStandingLeadActor(raw)) ah.add(bareHandle(raw)); };
+  if (activity?.rootId === rootId) {
     for (const a of activity.activity?.agents ?? []) addLead(a);
     for (const t of activity.turns ?? []) { addLead(t.handle); addLead(t.actorId); }
     if (activity.waiting) addLead(activity.waiting.agent);
-    for (const [mid, w] of activity.waitingByMessage) {
-      if (isMessageInThread(mid, rootId, messagesById)) addLead(w.agent);
-    }
-    for (const ow of activity.optimistic) {
-      if (ow.rootId === rootId) addLead(ow.handle);
-    }
+    for (const [mid, w] of activity.waitingByMessage) if (isMessageInThread(mid, rootId, messagesById)) addLead(w.agent);
+    for (const ow of activity.optimistic) if (ow.rootId === rootId) addLead(ow.handle);
   }
   for (const actor of actors ?? []) {
     const m = readActorMeta(actor);
     if (!m) continue;
-    const h = actorHandleOf(actor);
-    const sid = str(m['session_id']);
-    const at = stripNode(str(m['active_thread']));
+    const h = actorHandleOf(actor), sid = str(m['session_id']), at = stripNode(str(m['active_thread']));
     if (actorActiveInThread(actor, rootId, messagesById)) {
-      if (isStandingLeadActor(h)) {
-        activeHandles.add(h);
-        if (sid) activeSessions.add(sid);
-      }
+      if (isStandingLeadActor(h)) { ah.add(h); if (sid) as.add(sid); }
     } else if (m['active_turn'] === true && at && at !== rootId) {
-      if (sid) otherThreadSessions.add(sid);
-      if (isStandingLeadActor(h)) otherThreadHandles.add(h);
-    } else if (sid && activeHandles.has(h) && !at) {
-      activeSessions.add(sid);
-    }
+      if (sid) os.add(sid);
+      if (isStandingLeadActor(h)) oh.add(h);
+    } else if (sid && ah.has(h) && !at) as.add(sid);
   }
-  return { activeHandles, activeSessions, otherThreadSessions, otherThreadHandles };
+  return [ah, as, os, oh];
 }
 
-function joinStrList(v: unknown): string {
-  if (typeof v === 'string') return v.trim();
-  if (!Array.isArray(v)) return '';
-  const parts = v.filter((x): x is string => typeof x === 'string').map((x) => x.trim()).filter(Boolean);
-  return parts.join(' ');
-}
+const joinStrList = (v: unknown): string =>
+  isArr(v) ? v.map(str).filter(Boolean).join(' ') : str(v);
 
 function extractCommandPreview(body: Rec, payload: Rec | null): string {
   const direct = joinStrList(body['command']);
   if (direct) return direct;
   const pv = payload?.['input_preview'];
-  if (typeof pv === 'string' && pv.trim()) return pv.trim();
+  if (str(pv)) return str(pv);
   if (isRec(pv)) {
-    for (const k of CMD_PREVIEW_KEYS) {
-      const s = joinStrList(pv[k]);
-      if (s) return s;
-    }
-    const prog = str(pv['program']) || str(pv['executable']);
-    const args = joinStrList(pv['args']);
+    for (const k of CMD_PREVIEW_KEYS) { const s = joinStrList(pv[k]); if (s) return s; }
+    const prog = pick(pv, 'program', 'executable'), args = joinStrList(pv['args']);
     if (prog) return args ? `${prog} ${args}` : prog;
-    for (const k of TARGET_PREVIEW_KEYS) {
-      const s = str(pv[k]);
-      if (s) return s;
-    }
-    if (args) return args;
+    const tgt = pick(pv, ...TARGET_PREVIEW_KEYS) || args;
+    if (tgt) return tgt;
   }
-  return str(body['domain']) || str(body['target']);
+  return pick(body, 'domain', 'target');
 }
 
 const PERM_SPECS: readonly (readonly [string, readonly string[], string, string, string, ButtonVariant, boolean])[] = [
@@ -531,41 +418,63 @@ const PERM_SPECS: readonly (readonly [string, readonly string[], string, string,
   ['deny', ['deny', 'reject', 'decline'], 'deny', 'Deny', 'Denying…', 'danger', true],
 ];
 
-function buildDecisionActions(dec: CanonicalDecisionData, version: number, isPermission: boolean): ThreadPromptAction[] {
+function buildDecisionActions(dec: CanonicalDecisionData, version: number, isPermission: boolean, isCanon: boolean): ThreadPromptAction[] {
   const ver = version > 0 ? version : undefined;
-  const mk = (opt: CanonicalDecisionData['options'][number], actionAttr: string, label: string, pendingLabel: string, variant: ButtonVariant): ThreadPromptAction => {
+  const pg = dec.policy_grant ?? null;
+  const mk = (opt: CanonicalDecisionData['options'][number], actionAttr: string, label: string, pendingLabel: string, variant: ButtonVariant, gate: boolean): ThreadPromptAction => {
     const spec = buildCanonicalDecisionAction(dec, { kind: 'choose', option: opt }, ver);
     const title = str(opt.summary);
-    return { key: opt.id, actionAttr, optionId: opt.id, label, pendingLabel, variant, ...(title ? { title } : {}), body: spec.body! };
+    const door = spec.door === 'one_way' ? 'one_way' : 'two_way';
+    let confirm: ThreadPromptConfirm | undefined;
+    if (gate && (door === 'one_way' || spec.confirm || (pg && pg.option_id === opt.id))) {
+      const base = spec.confirm?.message || dec.context || 'Cannot be undone.';
+      const hasPg = pg && (!pg.option_id || pg.option_id === opt.id);
+      const extra = hasPg
+        ? ` Origin: ${pg.origin_message_id}.${pg.reason ? ` Reason: ${pg.reason}` : ''}${spec.confirm ? '' : ` Task: ${pg.task_id}. Roots: ${pg.roots.join(', ')}.`}`
+        : '';
+      confirm = {
+        title: spec.confirm?.title || `Confirm: ${opt.label || opt.id}`,
+        description: `${base}${extra}`,
+        confirmLabel: spec.confirm?.confirm_label || 'Confirm',
+        tone: hasPg ? 'danger' : 'warn',
+        reversibility: 'one-way',
+      };
+    }
+    return { key: opt.id, actionAttr, optionId: opt.id, label, pendingLabel, variant, door, ...(title ? { title } : {}), ...(confirm ? { confirm } : {}), body: spec.body! };
   };
-  if (isPermission) {
+  if (isPermission && !pg) {
     const out: ThreadPromptAction[] = [];
     for (const [, ids, attr, label, pend, variant] of PERM_SPECS) {
       let hit: CanonicalDecisionData['options'][number] | undefined;
       for (const id of ids) if ((hit = dec.options.find((o) => o.id === id))) break;
-      if (hit) out.push(mk(hit, attr, label, pend, variant));
+      if (hit) out.push(mk(hit, attr, label, pend, variant, false));
     }
     if (out.length) return out;
   }
-  return dec.options.slice(0, MAX_PLAIN_DECISION_OPTIONS).map((opt, idx) => {
+  const out = dec.options.slice(0, 6).map((opt, idx) => {
     const isDeny = PERM_SPECS[2]![1].includes(opt.id);
     const isRecOpt = dec.recommended_option_id ? opt.id === dec.recommended_option_id : idx === 0 && !isDeny;
-    return mk(opt, `choose-${opt.id}`, escapeApprovalText(opt.label || opt.id), 'Sending…', isDeny ? 'danger' : (isRecOpt ? 'primary' : 'secondary'));
+    return mk(opt, `choose-${opt.id}`, escapeApprovalText(opt.label || opt.id), 'Sending…', isDeny ? 'danger' : (isRecOpt ? 'primary' : 'secondary'), true);
   });
-}
-
-function readChoiceIds(body: Rec): string[] {
-  const raw = Array.isArray(body['choices']) ? body['choices'] : (Array.isArray(body['options']) ? body['options'] : []);
-  const out: string[] = [];
-  for (const e of raw) {
-    const id = typeof e === 'string' ? e.trim() : (isRec(e) ? str(e['id']) : '');
-    if (id) out.push(id.toLowerCase());
+  if (!isPermission && isCanon) {
+    out.push({
+      key: '\0cancel',
+      actionAttr: 'cancel-decision',
+      optionId: '',
+      label: 'Cancel',
+      pendingLabel: 'Cancelling…',
+      variant: 'ghost',
+      door: 'two_way',
+      confirm: cancelDecisionConfirm(dec.headline),
+      body: { action: 'cancel', reason: 'cancelled from chat', ...(ver !== undefined ? { expected_version: ver } : {}) },
+    });
   }
   return out;
 }
 
 function buildToolAccessActions(body: Rec, version: number): ThreadPromptAction[] {
-  const choices = readChoiceIds(body);
+  const raw = isArr(body['choices']) ? body['choices'] : (isArr(body['options']) ? body['options'] : []);
+  const choices = raw.map((e) => low(isRec(e) ? e['id'] : e)).filter(Boolean);
   const ver = version > 0 ? { expected_version: version } : {};
   const out: ThreadPromptAction[] = [];
   for (const [id, , actionAttr, label, pendingLabel, variant, fb] of PERM_SPECS) {
@@ -584,7 +493,90 @@ function extractDeadlineMs(body: Rec, createdMs: number | null): number | null {
   const ts = pickTs(body, 'deadline_ms', 'expires_at_ms', 'expires_at', 'timeout_at_ms', 'timeout_at');
   if (ts !== null) return ts;
   const t = body['timeout_ms'];
-  return createdMs !== null && isFin(t) && t > 0 ? createdMs + Math.trunc(t) : null;
+  return createdMs !== null && isFin(t) && t > 0 ? createdMs + trunc(t) : null;
+}
+
+export type DecisionFallbackRoute =
+  | { readonly view: 'flywheel'; readonly focus: string }
+  | { readonly view: 'tasks'; readonly task: string }
+  | { readonly view: 'brief'; readonly item: string };
+
+const isFwCh = (c: string): boolean => c === 'imp::flywheel' || c === 'flywheel';
+const isFwRef = (id: string, tr: string, raw?: StoreRawNode): boolean =>
+  id.startsWith('inbox_decision_fw_') || tr.startsWith('flywheel_binding:') || tr.startsWith('lane:') || Boolean(raw && isFlywheelTask(raw));
+const readLinks = (b: Rec, m: Rec | null) => [
+  stripNode(b['target_ref']),
+  stripNode(str(b['task_id']) || m?.['task_id']),
+  stripNode(pick(b, 'thread_id', 'origin_thread_id') || str(m?.['thread_id']) || b['discussion_thread_id']),
+  stripNode(str(b['origin_message_id']) || m?.['message_id']),
+] as const;
+
+/** Returns an owning-view route when a linked decision is excluded from inline Chat rendering, else `null`. */
+export function resolveDecisionFallbackRoute(
+  decisionId: string,
+  node?: NodeRecord | null,
+  msgChannel?: string,
+): DecisionFallbackRoute | null {
+  const id = stripNode(decisionId);
+  if (!id) return null;
+  if (isFwRef(id, '') || isFwCh(low(msgChannel))) return { view: 'flywheel', focus: id };
+  const raw = node ? toStoreRaw(node) : null;
+  if (!raw) return null;
+  const b = raw.body, m = isRec(b['metadata']) ? b['metadata'] : null;
+  const [tr, taskId, th, msg] = readLinks(b, m), hasTh = Boolean(th || msg);
+  if (isFwRef(id, tr, raw) || isFwCh(low(chOf(raw)))) return { view: 'flywheel', focus: id };
+  const ik = inboxKindOf(raw);
+  if (!hasQuorumOrCommandPolicy(b) && !isCosDraftLinkedDecision(raw) && !isCosTask(raw)
+    && !tr.startsWith('cos:') && (!taskId || hasTh)
+    && isChatPermissionInbox(raw, ik === 'decision_request' ? 'decision' : 'approval', hasTh, hasTh)) {
+    return null;
+  }
+  return taskId ? { view: 'tasks', task: taskId } : { view: 'brief', item: `decision:inbox:${id}` };
+}
+
+const emitResolved = (doc: Document | undefined, id: string, storeId: string | undefined, source: string): void =>
+  emitDocEvent(doc, THREAD_TOOL_ACCESS_SYNC_EVENT, { kind: 'resolved', id, ...(storeId ? { storeId } : {}), source });
+const askConfirm = (spec: ThreadPromptConfirm, doc?: Document, signal?: AbortSignal, fn = confirmGate): Promise<boolean> =>
+  fn({ ...spec, ...(signal ? { signal } : {}), ...(doc?.body ? { host: doc.body } : {}) });
+
+/** Resolves the actionable `6s` toast button for a `409` `E_LINKED_DECISION_OPEN` wait clear. */
+export function buildLinkedDecisionAction(o: {
+  readonly det: { readonly decisionId: string; readonly nodeId: string; readonly storeId?: string };
+  readonly doc?: Document | undefined;
+  readonly signal?: AbortSignal | undefined;
+  readonly alive: () => boolean;
+  readonly confirm?: ((opts: ConfirmGateOptions) => Promise<boolean>) | undefined;
+  readonly runCancel: () => Promise<boolean>;
+  readonly node?: unknown;
+  readonly channel?: string | undefined;
+  readonly threadId?: string | undefined;
+  readonly isThread?: boolean | undefined;
+  readonly dispatch?: ((cmd: string, args: Record<string, unknown>) => unknown) | undefined;
+  readonly openThread?: ((tid: string) => void) | undefined;
+}): ToastAction {
+  const { det, doc, signal: sig, dispatch: disp } = o;
+  if (disp || o.openThread) {
+    const rt = resolveDecisionFallbackRoute(det.decisionId, o.node as NodeRecord | null, o.channel);
+    const nav = (a: Record<string, unknown>) => { void Promise.resolve(disp!('workbench.navigate', a)).catch(() => {}); };
+    if (rt) {
+      if (disp && doc?.querySelector?.(`button[data-slot-id="${rt.view}"]:not([hidden]):not([disabled])`)) {
+        return { label: 'Open', onAction: () => nav(rt) };
+      }
+    } else if (!o.isThread && (!doc || pendingDecisionFocus(doc, det.storeId)?.decisionId === det.decisionId)) {
+      const tid = o.threadId || det.nodeId;
+      if (o.openThread) o.openThread(tid);
+      else if (disp && tid) nav({ view: 'chat', thread: tid });
+    }
+  }
+  const spec = cancelDecisionConfirm();
+  return {
+    label: spec.confirmLabel,
+    onAction: async () => {
+      if (!(await askConfirm(spec, doc, sig, o.confirm)) || !o.alive() || sig?.aborted || !(await o.runCancel()) || !doc) return;
+      pendingDecisionFocus(doc, det.storeId, det.decisionId);
+      emitResolved(doc, det.decisionId, det.storeId, 'swarm.waiting');
+    },
+  };
 }
 
 /**
@@ -615,108 +607,79 @@ export function matchThreadPermissionPrompts(input: MatchThreadPromptsInput): Th
     if (hasQuorumOrCommandPolicy(b) || isCosDraftLinkedDecision(raw)) continue;
 
     const m = isRec(b['metadata']) ? b['metadata'] : null;
-    const targetRef = stripNode(str(b['target_ref']));
-    const bindingId = stripNode(str(m?.['binding_id']) || str(b['binding_id']));
-    if (bindingId || raw.id.startsWith('inbox_decision_fw_') || targetRef.startsWith('flywheel_binding:')
-      || targetRef.startsWith('lane:') || targetRef.startsWith('cos:')
-      || str(b['draft_id']) || str(b['loop_run_id'])) {
-      continue;
-    }
+    const [tr, taskId, nodeThreadId, originMsgId] = readLinks(b, m);
+    if (isFwRef(raw.id, tr, raw) || tr.startsWith('cos:') || isCosTask(raw)) continue;
 
-    const ik = readInboxKind(b, raw.tags);
-    const bk = str(b['blocked_kind']).toLowerCase();
+    const ik = inboxKindOf(raw);
     const isDecReq = ik === 'decision_request';
     const isToolReq = ik === 'tool_access_request' || ik === 'agent_permission';
     if (!isDecReq && !isToolReq) continue;
-    const isPermission = isToolReq || bk === 'tool_access_request';
+    const isPermission = isToolReq || low(b['blocked_kind']) === 'tool_access_request';
 
-    const taskId = stripNode(str(b['task_id']) || str(m?.['task_id']));
-    const nodeThreadId = stripNode(
-      str(b['thread_id']) || str(b['origin_thread_id']) || str(m?.['thread_id']) || str(b['discussion_thread_id']),
-    );
-    const originMsgId = stripNode(str(b['origin_message_id']) || str(m?.['message_id']));
     const threadLinked = nodeThreadId
       ? nodeThreadId === rootId
       : Boolean(originMsgId && isMessageInThread(originMsgId, rootId, input.messagesById));
-    if ((nodeThreadId && nodeThreadId !== rootId) || (!nodeThreadId && originMsgId && !threadLinked)) continue;
+    if ((nodeThreadId || originMsgId) && !threadLinked) continue;
 
     if (taskId) {
       if (!threadLinked) continue;
       const tn = taskById.get(taskId);
       if (tn) {
-        if (isFlywheelTask(tn) || isCosTask(tn)) continue;
-        const tThread = stripNode(str(tn.body['origin_thread_id']) || str(tn.body['thread_id']));
-        if (tThread && tThread !== rootId) continue;
+        const tThread = stripNode(pick(tn.body, 'origin_thread_id', 'thread_id'));
+        if (isFlywheelTask(tn) || isCosTask(tn) || (tThread && tThread !== rootId)) continue;
       }
     }
 
-    const kindForGate = isDecReq ? 'decision' : 'approval';
-    if (!isChatPermissionInbox(raw, kindForGate, Boolean(taskId) || threadLinked, threadLinked)) continue;
+    if (!isChatPermissionInbox(raw, isDecReq ? 'decision' : 'approval', threadLinked, threadLinked)) continue;
 
-    const actorRaw = str(b['agent_id']) || str(m?.['agent_id']) || str(b['requested_by'])
-      || str(b['requester']) || str(b['principal']) || raw.owner;
+    const actorRaw = str(b['agent_id']) || str(m?.['agent_id']) || pick(b, 'requested_by', 'requester', 'principal') || raw.owner;
     const sessionId = str(b['session_id']) || str(m?.['session_id']) || null;
     const turnId = str(b['turn_id']) || str(m?.['turn_id']) || null;
     const handle = bareHandle(actorRaw) || 'agent';
 
-    let matchReason: 'thread' | 'standing_lead';
-    if (threadLinked) {
-      matchReason = 'thread';
-    } else {
-      if (!isPermission || taskId || nodeThreadId || originMsgId) continue;
-      if (!isStandingLeadActor(actorRaw)) continue;
-      const ch = readNodeChannel(b, raw.tags).toLowerCase();
+    if (!threadLinked) {
+      if (!isPermission || taskId || !isStandingLeadActor(actorRaw)) continue;
+      const ch = low(chOf(raw));
       if (ch && threadCh && ch !== threadCh) continue;
-      presence ??= collectLeadPresence(rootId, input.actors, input.activity, input.messagesById);
-      if (sessionId && presence.otherThreadSessions.has(sessionId)) continue;
-      const sessMatch = Boolean(sessionId && presence.activeSessions.has(sessionId));
-      const exactMatch = presence.activeHandles.has(handle);
-      const leadAliasMatch = presence.activeHandles.has('lead') && !presence.otherThreadHandles.has(handle);
-      if (!sessMatch && !exactMatch && !leadAliasMatch) continue;
-      matchReason = 'standing_lead';
+      const [ah, as, os, oh] = (presence ??= collectLeadPresence(rootId, input.actors, input.activity, input.messagesById));
+      if (sessionId && os.has(sessionId)) continue;
+      if (!(sessionId && as.has(sessionId)) && !ah.has(handle) && !(ah.has('lead') && !oh.has(handle))) continue;
     }
 
     let actions: ThreadPromptAction[];
     let dec: CanonicalDecisionData | undefined;
     if (isDecReq) {
-      dec = projectCanonicalDecisionNode(raw) ?? projectLegacyDecisionNode(raw);
+      const canon = projectCanonicalDecisionNode(raw);
+      dec = canon ?? projectLegacyDecisionNode(raw);
       if (!dec) continue;
-      actions = buildDecisionActions(dec, raw.version, isPermission);
+      actions = buildDecisionActions(dec, raw.version, isPermission, Boolean(canon));
     } else {
       actions = buildToolAccessActions(b, raw.version);
     }
-    if (actions.length === 0) continue;
+    if (!actions.length) continue;
 
     const payload = isRec(b['payload']) ? b['payload'] : null;
-    const tool = str(payload?.['tool_name']) || str(b['tool']) || str(b['tool_name']) || str(b['action']) || null;
+    const tool = str(payload?.['tool_name']) || pick(b, 'tool', 'tool_name', 'action') || null;
     const scope = str(payload?.['scope']) || str(b['scope']);
-    const headline = dec?.headline || str(b['title']) || str(b['prompt']) || tool || 'Permission request';
+    const headline = dec?.headline || pick(b, 'title', 'prompt') || tool || 'Permission request';
     const rawCmd = isPermission ? (extractCommandPreview(b, payload) || tool || headline) : headline;
     const reason = isPermission ? (str(payload?.['reason']) || str(b['reason'])) : (dec?.context || str(b['context']));
     const metaParts: string[] = [];
-    if (isPermission && tool && tool !== rawCmd) metaParts.push(`Tool: ${escapeApprovalText(tool)}`);
-    if (isPermission && scope && scope !== rawCmd) metaParts.push(`Scope: ${escapeApprovalText(scope)}`);
+    if (isPermission) for (const [k, v] of [['Tool', tool], ['Scope', scope]] as const) if (v && v !== rawCmd) metaParts.push(`${k}: ${escapeApprovalText(v)}`);
     if (reason && reason !== rawCmd && reason !== headline) metaParts.push(escapeApprovalText(reason));
 
     const createdMs = pickTs(b, 'created_at_ms', 'created_at', 'updated_at_ms') ?? parseEpochMs(raw.updated_at);
-    const deadlineMs = extractDeadlineMs(b, createdMs);
     const safeAgent = escapeApprovalText(handle);
     out.push({
-      id: raw.id,
-      version: raw.version,
+      id: raw.id, version: raw.version,
       kind: isPermission ? 'approval' : 'decision',
       protocol: isDecReq ? 'decision' : 'tool_access',
-      agent: safeAgent,
-      agentHandle: handle,
-      sessionId,
-      turnId,
-      tool,
+      agent: safeAgent, agentHandle: handle, sessionId, turnId, tool,
       command: escapeApprovalText(rawCmd),
       meta: metaParts.join(' · '),
-      heading: isPermission ? `${safeAgent} wants to run:` : `${safeAgent} needs a decision:`,
-      createdMs,
-      deadlineMs,
-      matchReason,
+      heading: `${safeAgent} ${isPermission ? 'wants to run:' : 'needs a decision:'}`,
+      createdMs, deadlineMs: extractDeadlineMs(b, createdMs),
+      matchReason: threadLinked ? 'thread' : 'standing_lead',
       actions,
     });
   }
@@ -736,9 +699,9 @@ export function parseTurnStallEvent(
   if (!threadId && !agentId) return null;
   if (detail['stalled'] === false) return { clear: true, threadId, agentId };
   const quietRaw = detail['quietMs'] ?? detail['quiet_ms'];
-  const quietMs = isFin(quietRaw) && quietRaw >= 0 ? Math.trunc(quietRaw) : null;
+  const quietMs = isFin(quietRaw) && quietRaw >= 0 ? trunc(quietRaw) : null;
   const sinceMs = pickTs(detail, 'lastProgressMs', 'last_progress_ms', 'sinceMs', 'since_ms')
-    ?? Math.max(1, nowMs - (quietMs ?? DEFAULT_TURN_STALL_MS));
+    ?? max(1, nowMs - (quietMs ?? DEFAULT_TURN_STALL_MS));
   return {
     clear: false,
     signal: {
@@ -762,46 +725,31 @@ function readActorStallMeta(m: Rec | null) {
   };
 }
 
+const NONE_STALL: ResolveTurnStallResult = { stall: null, nextCheckMs: null };
+
 /**
  * Resolves the inline 90s no-progress / stall banner for the open thread, plus the next
  * timestamp at which an active turn crosses `stallAfterMs` (for a single `setTimeout`).
  */
 export function resolveThreadTurnStall(input: ResolveTurnStallInput): ResolveTurnStallResult {
   const rootId = input.rootId.trim();
-  if (!rootId) return { stall: null, nextCheckMs: null };
-  const threshold = input.stallAfterMs !== undefined && input.stallAfterMs > 0 ? input.stallAfterMs : DEFAULT_TURN_STALL_MS;
+  if (!rootId) return NONE_STALL;
+  const threshold = input.stallAfterMs && input.stallAfterMs > 0 ? input.stallAfterMs : DEFAULT_TURN_STALL_MS;
   const nowMs = input.nowMs;
   const actorByHandle = new Map<string, NodeRecord>();
-  for (const a of input.actors ?? []) {
-    if (a && a.deleted !== true) actorByHandle.set(actorHandleOf(a), a);
-  }
-  const hasPromptFor = (handle: string): boolean =>
-    Boolean(input.pendingPrompts?.some((p) => p.agentHandle === handle || (handle === 'lead' && isStandingLeadActor(p.agentHandle))));
+  for (const a of input.actors ?? []) if (a && a.deleted !== true) actorByHandle.set(actorHandleOf(a), a);
 
-  const turns = input.activity && input.activity.rootId === rootId ? (input.activity.turns ?? []) : [];
+  const t0 = input.activity?.rootId === rootId ? input.activity.turns?.[0] : undefined;
   let primary: { actorId: string; handle: string; turnStartedMs: number; actor: NodeRecord | undefined } | null = null;
-  if (turns.length > 0) {
-    const t = turns[0]!;
-    const h = bareHandle(t.handle || t.actorId) || 'agent';
-    primary = {
-      actorId: canonAgentId(t.actorId || h),
-      handle: h,
-      turnStartedMs: t.turnStartedMs > 0 ? t.turnStartedMs : t.startedMs,
-      actor: actorByHandle.get(h),
-    };
+  if (t0) {
+    const h = bareHandle(t0.handle || t0.actorId) || 'agent';
+    primary = { actorId: canonAgentId(t0.actorId || h), handle: h, turnStartedMs: t0.turnStartedMs > 0 ? t0.turnStartedMs : t0.startedMs, actor: actorByHandle.get(h) };
   } else {
     for (const a of input.actors ?? []) {
       const m = readActorMeta(a);
-      if (!m || m['active_turn'] !== true || stripNode(str(m['active_thread'])) !== rootId) continue;
-      const sm = readActorStallMeta(m);
-      if (!sm.explicit) continue;
+      if (!m || m['active_turn'] !== true || stripNode(m['active_thread']) !== rootId || !readActorStallMeta(m).explicit) continue;
       const h = actorHandleOf(a) || 'agent';
-      primary = {
-        actorId: canonAgentId(a.id || h),
-        handle: h,
-        turnStartedMs: parseEpochMs(m['active_turn_started_ms']) ?? parseEpochMs(m['active_since_ms']) ?? nowMs,
-        actor: a,
-      };
+      primary = { actorId: canonAgentId(a.id || h), handle: h, turnStartedMs: pickTs(m, 'active_turn_started_ms', 'active_since_ms') ?? nowMs, actor: a };
       break;
     }
   }
@@ -810,7 +758,7 @@ export function resolveThreadTurnStall(input: ResolveTurnStallInput): ResolveTur
     key: string, actorId: string, handle: string, sessionId: string | null, turnId: string | null,
     lastProgressMs: number, explicit: boolean, reason: string,
   ): ResolveTurnStallResult => ({
-    stall: { key, actorId, handle, sessionId, turnId, lastProgressMs, quietMs: Math.max(0, nowMs - lastProgressMs), explicit, reason },
+    stall: { key, actorId, handle, sessionId, turnId, lastProgressMs, quietMs: max(0, nowMs - lastProgressMs), explicit, reason },
     nextCheckMs: null,
   });
   const ev = input.stallSignal;
@@ -819,7 +767,7 @@ export function resolveThreadTurnStall(input: ResolveTurnStallInput): ResolveTur
       && (!primary || !ev.agentId || bareHandle(ev.agentId) === primary.handle),
   );
   if (!primary) {
-    if (!ev || !evMatches || ev.threadId !== rootId) return { stall: null, nextCheckMs: null };
+    if (!ev || !evMatches || ev.threadId !== rootId) return NONE_STALL;
     const h = bareHandle(ev.agentId) || 'lead';
     const actor = actorByHandle.get(h);
     const m = actor ? readActorMeta(actor) : null;
@@ -836,16 +784,16 @@ export function resolveThreadTurnStall(input: ResolveTurnStallInput): ResolveTur
   const sm = readActorStallMeta(m);
   const key = `${rootId}:${primary.handle}:${primary.turnStartedMs}`;
   let lastProgressMs = primary.turnStartedMs;
-  if (sm.progressMs !== null && sm.progressMs >= primary.turnStartedMs) lastProgressMs = Math.max(lastProgressMs, sm.progressMs);
+  if (sm.progressMs !== null) lastProgressMs = max(lastProgressMs, sm.progressMs);
   const tr = input.getTraceUpdatedAt?.(primary.handle) ?? input.getTraceUpdatedAt?.(primary.actorId);
-  if (tr && !tr.done && tr.updatedAt >= primary.turnStartedMs - TRACE_SKEW_MS) lastProgressMs = Math.max(lastProgressMs, tr.updatedAt);
+  if (tr && !tr.done && tr.updatedAt >= primary.turnStartedMs - 2_000) lastProgressMs = max(lastProgressMs, tr.updatedAt);
   for (const r of input.replies ?? []) {
-    if (r.authorKind !== 'agent' || bareHandle(r.author) !== primary.handle) continue;
-    const ts = Math.max(r.updatedAt || 0, r.createdAt || 0);
-    if (ts >= primary.turnStartedMs) lastProgressMs = Math.max(lastProgressMs, ts);
+    if (r.authorKind === 'agent' && bareHandle(r.author) === primary.handle) {
+      lastProgressMs = max(lastProgressMs, r.updatedAt || 0, r.createdAt || 0);
+    }
   }
   const obs = input.observedProgressMs?.get(key);
-  if (obs !== undefined && obs >= primary.turnStartedMs) lastProgressMs = Math.max(lastProgressMs, obs);
+  if (obs !== undefined) lastProgressMs = max(lastProgressMs, obs);
 
   const activeEv = ev && evMatches && lastProgressMs <= ev.receivedAtMs ? ev : null;
   const sessionId = activeEv?.sessionId
@@ -857,20 +805,21 @@ export function resolveThreadTurnStall(input: ResolveTurnStallInput): ResolveTur
   if (sm.explicit || activeEv) {
     const baseMs = activeEv
       ? (lastProgressMs > activeEv.sinceMs && lastProgressMs < activeEv.receivedAtMs ? lastProgressMs : activeEv.sinceMs)
-      : (sm.sinceMs !== null && sm.sinceMs >= primary.turnStartedMs ? Math.max(sm.sinceMs, lastProgressMs) : lastProgressMs);
+      : (sm.sinceMs !== null ? max(sm.sinceMs, lastProgressMs) : lastProgressMs);
     return mkRes(key, primary.actorId, primary.handle, sessionId, turnId, baseMs, true, activeEv?.reason || sm.reason);
   }
-  if (lastProgressMs <= 0 || hasPromptFor(primary.handle)) return { stall: null, nextCheckMs: null };
+  const ph = primary.handle;
+  if (lastProgressMs <= 0 || input.pendingPrompts?.some((p) => p.agentHandle === ph || (ph === 'lead' && isStandingLeadActor(p.agentHandle)))) return NONE_STALL;
   if (nowMs - lastProgressMs >= threshold) {
     return mkRes(key, primary.actorId, primary.handle, sessionId, turnId, lastProgressMs, false, '');
   }
   return { stall: null, nextCheckMs: lastProgressMs + threshold };
 }
 
-async function readErrorBody(res: Response): Promise<{ readonly error: string; readonly statusField: string }> {
+async function readErrorBody(res: Response): Promise<{ readonly error: string; readonly statusField: string; readonly code: string }> {
   const d: unknown = await res.json().catch(() => null);
   const r = isRec(d) ? d : null;
-  return { error: pick(r, 'error', 'message') || `Request failed (HTTP ${res.status})`, statusField: str(r?.['status']).toLowerCase() };
+  return { error: pick(r, 'error', 'message') || `Request failed (HTTP ${res.status})`, statusField: low(r?.['status']), code: str(r?.['code']) };
 }
 
 const resolveClient = (client?: Pick<ImpClient, 'fetch'>, fetchFn?: typeof fetch): Pick<ImpClient, 'fetch'> =>
@@ -886,14 +835,6 @@ const postJson = (
 ): Promise<Response> => swarmFetch(cl, withStore(path, storeId), {
   method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(body), ...(sig ? { signal: sig } : {}),
 }, fx);
-
-function looksDirectStore(client: Pick<ImpClient, 'fetch'>, doc?: Document): boolean {
-  const r = client as unknown as Rec;
-  if (r['directStore'] === false) return false;
-  if (r['directStore'] || r['mode'] === 'direct' || (typeof r['baseUrl'] === 'string' && r['baseUrl'].includes('/stores/'))) return true;
-  return Boolean(doc?.querySelector?.('meta[name="imp-static-shell"][content="1"]'))
-    && !doc?.querySelector?.('meta[name="imp-instance-id"]')?.getAttribute('content')?.trim();
-}
 
 /** Dispatches `POST /api/inbox/{id}/respond` for an inline permission or decision prompt action. */
 export async function respondThreadPrompt(opts: {
@@ -915,8 +856,8 @@ export async function respondThreadPrompt(opts: {
       opts.fetchFn,
     );
     if (res.ok) return { ok: true, status: res.status };
-    const { error, statusField } = await readErrorBody(res);
-    return { ok: false, status: res.status, alreadyTerminal: res.status === 409 && TERMINAL_STATUSES.has(statusField), error };
+    const { error, statusField, code } = await readErrorBody(res);
+    return { ok: false, status: res.status, alreadyTerminal: res.status === 409 && (code === 'E_INVALID_STATE' || TERMINAL_STATUSES.has(statusField)), error };
   } catch (err) {
     return { ok: false, status: 0, alreadyTerminal: false, error: errText(err, opts.signal?.aborted, 'Network error submitting response.') };
   }
@@ -942,17 +883,14 @@ export async function cancelStalledTurn(opts: {
   const clientOpId = mintClientOpId(opts.nowMs ?? Date.now());
   const sig = opts.signal ?? new AbortController().signal;
   try {
-    if (looksDirectStore(cl, opts.doc)) {
-      const direct = await (await import('./swarm_aux.js')).tryDirectSessionTurnCancel({
-        client: cl, fetchFn: opts.fetchFn, storeId, clientOpId,
-        handle: opts.stall.handle || opts.stall.actorId,
-        sessionId: opts.stall.sessionId, turnId: opts.stall.turnId,
-        rootId: opts.rootId, channel: opts.channel, signal: sig,
-      });
-      if (direct) return direct;
-    }
-    const { agentOrPoolApiPath } = await import('./agent_lifecycle.js');
-    const res = await postJson(cl, `${agentOrPoolApiPath(opts.stall.actorId)}/stop`, storeId, {
+    const direct = await (await import('./swarm_aux.js')).tryDirectSessionTurnCancel({
+      client: cl, fetchFn: opts.fetchFn, storeId, clientOpId,
+      handle: opts.stall.handle || opts.stall.actorId,
+      sessionId: opts.stall.sessionId, turnId: opts.stall.turnId,
+      rootId: opts.rootId, channel: opts.channel, signal: sig,
+    });
+    if (direct) return direct;
+    const res = await postJson(cl, `${(await import('./agent_lifecycle.js')).agentOrPoolApiPath(opts.stall.actorId)}/stop`, storeId, {
       reason: 'user_requested',
       ...(opts.stall.sessionId ? { session_id: opts.stall.sessionId } : {}),
       ...(opts.stall.turnId ? { turn_id: opts.stall.turnId } : {}),
@@ -992,8 +930,7 @@ export async function retryStalledTurn(opts: {
   const storeId = (opts.storeId ?? '').trim();
   try {
     if (mode === 'stop') {
-      const { agentOrPoolApiPath } = await import('./agent_lifecycle.js');
-      const rRes = await postJson(cl, `${agentOrPoolApiPath(opts.stall.actorId)}/resume`, storeId, { client_op_id: mintClientOpId(nowMs) }, opts.signal, opts.fetchFn);
+      const rRes = await postJson(cl, `${(await import('./agent_lifecycle.js')).agentOrPoolApiPath(opts.stall.actorId)}/resume`, storeId, { client_op_id: mintClientOpId(nowMs) }, opts.signal, opts.fetchFn);
       if (!rRes.ok) return { ok: false, error: (await readErrorBody(rRes)).error, cancelledMode: mode };
     }
     const text = `@${opts.stall.handle} please retry — the previous turn stalled.`;
@@ -1006,8 +943,7 @@ export async function retryStalledTurn(opts: {
         ? { ok: false, error: entry.error?.message || 'Could not send retry message.', cancelledMode: mode }
         : { ok: true };
     }
-    const { SWARM_REPLY_PATH } = await import('./swarm_direct.js');
-    const res = await postJson(cl, SWARM_REPLY_PATH, storeId, {
+    const res = await postJson(cl, (await import('./swarm_direct.js')).SWARM_REPLY_PATH, storeId, {
       thread_id: opts.rootId, node_id: opts.rootId, channel, body: text, mentions: [opts.stall.actorId], client_op_id: mintClientOpId(nowMs),
     }, opts.signal, opts.fetchFn);
     return res.ok ? { ok: true } : { ok: false, error: (await readErrorBody(res)).error, cancelledMode: mode };
@@ -1030,7 +966,6 @@ interface MountedCard {
   prompt: ThreadPermissionPrompt;
 }
 
-const setText = (el: Node, text: string): void => { if (el.textContent !== text) el.textContent = text; };
 const mkEl = <T extends HTMLElement>(doc: Document, tag: string, cls: string, part?: string, role?: string): T => {
   const e = doc.createElement(tag) as T;
   e.className = cls;
@@ -1046,9 +981,9 @@ const mkBtn = (doc: Document, action: string, label: string, variant: ButtonVari
 const setBtnBusy = (b: ImpButton, dis: boolean, loading: boolean, label: string): void => {
   b.disabled = dis; b.loading = loading; setText(b, label);
 };
-const makeIcon = (doc: Document, name: string): ImpIcon => {
-  const ic = Object.assign(mkEl<ImpIcon>(doc, 'imp-icon', 'swarm-thread-perm-icon'), { name, size: 'sm' as const });
-  ic.setAttribute('aria-hidden', 'true');
+const makeIcon = (doc: Document, name: 'shield-alert' | 'alert-triangle'): ImpIcon => {
+  const ic = mkIc(doc, name);
+  ic.className = 'stp-ic';
   return ic;
 };
 
@@ -1060,23 +995,22 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
   const { doc, ctx, bus, feed, previewStore, now } = opts;
   const sig = ctx.signal;
   ensureThreadPromptsCss(doc);
-  defineBadge(); defineButton(); defineDecisionCard(); defineIcon();
 
   const el = mkEl<HTMLElement>(doc, 'section', 'swarm-thread-prompts', 'thread-prompts');
   el.setAttribute('aria-label', 'Thread approvals and turn status');
   el.hidden = true;
-  const srEl = mkEl<HTMLSpanElement>(doc, 'span', 'swarm-thread-prompts-sr', undefined, 'status');
+  const srEl = mkEl<HTMLSpanElement>(doc, 'span', 'stp-sr', undefined, 'status');
   srEl.setAttribute('aria-live', 'polite');
 
   const stallEl = mkEl<HTMLDivElement>(doc, 'div', 'swarm-thread-stall', 'thread-stall-banner', 'region');
   stallEl.setAttribute('aria-label', 'Turn status');
   stallEl.hidden = true;
-  const stallHead = mkEl<HTMLDivElement>(doc, 'div', 'swarm-thread-perm-head');
-  const stallText = mkEl<HTMLSpanElement>(doc, 'span', 'swarm-thread-stall-text', 'thread-stall-text');
+  const stallHead = mkEl<HTMLDivElement>(doc, 'div', 'stp-hd');
+  const stallText = mkEl<HTMLSpanElement>(doc, 'span', 'stp-st', 'thread-stall-text');
   stallHead.append(makeIcon(doc, 'alert-triangle'), stallText);
-  const stallErr = mkEl<HTMLParagraphElement>(doc, 'p', 'swarm-thread-perm-err', undefined, 'alert');
+  const stallErr = mkEl<HTMLParagraphElement>(doc, 'p', 'stp-e', undefined, 'alert');
   stallErr.hidden = true;
-  const stallActions = mkEl<HTMLDivElement>(doc, 'div', 'swarm-thread-perm-actions');
+  const stallActions = mkEl<HTMLDivElement>(doc, 'div', 'stp-act');
   const cancelBtn = mkBtn(doc, 'cancel-turn', 'Cancel', 'secondary');
   const retryBtn = mkBtn(doc, 'retry-turn', 'Retry', 'primary');
   const dismissBtn = mkBtn(doc, 'dismiss-stall', 'Dismiss', 'ghost');
@@ -1112,14 +1046,12 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
   const clearTick = (): void => { if (tickTimer !== null) { clearTimeout(tickTimer); tickTimer = null; } };
   const clearStallTimer = (): void => { if (stallTimer !== null) { clearTimeout(stallTimer); stallTimer = null; } };
   const clearTimers = (): void => { clearTick(); clearStallTimer(); };
+  const on = (t: EventTarget | undefined, ev: string, fn: (e: Event) => void): void => t?.addEventListener?.(ev, fn, { signal: sig });
   sig.addEventListener('abort', clearTimers, { once: true });
 
   const markResolved = (id: string, version: number): void => {
-    resolvedVersions.set(id, Math.max(version, resolvedVersions.get(id) ?? 0));
-    if (resolvedVersions.size > MAX_RESOLVED_CACHE) {
-      const oldest = resolvedVersions.keys().next().value;
-      if (oldest !== undefined) resolvedVersions.delete(oldest);
-    }
+    resolvedVersions.set(id, max(version, resolvedVersions.get(id) ?? 0));
+    if (resolvedVersions.size > 128) resolvedVersions.delete(resolvedVersions.keys().next().value!);
     pendingAction.delete(id);
     promptErrors.delete(id);
   };
@@ -1142,7 +1074,7 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
       const t = now();
       for (const c of cards.values()) applyCardTimer(c, t);
       if (activeStall && activeStallCancelled === null) {
-        setText(stallText, formatStallMessage({ handle: activeStall.handle, quietMs: Math.max(0, t - activeStall.lastProgressMs) }));
+        setText(stallText, formatStallMessage({ handle: activeStall.handle, quietMs: max(0, t - activeStall.lastProgressMs) }));
       }
       scheduleTick();
     }, 1000);
@@ -1151,40 +1083,67 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
   const scheduleStallCheck = (nextMs: number | null, nowMs: number): void => {
     clearStallTimer();
     if (nextMs === null || sig.aborted || doc.hidden) return;
-    const delay = Math.max(25, Math.min(MAX_TIMER_DELAY_MS, nextMs - nowMs + 25));
+    const delay = max(25, Math.min(60_000, nextMs - nowMs + 25));
     stallTimer = setTimeout(() => {
       stallTimer = null;
       if (!sig.aborted) bump();
     }, delay);
   };
 
-  const submitPromptAction = (prompt: ThreadPermissionPrompt, action: ThreadPromptAction): void => {
-    if (sig.aborted || pendingAction.has(prompt.id)) return;
-    pendingAction.set(prompt.id, action.key);
-    promptErrors.delete(prompt.id);
-    bump();
-    const storeId = opts.getStoreId();
-    void respondThreadPrompt({
-      prompt,
-      action,
-      storeId,
-      client: opts.client,
-      fetchFn: opts.fetchFn,
-      signal: sig,
-      nowMs: now(),
-    }).then((res) => {
-      if (sig.aborted) return;
-      if (res.ok || res.alreadyTerminal) {
-        markResolved(prompt.id, prompt.version);
-        doc.dispatchEvent?.(new CustomEvent(THREAD_TOOL_ACCESS_SYNC_EVENT, {
-          detail: { kind: 'resolved', id: prompt.id, ...(storeId ? { storeId } : {}), source: 'swarm.thread' },
-        }));
-      } else {
-        pendingAction.delete(prompt.id);
-        promptErrors.set(prompt.id, res.error);
-      }
+  const confirming = new Set<string>();
+  const isOffline = (): boolean => ctx.state.sync?.peek().phase === 'offline' || globalThis.navigator?.onLine === false;
+  let pendingFocusId = pendingDecisionFocus(doc, opts.getStoreId())?.decisionId ?? '';
+  const focusDecisionCard = (id: string): boolean => {
+    const c = id ? cards.get(id) : undefined;
+    if (!c || el.hidden) return false;
+    pendingFocusId = '';
+    pendingDecisionFocus(doc, opts.getStoreId(), id);
+    c.root.scrollIntoView?.({ block: 'nearest' });
+    c.root.focus?.({ preventScroll: true });
+    return true;
+  };
+
+  const submitPromptAction = (prompt: ThreadPermissionPrompt, action: ThreadPromptAction, opener?: HTMLElement): void => {
+    if (sig.aborted || pendingAction.has(prompt.id) || confirming.has(prompt.id)) return;
+    const storeId = opts.getStoreId(), ep = ctx.state.sync?.peek().storeEpoch;
+    const send = (): void => {
+      if (sig.aborted || pendingAction.has(prompt.id)) return;
+      pendingAction.set(prompt.id, action.key);
+      promptErrors.delete(prompt.id);
       bump();
-    });
+      void respondThreadPrompt({
+        prompt, action, storeId, client: opts.client, fetchFn: opts.fetchFn, signal: sig, nowMs: now(),
+      }).then((res) => {
+        if (sig.aborted) return;
+        if (res.ok || res.alreadyTerminal) {
+          markResolved(prompt.id, prompt.version);
+          emitResolved(doc, prompt.id, storeId, 'swarm.thread');
+        } else {
+          pendingAction.delete(prompt.id);
+          promptErrors.set(prompt.id, res.error);
+        }
+        bump();
+      });
+    };
+    if (!action.confirm) { send(); return; }
+    const failOff = (): boolean => {
+      if (!isOffline()) return false;
+      promptErrors.set(prompt.id, action.door === 'one_way' ? 'Unavailable offline (E_OFFLINE_ONE_WAY).' : 'Unavailable offline.');
+      bump();
+      return true;
+    };
+    if (failOff()) return;
+    confirming.add(prompt.id);
+    const focusOp = (): void => { if (opener?.isConnected !== false && opener && doc.activeElement !== opener) opener.focus?.({ preventScroll: true }); };
+    focusOp();
+    void askConfirm(action.confirm, doc, sig, opts.confirm).then((ok) => {
+      confirming.delete(prompt.id);
+      if (sig.aborted || !ok || opts.getStoreId() !== storeId || ctx.state.sync?.peek().storeEpoch !== ep) {
+        if (!sig.aborted) focusOp();
+        return;
+      }
+      if (!failOff()) send();
+    }, () => { confirming.delete(prompt.id); });
   };
 
   const syncCard = (prompt: ThreadPermissionPrompt, nowMs: number): MountedCard => {
@@ -1192,18 +1151,20 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
     if (!c) {
       const root = mkEl<ImpDecisionCard>(doc, 'imp-decision-card', 'swarm-thread-perm', 'thread-permission-card', 'region');
       root.dataset['inboxId'] = prompt.id;
-      const head = mkEl<HTMLDivElement>(doc, 'div', 'swarm-thread-perm-head');
+      root.dataset['decisionId'] = prompt.id;
+      root.tabIndex = -1;
+      const head = mkEl<HTMLDivElement>(doc, 'div', 'stp-hd');
       const icon = makeIcon(doc, 'shield-alert');
-      const title = mkEl<HTMLSpanElement>(doc, 'span', 'swarm-thread-perm-title', 'thread-permission-title');
-      const timer = Object.assign(mkEl<ImpBadge>(doc, 'imp-badge', 'swarm-thread-perm-timer', 'thread-permission-timer'), {
+      const title = mkEl<HTMLSpanElement>(doc, 'span', 'stp-t', 'thread-permission-title');
+      const timer = Object.assign(mkEl<ImpBadge>(doc, 'imp-badge', 'stp-tm', 'thread-permission-timer'), {
         variant: 'soft' as const, size: 'sm' as const, tone: 'warn' as const,
       });
       head.append(icon, title, timer);
-      const cmd = mkEl<HTMLElement>(doc, 'code', 'swarm-thread-perm-cmd', 'thread-permission-command');
-      const meta = mkEl<HTMLParagraphElement>(doc, 'p', 'swarm-thread-perm-meta');
-      const err = mkEl<HTMLParagraphElement>(doc, 'p', 'swarm-thread-perm-err', undefined, 'alert');
+      const cmd = mkEl<HTMLElement>(doc, 'code', 'stp-cmd', 'thread-permission-command');
+      const meta = mkEl<HTMLParagraphElement>(doc, 'p', 'stp-m');
+      const err = mkEl<HTMLParagraphElement>(doc, 'p', 'stp-e', undefined, 'alert');
       meta.hidden = err.hidden = true;
-      const actionsEl = mkEl<HTMLDivElement>(doc, 'div', 'swarm-thread-perm-actions');
+      const actionsEl = mkEl<HTMLDivElement>(doc, 'div', 'stp-act');
       root.append(head, cmd, meta, err, actionsEl);
       c = { root, icon, title, timer, cmd, meta, err, actionsEl, buttons: new Map(), actionsSig: '', prompt };
       cards.set(prompt.id, c);
@@ -1217,11 +1178,9 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
     if (c.icon.name !== iconName) c.icon.name = iconName;
     setText(c.title, prompt.heading);
     setText(c.cmd, prompt.command);
-    c.meta.hidden = !prompt.meta;
-    setText(c.meta, prompt.meta);
-    const errMsg = promptErrors.get(prompt.id) ?? '';
-    c.err.hidden = !errMsg;
-    setText(c.err, errMsg);
+    const setOpt = (e: HTMLElement, t: string) => { e.hidden = !t; setText(e, t); };
+    setOpt(c.meta, prompt.meta);
+    setOpt(c.err, promptErrors.get(prompt.id) ?? '');
     applyCardTimer(c, nowMs);
 
     const aSig = prompt.actions.map((a) => `${a.key}:${a.label}:${a.variant}:${a.actionAttr}`).join('|');
@@ -1234,10 +1193,10 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
         btn.dataset['optionId'] = act.optionId;
         if (act.title) btn.title = act.title;
         const key = act.key, ref = c;
-        btn.addEventListener('click', () => {
+        on(btn, 'imp-action', () => {
           const cur = ref.prompt.actions.find((x) => x.key === key);
-          if (cur) submitPromptAction(ref.prompt, cur);
-        }, { signal: sig });
+          if (cur) submitPromptAction(ref.prompt, cur, btn);
+        });
         c.buttons.set(key, btn);
         nodes.push(btn);
       }
@@ -1287,39 +1246,42 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
       if (same) bump();
     });
   };
-  cancelBtn.addEventListener('click', () => runStallAction('cancel'), { signal: sig });
-  retryBtn.addEventListener('click', () => runStallAction('retry'), { signal: sig });
-
-  dismissBtn.addEventListener('click', () => {
+  on(cancelBtn, 'click', () => runStallAction('cancel'));
+  on(retryBtn, 'click', () => runStallAction('retry'));
+  on(dismissBtn, 'click', () => {
     const st = activeStall;
     if (!st || stallPending) return;
     cancelledStalls.delete(st.key);
     dismissedStalls.add(st.key);
     stallError = '';
     bump();
-  }, { signal: sig });
+  });
 
   if (!sig.aborted) {
-    doc.addEventListener?.('visibilitychange', () => {
+    const sameStore = (d: Rec): boolean => {
+      const a = str(d['storeId']), b = opts.getStoreId().trim();
+      return !a || !b || a === b;
+    };
+    const onDoc = (t: string, fn: (ev: Event) => void): void => on(doc, t, fn);
+    onDoc('visibilitychange', () => {
       if (sig.aborted) return;
       if (doc.hidden) clearTimers();
       else if (opts.threadIdSig.peek()) bump();
-    }, { signal: sig });
-
-    doc.addEventListener?.(THREAD_TOOL_ACCESS_SYNC_EVENT, (ev) => {
+    });
+    onDoc(THREAD_TOOL_ACCESS_SYNC_EVENT, (ev) => {
       const d = (ev as CustomEvent<unknown>).detail;
-      if (!isRec(d) || str(d['source']) === 'swarm.thread' || str(d['kind']) !== 'resolved') return;
-      const id = str(d['id']);
+      if (!isRec(d) || str(d['source']) === 'swarm.thread' || str(d['kind']) !== 'resolved' || !sameStore(d)) return;
+      const id = str(d['id']), cur = id ? cards.get(id) : undefined;
       if (!id) return;
-      const evStore = str(d['storeId']);
-      const curStore = opts.getStoreId().trim();
-      if (evStore && curStore && evStore !== curStore) return;
-      const cur = cards.get(id);
       markResolved(id, cur ? cur.prompt.version : 0);
       if (cur) bump();
-    }, { signal: sig });
-
-    doc.addEventListener?.(TURN_STALL_EVENT, (ev) => {
+    });
+    onDoc(OPEN_DECISION_EVENT, (ev) => {
+      const d = (ev as CustomEvent<unknown>).detail;
+      const id = !sig.aborted && isRec(d) && sameStore(d) ? str(d['decisionId']) : '';
+      if (id) { pendingFocusId = id; focusDecisionCard(id); }
+    });
+    onDoc(TURN_STALL_EVENT, (ev) => {
       const parsed = parseTurnStallEvent((ev as CustomEvent<unknown>).detail, now());
       if (!parsed) return;
       if (parsed.clear) {
@@ -1331,7 +1293,7 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
         return;
       }
       stallEventSig.value = parsed.signal;
-    }, { signal: sig });
+    });
   }
 
   const hideAll = (): void => {
@@ -1448,29 +1410,17 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
 
     const nextIds = prompts.map((p) => p.id).join('\0');
     const prevIdSet = new Set(lastPromptIds ? lastPromptIds.split('\0') : []);
-    let newestCard: HTMLElement | null = null;
-    let layoutChanged = false;
-    const shouldShow = prompts.length > 0 || shownStall !== null;
-    const wasHidden = el.hidden;
-    const wasStallHidden = stallEl.hidden;
+    let newestCard: HTMLElement | null = null, layoutChanged = false;
+    const shouldShow = Boolean(prompts.length || shownStall);
+    const wasHidden = el.hidden, wasStallHidden = stallEl.hidden;
 
     opts.preserveBottom(() => {
       const keep = new Set(prompts.map((p) => p.id));
-      for (const [id, c] of cards) {
-        if (!keep.has(id)) {
-          c.root.remove();
-          cards.delete(id);
-          layoutChanged = true;
-        }
-      }
+      for (const [id, c] of cards) if (!keep.has(id)) { c.root.remove(); cards.delete(id); layoutChanged = true; }
       for (const p of prompts) {
-        const isNew = !prevIdSet.has(p.id);
         const c = syncCard(p, nowMs);
-        if (c.root.parentElement !== el) {
-          el.insertBefore(c.root, stallEl);
-          layoutChanged = true;
-        }
-        if (isNew) newestCard = c.root;
+        if (c.root.parentElement !== el) { el.insertBefore(c.root, stallEl); layoutChanged = true; }
+        if (!prevIdSet.has(p.id)) newestCard = c.root;
       }
       if (shownStall) {
         const isCancelled = shownCancelled !== null;
@@ -1510,7 +1460,9 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
     activeStall = shownStall;
     activeStallCancelled = shownCancelled;
     lastPromptIds = nextIds;
-    if (newestCard) {
+    if (pendingFocusId && focusDecisionCard(pendingFocusId)) {
+      // Focused explicitly requested decision card.
+    } else if (newestCard) {
       (newestCard as HTMLElement).scrollIntoView?.({ block: 'nearest' });
     }
     scheduleStallCheck(shownStall ? null : stallRes.nextCheckMs, nowMs);

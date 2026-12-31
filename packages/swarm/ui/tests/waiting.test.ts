@@ -2274,4 +2274,207 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
     ac2.abort();
     ac3.abort();
   });
+
+  it('forwards storeId and cancelLinkedDecision on linked-decision 409, opens thread or owning view, and confirms cancel fallback', async () => {
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    let nextStatus = 409;
+    let nextDecisionId = 'inb-dec-1';
+    const api = waiting.createHttpWaitingApi({
+      fetchFn: (async (url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        calls.push({ url, body });
+        if (body['cancel_linked_decision'] === true) {
+          if (nextStatus !== 200) {
+            return new Response(JSON.stringify({ ok: false, error: `HTTP ${nextStatus}` }), { status: nextStatus });
+          }
+          return new Response(JSON.stringify({ ok: true, version: 4, changed: true, waiting_on: [] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          ok: false, code: 'E_LINKED_DECISION_OPEN', error: 'linked open decision', decision_id: nextDecisionId,
+        }), { status: 409 });
+      }) as typeof fetch,
+    });
+
+    // 1. Multi-store 409 forwards storeId in imp:open-decision; cancelLinkedDecision forwards storeId + non-empty reason.
+    const events: Array<Record<string, unknown>> = [];
+    const evDoc = new EventTarget();
+    evDoc.addEventListener('imp:open-decision', (ev: Event) => {
+      events.push((ev as CustomEvent<Record<string, unknown>>).detail);
+    });
+    const store = waiting.createWaitingStore({ api, autoSync: false });
+    store.applySnapshot({
+      asOfSeq: 1,
+      items: [{ nodeId: 'm-dec', version: 2, kind: 'message', threadId: 'th-1', linkedMessageIds: [], waitingOn: [wt('human', 'alice')] }],
+    });
+    assert.equal(await store.clearSources([{ nodeId: 'm-dec', waitTarget: 'human:alice' }], {
+      storeId: 'team-b', doc: evDoc as unknown as Document,
+    }), false);
+    assert.deepEqual(events, [{ decisionId: 'inb-dec-1', nodeId: 'm-dec', storeId: 'team-b' }]);
+    assert.equal(store.state.peek().pendingClears.size, 0, '409 rolls back pendingClears');
+
+    // cancelLinkedDecision 403 rolls back cleanly without clearing override.
+    nextStatus = 403;
+    assert.equal(await store.clearSources([{ nodeId: 'm-dec', waitTarget: 'human:alice' }], {
+      storeId: 'team-b', cancelLinkedDecision: true, reason: '   ',
+    }), false);
+    assert.equal(calls.at(-1)!.url, '/api/nodes/m-dec/waiting?store_id=team-b');
+    assert.equal(calls.at(-1)!.body['cancel_linked_decision'], true);
+    assert.ok(typeof calls.at(-1)!.body['reason'] === 'string' && (calls.at(-1)!.body['reason'] as string).trim().length > 0);
+    assert.equal('chosen_option_id' in calls.at(-1)!.body, false);
+    assert.equal(store.state.peek().pendingClears.size, 0);
+    assert.equal(store.state.peek().overrides.has('m-dec'), false);
+
+    // cancelLinkedDecision 200 clears wait and forwards explicit reason + storeId.
+    nextStatus = 200;
+    assert.equal(await store.clearSources([{ nodeId: 'm-dec', waitTarget: 'human:alice' }], {
+      storeId: 'team-b', cancelLinkedDecision: true, reason: 'cancelled from chat',
+    }), true);
+    assert.equal(calls.at(-1)!.body['reason'], 'cancelled from chat');
+    assert.deepEqual(store.state.peek().overrides.get('m-dec')?.waitingOn, []);
+
+    // 2. bindFeedWaiting opens the message thread via onActivateWait on 409 and queues pending decision focus;
+    //    for excluded decisions (flywheel / task-only / cos / quorum), routes to owning view when slot exists,
+    //    or settles a 6_000ms toast with Cancel decision -> confirmGate -> cancelLinkedDecision.
+    const activated: Array<{ key: string; mid: string | undefined }> = [];
+    const dispatched: Array<{ cmd: string; args: unknown }> = [];
+    const slots = new Set<string>();
+    const nodeMap = new Map<string, NodeRecord>();
+    const toasts: Array<{ message?: string; tone?: string; durationMs?: number; action?: { label: string; onAction: () => void | Promise<void> } }> = [];
+    const confirms: Array<Record<string, unknown>> = [];
+    let confirmResult = false;
+    class EvFakeDoc extends FakeDoc {
+      private et = new EventTarget();
+      override addEventListener(type: string, fn: (ev: unknown) => void, opts?: AddEventListenerOptions): void {
+        this.et.addEventListener(type, fn as EventListener, opts);
+      }
+      override removeEventListener(type?: string, fn?: unknown): void {
+        if (type && fn) this.et.removeEventListener(type, fn as EventListener);
+      }
+      dispatchEvent(ev: Event): boolean { return this.et.dispatchEvent(ev); }
+      override querySelector(sel: string): unknown {
+        const m = /^button\[data-slot-id="([^"]+)"\]/.exec(sel);
+        if (m) return slots.has(m[1]!) ? {} : null;
+        return super.querySelector(sel);
+      }
+    }
+    const fDoc = new EvFakeDoc();
+    const fHost = fDoc.createElement('div');
+    const fArt = fDoc.createElement('article');
+    fArt.className = 'swarm-entry';
+    fArt.dataset['messageId'] = 'th-1';
+    fHost.appendChild(fArt);
+    const fAc = new AbortController();
+    const fBus = busMod.acquireSwarmBus(fDoc as unknown as Document, fAc.signal);
+    const fStore = waiting.acquireWaitingStore(fBus);
+    fStore.configure({
+      api,
+      autoSync: false,
+      confirm: async (o: Record<string, unknown>) => { confirms.push(o); return confirmResult; },
+      onToast: (o: Record<string, unknown>) => { toasts.push(o as typeof toasts[number]); },
+    } as never);
+    fStore.applySnapshot({
+      asOfSeq: 2,
+      items: [{ nodeId: 'rep-1', version: 1, kind: 'message', threadId: 'th-1', linkedMessageIds: [], waitingOn: [wt('human', 'alice')] }],
+    });
+    const emptyQ = signal({ items: [] as NodeRecord[] });
+    const fSync = signal(mkSync({ storeId: 'team-b', phase: 'live', lastSeq: 2 }));
+    const fPane = waiting.bindFeedWaiting({
+      doc: fDoc as unknown as Document,
+      feed: fHost as unknown as ParentNode,
+      ctx: {
+        state: { sync: fSync, node: (id: string) => ({ peek: () => nodeMap.get(id) ?? null }) },
+        signal: fAc.signal,
+        dispatch: async (cmd: string, args: unknown) => { dispatched.push({ cmd, args }); return { ok: true }; },
+      } as never,
+      bus: fBus,
+      getSelf: () => 'alice',
+      getStoreId: () => 'team-b',
+      onActivateWait: (rw, mid) => { activated.push({ key: rw.key, mid }); },
+    }, undefined, emptyQ);
+    fPane.start(
+      emptyQ,
+      emptyQ,
+      signal({ graph: { messagesById: new Map([['th-1', { id: 'th-1', rootId: 'th-1' } as never]]) }, selfId: 'alice' }),
+      signal({}),
+      signal({ byMessage: new Map(), byThread: new Map() }),
+      () => {},
+    );
+    const clickClear = (): void => {
+      const btn = fArt.querySelector('.swarm-wait-clear');
+      assert.ok(btn, 'wait clear button mounted');
+      btn.click();
+    };
+
+    // (a) Inline-eligible decision in feed: opens thread via onActivateWait + 6000ms toast with Open/Cancel action.
+    nextDecisionId = 'inb-inline-1';
+    clickClear();
+    await sleep(30);
+    assert.deepEqual(activated, [{ key: 'me', mid: 'th-1' }]);
+    const t1 = toasts.at(-1);
+    assert.equal(t1?.message, 'Resolve or cancel linked decision first');
+    assert.equal(t1?.durationMs, 6_000);
+    assert.ok(t1?.action && (t1.action.label === 'Open' || t1.action.label === 'Cancel decision'), `got ${JSON.stringify(t1)}`);
+    // Pending focus recorded for team-b, ignored for wrong store.
+    const briefSrc = await import('../brief_sources.ts');
+    assert.equal(briefSrc.pendingDecisionFocus(fDoc as unknown as Document, 'other')?.decisionId, undefined);
+    assert.equal(briefSrc.pendingDecisionFocus(fDoc as unknown as Document, 'team-b')?.decisionId, 'inb-inline-1');
+
+    // (b) Excluded Flywheel decision with flywheel nav slot -> Open navigates to flywheel.
+    slots.add('flywheel');
+    nextDecisionId = 'inbox_decision_fw_7';
+    activated.length = 0;
+    clickClear();
+    await sleep(30);
+    assert.equal(activated.length, 0, 'excluded flywheel decision should not open chat thread');
+    const tFw = toasts.at(-1);
+    assert.equal(tFw?.durationMs, 6_000);
+    assert.equal(tFw?.action?.label, 'Open');
+    await tFw!.action!.onAction();
+    assert.deepEqual(dispatched.at(-1), { cmd: 'workbench.navigate', args: { view: 'flywheel', focus: 'inbox_decision_fw_7' } });
+
+    // (c) Excluded task-only/quorum decision with tasks nav slot -> Open navigates to tasks?task=task-42.
+    slots.clear();
+    slots.add('tasks');
+    nextDecisionId = 'inb-q-1';
+    nodeMap.set('inb-q-1', mkNode('inb-q-1', ['inbox', 'decision:v1', 'status:pending'], {
+      inbox_kind: 'decision_request', required_approvals: 2, task_id: 'task-42',
+    }));
+    clickClear();
+    await sleep(30);
+    const tTask = toasts.at(-1);
+    assert.equal(tTask?.action?.label, 'Open');
+    await tTask!.action!.onAction();
+    assert.deepEqual(dispatched.at(-1), { cmd: 'workbench.navigate', args: { view: 'tasks', task: 'task-42' } });
+
+    // (d) Excluded decision with no owning nav slot -> Cancel decision -> confirmGate (false = 0 POSTs, true = cancel_linked_decision).
+    slots.clear();
+    nextDecisionId = 'inbox_decision_fw_8';
+    clickClear();
+    await sleep(30);
+    const tCancel = toasts.at(-1);
+    assert.equal(tCancel?.durationMs, 6_000);
+    assert.equal(tCancel?.action?.label, 'Cancel decision');
+    const beforeCancel = calls.length;
+    confirmResult = false;
+    await tCancel!.action!.onAction();
+    await sleep(10);
+    assert.equal(confirms.length, 1);
+    assert.equal(calls.length, beforeCancel, 'dismissing confirmGate sends 0 cancel requests');
+    confirmResult = true;
+    nextStatus = 200;
+    await tCancel!.action!.onAction();
+    await sleep(20);
+    assert.equal(calls.length, beforeCancel + 1);
+    assert.equal(calls.at(-1)!.url, '/api/nodes/rep-1/waiting?store_id=team-b');
+    assert.equal(calls.at(-1)!.body['cancel_linked_decision'], true);
+    assert.ok(String(calls.at(-1)!.body['reason']).trim().length > 0);
+    assert.equal('chosen_option_id' in calls.at(-1)!.body, false);
+
+    // (e) Aborting pane cleans up listeners and does not duplicate on remount.
+    fAc.abort();
+    activated.length = 0;
+    fDoc.dispatchEvent(new CustomEvent('imp:open-decision', { detail: { decisionId: 'inb-after', nodeId: 'rep-1', storeId: 'team-b' } }));
+    assert.equal(activated.length, 0);
+    store.reset();
+  });
 });
