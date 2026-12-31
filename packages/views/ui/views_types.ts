@@ -1491,8 +1491,20 @@ function compileViewSpecClient(
       return { id, tag: 'imp-markdown', props: { markdown: strOf(o['content']) || textVal } };
     }
     if (kind === 'badge') return { id, tag: 'imp-badge', props: { text: textVal } };
-    if (kind === 'kpi') {
-      return { id, tag: 'imp-kpi', props: { label: strOf(o['title']) || id, value: textVal || '—' } };
+    if (kind === 'kpi' || kind === 'metric_chip') {
+      const srcName = strOf(o['source']);
+      const val: JsonValue = O.hasOwn(queries, srcName) && strOf(o['agg']) === 'count'
+        ? { $fn: 'count', args: [{ $ref: `query.${srcName}` }] }
+        : (textVal || strOf(o['empty_label']) || '—');
+      return {
+        id,
+        tag: 'imp-kpi',
+        props: {
+          label: strOf(o['label']) || strOf(o['title']) || id,
+          value: val,
+          ...(isS(o['unit']) && { unit: o['unit'] }),
+        },
+      };
     }
     if (kind === 'button') {
       const actId = strOf(o['action']);
@@ -1511,7 +1523,15 @@ function compileViewSpecClient(
     }
     if (kind === 'section' || kind === 'card' || kind === 'stack') {
       const kids = isArr(o['atoms']) ? o['atoms'].map((c, j) => lowerAtom(c, idx * 100 + j + 1)) : [];
-      return { id, tag: kind === 'section' ? 'imp-section' : 'imp-stack', ...(kids.length && { children: kids }) };
+      const secProps = kind === 'section'
+        ? { ...(isS(o['title']) && { title: o['title'] }), ...(isB(o['open']) && { open: o['open'] }) }
+        : null;
+      return {
+        id,
+        tag: kind === 'section' ? 'imp-section' : 'imp-stack',
+        ...(secProps && O.keys(secProps).length && { props: secProps }),
+        ...(kids.length && { children: kids }),
+      };
     }
     return { id, tag: 'imp-markdown', props: { markdown: textVal } };
   };
@@ -2096,8 +2116,15 @@ export function createDirectViewsBackend(opts: {
       if (!rev) throw mkErr('E_NOT_FOUND', `Revision v${targetVer} not found`, 404);
       const nextVer = cls.class_version + 1, exp = req.expected_version ?? det.record.node_version;
       const nextCls: ViewClassBody = { ...cls, class_version: nextVer, lkg_version: nextVer, prev_version: cls.lkg_version, spec: rev.spec, spec_sha256: rev.spec_sha256 };
+      const revId = `vrev_${cls.id}_v${nextVer}`;
+      const revBody: ViewRevisionBody = {
+        id: revId, class_id: cls.id, slug: cls.slug, version: nextVer, paradigm: cls.paradigm, spec: rev.spec, spec_sha256: rev.spec_sha256,
+        params_schema: cls.params_schema, capabilities: cls.capabilities, data_ownership: cls.data_ownership, staged: false,
+        created_by: host?.getViewerUserName?.() || 'human:owner', created_at_ms: stampFor(opId),
+      };
       await sigCommit(opId, [{ NodeVersion: { id: cls.id, expected: exp } }], [
         { PutNode: { id: cls.id, tags: ['view_class', `view:slug:${cls.slug}`, `status:${cls.lifecycle}`], body: nextCls as unknown as JsonObject } },
+        { PutNode: { id: revId, tags: ['view_revision', `view:class:${cls.id}`], body: revBody as unknown as JsonObject } },
       ], sig);
       return { record: { ...det.record, node_version: exp + 1, class: nextCls }, reverted_to_version: targetVer };
     },
@@ -2120,7 +2147,7 @@ export function createDirectViewsBackend(opts: {
         live_instances: liveInsts, owned_triggers: [], shared_reads_untouched: c.data_ownership.shared_reads,
         registered_surfaces: [...new Set(liveInsts.map((x) => x.surface))],
         owned_data_summary: { view_records: recs.length, view_annotations: anns.length, view_saved_filters: sfs.length, view_rollups: rolls.length, view_revisions: det.revisions?.length ?? 0, estimated_bytes: 0, markdown_paths: [] },
-        confirm: { title: `Delete ${c.title}`, summary: `Delete view '${c.slug}' (${liveInsts.length} live instances).`, blast_radius: `${liveInsts.length} instances`, confirm_label: 'Delete view', require_match: c.slug },
+        confirm: { title: `Delete view '${c.title}'`, summary: `Delete view '${c.slug}' (${liveInsts.length} live instances).`, blast_radius: `${liveInsts.length} instances`, confirm_label: 'Delete view', ...(req.data_policy === 'purge_now' && { require_match: c.slug }) },
       };
     },
     async deleteClass(req: ViewClassDeleteReq, sig: AbortSignal, opId = opts.mintOpId()): Promise<ViewClassDeleteResp> {
@@ -2243,7 +2270,9 @@ export function createDirectViewsBackend(opts: {
       return { triggers, truncated: false };
     },
     async setTriggerPresence(req: ViewTriggerPresenceReq, sig: AbortSignal, opId = opts.mintOpId()): Promise<ViewTriggerPresenceResp> {
-      const key = `state:${host?.getViewerUserName?.() || 'human'}:view_presence:${req.instance_id}`;
+      // Avoid the reserved `state:<actor>:<key>` namespace: `getViewerUserName()` is a display
+      // name (e.g. `tester`), not the authenticated Store principal (`human:<id>`).
+      const key = `view_presence:${cleanTagSlug(host?.getViewerUserName?.() || 'human')}:${req.instance_id}`;
       await sigCommit(opId, [], [{
         PutNode: { id: key, tags: ['view_presence'], body: { instance_id: req.instance_id, client_id: req.client_id, subscribed: req.subscribed, updated_at_ms: stampFor(opId) } },
       }], sig);

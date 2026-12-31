@@ -674,6 +674,37 @@ describe('workbench Direct-Store adapter (Option B)', () => {
     assert.deepEqual(payload['tags'], ['message', 'channel:main']);
     assert.equal(payload['body_omitted'], true);
     assert.deepEqual(payload['delta'], ['removed']);
+
+    // Initial `hello` with `sinceSeq: 0` lifts `eventsFloorSeq` to `head_seq`; once an event
+    // has been seen (`Last-Event-ID` active), a subsequent `hello` preserves the server floor.
+    assert.equal(inbound.find((e) => e['kind'] === 'hello')?.['eventsFloorSeq'], 42);
+    emitSse('hello', {
+      head_seq: 55,
+      store_uid: 'uid-1',
+      schema_version: 9,
+      events_floor_seq: 10,
+      rev_epoch: 'ep_abc123',
+    });
+    assert.equal(inbound.filter((e) => e['kind'] === 'hello')[1]?.['eventsFloorSeq'], 10);
+
+    // `node.tags_added` / `node.tags_removed` translate to `set_tags` SyncDeltaOps (matching host/store.ts).
+    emitSse('store_event', {
+      seq: 52,
+      kind: 'node.tags_removed',
+      actor: 'human:owner',
+      target: 'task-c3',
+      payload: { id: 'task-c3', delta: ['sprint'], tags: ['status:todo', 'task'], version: 2 },
+      created_at: 1700000002000,
+    });
+    const tagDelta = inbound.find((e) => e['kind'] === 'delta' && e['lastSeq'] === 52);
+    assert.deepEqual(tagDelta?.['ops'], [{
+      kind: 'set_tags',
+      id: 'task-c3',
+      tags: ['status:todo', 'task'],
+      delta: ['sprint'],
+      version: 2,
+      updated_at: 1700000002000,
+    }]);
   });
 
   it('honors cache: only-if-cached on POST /api/v1/* reads with 0 transport calls', async (t) => {

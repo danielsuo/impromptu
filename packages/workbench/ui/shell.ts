@@ -21343,11 +21343,10 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   frameHostRef = frameHost;
 
   const confirmTracker = createLocalConfirmTracker(dispatcher, ac.signal);
-  const executeDeclarativeAction = (input: WorkbenchCallActionInput): Promise<unknown> =>
-    options.backend?.callAction
-      ? options.backend.callAction(input)
-      : loadConstructHostModule().then((m) =>
-        m.callPluginWidgetActionHttp(client, input, (prefix) => frameHostRef?.getPluginRecord(prefix)?.name),
+  const executeDeclarativeAction = (i: WorkbenchCallActionInput): Promise<unknown> =>
+    (options.backend?.callAction ?? (dsActive ? backend.callAction : null))?.(i)
+      ?? loadConstructHostModule().then((m) =>
+        m.callPluginWidgetActionHttp(client, i, (p) => frameHostRef?.getPluginRecord(p)?.name),
       );
   const requestSealedConfirm = frameBridge.confirm!;
 

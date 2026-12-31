@@ -13,14 +13,32 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { type Server, createServer } from 'node:net';
+import { createHash, randomUUID } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { type Server, createConnection, createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { deflateSync } from 'node:zlib';
 
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import {
+  buildFirstPartyPluginSpec,
+  composeMvpPlugins,
+  createSettingsContractBridge,
+  type PluginOverlayProxy,
+  readJsonBody,
+  readMvpPlugins,
+  rmDirAsync,
+  sendJson,
+  type SettingsContractBridge,
+  type ShortcutDeclLike,
+  stageUiDirAssets,
+  startPluginOverlayProxy,
+  stopProcAndWait,
+  stripStaticShellMeta,
+  writeUiDirMvpPlugins,
+} from '../../../../clients/web/tests/static_plugin_harness.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CU_DIR = resolve(REPO_ROOT, 'packages/computer');
@@ -180,7 +198,7 @@ async function startFakeSession(
       if (closed) return;
       closed = true;
       await new Promise<void>((r) => server.close(() => r()));
-      rmSync(dir, { recursive: true, force: true });
+      await rmDirAsync(dir);
     },
   };
 
@@ -345,6 +363,8 @@ describe('packages/computer/ui live watch & takeover CDP suite (CU-5)', { skip: 
   const frameCtxs = new Map<string, number>();
   const iframeSessions = new Map<string, string>();
   let allowCuErrors = false;
+  let proxy: PluginOverlayProxy | null = null;
+  let bridge: SettingsContractBridge | null = null;
 
   const ev = async <T = unknown>(body: string, target?: FrameTarget): Promise<T> => {
     const r = await cdp.send('Runtime.evaluate', {
@@ -380,6 +400,9 @@ describe('packages/computer/ui live watch & takeover CDP suite (CU-5)', { skip: 
         toast: document.querySelector('[data-imp-toast-region]')?.textContent?.slice(0, 200),
         active: document.activeElement?.tagName + ':' + document.activeElement?.getAttribute('data-action'),
         drw: document.querySelector('#cu-inspector')?.hasAttribute('open'),
+        a11y: document.querySelector('[data-part="a11y-tree"]')?.textContent?.slice(0, 120),
+        a11yNote: document.querySelector('#cu-inspector')?.textContent?.slice(0, 200),
+        img: (() => { const i = document.querySelector('[data-part="frame-img"]'); return i ? { src: i.src, c: i.complete, w: i.naturalWidth, h: i.hidden } : null; })(),
         ap: document.querySelector('[data-part="approval-banner"]')?.dataset?.approvalId,
         dir: document.documentElement.getAttribute('dir'),
       };
@@ -396,7 +419,7 @@ describe('packages/computer/ui live watch & takeover CDP suite (CU-5)', { skip: 
       };
     `).catch((e: unknown) => String(e));
     const sDiag = sessions.map((s) => ({ sid: s.sid, st: s.state, ctl: s.controls, inp: s.inputs.length }));
-    throw new Error(`timeout waiting for ${label} | f=${JSON.stringify(fDiag)} h=${JSON.stringify(hDiag)} s=${JSON.stringify(sDiag)} bad=${JSON.stringify(badHttp)} pe=${JSON.stringify(pageErrors)} ce=${JSON.stringify(consoleErrors)} urls=${JSON.stringify(netUrls.filter((u) => u.includes('/api/computer/')).slice(-8))}`);
+    throw new Error(`timeout waiting for ${label} | f=${JSON.stringify(fDiag)} h=${JSON.stringify(hDiag)} s=${JSON.stringify(sDiag)} bad=${JSON.stringify(badHttp)} pe=${JSON.stringify(pageErrors)} ce=${JSON.stringify(consoleErrors)} a11yUrls=${JSON.stringify(netUrls.filter((u) => u.includes('/a11y')))} urls=${JSON.stringify(netUrls.filter((u) => u.includes('/api/computer/')).slice(-8))}`);
   };
 
   const getWatchCtx = async (timeoutMs = 12_000): Promise<FrameTarget> => {
@@ -526,21 +549,30 @@ describe('packages/computer/ui live watch & takeover CDP suite (CU-5)', { skip: 
     rtDir = mkdtempSync(join(rtParent, 'imp-cu5-rt-'));
     chmodSync(rtDir, 0o700);
     for (const d of ['home', 'xdg', 'state', 'data']) mkdirSync(join(srvTmp, d), { recursive: true });
+    const uiDir = join(srvTmp, 'ui-dir');
+    const authDir = join(srvTmp, 'auth');
+    mkdirSync(uiDir, { recursive: true });
+    mkdirSync(authDir, { recursive: true });
+    const cuSpec = buildFirstPartyPluginSpec(REPO_ROOT, 'packages/computer');
+    const cuSha16 = cuSpec.sha16;
+    stageUiDirAssets(uiDir, `plugin-assets/computer/${cuSha16}`, {
+      'ui/dist/watch.js': readFileSync(join(CU_DIR, 'ui/dist/watch.js')),
+      'ui/dist/watch_app.js': readFileSync(join(CU_DIR, 'ui/dist/watch_app.js')),
+      'ui/watch.css': readFileSync(join(CU_DIR, 'ui/watch.css')),
+    });
     storePath = join(srvTmp, 'data', 'store.db');
     cfgPath = join(srvTmp, 'xdg', 'config.toml');
-    writeFileSync(cfgPath, [
+    const initialToml = [
       '[ui]',
       'developer_mode = true',
       'user_name = "tester"',
+      `frontend_dir = ${JSON.stringify(uiDir)}`,
       '',
-      '[plugins]',
-      `paths = [${JSON.stringify(CU_DIR)}]`,
-      '',
-      '[plugins.computer]',
+      '[plugins.flywheel]',
       'enabled = true',
-      'allow = ["tools", "events.blocking", "widgets"]',
       '',
-    ].join('\n'), { mode: 0o600 });
+    ].join('\n');
+    writeFileSync(cfgPath, initialToml, { mode: 0o600 });
 
     const env: NodeJS.ProcessEnv = { ...process.env };
     for (const k of Object.keys(env)) {
@@ -553,13 +585,13 @@ describe('packages/computer/ui live watch & takeover CDP suite (CU-5)', { skip: 
       XDG_RUNTIME_DIR: rtDir,
       PATH: `${dirname(IMP_BIN)}:${env['PATH'] ?? ''}`,
       IMP_REPO_ROOT: REPO_ROOT,
-      IMP_UI_ASSETS_ROOT: REPO_ROOT,
       IMP_STORE_NO_DAEMON: '1',
       IMP_NO_DISCOVER_SYNC: '1',
+      IMP_UI_AUTH_DIR: authDir,
     });
 
     const port = await allocPort();
-    baseUrl = `http://127.0.0.1:${port}`;
+    const upstreamUrl = `http://127.0.0.1:${port}`;
     srv = spawn(
       IMP_BIN,
       ['serve', 'ui', '--config', cfgPath, '--state', storePath, '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'],
@@ -571,14 +603,279 @@ describe('packages/computer/ui live watch & takeover CDP suite (CU-5)', { skip: 
     let ready = false;
     for (let i = 0; i < 150 && !ready; i++) {
       if (srv.exitCode !== null) throw new Error(`server exited ${srv.exitCode}: ${srvLog}`);
-      try { ready = (await fetch(`${baseUrl}/readyz`)).ok; } catch { /* retry */ }
+      try { ready = (await fetch(`${upstreamUrl}/readyz`)).ok; } catch { /* retry */ }
       if (!ready) await sleep(80);
     }
     assert.equal(ready, true, `server not ready: ${srvLog}`);
 
+    const baseMvp = await readMvpPlugins(upstreamUrl);
+    const cuEntry: Record<string, unknown> = {
+      name: 'computer',
+      sha16: cuSha16,
+      trust: 'sandboxed',
+      ring: 'ring2',
+      tainted: false,
+      assetUrls: [
+        `/plugin-assets/computer/${cuSha16}/ui/dist/watch.js`,
+        `/plugin-assets/computer/${cuSha16}/ui/dist/watch_app.js`,
+        `/plugin-assets/computer/${cuSha16}/ui/watch.css`,
+      ],
+      blocks: cuSpec.entry['blocks'],
+      pages: cuSpec.entry['pages'],
+      shortcuts: cuSpec.entry['shortcuts'],
+    };
+    const mergedMvp = composeMvpPlugins(baseMvp, { extraEntries: [cuEntry] });
+    writeUiDirMvpPlugins(uiDir, mergedMvp);
+
     storeTarget = realpathSync(storePath);
     rvRoot = join(rtDir, `cu-${fnv1a64Hex(storeTarget)}`);
     assert.ok(rvRoot.length + 25 <= 100, `rvRoot too long: ${rvRoot}`);
+
+    // Hermetic `/api/computer/*` + `FrameAssetCap` `/live/` relay forwarding straight to
+    // the real `FakeSession` Unix-socket leases under `rvRoot` (Option (c), post-166022).
+    const rpcSession = (sid: string, method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown> | null> => {
+      const dir = join(rvRoot, sid);
+      const sockPath = join(dir, 'ctl.sock');
+      const tokPath = join(dir, 'ctl.token');
+      if (!existsSync(sockPath) || !existsSync(tokPath)) return Promise.resolve(null);
+      const token = readFileSync(tokPath, 'utf8').trim();
+      return new Promise((res) => {
+        const sock = createConnection(sockPath);
+        let buf = '';
+        sock.on('error', () => res(null));
+        sock.on('data', (c) => { buf += c.toString('utf8'); });
+        sock.on('end', () => {
+          try { res(JSON.parse(buf.trim()) as Record<string, unknown>); } catch { res(null); }
+        });
+        sock.write(`${JSON.stringify({ token, method, params })}\n`);
+      });
+    };
+    const listSessionIds = (): string[] => {
+      if (!existsSync(rvRoot)) return [];
+      return readdirSync(rvRoot)
+        .filter((d) => /^cs-[0-9a-f]{12}$/.test(d) && existsSync(join(rvRoot, d, 'lease.json')))
+        .sort();
+    };
+    const canonicalize = (v: unknown): unknown => {
+      if (Array.isArray(v)) return v.map(canonicalize);
+      if (v && typeof v === 'object') {
+        const o = v as Record<string, unknown>;
+        return Object.fromEntries(Object.keys(o).sort().map((k) => [k, canonicalize(o[k])]));
+      }
+      return v;
+    };
+    const formatSafetyArgs = (args: unknown): string => {
+      let raw: string;
+      if (args && typeof args === 'object' && !Array.isArray(args)) {
+        const o = args as Record<string, unknown>;
+        const keys = Object.keys(o).sort((a, b) =>
+          (a === 'safety_decision' ? 1 : 0) - (b === 'safety_decision' ? 1 : 0) || a.localeCompare(b));
+        raw = `{${keys.map((k) => `${JSON.stringify(k)}:${JSON.stringify(canonicalize(o[k]))}`).join(',')}}`;
+      } else {
+        raw = JSON.stringify(canonicalize(args));
+      }
+      const total = Buffer.byteLength(raw, 'utf8');
+      const maxBytes = 6_144;
+      if (total <= maxBytes) return raw;
+      const marker = `...[truncated, ${total} bytes total]`;
+      const keep = Math.max(0, maxBytes - Buffer.byteLength(marker, 'utf8'));
+      return `${Buffer.from(raw, 'utf8').subarray(0, keep).toString('utf8')}${marker}`;
+    };
+    interface StoredApproval {
+      approval_id: string;
+      session_id: string | null;
+      title: string;
+      prompt: string;
+      action_digest_sha256: string;
+      status: 'pending' | 'approve' | 'deny';
+    }
+    const approvals = new Map<string, StoredApproval>();
+    const seenCaps = new Set<string>();
+    const revokedCaps = new Set<string>();
+    const allDecls: ShortcutDeclLike[] = mergedMvp.enabled.flatMap((e) => {
+      const plugin = String(e['name'] ?? '');
+      const scs = Array.isArray(e['shortcuts']) ? (e['shortcuts'] as Array<Record<string, unknown>>) : [];
+      return scs.map((s) => ({
+        plugin,
+        command: String(s['command'] ?? ''),
+        chord: String(s['chord'] ?? ''),
+        ...(typeof s['when'] === 'string' ? { when: s['when'] } : {}),
+        ...(typeof s['door'] === 'string' ? { door: s['door'] } : {}),
+      }));
+    });
+    bridge = await createSettingsContractBridge({
+      upstreamBase: upstreamUrl,
+      configPath: cfgPath,
+      initialToml,
+      getShortcutDecls: () => allDecls,
+      pluginNames: mergedMvp.enabled.map((e) => String(e['name'] ?? '')).filter(Boolean),
+      onLogout: () => {
+        for (const c of seenCaps) revokedCaps.add(c);
+        seenCaps.clear();
+      },
+      getInboxItems: () => [...approvals.values()]
+        .filter((a) => a.status === 'pending')
+        .map((a) => ({ id: a.approval_id, kind: 'computer_approval', ...a })),
+    });
+    const cuBridge = bridge;
+    proxy = await startPluginOverlayProxy({
+      upstreamBase: upstreamUrl,
+      transformHtml: stripStaticShellMeta,
+      // `packages/computer` is first-party (`ring1a`) when compiled into a host binary; keep
+      // `ring2` only in `uiDir/mvp_plugins.json` so `StaticUiHost` serves `FrameAssetCap` from disk.
+      transformManifest: (doc) => cuBridge.transformManifest(composeMvpPlugins(
+        { ...doc, enabled: doc.enabled.filter((e) => e['name'] !== 'computer') },
+        { extraEntries: [{ ...cuEntry, trust: 'first-party', ring: 'ring1a' }] },
+      )),
+      onRequest: async (req, res, url) => {
+        const method = (req.method ?? 'GET').toUpperCase();
+        const p = url.pathname;
+        const liveM = /^\/plugin-assets\/computer\/([0-9a-f]{16})\/([0-9a-f]{32})\/live\/(cs-[0-9a-f]{12})\/(\d+)\.(png|webp)$/.exec(p);
+        if (liveM) {
+          const [, sha, cap, sid] = liveM;
+          if (cuBridge.disabledPlugins.has('computer') || sha !== cuSha16 || revokedCaps.has(cap!)) {
+            sendJson(res, 404, { ok: false, error: 'not found' });
+            return true;
+          }
+          seenCaps.add(cap!);
+          const r = await rpcSession(sid!, 'computer/frame');
+          const result = r?.['ok'] ? (r['result'] as Record<string, unknown>) : null;
+          if (!result || typeof result['data_base64'] !== 'string') {
+            sendJson(res, 404, { ok: false, error: 'frame unavailable' });
+            return true;
+          }
+          const png = Buffer.from(result['data_base64'], 'base64');
+          res.writeHead(200, {
+            'content-type': 'image/png',
+            'content-length': String(png.byteLength),
+            'cache-control': 'private, no-store',
+            'access-control-allow-origin': 'null',
+            'cross-origin-resource-policy': 'cross-origin',
+            'x-content-type-options': 'nosniff',
+          });
+          res.end(png);
+          return true;
+        }
+        if (p.startsWith('/api/computer/')) {
+          if (cuBridge.disabledPlugins.has('computer')) {
+            sendJson(res, 404, { ok: false, disabled: true, error: 'computer plugin disabled' });
+            return true;
+          }
+          if (p === '/api/computer/sessions' && method === 'GET') {
+            const list: Array<Record<string, unknown>> = [];
+            for (const sid of listSessionIds()) {
+              const r = await rpcSession(sid, 'computer/sessions');
+              if (r?.['ok'] && r['result']) list.push(r['result'] as Record<string, unknown>);
+            }
+            sendJson(res, 200, {
+              ok: true,
+              sessions: list,
+              approvals: [...approvals.values()].filter((a) => a.status === 'pending'),
+              cap_extended: 1,
+            });
+            return true;
+          }
+          if (p === '/api/computer/pause-all' && method === 'POST') {
+            for (const sid of listSessionIds()) await rpcSession(sid, 'computer/control', { action: 'pause' });
+            sendJson(res, 200, { ok: true });
+            return true;
+          }
+          const ctlM = /^\/api\/computer\/sessions\/(cs-[0-9a-f]{12})\/(control|input|a11y)$/.exec(p);
+          if (ctlM) {
+            const [, sid, sub] = ctlM;
+            if (sub === 'a11y' && method === 'GET') {
+              const r = await rpcSession(sid!, 'computer/a11y');
+              if (!r?.['ok']) { sendJson(res, 404, { ok: false, error: 'session unavailable' }); return true; }
+              sendJson(res, 200, { ok: true, ...(r['result'] as Record<string, unknown>) });
+              return true;
+            }
+            if (sub === 'control' && method === 'POST') {
+              const body = await readJsonBody(req);
+              const rawAct = String(body['action'] ?? '');
+              const cur = sessions.find((s) => s.sid === sid);
+              const action = rawAct === 'stop' ? 'close' : (rawAct === 'takeover' && cur?.backend === 'host' ? 'pause' : rawAct);
+              const r = await rpcSession(sid!, 'computer/control', { action });
+              if (!r?.['ok']) { sendJson(res, 409, { ok: false, error: String(r?.['error'] ?? 'control failed') }); return true; }
+              sendJson(res, 200, { ok: true, session: r['result'] });
+              return true;
+            }
+            if (sub === 'input' && method === 'POST') {
+              const body = await readJsonBody(req);
+              const events = Array.isArray(body['events']) ? (body['events'] as Array<Record<string, unknown>>) : [];
+              let last: Record<string, unknown> = { ok: true, session_id: sid };
+              for (const evItem of events) {
+                const r = await rpcSession(sid!, 'computer/takeover_input', evItem);
+                if (!r?.['ok']) {
+                  sendJson(res, 502, { ok: false, error: 'Input rejected' });
+                  return true;
+                }
+                if (r['result']) last = r['result'] as Record<string, unknown>;
+              }
+              sendJson(res, 200, last);
+              return true;
+            }
+          }
+          if (p === '/api/computer/approvals' && method === 'POST') {
+            const body = await readJsonBody(req);
+            const trigger = String(body['trigger'] ?? '');
+            const principal = String(body['principal'] ?? 'agent:worker');
+            const sessionId = typeof body['session_id'] === 'string' ? body['session_id'] : null;
+            const tool = String(body['tool'] ?? '');
+            const args = (body['args'] ?? {}) as Record<string, unknown>;
+            const nonce = String(body['challenge_nonce'] ?? '');
+            const exp = Number(body['expires_at_ms'] ?? 0);
+            if (trigger === 'host_session_open' && Array.isArray(args['allowed_apps'])) {
+              if (args['allowed_apps'].some((a) => typeof a !== 'string' || /[\x00-\x1f\x7f]/.test(a))) {
+                sendJson(res, 400, { ok: false, error: 'control character in allowed_apps' });
+                return true;
+              }
+            }
+            const digest = createHash('sha256')
+              .update(JSON.stringify(canonicalize({ trigger, principal, session_id: sessionId, tool, args, challenge_nonce: nonce, expires_at_ms: exp })))
+              .digest('hex');
+            let title: string;
+            let prompt: string;
+            if (trigger === 'host_session_open') {
+              const apps = Array.isArray(args['allowed_apps']) ? [...new Set(args['allowed_apps'].map(String))].sort() : [];
+              const scope = String(args['scope'] ?? 'window');
+              title = `Approve host computer session (${scope}) for ${principal}: ${apps.join(', ')}`;
+              const canonArgs = JSON.stringify(canonicalize({
+                allowed_apps: apps, display_id: null, driver: null, reason: null, scope, window_id: null,
+              }));
+              prompt = `Host session approval requested by ${principal} | tool: ${tool} | args: ${canonArgs} | challenge_nonce: ${nonce} | action_digest_sha256: ${digest} | expires_at_ms: ${exp}`;
+            } else {
+              const expl = typeof body['explanation'] === 'string' ? body['explanation'].slice(0, 240) : '';
+              title = `Approve ${tool} for ${principal}`;
+              prompt = `Safety confirmation requested by ${principal} (${sessionId ?? 'none'}) | tool: ${tool} | explanation: ${expl} | args: ${formatSafetyArgs(args)} | challenge_nonce: ${nonce} | action_digest_sha256: ${digest} | expires_at_ms: ${exp}`;
+            }
+            const rec: StoredApproval = {
+              approval_id: `ap-${randomUUID().replace(/-/g, '').slice(0, 16)}`,
+              session_id: sessionId,
+              title,
+              prompt,
+              action_digest_sha256: digest,
+              status: 'pending',
+            };
+            approvals.set(rec.approval_id, rec);
+            sendJson(res, 201, { ok: true, ...rec });
+            return true;
+          }
+          const resM = /^\/api\/computer\/approvals\/([^/]+)\/resolve$/.exec(p);
+          if (resM && method === 'POST') {
+            const id = decodeURIComponent(resM[1]!);
+            const rec = approvals.get(id);
+            if (!rec) { sendJson(res, 404, { ok: false, error: 'not found' }); return true; }
+            if (rec.status !== 'pending') { sendJson(res, 409, { ok: false, error: 'approval already resolved' }); return true; }
+            const body = await readJsonBody(req);
+            rec.status = body['answer'] === 'approve' ? 'approve' : 'deny';
+            sendJson(res, 200, { ok: true, approval_id: id, status: rec.status });
+            return true;
+          }
+        }
+        return cuBridge.handleRequest(req, res, url);
+      },
+    });
+    baseUrl = proxy.url;
 
     const cPort = await allocPort();
     chrTmp = mkdtempSync(join(resolveTmpParent(), 'imp-cu5-chr-'));
@@ -632,16 +929,17 @@ describe('packages/computer/ui live watch & takeover CDP suite (CU-5)', { skip: 
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
     await cdp.send('Network.enable');
+    await cdp.send('Network.setBypassServiceWorker', { bypass: true });
   });
 
   after(async () => {
     for (const s of sessions) await s.close().catch(() => {});
     try { cdp?.close(); } catch { /* ignore */ }
-    chr?.kill('SIGKILL');
-    srv?.kill('SIGTERM');
-    await sleep(100);
-    if (srv && srv.exitCode === null) srv.kill('SIGKILL');
-    for (const d of [chrTmp, rtDir, srvTmp]) if (d) rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    await stopProcAndWait(chr);
+    bridge?.close();
+    await proxy?.close();
+    await stopProcAndWait(srv);
+    for (const d of [chrTmp, rtDir, srvTmp]) await rmDirAsync(d);
   });
 
   it('covers cold /, 5 states, 0 ms takeover/rollback, zero-leak input, approvals, viewports LTR/RTL, rebind, disable & sign-out wipe', async () => {
@@ -851,6 +1149,7 @@ describe('packages/computer/ui live watch & takeover CDP suite (CU-5)', { skip: 
     await waitFor(`!document.querySelector('#cu-inspector')?.hasAttribute('open') && document.activeElement?.getAttribute('data-action') === 'inspect'`, 'inspector Escape close + focus restore', 5000, cid);
     await clickFrame(cid, '[data-action="inspect"]');
     await waitFor(`document.querySelector('#cu-inspector')?.hasAttribute('open')`, 'inspector reopen for outside tap', 5000, cid);
+    await waitFor(`new URLSearchParams(location.search).get('inspect') === '1'`, 'inspector reopen URL synced', 5000);
     await ev(`document.querySelector('[data-part="stage"]').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));`, cid);
     await waitFor(`!document.querySelector('#cu-inspector')?.hasAttribute('open')`, 'inspector outside tap close', 5000, cid);
 

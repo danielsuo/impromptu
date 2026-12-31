@@ -3077,6 +3077,7 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
     const infoBtn = mkEl(doc, 'button', 'tp-stage-info', '?');
     infoBtn.dataset['kpiExplain'] = id;
     infoBtn.setAttribute('aria-label', `Explain ${id} stage`);
+    infoBtn.setAttribute('aria-haspopup', 'dialog');
     infoBtn.addEventListener('click', () => toggleDrawer({ kind: 'kpi', id }, infoBtn), lo);
     tile.append(btn, infoBtn);
     stageRefs.set(id, { tile, btn, fullLbl, shortLbl, count, flag, dot, reason, sub, infoBtn });
@@ -3092,6 +3093,7 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
     cell.dataset['laneStage'] = stage;
     const btn = mkEl(doc, 'button', 'tp-lane-pill');
     btn.dataset['lane'] = id;
+    btn.setAttribute('aria-haspopup', 'dialog');
     btn.setAttribute('aria-expanded', 'false');
     const head = mkEl(doc, 'span', 'tp-lane-head');
     const dot = mkDot(doc);
@@ -3118,6 +3120,7 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
   cycleCell.dataset['laneStage'] = 'landed';
   const cycleBtn = mkEl(doc, 'button', 'tp-lane-pill tp-cycle-pill');
   cycleBtn.dataset['kpiExplain'] = 'cycle';
+  cycleBtn.setAttribute('aria-haspopup', 'dialog');
   cycleBtn.setAttribute('aria-expanded', 'false');
   const cycleName = mkEl(doc, 'span', 'tp-lane-name', 'Cycle (24h)');
   const cycleVal = mkEl(doc, 'span', 'tp-lane-val', DASH);

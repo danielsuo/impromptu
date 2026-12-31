@@ -1320,7 +1320,9 @@ export function createDirectStoreSyncTransport(opts: {
     signal.addEventListener('abort', () => { ac.abort(); streamAcs.delete(ac); }, { once: true });
     const { storeBase } = resolveStoreEntry(binding, sid);
     const sp = new URLSearchParams();
-    if (c && c.sinceSeq > 0) sp.set('since_seq', String(c.sinceSeq));
+    const hasSince = Boolean(c && c.sinceSeq > 0);
+    let sawEvent = false;
+    if (hasSince) sp.set('since_seq', String(c!.sinceSeq));
     if (c?.storeUid) sp.set('store_uid', c.storeUid);
     if (c?.schemaVersion) sp.set('schema_version', String(c.schemaVersion));
     const url = `${storeBase}${STORE_V1}/events${sp.size > 0 ? `?${sp}` : ''}`;
@@ -1373,13 +1375,17 @@ export function createDirectStoreSyncTransport(opts: {
           if (revEpoch) tb.revEpoch = revEpoch;
           if (schemaVersion) tb.schemaVersion = schemaVersion;
           invalidateStoreTables(sid, resetPresent);
+          const floor = isSafeInt(p['events_floor_seq']) ? p['events_floor_seq'] : 0;
+          // Without `since_seq` (or a prior `Last-Event-ID`), `/api/v1/events`
+          // starts streaming at `head_seq` without replaying `1..head_seq`; lift
+          // the effective floor so `createState` advances `lastSeq` from 0.
           onEvent({
             kind: 'hello',
             storeId: sid,
             headSeq: p['head_seq'],
             storeUid,
             schemaVersion,
-            eventsFloorSeq: isSafeInt(p['events_floor_seq']) ? p['events_floor_seq'] : 0,
+            eventsFloorSeq: hasSince || sawEvent ? floor : Math.max(floor, p['head_seq']),
             ...(revEpoch ? { revEpoch } : {}),
           });
         }
@@ -1421,6 +1427,7 @@ export function createDirectStoreSyncTransport(opts: {
       try {
         const p: unknown = JSON.parse((ev as MessageEvent<string>).data);
         if (!isObj(p) || !isSafeInt(p['seq'])) return;
+        sawEvent = true;
         const kind = asStr(p['kind']);
         const target = asStr(p['target']);
         const payload = isObj(p['payload']) ? p['payload'] : {};
@@ -1455,6 +1462,19 @@ export function createDirectStoreSyncTransport(opts: {
         } else if (kind === 'node.deleted') {
           const id = asStr(payload['id']) || target.replace(/^node:/, '');
           if (id) ops.push({ kind: 'delete_node', id });
+        } else if (kind.startsWith('node.tags_')) {
+          const id = asStr(payload['id']) || target.replace(/^node:/, '');
+          const ver = payload['version'];
+          if (id && Array.isArray(payload['tags']) && isSafeInt(ver) && ver >= 0) {
+            ops.push({
+              kind: 'set_tags',
+              id,
+              tags: payload['tags'].filter((t): t is string => typeof t === 'string'),
+              ...(Array.isArray(payload['delta']) ? { delta: payload['delta'].filter((t): t is string => typeof t === 'string') } : {}),
+              version: ver,
+              updated_at: createdAt,
+            });
+          }
         } else if (kind.startsWith('edge.') && isObj(payload)) {
           const src = asStr(payload['src']);
           const dst = asStr(payload['dst']) as Handle;

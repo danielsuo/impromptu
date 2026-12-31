@@ -11,12 +11,24 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import {
+  buildFirstPartyPluginSpec,
+  dsListViewInstances,
+  dsSeedProjectedPageViews,
+  dsSeedViewClass,
+  dsSeedViewInstance,
+  type PluginOverlayProxy,
+  readMvpPlugins,
+  rmDirAsync,
+  startPluginOverlayProxy,
+  stopProcAndWait,
+} from '../../../../clients/web/tests/static_plugin_harness.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -130,17 +142,6 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
   };
   const waitFor = (expr: string, label: string, ms = 10_000): Promise<void> => waitForOn(cdp, expr, label, ms);
 
-  const apiJson = async (method: string, path: string, body?: unknown): Promise<Record<string, unknown>> => {
-    const res = await fetch(`${baseUrl}${path}`, {
-      method,
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json', Accept: 'application/json' },
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-    });
-    const text = await res.text();
-    assert.ok(res.ok, `${method} ${path} failed (${res.status}): ${text}`);
-    return JSON.parse(text) as Record<string, unknown>;
-  };
-
   const setVp = async (width: number, height: number, mobile: boolean): Promise<void> => {
     await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile });
     await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: mobile, ...(mobile ? { maxTouchPoints: 5 } : {}) });
@@ -198,6 +199,9 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     await ev(`const { clearToasts } = await import('@imp/components/toast.js'); clearToasts(document);`);
   };
 
+  let upstreamUrl = '';
+  let proxy: PluginOverlayProxy | null = null;
+
   before(async () => {
     assert.ok(CHROME && IMP_BIN);
     const port = await allocPort();
@@ -206,7 +210,7 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     for (const sub of ['data', 'home', 'xdg', 'state', 'ui']) mkdirSync(join(srvTmp, sub), { recursive: true });
     const uiDir = join(srvTmp, 'ui');
     const cfg = join(srvTmp, 'xdg', 'config.toml');
-    writeFileSync(cfg, `[ui]\ndeveloper_mode = true\nuser_name = "tester"\ntheme = "terminal-one-dark"\ncolor_scheme = "dark"\n\n[plugins.views]\nenabled = true\nui_dir = ${JSON.stringify(uiDir)}\n`, { mode: 0o600 });
+    writeFileSync(cfg, `[ui]\ndeveloper_mode = true\nuser_name = "tester"\ntheme = "terminal-one-dark"\ncolor_scheme = "dark"\n\n[plugins.flywheel]\nenabled = true\n\n[plugins.views]\nenabled = true\nui_dir = ${JSON.stringify(uiDir)}\n`, { mode: 0o600 });
     const env: NodeJS.ProcessEnv = { ...process.env };
     for (const k of Object.keys(env)) if (k.startsWith('IMP_STORE_') || k.startsWith('IMP_UI_')) delete env[k];
     Object.assign(env, {
@@ -226,10 +230,21 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
       if (!ready) await sleep(100);
     }
     assert.equal(ready, true, `server did not become ready: ${log}`);
+    upstreamUrl = baseUrl;
+    proxy = await startPluginOverlayProxy({
+      upstreamBase: upstreamUrl,
+      plugins: [
+        buildFirstPartyPluginSpec(REPO_ROOT, 'packages/views'),
+        buildFirstPartyPluginSpec(REPO_ROOT, 'packages/diff'),
+      ],
+      includePromotedViewPages: true,
+    });
+    baseUrl = proxy.url;
+    await dsSeedProjectedPageViews(upstreamUrl, await readMvpPlugins(baseUrl));
 
     cPort = await allocPort();
     chrTmp = mkdtempSync(join(resolveTmpParent(), 'imp-nc-c-'));
-    chr = spawn(CHROME, ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', `--remote-debugging-port=${cPort}`, `--user-data-dir=${chrTmp}`, 'about:blank'], { stdio: 'ignore' });
+    chr = spawn(CHROME, ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--disable-background-networking', '--disable-component-update', '--no-proxy-server', `--remote-debugging-port=${cPort}`, `--user-data-dir=${chrTmp}`, 'about:blank'], { stdio: 'ignore' });
     let wsUrl = '';
     for (let i = 0; i < 120 && !wsUrl; i++) {
       try {
@@ -241,6 +256,7 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     assert.ok(wsUrl, 'Chrome DevTools WS URL missing');
     cdp = await openCdp(wsUrl);
     await Promise.all([cdp.send('Page.enable'), cdp.send('Runtime.enable'), cdp.send('Network.enable')]);
+    await cdp.send('Network.setBypassServiceWorker', { bypass: true });
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: BOOT_PROBE_JS });
     cdp.on('Runtime.exceptionThrown', (p) => errors.push(`pageerror: ${JSON.stringify(p['exceptionDetails'])}`));
     cdp.on('Runtime.consoleAPICalled', (p) => { if (p['type'] === 'error') errors.push(`console.error: ${JSON.stringify(p['args'])}`); });
@@ -252,14 +268,10 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
 
   after(async () => {
     cdp?.close();
-    for (const proc of [chr, srv]) {
-      if (proc && proc.exitCode === null) {
-        proc.kill('SIGTERM');
-        await Promise.race([new Promise((r) => proc.once('exit', r)), sleep(2000)]);
-        if (proc.exitCode === null) proc.kill('SIGKILL');
-      }
-    }
-    for (const d of [chrTmp, srvTmp]) if (d) rmSync(d, { recursive: true, force: true });
+    await stopProcAndWait(chr);
+    await proxy?.close();
+    await stopProcAndWait(srv);
+    for (const d of [chrTmp, srvTmp]) await rmDirAsync(d);
   });
 
   it('1. desktop 1440x900 & 1024x768: drag reorder (translate3d, zero click, Escape/cancel, toggle anchored), keyboard reorder, reduced motion, zero-flash reload & Undo', async () => {
@@ -315,11 +327,14 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     // Drag flywheel to slot 0 (above chat): commits, suppresses click navigation, shows Undo toast.
     await clearToasts();
     const fwPt = await centerOf('#imp-wb-nav button[data-slot-id="agents"]');
+    const dropPt = await centerOf('#imp-wb-nav button[data-slot-id="chat"]');
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: fwPt.x, y: fwPt.y });
     await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: fwPt.x, y: fwPt.y, button: 'left', buttons: 1, clickCount: 1 });
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: fwPt.x, y: fwPt.y - 12, button: 'left', buttons: 1 });
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: chatPt.x, y: chatPt.y - 4, button: 'left', buttons: 1 });
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: chatPt.x, y: chatPt.y - 4, button: 'left', clickCount: 1 });
+    await waitFor(`document.getElementById('imp-wb-nav')?.getAttribute('data-dragging') === 'true'`, 'agents drag started');
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: dropPt.x, y: dropPt.y - 4, button: 'left', buttons: 1 });
+    await ev(`await new Promise((r) => requestAnimationFrame(r));`);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: dropPt.x, y: dropPt.y - 4, button: 'left', clickCount: 1 });
     await waitFor(`document.querySelector('#imp-wb-nav button[data-slot-id]')?.dataset.slotId === 'agents'`, 'flywheel dropped at 0');
     const afterDrag = ['agents', 'chat', 'brief', 'tasks', 'quota', 'settings'];
     assert.deepEqual(await getSlots(), afterDrag);
@@ -678,7 +693,11 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
 
   it('4. /?view=views pin sync (built-in, diff/runtimes/drafts, promoted v_<slug> page_nav), cross-tab sync, disabled plugin & <= 100 ms wipe', async () => {
     await setVp(1440, 900, false);
-    await ev(`window.__impWorkbench.nav.reset({ silent: true }); window.__impWorkbench.navigateView('views');`);
+    await ev(`
+      window.__impWorkbench.nav.reset({ silent: true });
+      for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });
+      window.__impWorkbench.navigateView('views');
+    `);
     await waitFor(`Boolean(document.querySelector('[data-class-id="diff.diff"] [data-action="toggle-page-nav"]'))`, 'views catalog pin button for diff');
 
     // Secondary workbench.drafts and views.views start unpinned; diff and runtimes also expose Pin to nav.
@@ -721,13 +740,13 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     await ev(`document.querySelector('.vw-host [data-action="close-detail"]')?.dispatchEvent(new CustomEvent('imp-action', { bubbles: true }));`);
 
     // Promoted v_<slug>: pin from nav bar -> syncs server page_nav='primary'; unpin from Views -> syncs page_nav='none'.
-    await apiJson('POST', '/api/views/classes', {
+    await dsSeedViewClass(upstreamUrl, {
       slug: 'nav-ops', title: 'Nav Ops', paradigm: 'imp.markdown@1', spec: { title: 'Ops', content: 'Hello' },
     });
-    const created = await apiJson('POST', '/api/views/instances', {
+    const created = await dsSeedViewInstance(upstreamUrl, {
       class_id: 'vc_nav-ops', workbench_id: 'default', surface: 'page', page_slug: 'v_nav-ops', page_nav: 'none',
     });
-    const instId = String((created['instance'] as Record<string, unknown>)['id']);
+    const instId = created.instance.id;
     await ev(`await window.__impWorkbench.refreshPluginManifest();`);
     await waitFor(`window.__impWorkbench.inspect().pages.includes('v_nav-ops')`, 'v_nav-ops in manifest');
 
@@ -741,7 +760,7 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     `);
     assert.equal(pinOk.immediate && pinOk.settled, true, 'v_nav-ops pinned 0ms and settled');
     assert.deepEqual(pinOk.toast, { msg: 'Pinned Nav Ops to nav', tone: 'ok', undo: true }, 'online promoted pin keeps exact Pinned ok toast');
-    const insts1 = (await apiJson('GET', '/api/views/instances?limit=200'))['instances'] as Array<{ instance: { id: string; placement: { page_nav?: string } } }>;
+    const insts1 = await dsListViewInstances(upstreamUrl);
     assert.equal(insts1.find((x) => x.instance.id === instId)?.instance.placement.page_nav, 'primary', 'nav bar pin synced page_nav=primary');
 
     await clearToasts();
@@ -749,7 +768,7 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     await clickSel('[data-class-id="vc_nav-ops"] [data-action="toggle-page-nav"]');
     await waitFor(`!document.querySelector('#imp-wb-nav button[data-slot-id="v_nav-ops"]') && window.__impWorkbench.pages.peek().find((p) => p.id === 'v_nav-ops')?.nav === 'none'`, 'v_nav-ops unpinned & synced');
     await waitFor(`Boolean([...document.querySelectorAll('imp-toast')].find((t) => !t.dismissed && t.tone === 'ok' && t.message === 'Unpinned Nav Ops from nav' && t.undo))`, 'online promoted unpin keeps exact Unpinned ok toast');
-    const insts2 = (await apiJson('GET', '/api/views/instances?limit=200'))['instances'] as Array<{ instance: { id: string; placement: { page_nav?: string } } }>;
+    const insts2 = await dsListViewInstances(upstreamUrl);
     assert.equal(insts2.find((x) => x.instance.id === instId)?.instance.placement.page_nav, 'none', 'Views unpin synced page_nav=none');
 
     // Offline promoted v_<slug> pin/unpin settles with honest queued wording + Undo, respects silent, and drains on reconnect.
@@ -803,7 +822,7 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
         return { settled, stillPinned: window.__impWorkbench.nav.pinned.peek().includes('v_nav-ops'), toastCount, queued };
       `);
       assert.deepEqual(silentRes, { settled: true, stillPinned: true, toastCount: 0, queued: true }, 'silent offline pin suppresses toast');
-      const instsOff = (await apiJson('GET', '/api/views/instances?limit=200'))['instances'] as Array<{ instance: { id: string; placement: { page_nav?: string } } }>;
+      const instsOff = await dsListViewInstances(upstreamUrl);
       assert.equal(instsOff.find((x) => x.instance.id === instId)?.instance.placement.page_nav, 'none', 'server untouched while offline');
     } finally {
       await ev(`window.__impWorkbench.setOnline(true);`);
@@ -1138,7 +1157,7 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     await clearToasts();
     await ev(`
       window.__impWorkbench.nav.reset({ silent: true });
-      for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });
+      for (const id of ['tasks', 'agents', 'quota', 'flywheel']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });
       window.__impWorkbench.nav.setPinned('drafts', true, { silent: true });
       window.__impWorkbench.nav.setPinned('diff', true, { silent: true });
       window.__impWorkbench.navigateView('tasks');
@@ -1259,7 +1278,7 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
       await clickSel('[data-part="nav-customize-available"] [data-page-id="v_nav-ops"] [data-action="nav-open"]');
       await waitFor(`window.__impWorkbench.view.peek() === 'v_nav-ops' && !document.querySelector('[data-part="nav-customize-overlay"]')`, 'click opens unpinned v_nav-ops');
       assert.equal(await ev<boolean>(`return window.__impWorkbench.nav.pinned.peek().includes('v_nav-ops');`), false);
-      const insts = (await apiJson('GET', '/api/views/instances?limit=200'))['instances'] as Array<{ instance: { placement: { page_slug?: string; page_nav?: string } } }>;
+      const insts = await dsListViewInstances(upstreamUrl);
       assert.equal(insts.find((x) => x.instance.placement.page_slug === 'v_nav-ops')?.instance.placement.page_nav, 'none', 'opening v_nav-ops keeps page_nav=none');
     }
 

@@ -9,12 +9,21 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import {
+  buildFirstPartyPluginSpec,
+  dsSeedProjectedPageViews,
+  type PluginOverlayProxy,
+  readMvpPlugins,
+  rmDirAsync,
+  startPluginOverlayProxy,
+  stopProcAndWait,
+} from '../../../../clients/web/tests/static_plugin_harness.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -181,6 +190,8 @@ describe('CRUD create actions CDP', { skip: SKIP, timeout: 180_000 }, () => {
     writeFileSync(join(SHOTS_DIR, name), Buffer.from(String(res['data'] ?? ''), 'base64'));
   };
 
+  let proxy: PluginOverlayProxy | null = null;
+
   before(async () => {
     assert.ok(CHROME, 'Chrome required');
     assert.ok(IMP_BIN, 'IMP_BIN required');
@@ -213,6 +224,13 @@ describe('CRUD create actions CDP', { skip: SKIP, timeout: 180_000 }, () => {
       if (!ready) await sleep(100);
     }
     assert.equal(ready, true, `server not ready: ${log}`);
+    const upstreamUrl = baseUrl;
+    proxy = await startPluginOverlayProxy({
+      upstreamBase: upstreamUrl,
+      plugins: [buildFirstPartyPluginSpec(REPO_ROOT, 'packages/views')],
+    });
+    baseUrl = proxy.url;
+    await dsSeedProjectedPageViews(upstreamUrl, await readMvpPlugins(baseUrl));
 
     const cPort = await allocPort();
     chrTmp = mkdtempSync(join(resolveTmpParent(), 'imp-crud-c-'));
@@ -228,6 +246,7 @@ describe('CRUD create actions CDP', { skip: SKIP, timeout: 180_000 }, () => {
     assert.ok(wsUrl, 'missing Chrome WS URL');
     cdp = await openCdp(wsUrl);
     await Promise.all([cdp.send('Page.enable'), cdp.send('Runtime.enable'), cdp.send('Network.enable')]);
+    await cdp.send('Network.setBypassServiceWorker', { bypass: true });
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: CLS_PROBE });
     cdp.on('Runtime.exceptionThrown', (p) => errors.push(`pageerror: ${JSON.stringify(p['exceptionDetails'])}`));
     cdp.on('Runtime.consoleAPICalled', (p) => {
@@ -245,14 +264,10 @@ describe('CRUD create actions CDP', { skip: SKIP, timeout: 180_000 }, () => {
 
   after(async () => {
     cdp?.close();
-    for (const proc of [chr, srv]) {
-      if (proc && proc.exitCode === null) {
-        proc.kill('SIGTERM');
-        await Promise.race([new Promise((r) => proc.once('exit', r)), sleep(1500)]);
-        if (proc.exitCode === null) proc.kill('SIGKILL');
-      }
-    }
-    for (const dir of [chrTmp, srvTmp]) if (dir) rmSync(dir, { recursive: true, force: true });
+    await stopProcAndWait(chr);
+    await proxy?.close();
+    await stopProcAndWait(srv);
+    for (const dir of [chrTmp, srvTmp]) await rmDirAsync(dir);
   });
 
   it('1. places icon-only plus immediately inline-start of refresh across views/tasks/agents (320/375/443/1440, LTR/RTL, dark/light)', async () => {
@@ -518,10 +533,16 @@ describe('CRUD create actions CDP', { skip: SKIP, timeout: 180_000 }, () => {
     assert.ok((await ev<number>('return window.__crudCls || 0;')) <= 0.01, 'reloaded custom placement CLS <= 0.01');
 
     // Focused Alt+ArrowLeft steps back before refresh while keeping focus on +.
-    await ev(`document.querySelector('#pane-topbar [data-action="new-class"]').focus();`);
+    await waitFor(`document.querySelector('#pane-topbar [data-action="new-class"]')?.disabled === false`, 'new-class enabled after reload');
+    const preFocus = await ev<string>(`
+      const b = document.querySelector('#pane-topbar [data-action="new-class"]');
+      b.focus();
+      return JSON.stringify({ active: document.activeElement?.getAttribute('data-action'), tag: document.activeElement?.tagName, disabled: b.disabled, placement: document.querySelector('#pane-topbar .imp-wb-topbar')?.dataset.createPlacement, dir: document.documentElement.dir });
+    `);
     await cdp!.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37, modifiers: 1 });
     await cdp!.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37, modifiers: 1 });
-    assert.deepEqual((await visualOrder()).slice(0, 2), ['new-class', 'refresh-views']);
+    await ev('await new Promise((r) => requestAnimationFrame(r));');
+    assert.deepEqual((await visualOrder()).slice(0, 2), ['new-class', 'refresh-views'], `preFocus=${preFocus}`);
     assert.equal(await ev<string | null>(`return document.activeElement?.getAttribute('data-action') ?? null;`), 'new-class');
 
     // Move to beside-title ('start') via command -> sits far left of refresh.
@@ -541,10 +562,11 @@ describe('CRUD create actions CDP', { skip: SKIP, timeout: 180_000 }, () => {
       return r.left - c.right;
     `);
     assert.ok(resetGap >= -0.5 && resetGap <= 8, `expected default gap after reset, got ${resetGap}`);
-    await waitFor(`Boolean(document.querySelector('imp-toast button[data-kind="undo"]:not([hidden])'))`, 'undo toast');
+    await waitFor(`Boolean([...document.querySelectorAll('imp-toast')].find((t) => !t.dismissed && (t.message || '').includes('Page actions reset to default') && t.querySelector('button[data-kind="undo"]:not([hidden])')))`, 'reset undo toast');
     await ev(`
-      const ts = [...document.querySelectorAll('imp-toast')];
-      ts[ts.length - 1].triggerUndo();
+      const t = [...document.querySelectorAll('imp-toast')].find((x) => !x.dismissed && (x.message || '').includes('Page actions reset to default'));
+      t.triggerUndo();
+      await new Promise((r) => requestAnimationFrame(r));
     `);
     assert.equal(await ev<string | null>(`return document.querySelector('#pane-topbar .imp-wb-topbar')?.dataset.createPlacement ?? null;`), 'start');
 

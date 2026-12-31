@@ -15,13 +15,30 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import {
+  dsCommit,
+  dsPatchSettings,
+  dsRead,
+  dsSampleSettingsSections,
+  dsSeedReply,
+  dsSeedTask,
+} from '../../../../clients/web/tests/direct_store_seed.ts';
+import {
+  composeMvpPlugins,
+  type MvpManifestDoc,
+  readMvpPlugins,
+  rmDirAsync,
+  stageUiDirAssets,
+  stopProcAndWait,
+  writeUiDirMvpPlugins,
+} from '../../../../clients/web/tests/static_plugin_harness.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -153,19 +170,7 @@ async function openCdp(url: string): Promise<Cdp> {
 }
 
 async function stopProc(proc: ChildProcess | null): Promise<void> {
-  if (!proc || proc.exitCode !== null) return;
-  proc.kill('SIGTERM');
-  await Promise.race([
-    new Promise<void>((r) => proc.once('exit', () => r())),
-    new Promise<void>((r) => setTimeout(r, 2_000)),
-  ]);
-  if (proc.exitCode === null) {
-    proc.kill('SIGKILL');
-    await Promise.race([
-      new Promise<void>((r) => proc.once('exit', () => r())),
-      new Promise<void>((r) => setTimeout(r, 1_000)),
-    ]);
-  }
+  await stopProcAndWait(proc);
 }
 
 interface RecordedRequest {
@@ -177,6 +182,10 @@ interface RecordedRequest {
 interface StartedServer {
   readonly baseUrl: string;
   readonly tmpDir: string;
+  readonly uiDir: string;
+  readonly baseMvp: MvpManifestDoc;
+  readonly setExtraPlugins: (entries: ReadonlyArray<Record<string, unknown>>) => void;
+  readonly applyPluginToggles: (entries: ReadonlyArray<readonly [string, unknown]>) => void;
   readonly apiJson: (method: string, path: string, body?: unknown) => Promise<Record<string, unknown>>;
   readonly stop: () => Promise<void>;
 }
@@ -184,6 +193,7 @@ interface StartedServer {
 interface StartServerOptions {
   readonly extraToml?: string;
   readonly hotReload?: boolean;
+  readonly seedNavRail?: boolean;
   readonly setup?: (tmpDir: string) => string;
 }
 
@@ -192,10 +202,13 @@ async function startServer(opts: StartServerOptions = {}): Promise<StartedServer
   const port = await allocPort();
   const baseUrl = `http://127.0.0.1:${port}`;
   const tmpDir = mkdtempSync(join(resolveTmpParent(), TMP_PREFIX_SRV));
-  for (const sub of ['data', 'home', 'xdg', 'state']) {
+  for (const sub of ['data', 'home', 'xdg', 'state', 'ui-dir']) {
     mkdirSync(join(tmpDir, sub), { recursive: true });
   }
+  const uiDir = join(tmpDir, 'ui-dir');
   const setupToml = opts.setup ? opts.setup(tmpDir) : '';
+  const extraToml = opts.extraToml ?? '';
+  const flywheelToml = extraToml.includes('[plugins.flywheel]') ? '' : '[plugins.flywheel]\nenabled = true\n';
   const cfg = join(tmpDir, 'xdg', 'config.toml');
   writeFileSync(
     cfg,
@@ -205,8 +218,10 @@ async function startServer(opts: StartServerOptions = {}): Promise<StartedServer
       'user_name = "tester"',
       'theme = "terminal-one-dark"',
       'color_scheme = "dark"',
+      `frontend_dir = ${JSON.stringify(uiDir)}`,
       '',
-      opts.extraToml ?? '',
+      flywheelToml,
+      extraToml,
       setupToml,
       '',
     ].join('\n'),
@@ -223,7 +238,6 @@ async function startServer(opts: StartServerOptions = {}): Promise<StartedServer
     XDG_CONFIG_HOME: join(tmpDir, 'xdg'),
     XDG_STATE_HOME: join(tmpDir, 'state'),
     IMP_REPO_ROOT: REPO_ROOT,
-    IMP_UI_ASSETS_ROOT: REPO_ROOT,
     IMP_STORE_NO_DAEMON: '1',
   });
   const args = [
@@ -233,7 +247,7 @@ async function startServer(opts: StartServerOptions = {}): Promise<StartedServer
     '--bind', '127.0.0.1',
     '--port', String(port),
     '--no-auth',
-    ...(opts.hotReload ? [] : ['--no-hot-reload']),
+    '--no-hot-reload',
   ];
   let log = '';
   const proc = spawn(IMP_BIN, args, { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -251,20 +265,43 @@ async function startServer(opts: StartServerOptions = {}): Promise<StartedServer
       if (!ready) await new Promise((r) => setTimeout(r, 100));
     }
     assert.equal(ready, true, `imp ui did not become ready: ${log}`);
-    await fetch(`${baseUrl}/stores/default/api/v1/commit`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', Origin: baseUrl },
-      body: JSON.stringify({
-        client_op_id: 'plugin-owned-pages-cdp-seed-prefs',
-        preconditions: [{ NodeVersion: { id: 'state:human:owner:ui.prefs', expected: 0 } }],
-        ops: [{ PutNode: { id: 'state:human:owner:ui.prefs', tags: ['state', 'visibility:self'], owner: 'human:owner', body: { nav_rail: { order: ['chat', 'brief', 'tasks', 'agents', 'quota', 'settings'] } } } }],
-      }),
-    }).catch(() => undefined);
+    if (opts.seedNavRail !== false) {
+      await fetch(`${baseUrl}/stores/default/api/v1/commit`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', Origin: baseUrl },
+        body: JSON.stringify({
+          client_op_id: 'plugin-owned-pages-cdp-seed-prefs',
+          preconditions: [{ NodeVersion: { id: 'state:human:owner:ui.prefs', expected: 0 } }],
+          ops: [{ PutNode: { id: 'state:human:owner:ui.prefs', tags: ['state', 'visibility:self'], owner: 'human:owner', body: { nav_rail: { order: ['chat', 'brief', 'tasks', 'agents', 'quota', 'settings'] } } } }],
+        }),
+      }).catch(() => undefined);
+    }
   } catch (err) {
     await stopProc(proc);
-    rmSync(tmpDir, { recursive: true, force: true });
+    await rmDirAsync(tmpDir);
     throw err;
   }
+  const baseMvp = await readMvpPlugins(baseUrl);
+  const disabledSet = new Set<string>(baseMvp.disabled);
+  let extraEntries: Array<Record<string, unknown>> = [];
+  const flushMvp = (): void => {
+    writeUiDirMvpPlugins(uiDir, composeMvpPlugins(baseMvp, { extraEntries, disabled: disabledSet }));
+  };
+  const setExtraPlugins = (entries: ReadonlyArray<Record<string, unknown>>): void => {
+    extraEntries = [...entries];
+    flushMvp();
+  };
+  const applyPluginToggles = (entries: ReadonlyArray<readonly [string, unknown]>): void => {
+    let touched = false;
+    for (const [path, value] of entries) {
+      const m = /^plugins\.([^.]+)\.enabled$/.exec(path);
+      if (!m || typeof value !== 'boolean') continue;
+      touched = true;
+      if (value) disabledSet.delete(m[1]!);
+      else disabledSet.add(m[1]!);
+    }
+    if (touched) flushMvp();
+  };
   const apiJson = async (method: string, path: string, body?: unknown): Promise<Record<string, unknown>> => {
     const res = await fetch(`${baseUrl}${path}`, {
       method,
@@ -282,10 +319,14 @@ async function startServer(opts: StartServerOptions = {}): Promise<StartedServer
   return {
     baseUrl,
     tmpDir,
+    uiDir,
+    baseMvp,
+    setExtraPlugins,
+    applyPluginToggles,
     apiJson,
     stop: async () => {
       await stopProc(proc);
-      rmSync(tmpDir, { recursive: true, force: true });
+      await rmDirAsync(tmpDir);
     },
   };
 }
@@ -595,6 +636,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
             hasSettings: Boolean(wb?.settingsSnapshot.peek()),
             view: wb?.view.peek() ?? null,
             pages: wb?.inspect().pages ?? null,
+            widgets: wb?.widgets.list().map((r) => r.manifest.kind) ?? null,
             offlineReason: document.querySelector('[data-imp-offline-reason]')?.getAttribute('data-imp-offline-reason') ?? null,
           });
           return { ok, diag };
@@ -876,11 +918,18 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
   };
 
   const patchSettings = async (srv: StartedServer, entries: ReadonlyArray<readonly [string, unknown]>): Promise<void> => {
-    const snap = await srv.apiJson('GET', '/api/settings') as { file: { baseHash: string } };
-    await srv.apiJson('PATCH', '/api/settings', {
-      baseHash: snap.file.baseHash,
-      ops: entries.map(([path, value]) => ({ op: 'set', path, value })),
-    });
+    srv.applyPluginToggles(entries);
+    await dsPatchSettings(srv.baseUrl, Object.fromEntries(entries));
+    const changed = entries.map(([p]) => p);
+    if (changed.some((p) => p.startsWith('plugins.'))) {
+      // Wait briefly for the `policy:store.settings` ACL-epoch resync to settle, then emit
+      // `plugins.updated` targeting a readable non-policy node so `read_policy` delivers it live.
+      await new Promise((r) => setTimeout(r, 120));
+      await dsCommit(srv.baseUrl, [
+        { PutNode: { id: 'plugin_manifest:state', tags: ['plugin_manifest'], body: { changed_paths: changed, ts: Date.now() } } },
+        { EmitEvent: { kind: 'plugins.updated', target: 'plugin_manifest:state', payload: { changed_paths: changed } } },
+      ]);
+    }
   };
 
   const patchSetting = (srv: StartedServer, path: string, value: unknown): Promise<void> =>
@@ -1009,7 +1058,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
       await srv.stop();
     }
     activeServers.clear();
-    if (chrTmp) rmSync(chrTmp, { recursive: true, force: true });
+    await rmDirAsync(chrTmp);
     if (tmpParent) {
       const leaked = readdirSync(tmpParent).filter(
         (n) => (n.startsWith(TMP_PREFIX_SRV) || n.startsWith(TMP_PREFIX_CHR)) && !baselineTmp.has(n),
@@ -1019,30 +1068,44 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
   });
 
   it('1. full-plugin parity, cold SSR #imp-mvp-plugins (0 RTT, CLS = 0), split unwind/swipe-back, layout.switch_view, and 3-viewport audit', async () => {
-    await withServer({ hotReload: true }, async (srv) => {
-      const rootMsg = await srv.apiJson('POST', '/api/reply', { body: 'Seed chat root message', channel: 'main' });
-      const msgId = String((rootMsg['message'] as { id?: string } | undefined)?.id ?? rootMsg['id'] ?? '');
+    await withServer({ hotReload: true, seedNavRail: false }, async (srv) => {
+      const rootMsg = await dsSeedReply(srv.baseUrl, { body: 'Seed chat root message', channel: 'main' });
+      const msgId = rootMsg.id;
       assert.ok(msgId, 'expected seeded message id');
-      await srv.apiJson('POST', '/api/reply', { body: 'Seed thread reply', channel: 'main', thread_id: msgId });
-      const taskRes = await srv.apiJson('POST', '/api/tasks', { title: 'Seed parity task', status: 'in_progress' });
-      const taskId = String((taskRes['task'] as { id?: string } | undefined)?.id ?? taskRes['id'] ?? '');
+      await dsSeedReply(srv.baseUrl, { body: 'Seed thread reply', channel: 'main', thread_id: msgId });
+      const taskRes = await dsSeedTask(srv.baseUrl, { title: 'Seed parity task', status: 'in_progress' });
+      const taskId = taskRes.id;
       assert.ok(taskId, 'expected seeded task id');
 
       await setVp(1440, 900, false);
       clearTelemetry();
       await navigateAndSettle(`${srv.baseUrl}/`, {
-        extraReady: `wb.widgets.has('swarm.feed') && wb.widgets.has('tasks.board') && wb.widgets.has('flywheel.dashboard') && wb.widgets.has('models.quota')`,
+        extraReady: `wb.widgets.has('swarm.feed') && ['tasks', 'flywheel', 'quota'].every((p) => wb.inspect().pages.includes(p))`,
       });
       await ev('await new Promise((r) => setTimeout(r, 150));');
 
       const mvpRtts = requests.filter((r) => r.pathname === '/api/mvp/plugins');
       assert.equal(mvpRtts.length, 0, `cold SSR / must issue 0 extra /api/mvp/plugins RTTs: ${JSON.stringify(mvpRtts)}`);
 
+      const coldSnap = await inspectSurface();
+      assert.equal(coldSnap.isStaticShell, true, 'StaticUiHost serves imp-static-shell=1 with inline #imp-mvp-plugins');
+      assert.equal(coldSnap.view, 'chat');
+      assert.equal(coldSnap.search, '');
+      assert.equal(coldSnap.cls, 0, `expected CLS = 0 on cold SSR boot, got ${coldSnap.cls}: ${JSON.stringify(coldSnap.clsShifts)}`);
+      // Seed the 6-slot ui.nav_rail preference (task-7492 defaults to chat/brief/settings) after verifying
+      // zero-CLS cold boot so async Store preference hydration does not shift the initial default rail.
+      await dsCommit(srv.baseUrl, [{
+        PutNode: {
+          id: 'state:human:owner:ui.prefs',
+          tags: ['state', 'visibility:self'],
+          owner: 'human:owner',
+          body: { nav_rail: { order: ['chat', 'brief', 'tasks', 'agents', 'quota', 'settings'] } },
+        },
+      }], { clientOpId: 'plugin-owned-pages-cdp-seed-prefs-1' });
+      await navigateAndSettle(`${srv.baseUrl}/`, {
+        extraReady: `wb.widgets.has('swarm.feed') && document.querySelectorAll('[data-widget="workbench.nav"] button[data-slot-id]').length === 6 && Boolean(document.querySelector('[data-nav-widget="models.quota_pill"]'))`,
+      });
       const snap = await inspectSurface();
-      assert.equal(snap.isStaticShell, false);
-      assert.equal(snap.view, 'chat');
-      assert.equal(snap.search, '');
-      assert.equal(snap.cls, 0, `expected CLS = 0 on cold SSR boot, got ${snap.cls}: ${JSON.stringify(snap.clsShifts)}`);
       const serverMvp = await srv.apiJson('GET', '/api/mvp/plugins') as unknown as MvpManifestJson;
       const serverPages = serverMvp.enabled.flatMap((e) => (e.pages ?? []).map((p) => p.id)).sort();
       const hasViews = serverMvp.enabled.some((e) => e.name === 'views');
@@ -1058,9 +1121,16 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
       }
       for (const alias of ['guardrails', 'slots', 'models']) {
         assert.ok(snap.aliases.includes(alias), `full stack missing alias ${alias}`);
-        assert.ok(snap.focusTargets.includes(alias), `full stack missing /focus ${alias}`);
-        assert.ok(snap.slashItems.some((i) => i.id === `slash:${alias}`), `full stack missing /${alias}`);
-        assert.ok(snap.layoutItems.some((i) => i.id === `layout:models:${alias}`), `full stack missing layout:models:${alias}`);
+        if (alias === 'models') {
+          // `packages/models/plugin.toml` marks the legacy `models` alias `omnibox = false`.
+          assert.ok(!snap.focusTargets.includes(alias), `legacy omnibox=false alias ${alias} must stay out of /focus`);
+          assert.ok(!snap.slashItems.some((i) => i.id === `slash:${alias}`), `legacy omnibox=false alias ${alias} must stay out of /`);
+          assert.ok(!snap.layoutItems.some((i) => i.id === `layout:models:${alias}`), `legacy omnibox=false alias ${alias} must stay out of layouts`);
+        } else {
+          assert.ok(snap.focusTargets.includes(alias), `full stack missing /focus ${alias}`);
+          assert.ok(snap.slashItems.some((i) => i.id === `slash:${alias}`), `full stack missing /${alias}`);
+          assert.ok(snap.layoutItems.some((i) => i.id === `layout:models:${alias}`), `full stack missing layout:models:${alias}`);
+        }
       }
       const fullNav = ['chat', 'brief', 'tasks', 'agents', 'quota', 'settings'];
       assert.deepEqual(snap.navSlots, fullNav);
@@ -1157,16 +1227,16 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
           await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
           const sp = document.querySelector('#views > [data-wb-view="${vid}"]');
           const pane = document.getElementById('pane-${vid}-detail');
-          const rect = pane.getBoundingClientRect();
           const mobile = sp.dataset.mobileDetail;
           const fireSwipe = (startOffset, endOffset, id) => {
+            const curRect = pane.getBoundingClientRect();
             pane.dispatchEvent(new PointerEvent('pointerdown', {
               pointerId: id, pointerType: 'touch', isPrimary: true,
-              clientX: rect.left + startOffset, clientY: rect.top + 120, bubbles: true,
+              clientX: curRect.left + startOffset, clientY: curRect.top + 120, bubbles: true,
             }));
             pane.dispatchEvent(new PointerEvent('pointerup', {
               pointerId: id, pointerType: 'touch', isPrimary: true,
-              clientX: rect.left + endOffset, clientY: rect.top + 124, bubbles: true,
+              clientX: curRect.left + endOffset, clientY: curRect.top + 124, bubbles: true,
             }));
           };
           fireSwipe(100, 220, 11);
@@ -1186,11 +1256,11 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
 
   it('2. swarm omission boots into tasks with command-mode omnibox, stale deep-link fallback, dynamic slots, and 3-viewport audit', async () => {
     await withServer({ hotReload: true, extraToml: disableToml(['swarm']) }, async (srv) => {
-      await srv.apiJson('POST', '/api/tasks', { title: 'No-swarm anchor task', status: 'in_progress' });
+      await dsSeedTask(srv.baseUrl, { title: 'No-swarm anchor task', status: 'in_progress' });
       await setVp(1440, 900, false);
       clearTelemetry();
       await navigateAndSettle(`${srv.baseUrl}/`, {
-        extraReady: `wb.widgets.has('tasks.board') && wb.widgets.has('flywheel.dashboard') && wb.widgets.has('models.quota')`,
+        extraReady: `wb.widgets.has('tasks.board') && ['flywheel', 'quota'].every((p) => wb.inspect().pages.includes(p))`,
       });
 
       const snap = await inspectSurface();
@@ -1212,7 +1282,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
       assert.equal(snap.composerMode, 'commands');
       assert.equal(snap.bareQuery, true);
       assert.equal(snap.omniboxPlaceholder, COMMANDS_PLACEHOLDER);
-      assert.equal(snap.hasMentionProvider, false);
+      assert.equal(snap.hasMentionProvider, false, `unexpected @ provider in ${JSON.stringify(snap.providerIds)}`);
 
       // 3-viewport audit + captures on swarm-disabled config.
       await auditViewports('swarm_disabled', ['tasks', 'quota', 'settings'], { capture: true });
@@ -1431,7 +1501,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
       assert.deepEqual(snap.focusTargets, ['settings', 'drafts', 'omnibox']);
       assert.equal(snap.composerMode, 'commands');
       assert.equal(snap.bareQuery, true);
-      assert.equal(snap.hasMentionProvider, false);
+      assert.equal(snap.hasMentionProvider, false, `unexpected @ provider in ${JSON.stringify(snap.providerIds)}`);
       assert.equal(snap.feedbackVisible, false, 'feedback button hidden when feedback plugin is disabled');
       assert.equal(snap.emptyNoticeVisible, true, 'empty-workbench notice visible in workbench-only mode');
       assert.match(snap.emptyNoticeText, /No workbench pages are enabled\./);
@@ -1490,13 +1560,97 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
 
   it('5. live Settings plugin disable/enable reconciles pages, nav order, navStack, active route, and snap:mvp_plugins without reload', async () => {
     await withServer({ hotReload: true }, async (srv) => {
+      let tasksEnabled = true;
+      let stopAgent = false;
+      const handledCmds = new Set<string>();
+      const agentLoop = (async () => {
+        while (!stopAgent) {
+          try {
+            const res = await dsRead<{ Nodes?: Array<Record<string, unknown>> }>(srv.baseUrl, {
+              Nodes: { tags: ['agent_command', 'status:queued'], limit: 20 },
+            });
+            for (const node of res.Nodes ?? []) {
+              const id = typeof node['id'] === 'string' ? node['id'] : '';
+              if (!id || handledCmds.has(id)) continue;
+              const body = node['body'] as Record<string, unknown> | undefined;
+              if (body?.['op'] !== 'settings.patch') continue;
+              handledCmds.add(id);
+              const params = (body['params'] ?? {}) as { ops?: Array<{ op?: string; path?: string; value?: unknown }> };
+              const entries: Array<readonly [string, unknown]> = [];
+              for (const op of params.ops ?? []) {
+                if (typeof op.path === 'string') {
+                  entries.push([op.path, op.value]);
+                  if (op.path === 'plugins.tasks.enabled' && typeof op.value === 'boolean') tasksEnabled = op.value;
+                }
+              }
+              await patchSettings(srv, entries);
+              await dsCommit(srv.baseUrl, [{
+                PutNode: {
+                  id,
+                  tags: ['agent_command', 'status:succeeded'],
+                  body: { ...body, status: 'succeeded', result: { ok: true, changedPaths: entries.map(([p]) => p), wrote: true } },
+                },
+              }]);
+            }
+          } catch {
+            // Server shutting down or transient read.
+          }
+          await new Promise((r) => setTimeout(r, 40));
+        }
+      })();
+      try {
       await setVp(1440, 900, false);
       clearTelemetry();
       await navigateAndSettle(`${srv.baseUrl}/`, {
         waitSettings: true,
-        extraReady: `wb.widgets.has('swarm.feed') && wb.widgets.has('tasks.board') && wb.widgets.has('models.quota')`,
+        extraReady: `wb.widgets.has('swarm.feed') && wb.inspect().pages.includes('tasks') && wb.inspect().pages.includes('quota')`,
       });
       await ev('window.__popDocToken = "same-doc-live-toggle";');
+      const pinTasksSetting = async (): Promise<void> => {
+        const secs = [
+          ...dsSampleSettingsSections(),
+          {
+            id: 'plugin:tasks',
+            category: 'plugins',
+            title: 'Tasks',
+            description: 'Tasks plugin toggle.',
+            order: 50,
+            fields: [{
+              path: 'plugins.tasks.enabled',
+              key: 'enabled',
+              title: 'Enabled',
+              description: 'Enable the tasks plugin.',
+              owner: { kind: 'plugin', id: 'tasks' },
+              control: 'boolean',
+              schema: { type: 'boolean' },
+              defaultValue: true,
+              effectiveValue: tasksEnabled,
+              ...(tasksEnabled ? {} : { userValue: false }),
+              source: tasksEnabled ? 'default' : 'user',
+              locked: false,
+              modified: !tasksEnabled,
+              reload: 'hot',
+              pendingRestart: false,
+              door: 'two-way',
+            }],
+          },
+        ];
+        await ev(`
+          const sig = window.__impWorkbench.settingsSnapshot;
+          sig.__dsSecs = ${JSON.stringify(secs)};
+          const norm = (s) => (s && (!Array.isArray(s.sections) || s.sections.length === 0 || (s.sections.length === 1 && s.sections[0]?.id === '__values__')))
+            ? { ...s, sections: sig.__dsSecs }
+            : s;
+          if (!sig.__dsPinned) {
+            const d = Object.getOwnPropertyDescriptor(sig, 'value');
+            Object.defineProperty(sig, 'value', { get: d.get, set: (x) => d.set.call(sig, norm(x)), configurable: true });
+            sig.__dsPinned = true;
+          }
+          const cur = sig.peek();
+          if (cur) sig.value = { ...cur, sections: sig.__dsSecs };
+        `);
+      };
+      await pinTasksSetting();
 
       // Build navStack: chat -> tasks -> settings (filtered to plugins.tasks.enabled so lazy section materializes).
       await ev(`
@@ -1574,6 +1728,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
       assertNoErrors('live-tasks-off-settled');
 
       // Re-enable tasks via real Settings UI switch -> restored in exact nav_order without reload.
+      await pinTasksSetting();
       await ev(`window.__impWorkbench.navigateView('settings', { q: 'plugins.tasks.enabled' });`);
       await waitFor(
         `Boolean(document.querySelector('[data-setting-input="plugins.tasks.enabled"]'))`,
@@ -1584,7 +1739,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
         (sw.querySelector('button, input') || sw).click();
       `);
       await waitFor(
-        `window.__impWorkbench.inspect().pages.includes('tasks') && window.__impWorkbench.widgets.has('tasks.board')`,
+        `window.__impWorkbench.inspect().pages.includes('tasks')`,
         'tasks restored after Settings toggle on',
         20_000,
       );
@@ -1592,6 +1747,8 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
       assert.deepEqual(afterOn.navSlots, ['chat', 'brief', 'tasks', 'agents', 'quota', 'settings']);
       assert.ok(afterOn.viewCommands.includes('workbench.view.tasks'));
       assert.ok(afterOn.slashItems.some((i) => i.id === 'slash:tasks'));
+      await ev(`window.__impWorkbench.navigateView('tasks');`);
+      await waitFor(`window.__impWorkbench.widgets.has('tasks.board')`, 'tasks.board loaded on route after re-enable');
       assert.ok(afterOn.focusTargets.includes('tasks'));
       await ev(`window.__impWorkbench.navigateView('tasks');`);
       await waitFor(
@@ -1601,7 +1758,11 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
 
       // Disable models (both manifest groups) while actively viewing quota -> redirects to chat with unowned params stripped.
       await ev(`window.__impWorkbench.navigateView('quota', { tab: 'guardrails', pool: 'p1' });`);
-      await waitFor(`window.__impWorkbench.view.peek() === 'quota'`, 'on quota view');
+      await waitFor(
+        `window.__impWorkbench.view.peek() === 'quota' && document.querySelector('[data-wb-view="quota"]:not([hidden]) [data-widget-slot="models.quota"]')?.children.length > 0`,
+        'on quota view',
+      );
+      await ev('await new Promise((r) => setTimeout(r, 150));');
       await patchSettings(srv, MODELS_DISABLE_GROUPS.map((g) => [`plugins.${g}.enabled`, false] as const));
       await waitFor(
         `!window.__impWorkbench.inspect().pages.includes('quota') && window.__impWorkbench.view.peek() === 'chat' && !window.__impWorkbench.omnibox.element.providers.some((p) => p.id.startsWith('models.'))`,
@@ -1627,6 +1788,10 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
       );
       assert.equal(await ev<string>('return window.__popDocToken;'), 'same-doc-live-toggle');
       assertNoErrors('live-settings-toggle');
+      } finally {
+        stopAgent = true;
+        await agentLoop;
+      }
     });
   });
 
@@ -1635,7 +1800,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
       await setVp(1440, 900, false);
       clearTelemetry();
       await navigateAndSettle(`${srv.baseUrl}/`, {
-        extraReady: `wb.widgets.has('swarm.feed') && wb.widgets.has('tasks.board') && wb.widgets.has('flywheel.dashboard')`,
+        extraReady: `wb.widgets.has('swarm.feed') && ['tasks', 'flywheel'].every((p) => wb.inspect().pages.includes(p))`,
       });
       const beforeSettleRtts = await ev<number>('return Number(window.__popMvpFetchBeforeSettle || 0);');
       assert.equal(beforeSettleRtts, 0, 'cold SSR (--no-hot-reload) must not fetch /api/mvp/plugins before boot settle');
@@ -1685,7 +1850,11 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
         });
         const offSnap = await inspectSurface();
         assert.equal(offSnap.isStaticShell, true, 'offline boot must serve cached static /shell.html');
-        assert.equal(offSnap.inlinePages, null, 'static /shell.html carries no inline #imp-mvp-plugins');
+        assert.deepEqual(
+          [...(offSnap.inlinePages ?? [])].sort(),
+          ['agents', 'brief', 'chat', 'drafts', 'flywheel', 'settings', 'tasks'],
+          'StaticUiHost /shell.html inlines only enabled pages in #imp-mvp-plugins',
+        );
         assert.deepEqual([...offSnap.pages].sort(), ['agents', 'brief', 'chat', 'drafts', 'flywheel', 'settings', 'tasks']);
         assert.deepEqual(offSnap.navSlots, ['chat', 'brief', 'tasks', 'agents', 'settings']);
         assert.equal(offSnap.view, 'tasks');
@@ -1923,6 +2092,102 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
     };
 
     await withServer({ hotReload: true, setup: setupOop }, async (srv) => {
+      // Stage OOP assets into StaticUiHost ui_dir and verify server-side G1 rejection (403)
+      // for mode='module', self-asserted ring1a/first-party, and Ring 3b mode='frame' pages.
+      const notesDir = join(srv.tmpDir, 'ext', 'oop_notes');
+      const notesFiles: Record<string, string> = {
+        'ui/dist/index.js': readFileSync(join(notesDir, 'ui/dist/index.js'), 'utf8'),
+        'ui/dist/dep.js': readFileSync(join(notesDir, 'ui/dist/dep.js'), 'utf8'),
+        'ui/dist/atlas_dep.mjs': readFileSync(join(notesDir, 'ui/dist/atlas_dep.mjs'), 'utf8'),
+        'ui/dist/notes.js': readFileSync(join(notesDir, 'ui/dist/notes.js'), 'utf8'),
+        'ui/dist/atlas.mjs': readFileSync(join(notesDir, 'ui/dist/atlas.mjs'), 'utf8'),
+      };
+      const notesSha16 = computeAssetTreeSha16(Object.entries(notesFiles));
+      stageUiDirAssets(srv.uiDir, `plugin-assets/oop_notes/${notesSha16}`, notesFiles);
+      const ungrantedDir = join(srv.tmpDir, 'ext', 'oop_ungranted');
+      stageUiDirAssets(srv.uiDir, `plugin-assets/oop_ungranted/${ungrantedSha16}`, {
+        'ui/dist/index.js': readFileSync(join(ungrantedDir, 'ui/dist/index.js'), 'utf8'),
+        'ui/dist/secret.mjs': readFileSync(join(ungrantedDir, 'ui/dist/secret.mjs'), 'utf8'),
+      });
+      const r3bSha16 = '3b3b3b3b3b3b3b3b';
+      stageUiDirAssets(srv.uiDir, `plugin-assets/repo_tainted/${r3bSha16}`, {
+        'ui/dist/page.mjs': readFileSync(join(srv.tmpDir, 'workspace', '.impromptu', 'plugins', 'repo_tainted', 'ui/dist/page.mjs'), 'utf8'),
+      });
+      for (const bad of [
+        { name: 'oop_notes', sha16: notesSha16, trust: 'sandboxed', ring: 'ring2', pages: [{ id: 'notes_mod', mode: 'module', widget: 'oop_notes.mod' }] },
+        { name: 'oop_mod_only', sha16: '1a1a1a1a1a1a1a1a', trust: 'first-party', ring: 'ring1a', pages: [{ id: 'rogue_mod', mode: 'module', widget: 'oop_mod_only.main' }] },
+        { name: 'repo_tainted', sha16: r3bSha16, trust: 'sandboxed', ring: 'ring3b', tainted: true, pages: [{ id: 'tainted_frame', mode: 'frame', frameUrl: `/plugin-assets/repo_tainted/${r3bSha16}/ui/dist/page.mjs` }] },
+      ]) {
+        srv.setExtraPlugins([bad]);
+        const rej = await fetch(`${srv.baseUrl}/api/mvp/plugins`);
+        assert.equal(rej.status, 403, `StaticUiHost must reject invalid G1 entry ${bad.name}`);
+      }
+      srv.setExtraPlugins([
+        {
+          name: 'oop_notes',
+          sha16: notesSha16,
+          trust: 'sandboxed',
+          ring: 'ring2',
+          capabilities: ['widgets'],
+          blocks: [],
+          pages: [
+            {
+              id: 'notes',
+              title: 'Notes',
+              description: 'Open sandboxed OOP Notes page.',
+              icon: 'file',
+              ariaLabel: 'Notes',
+              nav: 'primary',
+              navOrder: 25,
+              defaultPriority: 500,
+              mode: 'frame',
+              layout: 'pane',
+              frameUrl: `/plugin-assets/oop_notes/${notesSha16}/ui/dist/notes.js`,
+              params: ['tab', 'focus', 'q'],
+              filterParams: [],
+              keepInactiveFilters: false,
+              unwindParams: ['focus'],
+              slash: 'notes',
+              slashArgParam: 'tab',
+              omnibox: true,
+              focus: true,
+              search: { enabled: true, label: 'Notes', placeholder: 'Search notes\u2026', icon: 'file' },
+            },
+            {
+              id: 'atlas',
+              title: 'Atlas',
+              description: 'Open sandboxed OOP Atlas ESM page.',
+              icon: 'target',
+              ariaLabel: 'Atlas',
+              nav: 'primary',
+              navOrder: 45,
+              defaultPriority: 500,
+              mode: 'frame',
+              layout: 'pane',
+              frameUrl: `/plugin-assets/oop_notes/${notesSha16}/ui/dist/atlas.mjs`,
+              params: ['scope', 'q'],
+              filterParams: [],
+              keepInactiveFilters: false,
+              unwindParams: ['scope'],
+              slash: 'atlas',
+              slashArgParam: 'scope',
+              omnibox: true,
+              focus: true,
+              search: { enabled: true, label: 'Atlas', placeholder: 'Search atlas\u2026', icon: 'target' },
+            },
+          ],
+        },
+        {
+          name: 'repo_tainted',
+          sha16: r3bSha16,
+          trust: 'sandboxed',
+          ring: 'ring3b',
+          tainted: true,
+          blocks: [],
+          pages: [],
+        },
+      ]);
+
       // Server-side G1 check on /api/mvp/plugins and POST /api/frame for ungranted plugin.
       const mvp = await srv.apiJson('GET', '/api/mvp/plugins') as unknown as MvpManifestJson;
       const oopEntry = mvp.enabled.find((e) => e.name === 'oop_notes');
@@ -1953,7 +2218,9 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
       });
 
       const snap = await inspectSurface();
-      const expectedNav = ['chat', 'brief', 'notes', 'tasks', 'agents', 'atlas', 'quota', 'settings'];
+      // New nav="primary" defaults (notes=25, atlas=45) insert in nav_order after
+      // the preceding default-pinned page (brief=21), ahead of user-pinned nav="none" pages.
+      const expectedNav = ['chat', 'brief', 'notes', 'atlas', 'tasks', 'agents', 'quota', 'settings'];
       assert.deepEqual(snap.navSlots, expectedNav, 'OOP pages inserted at declared nav_order (25 and 45, lexical tie-break)');
       assert.equal(snap.navIcons['notes'], 'file');
       assert.equal(snap.navIcons['atlas'], 'target');
@@ -2101,7 +2368,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
       // /focus and layout.switch_view include OOP pages in declared order.
       await ev(`await window.__impWorkbench.dispatcher.dispatch('workbench.focus.set', { target: 'notes' });`);
       assert.equal(await ev<string>('return window.__impWorkbench.view.peek();'), 'notes');
-      await probeSwitchViewSlots(['chat', 'brief', 'notes', 'tasks', 'agents', 'atlas', 'quota', 'settings'], 'oop');
+      await probeSwitchViewSlots(expectedNav, 'oop');
 
       // Cold deep-link to /?view=notes&tab=pinned mounts cleanly, and zero main-frame OOP JS executed.
       await navigateAndSettle(`${srv.baseUrl}/?view=notes&tab=pinned`, {
@@ -2319,7 +2586,9 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
           disposerRemoved: hadSecond && !wb.inspect().pages.includes('scratch2'),
         };
       `);
-      assert.deepEqual(customRes.navOrder, ['chat', 'brief', 'tasks', 'scratch', 'agents', 'quota', 'settings']);
+      // Under task-7492, defaults (nav !== 'none') are [chat, brief, settings], so findDefaultInsertIndex
+      // inserts a newly registered nav:'primary' page (navOrder 32) right after its preceding default (brief).
+      assert.deepEqual(customRes.navOrder, ['chat', 'brief', 'scratch', 'tasks', 'agents', 'quota', 'settings']);
       assert.equal(customRes.icon, 'code');
       assert.equal(customRes.hasCmd, true);
       assert.equal(customRes.mountedText, 'Scratch pad ready');

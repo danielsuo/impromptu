@@ -15,13 +15,23 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { dsCommit, dsRead, dsSeedReply } from '../../../../clients/web/tests/direct_store_seed.ts';
+import {
+  composeMvpPlugins,
+  readMvpPlugins,
+  rmDirAsync,
+  stageUiDirAssets,
+  stopProcAndWait,
+  writeUiDirMvpPlugins,
+} from '../../../../clients/web/tests/static_plugin_harness.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -108,6 +118,10 @@ describe('Workbench ui_construct real-server CDP suite (task-280)', { skip: SKIP
   let srv: ChildProcess | null = null;
   let chr: ChildProcess | null = null;
   let cdp!: Cdp;
+  let stopAgent = false;
+  let agentLoop: Promise<void> | null = null;
+  let widgetActionCount = 0;
+  let constructClock = Date.now();
   const requests: Array<{ method: string; url: string; pathname: string }> = [];
   const httpErrors: string[] = [];
   const pageErrors: string[] = [];
@@ -152,19 +166,32 @@ describe('Workbench ui_construct real-server CDP suite (task-280)', { skip: SKIP
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
   };
 
-  const apiJson = async (method: string, path: string, body?: unknown): Promise<Record<string, unknown>> => {
-    const res = await fetch(`${baseUrl}${path}`, {
-      method,
-      headers: {
-        Origin: baseUrl,
-        Accept: 'application/json',
-        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-      },
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-    });
-    const text = await res.text();
-    assert.ok(res.ok, `${method} ${path} failed (${res.status}): ${text}`);
-    return JSON.parse(text) as Record<string, unknown>;
+  /** Commits a `ui_construction` Store node + `ui.construct` event via Direct-Store (replaces retired `POST /api/ui/construct`). */
+  const emitConstruct = async (
+    sessionId: string,
+    payload: Record<string, unknown>,
+    viewSpec?: Record<string, unknown>,
+  ): Promise<{ snapshot: Record<string, unknown>; event_seq: number; saved_path?: string }> => {
+    let savedPath: string | undefined;
+    if (viewSpec && typeof viewSpec['id'] === 'string') {
+      const widgetsDir = join(srvTmp, 'xdg', 'ui', 'widgets');
+      mkdirSync(widgetsDir, { recursive: true });
+      savedPath = join(widgetsDir, `${viewSpec['id']}.view.json`);
+      writeFileSync(savedPath, JSON.stringify(viewSpec), 'utf8');
+    }
+    const snapshot: Record<string, unknown> = {
+      session_id: sessionId,
+      updated_at: ++constructClock,
+      ...(savedPath ? { saved_path: savedPath } : {}),
+      ...payload,
+    };
+    const res = await dsCommit(baseUrl, [
+      { PutNode: { id: sessionId, tags: ['ui_construction'], body: snapshot } },
+      { EmitEvent: { kind: 'ui.construct', target: `node:${sessionId}`, payload: snapshot } },
+    ]);
+    const eventSeq = Number(res['head_seq'] ?? 0);
+    assert.ok(eventSeq > 0, `expected positive head_seq from ui.construct commit: ${JSON.stringify(res)}`);
+    return { snapshot, event_seq: eventSeq, ...(savedPath ? { saved_path: savedPath } : {}) };
   };
 
   const setViewport = async (width: number, height: number, mobile: boolean): Promise<void> => {
@@ -263,19 +290,29 @@ describe('Workbench ui_construct real-server CDP suite (task-280)', { skip: SKIP
       '',
     ].join('\n'));
 
+    const uiDir = join(srvTmp, 'ui-dir');
+    const authDir = join(srvTmp, 'auth');
+    mkdirSync(uiDir, { recursive: true });
+    mkdirSync(authDir, { recursive: true });
+    const actionCardSrc = readFileSync(join(plugDir, 'ui', 'action_card.json'), 'utf8');
+    const liveSvcSha16 = createHash('sha256').update(actionCardSrc).digest('hex').slice(0, 16);
+    stageUiDirAssets(uiDir, `plugin-assets/live_svc/${liveSvcSha16}`, {
+      'ui/action_card.json': actionCardSrc,
+    });
+
     const cfg = join(srvTmp, 'xdg', 'config.toml');
     writeFileSync(cfg, [
       '[ui]',
       'developer_mode = true',
       'construction_mode = true',
       'user_name = "tester"',
+      `frontend_dir = ${JSON.stringify(uiDir)}`,
       '',
-      '[plugins]',
-      `paths = [${JSON.stringify(plugDir)}]`,
+      '[store]',
+      'schema_mode = "warn"',
       '',
-      '[plugins.live_svc]',
+      '[plugins.flywheel]',
       'enabled = true',
-      'allow = ["widgets"]',
       '',
     ].join('\n'), { mode: 0o600 });
 
@@ -288,14 +325,14 @@ describe('Workbench ui_construct real-server CDP suite (task-280)', { skip: SKIP
       XDG_CONFIG_HOME: join(srvTmp, 'xdg'),
       XDG_STATE_HOME: join(srvTmp, 'state'),
       IMP_REPO_ROOT: REPO_ROOT,
-      IMP_UI_ASSETS_ROOT: REPO_ROOT,
       IMP_STORE_NO_DAEMON: '1',
+      IMP_UI_AUTH_DIR: authDir,
     });
 
     let srvLog = '';
     srv = spawn(
       IMP_BIN,
-      ['serve', 'ui', '--config', cfg, '--state', join(srvTmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth'],
+      ['serve', 'ui', '--config', cfg, '--state', join(srvTmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'],
       { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] },
     );
     srv.stdout?.on('data', (c: Buffer) => { srvLog += c.toString('utf8'); });
@@ -308,22 +345,91 @@ describe('Workbench ui_construct real-server CDP suite (task-280)', { skip: SKIP
     }
     assert.equal(ready, true, `imp ui did not become ready: ${srvLog}`);
 
+    const baseMvp = await readMvpPlugins(baseUrl);
+    writeUiDirMvpPlugins(uiDir, composeMvpPlugins(baseMvp, {
+      extraEntries: [{
+        name: 'live_svc',
+        sha16: liveSvcSha16,
+        trust: 'sandboxed',
+        ring: 'ring2',
+        tainted: false,
+        assetUrls: [`/plugin-assets/live_svc/${liveSvcSha16}/ui/action_card.json`],
+        blocks: [{
+          kind: 'live_svc.action_card',
+          title: 'Action Card',
+          capabilities: { capabilities: ['ui.read', 'plugin.action:live_svc.live-panel.ping'] },
+          representations: [{
+            paradigm: 'imp.doc@1',
+            min_version: 1,
+            max_version: 1,
+            offline: 'snapshot',
+            spec_ref: 'ui/action_card.json',
+          }],
+        }],
+      }],
+    }));
+
+    // Dispatch Direct-Store `plugin.widget_action` agent commands into the real `live_svc/run.sh` OOP plugin.
+    const invokeOopAction = (params: Record<string, unknown>): Promise<Record<string, unknown>> =>
+      new Promise((resolveRpc, rejectRpc) => {
+        const proc = spawn('/bin/sh', [runSh], { cwd: plugDir, stdio: ['pipe', 'pipe', 'pipe'] });
+        let out = '';
+        proc.stdout.on('data', (c: Buffer) => { out += c.toString('utf8'); });
+        proc.on('error', rejectRpc);
+        proc.on('exit', () => {
+          const line = out.trim().split('\n').find((l) => l.includes('"id":2'));
+          if (!line) { rejectRpc(new Error(`missing widget/action RPC reply: ${out}`)); return; }
+          resolveRpc((JSON.parse(line) as { result: Record<string, unknown> }).result);
+        });
+        proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'plugin/hello', params: {} })}\n`);
+        proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'widget/action', params })}\n`);
+        proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'plugin/shutdown', params: {} })}\n`);
+        proc.stdin.end();
+      });
+    const handledCmds = new Set<string>();
+    stopAgent = false;
+    agentLoop = (async () => {
+      while (!stopAgent) {
+        try {
+          const res = await dsRead<{ Nodes?: Array<Record<string, unknown>> }>(baseUrl, {
+            Nodes: { tags: ['agent_command', 'status:queued'], limit: 20 },
+          });
+          for (const node of res.Nodes ?? []) {
+            const id = typeof node['id'] === 'string' ? node['id'] : '';
+            if (!id || handledCmds.has(id)) continue;
+            const body = node['body'] as Record<string, unknown> | undefined;
+            if (body?.['op'] !== 'plugin.widget_action') continue;
+            handledCmds.add(id);
+            widgetActionCount += 1;
+            const params = (body['params'] ?? {}) as Record<string, unknown>;
+            const result = await invokeOopAction(params);
+            await dsCommit(baseUrl, [{
+              PutNode: {
+                id,
+                tags: ['agent_command', 'status:succeeded'],
+                body: { ...body, status: 'succeeded', result },
+              },
+            }]);
+          }
+        } catch {
+          // Transient read or shutdown.
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+    })();
+
     // Seed initial task nodes + one chat message.
-    await apiJson('POST', '/api/commit', {
-      client_op_id: 'seed-init-1',
-      preconditions: [],
-      ops: [
-        { PutNode: { id: 'msg-seed-1', tags: ['message'], body: { author: 'tester', channel: 'main', text: 'Build a task tracker' } } },
-        { PutNode: { id: 'task-c1', tags: ['task', 'sprint', 'status:todo'], body: { title: 'First Task', status: 'todo' } } },
-        { PutNode: { id: 'task-c2', tags: ['task', 'sprint', 'status:in_progress'], body: { title: 'Second Task', status: 'in_progress' } } },
-      ],
-    });
+    await dsSeedReply(baseUrl, { id: 'msg-seed-1', author: 'tester', channel: 'main', body: 'Build a task tracker' });
+    await dsCommit(baseUrl, [
+      { PutNode: { id: 'task-c1', tags: ['task', 'sprint', 'status:todo'], body: { title: 'First Task', status: 'todo' } } },
+      { PutNode: { id: 'task-c2', tags: ['task', 'sprint', 'status:in_progress'], body: { title: 'Second Task', status: 'in_progress' } } },
+    ], { clientOpId: 'seed-init-1' });
 
     const cPort = await allocPort();
     chrTmp = mkdtempSync(join(resolveTmpParent(), 'imp-ch-chr-'));
     chr = spawn(
       CHROME,
-      ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', `--remote-debugging-port=${cPort}`, `--user-data-dir=${chrTmp}`, 'about:blank'],
+      ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--disable-background-networking', '--disable-component-update', '--no-proxy-server', `--remote-debugging-port=${cPort}`, `--user-data-dir=${chrTmp}`, 'about:blank'],
       { stdio: 'ignore' },
     );
     let wsUrl = '';
@@ -337,6 +443,7 @@ describe('Workbench ui_construct real-server CDP suite (task-280)', { skip: SKIP
     assert.ok(wsUrl, 'Chrome DevTools WS URL missing');
     cdp = await openCdp(wsUrl);
     await Promise.all([cdp.send('Page.enable'), cdp.send('Runtime.enable'), cdp.send('Network.enable')]);
+    await cdp.send('Network.setBypassServiceWorker', { bypass: true });
     cdp.on('Runtime.exceptionThrown', (p) => pageErrors.push(JSON.stringify(p['exceptionDetails'])));
     cdp.on('Runtime.consoleAPICalled', (p) => {
       if (p['type'] === 'error') consoleErrors.push(JSON.stringify(p['args']));
@@ -366,17 +473,13 @@ describe('Workbench ui_construct real-server CDP suite (task-280)', { skip: SKIP
   });
 
   after(async () => {
+    stopAgent = true;
+    await agentLoop;
     cdp?.close();
-    for (const proc of [chr, srv]) {
-      if (proc && proc.exitCode === null) {
-        proc.kill('SIGTERM');
-        await Promise.race([new Promise((r) => proc.once('exit', r)), new Promise((r) => setTimeout(r, 1500))]);
-        if (proc.exitCode === null) proc.kill('SIGKILL');
-      }
-    }
-    for (const dir of [chrTmp, srvTmp]) {
-      if (dir) rmSync(dir, { recursive: true, force: true });
-    }
+    await stopProcAndWait(chr);
+    await stopProcAndWait(srv);
+    await rmDirAsync(chrTmp);
+    await rmDirAsync(srvTmp);
   });
 
   it('1. boots with zero chrome, mounts live shell -> skeleton -> controls -> live via SSE without stealing focus, updates reactively, and handles error + taint + XSS', async () => {
@@ -386,6 +489,7 @@ describe('Workbench ui_construct real-server CDP suite (task-280)', { skip: SKIP
     await waitFor(
       `Boolean(window.__impWorkbench && window.__impWorkbench.state.sync.peek().phase === 'live' && document.querySelector('#pane-chat imp-message'))`,
       'workbench live boot',
+      20_000,
     );
 
     // Zero empty chrome & 0 monolithic /api/state, /api/mvp/plugins, or @imp/components/section RTT on cold boot.
@@ -414,32 +518,83 @@ describe('Workbench ui_construct real-server CDP suite (task-280)', { skip: SKIP
     assert.equal(focusedBefore, true);
 
     const xssTitle = 'Sprint <img src=x onerror="window.__xss=1">';
-    await apiJson('POST', '/api/ui/construct', {
-      session_id: 'sess-cdp-1',
+    await emitConstruct('sess-cdp-1', {
       stage: 'shell',
       title: xssTitle,
       status_text: 'Opening blueprint',
       target: 'split',
+      ui_document: {
+        schemaVersion: 1,
+        id: 'sess-cdp-1',
+        title: xssTitle,
+        root: {
+          id: 'root',
+          tag: 'imp-stack',
+          children: [{ id: 'stage-status', tag: 'imp-callout', props: { title: xssTitle, text: 'Opening blueprint' } }],
+        },
+      },
+      ui_patches: [],
     });
     await waitFor(`document.getElementById('imp-wb-construct')?.getAttribute('data-stage') === 'shell'`, 'shell stage');
     await ev(`window.__panelRef = document.querySelector('#imp-wb-construct [role="tabpanel"][data-session-id="sess-cdp-1"]');`);
 
-    await apiJson('POST', '/api/ui/construct', {
-      session_id: 'sess-cdp-1',
+    await emitConstruct('sess-cdp-1', {
       stage: 'skeleton',
-      regions: [
-        { id: 'kpi', kind: 'kpi', label: 'Count' },
-        { id: 'list', kind: 'list', label: 'Tasks' },
+      title: xssTitle,
+      status_text: 'Staging regions',
+      target: 'split',
+      ui_document: {
+        schemaVersion: 1,
+        id: 'sess-cdp-1',
+        title: xssTitle,
+        root: {
+          id: 'root',
+          tag: 'imp-stack',
+          children: [
+            { id: 'stage-status', tag: 'imp-callout', props: { title: xssTitle, text: 'Staging regions' } },
+            { id: 'stage-skel-kpi', tag: 'imp-skeleton', props: { variant: 'rect', lines: 1 } },
+            { id: 'stage-skel-list', tag: 'imp-skeleton', props: { variant: 'rect', lines: 2 } },
+          ],
+        },
+      },
+      ui_patches: [
+        { op: 'doc.init', id: 'sess-cdp-1', title: xssTitle, rootId: 'root' },
+        { op: 'node.upsert', node: { id: 'stage-status', tag: 'imp-callout', props: { title: xssTitle, text: 'Staging regions' } } },
+        { op: 'node.upsert', node: { id: 'stage-skel-kpi', tag: 'imp-skeleton', props: { variant: 'rect', lines: 1 } } },
+        { op: 'node.upsert', node: { id: 'stage-skel-list', tag: 'imp-skeleton', props: { variant: 'rect', lines: 2 } } },
+        { op: 'node.upsert', node: { id: 'root', tag: 'imp-stack', childIds: ['stage-status', 'stage-skel-kpi', 'stage-skel-list'] } },
+        { op: 'doc.commit' },
       ],
     });
     await waitFor(`document.getElementById('imp-wb-construct')?.getAttribute('data-stage') === 'skeleton'`, 'skeleton stage');
 
-    await apiJson('POST', '/api/ui/construct', {
-      session_id: 'sess-cdp-1',
+    await emitConstruct('sess-cdp-1', {
       stage: 'controls',
-      controls: [
-        { id: 'ping', label: 'Ping Plugin', door: 'one_way' },
-        { id: 'untag', label: 'Archive Task', door: 'one_way' },
+      title: xssTitle,
+      status_text: 'Affixing controls',
+      target: 'split',
+      ui_document: {
+        schemaVersion: 1,
+        id: 'sess-cdp-1',
+        title: xssTitle,
+        root: {
+          id: 'root',
+          tag: 'imp-stack',
+          children: [
+            { id: 'stage-status', tag: 'imp-callout', props: { title: xssTitle, text: 'Affixing controls' } },
+            { id: 'stage-ctrl-ping', tag: 'imp-button', props: { label: 'Ping Plugin', door: 'one-way', disabled: true } },
+            { id: 'stage-ctrl-untag', tag: 'imp-button', props: { label: 'Archive Task', door: 'one-way', disabled: true } },
+          ],
+        },
+      },
+      ui_patches: [
+        { op: 'node.children', id: 'root', childIds: ['stage-status'] },
+        { op: 'node.remove', id: 'stage-skel-kpi' },
+        { op: 'node.remove', id: 'stage-skel-list' },
+        { op: 'node.upsert', node: { id: 'stage-ctrl-ping', tag: 'imp-button', props: { label: 'Ping Plugin', door: 'one-way', disabled: true } } },
+        { op: 'node.upsert', node: { id: 'stage-ctrl-untag', tag: 'imp-button', props: { label: 'Archive Task', door: 'one-way', disabled: true } } },
+        { op: 'node.upsert', node: { id: 'root', tag: 'imp-stack', childIds: ['stage-status', 'stage-ctrl-ping', 'stage-ctrl-untag'] } },
+        { op: 'doc.commit' },
       ],
     });
     await waitFor(`document.getElementById('imp-wb-construct')?.getAttribute('data-stage') === 'controls'`, 'controls stage');
@@ -527,11 +682,109 @@ describe('Workbench ui_construct real-server CDP suite (task-280)', { skip: SKIP
       ],
     };
 
-    const liveResp = await apiJson('POST', '/api/ui/construct', {
-      session_id: 'sess-cdp-1',
+    const buildLiveDoc = (docId: string, title: string, tainted: boolean) => {
+      const caps = {
+        capabilities: [
+          'ui.read',
+          'state.read:task',
+          'state.read:sprint',
+          'plugin.action:live_svc.live-panel.ping',
+          'state.write:sprint',
+        ],
+        reads: ['task', 'sprint'],
+        writes: ['sprint'],
+        ...(tainted ? { tainted: true } : {}),
+      };
+      const pingCmd = {
+        id: 'act.ping_plugin',
+        title: 'Ping Plugin',
+        description: 'Dispatches one-way action to live_svc.',
+        door: 'one-way',
+        capabilities: ['plugin.action:live_svc.live-panel.ping'],
+        op: { call: { method: 'live_svc.live-panel.ping', args: { from: 'ui-construct' } } },
+        confirm: { title: 'Run plugin ping?', summary: 'Dispatches one-way action to live_svc.', actionLabel: 'Run Ping', tone: 'danger' },
+      };
+      const untagCmd = {
+        id: 'act.untag_task',
+        title: 'Untag Task',
+        description: 'Removes sprint tag from task-c3.',
+        door: 'one-way',
+        capabilities: ['state.write:sprint'],
+        op: { RemoveTags: { id: 'task-c3', tags: ['sprint'] } },
+        confirm: { title: 'Remove sprint tag?', summary: 'Removes sprint tag from task-c3.', actionLabel: 'Remove', tone: 'danger' },
+      };
+      const kpiNode = {
+        id: 'task-count',
+        tag: 'imp-kpi',
+        props: { label: 'Open Tasks', value: { $fn: 'count', args: [{ $ref: 'query.tasks' }] }, unit: 'tasks', tone: 'ok' },
+      };
+      const listNode = {
+        id: 'task-list',
+        tag: 'imp-list',
+        props: { 'empty-label': 'No tasks' },
+        each: {
+          source: { $ref: 'query.tasks' },
+          key: 'id',
+          template: { id: 'task-list-row', tag: 'imp-row', props: { title: { $ref: 'item.body.title' }, subtitle: { $ref: 'item.body.status' } } },
+        },
+      };
+      const pingBtn = {
+        id: 'gate-ping',
+        tag: 'imp-button',
+        props: { label: 'Ping Plugin', door: 'one-way' },
+        on: { 'imp-action': { command: 'act.ping_plugin' } },
+      };
+      const untagBtn = {
+        id: 'gate-untag',
+        tag: 'imp-button',
+        props: { label: 'Untag Task', door: 'one-way' },
+        on: { 'imp-action': { command: 'act.untag_task' } },
+      };
+      const querySpec = { kind: 'nodes', tags: ['task', 'sprint'], limit: 50 };
+      return {
+        caps,
+        pingCmd,
+        untagCmd,
+        kpiNode,
+        listNode,
+        pingBtn,
+        untagBtn,
+        querySpec,
+        doc: {
+          schemaVersion: 1,
+          id: docId,
+          title,
+          capabilities: caps,
+          queries: { tasks: querySpec },
+          commands: [pingCmd, untagCmd],
+          root: { id: 'root', tag: 'imp-stack', children: [kpiNode, listNode, pingBtn, untagBtn] },
+        },
+      };
+    };
+    const liveCompiled = buildLiveDoc('sess-cdp-1', xssTitle, false);
+    const liveResp = await emitConstruct('sess-cdp-1', {
       stage: 'live',
-      view_spec: liveViewSpec,
-    });
+      title: xssTitle,
+      status_text: 'Live',
+      target: 'split',
+      ui_document: liveCompiled.doc,
+      ui_patches: [
+        { op: 'node.children', id: 'root', childIds: [] },
+        { op: 'node.remove', id: 'stage-status' },
+        { op: 'node.remove', id: 'stage-ctrl-ping' },
+        { op: 'node.remove', id: 'stage-ctrl-untag' },
+        { op: 'doc.init', id: 'sess-cdp-1', title: xssTitle, rootId: 'root', capabilities: liveCompiled.caps },
+        { op: 'query.set', name: 'tasks', spec: liveCompiled.querySpec },
+        { op: 'command.upsert', command: liveCompiled.pingCmd },
+        { op: 'command.upsert', command: liveCompiled.untagCmd },
+        { op: 'node.upsert', node: liveCompiled.kpiNode },
+        { op: 'node.upsert', node: liveCompiled.listNode },
+        { op: 'node.upsert', node: liveCompiled.pingBtn },
+        { op: 'node.upsert', node: liveCompiled.untagBtn },
+        { op: 'node.upsert', node: { id: 'root', tag: 'imp-stack', childIds: ['task-count', 'task-list', 'gate-ping', 'gate-untag'] } },
+        { op: 'doc.commit' },
+      ],
+    }, liveViewSpec);
     savedWidgetPath = String(liveResp['saved_path'] ?? '');
     assert.ok(savedWidgetPath.endsWith('cdp-sprint-tracker.view.json') && existsSync(savedWidgetPath), `expected saved .view.json, got ${savedWidgetPath}`);
 
@@ -598,29 +851,52 @@ describe('Workbench ui_construct real-server CDP suite (task-280)', { skip: SKIP
     assert.equal(liveCheck.dupOutcome, 'duplicate');
 
     // Reactive 0-token Store commit updates KPI count 2 -> 3 and appends row.
-    await apiJson('POST', '/api/commit', {
-      client_op_id: 'add-task-c3',
-      preconditions: [],
-      ops: [{ PutNode: { id: 'task-c3', tags: ['task', 'sprint', 'status:todo'], body: { title: 'Reactive Third Task', status: 'todo' } } }],
-    });
+    await dsCommit(baseUrl, [
+      { PutNode: { id: 'task-c3', tags: ['task', 'sprint', 'status:todo'], body: { title: 'Reactive Third Task', status: 'todo' } } },
+    ], { clientOpId: 'add-task-c3' });
     await waitFor(
       `document.querySelector('#imp-wb-construct [data-node-id="task-count"]')?.getAttribute('value') === '3'
        && (document.querySelector('#imp-wb-construct [data-node-id="task-list"]')?.textContent ?? '').includes('Reactive Third Task')`,
       'reactive Store commit 2 -> 3',
     );
 
-    // Separate session transitioning shell -> error stops shimmer and displays <imp-state-card kind="error">.
-    await apiJson('POST', '/api/ui/construct', {
-      session_id: 'sess-cdp-err',
+    // Separate session transitioning skeleton -> error stops shimmer and displays <imp-state-card kind="error">.
+    await emitConstruct('sess-cdp-err', {
       stage: 'skeleton',
       title: 'Broken View',
-      regions: [{ id: 'r1', kind: 'table', label: 'Rows' }],
+      status_text: 'Staging regions',
+      target: 'split',
+      ui_document: {
+        schemaVersion: 1,
+        id: 'sess-cdp-err',
+        title: 'Broken View',
+        root: { id: 'root', tag: 'imp-stack', children: [{ id: 'r1', tag: 'imp-skeleton', props: { variant: 'rect', lines: 3 } }] },
+      },
+      ui_patches: [],
     });
     await waitFor(`document.getElementById('imp-wb-construct')?.getAttribute('data-session-id') === 'sess-cdp-err'`, 'error session skeleton');
-    await apiJson('POST', '/api/ui/construct', {
-      session_id: 'sess-cdp-err',
+    await emitConstruct('sess-cdp-err', {
       stage: 'error',
+      title: 'Broken View',
       status_text: 'Missing source table: metrics_v2',
+      target: 'split',
+      ui_document: {
+        schemaVersion: 1,
+        id: 'sess-cdp-err',
+        title: 'Broken View',
+        root: {
+          id: 'root',
+          tag: 'imp-stack',
+          children: [{ id: 'stage-err', tag: 'imp-state-card', props: { kind: 'error', title: 'Broken View', description: 'Missing source table: metrics_v2' } }],
+        },
+      },
+      ui_patches: [
+        { op: 'node.children', id: 'root', childIds: [] },
+        { op: 'node.remove', id: 'r1' },
+        { op: 'node.upsert', node: { id: 'stage-err', tag: 'imp-state-card', props: { kind: 'error', title: 'Broken View', description: 'Missing source table: metrics_v2' } } },
+        { op: 'node.upsert', node: { id: 'root', tag: 'imp-stack', childIds: ['stage-err'] } },
+        { op: 'doc.error', code: 'E_CONSTRUCT_ERROR', message: 'Missing source table: metrics_v2' },
+      ],
     });
     await waitFor(
       `document.getElementById('imp-wb-construct')?.getAttribute('data-stage') === 'error'
@@ -642,17 +918,20 @@ describe('Workbench ui_construct real-server CDP suite (task-280)', { skip: SKIP
     assert.equal(errCheck.anim, 'none');
 
     // Direct-to-live tainted session with target='tab' clamps read-only.
-    await apiJson('POST', '/api/ui/construct', {
-      session_id: 'sess-cdp-taint',
+    const taintCompiled = buildLiveDoc('sess-cdp-taint', 'Untrusted Preview', true);
+    await emitConstruct('sess-cdp-taint', {
       stage: 'live',
       title: 'Untrusted Preview',
+      status_text: 'Live',
       target: 'tab',
-      view_spec: {
-        ...liveViewSpec,
-        id: 'cdp-tainted-preview',
-        title: 'Untrusted Preview',
-        tainted: true,
-      },
+      tainted: true,
+      ui_document: taintCompiled.doc,
+      ui_patches: [],
+    }, {
+      ...liveViewSpec,
+      id: 'cdp-tainted-preview',
+      title: 'Untrusted Preview',
+      tainted: true,
     });
     await waitFor(
       `document.getElementById('imp-wb-construct')?.getAttribute('data-session-id') === 'sess-cdp-taint'
@@ -691,6 +970,7 @@ describe('Workbench ui_construct real-server CDP suite (task-280)', { skip: SKIP
     // Wait for the inner <dialog> exit animation to finish (ImpDialog._finish) before clicking beneath its top-layer backdrop.
     const gateClosedExpr = `document.getElementById('imp-wb-confirm-gate')?.open === false && !document.querySelector('#imp-wb-confirm-gate dialog')?.open && !document.getElementById('imp-wb-construct')?.closest('[inert]')`;
     const beforeCancel = requests.length;
+    const actionsBeforeCancel = widgetActionCount;
     await waitFor(`!document.querySelector('#imp-wb-construct [data-node-id="gate-ping"]')?.hasAttribute('disabled')`, 'gate-ping enabled');
     await trustedClick('#imp-wb-construct [data-node-id="gate-ping"]');
     await waitFor(`document.getElementById('imp-wb-confirm-gate')?.open === true && document.querySelector('#imp-wb-confirm-gate dialog')?.open === true`, 'confirm gate open for ping');
@@ -699,12 +979,13 @@ describe('Workbench ui_construct real-server CDP suite (task-280)', { skip: SKIP
     await trustedClick('#imp-wb-confirm-gate [data-part="cancel"]');
     await waitFor(gateClosedExpr, 'confirm gate cancelled');
     assert.equal(
-      requests.slice(beforeCancel).filter((r) => r.pathname.includes('/api/plugins/widgets/')).length,
+      requests.slice(beforeCancel).filter((r) => r.pathname.endsWith('/api/v1/commit') || r.pathname.includes('/api/plugins/widgets/')).length,
       0,
       'cancelled one-way call must fire 0 network requests',
     );
+    assert.equal(widgetActionCount, actionsBeforeCancel, 'cancelled one-way call must dispatch 0 plugin.widget_action commands');
 
-    const beforeConfirm = requests.length;
+    const actionsBeforeConfirm = widgetActionCount;
     await waitFor(`!document.querySelector('#imp-wb-construct [data-node-id="gate-ping"]')?.hasAttribute('disabled')`, 'gate-ping enabled for reopen');
     await trustedClick('#imp-wb-construct [data-node-id="gate-ping"]');
     await waitFor(`document.getElementById('imp-wb-confirm-gate')?.open === true && !document.querySelector('#imp-wb-confirm-gate [data-part="confirm"]')?.disabled`, 'confirm gate reopen for ping');
@@ -713,10 +994,7 @@ describe('Workbench ui_construct real-server CDP suite (task-280)', { skip: SKIP
     for (let i = 0; i < 80 && !existsSync(actionLog); i++) await new Promise((r) => setTimeout(r, 50));
     assert.ok(existsSync(actionLog), 'expected real OOP plugin widget/action invocation');
     assert.ok(readFileSync(actionLog, 'utf8').includes('ui-construct'));
-    assert.equal(
-      requests.slice(beforeConfirm).filter((r) => r.method === 'POST' && r.pathname === '/api/plugins/widgets/live_svc/live-panel/action').length,
-      1,
-    );
+    assert.equal(widgetActionCount - actionsBeforeConfirm, 1, 'confirmed one-way call dispatches exactly 1 plugin.widget_action command');
 
     // 2b. Declarative `imp.doc@1` block (`live_svc.action_card`) mounted via `wb.widgets.mount` also gets `callAction` + sealed confirm.
     await waitFor(`window.__impWorkbench.widgets.has('live_svc.action_card')`, 'imp.doc@1 action_card registered');
@@ -807,11 +1085,13 @@ describe('Workbench ui_construct real-server CDP suite (task-280)', { skip: SKIP
         const idx = batch * 90 + i;
         ops.push({ PutNode: { id: `note-fill-${idx}`, tags: ['note'], body: { title: `Filler ${idx}` } } });
       }
-      await apiJson('POST', '/api/commit', { client_op_id: `seed-fill-${batch}`, preconditions: [], ops });
+      await dsCommit(baseUrl, ops, { clientOpId: `seed-fill-${batch}` });
     }
-    const stateCheck = await apiJson('GET', '/api/state');
-    const stateUics = stateCheck['ui_constructions'] as Array<{ id: string }>;
-    assert.ok(stateUics.some((n) => n.id === 'sess-cdp-1'), '/api/state ui_constructions retains sess-cdp-1 past >500 nodes');
+    const stateCheck = await dsRead<{ Nodes?: Array<{ id: string }> }>(baseUrl, {
+      Nodes: { tags: ['ui_construction'], limit: 64 },
+    });
+    const stateUics = stateCheck.Nodes ?? [];
+    assert.ok(stateUics.some((n) => n.id === 'sess-cdp-1'), 'Direct-Store ui_construction read retains sess-cdp-1 past >500 nodes');
 
     await ev(`window.__preReload = true;`);
     requests.length = 0;

@@ -3,13 +3,25 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
 import { CLS_OBSERVER_INIT_JS, resetDensityCls } from '../../../../clients/web/tests/density_audit.ts';
+import {
+  buildFirstPartyPluginSpec,
+  dsListViewInstances,
+  dsSeedProjectedPageViews,
+  dsSeedViewClass,
+  dsSeedViewInstance,
+  type PluginOverlayProxy,
+  readMvpPlugins,
+  rmDirAsync,
+  startPluginOverlayProxy,
+  stopProcAndWait,
+} from '../../../../clients/web/tests/static_plugin_harness.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -147,17 +159,6 @@ describe('drag views from /?view=views onto desktop & mobile nav bar CDP (task-4
   };
   const waitFor = (expr: string, label: string, ms = 10_000): Promise<void> => waitForOn(cdp, expr, label, ms);
 
-  const apiJson = async (method: string, path: string, body?: unknown): Promise<Record<string, unknown>> => {
-    const res = await fetch(`${baseUrl}${path}`, {
-      method,
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json', Accept: 'application/json' },
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-    });
-    const text = await res.text();
-    assert.ok(res.ok, `${method} ${path} failed (${res.status}): ${text}`);
-    return JSON.parse(text) as Record<string, unknown>;
-  };
-
   const setVp = async (width: number, height: number, mobile: boolean): Promise<void> => {
     await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile });
     await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: mobile, ...(mobile ? { maxTouchPoints: 5 } : {}) });
@@ -281,6 +282,9 @@ describe('drag views from /?view=views onto desktop & mobile nav bar CDP (task-4
     }
   };
 
+  let upstreamUrl = '';
+  let proxy: PluginOverlayProxy | null = null;
+
   before(async () => {
     assert.ok(CHROME && IMP_BIN, 'Chrome and IMP_BIN required');
     const port = await allocPort();
@@ -289,7 +293,7 @@ describe('drag views from /?view=views onto desktop & mobile nav bar CDP (task-4
     for (const sub of ['data', 'home', 'xdg', 'state', 'ui']) mkdirSync(join(srvTmp, sub), { recursive: true });
     const uiDir = join(srvTmp, 'ui');
     const cfg = join(srvTmp, 'xdg', 'config.toml');
-    writeFileSync(cfg, `[ui]\ndeveloper_mode = true\nuser_name = "tester"\ntheme = "terminal-one-dark"\ncolor_scheme = "dark"\n\n[plugins.views]\nenabled = true\nui_dir = ${JSON.stringify(uiDir)}\n`, { mode: 0o600 });
+    writeFileSync(cfg, `[ui]\ndeveloper_mode = true\nuser_name = "tester"\ntheme = "terminal-one-dark"\ncolor_scheme = "dark"\n\n[plugins.flywheel]\nenabled = true\n\n[plugins.views]\nenabled = true\nui_dir = ${JSON.stringify(uiDir)}\n`, { mode: 0o600 });
     const env: NodeJS.ProcessEnv = { ...process.env };
     for (const k of Object.keys(env)) if (k.startsWith('IMP_STORE_') || k.startsWith('IMP_UI_')) delete env[k];
     Object.assign(env, {
@@ -309,6 +313,17 @@ describe('drag views from /?view=views onto desktop & mobile nav bar CDP (task-4
       if (!ready) await sleep(100);
     }
     assert.equal(ready, true, `server did not become ready: ${log}`);
+    upstreamUrl = baseUrl;
+    proxy = await startPluginOverlayProxy({
+      upstreamBase: upstreamUrl,
+      plugins: [
+        buildFirstPartyPluginSpec(REPO_ROOT, 'packages/views'),
+        buildFirstPartyPluginSpec(REPO_ROOT, 'packages/diff'),
+      ],
+      includePromotedViewPages: true,
+    });
+    baseUrl = proxy.url;
+    await dsSeedProjectedPageViews(upstreamUrl, await readMvpPlugins(baseUrl));
 
     cPort = await allocPort();
     chrTmp = mkdtempSync(join(resolveTmpParent(), 'imp-nd-c-'));
@@ -324,6 +339,7 @@ describe('drag views from /?view=views onto desktop & mobile nav bar CDP (task-4
     assert.ok(wsUrl, 'Chrome DevTools WS URL missing');
     cdp = await openCdp(wsUrl);
     await Promise.all([cdp.send('Page.enable'), cdp.send('Runtime.enable'), cdp.send('Network.enable')]);
+    await cdp.send('Network.setBypassServiceWorker', { bypass: true });
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: LISTENER_AUDIT_JS });
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: CLS_OBSERVER_INIT_JS });
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
@@ -333,20 +349,26 @@ describe('drag views from /?view=views onto desktop & mobile nav bar CDP (task-4
     cdp.on('Runtime.consoleAPICalled', (p) => { if (p['type'] === 'error' && !allowHttpError) errors.push(`console.error: ${JSON.stringify(p['args'])}`); });
     cdp.on('Network.responseReceived', (p) => {
       const r = p['response'] as { status?: number; url?: string } | undefined;
-      if (r && (r.status ?? 0) >= 400 && !allowHttpError) errors.push(`http ${r.status}: ${r.url}`);
+      if (r && (r.status ?? 0) >= 400 && !allowHttpError) {
+        const entry = `http ${r.status}: ${r.url}`;
+        errors.push(entry);
+        const rid = p['requestId'];
+        if (typeof rid === 'string') {
+          void cdp.send('Network.getResponseBody', { requestId: rid }).then((b) => {
+            const i = errors.indexOf(entry);
+            if (i >= 0 && typeof b['body'] === 'string') errors[i] = `${entry} ${b['body'].slice(0, 240)}`;
+          }).catch(() => undefined);
+        }
+      }
     });
   });
 
   after(async () => {
     cdp?.close();
-    for (const proc of [chr, srv]) {
-      if (proc && proc.exitCode === null) {
-        proc.kill('SIGTERM');
-        await Promise.race([new Promise((r) => proc.once('exit', r)), sleep(2000)]);
-        if (proc.exitCode === null) proc.kill('SIGKILL');
-      }
-    }
-    for (const d of [chrTmp, srvTmp]) if (d) rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await stopProcAndWait(chr);
+    await proxy?.close();
+    await stopProcAndWait(srv);
+    for (const d of [chrTmp, srvTmp]) await rmDirAsync(d);
   });
 
   it('1. desktop 1440x900 expanded & 1024x768 collapsed: exact slot drop, reorder, Mod+N, cancels, click/button parity, reload, cross-tab, Undo, RTL & reduced motion', async () => {
@@ -354,6 +376,7 @@ describe('drag views from /?view=views onto desktop & mobile nav bar CDP (task-4
     await cdp.send('Page.navigate', { url: `${baseUrl}/?view=views` });
     await waitViewsReady();
     assert.deepEqual(await getSlots(), ['chat', 'brief', 'settings']);
+    assert.equal(await ev<unknown>(`return window.__impWorkbench.nav.layout.peek();`), null, 'fresh default layout is null');
     await ev(`for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });`);
     assert.deepEqual(await getSlots(), DEFAULT_SLOTS);
     await assertCleanDragResidue('initial');
@@ -436,7 +459,8 @@ describe('drag views from /?view=views onto desktop & mobile nav bar CDP (task-4
     await releaseMouse(between01);
     assert.deepEqual(await getSlots(), DEFAULT_SLOTS);
 
-    // Drop unpinned diff at exact slot 1 (between chat & drafts): 0 ms DOM update, announce, Mod+2, Undo, and re-drop + reload + cross-tab.
+    // Drop unpinned diff at exact slot 1 (between chat & brief): 0 ms DOM update, announce, Mod+2, Undo, and re-drop + reload + cross-tab.
+    const priorLayout = await ev<unknown>(`return window.__impWorkbench.nav.layout.peek();`);
     await clearToasts();
     await startMouseDrag(await diffRow(), between01);
     await releaseMouse(between01);
@@ -447,10 +471,10 @@ describe('drag views from /?view=views onto desktop & mobile nav bar CDP (task-4
     assert.equal(await ev<string | null>(`return document.querySelector('#imp-wb-nav button[data-slot-id="diff"]')?.getAttribute('aria-keyshortcuts');`), 'Control+2');
     await waitFor(`(document.querySelector('[data-focus-live="polite"]')?.textContent || '').includes('Diff')`, 'announce drop result');
     await waitFor(`Boolean([...document.querySelectorAll('imp-toast[undo]')].find((t) => !t.dismissed && (t.message || '').includes('Diff')))`, 'Undo toast for diff');
-    // Undo restores exact prior layout (null).
+    // Undo restores exact prior layout (with optional tasks/agents/quota pinned).
     await ev(`[...document.querySelectorAll('imp-toast[undo]')].find((t) => !t.dismissed && (t.message || '').includes('Diff')).triggerUndo();`);
     assert.deepEqual(await getSlots(), DEFAULT_SLOTS, 'Undo removes diff');
-    assert.equal(await ev<unknown>(`return window.__impWorkbench.nav.layout.peek();`), null, 'Undo restores null default layout');
+    assert.deepEqual(await ev<unknown>(`return window.__impWorkbench.nav.layout.peek();`), priorLayout, 'Undo restores exact prior layout');
 
     // Drop diff before first (slot 0) and runtimes after last (trailing slot).
     await startMouseDrag(await diffRow(), { x: chatBox.x, y: Math.round(chatBox.top + 2) });
@@ -545,20 +569,20 @@ describe('drag views from /?view=views onto desktop & mobile nav bar CDP (task-4
     await setVp(1440, 900, false);
     await ev(`window.__impWorkbench.nav.reset({ silent: true }); for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });`);
     // Seed promoted (page_nav=none), unpromoted declarative, grid-only, and tainted classes.
-    await apiJson('POST', '/api/views/classes', {
+    await dsSeedViewClass(upstreamUrl, {
       slug: 'drag-promo', title: 'Drag Promo', paradigm: 'imp.markdown@1', spec: { title: 'Promo', content: 'Promo body' },
     });
-    const promoInst = await apiJson('POST', '/api/views/instances', {
+    const promoInst = await dsSeedViewInstance(upstreamUrl, {
       class_id: 'vc_drag-promo', workbench_id: 'default', surface: 'page', page_slug: 'v_drag-promo', page_nav: 'none',
     });
-    const promoId = String((promoInst['instance'] as Record<string, unknown>)['id']);
-    await apiJson('POST', '/api/views/classes', {
+    const promoId = promoInst.instance.id;
+    await dsSeedViewClass(upstreamUrl, {
       slug: 'drag-fresh', title: 'Drag Fresh', paradigm: 'imp.markdown@1', spec: { title: 'Fresh', content: 'Fresh page live' },
     });
-    await apiJson('POST', '/api/views/classes', {
+    await dsSeedViewClass(upstreamUrl, {
       slug: 'drag-grid', title: 'Drag Grid', paradigm: 'imp.markdown@1', supported_surfaces: ['grid', 'pane'], spec: { title: 'Grid', content: 'Grid only' },
     });
-    await apiJson('POST', '/api/views/classes', {
+    await dsSeedViewClass(upstreamUrl, {
       slug: 'drag-taint', title: 'Drag Taint', paradigm: 'imp.markdown@1', tainted: true, spec: { title: 'Taint', content: 'Tainted' },
     });
     await ev(`await window.__impWorkbench.refreshPluginManifest();`);
@@ -583,6 +607,7 @@ describe('drag views from /?view=views onto desktop & mobile nav bar CDP (task-4
     assert.deepEqual(await getSlots(), DEFAULT_SLOTS);
 
     // Drag already-promoted v_drag-promo (page_nav=none) to slot 2 -> reuses existing instance, syncs page_nav=primary, Undo restores layout + page_nav=none.
+    const baseLayout = await ev<unknown>(`return window.__impWorkbench.nav.layout.peek();`);
     await clearToasts();
     const briefBox = await boxOf('#imp-wb-nav button[data-slot-id="brief"]');
     const tasksBox = await boxOf('#imp-wb-nav button[data-slot-id="tasks"]');
@@ -599,21 +624,24 @@ describe('drag views from /?view=views onto desktop & mobile nav bar CDP (task-4
     await ev(`[...document.querySelectorAll('imp-toast[undo]')].find((t) => !t.dismissed && (t.message || '').includes('Drag Promo')).triggerUndo();`);
     await waitFor(`window.__impWorkbench.pages.peek().find((p) => p.id === 'v_drag-promo')?.nav === 'none'`, 'Undo restores page_nav=none');
     assert.deepEqual(await getSlots(), DEFAULT_SLOTS, 'Undo restores prior nav order');
-    assert.equal(await ev<unknown>(`return window.__impWorkbench.nav.layout.peek();`), null, 'Undo restores null layout');
-    const instsAfterPromoUndo = (await apiJson('GET', '/api/views/instances?limit=200'))['instances'] as Array<{ instance: { id: string; class_id: string; placement: { page_nav?: string } } }>;
+    assert.deepEqual(await ev<unknown>(`return window.__impWorkbench.nav.layout.peek();`), baseLayout, 'Undo restores prior layout');
+    const instsAfterPromoUndo = await dsListViewInstances(upstreamUrl);
     assert.equal(instsAfterPromoUndo.filter((x) => x.instance.class_id === 'vc_drag-promo').length, 1, 'reused existing page instance');
     assert.equal(instsAfterPromoUndo.find((x) => x.instance.id === promoId)?.instance.placement.page_nav, 'none');
 
     // Drag unpromoted vc_drag-fresh with simulated 403 read-only failure -> optimistic slot appears, then rolls back cleanly with danger toast.
     await clearToasts();
     allowHttpError = true;
-    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/views/instances', requestStage: 'Request' }] });
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/stores/default/api/v1/commit*', requestStage: 'Request' }] });
     let pausedReqId = '';
     const offFetch = cdp.on('Fetch.requestPaused', (p) => {
-      const req = p['request'] as { method?: string; url?: string };
+      const req = p['request'] as { method?: string; url?: string; postData?: string };
       const rid = String(p['requestId']);
-      if (req.method === 'POST' && !pausedReqId) pausedReqId = rid;
-      else void cdp.send('Fetch.continueRequest', { requestId: rid });
+      if (req.method === 'POST' && !pausedReqId && req.postData?.includes('view_instance') && req.postData.includes('vc_drag-fresh')) {
+        pausedReqId = rid;
+      } else {
+        void cdp.send('Fetch.continueRequest', { requestId: rid });
+      }
     });
     try {
       const chat = await boxOf('#imp-wb-nav button[data-slot-id="chat"]');
@@ -632,7 +660,7 @@ describe('drag views from /?view=views onto desktop & mobile nav bar CDP (task-4
       });
       await waitFor(`!document.querySelector('#imp-wb-nav button[data-slot-id="v_drag-fresh"]')`, 'optimistic slot rolled back on 403');
       assert.deepEqual(await getSlots(), DEFAULT_SLOTS);
-      assert.equal(await ev<unknown>(`return window.__impWorkbench.nav.layout.peek();`), null);
+      assert.deepEqual(await ev<unknown>(`return window.__impWorkbench.nav.layout.peek();`), baseLayout);
       await waitFor(`Boolean([...document.querySelectorAll('imp-toast')].find((t) => !t.dismissed && t.getAttribute('tone') === 'danger'))`, 'error toast on 403 rollback');
     } finally {
       offFetch();
@@ -731,7 +759,7 @@ describe('drag views from /?view=views onto desktop & mobile nav bar CDP (task-4
     await waitFor(`!window.__impWorkbench.inspect().pages.includes('v_drag-fresh')`, 'Undo deregisters promoted v_drag-fresh page');
     assert.deepEqual(await getSlots(), prevSlots, 'Undo restores exact prior custom nav order');
     assert.deepEqual(await ev<unknown>(`return window.__impWorkbench.nav.layout.peek();`), prevLayout, 'Undo restores exact prevLayout');
-    const instsAfterFreshUndo = (await apiJson('GET', '/api/views/instances?limit=200'))['instances'] as Array<{ instance: { class_id: string; lifecycle: string } }>;
+    const instsAfterFreshUndo = await dsListViewInstances(upstreamUrl);
     assert.equal(instsAfterFreshUndo.filter((x) => x.instance.class_id === 'vc_drag-fresh' && x.instance.lifecycle !== 'closed').length, 0, 'Undo closes auto-created page instance');
 
     // Non-drag WCAG 2.5.7 parity: single-click Pin button on unpromoted vc_drag-fresh also promotes & pins, and can be re-promoted cleanly (no slug conflict).
@@ -747,7 +775,7 @@ describe('drag views from /?view=views onto desktop & mobile nav bar CDP (task-4
   it('3. mobile 443x862 & 375x812: vertical touch scroll, <= 20px OS edge, long-press drag to exact slot + More spill, drop onto More, RTL, >= 44px, 0px overflow & CLS <= 0.01', async () => {
     // Seed a few extra rows so the mobile catalog comfortably scrolls vertically.
     for (let i = 0; i < 6; i++) {
-      await apiJson('POST', '/api/views/classes', {
+      await dsSeedViewClass(upstreamUrl, {
         slug: `scroll-pad-${i}`, title: `Scroll Pad ${i}`, paradigm: 'imp.markdown@1', spec: { title: `P${i}`, content: `Pad ${i}` },
       });
     }
@@ -829,7 +857,9 @@ describe('drag views from /?view=views onto desktop & mobile nav bar CDP (task-4
       assert.ok((await readCls()) <= 0.01, `${w}x${h} CLS <= 0.01`);
     }
 
-    // At 375x812: drop runtimes onto mobile More button -> appends to trailing end inside More (overflowCount = 2), then RTL horizontal drop.
+    // At 375x812: pin drafts so settings spills into More (overflowCount = 1), then drop runtimes onto mobile More button -> appends to trailing end inside More (overflowCount = 2), then RTL horizontal drop.
+    await ev(`window.__impWorkbench.nav.setPinned('drafts', true, { silent: true });`);
+    await waitFor(`document.getElementById('imp-wb-nav-customize')?.dataset.overflowCount === '1'`, 'More overflow armed');
     const rtB = await boxOf('[data-class-id="agents.runtimes"] [data-action="select-class"]', true);
     const moreB = await boxOf('#imp-wb-nav-customize');
     const rtX = Math.max(48, Math.min(327, rtB.x));
@@ -840,7 +870,7 @@ describe('drag views from /?view=views onto desktop & mobile nav bar CDP (task-4
     assert.equal(await ev<string | null>(`return document.getElementById('imp-wb-nav-customize')?.getAttribute('data-drop-over');`), 'true', 'More highlights on hover');
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
     assert.equal((await getPinned()).at(-1), 'runtimes', 'drop on More appends to trailing end');
-    assert.equal(await ev<string | null>(`return document.getElementById('imp-wb-nav-customize')?.dataset.overflowCount ?? null;`), '1');
+    assert.equal(await ev<string | null>(`return document.getElementById('imp-wb-nav-customize')?.dataset.overflowCount ?? null;`), '2');
     await assertCleanDragResidue('after More drop');
 
     // RTL mobile drop: drag overflowed settings to slot 1 (between chat on right and diff to its left).

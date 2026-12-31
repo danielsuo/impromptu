@@ -26,7 +26,7 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -43,6 +43,8 @@ import {
   type DensityCdpEval,
 } from '../../../../clients/web/tests/density_audit.ts';
 import { auditDisclosureRoundtrip, auditOverlayRoundtrip, formatRoundtripReport } from '../../../../clients/web/tests/interaction_roundtrip.ts';
+import { rmDirAsync, stopProcAndWait } from '../../../../clients/web/tests/static_plugin_harness.ts';
+import { startViewsContractHarness } from './views_cdp_harness.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -142,8 +144,10 @@ async function startServer(bin: string, viewsEnabled: boolean, extraToml = ''): 
   writeFileSync(join(tmp, 'outside.md'), 'SECRET OUTSIDE');
   symlinkSync(join(tmp, 'outside.md'), join(uiDir, 'notes', 'escape.md'));
 
+  const authDir = join(tmp, 'auth');
+  mkdirSync(authDir, { recursive: true });
   const cfg = join(tmp, 'xdg', 'config.toml');
-  writeFileSync(cfg, [
+  const initialToml = [
     '[ui]',
     'developer_mode = true',
     'user_name = "tester"',
@@ -152,8 +156,10 @@ async function startServer(bin: string, viewsEnabled: boolean, extraToml = ''): 
     `enabled = ${viewsEnabled ? 'true' : 'false'}`,
     ...(viewsEnabled ? [`ui_dir = ${JSON.stringify(uiDir)}`] : []),
     '',
+    ...(extraToml.includes('[plugins.flywheel]') ? [] : ['[plugins.flywheel]', 'enabled = true', '']),
     ...(extraToml ? [extraToml, ''] : []),
-  ].join('\n'), { mode: 0o600 });
+  ].join('\n');
+  writeFileSync(cfg, initialToml, { mode: 0o600 });
 
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const k of Object.keys(env)) {
@@ -164,17 +170,17 @@ async function startServer(bin: string, viewsEnabled: boolean, extraToml = ''): 
     XDG_CONFIG_HOME: join(tmp, 'xdg'),
     XDG_STATE_HOME: join(tmp, 'state'),
     IMP_REPO_ROOT: REPO_ROOT,
-    IMP_UI_ASSETS_ROOT: REPO_ROOT,
     IMP_STORE_NO_DAEMON: '1',
     IMP_NO_DISCOVER_SYNC: '1',
+    IMP_UI_AUTH_DIR: authDir,
   });
 
   const port = await allocPort();
-  const baseUrl = `http://127.0.0.1:${port}`;
+  const upstreamUrl = `http://127.0.0.1:${port}`;
   let logBuf = '';
   const proc = spawn(
     bin,
-    ['serve', 'ui', '--config', cfg, '--state', join(tmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth'],
+    ['serve', 'ui', '--config', cfg, '--state', join(tmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'],
     { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] },
   );
   proc.stdout?.on('data', (c: Buffer) => { logBuf += c.toString('utf8'); });
@@ -183,30 +189,31 @@ async function startServer(bin: string, viewsEnabled: boolean, extraToml = ''): 
   let ready = false;
   for (let i = 0; i < 200 && !ready; i++) {
     if (proc.exitCode !== null) throw new Error(`server exited ${proc.exitCode}: ${logBuf}`);
-    try { ready = (await fetch(`${baseUrl}/readyz`)).ok; } catch { /* retry */ }
+    try { ready = (await fetch(`${upstreamUrl}/readyz`)).ok; } catch { /* retry */ }
     if (!ready) await new Promise((r) => setTimeout(r, 100));
   }
   assert.equal(ready, true, `server did not become ready: ${logBuf}`);
+  const harness = await startViewsContractHarness({
+    repoRoot: REPO_ROOT,
+    upstreamBase: upstreamUrl,
+    configPath: cfg,
+    initialToml,
+    uiDir,
+    viewsEnabled,
+    extraToml,
+  });
   return {
     proc,
-    baseUrl,
+    baseUrl: harness.url,
     tmp,
     uiDir,
     log: () => logBuf,
     async stop() {
+      await harness.close();
       proc.stdout?.destroy();
       proc.stderr?.destroy();
-      if (proc.exitCode === null) {
-        proc.kill('SIGTERM');
-        await new Promise<void>((r) => {
-          const t = setTimeout(() => { proc.kill('SIGKILL'); r(); }, 4000);
-          proc.once('exit', () => { clearTimeout(t); r(); });
-        });
-        if (proc.exitCode === null) {
-          await Promise.race([new Promise((r) => proc.once('exit', r)), new Promise((r) => setTimeout(r, 1000))]);
-        }
-      }
-      rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      await stopProcAndWait(proc);
+      await rmDirAsync(tmp);
     },
   };
 }
@@ -257,7 +264,7 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
     }
     if (!ok) {
       const diag = await ev<string>(`return document.body.innerText.slice(0, 2000);`).catch(() => '');
-      assert.fail(`timed out waiting for: ${label}\nhttpErrors=${JSON.stringify(httpErrors)}\npageErrors=${JSON.stringify(pageErrors)}\nbody=${diag}`);
+      assert.fail(`timed out waiting for: ${label}\nhttpErrors=${JSON.stringify(httpErrors)}\npageErrors=${JSON.stringify(pageErrors)}\nconsoleErrors=${JSON.stringify(consoleErrors.slice(-6))}\nbody=${diag}`);
     }
   };
 
@@ -409,7 +416,7 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
     chrTmp = mkdtempSync(join(resolveTmpParent(), 'imp-vw-chr-'));
     chr = spawn(
       CHROME,
-      ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', `--remote-debugging-port=${cPort}`, `--user-data-dir=${chrTmp}`, 'about:blank'],
+      ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--disable-background-networking', '--disable-component-update', '--no-proxy-server', `--remote-debugging-port=${cPort}`, `--user-data-dir=${chrTmp}`, 'about:blank'],
       { stdio: 'ignore' },
     );
     let wsUrl = '';
@@ -425,6 +432,7 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
     browserWsUrl = ver.webSocketDebuggerUrl ?? '';
     cdp = await openCdp(wsUrl);
     await Promise.all([cdp.send('Page.enable'), cdp.send('Runtime.enable'), cdp.send('Network.enable')]);
+    await cdp.send('Network.setBypassServiceWorker', { bypass: true });
     cdp.on('Runtime.exceptionThrown', (p) => pageErrors.push(JSON.stringify(p['exceptionDetails'])));
     cdp.on('Runtime.consoleAPICalled', (p) => {
       if (p['type'] === 'error' && !allowNetworkErrors) consoleErrors.push(JSON.stringify(p['args']));
@@ -456,7 +464,7 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
     try {
       if (srv) await srv.stop();
     } finally {
-      if (chrTmp) rmSync(chrTmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      if (chrTmp) await rmDirAsync(chrTmp);
     }
   });
 
@@ -2503,11 +2511,11 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
       const byId = new Map(clsList.map((r) => [String(r.class['id']), r.class]));
       const expectedSix: ReadonlyArray<readonly [string, string, number, string | undefined]> = [
         ['swarm.chat', 'primary', 20, 'swarm.thread'],
-        ['tasks.tasks', 'primary', 30, 'tasks.detail'],
+        ['tasks.tasks', 'none', 30, 'tasks.detail'],
         ['flywheel.flywheel', 'none', 35, undefined],
-        ['swarm.agents', 'primary', 40, 'swarm.agent_detail'],
+        ['swarm.agents', 'none', 40, 'swarm.agent_detail'],
         ['views.views', 'none', 45, 'views.host'],
-        ['models.quota', 'primary', 50, 'models.quota_detail'],
+        ['models.quota', 'none', 50, 'models.quota_detail'],
         ['workbench.settings', 'actions', 100, undefined],
         ['workbench.drafts', 'none', 22, undefined],
       ];
@@ -2832,7 +2840,7 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
       assert.deepEqual(httpErrors.slice(hBefore), [], 'zero task-357 HTTP >= 400 errors');
     } finally {
       await Promise.all([freshSrv.stop(), disSrv.stop()]);
-      rmSync(extTmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      await rmDirAsync(extTmp);
     }
   });
 
@@ -3860,7 +3868,7 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
         offFetch();
         await fCdp.send('Fetch.disable').catch(() => {});
         if (noSwScriptId) await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: noSwScriptId }).catch(() => {});
-        await cdp.send('Network.setBypassServiceWorker', { bypass: false }).catch(() => {});
+        await cdp.send('Network.setBypassServiceWorker', { bypass: true }).catch(() => {});
         bCdp?.close();
         allowNetworkErrors = false;
       }
@@ -4216,7 +4224,7 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
       await setViewport(443, 862, true);
       await ev(`window.__vwOld14 = 1;`).catch(() => {});
       await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=views&tab=catalog&workbench=${ws}` });
-      await waitFor(`!window.__vwOld14 && Boolean(document.querySelector('[data-class-id="vc_plus-grid"]') && document.querySelector('[data-class-id="vc_plus-page"]') && document.querySelector('[data-class-id="flywheel.glance"]') && document.querySelector('#pane-topbar [data-action="new-class"]'))`, 'cold 443 catalog');
+      await waitFor(`!window.__vwOld14 && window.__impWorkbench?.state?.sync?.peek?.()?.phase === 'live' && Boolean(document.querySelector('[data-class-id="vc_plus-grid"]') && document.querySelector('[data-class-id="vc_plus-page"]') && document.querySelector('[data-class-id="flywheel.glance"]') && (document.querySelector('#pane-topbar [data-action="new-class"]')?.getBoundingClientRect().width ?? 0) > 0)`, 'cold 443 catalog');
       await ev(`
         while (window.__impWorkbench?.constructions?.dismissActive?.()) {}
         const r = document.documentElement;
@@ -4234,7 +4242,7 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
         pageVis: string[];
         chatVis: string[];
         glanceVis: string[];
-        tb: { aria: string | null; title: string | null; popup: string | null; w: number; h: number; covered: boolean };
+        tb: { aria: string | null; title: string | null; popup: string | null; w: number; h: number; covered: boolean; hit: string };
       }>(`
         const visActs = (cid) => [...document.querySelectorAll('[data-class-id="' + cid + '"] .vw-row-actions [data-action]')]
           .filter((b) => !b.hidden && !b.hasAttribute('hidden'))
@@ -4256,6 +4264,7 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
             popup: tb.getAttribute('aria-haspopup'),
             w: r.width, h: r.height,
             covered: Boolean(top && top !== tb && !tb.contains(top)),
+            hit: top ? (top.tagName + '.' + (top.className || '') + '#' + (top.id || '')) : 'none',
           },
         };
       `);
@@ -4268,7 +4277,7 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
       assert.equal(catAudit.tb.aria, 'New view');
       assert.equal(catAudit.tb.title, 'New view');
       assert.equal(catAudit.tb.popup, 'dialog');
-      assert.equal(catAudit.tb.covered, false, 'topbar New view must not be covered');
+      assert.equal(catAudit.tb.covered, false, `topbar New view must not be covered (hit=${catAudit.tb.hit}, ${catAudit.tb.w}x${catAudit.tb.h})`);
       assert.ok(catAudit.tb.w >= 43.5 && catAudit.tb.h >= 43.5, `topbar New view hit box ${catAudit.tb.w}x${catAudit.tb.h}`);
 
       const coldClsRep = await auditLayoutDensity(densityEval, {
@@ -5283,6 +5292,8 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
         await trustedClick(`.vw-doc-mount [data-action-id="${actId}"]`);
         await waitFor(`[...document.querySelectorAll('imp-toast')].some((t) => !t.dismissed && (t.textContent || '').includes(${JSON.stringify(`${label} completed`)}))`, `${actId} completed`);
         assert.equal(await readFwTriageState('alpha'), expectState, `${actId} persists ${expectState}`);
+        const wantRows = expectState === 'pending' ? 2 : 1;
+        await waitFor(`(document.querySelector('.vw-doc-mount [data-node-id="triage_table"]')?.rows?.filter((r) => r.kind === 'triage')?.length ?? -1) === ${wantRows}`, `${actId} refresh settled`);
       }
       await waitFor(`(document.querySelector('.vw-doc-mount [data-node-id="triage_table"]')?.rows?.filter((r) => r.kind === 'triage')?.length ?? -1) === 1`, 'accepted alpha leaves 1 pending triage row');
       // Select beta while at fp-beta, bump server revision to fp-beta-v2, and verify UI click rejects stale CAS (no auto-fill).
@@ -5414,7 +5425,7 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
       assert.deepEqual(httpErrors.slice(hBefore), [], 'zero task-358 HTTP >= 400 errors');
     } finally {
       if (noSwScriptId) await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: noSwScriptId }).catch(() => {});
-      await cdp.send('Network.setBypassServiceWorker', { bypass: false }).catch(() => {});
+      await cdp.send('Network.setBypassServiceWorker', { bypass: true }).catch(() => {});
       await fwSrv.stop();
     }
   });
@@ -5887,13 +5898,13 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
         sameNode: boolean; inUnpinned: boolean; firstUnpinned: string; pinnedAttr: string | null;
         meta: string; pTitle: string; uTitle: string; focusedPin: boolean; dupCount: number;
       }>(`
-        const row = document.querySelector('[data-class-id="tasks.tasks"]');
+        const row = document.querySelector('[data-class-id="swarm.brief"]');
         const btn = row.querySelector('[data-action="toggle-page-nav"]');
         btn.focus();
         btn.dispatchEvent(new CustomEvent('imp-action', { bubbles: true }));
         const ul = document.querySelector('[data-part="unpinned-list"]');
         return {
-          sameNode: ul.querySelector('[data-class-id="tasks.tasks"]') === row,
+          sameNode: ul.querySelector('[data-class-id="swarm.brief"]') === row,
           inUnpinned: row.parentElement === ul,
           firstUnpinned: ul.firstElementChild?.dataset.classId || '',
           pinnedAttr: btn.getAttribute('data-pinned'),
@@ -5901,12 +5912,12 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
           pTitle: document.querySelector('${pinSecSel}').getAttribute('title') || '',
           uTitle: document.querySelector('${unpinSecSel}').getAttribute('title') || '',
           focusedPin: document.activeElement === btn,
-          dupCount: document.querySelectorAll('[data-part="catalog-list"] [data-class-id="tasks.tasks"]').length,
+          dupCount: document.querySelectorAll('[data-part="catalog-list"] [data-class-id="swarm.brief"]').length,
         };
       `);
       assert.equal(unpinSync.sameNode, true, '0ms unpin preserves RowEntry DOM node');
-      assert.equal(unpinSync.inUnpinned, true, '0ms unpin moves Tasks into Unpinned');
-      assert.equal(unpinSync.firstUnpinned, 'tasks.tasks', 'unpinned primary Tasks leads Unpinned in filterClasses order');
+      assert.equal(unpinSync.inUnpinned, true, '0ms unpin moves Brief into Unpinned');
+      assert.equal(unpinSync.firstUnpinned, 'swarm.brief', 'unpinned primary Brief leads Unpinned in filterClasses order');
       assert.equal(unpinSync.pinnedAttr, 'false');
       assert.match(unpinSync.meta, /Primary nav/);
       assert.doesNotMatch(unpinSync.meta, /Unpinned/, 'redundant row Unpinned suffix removed');
@@ -6068,7 +6079,7 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
       await waitFor(`!document.querySelector('${pinSecSel}')?.hidden && document.querySelector('${pinSecSel}')?.hasAttribute('open') && !document.querySelector('${unpinSecSel}')?.hasAttribute('open')`, 'clearing filter restores saved collapse state');
 
       // Manual toggle while filtered does not overwrite saved state; all-pinned filter hides Unpinned.
-      await setInputValue('[data-part="catalog-search"]', 'chat');
+      await setInputValue('[data-part="catalog-search"]', 'swarm.chat');
       await waitFor(`!document.querySelector('${pinSecSel}')?.hidden && document.querySelector('${unpinSecSel}')?.hidden`, 'chat filter hides empty Unpinned');
       await trustedClick(pinTrigSel);
       await waitFor(`!document.querySelector('${pinSecSel}')?.hasAttribute('open')`, 'manual collapse while filtered');

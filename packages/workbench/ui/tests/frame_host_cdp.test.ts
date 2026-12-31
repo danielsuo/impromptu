@@ -16,13 +16,23 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { dsPatchSettings, dsReadNode } from '../../../../clients/web/tests/direct_store_seed.ts';
+import {
+  composeMvpPlugins,
+  type MvpManifestDoc,
+  readMvpPlugins,
+  rmDirAsync,
+  stageUiDirAssets,
+  stopProcAndWait,
+  writeUiDirMvpPlugins,
+} from '../../../../clients/web/tests/static_plugin_harness.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -121,8 +131,11 @@ interface RecordedRequest {
 describe('Workbench frame_host real-server CDP suite (task-309)', { skip: SKIP }, () => {
   let baseUrl = '';
   let srvTmp = '';
+  let uiDir = '';
   let chrTmp = '';
   let userSha16 = '';
+  let baseMvp!: MvpManifestDoc;
+  let extraMvpEntries: Array<Record<string, unknown>> = [];
   let srv: ChildProcess | null = null;
   let chr: ChildProcess | null = null;
   let cdp!: Cdp;
@@ -160,8 +173,8 @@ describe('Workbench frame_host real-server CDP suite (task-309)', { skip: SKIP }
 
   const navigateAndWait = async (targetUrl: string): Promise<void> => {
     await cdp.send('Page.navigate', { url: targetUrl });
-    const ready = await ev<boolean>(`
-      for (let i = 0; i < 200; i++) {
+    const res = await ev<{ ok: boolean; diag?: unknown }>(`
+      for (let i = 0; i < 375; i++) {
         const wb = window.__impWorkbench;
         const root = document.querySelector('[data-widget="workbench.shell"]');
         if (
@@ -170,12 +183,32 @@ describe('Workbench frame_host real-server CDP suite (task-309)', { skip: SKIP }
           && wb.widgets.has('oop_demo.panel')
           && wb.widgets.has('repo_local.note')
           && wb.state.sync.peek().phase === 'live'
-        ) return true;
+        ) return { ok: true };
         await new Promise((r) => setTimeout(r, 40));
       }
-      return false;
+      const wb = window.__impWorkbench;
+      return {
+        ok: false,
+        diag: {
+          hasWb: Boolean(wb),
+          settled: document.querySelector('[data-widget="workbench.shell"]')?.getAttribute('data-plugins-settled'),
+          hasOop: Boolean(wb?.widgets.has('oop_demo.panel')),
+          hasR3b: Boolean(wb?.widgets.has('repo_local.note')),
+          sync: wb?.state.sync.peek(),
+          errors: wb?.errors?.peek?.() ?? wb?.inspect?.()?.errors,
+          widgets: wb?.widgets.list().map((r) => r.manifest.kind),
+          r3bInline: JSON.parse(document.getElementById('imp-mvp-plugins')?.textContent || '{}').enabled?.find((e) => e.name === 'repo_local'),
+          r3bReqs: performance.getEntriesByType('resource').filter((e) => e.name.includes('repo_local')).map((e) => ({ name: e.name, status: e.responseStatus })),
+          badReqs: performance.getEntriesByType('resource').filter((e) => e.responseStatus >= 400 || e.responseStatus === 0).map((e) => ({ name: e.name, status: e.responseStatus })).slice(0, 15),
+          inspect: wb?.inspect?.(),
+        },
+      };
     `);
-    assert.equal(ready, true, `workbench did not settle at ${targetUrl}`);
+    assert.equal(
+      res.ok,
+      true,
+      `workbench did not settle at ${targetUrl}: ${JSON.stringify(res.diag)} page=${JSON.stringify(pageErrors)} console=${JSON.stringify(consoleErrors)}`,
+    );
   };
 
   before(async () => {
@@ -494,27 +527,50 @@ describe('Workbench frame_host real-server CDP suite (task-309)', { skip: SKIP }
       ['widgets/dep.js', userDepSrc],
     ]);
 
+    uiDir = join(srvTmp, 'ui-dir');
+    mkdirSync(uiDir, { recursive: true });
     const cfg = join(srvTmp, 'xdg', 'config.toml');
     writeFileSync(cfg, [
       '[ui]',
       'developer_mode = true',
       'user_name = "tester"',
+      `frontend_dir = ${JSON.stringify(uiDir)}`,
       '',
       '[store]',
       'schema_mode = "warn"',
       '',
-      '[plugins]',
-      `paths = [${JSON.stringify(oopDir)}, ${JSON.stringify(r3bDir)}]`,
-      '',
-      '[plugins.oop_demo]',
+      '[plugins.flywheel]',
       'enabled = true',
-      'allow = ["widgets"]',
-      '',
-      '[plugins.repo_local]',
-      'enabled = true',
-      'allow = ["widgets"]',
       '',
     ].join('\n'), { mode: 0o600 });
+
+    const oopDepSrc = readFileSync(join(oopDir, 'ui/dist/dep.js'), 'utf8');
+    const oopIdxSrc = readFileSync(join(oopDir, 'ui/dist/index.js'), 'utf8');
+    const oopCssSrc = readFileSync(join(oopDir, 'ui/evil.css'), 'utf8');
+    const oopSha16 = computeAssetTreeSha16([
+      ['ui/dist/dep.js', oopDepSrc],
+      ['ui/dist/index.js', oopIdxSrc],
+      ['ui/evil.css', oopCssSrc],
+    ]);
+    stageUiDirAssets(uiDir, `plugin-assets/oop_demo/${oopSha16}`, {
+      'ui/dist/dep.js': oopDepSrc,
+      'ui/dist/index.js': oopIdxSrc,
+      'ui/evil.css': oopCssSrc,
+    });
+    const r3bIdxSrc = readFileSync(join(r3bDir, 'ui/dist/index.js'), 'utf8');
+    const r3bNoteSrc = readFileSync(join(r3bDir, 'ui/note.json'), 'utf8');
+    const r3bSha16 = computeAssetTreeSha16([
+      ['ui/dist/index.js', r3bIdxSrc],
+      ['ui/note.json', r3bNoteSrc],
+    ]);
+    stageUiDirAssets(uiDir, `plugin-assets/repo_local/${r3bSha16}`, {
+      'ui/dist/index.js': r3bIdxSrc,
+      'ui/note.json': r3bNoteSrc,
+    });
+    stageUiDirAssets(uiDir, `user-assets/${userSha16}`, {
+      'widgets/card.mjs': userCardSrc,
+      'widgets/dep.js': userDepSrc,
+    });
 
     const env: NodeJS.ProcessEnv = { ...process.env };
     for (const k of Object.keys(env)) {
@@ -525,7 +581,6 @@ describe('Workbench frame_host real-server CDP suite (task-309)', { skip: SKIP }
       XDG_CONFIG_HOME: join(srvTmp, 'xdg'),
       XDG_STATE_HOME: join(srvTmp, 'state'),
       IMP_REPO_ROOT: REPO_ROOT,
-      IMP_UI_ASSETS_ROOT: REPO_ROOT,
       IMP_STORE_NO_DAEMON: '1',
     });
 
@@ -552,12 +607,126 @@ describe('Workbench frame_host real-server CDP suite (task-309)', { skip: SKIP }
     }
     assert.equal(ready, true, `imp ui did not become ready: ${srvLog}`);
 
+    baseMvp = await readMvpPlugins(baseUrl);
+    // Verify StaticUiHost rejects unclamped Ring 2 imp.module@1 and Ring 3b imp.frame@1/writes (403).
+    for (const bad of [
+      {
+        name: 'oop_demo', sha16: oopSha16, trust: 'sandboxed', ring: 'ring2',
+        blocks: [{ kind: 'oop_demo.panel', representations: [{ paradigm: 'imp.module@1', min_version: 1, max_version: 1, offline: 'interactive', entry: 'ui/dist/index.js' }] }],
+      },
+      {
+        name: 'repo_local', sha16: r3bSha16, trust: 'sandboxed', ring: 'ring3b', tainted: true,
+        blocks: [{ kind: 'repo_local.note', capabilities: { reads: ['nodes'], writes: ['nodes'] }, representations: [{ paradigm: 'imp.frame@1', min_version: 1, max_version: 1, offline: 'online_only', entry: 'ui/dist/index.js' }] }],
+      },
+    ]) {
+      writeUiDirMvpPlugins(uiDir, composeMvpPlugins(baseMvp, { extraEntries: [bad] }));
+      const rej = await fetch(`${baseUrl}/api/mvp/plugins`);
+      assert.equal(rej.status, 403, `StaticUiHost must reject unclamped ${bad.name} manifest`);
+    }
+    extraMvpEntries = [
+      {
+        name: 'oop_demo',
+        sha16: oopSha16,
+        trust: 'sandboxed',
+        ring: 'ring2',
+        capabilities: ['widgets'],
+        blocks: [{
+          kind: 'oop_demo.panel',
+          title: 'OOP Demo Panel',
+          capabilities: {
+            capabilities: ['ui.read', 'ui.navigate', 'state.read', 'state.write'],
+            reads: ['nodes', 'node', 'tag_counts'],
+            writes: ['oop_demo:note', 'agent_command:oop_demo.publish'],
+          },
+          representations: [{
+            paradigm: 'imp.frame@1',
+            min_version: 1,
+            max_version: 1,
+            offline: 'online_only',
+            entry: 'ui/dist/index.js',
+          }],
+        }],
+        pages: [
+          {
+            id: 'oop_demo_page',
+            title: 'OOP Demo Page',
+            description: 'Sandboxed Ring 2 frame page.',
+            icon: 'file',
+            ariaLabel: 'OOP Demo Page',
+            nav: 'none',
+            navOrder: 500,
+            defaultPriority: 500,
+            mode: 'frame',
+            layout: 'pane',
+            frameUrl: `/plugin-assets/oop_demo/${oopSha16}/ui/dist/index.js`,
+            params: [],
+            filterParams: [],
+            keepInactiveFilters: false,
+            omnibox: true,
+            focus: true,
+            search: { enabled: false },
+          },
+          {
+            id: 'oop_demo_unmapped',
+            title: 'OOP Demo Unmapped',
+            description: 'Sandboxed frame page without a matching block capability manifest.',
+            icon: 'file',
+            ariaLabel: 'OOP Demo Unmapped',
+            nav: 'none',
+            navOrder: 501,
+            defaultPriority: 500,
+            mode: 'frame',
+            layout: 'pane',
+            frameUrl: `/plugin-assets/oop_demo/${oopSha16}/ui/dist/dep.js`,
+            params: [],
+            filterParams: [],
+            keepInactiveFilters: false,
+            omnibox: true,
+            focus: true,
+            search: { enabled: false },
+          },
+        ],
+      },
+      {
+        name: 'repo_local',
+        sha16: r3bSha16,
+        trust: 'sandboxed',
+        ring: 'ring3b',
+        tainted: true,
+        assetUrls: [`/plugin-assets/repo_local/${r3bSha16}/ui/note.json`],
+        blocks: [{
+          kind: 'repo_local.note',
+          title: 'Repo Local Note',
+          capabilities: {
+            capabilities: ['ui.read', 'state.read'],
+            reads: ['nodes'],
+            tainted: true,
+          },
+          representations: [{
+            paradigm: 'imp.doc@1',
+            min_version: 1,
+            max_version: 1,
+            offline: 'snapshot',
+            spec_ref: 'ui/note.json',
+          }],
+        }],
+      },
+    ];
+    writeUiDirMvpPlugins(uiDir, composeMvpPlugins(baseMvp, { extraEntries: extraMvpEntries }));
+    const r3bJs = await fetch(`${baseUrl}/plugin-assets/repo_local/${r3bSha16}/ui/dist/index.js`);
+    assert.equal(r3bJs.status, 403, 'StaticUiHost must block Ring 3b executable JS');
+    const r3bNote = await fetch(`${baseUrl}/plugin-assets/repo_local/${r3bSha16}/ui/note.json`);
+    assert.equal(r3bNote.status, 200, `StaticUiHost must serve Ring 3b declarative note.json: ${await r3bNote.text()}`);
+
     const cPort = await allocPort();
     chrTmp = mkdtempSync(join(resolveTmpParent(), 'imp-fh-chr-'));
     chr = spawn(
       CHROME,
       [
         '--headless=new',
+        '--disable-background-networking',
+        '--disable-component-update',
+        '--no-proxy-server',
         '--no-sandbox',
         '--disable-gpu',
         '--disable-dev-shm-usage',
@@ -600,6 +769,8 @@ describe('Workbench frame_host real-server CDP suite (task-309)', { skip: SKIP }
       await bcdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/mvp/plugins*', requestStage: 'Request' }] });
     }
     await Promise.all([cdp.send('Page.enable'), cdp.send('Runtime.enable'), cdp.send('Network.enable')]);
+    // Avoid Chromium's SW clients.claim() vs browser-target Fetch.enable race.
+    await cdp.send('Network.setBypassServiceWorker', { bypass: true });
     cdp.on('Runtime.exceptionThrown', (p) => pageErrors.push(JSON.stringify(p['exceptionDetails'])));
     cdp.on('Runtime.consoleAPICalled', (p) => {
       if (p['type'] === 'error') consoleErrors.push(JSON.stringify(p['args']));
@@ -618,19 +789,8 @@ describe('Workbench frame_host real-server CDP suite (task-309)', { skip: SKIP }
   after(async () => {
     browserCdp?.close();
     cdp?.close();
-    for (const proc of [chr, srv]) {
-      if (proc && proc.exitCode === null) {
-        proc.kill('SIGTERM');
-        await Promise.race([
-          new Promise((r) => proc.once('exit', r)),
-          new Promise((r) => setTimeout(r, 1500)),
-        ]);
-        if (proc.exitCode === null) proc.kill('SIGKILL');
-      }
-    }
-    for (const dir of [chrTmp, srvTmp]) {
-      if (dir) rmSync(dir, { recursive: true, force: true });
-    }
+    for (const proc of [chr, srv]) await stopProcAndWait(proc);
+    for (const dir of [chrTmp, srvTmp]) await rmDirAsync(dir);
   });
 
   it('1. preserves cold `/` inline #imp-mvp-plugins hydration parity, blocks non-1P main-frame JS, and clamps Ring 3b declarative+tainted', async () => {
@@ -1136,10 +1296,8 @@ describe('Workbench frame_host real-server CDP suite (task-309)', { skip: SKIP }
   });
 
   it('2b. enforces W3.5b Ring 2 commitPolicy, blocks foreign-namespace writes, and gates one_way commits behind trusted #imp-wb-confirm-gate', async () => {
-    const readNode = async (id: string): Promise<{ tags: string[]; body: Record<string, unknown> } | null> => {
-      const out = await apiJson('POST', '/api/read', { Node: { id } });
-      return (out['Node'] as { tags: string[]; body: Record<string, unknown> } | null | undefined) ?? null;
-    };
+    const readNode = async (id: string): Promise<{ tags: string[]; body: Record<string, unknown> } | null> =>
+      (await dsReadNode(baseUrl, id)) as { tags: string[]; body: Record<string, unknown> } | null;
     const clickAt = async (x: number, y: number): Promise<void> => {
       await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
       await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
@@ -1461,11 +1619,11 @@ describe('Workbench frame_host real-server CDP suite (task-309)', { skip: SKIP }
       if (frame?.dataset.state !== 'ready') throw new Error('disable-test frame did not reach ready');
     `);
 
-    const settingsSnap = await apiJson('GET', '/api/settings') as { file: { baseHash: string } };
-    await apiJson('PATCH', '/api/settings', {
-      baseHash: settingsSnap.file.baseHash,
-      ops: [{ op: 'set', path: 'plugins.oop_demo.enabled', value: false }],
-    });
+    writeUiDirMvpPlugins(uiDir, composeMvpPlugins(baseMvp, {
+      extraEntries: extraMvpEntries,
+      disabled: new Set([...baseMvp.disabled, 'oop_demo']),
+    }));
+    await dsPatchSettings(baseUrl, { 'plugins.oop_demo.enabled': false });
 
     const afterDisable = await ev<{
       registered: boolean;

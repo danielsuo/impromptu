@@ -28,13 +28,23 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { dsCommit, dsSeedReply, dsSeedTask } from '../../../../clients/web/tests/direct_store_seed.ts';
+import {
+  composeMvpPlugins,
+  parsePluginToml,
+  readMvpPlugins,
+  rmDirAsync,
+  stageUiDirAssets,
+  stopProcAndWait,
+  writeUiDirMvpPlugins,
+} from '../../../../clients/web/tests/static_plugin_harness.ts';
 import {
   type PointerModality,
   type RoundtripReport,
@@ -94,19 +104,7 @@ function allocPort(): Promise<number> {
 }
 
 async function stopProc(proc: ChildProcess | null): Promise<void> {
-  if (!proc || proc.exitCode !== null) return;
-  proc.kill('SIGTERM');
-  await Promise.race([
-    new Promise<void>((r) => proc.once('exit', () => r())),
-    new Promise<void>((r) => setTimeout(r, 2_000)),
-  ]);
-  if (proc.exitCode === null) {
-    proc.kill('SIGKILL');
-    await Promise.race([
-      new Promise<void>((r) => proc.once('exit', () => r())),
-      new Promise<void>((r) => setTimeout(r, 1_000)),
-    ]);
-  }
+  await stopProcAndWait(proc);
 }
 
 interface Cdp {
@@ -301,15 +299,42 @@ function buildDisableKeysByPlugin(
   return out;
 }
 
+function readRepoPluginCatalogRows(repoRoot: string): WirePluginCatalogRow[] {
+  const tomls: string[] = [];
+  const agentToml = join(repoRoot, 'agent', 'plugin.toml');
+  if (existsSync(agentToml)) tomls.push(agentToml);
+  const pkgRoot = join(repoRoot, 'packages');
+  if (existsSync(pkgRoot)) {
+    for (const ent of readdirSync(pkgRoot, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue;
+      const p = join(pkgRoot, ent.name, 'plugin.toml');
+      if (existsSync(p)) tomls.push(p);
+    }
+  }
+  return tomls.map((p) => {
+    const doc = parsePluginToml(p);
+    return {
+      name: typeof doc['name'] === 'string' ? doc['name'] : undefined,
+      details: {
+        scope: typeof doc['scope'] === 'string' ? doc['scope'] : undefined,
+        pinned: doc['pinned'] === true,
+        groups: Array.isArray(doc['groups']) ? (doc['groups'] as WirePluginGroupDetail[]) : [],
+      },
+    };
+  });
+}
+
 interface StartedServer {
   readonly baseUrl: string;
   readonly tmpDir: string;
+  readonly uiDir: string;
   readonly apiJson: (method: string, path: string, body?: unknown) => Promise<{ status: number; data: Record<string, unknown> }>;
   readonly stop: () => Promise<void>;
 }
 
 interface StartServerOptions {
   readonly extraToml?: string;
+  readonly useUiDir?: boolean;
   readonly setup?: (tmpDir: string) => string;
 }
 
@@ -321,6 +346,8 @@ async function startServer(opts: StartServerOptions = {}): Promise<StartedServer
   for (const sub of ['data', 'home', 'xdg', 'state']) {
     mkdirSync(join(tmpDir, sub), { recursive: true });
   }
+  const uiDir = join(tmpDir, 'ui-dir');
+  if (opts.useUiDir) mkdirSync(uiDir, { recursive: true });
   const setupToml = opts.setup ? opts.setup(tmpDir) : '';
   const cfg = join(tmpDir, 'xdg', 'config.toml');
   writeFileSync(
@@ -331,6 +358,7 @@ async function startServer(opts: StartServerOptions = {}): Promise<StartedServer
       'user_name = "tester"',
       'theme = "terminal-one-dark"',
       'color_scheme = "dark"',
+      ...(opts.useUiDir ? [`frontend_dir = ${JSON.stringify(uiDir)}`] : []),
       '',
       setupToml,
       opts.extraToml ?? '',
@@ -349,7 +377,7 @@ async function startServer(opts: StartServerOptions = {}): Promise<StartedServer
     XDG_CONFIG_HOME: join(tmpDir, 'xdg'),
     XDG_STATE_HOME: join(tmpDir, 'state'),
     IMP_REPO_ROOT: REPO_ROOT,
-    IMP_UI_ASSETS_ROOT: REPO_ROOT,
+    ...(opts.useUiDir ? {} : { IMP_UI_ASSETS_ROOT: REPO_ROOT }),
     IMP_STORE_NO_DAEMON: '1',
   });
   let log = '';
@@ -382,7 +410,7 @@ async function startServer(opts: StartServerOptions = {}): Promise<StartedServer
     assert.equal(ready, true, `imp ui did not become ready: ${log}`);
   } catch (err) {
     await stopProc(proc);
-    rmSync(tmpDir, { recursive: true, force: true });
+    await rmDirAsync(tmpDir);
     throw err;
   }
   const apiJson = async (
@@ -414,10 +442,11 @@ async function startServer(opts: StartServerOptions = {}): Promise<StartedServer
   return {
     baseUrl,
     tmpDir,
+    uiDir,
     apiJson,
     stop: async () => {
       await stopProc(proc);
-      rmSync(tmpDir, { recursive: true, force: true });
+      await rmDirAsync(tmpDir);
     },
   };
 }
@@ -429,33 +458,25 @@ interface SeededIds {
 }
 
 async function seedGenericWorkspaceData(srv: StartedServer): Promise<SeededIds> {
-  let messageId = '';
-  const rootMsg = await srv.apiJson('POST', '/api/reply', { body: 'Consistency root post', channel: 'main' });
-  if (rootMsg.status < 400) {
-    messageId = String((rootMsg.data['message'] as { id?: string } | undefined)?.id ?? rootMsg.data['id'] ?? '');
-    if (messageId) {
-      await srv.apiJson('POST', '/api/reply', { body: 'Consistency thread reply', channel: 'main', thread_id: messageId });
-    }
+  const rootMsg = await dsSeedReply(srv.baseUrl, { body: 'Consistency root post', channel: 'main' });
+  const messageId = rootMsg.id;
+  if (messageId) {
+    await dsSeedReply(srv.baseUrl, { body: 'Consistency thread reply', channel: 'main', thread_id: messageId });
   }
-  let taskId = '';
-  const taskRes = await srv.apiJson('POST', '/api/tasks', { title: 'Consistency audit item', status: 'in_progress' });
-  if (taskRes.status < 400) {
-    taskId = String((taskRes.data['task'] as { id?: string } | undefined)?.id ?? taskRes.data['id'] ?? '');
-  }
+  const taskRes = await dsSeedTask(srv.baseUrl, { title: 'Consistency audit item', status: 'in_progress' });
+  const taskId = taskRes.id;
   const agentName = 'alpha';
-  await srv.apiJson('POST', '/api/commit', {
-    ops: [{
-      PutNode: {
-        id: `agent:${agentName}`,
-        tags: ['actor', 'agent', 'role:lead'],
-        body: {
-          name: agentName,
-          spec: { role: 'lead', model: 'model-a' },
-          meta: { status: 'idle', heartbeat_ms: Date.now() },
-        },
+  await dsCommit(srv.baseUrl, [{
+    PutNode: {
+      id: `agent:${agentName}`,
+      tags: ['actor', 'agent', 'role:lead'],
+      body: {
+        name: agentName,
+        spec: { role: 'lead', model: 'model-a' },
+        meta: { status: 'idle', heartbeat_ms: Date.now() },
       },
-    }],
-  });
+    },
+  }]);
   return { messageId, taskId, agentName };
 }
 
@@ -1699,21 +1720,17 @@ describe('dynamic all-view UI consistency contract CDP (task-384)', { skip: SKIP
   after(async () => {
     cdp?.close();
     await stopProc(chr);
-    if (chrTmp) rmSync(chrTmp, { recursive: true, force: true });
+    await rmDirAsync(chrTmp);
   });
 
   it('audits every manifest-discovered view (primary, actions, and none) across 1440x900, 375x812, and 443x862, and adapts cleanly when optional plugins are disabled or added', async () => {
     // Pass 1: Default full live-server manifest (all enabled built-in plugins & views).
     const fullSrv = await startServer();
     let fullPages: readonly ManifestPage[] = [];
-    let disableCatalog = new Map<string, { readonly pinned: boolean; readonly keys: readonly string[] }>();
+    const disableCatalog = buildDisableKeysByPlugin(readRepoPluginCatalogRows(REPO_ROOT));
+    assert.ok(disableCatalog.size > 0, 'expected repo plugin.toml disable catalog entries');
     const roundtripFailures: string[] = [];
     try {
-      const catRes = await fullSrv.apiJson('GET', '/api/plugins?scope=all');
-      assert.equal(catRes.status, 200, 'GET /api/plugins?scope=all failed');
-      disableCatalog = buildDisableKeysByPlugin(
-        (catRes.data['plugins'] as readonly WirePluginCatalogRow[] | undefined) ?? [],
-      );
       fullPages = await runManifestDrivenAudit('full-manifest', fullSrv, {
         expectMinPlugins: 2,
         fullRoundtrips: true,
@@ -1741,61 +1758,54 @@ describe('dynamic all-view UI consistency contract CDP (task-384)', { skip: SKIP
     )].sort();
     const disableToml = disableKeys.map((name) => `[plugins.${name}]\nenabled = false\n`).join('\n');
 
+    const extSha16 = 'a1b2c3d4e5f60718';
     const dynamicSrv = await startServer({
       extraToml: disableToml,
-      setup: (tmpDir) => {
-        const extRoot = join(tmpDir, 'ext_plugins');
-        const plugDir = join(extRoot, 'ext_audit_page');
-        mkdirSync(join(plugDir, 'ui/dist'), { recursive: true });
-        writeFileSync(
-          join(plugDir, 'plugin.toml'),
-          [
-            'name = "ext_audit_page"',
-            'version = "0.1.0"',
-            '',
-            '[capabilities]',
-            'allow = ["widgets"]',
-            '',
-            '[ui]',
-            '',
-            '[[ui.pages]]',
-            'id = "ext_board"',
-            'title = "Ext Board"',
-            'icon = "file"',
-            'nav = "primary"',
-            'nav_order = 850',
-            'mode = "frame"',
-            'frame_entry = "ui/dist/board.js"',
-            'params = ["q"]',
-            'filter_params = ["q"]',
-            'slash = "extboard"',
-            '',
-          ].join('\n'),
-        );
-        writeFileSync(
-          join(plugDir, 'ui/dist/board.js'),
-          [
-            'const bf = window.impFrame;',
-            'await bf.ready;',
-            'const root = document.createElement("main");',
-            'root.textContent = "Dynamic plugin page ready";',
-            'document.body.appendChild(root);',
-            'bf.notifyReady();',
-            '',
-          ].join('\n'),
-        );
-        return [
-          '[plugins]',
-          `paths = [${JSON.stringify(plugDir)}]`,
-          '',
-          '[plugins.ext_audit_page]',
-          'enabled = true',
-          'allow = ["widgets"]',
-          '',
-        ].join('\n');
-      },
+      useUiDir: true,
     });
     try {
+      stageUiDirAssets(dynamicSrv.uiDir, `plugin-assets/ext_audit_page/${extSha16}`, {
+        'ui/dist/board.js': [
+          'const bf = window.impFrame;',
+          'await bf.ready;',
+          'const root = document.createElement("main");',
+          'root.textContent = "Dynamic plugin page ready";',
+          'document.body.appendChild(root);',
+          'bf.notifyReady();',
+          '',
+        ].join('\n'),
+      });
+      const baseMvp = await readMvpPlugins(dynamicSrv.baseUrl);
+      writeUiDirMvpPlugins(dynamicSrv.uiDir, composeMvpPlugins(baseMvp, {
+        extraEntries: [{
+          name: 'ext_audit_page',
+          sha16: extSha16,
+          trust: 'sandboxed',
+          ring: 'ring2',
+          capabilities: ['widgets'],
+          blocks: [],
+          pages: [{
+            id: 'ext_board',
+            title: 'Ext Board',
+            description: 'Dynamic sandboxed audit page.',
+            icon: 'file',
+            ariaLabel: 'Ext Board',
+            nav: 'primary',
+            navOrder: 850,
+            defaultPriority: 850,
+            mode: 'frame',
+            layout: 'pane',
+            frameUrl: `/plugin-assets/ext_audit_page/${extSha16}/ui/dist/board.js`,
+            params: ['q'],
+            filterParams: ['q'],
+            keepInactiveFilters: false,
+            slash: 'extboard',
+            omnibox: true,
+            focus: true,
+            search: { enabled: false },
+          }],
+        }],
+      }));
       const reducedPages = await runManifestDrivenAudit('reduced+ext-manifest', dynamicSrv, {
         expectMinPlugins: 2,
         expectCustomPageId: 'ext_board',

@@ -10,12 +10,26 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import {
+  buildFirstPartyPluginSpec,
+  createSettingsContractBridge,
+  type OverlayPluginSpec,
+  type PluginOverlayProxy,
+  readMvpPlugins,
+  rmDirAsync,
+  type SettingsContractBridge,
+  type ShortcutDeclLike,
+  startPluginOverlayProxy,
+  stopProcAndWait,
+  stripStaticShellMeta,
+} from '../../../../clients/web/tests/static_plugin_harness.ts';
 import {
   auditDisclosureRoundtrip,
   captureResidue,
@@ -116,6 +130,8 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
   let cPort = 0;
   let srv: ChildProcess | null = null;
   let chr: ChildProcess | null = null;
+  let proxy: PluginOverlayProxy | null = null;
+  let bridge: SettingsContractBridge | null = null;
   let cdp: CdpConn;
   let browserCdp: CdpConn | null = null;
   let k3FetchHandler: ((p: Record<string, unknown>) => boolean) | null = null;
@@ -163,9 +179,10 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
       let el = document.querySelector(q);
       if (!el) throw new Error('missing ' + q);
       el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
-      await new Promise((r) => requestAnimationFrame(r));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       el = document.querySelector(q);
       if (!el) throw new Error('missing after rAF ' + q);
+      el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
       let r = el.getBoundingClientRect();
       if (!r.width || !r.height) {
         el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
@@ -215,7 +232,13 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
         document.querySelector('[data-section-id="ui.shortcuts"]')?.scrollIntoView({ block: 'start', behavior: 'instant' });
         await new Promise((r) => setTimeout(r, 40));
       }
-      throw new Error('Keyboard Shortcuts panel did not mount');
+      throw new Error('Keyboard Shortcuts panel did not mount: ' + JSON.stringify({
+        secs: (window.__impWorkbench?.settingsSnapshot?.peek?.()?.sections ?? []).map((s) => s.id),
+        domSecs: [...document.querySelectorAll('[data-section-id]')].map((e) => e.dataset.sectionId),
+        hasPanel: Boolean(document.querySelector('[data-part="keyboard-shortcuts"]')),
+        groups: [...document.querySelectorAll('[data-shortcut-group]')].map((e) => e.dataset.shortcutGroup),
+        errs: window.__impWorkbench?.inspect?.()?.errors,
+      }));
     `);
   };
 
@@ -296,6 +319,9 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
       '[plugins]',
       `paths = [${JSON.stringify(oopDir)}]`,
       '',
+      '[plugins.flywheel]',
+      'enabled = true',
+      '',
       '[plugins.views]',
       `ui_dir = ${JSON.stringify(uiDir)}`,
       '',
@@ -306,6 +332,8 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
     ].join('\n');
     cfgPath = join(srvTmp, 'xdg', 'config.toml');
     writeFileSync(cfgPath, initialToml, { mode: 0o600 });
+    const authDir = join(srvTmp, 'auth');
+    mkdirSync(authDir, { recursive: true });
 
     const env: NodeJS.ProcessEnv = { ...process.env };
     for (const k of Object.keys(env)) {
@@ -316,13 +344,13 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
       XDG_CONFIG_HOME: join(srvTmp, 'xdg'),
       XDG_STATE_HOME: join(srvTmp, 'state'),
       IMP_REPO_ROOT: REPO_ROOT,
-      IMP_UI_ASSETS_ROOT: REPO_ROOT,
       IMP_STORE_NO_DAEMON: '1',
       IMP_NO_DISCOVER_SYNC: '1',
+      IMP_UI_AUTH_DIR: authDir,
     });
 
     const port = await allocPort();
-    baseUrl = `http://127.0.0.1:${port}`;
+    const upstreamUrl = `http://127.0.0.1:${port}`;
     let log = '';
     srv = spawn(
       SERVER_BIN,
@@ -334,10 +362,63 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
     let ready = false;
     for (let i = 0; i < 150 && !ready; i++) {
       if (srv.exitCode !== null) throw new Error(`server exited ${srv.exitCode}: ${log}`);
-      try { ready = (await fetch(`${baseUrl}/readyz`)).ok; } catch { /* retry */ }
+      try { ready = (await fetch(`${upstreamUrl}/readyz`)).ok; } catch { /* retry */ }
       if (!ready) await sleep(80);
     }
     assert.equal(ready, true, `server did not become ready: ${log}`);
+
+    const oopSha16 = createHash('sha256').update('cdp-overlay:oop_keys').digest('hex').slice(0, 16);
+    const oopBase = buildFirstPartyPluginSpec(srvTmp, 'ext/oop_keys', oopSha16);
+    const oopSpec: OverlayPluginSpec = {
+      ...oopBase,
+      entry: {
+        name: 'oop_keys',
+        sha16: oopSha16,
+        trust: 'sandboxed',
+        ring: 'ring2',
+        tainted: false,
+        assetUrls: oopBase.entry['assetUrls'],
+        blocks: oopBase.entry['blocks'],
+        shortcuts: oopBase.entry['shortcuts'],
+      },
+    };
+    const overlayPlugins: OverlayPluginSpec[] = [
+      buildFirstPartyPluginSpec(REPO_ROOT, 'packages/views'),
+      buildFirstPartyPluginSpec(REPO_ROOT, 'packages/diff'),
+      buildFirstPartyPluginSpec(REPO_ROOT, 'packages/speech2text'),
+      oopSpec,
+    ];
+    const upMvp = await readMvpPlugins(upstreamUrl);
+    const allEntries = [
+      ...upMvp.enabled,
+      ...overlayPlugins.filter((sp) => !upMvp.enabled.some((e) => e['name'] === sp.name)).map((sp) => sp.entry),
+    ];
+    const allShortcutDecls: ShortcutDeclLike[] = allEntries.flatMap((e) => {
+      const plugin = String(e['name'] ?? '');
+      const scs = Array.isArray(e['shortcuts']) ? (e['shortcuts'] as Array<Record<string, unknown>>) : [];
+      return scs.map((s) => ({
+        plugin,
+        command: String(s['command'] ?? ''),
+        chord: String(s['chord'] ?? ''),
+        ...(typeof s['when'] === 'string' ? { when: s['when'] } : {}),
+        ...(typeof s['door'] === 'string' ? { door: s['door'] } : {}),
+      }));
+    });
+    bridge = await createSettingsContractBridge({
+      upstreamBase: upstreamUrl,
+      configPath: cfgPath,
+      initialToml,
+      getShortcutDecls: () => allShortcutDecls,
+      pluginNames: allEntries.map((e) => String(e['name'] ?? '')).filter(Boolean),
+    });
+    proxy = await startPluginOverlayProxy({
+      upstreamBase: upstreamUrl,
+      plugins: overlayPlugins,
+      transformHtml: stripStaticShellMeta,
+      transformManifest: bridge.transformManifest,
+      onRequest: bridge.handleRequest,
+    });
+    baseUrl = proxy.url;
 
     const mvp = (await (await fetch(`${baseUrl}/api/mvp/plugins`)).json()) as {
       enabled: Array<{ name: string; ring?: string; shortcuts?: Array<{ command: string; chord: string }> }>;
@@ -367,6 +448,7 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
     await cdp.send('Network.enable');
+    await cdp.send('Network.setBypassServiceWorker', { bypass: true });
     // Attach browser-level Fetch interception before the first navigation spawns sse_worker.js
     // so SharedWorker-coalesced /api/diff/* GETs are intercepted in test 4 after tests 1-3 run.
     const ver = (await (await fetch(`http://127.0.0.1:${cPort}/json/version`)).json()) as { webSocketDebuggerUrl?: string };
@@ -410,12 +492,12 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
   after(async () => {
     try { browserCdp?.close(); } catch { /* ignore */ }
     try { cdp?.close(); } catch { /* ignore */ }
-    if (chr && chr.exitCode === null) chr.kill('SIGKILL');
-    if (srv && srv.exitCode === null) srv.kill('SIGTERM');
-    await sleep(150);
-    if (srv && srv.exitCode === null) srv.kill('SIGKILL');
-    if (chrTmp) rmSync(chrTmp, { recursive: true, force: true });
-    if (srvTmp) rmSync(srvTmp, { recursive: true, force: true });
+    await stopProcAndWait(chr);
+    bridge?.close();
+    await proxy?.close();
+    await stopProcAndWait(srv);
+    await rmDirAsync(chrTmp);
+    await rmDirAsync(srvTmp);
   });
 
   it('1. boots cold / with 0 eager views/settings JS, groups shortcuts by owning plugin (incl. OOP), filters, and jumps from plugin cards', async () => {
@@ -423,10 +505,12 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
     netUrls.length = 0;
     await cdp.send('Page.navigate', { url: `${baseUrl}/` });
     await waitFor(`Boolean(window.__impWorkbench?.pluginsSettled.peek())`, 'workbench settled');
+    // `shell_boot.ts` `orderShellPluginStyles` preloads enabled 1P plugin CSS on StaticUiHost `/`,
+    // while `views` JS/modules and lazy `settings.js` must never load eagerly on cold `/`.
     assert.deepEqual(
-      netUrls.filter((u) => u.includes('/plugin-assets/views/') || u.endsWith('/settings.js')),
+      netUrls.filter((u) => (u.includes('/plugin-assets/views/') && !u.endsWith('.css')) || u.endsWith('/settings.js')),
       [],
-      'cold / must not eagerly load views or lazy settings.js',
+      'cold / must not eagerly load views JS or lazy settings.js',
     );
 
     // `views`-owned Mod+1..9 switches synchronously on cold boot; sacred Mod+0 stays unhandled.
@@ -929,6 +1013,9 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
       scopedOpt?.click();
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
+      for (let i = 0; i < 80 && !om.providers.some((p) => p.id === 'workbench.omnibox.slash'); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
       const prevProvs = om.providers;
       om.providers = [{
         id: 'k2-static',
@@ -936,8 +1023,11 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
         query: () => [{ id: 'k2-stale', label: 'K2 Stale Slot2', commandId: 'views.switch_slot_2', chords: ['Mod+2'] }],
       }, ...prevProvs];
       om.openBrowse('/', 'K2 Stale Slot2');
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-      const staleOpt = om.querySelector('[data-item-id="k2-stale"]');
+      let staleOpt = null;
+      for (let i = 0; i < 40 && !staleOpt; i++) {
+        await new Promise((r) => setTimeout(r, 25));
+        staleOpt = om.querySelector('[data-item-id="k2-stale"]');
+      }
       const staticKbdCount = staleOpt ? staleOpt.querySelectorAll('imp-kbd').length : -1;
       om.providers = prevProvs;
 
@@ -1494,6 +1584,7 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
 
     const recordAndSave = async (cmd: string, key: string, code: string, vk: number, mods: number, want: string): Promise<void> => {
       await tapSel(`[data-shortcut-record="${cmd}"]`);
+      await waitFor(`document.activeElement?.getAttribute('data-part') === 'shortcut-recorder'`, `focus recorder ${cmd}`);
       await sendKey(key, code, vk, mods);
       await waitFor(
         `document.querySelector('[data-part="shortcut-recorder"]')?.dataset.chord === ${JSON.stringify(want)} && !document.querySelector('[data-shortcut-save="${cmd}"]')?.disabled`,

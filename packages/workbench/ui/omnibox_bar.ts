@@ -345,6 +345,7 @@ export function mountLazyWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOm
   };
   const stubs = [mkP('slash', '/'), mkP('mentions', '@')];
   let lastExtra: readonly OmniboxProvider[] | null = null;
+  let lastCmd: boolean | null = null;
   const stopTarget = effect(() => {
     const t = target.value, ok = opts.omniDraftKey?.value || 'omni';
     const comp = opts.composer ? opts.composer.value : undefined;
@@ -354,8 +355,8 @@ export function mountLazyWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOm
     const drw = !!opts.drawerOpen?.value, vw = opts.view.value;
     const srcs = opts.attachmentSources?.value ?? [], extra = opts.extraProviders?.value ?? [];
     untrack(() => {
-      if (lastExtra !== extra) { lastExtra = extra; box.providers = [...stubs, ...extra]; }
       const cmdOnly = opts.composer !== undefined && comp === null && !pend;
+      if (lastExtra !== extra || lastCmd !== cmdOnly) { lastExtra = extra; lastCmd = cmdOnly; box.providers = [...(cmdOnly ? [stubs[0]!] : stubs), ...extra]; }
       const dest = cmdOnly ? '' : formatOmniboxDestination(t, ch, tl, prefill);
       const showOmni = drw && (!comp?.targetPageId || vw !== comp.targetPageId);
       const pv = box.value;

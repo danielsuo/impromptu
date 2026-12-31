@@ -12,13 +12,27 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { dsCommit, dsSeedReply, dsSeedTask } from '../../../../clients/web/tests/direct_store_seed.ts';
 import { captureResidue, checkAriaExpanded, diffResidue, dispatchPointerTap } from '../../../../clients/web/tests/interaction_roundtrip.ts';
+import {
+  buildFirstPartyPluginSpec,
+  composeMvpPlugins,
+  dsSeedProjectedPageViews,
+  type MvpManifestDoc,
+  type PluginOverlayProxy,
+  readMvpPlugins,
+  rmDirAsync,
+  stageUiDirAssets,
+  startPluginOverlayProxy,
+  stopProcAndWait,
+  writeUiDirMvpPlugins,
+} from '../../../../clients/web/tests/static_plugin_harness.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -231,11 +245,17 @@ const READY_EXPR = `Boolean(
 
 describe('multi-context [[ui.pages.aux_views]] real-server CDP suite (task-377)', { skip: SKIP }, () => {
   let baseUrl = '';
+  let upstreamUrl = '';
   let srvTmp = '';
+  let uiDir = '';
   let cfgPath = '';
   let r2Dir = '';
   let r3bDir = '';
   let chrTmp = '';
+  let baseMvp!: MvpManifestDoc;
+  let proxy: PluginOverlayProxy | null = null;
+  const r2Sha16 = 'a2a2a2a2a2a2a2a2';
+  const r3bSha16 = 'a3b3a3b3a3b3a3b3';
   let srv: ChildProcess | null = null;
   let chr: ChildProcess | null = null;
   let cdp!: Cdp;
@@ -243,7 +263,7 @@ describe('multi-context [[ui.pages.aux_views]] real-server CDP suite (task-377)'
   const requestedUrls: string[] = [];
 
   const baseCfg = (extra = ''): string =>
-    `[ui]\ndeveloper_mode = true\nuser_name = "tester"\ntheme = "default"\ncolor_scheme = "dark"\n\n[plugins]\npaths = [${JSON.stringify(r2Dir)}, ${JSON.stringify(r3bDir)}]\n${extra}`;
+    `[ui]\ndeveloper_mode = true\nuser_name = "tester"\ntheme = "default"\ncolor_scheme = "dark"\nfrontend_dir = ${JSON.stringify(uiDir)}\n\n[plugins.flywheel]\nenabled = true\n${extra}`;
 
   const ev = async <T>(body: string): Promise<T> => {
     const out = await cdp.send('Runtime.evaluate', { expression: `(async()=>{${body}})()`, awaitPromise: true, returnByValue: true });
@@ -258,18 +278,8 @@ describe('multi-context [[ui.pages.aux_views]] real-server CDP suite (task-377)'
       if (await ev<boolean>(`return Boolean(${expr});`)) return;
       await sleep(50);
     }
-    throw new Error(`timed out waiting for ${label}`);
-  };
-
-  const postJson = async (path: string, body: unknown): Promise<Record<string, unknown>> => {
-    const res = await fetch(`${baseUrl}${path}`, {
-      method: 'POST',
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const text = await res.text();
-    assert.ok(res.ok, `POST ${path} failed (${res.status}): ${text}`);
-    return JSON.parse(text) as Record<string, unknown>;
+    const diag = await ev<string>(`return JSON.stringify({ href: location.href, view: window.__impWorkbench?.view.peek(), params: window.__impWorkbench?.params.peek(), phase: window.__impWorkbench?.state.sync.peek().phase, host: document.querySelector('[data-widget="views.host"]')?.textContent?.slice(0, 200), aux: document.querySelector('[data-part="page-aux-preview"]')?.outerHTML?.slice(0, 300), rows: document.querySelectorAll('.vw-row').length });`).catch((e) => String(e));
+    throw new Error(`timed out waiting for ${label} | ${diag}`);
   };
 
   const setVp = async (width: number, height: number, mobile: boolean): Promise<void> => {
@@ -340,13 +350,25 @@ describe('multi-context [[ui.pages.aux_views]] real-server CDP suite (task-377)'
     writeFileSync(join(r3bDir, 'ui/dist/repo.js'), 'export {};\n');
     writeFileSync(join(r3bDir, 'ui/peek.view.json'), JSON.stringify({ v: 1, id: 'r3b', title: 'Repo', layout: 'stack', capabilities: ['ui.read'], atoms: [] }));
 
+    uiDir = join(srvTmp, 'ui-dir');
+    mkdirSync(uiDir, { recursive: true });
+    stageUiDirAssets(uiDir, `plugin-assets/aux-oop/${r2Sha16}`, {
+      'ui/dist/index.js': readFileSync(join(r2Dir, 'ui/dist/index.js'), 'utf8'),
+      'ui/dist/board.js': readFileSync(join(r2Dir, 'ui/dist/board.js'), 'utf8'),
+      'assets/peek.view.json': readFileSync(join(r2Dir, 'assets/peek.view.json'), 'utf8'),
+    });
+    stageUiDirAssets(uiDir, `plugin-assets/aux-r3b/${r3bSha16}`, {
+      'ui/dist/repo.js': readFileSync(join(r3bDir, 'ui/dist/repo.js'), 'utf8'),
+      'ui/peek.view.json': readFileSync(join(r3bDir, 'ui/peek.view.json'), 'utf8'),
+    });
+
     cfgPath = join(srvTmp, 'xdg', 'config.toml');
     writeFileSync(cfgPath, baseCfg(), { mode: 0o600 });
     const env: NodeJS.ProcessEnv = { ...process.env };
     for (const k of Object.keys(env)) if (k.startsWith('IMP_STORE_') || k.startsWith('IMP_UI_')) delete env[k];
     Object.assign(env, {
       HOME: join(srvTmp, 'home'), XDG_CONFIG_HOME: join(srvTmp, 'xdg'), XDG_STATE_HOME: join(srvTmp, 'state'),
-      IMP_REPO_ROOT: REPO_ROOT, IMP_UI_ASSETS_ROOT: REPO_ROOT, IMP_STORE_NO_DAEMON: '1',
+      IMP_REPO_ROOT: REPO_ROOT, IMP_STORE_NO_DAEMON: '1',
     });
     let log = '';
     srv = spawn(IMP_BIN, ['serve', 'ui', '--config', cfgPath, '--state', join(srvTmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'], {
@@ -362,19 +384,26 @@ describe('multi-context [[ui.pages.aux_views]] real-server CDP suite (task-377)'
     }
     assert.equal(ready, true, `server not ready: ${log}`);
 
-    await postJson('/api/reply', { body: 'Aux view smoke message', channel: 'main' });
-    await postJson('/api/tasks', { title: 'Active aux task', status: 'in_progress' });
-    await postJson('/api/tasks', { title: 'Blocked aux task', status: 'blocked', blocked_kind: 'external', blocked_reason: 'waiting' });
-    await postJson('/api/commit', {
-      ops: [
-        { PutNode: { id: 'agent:lead', tags: ['actor', 'agent', 'role:lead'], body: { name: 'lead', spec: { role: 'lead', model: 'm1' }, meta: { status: 'working', heartbeat_ms: Date.now() } } } },
-        { PutNode: { id: 'agent:alpha', tags: ['actor', 'agent', 'role:worker'], body: { name: 'alpha', spec: { role: 'worker', model: 'm1' }, meta: { status: 'idle', heartbeat_ms: Date.now() } } } },
-      ],
+    upstreamUrl = baseUrl;
+    baseMvp = await readMvpPlugins(upstreamUrl);
+    proxy = await startPluginOverlayProxy({
+      upstreamBase: upstreamUrl,
+      plugins: [buildFirstPartyPluginSpec(REPO_ROOT, 'packages/views')],
     });
+    baseUrl = proxy.url;
+
+    await dsSeedReply(upstreamUrl, { body: 'Aux view smoke message', channel: 'main' });
+    await dsSeedTask(upstreamUrl, { title: 'Active aux task', status: 'in_progress' });
+    await dsSeedTask(upstreamUrl, { title: 'Blocked aux task', status: 'blocked', blocked_kind: 'external', blocked_reason: 'waiting' });
+    await dsCommit(upstreamUrl, [
+      { PutNode: { id: 'agent:lead', tags: ['actor', 'agent', 'role:lead'], body: { name: 'lead', spec: { role: 'lead', model: 'm1' }, meta: { status: 'working', heartbeat_ms: Date.now() } } } },
+      { PutNode: { id: 'agent:alpha', tags: ['actor', 'agent', 'role:worker'], body: { name: 'alpha', spec: { role: 'worker', model: 'm1' }, meta: { status: 'idle', heartbeat_ms: Date.now() } } } },
+    ]);
+    await dsSeedProjectedPageViews(upstreamUrl, await readMvpPlugins(baseUrl));
 
     const cPort = await allocPort();
     chrTmp = mkdtempSync(join(resolveTmpParent(), 'imp-auxv-c-'));
-    chr = spawn(CHROME, ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', `--remote-debugging-port=${cPort}`, `--user-data-dir=${chrTmp}`, 'about:blank'], { stdio: 'ignore' });
+    chr = spawn(CHROME, ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--disable-background-networking', '--disable-component-update', '--no-proxy-server', `--remote-debugging-port=${cPort}`, `--user-data-dir=${chrTmp}`, 'about:blank'], { stdio: 'ignore' });
     let wsUrl = '';
     for (let i = 0; i < 120 && !wsUrl; i++) {
       try {
@@ -386,6 +415,7 @@ describe('multi-context [[ui.pages.aux_views]] real-server CDP suite (task-377)'
     assert.ok(wsUrl, 'Chrome WS URL missing');
     cdp = await openCdp(wsUrl);
     await Promise.all([cdp.send('Page.enable'), cdp.send('Runtime.enable'), cdp.send('Network.enable')]);
+    await cdp.send('Network.setBypassServiceWorker', { bypass: true });
     cdp.on('Network.requestWillBeSent', (p) => {
       const u = (p['request'] as { url?: string } | undefined)?.url;
       if (u) requestedUrls.push(u);
@@ -400,14 +430,10 @@ describe('multi-context [[ui.pages.aux_views]] real-server CDP suite (task-377)'
 
   after(async () => {
     cdp?.close();
-    for (const proc of [chr, srv]) {
-      if (proc && proc.exitCode === null) {
-        proc.kill('SIGTERM');
-        await Promise.race([new Promise((r) => proc.once('exit', r)), sleep(1500)]);
-        if (proc.exitCode === null) proc.kill('SIGKILL');
-      }
-    }
-    for (const dir of [chrTmp, srvTmp]) if (dir) rmSync(dir, { recursive: true, force: true });
+    await stopProcAndWait(chr);
+    await proxy?.close();
+    await stopProcAndWait(srv);
+    for (const dir of [chrTmp, srvTmp]) await rmDirAsync(dir);
   });
 
   it('1. keeps cold boot free of aux_views.js & aux specs, then renders all 7 nav-hover aux views cleanly across 1680/1440/1024/768, expanded/collapsed & LTR/RTL', async () => {
@@ -613,7 +639,60 @@ describe('multi-context [[ui.pages.aux_views]] real-server CDP suite (task-377)'
 
   it('4. enforces Ring 2/3 Capability::Widgets + taint read-only clamping and immediate disabled-plugin omission', async () => {
     await setVp(1440, 900, false);
-    writeFileSync(cfgPath, baseCfg('\n[plugins.aux-oop]\nallow = ["widgets"]\n[plugins.aux-r3b]\nallow = ["widgets"]\n'), { mode: 0o600 });
+    // Verify StaticUiHost rejects Ring 3b mode='frame' page (403) before granting Ring 2 aux-oop.
+    writeUiDirMvpPlugins(uiDir, composeMvpPlugins(baseMvp, {
+      extraEntries: [{
+        name: 'aux-r3b', sha16: r3bSha16, trust: 'sandboxed', ring: 'ring3b', tainted: true,
+        pages: [{ id: 'repoboard', mode: 'frame', frameUrl: `/plugin-assets/aux-r3b/${r3bSha16}/ui/dist/repo.js` }],
+      }],
+    }));
+    assert.equal((await fetch(`${upstreamUrl}/api/mvp/plugins`)).status, 403, 'StaticUiHost rejects Ring 3b frame page');
+    const auxOopEntry = {
+      name: 'aux-oop',
+      sha16: r2Sha16,
+      trust: 'sandboxed',
+      ring: 'ring2',
+      capabilities: ['widgets'],
+      assetUrls: [`/plugin-assets/aux-oop/${r2Sha16}/assets/peek.view.json`],
+      blocks: [],
+      pages: [{
+        id: 'auxboard',
+        title: 'Aux Board',
+        description: 'OOP aux',
+        icon: 'file-text',
+        ariaLabel: 'Aux Board',
+        nav: 'primary',
+        navOrder: 70,
+        defaultPriority: 500,
+        mode: 'frame',
+        layout: 'pane',
+        frameUrl: `/plugin-assets/aux-oop/${r2Sha16}/ui/dist/board.js`,
+        params: [],
+        filterParams: [],
+        keepInactiveFilters: false,
+        omnibox: true,
+        focus: true,
+        search: { enabled: false },
+        auxViews: [{
+          id: 'peek',
+          title: 'Board Peek',
+          contexts: ['hover', 'glance', 'inline'],
+          paradigm: 'imp.view@1',
+          specRef: 'assets/peek.view.json',
+          specUrl: `/plugin-assets/aux-oop/${r2Sha16}/assets/peek.view.json`,
+          sizeSlot: 'sm',
+          maxRows: 4,
+          capabilities: ['ui.read', 'state.read:notes'],
+          tainted: true,
+        }],
+      }],
+    };
+    writeUiDirMvpPlugins(uiDir, composeMvpPlugins(baseMvp, {
+      extraEntries: [
+        auxOopEntry,
+        { name: 'aux-r3b', sha16: r3bSha16, trust: 'sandboxed', ring: 'ring3b', tainted: true, blocks: [], pages: [] },
+      ],
+    }));
     await ev(`await window.__impWorkbench.refreshPluginManifest(); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
     await waitFor(`Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="auxboard"]'))`, 'granted Ring 2 auxboard nav');
     assert.equal(await ev<boolean>(`return Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="repoboard"]'));`), false, 'Ring 3b stays omitted');
@@ -637,7 +716,10 @@ describe('multi-context [[ui.pages.aux_views]] real-server CDP suite (task-377)'
     assert.equal(requestedUrls.some((u) => u.includes('/aux-oop/') && u.endsWith('.js')), false, '0 Ring 2 main-frame JS fetched');
 
     // Disable flywheel & aux-oop -> immediately dropped from nav, manifest, and mountAuxView.
-    writeFileSync(cfgPath, baseCfg('\n[plugins.flywheel]\nenabled = false\n[plugins.aux-oop]\nenabled = false\nallow = ["widgets"]\n'), { mode: 0o600 });
+    writeUiDirMvpPlugins(uiDir, composeMvpPlugins(baseMvp, {
+      extraEntries: [auxOopEntry],
+      disabled: new Set([...baseMvp.disabled, 'flywheel', 'aux-oop']),
+    }));
     await waitFor(`window.__impWorkbench.state.sync.peek().phase !== 'offline'`, 'sync online before manifest refresh');
     await ev(`await window.__impWorkbench.refreshPluginManifest(); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
     await waitFor(`!document.querySelector('#imp-wb-nav button[data-slot-id="flywheel"]') && !document.querySelector('#imp-wb-nav button[data-slot-id="auxboard"]')`, 'disabled plugins dropped');

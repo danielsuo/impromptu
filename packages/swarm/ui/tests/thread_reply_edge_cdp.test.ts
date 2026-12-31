@@ -5,12 +5,14 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { dsCommit, dsEnsureTables, dsRead, dsReadNode, storeV1Url } from '../../../../clients/web/tests/direct_store_seed.ts';
+import { rmDirAsync, stopProcAndWait } from '../../../../clients/web/tests/static_plugin_harness.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -82,6 +84,7 @@ describe('real-server thread reply canonical replies_to edge & legacy outbox ret
   let baseUrl = '';
   let srvTmp = '';
   let chrTmp = '';
+  let stateSrv: ChildProcess | null = null;
   let srv: ChildProcess | null = null;
   let chr: ChildProcess | null = null;
   let cdp!: Cdp;
@@ -114,26 +117,12 @@ describe('real-server thread reply canonical replies_to edge & legacy outbox ret
   };
 
   const readEdges = async (dst: string, kind: string | null = null): Promise<StoreEdge[]> => {
-    const res = await fetch(`${baseUrl}/api/read`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ Edges: { src: null, dst, kind } }),
-    });
-    assert.equal(res.status, 200);
-    const data = (await res.json()) as { Edges?: StoreEdge[] };
+    const data = await dsRead<{ Edges?: StoreEdge[] }>(baseUrl, { Edges: { src: null, dst, kind } });
     return data.Edges ?? [];
   };
 
-  const readNode = async (id: string): Promise<StoreNode | null> => {
-    const res = await fetch(`${baseUrl}/api/read`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ Node: { id } }),
-    });
-    assert.equal(res.status, 200);
-    const data = (await res.json()) as { Node?: StoreNode | null };
-    return data.Node ?? null;
-  };
+  const readNode = async (id: string): Promise<StoreNode | null> =>
+    (await dsReadNode(baseUrl, id)) as StoreNode | null;
 
   const capture = async (name: string): Promise<void> => {
     if (!CAPTURE_DIR) return;
@@ -220,6 +209,9 @@ describe('real-server thread reply canonical replies_to edge & legacy outbox ret
     for (const sub of ['data', 'home', 'xdg', 'state']) mkdirSync(join(srvTmp, sub), { recursive: true });
     const cfg = join(srvTmp, 'xdg', 'config.toml');
     writeFileSync(cfg, [
+      '[store]',
+      'schema_mode = "warn"',
+      '',
       '[plugins]',
       `paths = [${JSON.stringify(join(REPO_ROOT, 'packages', 'swarm', 'plugin.toml'))}]`,
       '',
@@ -243,9 +235,23 @@ describe('real-server thread reply canonical replies_to edge & legacy outbox ret
       IMP_REPO_ROOT: REPO_ROOT,
       IMP_UI_ASSETS_ROOT: REPO_ROOT,
     });
+    // Start a real `imp serve state --listen` daemon so `oop.swarm` registers its
+    // live `store.commit.before` hook (standalone colocated `store_http` is passive).
+    const sockPath = join(srvTmp, 'data', 'store.sock');
+    let stateLog = '';
+    stateSrv = spawn(IMP_BIN, ['serve', 'state', '--config', cfg, '--listen', sockPath], {
+      cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    stateSrv.stdout?.on('data', (c: Buffer) => { stateLog += c.toString('utf8'); });
+    stateSrv.stderr?.on('data', (c: Buffer) => { stateLog += c.toString('utf8'); });
+    for (let i = 0; i < 120 && !existsSync(sockPath); i++) {
+      if (stateSrv.exitCode !== null) throw new Error(`state server exited ${stateSrv.exitCode}: ${stateLog}`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(existsSync(sockPath), true, `state socket did not appear: ${stateLog}`);
     let log = '';
     srv = spawn(IMP_BIN, ['serve', 'ui', '--config', cfg, '--state', join(srvTmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'], {
-      cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'],
+      cwd: REPO_ROOT, env: { ...env, IMP_STORE_SOCKET: sockPath }, stdio: ['ignore', 'pipe', 'pipe'],
     });
     srv.stdout?.on('data', (c: Buffer) => { log += c.toString('utf8'); });
     srv.stderr?.on('data', (c: Buffer) => { log += c.toString('utf8'); });
@@ -256,6 +262,20 @@ describe('real-server thread reply canonical replies_to edge & legacy outbox ret
       if (!ready) await new Promise((r) => setTimeout(r, 100));
     }
     assert.equal(ready, true, `server did not become ready: ${log}`);
+    // Colocated `store_http` skips `ensure_read_marker_table` on remote-RPC sockets;
+    // ensure `ui_read_markers` (matching `packages/swarm/plugin.toml`) before UI boot.
+    await dsEnsureTables(baseUrl, [{
+      name: 'ui_read_markers',
+      primary_key: 'id',
+      versioned: true,
+      columns: [
+        { name: 'id', ty: 'Text', nullable: false },
+        { name: 'principal', ty: 'Text', nullable: false },
+        { name: 'scope_key', ty: 'Text', nullable: false },
+        { name: 'last_read_seq', ty: 'Int', nullable: false },
+      ],
+      indexes: [{ name: 'idx_ui_read_markers_principal', columns: ['principal'] }],
+    }]);
 
     const cPort = await allocPort();
     chrTmp = mkdtempSync(join(resolveTmpParent(), 'imp-reply-edge-c-'));
@@ -271,6 +291,7 @@ describe('real-server thread reply canonical replies_to edge & legacy outbox ret
     assert.ok(wsUrl, 'Chrome DevTools WS URL missing');
     cdp = await openCdp(wsUrl);
     await Promise.all([cdp.send('Page.enable'), cdp.send('Runtime.enable'), cdp.send('Network.enable')]);
+    await cdp.send('Network.setBypassServiceWorker', { bypass: true });
     cdp.on('Runtime.exceptionThrown', (p) => pageErrors.push(JSON.stringify(p['exceptionDetails'])));
     cdp.on('Runtime.consoleAPICalled', (p) => {
       if (p['type'] === 'error') consoleErrors.push(JSON.stringify(p['args']));
@@ -279,20 +300,21 @@ describe('real-server thread reply canonical replies_to edge & legacy outbox ret
       const r = p['response'] as { status?: number; url?: string } | undefined;
       if (!r?.status || r.status < 400) return;
       if (r.url?.includes('/favicon.ico')) return;
-      httpErrors.push(`${r.status} ${r.url}`);
+      const entry = `${r.status} ${r.url}`;
+      httpErrors.push(entry);
+      const reqId = p['requestId'];
+      if (typeof reqId === 'string') {
+        void cdp.send('Network.getResponseBody', { requestId: reqId }).then((b) => {
+          const idx = httpErrors.indexOf(entry);
+          if (idx >= 0 && typeof b['body'] === 'string') httpErrors[idx] = `${entry}: ${b['body'].slice(0, 200)}`;
+        }).catch(() => undefined);
+      }
     });
   });
 
   after(async () => {
     cdp?.close();
-    for (const p of [chr, srv]) {
-      if (!p || p.exitCode !== null) continue;
-      p.kill('SIGTERM');
-      await new Promise<void>((res) => {
-        const t = setTimeout(() => { p.kill('SIGKILL'); res(); }, 3_000);
-        p.once('exit', () => { clearTimeout(t); res(); });
-      });
-    }
+    for (const p of [chr, srv, stateSrv]) await stopProcAndWait(p);
     const sockPidFile = srvTmp ? join(srvTmp, 'data', 'store.db.sock.pid') : '';
     if (sockPidFile && existsSync(sockPidFile)) {
       const pid = Number(readFileSync(sockPidFile, 'utf8').trim());
@@ -300,33 +322,30 @@ describe('real-server thread reply canonical replies_to edge & legacy outbox ret
         try { process.kill(pid, 'SIGTERM'); } catch { /* already exited */ }
       }
     }
-    if (chrTmp) rmSync(chrTmp, { recursive: true, force: true });
-    if (srvTmp) rmSync(srvTmp, { recursive: true, force: true });
+    await rmDirAsync(chrTmp);
+    await rmDirAsync(srvTmp);
   });
 
   it('commits fresh thread replies and retries persisted legacy reply_to IDB outbox entries with a single Retry button', async () => {
     const now = Date.now();
     // Seed root + canonical agent reply.
-    const seedRes = await fetch(`${baseUrl}/api/commit`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        client_op_id: 'seed-reply-edge-1',
-        ops: [
-          { PutNode: { id: rootId, tags: ['message'], body: { author: 'human:tester', body: 'Ready to launch the release workflow.', created_at: now - 60_000 } } },
-          { PutNode: { id: 'msg-reply-edge-r1', tags: ['message'], body: { author: 'agent:lead', body: 'Approved and queued for release.', thread_id: rootId, reply_to: rootId, created_at: now - 30_000 } } },
-          { PutEdge: { src: 'msg-reply-edge-r1', dst: `node:${rootId}`, kind: 'replies_to' } },
-        ],
-      }),
-    });
-    assert.equal(seedRes.status, 200, await seedRes.text());
+    await dsCommit(
+      baseUrl,
+      [
+        { PutNode: { id: rootId, tags: ['message', 'channel:main'], body: { author: 'human:tester', body: 'Ready to launch the release workflow.', channel: 'main', created_at: now - 60_000 } } },
+        { PutNode: { id: 'msg-reply-edge-r1', tags: ['message', 'channel:main'], body: { author: 'agent:lead', body: 'Approved and queued for release.', channel: 'main', thread_id: rootId, reply_to: rootId, created_at: now - 30_000 } } },
+        { PutEdge: { src: 'msg-reply-edge-r1', dst: `node:${rootId}`, kind: 'replies_to' } },
+      ],
+      { clientOpId: 'seed-reply-edge-1' },
+    );
 
     // Confirm live `oop.swarm` before-commit hook actively vetoes retired `reply_to`.
-    const vetoRes = await fetch(`${baseUrl}/api/commit`, {
+    const vetoRes = await fetch(storeV1Url(baseUrl, 'commit'), {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { Origin: baseUrl, 'content-type': 'application/json' },
       body: JSON.stringify({
         client_op_id: 'probe-legacy-veto',
+        preconditions: [],
         ops: [
           { PutNode: { id: 'msg-probe-bad', tags: ['message'], body: { author: 'human:tester', body: 'bad', thread_id: rootId, reply_to: rootId, created_at: now - 10_000 } } },
           { PutEdge: { src: 'msg-probe-bad', dst: `node:${rootId}`, kind: 'reply_to' } },
@@ -482,7 +501,11 @@ describe('real-server thread reply canonical replies_to edge & legacy outbox ret
     await waitFor('IDB outbox remains empty after reload', async () => {
       const rows = await readIdbOutbox(dbName);
       assert.equal(rows.some((r) => r.clientOpId === legacyFailedOp || r.clientOpId === legacyQueuedOp), false);
-      return rows.length === 0;
+      if (rows.length > 0) {
+        const sync = await ev('return { sync: window.__impWorkbench?.state?.sync?.peek?.(), ob: window.__impWorkbench?.state?.outbox?.peek?.() };');
+        throw new Error(`rows=${JSON.stringify(rows)} state=${JSON.stringify(sync).slice(0, 400)}`);
+      }
+      return true;
     });
 
     // 3. Desktop 1440x900: send a fresh thread reply and verify 0 overflow.
