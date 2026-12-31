@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::time::Duration;
 use tokio::process::{
     ChildStderr as TokioChildStderr, ChildStdin as TokioChildStdin, ChildStdout as TokioChildStdout,
 };
@@ -331,6 +332,32 @@ fn to_std_stdio(value: ChildStdio) -> Stdio {
     }
 }
 
+const ETXTBSY_INITIAL_BACKOFF: Duration = Duration::from_millis(10);
+const ETXTBSY_MAX_BACKOFF: Duration = Duration::from_millis(160);
+
+/// Retries `op` with bounded exponential backoff (`10, 20, 40, 80, 160 ms`
+/// sleeps -> 6 total attempts, `310 ms` max sleep) strictly on transient
+/// [`io::ErrorKind::ExecutableFileBusy`] (`ETXTBSY`, errno 26) caused on Linux
+/// when a sibling thread's concurrent `fork()`/`posix_spawn()` briefly
+/// duplicates an `O_WRONLY | O_CLOEXEC` fd on a freshly staged executable until
+/// `execve()`. All other error kinds return immediately on the first attempt.
+fn retry_on_etxtbsy<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut backoff = ETXTBSY_INITIAL_BACKOFF;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(e)
+                if e.kind() == io::ErrorKind::ExecutableFileBusy
+                    && backoff <= ETXTBSY_MAX_BACKOFF =>
+            {
+                std::thread::sleep(backoff);
+                backoff *= 2;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Owns a child spawned into its own process group (`ProcessGroup::leader` on Unix,
 /// `JobObject` on Windows) and kills the full group on drop unless disarmed.
 pub(crate) struct ChildProcessGroup {
@@ -365,7 +392,10 @@ impl ChildProcessGroup {
             wrap.wrap(CreationFlags(CREATE_NEW_PROCESS_GROUP));
             wrap.wrap(JobObject);
         }
-        let child = wrap.spawn()?;
+        // `process_wrap` v9 restores `self.command` and `self.wrappers` after a failed
+        // `spawn()` without consuming `Stdio::from(File)` handles, and the
+        // `ProcessGroup`/`CreationFlags`/`JobObject` `pre_spawn` hooks are idempotent.
+        let child = retry_on_etxtbsy(|| wrap.spawn())?;
         let pid = child.id();
         Ok(Self { child: Some(child), pid, kill_on_drop })
     }
@@ -500,4 +530,150 @@ pub(crate) fn spawn_signal_shutdown(shutdown: &CancellationToken) -> JoinHandle<
             _ = wait_shutdown_signal() => { tok.cancel(); }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(target_os = "linux")]
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(target_os = "linux")]
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    #[test]
+    fn retry_on_etxtbsy_bounds_attempts_and_does_not_retry_other_errors() {
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied] {
+            let mut attempts = 0;
+            let err = retry_on_etxtbsy::<()>(|| {
+                attempts += 1;
+                Err(io::Error::new(kind, "fail"))
+            })
+            .expect_err("non-ETXTBSY must fail immediately");
+            assert_eq!(err.kind(), kind);
+            assert_eq!(attempts, 1);
+        }
+
+        let mut attempts = 0;
+        let ok = retry_on_etxtbsy(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(io::Error::new(io::ErrorKind::ExecutableFileBusy, "busy"))
+            } else {
+                Ok(42)
+            }
+        })
+        .expect("transient ETXTBSY must succeed within budget");
+        assert_eq!((ok, attempts), (42, 3));
+
+        let mut attempts = 0;
+        let t0 = Instant::now();
+        let err = retry_on_etxtbsy::<()>(|| {
+            attempts += 1;
+            Err(io::Error::new(io::ErrorKind::ExecutableFileBusy, "still busy"))
+        })
+        .expect_err("persistent ETXTBSY must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::ExecutableFileBusy);
+        assert_eq!(attempts, 6);
+        assert!(t0.elapsed() >= Duration::from_millis(280), "elapsed={:?}", t0.elapsed());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn child_process_group_retries_transient_etxtbsy_and_preserves_stdio() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("emit_io.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'out:%s:%s' \"$1\" \"$IMP_ETXTBSY_ENV\"\nprintf 'err:%s' \"$(pwd)\" >&2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let workdir = tmp.path().join("wd");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let stdout_path = tmp.path().join("stdout.log");
+        let stderr_path = tmp.path().join("stderr.log");
+        let stdout_file = std::fs::File::create(&stdout_path).unwrap();
+        let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+
+        let held_fd = std::fs::OpenOptions::new().write(true).open(&script).unwrap();
+        let released = Arc::new(AtomicBool::new(false));
+        let released_t = Arc::clone(&released);
+        let t0 = Instant::now();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            released_t.store(true, Ordering::Release);
+            drop(held_fd);
+        });
+
+        let mut cmd = Command::new(&script);
+        cmd.arg("arg1")
+            .current_dir(&workdir)
+            .env("IMP_ETXTBSY_ENV", "ok")
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file));
+
+        let spawn_res =
+            ChildProcessGroup::spawn_with_stdio(cmd, true, Some(ChildStdio::Null), None, None);
+        let released_before_return = released.load(Ordering::Acquire);
+        let elapsed = t0.elapsed();
+        releaser.join().expect("join releaser");
+        let mut group =
+            spawn_res.expect("ChildProcessGroup::spawn_with_stdio should retry transient ETXTBSY");
+        assert!(released_before_return, "expected spawn retry to wait for fd release");
+        assert!(elapsed >= Duration::from_millis(25), "elapsed={elapsed:?}");
+
+        let status = group.wait().unwrap();
+        group.disarm();
+        assert!(status.success(), "expected exit 0, got {status:?}");
+        assert_eq!(std::fs::read_to_string(&stdout_path).unwrap(), "out:arg1:ok");
+        let expected_wd = std::fs::canonicalize(&workdir).unwrap();
+        let got_stderr = std::fs::read_to_string(&stderr_path).unwrap();
+        let got_wd = std::fs::canonicalize(got_stderr.strip_prefix("err:").unwrap()).unwrap();
+        assert_eq!(got_wd, expected_wd);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn child_process_group_fails_closed_on_persistent_etxtbsy_and_not_found() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("does_not_exist");
+        let err = ChildProcessGroup::spawn_with_stdio(
+            Command::new(&missing),
+            true,
+            Some(ChildStdio::Null),
+            Some(ChildStdio::Null),
+            Some(ChildStdio::Null),
+        )
+        .err()
+        .expect("missing binary must fail");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        let script = tmp.path().join("forever_busy.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _held_fd = std::fs::OpenOptions::new().write(true).open(&script).unwrap();
+
+        let t_busy = Instant::now();
+        let err = ChildProcessGroup::spawn_with_stdio(
+            Command::new(&script),
+            true,
+            Some(ChildStdio::Null),
+            Some(ChildStdio::Null),
+            Some(ChildStdio::Null),
+        )
+        .err()
+        .expect("persistent ETXTBSY must fail after bounded retries");
+        assert_eq!(err.kind(), io::ErrorKind::ExecutableFileBusy);
+        assert!(
+            t_busy.elapsed() >= Duration::from_millis(280),
+            "expected bounded backoff before failing, got {:?}",
+            t_busy.elapsed()
+        );
+    }
 }

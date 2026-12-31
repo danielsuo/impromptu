@@ -76,6 +76,50 @@ impl DnsResolver for MapDns {
     }
 }
 
+/// Stages an executable script via a separate `/bin/sh` process, sets `mode`,
+/// and atomically renames it into `path`.
+///
+/// Keeping the writable fd out of this multithreaded test process prevents a
+/// sibling thread's concurrent `fork()`/`posix_spawn()` from duplicating an
+/// `O_WRONLY | O_CLOEXEC` fd on the script inode before `execve()` and
+/// triggering Linux `ETXTBSY` (errno 26), which `rename` alone cannot avoid.
+#[cfg(unix)]
+fn write_executable_script(path: &Path, body: &str, mode: u32) {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().expect("script file name").to_string_lossy();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "umask 077 && exec cat > \"$1\"", "sh"])
+        .arg(&tmp)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn /bin/sh to stage executable script");
+    let write_res = child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(body.as_bytes());
+    let out = child.wait_with_output().expect("wait for script staging");
+    assert!(
+        out.status.success(),
+        "stage {} failed ({}): {}",
+        tmp.display(),
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    write_res.expect("write staged executable script");
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
+}
+
 fn desktop_session_args(action: SessionAction) -> SessionArgs {
     SessionArgs {
         action,
@@ -2271,7 +2315,6 @@ async fn computer_desktop_atspi_cu3_hardening_regressions() {
     //    Ok(None) on unknown-object/interface/property or peer-gone errors.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let rt = RuntimeDir::create().unwrap();
         let mode_file = rt.tmp_dir().join("mode");
         let shim = rt.tmp_dir().join("fake-busctl");
@@ -2301,8 +2344,7 @@ async fn computer_desktop_atspi_cu3_hardening_regressions() {
              esac\n",
             mode = mode_file.display()
         );
-        std::fs::write(&shim, script).unwrap();
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable_script(&shim, &script, 0o700);
         let env_spec = SessionEnvSpec::from_runtime(&rt, SessionDisplayEnv::None, None);
         let busctl = BusctlTransport::new(
             shim,
@@ -3194,7 +3236,6 @@ async fn computer_desktop_fake_wayland_driver_and_stdin_wtype() {
     {
         use impromptu_computer::desktop::wayland_proto::{WaylandDriver, WaylandDriverOptions};
         use impromptu_computer::encode_png_bytes;
-        use std::os::unix::fs::PermissionsExt;
 
         let rt = RuntimeDir::create().unwrap();
         let png_path = rt.root().join("frame.png");
@@ -3203,23 +3244,21 @@ async fn computer_desktop_fake_wayland_driver_and_stdin_wtype() {
         let log_path = rt.root().join("wtype.log");
 
         let grim = rt.root().join("fake-grim");
-        std::fs::write(
+        write_executable_script(
             &grim,
-            format!("#!/bin/sh\nexec cat '{}'\n", png_path.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&grim, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\nexec cat '{}'\n", png_path.display()),
+            0o755,
+        );
 
         let wtype = rt.root().join("fake-wtype");
-        std::fs::write(
+        write_executable_script(
             &wtype,
-            format!(
+            &format!(
                 "#!/bin/sh\n{{\n  printf 'ARGS:%s|WD:%s|DISP:%s|IN:' \"$*\" \"$WAYLAND_DISPLAY\" \"${{DISPLAY:-}}\"\n  cat\n  printf '\\n'\n}} >> '{}'\n",
                 log_path.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&wtype, std::fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
 
         let wl_state = Arc::new(Mutex::new(FakeWlState {
             advertise_vpm: true,
@@ -3337,8 +3376,7 @@ async fn computer_desktop_fake_wayland_driver_and_stdin_wtype() {
         #[cfg(target_os = "linux")]
         {
             let fake_weston = rt.root().join("weston");
-            std::fs::write(&fake_weston, "#!/bin/sh\nexit 1\n").unwrap();
-            std::fs::set_permissions(&fake_weston, std::fs::Permissions::from_mode(0o755)).unwrap();
+            write_executable_script(&fake_weston, "#!/bin/sh\nexit 1\n", 0o755);
             let wcfg = ComputerConfig {
                 wayland_compositor_bin: Some(fake_weston.to_string_lossy().into_owned()),
                 grim_bin: Some(rt.root().join("fake-grim").to_string_lossy().into_owned()),

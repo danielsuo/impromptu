@@ -798,12 +798,12 @@ async fn live_chromium_e2e_hidpi_a11y_nav_ssrf_gates_persist_attach_and_pgid() {
     };
     let guard = LiveE2eGuard::default();
     let res = tokio::time::timeout(
-        Duration::from_secs(90),
+        Duration::from_secs(120),
         run_live_chromium_e2e(&chrome, &guard),
     )
     .await;
     drop(guard);
-    res.expect("live_chromium_e2e timed out after 90s");
+    res.expect("live_chromium_e2e timed out after 120s");
 }
 
 async fn run_live_chromium_e2e(chrome: &std::path::Path, guard: &LiveE2eGuard) {
@@ -1296,15 +1296,29 @@ async fn run_live_chromium_e2e(chrome: &std::path::Path, guard: &LiveE2eGuard) {
     assert!(!is_pgid_alive(ext_pid));
     assert!(!ext_profile.exists(), "external temp profile leaked: {ext_profile:?}");
 
-    // 5. Standalone OOP `impromptu-computer` binary reaps managed Chromium PGID on plugin/shutdown.
+    // 5. Standalone OOP `impromptu-computer` binary launches headless Chromium
+    //    even with stalled ambient D-Bus sockets and reaps its PGID on plugin/shutdown.
     let bin = find_oop_bin();
-    let mut child = tokio::process::Command::new(&bin)
+    let mut oop_cmd = tokio::process::Command::new(&bin);
+    oop_cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    let _stalled_dbus = {
+        let rt = impromptu_computer::desktop::isolation::RuntimeDir::create().unwrap();
+        let bus = rt.root().join("bus");
+        let listener = std::os::unix::net::UnixListener::bind(&bus).unwrap();
+        let addr = format!("unix:path={}", bus.display());
+        oop_cmd
+            .env("DBUS_SESSION_BUS_ADDRESS", &addr)
+            .env("DBUS_SYSTEM_BUS_ADDRESS", &addr)
+            .env("AT_SPI_BUS_ADDRESS", &addr)
+            .env("XDG_RUNTIME_DIR", rt.root());
+        (rt, listener)
+    };
+    let mut child = oop_cmd.spawn().unwrap();
     let peer = RpcPeer::spawn(
         tokio::io::BufReader::new(child.stdout.take().unwrap()),
         child.stdin.take().unwrap(),

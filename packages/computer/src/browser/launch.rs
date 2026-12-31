@@ -4,22 +4,27 @@
 //! SIGTERM -> SIGKILL process-group teardown with ephemeral profile removal.
 
 use crate::config::{create_dir_0700, set_mode_0700};
+use crate::framing::truncate_utf8;
 use crate::local_io::{scrub_std_child_env, ChildProcessGroup};
+use impromptu_core::lock_or_recover;
 use impromptu_core::redact::redact_secrets;
 use impromptu_core::tool::ChildStdio;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-const LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
-const MAX_STDERR_TAIL_LINES: usize = 20;
+const MAX_STDERR_TAIL_LINES: usize = 40;
+const MAX_STDERR_LINE_BYTES: usize = 1024;
 
 /// Options for spawning a managed Chromium child process.
 #[derive(Debug, Clone)]
@@ -43,7 +48,8 @@ pub struct ManagedChromium {
     ws_url: String,
     profile_dir: PathBuf,
     download_dir: PathBuf,
-    stderr_task: Option<JoinHandle<Vec<String>>>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    stderr_task: Option<JoinHandle<()>>,
     child: Option<ChildProcessGroup>,
     temp_profile: Option<TempDir>,
 }
@@ -99,24 +105,7 @@ impl ManagedChromium {
         let active_port_file = profile_dir.join("DevToolsActivePort");
         let _ = std::fs::remove_file(&active_port_file);
 
-        let mut cmd = build_chromium_command(&bin, &profile_dir, &opts);
-        scrub_std_child_env(&mut cmd);
-        // Isolate headless Chromium from host proxy overrides and ambient
-        // desktop displays so it never steals focus or bypasses policy.
-        for key in [
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-        ] {
-            cmd.env_remove(key);
-        }
-        if opts.headless {
-            cmd.env_remove("DISPLAY");
-            cmd.env_remove("WAYLAND_DISPLAY");
-        }
+        let cmd = build_chromium_command(&bin, &profile_dir, &opts);
 
         let mut child = ChildProcessGroup::spawn_with_stdio(
             cmd,
@@ -132,13 +121,15 @@ impl ManagedChromium {
             .take_tokio_pipes()
             .map_err(|e| format!("attach Chromium stderr pipe: {e}"))?;
         let (ws_tx, mut ws_rx) = oneshot::channel::<String>();
-        let stderr_task = tokio::spawn(drain_stderr(stderr_opt, ws_tx));
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
+        let stderr_task = tokio::spawn(drain_stderr(stderr_opt, ws_tx, Arc::clone(&stderr_tail)));
 
         let mut managed = Self {
             pid,
             ws_url: String::new(),
             profile_dir,
             download_dir,
+            stderr_tail,
             stderr_task: Some(stderr_task),
             child: Some(child),
             temp_profile,
@@ -159,7 +150,8 @@ impl ManagedChromium {
                 match ch.try_wait() {
                     Ok(Some(status)) => {
                         break Err(format!(
-                            "Chromium exited prematurely during launch (status: {status})"
+                            "Chromium exited prematurely during launch (bin: '{}', status: {status})",
+                            bin.display()
                         ));
                     }
                     Ok(None) => {}
@@ -168,8 +160,9 @@ impl ManagedChromium {
             }
             if Instant::now() >= deadline {
                 break Err(format!(
-                    "timed out after {} s waiting for Chromium DevTools endpoint",
-                    LAUNCH_TIMEOUT.as_secs()
+                    "timed out after {} s waiting for Chromium DevTools endpoint (bin: '{}')",
+                    LAUNCH_TIMEOUT.as_secs(),
+                    bin.display()
                 ));
             }
             tokio::select! {
@@ -231,15 +224,16 @@ impl ManagedChromium {
             crate::desktop::isolation::shutdown_child_group(child).await;
         }
 
-        let tail = if let Some(task) = self.stderr_task.take() {
-            tokio::time::timeout(Duration::from_millis(300), task)
+        if let Some(mut task) = self.stderr_task.take() {
+            if tokio::time::timeout(Duration::from_millis(300), &mut task)
                 .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+        let tail: Vec<String> = lock_or_recover(&self.stderr_tail).iter().cloned().collect();
 
         if let Some(td) = self.temp_profile.take() {
             let path = td.path().to_path_buf();
@@ -276,6 +270,7 @@ fn build_chromium_command(bin: &Path, profile_dir: &Path, opts: &LaunchOptions) 
     let mut cmd = Command::new(bin);
     if opts.headless {
         cmd.arg("--headless=new");
+        cmd.arg("--disable-dbus");
     }
     if opts.no_sandbox {
         cmd.arg("--no-sandbox");
@@ -322,6 +317,30 @@ fn build_chromium_command(bin: &Path, profile_dir: &Path, opts: &LaunchOptions) 
         opts.device_scale_factor
     ));
     cmd.arg("about:blank");
+    scrub_std_child_env(&mut cmd);
+    // Isolate Chromium from host proxy overrides so it never bypasses policy.
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        cmd.env_remove(key);
+    }
+    if opts.headless {
+        // Isolate headless Chromium from ambient displays, AT-SPI, and host
+        // D-Bus sockets: Chromium blocks silently before creating
+        // DevToolsActivePort on a stalled session or system bus even with
+        // --disable-dbus, whereas `disabled:` fails fast.
+        cmd.env_remove("DISPLAY");
+        cmd.env_remove("WAYLAND_DISPLAY");
+        cmd.env_remove("AT_SPI_BUS_ADDRESS");
+        cmd.env("DBUS_SESSION_BUS_ADDRESS", "disabled:");
+        cmd.env("DBUS_SYSTEM_BUS_ADDRESS", "disabled:");
+        cmd.env("XDG_RUNTIME_DIR", profile_dir);
+    }
     cmd
 }
 
@@ -342,14 +361,38 @@ fn read_devtools_active_port(path: &Path) -> Option<String> {
 async fn drain_stderr(
     stderr: Option<tokio::process::ChildStderr>,
     ws_tx: oneshot::Sender<String>,
-) -> Vec<String> {
+    tail: Arc<Mutex<VecDeque<String>>>,
+) {
     let Some(stderr) = stderr else {
-        return Vec::new();
+        return;
     };
-    let mut reader = BufReader::new(stderr).lines();
+    drain_stderr_reader(stderr, ws_tx, tail).await;
+}
+
+async fn drain_stderr_reader<R: AsyncRead + Unpin>(
+    stderr: R,
+    ws_tx: oneshot::Sender<String>,
+    tail: Arc<Mutex<VecDeque<String>>>,
+) {
+    let mut reader = BufReader::new(stderr);
     let mut sender = Some(ws_tx);
-    let mut tail = Vec::new();
-    while let Ok(Some(line)) = reader.next_line().await {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let raw = String::from_utf8_lossy(&buf);
+        let line = raw.trim_end_matches(['\r', '\n']);
+        let clean = truncate_utf8(&redact_secrets(line), MAX_STDERR_LINE_BYTES);
+        {
+            let mut guard = lock_or_recover(&tail);
+            if guard.len() >= MAX_STDERR_TAIL_LINES {
+                guard.pop_front();
+            }
+            guard.push_back(clean);
+        }
         if let Some(idx) = line.find("DevTools listening on ws://") {
             let ws = line[idx + "DevTools listening on ".len()..]
                 .split_whitespace()
@@ -361,11 +404,137 @@ async fn drain_stderr(
                 }
             }
         }
-        let clean = redact_secrets(&line);
-        if tail.len() >= MAX_STDERR_TAIL_LINES {
-            tail.remove(0);
-        }
-        tail.push(clean);
     }
-    tail
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+    use tokio::io::AsyncWriteExt;
+
+    fn sample_opts(headless: bool) -> LaunchOptions {
+        LaunchOptions {
+            browser_bin: None,
+            headless,
+            no_sandbox: true,
+            viewport_width: 800,
+            viewport_height: 600,
+            device_scale_factor: 1.0,
+            persistent_profile_dir: None,
+        }
+    }
+
+    fn cmd_env_map(cmd: &Command) -> BTreeMap<OsString, Option<OsString>> {
+        cmd.get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(OsString::from)))
+            .collect()
+    }
+
+    #[test]
+    fn build_chromium_command_isolates_headless_dbus_and_preserves_headed_session() {
+        let profile = Path::new("/tmp/imp-profile-test");
+        let headless = build_chromium_command(Path::new("/usr/bin/chromium"), profile, &sample_opts(true));
+        let h_args: Vec<_> = headless.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        for flag in [
+            "--headless=new",
+            "--disable-dbus",
+            "--no-proxy-server",
+            "--disable-extensions",
+            "--disable-sync",
+            "--password-store=basic",
+        ] {
+            assert!(h_args.iter().any(|a| a == flag), "missing headless flag {flag}: {h_args:?}");
+        }
+        let h_env = cmd_env_map(&headless);
+        for removed in [
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "AT_SPI_BUS_ADDRESS",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            assert_eq!(h_env.get(&OsString::from(removed)), Some(&None), "{removed} must be unset");
+        }
+        assert_eq!(
+            h_env.get(&OsString::from("DBUS_SESSION_BUS_ADDRESS")),
+            Some(&Some(OsString::from("disabled:")))
+        );
+        assert_eq!(
+            h_env.get(&OsString::from("DBUS_SYSTEM_BUS_ADDRESS")),
+            Some(&Some(OsString::from("disabled:")))
+        );
+        assert_eq!(
+            h_env.get(&OsString::from("XDG_RUNTIME_DIR")),
+            Some(&Some(profile.as_os_str().to_os_string()))
+        );
+
+        let headed = build_chromium_command(Path::new("/usr/bin/chromium"), profile, &sample_opts(false));
+        let args: Vec<_> = headed.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(!args.iter().any(|a| a == "--headless=new"));
+        assert!(!args.iter().any(|a| a == "--disable-dbus"));
+        let env = cmd_env_map(&headed);
+        for preserved in [
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "AT_SPI_BUS_ADDRESS",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            "XDG_RUNTIME_DIR",
+        ] {
+            assert!(!env.contains_key(&OsString::from(preserved)), "{preserved} must stay inherited");
+        }
+        assert_eq!(env.get(&OsString::from("HTTP_PROXY")), Some(&None));
+    }
+
+    #[tokio::test]
+    async fn drain_stderr_reader_survives_invalid_utf8_redacts_caps_and_retains_tail_on_abort() {
+        let (mut tx, rx) = tokio::io::duplex(64 * 1024);
+        let (ws_tx, ws_rx) = oneshot::channel();
+        let tail = Arc::new(Mutex::new(VecDeque::new()));
+        let task = tokio::spawn(drain_stderr_reader(rx, ws_tx, Arc::clone(&tail)));
+
+        for i in 0..MAX_STDERR_TAIL_LINES {
+            tx.write_all(format!("filler-{i}\n").as_bytes()).await.unwrap();
+        }
+        tx.write_all(b"bad-utf8:\xff\xfe\r\n").await.unwrap();
+        tx.write_all(b"auth_token=super-secret-value-12345\n").await.unwrap();
+        tx.write_all(format!("{}\n", "x".repeat(MAX_STDERR_LINE_BYTES + 200)).as_bytes())
+            .await
+            .unwrap();
+        tx.write_all(b"DevTools listening on ws://0.0.0.0:9222/devtools/browser/ignored\n")
+            .await
+            .unwrap();
+        tx.write_all(b"DevTools listening on ws://127.0.0.1:43210/devtools/browser/ok\n")
+            .await
+            .unwrap();
+        tx.flush().await.unwrap();
+
+        let ws = tokio::time::timeout(Duration::from_secs(2), ws_rx)
+            .await
+            .expect("ws discovery timeout")
+            .expect("ws channel closed");
+        assert_eq!(ws, "ws://127.0.0.1:43210/devtools/browser/ok");
+
+        // Keep `tx` open (simulating a detached helper holding stderr) and abort.
+        task.abort();
+        let _ = task.await;
+        drop(tx);
+
+        let lines: Vec<String> = lock_or_recover(&tail).iter().cloned().collect();
+        assert_eq!(lines.len(), MAX_STDERR_TAIL_LINES);
+        assert_eq!(lines.first().map(String::as_str), Some("filler-5"));
+        assert!(lines.iter().any(|l| l == "bad-utf8:\u{fffd}\u{fffd}"), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.contains("super-secret-value-12345")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.len() == MAX_STDERR_LINE_BYTES && l.starts_with("xxx")));
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("DevTools listening on ws://127.0.0.1:43210/devtools/browser/ok")
+        );
+    }
 }
