@@ -1,36 +1,54 @@
-# One-Click Free-Tier Cloud Deployment
+# Script-Based Free-Tier Cloud Deployment
 
-Declarative, zero-SSH templates for deploying Impromptu (`imp`) with PostgreSQL
-16 onto the **AWS**, **GCP**, and **Azure** free tiers (see `specs/cloud.md`).
-Every template deploys directly into your own cloud account with zero
-Impromptu-operated relay, zero on-box compilation, and zero hidden-bill
-resources.
+Declarative, zero-SSH templates and idempotent CLI scripts for deploying
+Impromptu (`imp`) with PostgreSQL 16 onto the **AWS**, **GCP**, and **Azure**
+free tiers (see `specs/cloud.md`). Every script resolves and Ed25519-verifies
+the latest signed GitHub release (`SHA256SUMS` + `SHA256SUMS.sig`) and deploys
+directly into your own cloud account via your local cloud CLI — with zero
+Impromptu-operated relay, zero S3 template mirror, zero browser console
+redirects, zero on-box compilation, and zero hidden-bill resources.
 
 > **Eligibility notice:** Free for 1 always-on instance per eligible account;
 > verify active free-tier eligibility in your cloud billing console. Running two
 > `t3.micro` or `Standard_B1s` VMs concurrently exhausts `750 hours/month` in
 > roughly 15 days; running a second GCP `e2-micro` bills standard rates.
 
-## 1-Click Launch & Free-Tier Matrix
+## Deploy Scripts & Free-Tier Matrix
 
 <!-- disableFinding(LINE_OVER_80) -->
 
 <!-- mdformat off(reason: standard GFM table rendering) -->
 
-| Cloud | Compute & Disk | PostgreSQL 16 | Duration & Post-Expiry Estimate | 1-Click Launch |
+| Cloud | Compute & Disk | PostgreSQL 16 | Duration & Post-Expiry Estimate | Deploy Script & Required CLI |
 |---|---|---|---|---|
-| **AWS** | `t3.micro` (or `t2.micro`, `t4g.micro`), `CPUCredits: standard`, 30 GiB encrypted `gp3` EBS | `local` (default) or private `rds` (`db.t4g.micro` / `db.t3.micro`, 20 GiB, no autoscale) | **12 months** classic Free Tier (or up to 6-mo promotional credit on Free Plan). ~$10-13/mo after month 12 (+~$14-16/mo with RDS). | [Launch Stack](https://console.aws.amazon.com/cloudformation/home#/stacks/quickcreate?templateURL=https%3A%2F%2Fimpromptu-cloud-templates.s3.amazonaws.com%2Fv0.0.1%2Fcloudformation.yaml&stackName=impromptu&param_PostgresMode=local&param_InstanceType=t3.micro) (or upload `aws/cloudformation.yaml`) |
-| **GCP** | `e2-micro`, 30 GiB `pd-standard` in `us-west1`, `us-central1`, or `us-east1` | `local` (default) or `external` TLS `DATABASE_URL` (no Always-Free Cloud SQL) | **Always Free** (billing account required). **1 GB/mo** North America egress excl. China/Australia; excess ~$0.08-$0.12/GB. | [Open in Cloud Shell](https://console.cloud.google.com/cloudshell/open?cloudshell_git_repo=https%3A%2F%2Fgithub.com%2Fdanielsuo%2Fimpromptu&cloudshell_git_branch=main&cloudshell_working_dir=tools%2Fdeploy%2Fcloud%2Fgcp&cloudshell_tutorial=cloudshell-tutorial.md) |
-| **Azure** | `Standard_B1s` (or regional `Standard_B2ats_v2` / `Standard_B2pts_v2`), 64 GiB tier `P6` `Premium_LRS` SSD | `local` (default) or `flexible` (`Standard_B1ms`, 32 GiB, `autoGrow: Disabled`) | **12 months** from Free Account signup (15 GB/mo egress). ~$9-12/mo after month 12 (+~$13-16/mo with Flexible Server; `private-vnet` adds ~$0.50/mo DNS zone). | [Deploy to Azure](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Ftools%2Fdeploy%2Fcloud%2Fazure%2Fazuredeploy.json/createUIDefinitionUri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Ftools%2Fdeploy%2Fcloud%2Fazure%2FcreateUiDefinition.json) |
+| **AWS** | `t3.micro` (or `t2.micro`, `t4g.micro`), `CPUCredits: standard`, 30 GiB encrypted `gp3` EBS | `local` (default) or private `rds` (`db.t4g.micro` / `db.t3.micro`, 20 GiB, no autoscale) | **12 months** classic Free Tier (or up to 6-mo promotional credit on Free Plan). ~$10-13/mo after month 12 (+~$14-16/mo with RDS). | `./tools/deploy/cloud/aws/launch.sh` (`aws` CLI v2; `cloudformation deploy --template-file`, `<= 51,200` B, no S3) |
+| **GCP** | `e2-micro`, 30 GiB `pd-standard` in `us-west1`, `us-central1`, or `us-east1` | `local` (default) or `external` TLS `DATABASE_URL` (no Always-Free Cloud SQL) | **Always Free** (billing account required). **1 GB/mo** North America egress excl. China/Australia; excess ~$0.08-$0.12/GB. | `./tools/deploy/cloud/gcp/launch.sh` (`gcloud` + `terraform >= 1.9.0`) |
+| **Azure** | `Standard_B1s` (or regional `Standard_B2ats_v2` / `Standard_B2pts_v2`), 64 GiB tier `P6` `Premium_LRS` SSD | `local` (default) or `flexible` (`Standard_B1ms`, 32 GiB, `autoGrow: Disabled`) | **12 months** from Free Account signup (15 GB/mo egress). ~$9-12/mo after month 12 (+~$13-16/mo with Flexible Server; `private-vnet` adds ~$0.50/mo DNS zone). | `./tools/deploy/cloud/azure/launch.sh` (`az` CLI; `az deployment group create --template-file`) |
 
 <!-- mdformat on -->
 
 <!-- enableFinding(LINE_OVER_80) -->
 
-Never place secrets (`TailscaleAuthKey`, `RdsMasterPassword`,
-`postgresAdminPassword`, or `DATABASE_URL`) in a launch URL or CLI `argv`. Enter
-them strictly in the cloud console's masked (`NoEcho` / `@secure()`) input, or
-via a `0600` file / silent prompt in `gcp/launch.sh`.
+Run without cloning via the unified entrypoint (add `--dry-run` to verify the
+signed release and inputs without creating or mutating cloud resources):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh \
+  | bash -s -- --provider aws --region us-east-1 --postgres-mode local --instance-type t3.micro --connect-mode tailscale
+
+curl -fsSL https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh \
+  | bash -s -- --provider gcp --region us-west1 --postgres-mode local --connect-mode tailscale
+
+curl -fsSL https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh \
+  | bash -s -- --provider azure --region eastus --postgres-mode local --instance-type Standard_B1s --connect-mode tailscale
+```
+
+Never place secrets (`TAILSCALE_AUTH_KEY`, `IMP_DB_PASSWORD`, or `DATABASE_URL`)
+in CLI `argv` (all scripts reject secret flags with exit code `2`). Supply them
+via a `0600`/`0400` file (`--tailscale-key-file`, `--db-password-file`,
+`--database-url-file`), environment variable, or silent `/dev/tty` prompt. For
+AWS `rds` and Azure `flexible`, an omitted initial DB password is generated with
+a 32-char CSPRNG and rotated on first boot.
 
 ## Zero-SSH Connection Modes
 
@@ -50,9 +68,9 @@ via a `0600` file / silent prompt in `gcp/launch.sh`.
     -   **GCP:** Printed once by `./launch.sh` from guest attribute
         `impromptu/pairing_url`, then immediately cleared (15-minute on-VM
         self-delete backstop).
-    -   **Azure:** Run the 1-click `az vm run-command invoke` command from the
-        `workbenchUrl` output in Azure Cloud Shell (prints and shreds the
-        `tmpfs` link; never persisted in ARM deployment history).
+    -   **Azure:** Polled, printed once, and shredded from `tmpfs` by
+        `azure/launch.sh` via `az vm run-command invoke` (never persisted in ARM
+        deployment history).
 
 If a Mode B pairing link expires or locks out after 5 failed attempts,
 regenerate it locally via your cloud console's IAM run-command:
@@ -96,18 +114,22 @@ sudo -u imp /var/lib/impromptu/slots/current/bin/imp pair --regenerate \
 
 ## Clean Teardown
 
--   **AWS:** Delete the CloudFormation stack. Set `RetainStorageOnDelete=false`
-    to also delete the 30 GiB root EBS volume and skip the final RDS snapshot.
--   **GCP:** Run `./launch.sh --destroy` in `tools/deploy/cloud/gcp` (add
-    `--no-retain-storage` before/during teardown to disable boot disk retention,
-    or delete any retained disk in Compute Engine -> Disks).
--   **Azure:** Run `az group delete --name <resource-group>` (set
-    `osDiskDeleteOption=Delete` when deleting only the VM).
+-   **AWS:** Run `./tools/deploy/cloud/aws/launch.sh --destroy` (add
+    `--no-retain-storage` to also delete the 30 GiB root EBS volume and skip the
+    final RDS snapshot).
+-   **GCP:** Run `./tools/deploy/cloud/gcp/launch.sh --destroy` (add
+    `--no-retain-storage` to also delete the boot disk). In standalone piped
+    mode, `terraform.tfstate` persists at mode `0600` under
+    `${XDG_STATE_HOME:-$HOME/.local/state}/impromptu/cloud/gcp/<project>-<name>/`.
+-   **Azure:** Run `./tools/deploy/cloud/azure/launch.sh --destroy` (deletes the
+    Azure resource group; pass `--no-retain-storage` when deploying to set
+    `osDiskDeleteOption=Delete` if deleting only the VM).
 
 ## Maintainer: Release Signing & Template Rendering
 
-`release-signing-key.pub` starts `UNPROVISIONED` (fail-closed) until the
-repository owner provisions the dedicated Ed25519 release keypair:
+`release-signing-key.pub` holds the pinned RFC 8410 Ed25519 SPKI public key
+(44-byte DER, OID `1.3.101.112`). To rotate it (coordinating with an idle
+`release.yml` window so secret and public key stay matched):
 
 ```bash
 umask 077
@@ -118,15 +140,12 @@ shred -u /tmp/imp-release.key
 python3 tools/deploy/cloud/render.py
 ```
 
-Once pinned, `.github/workflows/release.yml` fails closed unless
+`.github/workflows/release.yml` fails closed unless
 `IMP_RELEASE_ED25519_PRIVATE_KEY` matches `tools/deploy/cloud/release-signing-key.pub`
 and publishes `SHA256SUMS`, `SHA256SUMS.sig` (64-byte raw Ed25519),
-`manifest.json`, `cloudformation.yaml`, and `cloud-init.bundle.json`. To also
-mirror `cloudformation.yaml` and `manifest.json` to S3 for AWS `quickcreate` via
-OIDC (zero static keys), set repository variable `IMP_AWS_TEMPLATE_ROLE_ARN`
-(and optionally `IMP_AWS_TEMPLATE_S3_BUCKET`, defaulting to
-`impromptu-cloud-templates`, and `IMP_AWS_TEMPLATE_REGION`, defaulting to
-`us-east-1`).
+`release-signing-key.pub`, `manifest.json`, `cloudformation.yaml`,
+`azuredeploy.json`, and `cloud-init.bundle.json` directly as GitHub release
+assets (no S3 mirror).
 
 Re-render and verify locally:
 

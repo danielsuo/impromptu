@@ -353,7 +353,9 @@ Resources:
 
   ImpInstance:
     Type: AWS::EC2::Instance
-    DependsOn: ImpPublicDefaultRoute
+    DependsOn:
+      - ImpPublicDefaultRoute
+      - ImpPublicSubnetRouteAssoc
     Properties:
       InstanceType: !Ref InstanceType
       ImageId: !If [IsArm64, !Ref UbuntuArm64AmiId, !Ref UbuntuAmiId]
@@ -399,7 +401,7 @@ Resources:
                     IMP_FREE_TIER_EXPIRES_MONTHS=12
                     IMP_RELEASE_TAG=v0.0.1
                     IMP_RELEASE_BASE_URL=https://github.com/danielsuo/impromptu/releases
-                    IMP_CLOUD_BUNDLE_SHA256=d6cfd421f484cbf47a58f61b4c0ee5123c10303a0b47612e9dc2799ad6e53f81
+                    IMP_CLOUD_BUNDLE_SHA256=e40f0663975c70eae18fca0f4b223027d3f9fcc3086eb12e9638e6e032c3c644
                     IMP_TS_HOSTNAME=${TailscaleHostname}
                     IMP_TAILSCALE_OWNER_LOGIN=
                     IMP_DB_HOST=${DbHost}
@@ -442,22 +444,9 @@ Resources:
                   owner: root:root
                   permissions: '0644'
                   content: |
-                    # Impromptu Ed25519 release-signing SPKI public key (specs/cloud.md §2.2, INV-CLOUD-02)
-                    # STATUS: UNPROVISIONED
-                    #
-                    # While unprovisioned, cloud-init and `imp upgrade` strictly fail closed and
-                    # refuse to install any release archive. To provision before the first signed
-                    # cloud release:
-                    #   1. umask 077
-                    #   2. openssl genpkey -algorithm ED25519 -out /tmp/imp-release.key
-                    #   3. openssl pkey -in /tmp/imp-release.key -pubout -out tools/deploy/cloud/release-signing-key.pub
-                    #   4. gh secret set IMP_RELEASE_ED25519_PRIVATE_KEY -R danielsuo/impromptu < /tmp/imp-release.key
-                    #   5. shred -u /tmp/imp-release.key
-                    #   6. python3 tools/deploy/cloud/render.py
-                    #
-                    # Replace this entire file with the 3-line RFC 8410 Ed25519 SPKI PEM output from
-                    # step 3 (44-byte DER, OID 1.3.101.112). Once pinned, .github/workflows/release.yml
-                    # fails closed unless IMP_RELEASE_ED25519_PRIVATE_KEY matches this exact key.
+                    -----BEGIN PUBLIC KEY-----
+                    MCowBQYDK2VwAyEAOH5QhjtoHDsngeVlwTZOjj/qM11gCP7Z9TJYPRAJB1k=
+                    -----END PUBLIC KEY-----
                 - path: /run/impromptu-bootstrap/stage0.sh
                   owner: root:root
                   permissions: '0700'

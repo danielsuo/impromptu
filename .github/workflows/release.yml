@@ -993,6 +993,20 @@ jobs:
           emit(orig_ver, True, True, True)
           PY
 
+      - name: Stamp embedded cloud launch manifest
+        id: stamp-cloud-manifest
+        if: steps.claim.outputs.yielded != 'true'
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # Stamp tools/deploy/cloud/manifest.json (compiled via include_str! in
+          # imp/src/host_commands.rs) with the real release tag before cargo build.
+          CLOUD_EMBED_DIR="${RUNNER_TEMP}/cloud-embed"
+          PYTHONDONTWRITEBYTECODE=1 python3 ./tools/deploy/cloud/render.py \
+            --stage-release --tag "${RELEASE_TAG}" --out-dir "${CLOUD_EMBED_DIR}"
+          cp "${CLOUD_EMBED_DIR}/manifest.json" ./tools/deploy/cloud/manifest.json
+
       - name: Build standalone imp server binary
         id: build
         if: steps.claim.outputs.yielded != 'true'
@@ -2434,125 +2448,3 @@ jobs:
             fi
             gh release create "${RELEASE_TAG}" "${ASSETS[@]}" "${CREATE_ARGS[@]}"
           fi
-
-  publish-cloud-s3:
-    name: Mirror Cloud Templates to S3 (OIDC)
-    needs: [verify, publish]
-    if: >-
-      always() &&
-      !cancelled() &&
-      needs.verify.result == 'success' &&
-      needs.publish.result == 'success' &&
-      needs.verify.outputs.draft == 'false' &&
-      vars.IMP_AWS_TEMPLATE_ROLE_ARN != ''
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - name: Checkout pinned release signing public key
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: tools/deploy/cloud/release-signing-key.pub
-          sparse-checkout-cone-mode: false
-
-      - name: Download, verify & upload version-pinned cloud templates
-        id: mirror
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
-          AWS_ROLE_ARN: ${{ vars.IMP_AWS_TEMPLATE_ROLE_ARN }}
-          AWS_REGION: ${{ vars.IMP_AWS_TEMPLATE_REGION || 'us-east-1' }}
-          S3_BUCKET: ${{ vars.IMP_AWS_TEMPLATE_S3_BUCKET || 'impromptu-cloud-templates' }}
-        run: |
-          set -euo pipefail
-          set +x
-          umask 077
-
-          WORK="${RUNNER_TEMP}/cloud-s3"
-          PUB_FILE="${GITHUB_WORKSPACE}/tools/deploy/cloud/release-signing-key.pub"
-          OIDC_CFG="${WORK}/oidc-curl.cfg"
-          OIDC_JSON="${WORK}/oidc.json"
-          OIDC_TOK="${WORK}/oidc.jwt"
-          mkdir -p "${WORK}"
-          trap 'find "${WORK}" -type f -exec shred -u {} + 2>/dev/null || true; rm -rf "${WORK}"' EXIT
-
-          gh release download "${RELEASE_TAG}" --dir "${WORK}" \
-            --pattern azuredeploy.json \
-            --pattern cloudformation.yaml \
-            --pattern manifest.json \
-            --pattern SHA256SUMS
-
-          if [[ -f "${PUB_FILE}" && ! -L "${PUB_FILE}" ]] && grep -qxF -- '-----BEGIN PUBLIC KEY-----' "${PUB_FILE}"; then
-            gh release download "${RELEASE_TAG}" --dir "${WORK}" \
-              --pattern SHA256SUMS.sig
-            SIG_LEN="$(wc -c < "${WORK}/SHA256SUMS.sig" | tr -d '[:space:]')"
-            if [[ "${SIG_LEN}" != "64" ]]; then
-              echo "::error::Expected 64-byte raw Ed25519 SHA256SUMS.sig, got ${SIG_LEN} bytes." >&2
-              exit 1
-            fi
-            openssl pkey -pubin -in "${PUB_FILE}" -outform DER -out "${WORK}/pub.der" >/dev/null
-            python3 - "${WORK}/pub.der" <<'PY'
-          import pathlib, sys
-          der = pathlib.Path(sys.argv[1]).read_bytes()
-          if len(der) != 44 or not der.startswith(bytes.fromhex("302a300506032b6570032100")):
-            print("tools/deploy/cloud/release-signing-key.pub is not a 44-byte RFC 8410 Ed25519 SPKI key", file=sys.stderr)
-            sys.exit(1)
-          PY
-            openssl pkeyutl -verify -pubin -inkey "${PUB_FILE}" -rawin \
-              -in "${WORK}/SHA256SUMS" -sigfile "${WORK}/SHA256SUMS.sig"
-          fi
-
-          python3 - "${WORK}/SHA256SUMS" "${WORK}/check.sha256" <<'PY'
-          import pathlib, re, sys
-          lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
-          def pick(name: str) -> str:
-            pat = re.compile(r"^([0-9a-f]{64}) [ *]" + re.escape(name) + r"$")
-            hits = [m.group(1) for ln in lines if (m := pat.fullmatch(ln))]
-            if len(hits) != 1:
-              sys.exit(1)
-            return f"{hits[0]}  {name}\n"
-          out = [pick("azuredeploy.json"), pick("cloudformation.yaml"), pick("manifest.json")]
-          pathlib.Path(sys.argv[2]).write_text("".join(out), encoding="ascii")
-          PY
-          (cd "${WORK}" && sha256sum -c --strict check.sha256)
-
-          python3 - "${OIDC_CFG}" <<'PY'
-          import os, pathlib, sys
-          base = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
-          sep = "&" if "?" in base else "?"
-          url = f"{base}{sep}audience=sts.amazonaws.com"
-          tok = os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
-          if any(c in url + tok for c in '\r\n"\\'):
-            sys.exit(1)
-          pathlib.Path(sys.argv[1]).write_text(
-              f'url = "{url}"\nheader = "Authorization: bearer {tok}"\n',
-              encoding="utf-8",
-          )
-          PY
-          curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsS \
-            -K "${OIDC_CFG}" -o "${OIDC_JSON}"
-          python3 - "${OIDC_JSON}" "${OIDC_TOK}" <<'PY'
-          import json, pathlib, sys
-          val = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))["value"]
-          pathlib.Path(sys.argv[2]).write_text(val, encoding="ascii")
-          PY
-
-          export AWS_WEB_IDENTITY_TOKEN_FILE="${OIDC_TOK}"
-          SESSION_NAME="impromptu-release-${RELEASE_TAG}"
-          export AWS_ROLE_SESSION_NAME="${SESSION_NAME:0:64}"
-          aws s3 cp "${WORK}/cloudformation.yaml" \
-            "s3://${S3_BUCKET}/${RELEASE_TAG}/cloudformation.yaml" \
-            --content-type "application/yaml" \
-            --cache-control "public, max-age=31536000, immutable"
-          aws s3 cp "${WORK}/azuredeploy.json" \
-            "s3://${S3_BUCKET}/${RELEASE_TAG}/azuredeploy.json" \
-            --content-type "application/json" \
-            --cache-control "public, max-age=31536000, immutable"
-          aws s3 cp "${WORK}/manifest.json" \
-            "s3://${S3_BUCKET}/${RELEASE_TAG}/manifest.json" \
-            --content-type "application/json" \
-            --cache-control "public, max-age=31536000, immutable"

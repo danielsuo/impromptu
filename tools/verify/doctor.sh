@@ -10311,7 +10311,7 @@ if not ui_only:
         r"^tools/(?:verify|eval|deploy|scripts)/(?:README|SPEC)\.md$",
         r"^clients/mobile/(?:ios/)?README\.md$",
         r"^clients/mobile/push-relay/README\.md$",
-        r"^tools/deploy/cloud/(?:README|gcp/cloudshell-tutorial)\.md$",
+        r"^tools/deploy/cloud/README\.md$",
         r"^(?:packages|state)/[a-z0-9_-]+/(?:README|SPEC)\.md$",
         r"^packages/[a-z0-9_-]+/protocol/PROTOCOL\.md$",
         r"^(?:agent|packages/[a-z0-9_-]+)/ui/README\.md$",

@@ -19,9 +19,10 @@ import pathlib
 import re
 import sys
 from typing import Any
-import urllib.parse
 
 MAX_AWS_USERDATA_BYTES = 14 * 1024
+# Direct `aws cloudformation deploy --template-file` limit without an S3 bucket.
+MAX_AWS_TEMPLATE_BYTES = 51200
 SEMVER_RE = re.compile(
     r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
     r"(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$"
@@ -575,6 +576,8 @@ def update_arm_text(
   return json.dumps(doc, indent=2) + "\n"
 
 
+# All three providers deploy strictly via local/standalone scripts fetching
+# Ed25519-signed GitHub release assets (no S3 mirror or console redirect URLs).
 def update_manifest_doc(
     manifest: dict[str, Any],
     release_tag: str,
@@ -584,6 +587,8 @@ def update_manifest_doc(
     stage0_sha256: str,
     cfn_sha256: str,
     arm_sha256: str,
+    *,
+    stage_release: bool = False,
 ) -> str:
   """Return canonical JSON for manifest.json with updated tag and digests."""
   doc = json.loads(json.dumps(manifest))
@@ -595,21 +600,14 @@ def update_manifest_doc(
   doc["artifacts"]["cloudformation_sha256"] = cfn_sha256
   doc["artifacts"]["azuredeploy_sha256"] = arm_sha256
 
-  aws_tpl_url = (
-      "https://impromptu-cloud-templates.s3.amazonaws.com/"
-      f"{release_tag}/cloudformation.yaml"
+  base_url = doc["release_base_url"].rstrip("/")
+  dl_prefix = (
+      f"{base_url}/download/{release_tag}"
+      if stage_release
+      else f"{base_url}/latest/download"
   )
-  encoded = urllib.parse.quote(aws_tpl_url, safe="")
-  doc["providers"]["aws"]["template_url"] = aws_tpl_url
-  doc["providers"]["aws"]["default_launch_url"] = (
-      "https://console.aws.amazon.com/cloudformation/home#/stacks/quickcreate"
-      f"?templateURL={encoded}&stackName=impromptu"
-      "&param_PostgresMode=local&param_InstanceType=t3.micro"
-  )
-  doc["providers"]["azure"]["template_url"] = (
-      "https://impromptu-cloud-templates.s3.amazonaws.com/"
-      f"{release_tag}/azuredeploy.json"
-  )
+  doc["providers"]["aws"]["template_url"] = f"{dl_prefix}/cloudformation.yaml"
+  doc["providers"]["azure"]["template_url"] = f"{dl_prefix}/azuredeploy.json"
   return json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
 
 
@@ -684,7 +682,10 @@ def render_full_cloud_init(
 
 
 def compute_outputs(
-    cloud_dir: pathlib.Path, tag_override: str | None = None
+    cloud_dir: pathlib.Path,
+    tag_override: str | None = None,
+    *,
+    stage_release: bool = False,
 ) -> tuple[dict[str, str], bytes, int]:
   """Compute expected rendered file contents, bundle bytes, and max UserData."""
   manifest_path = cloud_dir / "manifest.json"
@@ -712,6 +713,12 @@ def compute_outputs(
       (cloud_dir / "aws" / "cloudformation.yaml").read_text(encoding="utf-8"),
       cfn_sub,
   )
+  cfn_bytes = len(cfn_text.encode("utf-8"))
+  if cfn_bytes > MAX_AWS_TEMPLATE_BYTES:
+    raise TemplateError(
+        f"rendered cloudformation.yaml ({cfn_bytes} bytes) exceeds "
+        f"{MAX_AWS_TEMPLATE_BYTES} byte direct --template-file cap"
+    )
   bicep_text = update_bicep_text(
       (cloud_dir / "azure" / "main.bicep").read_text(encoding="utf-8"),
       tag,
@@ -734,6 +741,7 @@ def compute_outputs(
       stage0_sha,
       sha256_hex(cfn_text.encode("utf-8")),
       sha256_hex(arm_text.encode("utf-8")),
+      stage_release=stage_release,
   )
   outputs = {
       "cloud-init-stage0.yaml.tmpl": stage0_tmpl,
@@ -798,7 +806,11 @@ def main(argv: list[str] | None = None) -> int:
       )
       return 0
 
-    outputs, bundle_bytes, max_ud = compute_outputs(cloud_dir, args.tag)
+    outputs, bundle_bytes, max_ud = compute_outputs(
+        cloud_dir,
+        args.tag,
+        stage_release=args.stage_release,
+    )
 
     if args.stage_release:
       if not args.out_dir or not args.tag:

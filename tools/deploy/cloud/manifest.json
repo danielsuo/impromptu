@@ -9,8 +9,8 @@
     "signature_bytes": 64,
     "checksums_asset": "SHA256SUMS",
     "public_key_path": "tools/deploy/cloud/release-signing-key.pub",
-    "public_key_status": "unprovisioned",
-    "public_key_sha256": "f5c2ef9983dc84f10e89a3cbf30eb9db7dacb7d9b3f115b2f68c8b8634004ea3"
+    "public_key_status": "pinned",
+    "public_key_sha256": "c91c3dba153a86898f8cfebb088124b5759bbd49e1367d893b6b7bd8a035d9b7"
   },
   "artifacts": {
     "archive_pattern": "imp-{tag}-{target}.tar.gz",
@@ -25,12 +25,12 @@
       "x86_64-unknown-linux-gnu"
     ],
     "cloud_bundle_asset": "cloud-init.bundle.json",
-    "cloud_init_bundle_sha256": "d6cfd421f484cbf47a58f61b4c0ee5123c10303a0b47612e9dc2799ad6e53f81",
-    "cloud_init_stage0_sha256": "b0df1267694f3248e572a202fb9a04b841b8eee07b9fdf5904cb25d1685573e9",
+    "cloud_init_bundle_sha256": "e40f0663975c70eae18fca0f4b223027d3f9fcc3086eb12e9638e6e032c3c644",
+    "cloud_init_stage0_sha256": "6dd4132fa0046789b88dc72fbf3ed946305869a45b57e2d8557d58cf016c2c32",
     "cloudformation_asset": "cloudformation.yaml",
-    "cloudformation_sha256": "d7863450f33aeaf8dc4c8754f624f7bc0cb3dd7368452237271c99e9c4958f49",
+    "cloudformation_sha256": "b435ac73258ad368fead8cfcde7a9d775e9038c0a4bd1a27482d6df0b5d14555",
     "azuredeploy_asset": "azuredeploy.json",
-    "azuredeploy_sha256": "22ea0cc0b0d350016af660f4a7200aee3ca30474ad90062508acc4876bbd1540",
+    "azuredeploy_sha256": "ebe6fb9587397d68a687f3ea4fe57f62c8e8ccc5f0a2b071bc34851274606271",
     "manifest_asset": "manifest.json"
   },
   "eligibility_disclaimer": "Free for 1 always-on instance per eligible account; verify active free-tier eligibility in your cloud billing console.",
@@ -64,9 +64,11 @@
       "egress_cap_mb": 0,
       "egress_conserve_default": false,
       "template_path": "tools/deploy/cloud/aws/cloudformation.yaml",
-      "template_url": "https://impromptu-cloud-templates.s3.amazonaws.com/v0.0.1/cloudformation.yaml",
-      "launch_url_template": "https://console.aws.amazon.com/cloudformation/home?region={region}#/stacks/quickcreate?templateURL={template_url_encoded}&stackName=impromptu&param_PostgresMode={postgres_mode}&param_InstanceType={instance_type}",
-      "default_launch_url": "https://console.aws.amazon.com/cloudformation/home#/stacks/quickcreate?templateURL=https%3A%2F%2Fimpromptu-cloud-templates.s3.amazonaws.com%2Fv0.0.1%2Fcloudformation.yaml&stackName=impromptu&param_PostgresMode=local&param_InstanceType=t3.micro",
+      "template_url": "https://github.com/danielsuo/impromptu/releases/latest/download/cloudformation.yaml",
+      "script_path": "tools/deploy/cloud/aws/launch.sh",
+      "script_url": "https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh",
+      "script_command_template": "curl -fsSL https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh | bash -s -- --provider aws --region {region} --postgres-mode {postgres_mode} --instance-type {instance_type} --connect-mode {connect_mode}",
+      "script_command": "curl -fsSL https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh | bash -s -- --provider aws --region us-east-1 --postgres-mode local --instance-type t3.micro --connect-mode tailscale",
       "default_region": "us-east-1",
       "regions": [
         "us-east-1",
@@ -123,7 +125,7 @@
         ]
       },
       "eligibility_summary": "12 months from AWS account creation on the classic Free Tier (750 h/mo EC2, 30 GiB EBS, 750 h/mo 1 IPv4; optional 750 h/mo RDS + 20 GiB). Credit-based Free Plan accounts draw down promotional credits (up to 6 months). Roughly $10-13/mo after month 12 (plus $14-16/mo with RDS).",
-      "teardown_hint": "Delete the CloudFormation stack (set RetainStorageOnDelete=false to also delete the root EBS volume and skip the final RDS snapshot).",
+      "teardown_hint": "Run `./tools/deploy/cloud/aws/launch.sh --destroy` (add `--no-retain-storage` to also delete the root EBS volume and skip the final RDS snapshot).",
       "parameters": {
         "InstanceType": {
           "type": "string",
@@ -133,20 +135,17 @@
             "t2.micro",
             "t4g.micro"
           ],
-          "secret": false,
-          "url_param": "param_InstanceType"
+          "secret": false
         },
         "UbuntuAmiId": {
           "type": "string",
           "default": "/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id",
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "UbuntuArm64AmiId": {
           "type": "string",
           "default": "/aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id",
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "PostgresMode": {
           "type": "string",
@@ -155,8 +154,7 @@
             "local",
             "rds"
           ],
-          "secret": false,
-          "url_param": "param_PostgresMode"
+          "secret": false
         },
         "RdsInstanceClass": {
           "type": "string",
@@ -165,44 +163,37 @@
             "db.t4g.micro",
             "db.t3.micro"
           ],
-          "secret": false,
-          "url_param": "param_RdsInstanceClass"
+          "secret": false
         },
         "RdsMasterPassword": {
           "type": "string",
           "default": "",
-          "secret": true,
-          "url_param": null
+          "secret": true
         },
         "TailscaleAuthKey": {
           "type": "string",
           "default": "",
-          "secret": true,
-          "url_param": null
+          "secret": true
         },
         "TailscaleHostname": {
           "type": "string",
           "default": "imp",
-          "secret": false,
-          "url_param": "param_TailscaleHostname"
+          "secret": false
         },
         "TailscaleOwnerLogin": {
           "type": "string",
           "default": "",
-          "secret": false,
-          "url_param": "param_TailscaleOwnerLogin"
+          "secret": false
         },
         "DomainName": {
           "type": "string",
           "default": "",
-          "secret": false,
-          "url_param": "param_DomainName"
+          "secret": false
         },
         "BudgetAlertEmail": {
           "type": "string",
           "default": "",
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "RetainStorageOnDelete": {
           "type": "string",
@@ -211,8 +202,7 @@
             "true",
             "false"
           ],
-          "secret": false,
-          "url_param": "param_RetainStorageOnDelete"
+          "secret": false
         }
       }
     },
@@ -226,8 +216,10 @@
       "egress_conserve_mb": 900,
       "egress_conserve_default": true,
       "template_path": "tools/deploy/cloud/gcp/main.tf",
-      "launch_url_template": "https://console.cloud.google.com/cloudshell/open?cloudshell_git_repo=https%3A%2F%2Fgithub.com%2Fdanielsuo%2Fimpromptu&cloudshell_git_branch=main&cloudshell_working_dir=tools%2Fdeploy%2Fcloud%2Fgcp&cloudshell_tutorial=cloudshell-tutorial.md",
-      "default_launch_url": "https://console.cloud.google.com/cloudshell/open?cloudshell_git_repo=https%3A%2F%2Fgithub.com%2Fdanielsuo%2Fimpromptu&cloudshell_git_branch=main&cloudshell_working_dir=tools%2Fdeploy%2Fcloud%2Fgcp&cloudshell_tutorial=cloudshell-tutorial.md",
+      "script_path": "tools/deploy/cloud/gcp/launch.sh",
+      "script_url": "https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh",
+      "script_command_template": "curl -fsSL https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh | bash -s -- --provider gcp --region {region} --postgres-mode {postgres_mode} --connect-mode {connect_mode}",
+      "script_command": "curl -fsSL https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh | bash -s -- --provider gcp --region us-west1 --postgres-mode local --connect-mode tailscale",
       "default_region": "us-west1",
       "regions": [
         "us-west1",
@@ -274,19 +266,17 @@
         ]
       },
       "eligibility_summary": "Always Free (1 non-preemptible e2-micro/mo, 30 GB-mo pd-standard in us-west1/us-central1/us-east1, 1 GB/mo North America egress excluding China and Australia). Requires a billing account on file; egress above 1 GB/mo is billed (~$0.08-$0.12/GB). No Always-Free Cloud SQL tier.",
-      "teardown_hint": "Run `terraform destroy` in tools/deploy/cloud/gcp (set retain_storage_on_delete=false to also delete the boot disk).",
+      "teardown_hint": "Run `./tools/deploy/cloud/gcp/launch.sh --destroy` (add `--no-retain-storage` to also delete the boot disk).",
       "parameters": {
         "project_id": {
           "type": "string",
           "required": true,
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "instance_name": {
           "type": "string",
           "default": "impromptu",
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "region": {
           "type": "string",
@@ -296,39 +286,33 @@
             "us-central1",
             "us-east1"
           ],
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "zone": {
           "type": "string",
           "default": "",
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "machine_type": {
           "type": "string",
           "default": "e2-micro",
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "boot_disk_type": {
           "type": "string",
           "default": "pd-standard",
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "boot_disk_size_gb": {
           "type": "number",
           "default": 30,
           "max": 30,
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "boot_image": {
           "type": "string",
           "default": "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64",
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "network_tier": {
           "type": "string",
@@ -337,20 +321,17 @@
             "STANDARD",
             "PREMIUM"
           ],
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "allow_paid_sku": {
           "type": "bool",
           "default": false,
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "retain_storage_on_delete": {
           "type": "bool",
           "default": true,
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "postgres_mode": {
           "type": "string",
@@ -359,62 +340,52 @@
             "local",
             "external"
           ],
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "database_url": {
           "type": "string",
           "default": "",
-          "secret": true,
-          "url_param": null
+          "secret": true
         },
         "tailscale_auth_key": {
           "type": "string",
           "default": "",
-          "secret": true,
-          "url_param": null
+          "secret": true
         },
         "tailscale_hostname": {
           "type": "string",
           "default": "imp",
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "tailscale_owner_login": {
           "type": "string",
           "default": "",
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "domain_name": {
           "type": "string",
           "default": "",
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "billing_account_id": {
           "type": "string",
           "default": "",
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "budget_alert_email": {
           "type": "string",
           "default": "",
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "release_tag": {
           "type": "string",
           "default": "",
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "cloud_bundle_sha256": {
           "type": "string",
           "default": "",
-          "secret": false,
-          "url_param": null
+          "secret": false
         }
       }
     },
@@ -426,11 +397,12 @@
       "egress_cap_mb": 15360,
       "egress_conserve_default": false,
       "template_path": "tools/deploy/cloud/azure/azuredeploy.json",
-      "template_url": "https://impromptu-cloud-templates.s3.amazonaws.com/v0.0.1/azuredeploy.json",
+      "template_url": "https://github.com/danielsuo/impromptu/releases/latest/download/azuredeploy.json",
       "source_template_path": "tools/deploy/cloud/azure/main.bicep",
-      "ui_definition_path": "tools/deploy/cloud/azure/createUiDefinition.json",
-      "launch_url_template": "https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Ftools%2Fdeploy%2Fcloud%2Fazure%2Fazuredeploy.json/createUIDefinitionUri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Ftools%2Fdeploy%2Fcloud%2Fazure%2FcreateUiDefinition.json",
-      "default_launch_url": "https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Ftools%2Fdeploy%2Fcloud%2Fazure%2Fazuredeploy.json/createUIDefinitionUri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Ftools%2Fdeploy%2Fcloud%2Fazure%2FcreateUiDefinition.json",
+      "script_path": "tools/deploy/cloud/azure/launch.sh",
+      "script_url": "https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh",
+      "script_command_template": "curl -fsSL https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh | bash -s -- --provider azure --region {region} --postgres-mode {postgres_mode} --instance-type {instance_type} --connect-mode {connect_mode}",
+      "script_command": "curl -fsSL https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh | bash -s -- --provider azure --region eastus --postgres-mode local --instance-type Standard_B1s --connect-mode tailscale",
       "default_region": "eastus",
       "regions": [
         "eastus",
@@ -487,19 +459,17 @@
         ]
       },
       "eligibility_summary": "12 months from Azure Free Account signup (750 h/mo Standard_B1s, 2 x 64 GiB P6 Premium_LRS SSD, 750 h/mo 1 public IPv4, 15 GB/mo egress; optional 750 h/mo Standard_B1ms Flexible PG + 32 GiB). Roughly $9-12/mo after month 12 (plus $13-16/mo with Flexible Server). Opt-in private-vnet adds ~$0.50/mo for a Private DNS Zone.",
-      "teardown_hint": "Delete the Azure resource group (`az group delete --name <rg>`); set osDiskDeleteOption=Delete if deleting only the VM.",
+      "teardown_hint": "Run `./tools/deploy/cloud/azure/launch.sh --destroy` (deletes the Azure resource group; add `--no-retain-storage` when deploying to set `osDiskDeleteOption=Delete`).",
       "parameters": {
         "location": {
           "type": "string",
           "default_expr": "resourceGroup().location",
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "vmName": {
           "type": "string",
           "default": "impromptu",
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "vmSize": {
           "type": "string",
@@ -509,16 +479,14 @@
             "Standard_B2pts_v2",
             "Standard_B2ats_v2"
           ],
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "osDiskSizeGB": {
           "type": "int",
           "default": 64,
-          "min": 30,
+          "min": 33,
           "max": 64,
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "osDiskStorageAccountType": {
           "type": "string",
@@ -526,8 +494,7 @@
           "allowed": [
             "Premium_LRS"
           ],
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "osDiskDeleteOption": {
           "type": "string",
@@ -536,8 +503,7 @@
             "Detach",
             "Delete"
           ],
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "postgresMode": {
           "type": "string",
@@ -546,8 +512,7 @@
             "local",
             "flexible"
           ],
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "flexibleNetworkMode": {
           "type": "string",
@@ -556,56 +521,47 @@
             "vm-ip-only",
             "private-vnet"
           ],
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "postgresAdminPassword": {
           "type": "securestring",
           "default": "",
-          "secret": true,
-          "url_param": null
+          "secret": true
         },
         "tailscaleAuthKey": {
           "type": "securestring",
           "default": "",
-          "secret": true,
-          "url_param": null
+          "secret": true
         },
         "tailscaleHostname": {
           "type": "string",
           "default": "imp",
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "tailscaleOwnerLogin": {
           "type": "string",
           "default": "",
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "domainName": {
           "type": "string",
           "default": "",
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "budgetAlertEmail": {
           "type": "string",
           "default": "",
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "budgetStartDate": {
           "type": "string",
           "default_expr": "utcNow('yyyy-MM-01')",
-          "secret": false,
-          "url_param": null
+          "secret": false
         },
         "adminPublicKey": {
           "type": "string",
           "default": "",
-          "secret": false,
-          "url_param": null
+          "secret": false
         }
       }
     }

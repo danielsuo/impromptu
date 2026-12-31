@@ -78,7 +78,6 @@ export interface CloudParameterSpec {
   readonly min?: number;
   readonly max?: number;
   readonly secret: boolean;
-  readonly url_param: string | null;
 }
 
 export interface CloudProviderSpec {
@@ -93,13 +92,10 @@ export interface CloudProviderSpec {
   readonly template_path: string;
   readonly template_url?: string;
   readonly source_template_path?: string;
-  readonly ui_definition_path?: string;
-  readonly launch_url_template?: string;
-  readonly default_launch_url?: string;
-  readonly script_path?: string;
-  readonly script_url?: string;
-  readonly script_command_template?: string;
-  readonly script_command?: string;
+  readonly script_path: string;
+  readonly script_url: string;
+  readonly script_command_template: string;
+  readonly script_command: string;
   readonly default_region: string;
   readonly regions: readonly string[];
   readonly compute: CloudComputeSpec;
@@ -123,8 +119,6 @@ export interface CloudLaunchSelection {
   readonly postgresMode?: string;
   readonly instanceType?: string;
   readonly connectMode?: CloudConnectModeId;
-  /** Optional non-secret template parameters; any secret or unmapped key is strictly dropped. */
-  readonly extraParams?: Readonly<Record<string, string>>;
 }
 
 export interface CloudTargetProbeReport {
@@ -230,9 +224,8 @@ export interface MountedCloudLauncher {
   setStep(step: CloudLauncherStep): void;
   getStep(): CloudLauncherStep;
   isOpen(): boolean;
-  getLaunchUrl(providerId: CloudProviderId): string;
   getDeployCommand(providerId: CloudProviderId): string;
-  getSelection(providerId: CloudProviderId): Required<Omit<CloudLaunchSelection, 'extraParams'>>;
+  getSelection(providerId: CloudProviderId): Required<CloudLaunchSelection>;
   getConnectedTarget(): PinnedCloudTarget | null;
   isTransferSecretsSelected(): boolean;
   dispose(): void;
@@ -259,7 +252,7 @@ export interface CloudProviderCardsOptions {
   readonly onSelectProvider?: (providerId: CloudProviderId | null) => void;
   readonly onSelectionChange?: (
     providerId: CloudProviderId,
-    next: Required<Omit<CloudLaunchSelection, 'extraParams'>>,
+    next: Required<CloudLaunchSelection>,
   ) => void;
   readonly onLaunch?: (providerId: CloudProviderId, command: string) => void;
   readonly onDeployWithLead?: (providerId: CloudProviderId, prompt: string, command: string) => void | Promise<void>;
@@ -285,48 +278,27 @@ export const CLOUD_LAUNCHER_STEPS: readonly { readonly step: CloudLauncherStep; 
   { step: 4, label: 'Open' },
 ];
 
-const ALLOWED_LAUNCH_HOSTS: Readonly<Record<CloudProviderId, string>> = {
-  aws: 'console.aws.amazon.com',
-  gcp: 'console.cloud.google.com',
-  azure: 'portal.azure.com',
-};
-
-const ALLOWED_PLACEHOLDERS: ReadonlySet<string> = new Set([
-  'region',
-  'template_url_encoded',
-  'postgres_mode',
-  'instance_type',
-]);
-
-const CLOUD_LAUNCH_SCRIPT_URL = 'https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh';
 const ALLOWED_SCRIPT_PLACEHOLDERS: ReadonlySet<string> = new Set([
   'region',
   'postgres_mode',
   'instance_type',
   'connect_mode',
 ]);
-const ALLOWED_SCRIPT_PREFIX_RE = /^(?:curl -fsSL https:\/\/(?:raw\.githubusercontent\.com|github\.com)\/danielsuo\/impromptu\/[A-Za-z0-9._/-]+\/launch\.sh \| bash -s --|\.\/tools\/deploy\/cloud\/(?:(?:aws|gcp|azure)\/)?launch\.sh)(?: |$)/;
+const ALLOWED_SCRIPT_PREFIX_RE = /^(?:curl -fsSL https:\/\/(?:raw\.githubusercontent\.com\/danielsuo\/impromptu\/(?:main|v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?)\/tools\/deploy\/cloud\/(?:(?:aws|gcp|azure)\/)?|github\.com\/danielsuo\/impromptu\/releases\/(?:latest\/download|download\/v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?)\/)launch\.sh \| bash -s --|\.\/tools\/deploy\/cloud\/(?:(?:aws|gcp|azure)\/)?launch\.sh)(?: |$)/;
 const SAFE_SCRIPT_ARG_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const SAFE_SCRIPT_TAIL_RE = /^[A-Za-z0-9._/= -]*$/;
-const FORBIDDEN_CONSOLE_URL_RE = /(?:cloudshell|s3\.amazonaws\.com|portal\.azure\.com|console\.aws\.amazon\.com)/i;
-const DEFAULT_SCRIPT_COMMAND_TEMPLATES: Readonly<Record<CloudProviderId, string>> = {
-  aws: `curl -fsSL ${CLOUD_LAUNCH_SCRIPT_URL} | bash -s -- --provider aws --region {region} --postgres-mode {postgres_mode} --instance-type {instance_type} --connect-mode {connect_mode}`,
-  gcp: `curl -fsSL ${CLOUD_LAUNCH_SCRIPT_URL} | bash -s -- --provider gcp --region {region} --postgres-mode {postgres_mode} --connect-mode {connect_mode}`,
-  azure: `curl -fsSL ${CLOUD_LAUNCH_SCRIPT_URL} | bash -s -- --provider azure --region {region} --postgres-mode {postgres_mode} --instance-type {instance_type} --connect-mode {connect_mode}`,
-};
+const FORBIDDEN_CONSOLE_URL_RE = /(?:cloudshell|s3\.amazonaws\.com|portal\.azure\.com|console\.aws\.amazon\.com|console\.cloud\.google\.com)/i;
 
 const SECRET_KEY_RE = /(?:auth[_-]?key|api[_-]?key|secret|password|passwd|pwd|token|pair(?:ing)?|database[_-]?url|db[_-]?url|dsn|private[_-]?key|credential|bearer|access[_-]?key|session[_-]?key|master[_-]?password|admin[_-]?password)/i;
 const SECRET_VALUE_RE = /(?:tskey-|postgres(?:ql)?:\/\/|mysql:\/\/|redis:\/\/|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|AIza[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{12,}|\bbearer\s+)/i;
-const SAFE_PARAM_VALUE_RE = /^[A-Za-z0-9._:@-]{1,128}$/;
 const CTRL_OR_WS_RE = /[\x00-\x20\x7f]/;
 const PLACEHOLDER_RE = /\{([^{}]+)\}/g;
 
 const pSpec = (
   type: string,
   secret: boolean,
-  urlParam: string | null = null,
-  extra?: Partial<Omit<CloudParameterSpec, 'type' | 'secret' | 'url_param'>>,
-): CloudParameterSpec => ({ type, secret, url_param: urlParam, ...extra });
+  extra?: Partial<Omit<CloudParameterSpec, 'type' | 'secret'>>,
+): CloudParameterSpec => ({ type, secret, ...extra });
 
 /**
  * Static offline catalog mirroring `tools/deploy/cloud/manifest.json` (used in zero-backend `demoMode`
@@ -363,9 +335,11 @@ export const DEFAULT_CLOUD_MANIFEST: CloudManifest = {
       egress_cap_mb: 0,
       egress_conserve_default: false,
       template_path: 'tools/deploy/cloud/aws/cloudformation.yaml',
-      template_url: 'https://impromptu-cloud-templates.s3.amazonaws.com/v0.0.1/cloudformation.yaml',
-      launch_url_template: 'https://console.aws.amazon.com/cloudformation/home?region={region}#/stacks/quickcreate?templateURL={template_url_encoded}&stackName=impromptu&param_PostgresMode={postgres_mode}&param_InstanceType={instance_type}',
-      default_launch_url: 'https://console.aws.amazon.com/cloudformation/home#/stacks/quickcreate?templateURL=https%3A%2F%2Fimpromptu-cloud-templates.s3.amazonaws.com%2Fv0.0.1%2Fcloudformation.yaml&stackName=impromptu&param_PostgresMode=local&param_InstanceType=t3.micro',
+      template_url: 'https://github.com/danielsuo/impromptu/releases/latest/download/cloudformation.yaml',
+      script_path: 'tools/deploy/cloud/aws/launch.sh',
+      script_url: 'https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh',
+      script_command_template: 'curl -fsSL https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh | bash -s -- --provider aws --region {region} --postgres-mode {postgres_mode} --instance-type {instance_type} --connect-mode {connect_mode}',
+      script_command: 'curl -fsSL https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh | bash -s -- --provider aws --region us-east-1 --postgres-mode local --instance-type t3.micro --connect-mode tailscale',
       default_region: 'us-east-1',
       regions: ['us-east-1', 'us-east-2', 'us-west-1', 'us-west-2', 'eu-west-1', 'eu-central-1', 'ap-northeast-1', 'ap-southeast-1'],
       compute: {
@@ -388,20 +362,20 @@ export const DEFAULT_CLOUD_MANIFEST: CloudManifest = {
         ],
       },
       eligibility_summary: '12 months from AWS account creation on the classic Free Tier (750 h/mo EC2, 30 GiB EBS, 750 h/mo 1 IPv4; optional 750 h/mo RDS + 20 GiB). Credit-based Free Plan accounts draw down promotional credits (up to 6 months). Roughly $10-13/mo after month 12 (plus $14-16/mo with RDS).',
-      teardown_hint: 'Delete the CloudFormation stack (set RetainStorageOnDelete=false to also delete the root EBS volume and skip the final RDS snapshot).',
+      teardown_hint: 'Run `./tools/deploy/cloud/aws/launch.sh --destroy` (add `--no-retain-storage` to also delete the root EBS volume and skip the final RDS snapshot).',
       parameters: {
-        InstanceType: pSpec('string', false, 'param_InstanceType', { default: 't3.micro', allowed: ['t3.micro', 't2.micro', 't4g.micro'] }),
-        UbuntuAmiId: pSpec('string', false, null, { default: '/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id' }),
-        UbuntuArm64AmiId: pSpec('string', false, null, { default: '/aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id' }),
-        PostgresMode: pSpec('string', false, 'param_PostgresMode', { default: 'local', allowed: ['local', 'rds'] }),
-        RdsInstanceClass: pSpec('string', false, 'param_RdsInstanceClass', { default: 'db.t4g.micro', allowed: ['db.t4g.micro', 'db.t3.micro'] }),
-        RdsMasterPassword: pSpec('string', true, null, { default: '' }),
-        TailscaleAuthKey: pSpec('string', true, null, { default: '' }),
-        TailscaleHostname: pSpec('string', false, 'param_TailscaleHostname', { default: 'imp' }),
-        TailscaleOwnerLogin: pSpec('string', false, 'param_TailscaleOwnerLogin', { default: '' }),
-        DomainName: pSpec('string', false, 'param_DomainName', { default: '' }),
-        BudgetAlertEmail: pSpec('string', false, null, { default: '' }),
-        RetainStorageOnDelete: pSpec('string', false, 'param_RetainStorageOnDelete', { default: 'true', allowed: ['true', 'false'] }),
+        InstanceType: pSpec('string', false, { default: 't3.micro', allowed: ['t3.micro', 't2.micro', 't4g.micro'] }),
+        UbuntuAmiId: pSpec('string', false, { default: '/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id' }),
+        UbuntuArm64AmiId: pSpec('string', false, { default: '/aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id' }),
+        PostgresMode: pSpec('string', false, { default: 'local', allowed: ['local', 'rds'] }),
+        RdsInstanceClass: pSpec('string', false, { default: 'db.t4g.micro', allowed: ['db.t4g.micro', 'db.t3.micro'] }),
+        RdsMasterPassword: pSpec('string', true, { default: '' }),
+        TailscaleAuthKey: pSpec('string', true, { default: '' }),
+        TailscaleHostname: pSpec('string', false, { default: 'imp' }),
+        TailscaleOwnerLogin: pSpec('string', false, { default: '' }),
+        DomainName: pSpec('string', false, { default: '' }),
+        BudgetAlertEmail: pSpec('string', false, { default: '' }),
+        RetainStorageOnDelete: pSpec('string', false, { default: 'true', allowed: ['true', 'false'] }),
       },
     },
     gcp: {
@@ -414,8 +388,10 @@ export const DEFAULT_CLOUD_MANIFEST: CloudManifest = {
       egress_conserve_mb: 900,
       egress_conserve_default: true,
       template_path: 'tools/deploy/cloud/gcp/main.tf',
-      launch_url_template: 'https://console.cloud.google.com/cloudshell/open?cloudshell_git_repo=https%3A%2F%2Fgithub.com%2Fdanielsuo%2Fimpromptu&cloudshell_git_branch=main&cloudshell_working_dir=tools%2Fdeploy%2Fcloud%2Fgcp&cloudshell_tutorial=cloudshell-tutorial.md',
-      default_launch_url: 'https://console.cloud.google.com/cloudshell/open?cloudshell_git_repo=https%3A%2F%2Fgithub.com%2Fdanielsuo%2Fimpromptu&cloudshell_git_branch=main&cloudshell_working_dir=tools%2Fdeploy%2Fcloud%2Fgcp&cloudshell_tutorial=cloudshell-tutorial.md',
+      script_path: 'tools/deploy/cloud/gcp/launch.sh',
+      script_url: 'https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh',
+      script_command_template: 'curl -fsSL https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh | bash -s -- --provider gcp --region {region} --postgres-mode {postgres_mode} --connect-mode {connect_mode}',
+      script_command: 'curl -fsSL https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh | bash -s -- --provider gcp --region us-west1 --postgres-mode local --connect-mode tailscale',
       default_region: 'us-west1',
       regions: ['us-west1', 'us-central1', 'us-east1'],
       compute: {
@@ -439,29 +415,29 @@ export const DEFAULT_CLOUD_MANIFEST: CloudManifest = {
         ],
       },
       eligibility_summary: 'Always Free (1 non-preemptible e2-micro/mo, 30 GB-mo pd-standard in us-west1/us-central1/us-east1, 1 GB/mo North America egress excluding China and Australia). Requires a billing account on file; egress above 1 GB/mo is billed (~$0.08-$0.12/GB). No Always-Free Cloud SQL tier.',
-      teardown_hint: 'Run `terraform destroy` in tools/deploy/cloud/gcp (set retain_storage_on_delete=false to also delete the boot disk).',
+      teardown_hint: 'Run `./tools/deploy/cloud/gcp/launch.sh --destroy` (add `--no-retain-storage` to also delete the boot disk).',
       parameters: {
-        project_id: pSpec('string', false, null, { required: true }),
-        instance_name: pSpec('string', false, null, { default: 'impromptu' }),
-        region: pSpec('string', false, null, { default: 'us-west1', allowed: ['us-west1', 'us-central1', 'us-east1'] }),
-        zone: pSpec('string', false, null, { default: '' }),
-        machine_type: pSpec('string', false, null, { default: 'e2-micro' }),
-        boot_disk_type: pSpec('string', false, null, { default: 'pd-standard' }),
-        boot_disk_size_gb: pSpec('number', false, null, { default: 30, max: 30 }),
-        boot_image: pSpec('string', false, null, { default: 'projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64' }),
-        network_tier: pSpec('string', false, null, { default: 'STANDARD', allowed: ['STANDARD', 'PREMIUM'] }),
-        allow_paid_sku: pSpec('bool', false, null, { default: false }),
-        retain_storage_on_delete: pSpec('bool', false, null, { default: true }),
-        postgres_mode: pSpec('string', false, null, { default: 'local', allowed: ['local', 'external'] }),
-        database_url: pSpec('string', true, null, { default: '' }),
-        tailscale_auth_key: pSpec('string', true, null, { default: '' }),
-        tailscale_hostname: pSpec('string', false, null, { default: 'imp' }),
-        tailscale_owner_login: pSpec('string', false, null, { default: '' }),
-        domain_name: pSpec('string', false, null, { default: '' }),
-        billing_account_id: pSpec('string', false, null, { default: '' }),
-        budget_alert_email: pSpec('string', false, null, { default: '' }),
-        release_tag: pSpec('string', false, null, { default: '' }),
-        cloud_bundle_sha256: pSpec('string', false, null, { default: '' }),
+        project_id: pSpec('string', false, { required: true }),
+        instance_name: pSpec('string', false, { default: 'impromptu' }),
+        region: pSpec('string', false, { default: 'us-west1', allowed: ['us-west1', 'us-central1', 'us-east1'] }),
+        zone: pSpec('string', false, { default: '' }),
+        machine_type: pSpec('string', false, { default: 'e2-micro' }),
+        boot_disk_type: pSpec('string', false, { default: 'pd-standard' }),
+        boot_disk_size_gb: pSpec('number', false, { default: 30, max: 30 }),
+        boot_image: pSpec('string', false, { default: 'projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64' }),
+        network_tier: pSpec('string', false, { default: 'STANDARD', allowed: ['STANDARD', 'PREMIUM'] }),
+        allow_paid_sku: pSpec('bool', false, { default: false }),
+        retain_storage_on_delete: pSpec('bool', false, { default: true }),
+        postgres_mode: pSpec('string', false, { default: 'local', allowed: ['local', 'external'] }),
+        database_url: pSpec('string', true, { default: '' }),
+        tailscale_auth_key: pSpec('string', true, { default: '' }),
+        tailscale_hostname: pSpec('string', false, { default: 'imp' }),
+        tailscale_owner_login: pSpec('string', false, { default: '' }),
+        domain_name: pSpec('string', false, { default: '' }),
+        billing_account_id: pSpec('string', false, { default: '' }),
+        budget_alert_email: pSpec('string', false, { default: '' }),
+        release_tag: pSpec('string', false, { default: '' }),
+        cloud_bundle_sha256: pSpec('string', false, { default: '' }),
       },
     },
     azure: {
@@ -472,11 +448,12 @@ export const DEFAULT_CLOUD_MANIFEST: CloudManifest = {
       egress_cap_mb: 15360,
       egress_conserve_default: false,
       template_path: 'tools/deploy/cloud/azure/azuredeploy.json',
-      template_url: 'https://impromptu-cloud-templates.s3.amazonaws.com/v0.0.1/azuredeploy.json',
+      template_url: 'https://github.com/danielsuo/impromptu/releases/latest/download/azuredeploy.json',
       source_template_path: 'tools/deploy/cloud/azure/main.bicep',
-      ui_definition_path: 'tools/deploy/cloud/azure/createUiDefinition.json',
-      launch_url_template: 'https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Ftools%2Fdeploy%2Fcloud%2Fazure%2Fazuredeploy.json/createUIDefinitionUri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Ftools%2Fdeploy%2Fcloud%2Fazure%2FcreateUiDefinition.json',
-      default_launch_url: 'https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Ftools%2Fdeploy%2Fcloud%2Fazure%2Fazuredeploy.json/createUIDefinitionUri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Ftools%2Fdeploy%2Fcloud%2Fazure%2FcreateUiDefinition.json',
+      script_path: 'tools/deploy/cloud/azure/launch.sh',
+      script_url: 'https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh',
+      script_command_template: 'curl -fsSL https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh | bash -s -- --provider azure --region {region} --postgres-mode {postgres_mode} --instance-type {instance_type} --connect-mode {connect_mode}',
+      script_command: 'curl -fsSL https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh | bash -s -- --provider azure --region eastus --postgres-mode local --instance-type Standard_B1s --connect-mode tailscale',
       default_region: 'eastus',
       regions: ['eastus', 'eastus2', 'westus2', 'westus3', 'centralus', 'westeurope', 'northeurope', 'southeastasia'],
       compute: {
@@ -500,24 +477,24 @@ export const DEFAULT_CLOUD_MANIFEST: CloudManifest = {
         ],
       },
       eligibility_summary: '12 months from Azure Free Account signup (750 h/mo Standard_B1s, 2 x 64 GiB P6 Premium_LRS SSD, 750 h/mo 1 public IPv4, 15 GB/mo egress; optional 750 h/mo Standard_B1ms Flexible PG + 32 GiB). Roughly $9-12/mo after month 12 (plus $13-16/mo with Flexible Server). Opt-in private-vnet adds ~$0.50/mo for a Private DNS Zone.',
-      teardown_hint: 'Delete the Azure resource group (`az group delete --name <rg>`); set osDiskDeleteOption=Delete if deleting only the VM.',
+      teardown_hint: 'Run `./tools/deploy/cloud/azure/launch.sh --destroy` (deletes the Azure resource group; add `--no-retain-storage` when deploying to set `osDiskDeleteOption=Delete`).',
       parameters: {
-        location: pSpec('string', false, null, { default_expr: 'resourceGroup().location' }),
-        vmName: pSpec('string', false, null, { default: 'impromptu' }),
-        vmSize: pSpec('string', false, null, { default: 'Standard_B1s', allowed: ['Standard_B1s', 'Standard_B2pts_v2', 'Standard_B2ats_v2'] }),
-        osDiskSizeGB: pSpec('int', false, null, { default: 64, min: 30, max: 64 }),
-        osDiskStorageAccountType: pSpec('string', false, null, { default: 'Premium_LRS', allowed: ['Premium_LRS'] }),
-        osDiskDeleteOption: pSpec('string', false, null, { default: 'Detach', allowed: ['Detach', 'Delete'] }),
-        postgresMode: pSpec('string', false, null, { default: 'local', allowed: ['local', 'flexible'] }),
-        flexibleNetworkMode: pSpec('string', false, null, { default: 'vm-ip-only', allowed: ['vm-ip-only', 'private-vnet'] }),
-        postgresAdminPassword: pSpec('securestring', true, null, { default: '' }),
-        tailscaleAuthKey: pSpec('securestring', true, null, { default: '' }),
-        tailscaleHostname: pSpec('string', false, null, { default: 'imp' }),
-        tailscaleOwnerLogin: pSpec('string', false, null, { default: '' }),
-        domainName: pSpec('string', false, null, { default: '' }),
-        budgetAlertEmail: pSpec('string', false, null, { default: '' }),
-        budgetStartDate: pSpec('string', false, null, { default_expr: "utcNow('yyyy-MM-01')" }),
-        adminPublicKey: pSpec('string', false, null, { default: '' }),
+        location: pSpec('string', false, { default_expr: 'resourceGroup().location' }),
+        vmName: pSpec('string', false, { default: 'impromptu' }),
+        vmSize: pSpec('string', false, { default: 'Standard_B1s', allowed: ['Standard_B1s', 'Standard_B2pts_v2', 'Standard_B2ats_v2'] }),
+        osDiskSizeGB: pSpec('int', false, { default: 64, min: 33, max: 64 }),
+        osDiskStorageAccountType: pSpec('string', false, { default: 'Premium_LRS', allowed: ['Premium_LRS'] }),
+        osDiskDeleteOption: pSpec('string', false, { default: 'Detach', allowed: ['Detach', 'Delete'] }),
+        postgresMode: pSpec('string', false, { default: 'local', allowed: ['local', 'flexible'] }),
+        flexibleNetworkMode: pSpec('string', false, { default: 'vm-ip-only', allowed: ['vm-ip-only', 'private-vnet'] }),
+        postgresAdminPassword: pSpec('securestring', true, { default: '' }),
+        tailscaleAuthKey: pSpec('securestring', true, { default: '' }),
+        tailscaleHostname: pSpec('string', false, { default: 'imp' }),
+        tailscaleOwnerLogin: pSpec('string', false, { default: '' }),
+        domainName: pSpec('string', false, { default: '' }),
+        budgetAlertEmail: pSpec('string', false, { default: '' }),
+        budgetStartDate: pSpec('string', false, { default_expr: "utcNow('yyyy-MM-01')" }),
+        adminPublicKey: pSpec('string', false, { default: '' }),
       },
     },
   },
@@ -734,51 +711,6 @@ export function parseCloudTargetInput(
   };
 }
 
-const safeDecode = (v: string): string => {
-  try { return decodeURIComponent(v); } catch { return v; }
-};
-
-const checkParamsSecretFree = (params: URLSearchParams): void => {
-  for (const [k, v] of params) {
-    const dk = safeDecode(k), dv = safeDecode(v);
-    if (SECRET_KEY_RE.test(k) || SECRET_KEY_RE.test(dk)) {
-      throw Object.assign(new Error(`Forbidden secret parameter '${k}' in cloud launch URL.`), { code: 'E_LAUNCH_URL_SECRET' });
-    }
-    if (SECRET_VALUE_RE.test(v) || SECRET_VALUE_RE.test(dv)) {
-      throw Object.assign(new Error('Forbidden secret-like value in cloud launch URL.'), { code: 'E_LAUNCH_URL_SECRET' });
-    }
-  }
-};
-
-/** Fails closed if a cloud launch URL is non-HTTPS, off-host, has userinfo, or carries any secret. */
-export function assertSecretFreeLaunchUrl(rawUrl: string, providerId?: CloudProviderId): string {
-  if (!rawUrl.startsWith('https://') || CTRL_OR_WS_RE.test(rawUrl) || rawUrl.includes('{') || rawUrl.includes('}')) {
-    throw Object.assign(new Error('Cloud launch URL must be strict https:// with no unresolved placeholders.'), { code: 'E_LAUNCH_URL_INVALID' });
-  }
-  let u: URL;
-  try {
-    u = new URL(rawUrl);
-  } catch {
-    throw Object.assign(new Error('Cloud launch URL is malformed.'), { code: 'E_LAUNCH_URL_INVALID' });
-  }
-  if (u.protocol !== 'https:' || u.username || u.password) {
-    throw Object.assign(new Error('Cloud launch URL must not include embedded credentials.'), { code: 'E_LAUNCH_URL_INVALID' });
-  }
-  if (providerId && u.hostname !== ALLOWED_LAUNCH_HOSTS[providerId]) {
-    throw Object.assign(new Error(`Cloud launch URL host is not allowed for provider '${providerId}'.`), { code: 'E_LAUNCH_URL_INVALID' });
-  }
-  const decoded = safeDecode(rawUrl);
-  if (SECRET_VALUE_RE.test(rawUrl) || SECRET_VALUE_RE.test(decoded)) {
-    throw Object.assign(new Error('Cloud launch URL contains a forbidden secret pattern.'), { code: 'E_LAUNCH_URL_SECRET' });
-  }
-  checkParamsSecretFree(u.searchParams);
-  const hashQ = u.hash.indexOf('?');
-  if (hashQ >= 0) {
-    checkParamsSecretFree(new URLSearchParams(u.hash.slice(hashQ + 1)));
-  }
-  return rawUrl;
-}
-
 /** Validates a raw `tools/deploy/cloud/manifest.json` payload at the API boundary. */
 export function parseCloudManifest(raw: unknown): CloudManifest {
   if (!isObj(raw) || raw['schema_version'] !== 1 || !isObj(raw['providers'])) {
@@ -788,7 +720,7 @@ export function parseCloudManifest(raw: unknown): CloudManifest {
   const out = {} as Record<CloudProviderId, CloudProviderSpec>;
   for (const id of CLOUD_PROVIDER_ORDER) {
     const p = provs[id];
-    if (!isObj(p) || p['id'] !== id || !isStr(p['name']) || (!isStr(p['script_command_template']) && !isStr(p['launch_url_template'])) || !isStr(p['default_region'])) {
+    if (!isObj(p) || p['id'] !== id || !isStr(p['name']) || !isStr(p['script_command_template']) || !isStr(p['default_region'])) {
       throw Object.assign(new Error(`Cloud manifest missing valid provider '${id}'.`), { code: 'E_CLOUD_MANIFEST_INVALID' });
     }
     const regions = Array.isArray(p['regions']) ? p['regions'].filter((r): r is string => isStr(r) && r.length > 0) : [];
@@ -807,12 +739,10 @@ export function parseCloudManifest(raw: unknown): CloudManifest {
     const params: Record<string, CloudParameterSpec> = {};
     for (const [k, v] of Object.entries(paramsRaw)) {
       if (!isObj(v) || !isStr(v['type']) || typeof v['secret'] !== 'boolean') continue;
-      const urlParam = isStr(v['url_param']) && v['url_param'].length > 0 ? v['url_param'] : null;
       const allowed = Array.isArray(v['allowed']) ? v['allowed'].filter((a): a is string => isStr(a)) : undefined;
       params[k] = {
         type: v['type'],
         secret: v['secret'],
-        url_param: urlParam,
         ...(allowed ? { allowed } : {}),
         ...(isStr(v['default']) || isNum(v['default']) || typeof v['default'] === 'boolean' ? { default: v['default'] } : {}),
       };
@@ -833,15 +763,10 @@ export function parseCloudManifest(raw: unknown): CloudManifest {
       template_path: isStr(p['template_path']) ? p['template_path'] : '',
       ...(isStr(p['template_url']) ? { template_url: p['template_url'] } : {}),
       ...(isStr(p['source_template_path']) ? { source_template_path: p['source_template_path'] } : {}),
-      ...(isStr(p['ui_definition_path']) ? { ui_definition_path: p['ui_definition_path'] } : {}),
-      ...(isStr(p['launch_url_template']) ? {
-        launch_url_template: p['launch_url_template'],
-        default_launch_url: isStr(p['default_launch_url']) ? p['default_launch_url'] : p['launch_url_template'],
-      } : {}),
-      ...(isStr(p['script_path']) ? { script_path: p['script_path'] } : {}),
-      ...(isStr(p['script_url']) ? { script_url: p['script_url'] } : {}),
-      ...(isStr(p['script_command_template']) ? { script_command_template: p['script_command_template'] } : {}),
-      ...(isStr(p['script_command']) ? { script_command: p['script_command'] } : {}),
+      script_path: isStr(p['script_path']) ? p['script_path'] : DEFAULT_CLOUD_MANIFEST.providers[id].script_path,
+      script_url: isStr(p['script_url']) ? p['script_url'] : DEFAULT_CLOUD_MANIFEST.providers[id].script_url,
+      script_command_template: p['script_command_template'],
+      script_command: isStr(p['script_command']) ? p['script_command'] : p['script_command_template'],
       default_region: p['default_region'],
       regions,
       compute: {
@@ -871,10 +796,7 @@ export function parseCloudManifest(raw: unknown): CloudManifest {
     connect_modes: modes.length > 0 ? modes : DEFAULT_CLOUD_MANIFEST.connect_modes,
     providers: out,
   };
-  for (const id of CLOUD_PROVIDER_ORDER) {
-    buildCloudDeployCommand(manifest, id);
-    if (manifest.providers[id].launch_url_template) buildCloudLaunchUrl(manifest, id);
-  }
+  for (const id of CLOUD_PROVIDER_ORDER) buildCloudDeployCommand(manifest, id);
   return manifest;
 }
 
@@ -882,7 +804,7 @@ export function parseCloudManifest(raw: unknown): CloudManifest {
 export function normalizeLaunchSelection(
   provider: CloudProviderSpec,
   sel?: CloudLaunchSelection,
-): Required<Omit<CloudLaunchSelection, 'extraParams'>> {
+): Required<CloudLaunchSelection> {
   const defaultPg = (provider.postgres_modes.find((m) => m.default) ?? provider.postgres_modes[0])?.id ?? 'local';
   const region = sel?.region && provider.regions.includes(sel.region) ? sel.region : provider.default_region;
   const postgresMode = sel?.postgresMode && provider.postgres_modes.some((m) => m.id === sel.postgresMode)
@@ -893,81 +815,6 @@ export function normalizeLaunchSelection(
     : provider.compute.default_sku;
   const connectMode: CloudConnectModeId = sel?.connectMode === 'pairing' ? 'pairing' : 'tailscale';
   return { region, postgresMode, instanceType, connectMode };
-}
-
-const upsertQueryParam = (url: string, key: string, val: string): string => {
-  const hashIdx = url.indexOf('#');
-  const setIn = (qs: string): string => {
-    const parts = qs ? qs.split('&').filter((p) => p.length > 0 && p.split('=')[0] !== encodeURIComponent(key)) : [];
-    parts.push(`${encodeURIComponent(key)}=${encodeURIComponent(val)}`);
-    return parts.join('&');
-  };
-  if (hashIdx >= 0) {
-    const head = url.slice(0, hashIdx);
-    const hash = url.slice(hashIdx);
-    const hq = hash.indexOf('?');
-    if (hq >= 0) return `${head}${hash.slice(0, hq + 1)}${setIn(hash.slice(hq + 1))}`;
-  }
-  const qIdx = (hashIdx >= 0 ? url.slice(0, hashIdx) : url).indexOf('?');
-  const tail = hashIdx >= 0 ? url.slice(hashIdx) : '';
-  const base = hashIdx >= 0 ? url.slice(0, hashIdx) : url;
-  return qIdx >= 0 ? `${base.slice(0, qIdx + 1)}${setIn(base.slice(qIdx + 1))}${tail}` : `${base}?${setIn('')}${tail}`;
-};
-
-/**
- * Builds a strictly secret-free 1-click AWS/GCP/Azure deploy URL from `manifest`
- * (`specs/cloud.md` §6.1, `INV-CLOUD-13`). Secret or unmapped parameters are never interpolated.
- */
-export function buildCloudLaunchUrl(
-  manifest: CloudManifest,
-  providerId: CloudProviderId,
-  selection?: CloudLaunchSelection,
-): string {
-  const provider = manifest.providers[providerId];
-  if (!provider) {
-    throw Object.assign(new Error(`Unknown cloud provider '${providerId}'.`), { code: 'E_LAUNCH_URL_INVALID' });
-  }
-  if (!provider.launch_url_template) {
-    throw Object.assign(new Error(`Provider '${providerId}' uses script-only deployment (no launch_url_template).`), { code: 'E_LAUNCH_URL_INVALID' });
-  }
-  const norm = normalizeLaunchSelection(provider, selection);
-  let templateUrlEncoded = '';
-  if (provider.launch_url_template.includes('{template_url_encoded}')) {
-    const cleanTpl = sanitizeStrictHttpsUrl(provider.template_url);
-    if (!cleanTpl) {
-      throw Object.assign(new Error(`Provider '${providerId}' template_url must be strict https://.`), { code: 'E_LAUNCH_URL_INVALID' });
-    }
-    const tplParsed = new URL(cleanTpl);
-    checkParamsSecretFree(tplParsed.searchParams);
-    if (SECRET_VALUE_RE.test(cleanTpl)) {
-      throw Object.assign(new Error(`Provider '${providerId}' template_url contains a forbidden secret pattern.`), { code: 'E_LAUNCH_URL_SECRET' });
-    }
-    templateUrlEncoded = encodeURIComponent(cleanTpl);
-  }
-  const values: Readonly<Record<string, string>> = {
-    region: encodeURIComponent(norm.region),
-    template_url_encoded: templateUrlEncoded,
-    postgres_mode: encodeURIComponent(norm.postgresMode),
-    instance_type: encodeURIComponent(norm.instanceType),
-  };
-  let url = provider.launch_url_template.replace(PLACEHOLDER_RE, (_m, name: string) => {
-    if (!ALLOWED_PLACEHOLDERS.has(name)) {
-      throw Object.assign(new Error(`Disallowed placeholder '{${name}}' in cloud launch URL template.`), { code: 'E_LAUNCH_URL_INVALID' });
-    }
-    return values[name] ?? '';
-  });
-  if (selection?.extraParams) {
-    for (const [key, rawVal] of Object.entries(selection.extraParams)) {
-      if (SECRET_KEY_RE.test(key)) continue;
-      const spec = Object.prototype.hasOwnProperty.call(provider.parameters, key) ? provider.parameters[key] : undefined;
-      if (!spec || spec.secret !== false || !spec.url_param || SECRET_KEY_RE.test(spec.url_param)) continue;
-      const val = typeof rawVal === 'string' ? rawVal.trim() : '';
-      if (!val || !SAFE_PARAM_VALUE_RE.test(val) || SECRET_VALUE_RE.test(val)) continue;
-      if (spec.allowed && !spec.allowed.includes(val)) continue;
-      url = upsertQueryParam(url, spec.url_param, val);
-    }
-  }
-  return assertSecretFreeLaunchUrl(url, providerId);
 }
 
 /** Builds a validated, secret-free `launch.sh` deploy command (zero console/S3 URLs, zero secrets in argv). */
@@ -992,7 +839,7 @@ export function buildCloudDeployCommand(
       throw Object.assign(new Error(`Invalid cloud deploy script argument '${k}'.`), { code: 'E_LAUNCH_SCRIPT_INVALID' });
     }
   }
-  const tpl = (provider.script_command_template ?? DEFAULT_SCRIPT_COMMAND_TEMPLATES[providerId]).trim();
+  const tpl = provider.script_command_template.trim();
   const cmd = tpl.replace(PLACEHOLDER_RE, (_m, name: string) => {
     if (!ALLOWED_SCRIPT_PLACEHOLDERS.has(name)) {
       throw Object.assign(new Error(`Disallowed placeholder '{${name}}' in cloud deploy script template.`), { code: 'E_LAUNCH_SCRIPT_INVALID' });
@@ -1001,6 +848,11 @@ export function buildCloudDeployCommand(
   });
   if (SECRET_VALUE_RE.test(cmd)) {
     throw Object.assign(new Error('Cloud deploy script command contains a forbidden secret pattern.'), { code: 'E_LAUNCH_SCRIPT_SECRET' });
+  }
+  for (const tok of cmd.split(/\s+/)) {
+    if (tok.startsWith('--') && SECRET_KEY_RE.test(tok.split('=', 1)[0] ?? '')) {
+      throw Object.assign(new Error('Cloud deploy script command contains a forbidden secret flag.'), { code: 'E_LAUNCH_SCRIPT_SECRET' });
+    }
   }
   if (FORBIDDEN_CONSOLE_URL_RE.test(cmd) || cmd.includes('..')) {
     throw Object.assign(new Error('Cloud deploy script command contains a forbidden URL or path traversal.'), { code: 'E_LAUNCH_SCRIPT_INVALID' });
@@ -1319,7 +1171,7 @@ export function renderCloudProviderCards(doc: Document, opts: CloudProviderCards
   const { manifest, signal } = opts;
   const tsMode = manifest.connect_modes.find((m) => m.id === 'tailscale');
   const tsAuthKeyUrl = sanitizeStrictHttpsUrl(tsMode?.auth_key_url);
-  const localSels: Partial<Record<CloudProviderId, Required<Omit<CloudLaunchSelection, 'extraParams'>>>> = {};
+  const localSels: Partial<Record<CloudProviderId, Required<CloudLaunchSelection>>> = {};
   let active: CloudProviderId | null = opts.selectedProvider ?? null;
   const root = mkEl(doc, 'div', 'imp-wb-cloud-grid');
   root.dataset['part'] = 'cloud-provider-cards';
@@ -1433,7 +1285,13 @@ export function renderCloudProviderCards(doc: Document, opts: CloudProviderCards
         setStatus('Clipboard unavailable \u2014 select and copy the command above.', 'info');
         return;
       }
-      void Promise.resolve().then(() => write(currentCmd)).then(() => {
+      let pending: Promise<void>;
+      try {
+        pending = Promise.resolve(write(currentCmd));
+      } catch (err) {
+        pending = Promise.reject(err);
+      }
+      void pending.then(() => {
         if (signal?.aborted) return;
         clearCopyTimer();
         copyBtn.textContent = 'Copied!';
@@ -1587,7 +1445,7 @@ export function mountCloudLauncherDrawer(host: HTMLElement, opts: CloudLauncherO
   let catalogLoaded = Boolean(opts.manifest) || demoMode;
   let step: CloudLauncherStep = opts.initialStep ?? 1;
   let selectedProvider: CloudProviderId | null = null;
-  const selections: Record<CloudProviderId, Required<Omit<CloudLaunchSelection, 'extraParams'>>> = {
+  const selections: Record<CloudProviderId, Required<CloudLaunchSelection>> = {
     aws: normalizeLaunchSelection(manifest.providers.aws),
     gcp: normalizeLaunchSelection(manifest.providers.gcp),
     azure: normalizeLaunchSelection(manifest.providers.azure),
@@ -2145,7 +2003,6 @@ export function mountCloudLauncherDrawer(host: HTMLElement, opts: CloudLauncherO
     setStep,
     getStep: () => step,
     isOpen: () => Boolean(drawer.open),
-    getLaunchUrl: (id) => buildCloudLaunchUrl(manifest, id, selections[id]),
     getDeployCommand: (id) => buildCloudDeployCommand(manifest, id, selections[id]),
     getSelection: (id) => ({ ...selections[id] }),
     getConnectedTarget: () => connectedTarget,

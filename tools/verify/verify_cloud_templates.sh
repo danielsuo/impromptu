@@ -8,12 +8,12 @@
 #   2. Deterministic Python/JSON/YAML policy & schema audit:
 #      - `tools/deploy/cloud/manifest.json` SHA-256 parity (signing key, bundle,
 #        stage0, cloudformation.yaml, azuredeploy.json) & zero `.rs`/`Cargo.toml`
-#      - Zero secret parameters, placeholders, or values in launch URLs
-#      - AWS CloudFormation, GCP Terraform HCL, Azure Bicep/ARM +
-#        createUiDefinition.json schema/policy & 1:1 parameter bijection
+#      - Zero secret parameters, placeholders, or values in deploy script commands
+#      - AWS CloudFormation, GCP Terraform HCL, Azure Bicep/ARM
+#        schema/policy & 1:1 parameter bijection (zero Cloud Shell / S3 / Portal)
 #      - `postgresql-1gib.conf` invariants & `systemd/*.{service,timer}` lint
 #      - All 12 rendered `(provider, postgres_mode, connect_mode)` cloud-init
-#        configs + `bash -n` on `gcp/launch.sh` and extracted shell scripts
+#        configs + `bash -n` on all `launch.sh`/`lib.sh` and extracted shell scripts
 #      - `.github/workflows/{cloud-canary,provider-auth-canary,release}.yml`
 #        OIDC/teardown/sweeper/budget/SHA-pin/ustar hygiene
 #   3. `tools/deploy/cloud/cloud_templates_test.py` (skipped only with `--fast`).
@@ -202,7 +202,31 @@ for key, got, want in expected_hashes:
 if signing.get("algorithm") != "ed25519" or signing.get("signature_bytes") != 64:
   fail(manifest_rel, find_line(manifest_text, '"signing"'), "signing must be ed25519 with 64-byte signature")
 
-allowed_placeholders = {"region", "template_url_encoded", "postgres_mode", "instance_type"}
+for forbidden_tok in (
+    "s3.amazonaws.com",
+    "s3_mirror_status",
+    "s3_template_bucket",
+    "templateURL=",
+    "quickcreate",
+    "cloudshell",
+    "console.aws.amazon.com",
+    "console.cloud.google.com",
+    "portal.azure.com",
+    "createUiDefinition",
+):
+  if forbidden_tok in manifest_text:
+    fail(manifest_rel, find_line(manifest_text, forbidden_tok), f"manifest.json must not contain legacy console/S3 token {forbidden_tok!r} (script-only deploys)")
+
+for removed_rel in ("gcp/cloudshell-tutorial.md", "azure/createUiDefinition.json"):
+  if (cloud_dir / removed_rel).exists():
+    fail(f"tools/deploy/cloud/{removed_rel}", 1, "legacy console-redirect artifact must stay removed (script-only deploys)")
+
+for req_rel in ("lib.sh", "launch.sh", "aws/launch.sh", "gcp/launch.sh", "azure/launch.sh"):
+  if not (cloud_dir / req_rel).is_file():
+    fail(f"tools/deploy/cloud/{req_rel}", 1, "missing required cloud deploy script")
+
+expected_script_url = "https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh"
+allowed_placeholders = {"region", "postgres_mode", "instance_type", "connect_mode"}
 secret_key_re = re.compile(
     r"(?:auth[_-]?key|api[_-]?key|secret|password|passwd|pwd|token|pair(?:ing)?|"
     r"database[_-]?url|db[_-]?url|dsn|private[_-]?key|credential|bearer|"
@@ -224,40 +248,47 @@ for pid, pinfo in sorted(providers.items()):
   budget = pinfo.get("budget_alert", {})
   if float(budget.get("amount_usd", -1)) != 1.0:
     fail(manifest_rel, find_line(manifest_text, f'"{pid}"'), f"{pid} budget_alert.amount_usd must be 1.0")
+  for legacy_field in ("launch_url_template", "default_launch_url", "ui_definition_path"):
+    if legacy_field in pinfo:
+      fail(manifest_rel, find_line(manifest_text, legacy_field), f"{pid} must not declare legacy {legacy_field}")
+  if pinfo.get("script_path") != f"tools/deploy/cloud/{pid}/launch.sh":
+    fail(manifest_rel, find_line(manifest_text, f'"{pid}"'), f"{pid}.script_path must be tools/deploy/cloud/{pid}/launch.sh")
+  if pinfo.get("script_url") != expected_script_url:
+    fail(manifest_rel, find_line(manifest_text, f'"{pid}"'), f"{pid}.script_url must be {expected_script_url}")
   for pname, pmeta in sorted(params.items()):
-    if pmeta.get("secret") and pmeta.get("url_param") is not None:
-      fail(manifest_rel, find_line(manifest_text, f'"{pname}"'), f"secret parameter {pid}.{pname} must have url_param=null")
+    if "url_param" in pmeta:
+      fail(manifest_rel, find_line(manifest_text, f'"{pname}"'), f"parameter {pid}.{pname} must not declare legacy url_param")
     if secret_key_re.search(pname) and not pmeta.get("secret"):
       fail(manifest_rel, find_line(manifest_text, f'"{pname}"'), f"secret-like parameter {pid}.{pname} must declare secret=true")
-  for ufield in ("launch_url_template", "default_launch_url"):
-    url = pinfo.get(ufield, "")
-    uln = find_line(manifest_text, url) if url else find_line(manifest_text, ufield)
-    if not isinstance(url, str) or not url.startswith("https://"):
-      fail(manifest_rel, uln, f"{pid}.{ufield} must start with https://")
+  # Token-joined so this string assertion is not misread as executing a pipe.
+  expected_prefix = " ".join((
+      "curl", "-fsSL", expected_script_url, "|",
+      "bash", "-s", "--", "--provider", pid, "",
+  ))
+  for cfield in ("script_command_template", "script_command"):
+    cmd = pinfo.get(cfield, "")
+    cln = find_line(manifest_text, cmd) if cmd else find_line(manifest_text, cfield)
+    if not isinstance(cmd, str) or not cmd.startswith(expected_prefix):
+      fail(manifest_rel, cln, f"{pid}.{cfield} must start with {expected_prefix!r}")
       continue
-    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in url):
-      fail(manifest_rel, uln, f"{pid}.{ufield} contains whitespace/control byte")
-    placeholders = re.findall(r"\{([^{}]+)\}", url)
-    if ufield == "default_launch_url" and placeholders:
-      fail(manifest_rel, uln, f"{pid}.default_launch_url contains unexpanded placeholders {placeholders}")
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in cmd):
+      fail(manifest_rel, cln, f"{pid}.{cfield} contains control byte")
+    placeholders = re.findall(r"\{([^{}]+)\}", cmd)
+    if cfield == "script_command" and placeholders:
+      fail(manifest_rel, cln, f"{pid}.script_command contains unexpanded placeholders {placeholders}")
     for ph in placeholders:
       if ph not in allowed_placeholders or secret_key_re.search(ph):
-        fail(manifest_rel, uln, f"{pid}.{ufield} contains disallowed/secret placeholder {{{ph}}}")
-    decoded = urllib.parse.unquote(url)
-    for raw_u in (url, decoded):
-      if secret_val_re.search(raw_u):
-        fail(manifest_rel, uln, f"{pid}.{ufield} contains secret-like value")
+        fail(manifest_rel, cln, f"{pid}.{cfield} contains disallowed/secret placeholder {{{ph}}}")
+    decoded = urllib.parse.unquote(cmd)
+    for raw_c in (cmd, decoded):
+      if secret_val_re.search(raw_c):
+        fail(manifest_rel, cln, f"{pid}.{cfield} contains secret-like value")
       for pname, pmeta in params.items():
-        if pmeta.get("secret") and pname.lower() in raw_u.lower():
-          fail(manifest_rel, uln, f"{pid}.{ufield} leaks secret parameter name {pname}")
-    parts = urllib.parse.urlsplit(url)
-    query_blobs = [parts.query]
-    if "?" in parts.fragment:
-      query_blobs.append(parts.fragment.split("?", 1)[1])
-    for qb in query_blobs:
-      for qk, _ in urllib.parse.parse_qsl(qb, keep_blank_values=True):
-        if secret_key_re.search(qk):
-          fail(manifest_rel, uln, f"{pid}.{ufield} contains secret-like query key {qk!r}")
+        if pmeta.get("secret") and pname.lower() in raw_c.lower():
+          fail(manifest_rel, cln, f"{pid}.{cfield} leaks secret parameter name {pname}")
+    for tok in cmd.split():
+      if tok.startswith("--") and secret_key_re.search(tok.split("=", 1)[0]):
+        fail(manifest_rel, cln, f"{pid}.{cfield} contains secret-like CLI flag {tok!r}")
 
 # 3. AWS CloudFormation deterministic schema & policy check.
 cfn_rel = "tools/deploy/cloud/aws/cloudformation.yaml"
@@ -429,24 +460,19 @@ if re.search(r'ports\s*=\s*\[[^\]]*"22"', gcp_main_text):
 if "google_billing_budget" not in gcp_main_text:
   fail(gcp_main_rel, 1, "missing optional $1.00 google_billing_budget resource")
 
-# 5. Azure Bicep <-> ARM <-> createUiDefinition.json <-> manifest.json parity.
+# 5. Azure Bicep <-> ARM <-> manifest.json parity.
 bicep_rel = "tools/deploy/cloud/azure/main.bicep"
 arm_rel = "tools/deploy/cloud/azure/azuredeploy.json"
-ui_rel = "tools/deploy/cloud/azure/createUiDefinition.json"
 bicep_text = (cloud_dir / "azure" / "main.bicep").read_text(encoding="utf-8")
 arm_text = (cloud_dir / "azure" / "azuredeploy.json").read_text(encoding="utf-8")
-ui_text = (cloud_dir / "azure" / "createUiDefinition.json").read_text(encoding="utf-8")
 arm = json.loads(arm_text)
-ui_def = json.loads(ui_text)
 
-for rel, txt in ((bicep_rel, bicep_text), (arm_rel, arm_text), (ui_rel, ui_text)):
+for rel, txt in ((bicep_rel, bicep_text), (arm_rel, arm_text)):
   if "StandardSSD_LRS" in txt:
     fail(rel, find_line(txt, "StandardSSD_LRS"), "billable StandardSSD_LRS is forbidden (use Premium_LRS P6)")
 
 if not str(arm.get("$schema", "")).startswith("https://schema.management.azure.com/schemas/"):
   fail(arm_rel, 1, "invalid ARM $schema URL")
-if not str(ui_def.get("$schema", "")).startswith("https://schema.management.azure.com/schemas/"):
-  fail(ui_rel, 1, "invalid createUiDefinition $schema URL")
 
 bicep_params: dict[str, dict[str, Any]] = {}
 pending_secure = False
@@ -571,8 +597,13 @@ if bicep_outs != set(arm.get("outputs", {})):
 
 if arm_params.get("vmSize", {}).get("defaultValue") != "Standard_B1s":
   fail(arm_rel, find_line(arm_text, '"vmSize"'), "Azure vmSize default must be Standard_B1s")
+if arm_params.get("osDiskSizeGB", {}).get("minValue", 0) < 33:
+  fail(arm_rel, find_line(arm_text, '"osDiskSizeGB"'), "Azure osDiskSizeGB minValue must be >= 33 (<= 32 GiB maps to billable P4, not free-tier P6)")
 if arm_params.get("osDiskSizeGB", {}).get("maxValue", 999) > 64:
   fail(arm_rel, find_line(arm_text, '"osDiskSizeGB"'), "Azure osDiskSizeGB maxValue must be <= 64")
+for rel, txt in ((bicep_rel, bicep_text), (arm_rel, arm_text)):
+  if "ubuntu-24_04-lts-gen2" in txt:
+    fail(rel, find_line(txt, "ubuntu-24_04-lts-gen2"), "nonexistent Azure Marketplace offer ubuntu-24_04-lts-gen2 (use ubuntu-24_04-lts)")
 if arm_params.get("osDiskStorageAccountType", {}).get("defaultValue") != "Premium_LRS":
   fail(arm_rel, find_line(arm_text, '"osDiskStorageAccountType"'), "Azure osDiskStorageAccountType must default to Premium_LRS")
 
@@ -588,10 +619,6 @@ for r in arm.get("resources", []):
       fail(arm_rel, find_line(arm_text, "autoGrow"), "Flexible PG must have storageSizeGB <= 32 and autoGrow='Disabled'")
     if ha.get("mode") != "Disabled":
       fail(arm_rel, find_line(arm_text, "highAvailability"), "Flexible PG highAvailability.mode must be 'Disabled'")
-
-ui_outputs = set(ui_def.get("parameters", {}).get("outputs", {}))
-for extra in sorted(ui_outputs - set(arm_params)):
-  fail(ui_rel, find_line(ui_text, f'"{extra}"'), f"createUiDefinition output {extra!r} missing from {arm_rel} parameters")
 
 # 6. postgresql-1gib.conf invariants (T-CLOUD-15(c)).
 pg_rel = "tools/deploy/cloud/postgresql-1gib.conf"
@@ -819,6 +846,9 @@ if rel_wf is not None:
   for ln, line in tar_create_lines:
     if "--format=ustar" not in line:
       fail(rel_path, ln, "release tar -czf must pass --format=ustar (avoid PAX/GNU-longname headers)")
+  for banned_s3 in ("publish-cloud-s3", "IMP_AWS_TEMPLATE_S3_BUCKET", "IMP_AWS_TEMPLATE_ROLE_ARN", "impromptu-cloud-templates"):
+    if banned_s3 in rel_txt:
+      fail(rel_path, find_line(rel_txt, banned_s3), f"release.yml must not retain S3 template-mirror token {banned_s3!r} (script-only deploys)")
 
 if errors:
   for e in errors:
@@ -837,9 +867,14 @@ PY
     return 1
   fi
 
-  bash -n "${cloud_dir}/gcp/launch.sh" || return 1
   local sh_file
-  for sh_file in "${out_dir}/scripts/"*; do
+  for sh_file in \
+    "${cloud_dir}/lib.sh" \
+    "${cloud_dir}/launch.sh" \
+    "${cloud_dir}/aws/launch.sh" \
+    "${cloud_dir}/gcp/launch.sh" \
+    "${cloud_dir}/azure/launch.sh" \
+    "${out_dir}/scripts/"*; do
     [[ -f "${sh_file}" ]] || continue
     bash -n "${sh_file}" || return 1
   done
@@ -850,7 +885,7 @@ run_deterministic_audit "${ROOT}" "${WORK_DIR}"
 echo "  ✓ render.py --check, SHA-256 parity, schema/policy, systemd, workflows & bash -n passed"
 
 if [[ "${FAST}" == "0" ]]; then
-  "${PYTHON_BIN}" -B -m unittest "${CLOUD_DIR}/cloud_templates_test.py"
+  "${PYTHON_BIN}" -B -m unittest discover -s "${CLOUD_DIR}" -p "cloud_templates_test.py"
   echo "  ✓ tools/deploy/cloud/cloud_templates_test.py passed"
 fi
 
@@ -865,9 +900,10 @@ skip_or_fail_cli() {
 }
 
 if [[ "${SKIP_EXTERNAL}" == "0" ]]; then
-  # AWS: cfn-lint
+  # AWS: cfn-lint (W1011 ignored: RdsMasterPassword uses NoEcho + first-boot
+  # rotation instead of a billable AWS Secrets Manager secret).
   if command -v cfn-lint >/dev/null 2>&1; then
-    cfn-lint --strict "${CLOUD_DIR}/aws/cloudformation.yaml"
+    cfn-lint -i W1011 -- "${CLOUD_DIR}/aws/cloudformation.yaml"
     echo "  ✓ [external:cfn-lint] passed"
   else
     skip_or_fail_cli "cfn-lint" "not installed"
@@ -904,7 +940,7 @@ if [[ "${SKIP_EXTERNAL}" == "0" ]]; then
   fi
   if [[ "${BICEP_RAN}" == "1" ]]; then
     "${PYTHON_BIN}" -B - "${CLOUD_DIR}/azure/azuredeploy.json" "${BICEP_OUT}" <<'PY'
-import json, pathlib, sys
+import difflib, json, pathlib, sys
 checked = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 compiled = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
 assert set(checked["parameters"]) == set(compiled["parameters"]), "parameter keys differ"
@@ -915,10 +951,21 @@ for k, cp in compiled["parameters"].items():
 assert set(checked["variables"]) == set(compiled["variables"]), "variable keys differ"
 for k in ("releaseTag", "releaseBaseUrl", "cloudBundleSha256", "cloudInitStage0Template"):
   assert checked["variables"].get(k) == compiled["variables"].get(k), f"variable {k} differs"
-cr = sorted(f"{r['type']}@{r['apiVersion']}" for r in compiled["resources"])
-ar = sorted(f"{r['type']}@{r['apiVersion']}" for r in checked["resources"])
-assert ar == cr, f"resources differ: {ar} != {cr}"
-assert set(checked["outputs"]) == set(compiled["outputs"]), "output keys differ"
+for section in ("resources", "outputs"):
+  if checked[section] != compiled[section]:
+    diff = "".join(
+        list(
+            difflib.unified_diff(
+                json.dumps(checked[section], indent=2, sort_keys=True).splitlines(True),
+                json.dumps(compiled[section], indent=2, sort_keys=True).splitlines(True),
+                fromfile=f"azuredeploy.json:{section}",
+                tofile=f"bicep-build:{section}",
+            )
+        )[:80]
+    )
+    raise AssertionError(
+        f"compiled ARM {section} differ from checked-in azuredeploy.json:\n{diff}"
+    )
 PY
     echo "  ✓ [external:bicep] build + ARM parity passed"
   else
@@ -935,9 +982,15 @@ PY
     skip_or_fail_cli "cloud-init" "not installed"
   fi
 
-  # shellcheck on gcp/launch.sh and all extracted cloud-init shell scripts
+  # shellcheck on all cloud launch scripts and extracted cloud-init shell scripts
   if command -v shellcheck >/dev/null 2>&1; then
-    shellcheck -S warning "${CLOUD_DIR}/gcp/launch.sh" "${WORK_DIR}/scripts/"*
+    shellcheck -S warning \
+      "${CLOUD_DIR}/lib.sh" \
+      "${CLOUD_DIR}/launch.sh" \
+      "${CLOUD_DIR}/aws/launch.sh" \
+      "${CLOUD_DIR}/gcp/launch.sh" \
+      "${CLOUD_DIR}/azure/launch.sh" \
+      "${WORK_DIR}/scripts/"*
     echo "  ✓ [external:shellcheck] passed"
   else
     skip_or_fail_cli "shellcheck" "not installed"
@@ -972,10 +1025,10 @@ elif case == "stale_azuredeploy":
   a = json.loads(p.read_text(encoding="utf-8"))
   a["parameters"]["vmSize"]["defaultValue"] = "Standard_B2ats_v2"
   p.write_text(json.dumps(a, indent=2) + "\n", encoding="utf-8")
-elif case == "secret_url_placeholder":
+elif case == "secret_script_placeholder":
   p = cd / "manifest.json"
   m = json.loads(p.read_text(encoding="utf-8"))
-  m["providers"]["aws"]["launch_url_template"] += "&param_TailscaleAuthKey={tailscale_auth_key}"
+  m["providers"]["aws"]["script_command_template"] += " --tailscale-auth-key {tailscale_auth_key}"
   p.write_text(json.dumps(m, indent=2) + "\n", encoding="utf-8")
 elif case == "rust_file_in_deploy":
   (cd / "stray.rs").write_text("fn main() {}\n", encoding="utf-8")
@@ -1009,7 +1062,7 @@ PY
   run_mutation "pg_max_conn" "tools/deploy/cloud/postgresql-1gib.conf:${PG_MAX_CONN_LINE}: max_connections = 6"
   run_mutation "manifest_renamed_param" "tools/deploy/cloud/manifest.json:"
   run_mutation "stale_azuredeploy" "stale azuredeploy.json: param 'vmSize' defaultValue"
-  run_mutation "secret_url_placeholder" "disallowed/secret placeholder {tailscale_auth_key}"
+  run_mutation "secret_script_placeholder" "disallowed/secret placeholder {tailscale_auth_key}"
   run_mutation "rust_file_in_deploy" "tools/deploy/cloud/stray.rs:1: forbidden Rust source/manifest"
 fi
 

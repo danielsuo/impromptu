@@ -1016,10 +1016,10 @@ fn check_param_bijection(
                 "{tpl_rel}:{tpl_ln}: {provider} parameter `{name}` secret={tpl_sec} != manifest {man_sec}"
             ));
         }
-        if man_sec && !meta.get("url_param").is_none_or(Value::is_null) {
+        if meta.get("url_param").is_some() {
             let ln = find_line(manifest_text, &format!("\"{name}\""));
             return Err(format!(
-                "{MANIFEST_REL}:{ln}: secret parameter `{provider}.{name}` must have url_param=null"
+                "{MANIFEST_REL}:{ln}: parameter `{provider}.{name}` must not declare legacy url_param (script-only deploys)"
             ));
         }
     }
@@ -1318,17 +1318,13 @@ impl<'a> TsLiteralParser<'a> {
                             self.pos += 1;
                         }
                     }
-                    if args.len() < 2 || args.len() > 4 {
-                        return Err(format!("pSpec expects 2..=4 args, got {}", args.len()));
+                    if args.len() < 2 || args.len() > 3 {
+                        return Err(format!("pSpec expects 2..=3 args, got {}", args.len()));
                     }
                     let mut map = Map::new();
                     map.insert("type".into(), args[0].clone());
                     map.insert("secret".into(), args[1].clone());
-                    map.insert(
-                        "url_param".into(),
-                        args.get(2).cloned().unwrap_or(Value::Null),
-                    );
-                    if let Some(Value::Object(extra)) = args.get(3) {
+                    if let Some(Value::Object(extra)) = args.get(2) {
                         for (k, v) in extra {
                             map.insert(k.clone(), v.clone());
                         }
@@ -1411,30 +1407,46 @@ fn t_cloud_15_manifest_templates_release_and_workbench_catalog_parity() {
     check_azure_bicep_arm_parity(&bicep_text, &arm_text, &stage0_text)
         .expect("Azure Bicep <-> ARM parity");
 
-    // Zero secret parameters/placeholders in launch URLs.
+    // Script-only deploys: zero console/S3 redirect URLs and zero secret
+    // parameters/placeholders in script commands.
     let allowed_ph: BTreeSet<&str> =
-        ["region", "template_url_encoded", "postgres_mode", "instance_type"]
+        ["region", "postgres_mode", "instance_type", "connect_mode"]
             .into_iter()
             .collect();
+    let expected_script_url =
+        "https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh";
     for (pid, pinfo) in manifest["providers"].as_object().unwrap() {
+        for legacy in ["launch_url_template", "default_launch_url", "ui_definition_path"] {
+            assert!(pinfo.get(legacy).is_none(), "{pid} must not contain legacy {legacy}");
+        }
+        let spath = pinfo["script_path"].as_str().expect("script_path");
+        assert_eq!(spath, format!("tools/deploy/cloud/{pid}/launch.sh"));
+        assert!(root.join(spath).is_file(), "missing {spath}");
+        assert_eq!(pinfo["script_url"].as_str(), Some(expected_script_url));
         let params = pinfo["parameters"].as_object().unwrap();
-        for field in ["launch_url_template", "default_launch_url"] {
-            let url = pinfo[field].as_str().expect("launch url");
-            assert!(url.starts_with("https://"), "{pid}.{field} must be https://");
+        for field in ["script_command_template", "script_command"] {
+            let cmd = pinfo[field].as_str().expect("script command");
+            assert!(
+                cmd.starts_with(&format!("curl -fsSL {expected_script_url} | bash -s -- --provider {pid} ")),
+                "{pid}.{field} must invoke unified launch.sh for {pid}"
+            );
+            for banned in ["s3.amazonaws.com", "cloudshell", "portal.azure.com", "console.aws.amazon.com"] {
+                assert!(!cmd.contains(banned), "{pid}.{field} contains forbidden {banned}");
+            }
             for (pname, pmeta) in params {
                 if pmeta["secret"].as_bool() == Some(true) {
                     assert!(
-                        !url.to_ascii_lowercase().contains(&pname.to_ascii_lowercase()),
+                        !cmd.to_ascii_lowercase().contains(&pname.to_ascii_lowercase()),
                         "{pid}.{field} leaks secret param {pname}"
                     );
                 }
             }
-            let mut rest = url;
+            let mut rest = cmd;
             while let Some(open) = rest.find('{') {
                 let close = rest[open..].find('}').expect("closing brace") + open;
                 let ph = &rest[open + 1..close];
                 assert!(
-                    field == "launch_url_template" && allowed_ph.contains(ph),
+                    field == "script_command_template" && allowed_ph.contains(ph),
                     "{pid}.{field} contains disallowed placeholder {{{ph}}}"
                 );
                 rest = &rest[close + 1..];

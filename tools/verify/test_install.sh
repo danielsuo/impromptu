@@ -779,9 +779,7 @@ pub_if = jobs["publish"]["if"]
 assert "always()" in pub_if and "!cancelled()" in pub_if
 assert "needs.verify.result == 'success'" in pub_if
 assert "needs.check-server-builds.result == 'success'" in pub_if
-s3_if = jobs["publish-cloud-s3"]["if"]
-assert "always()" in s3_if and "!cancelled()" in s3_if
-assert "needs.verify.result == 'success'" in s3_if and "needs.publish.result == 'success'" in s3_if
+assert "publish-cloud-s3" not in jobs, "S3 template mirror job must stay removed (script-only deploys)"
 
 pub_download_steps = [
     s for s in jobs["publish"]["steps"]

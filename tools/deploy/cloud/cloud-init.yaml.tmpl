@@ -608,9 +608,10 @@ write_files:
       set +x
       umask 077
 
-      BOOT_DIR="/run/impromptu-bootstrap"
-      STATE_DIR="/var/lib/impromptu"
-      ENV_FILE="/etc/impromptu/cloud-provider.env"
+      ROOT="${IMP_BOOTSTRAP_ROOT:-${IMP_STAGE0_ROOT:-}}"
+      BOOT_DIR="${ROOT}/run/impromptu-bootstrap"
+      STATE_DIR="${ROOT}/var/lib/impromptu"
+      ENV_FILE="${ROOT}/etc/impromptu/cloud-provider.env"
       PG_ENV="${STATE_DIR}/config/postgres.env"
       CFG_FILE="${STATE_DIR}/config/config.toml"
       IMP_BIN="${STATE_DIR}/slots/current/bin/imp"
@@ -649,7 +650,7 @@ write_files:
           find "${BOOT_DIR}" -type f -exec shred -u {} + 2>/dev/null || true
           rm -rf "${BOOT_DIR}"
         fi
-        chmod 0600 /var/log/cloud-init*.log 2>/dev/null || true
+        chmod 0600 "${ROOT}"/var/log/cloud-init*.log 2>/dev/null || true
       }
       trap cleanup EXIT
 
@@ -734,7 +735,7 @@ write_files:
         systemctl mask "${unit}" >/dev/null 2>&1 || true
       done
 
-      if ! grep -q '^/dev/zram0 ' /proc/swaps 2>/dev/null; then
+      if ! grep -q '^/dev/zram0 ' "${ROOT}/proc/swaps" 2>/dev/null; then
         if modprobe zram num_devices=1 2>/dev/null && [[ -b /dev/zram0 ]]; then
           echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || true
           echo 268435456 > /sys/block/zram0/disksize
@@ -743,8 +744,8 @@ write_files:
         fi
       fi
 
-      SWAP_FILE="/var/swap/impromptu.swap"
-      install -d -o root -g root -m 0700 /var/swap
+      SWAP_FILE="${ROOT}/var/swap/impromptu.swap"
+      install -d -o root -g root -m 0700 "${ROOT}/var/swap"
       if [[ ! -f "${SWAP_FILE}" ]]; then
         dd if=/dev/zero of="${SWAP_FILE}.tmp" bs=1M count=2048 status=none
         chown root:root "${SWAP_FILE}.tmp"
@@ -755,11 +756,11 @@ write_files:
         chown root:root "${SWAP_FILE}"
         chmod 0600 "${SWAP_FILE}"
       fi
-      if ! grep -q "^${SWAP_FILE} " /proc/swaps 2>/dev/null; then
+      if ! grep -q "^${SWAP_FILE} " "${ROOT}/proc/swaps" 2>/dev/null; then
         swapon --priority 10 "${SWAP_FILE}"
       fi
-      if ! grep -q "^${SWAP_FILE}[[:space:]]" /etc/fstab; then
-        printf '%s none swap sw,pri=10 0 0\n' "${SWAP_FILE}" >> /etc/fstab
+      if ! grep -q "^${SWAP_FILE}[[:space:]]" "${ROOT}/etc/fstab"; then
+        printf '%s none swap sw,pri=10 0 0\n' "${SWAP_FILE}" >> "${ROOT}/etc/fstab"
       fi
 
       # 5. Install minimal runtime packages (zero compilers or build toolchains).
@@ -774,23 +775,23 @@ write_files:
         apt-get install -y --no-install-recommends \
           -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
           "${PKGS[@]}"
-        install -d -m 0755 /usr/share/keyrings
+        install -d -m 0755 "${ROOT}/usr/share/keyrings" "${ROOT}/etc/apt/sources.list.d"
         if [[ "${IMP_CONNECT_MODE}" == "tailscale" ]]; then
           curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
             https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg \
-            -o /usr/share/keyrings/tailscale-archive-keyring.gpg
-          chmod 0644 /usr/share/keyrings/tailscale-archive-keyring.gpg
+            -o "${ROOT}/usr/share/keyrings/tailscale-archive-keyring.gpg"
+          chmod 0644 "${ROOT}/usr/share/keyrings/tailscale-archive-keyring.gpg"
           printf 'deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/ubuntu noble main\n' \
-            > /etc/apt/sources.list.d/tailscale.list
+            > "${ROOT}/etc/apt/sources.list.d/tailscale.list"
           apt-get update -qq
           apt-get install -y --no-install-recommends tailscale
         else
           curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
             https://dl.cloudsmith.io/public/caddy/stable/gpg.key \
-            | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-          chmod 0644 /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+            | gpg --dearmor --yes -o "${ROOT}/usr/share/keyrings/caddy-stable-archive-keyring.gpg"
+          chmod 0644 "${ROOT}/usr/share/keyrings/caddy-stable-archive-keyring.gpg"
           printf 'deb [signed-by=/usr/share/keyrings/caddy-stable-archive-keyring.gpg] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main\n' \
-            > /etc/apt/sources.list.d/caddy-stable.list
+            > "${ROOT}/etc/apt/sources.list.d/caddy-stable.list"
           apt-get update -qq
           apt-get install -y --no-install-recommends caddy
         fi
@@ -833,8 +834,8 @@ write_files:
           if ! blkid "${DATA_DEV}" >/dev/null 2>&1; then
             mkfs.ext4 -q -L impromptu-data "${DATA_DEV}"
           fi
-          if ! grep -q 'LABEL=impromptu-data[[:space:]]' /etc/fstab; then
-            printf 'LABEL=impromptu-data %s ext4 defaults,noatime,nofail 0 2\n' "${STATE_DIR}" >> /etc/fstab
+          if ! grep -q 'LABEL=impromptu-data[[:space:]]' "${ROOT}/etc/fstab"; then
+            printf 'LABEL=impromptu-data %s ext4 defaults,noatime,nofail 0 2\n' "${STATE_DIR}" >> "${ROOT}/etc/fstab"
           fi
           mount "${STATE_DIR}"
         fi
@@ -875,10 +876,10 @@ write_files:
             --lc-collate=C.UTF-8 --lc-ctype=C.UTF-8 \
             --auth-local=peer --auth-host=scram-sha-256 >/dev/null
         fi
-        PG_CONF="/etc/postgresql/16/main/conf.d/99-impromptu-1gib.conf"
-        install -d -o postgres -g postgres -m 0755 /etc/postgresql/16/main/conf.d
+        PG_CONF="${ROOT}/etc/postgresql/16/main/conf.d/99-impromptu-1gib.conf"
+        install -d -o postgres -g postgres -m 0755 "${ROOT}/etc/postgresql/16/main/conf.d"
         {
-          cat /etc/impromptu/postgresql-1gib.conf
+          cat "${ROOT}/etc/impromptu/postgresql-1gib.conf"
           printf "\ndata_directory = '%s'\n" "${PG_DATA}"
           if [[ "${IMP_DISK_CLASS}" == "ssd" ]]; then
             printf 'random_page_cost = 1.1\neffective_io_concurrency = 200\n'
@@ -890,16 +891,16 @@ write_files:
         chmod 0644 "${PG_CONF}.tmp"
         mv -f "${PG_CONF}.tmp" "${PG_CONF}"
 
-        PG_HBA="/etc/postgresql/16/main/pg_hba.conf"
+        PG_HBA="${ROOT}/etc/postgresql/16/main/pg_hba.conf"
         printf 'local all postgres peer\nhost impromptu impromptu 127.0.0.1/32 scram-sha-256\n' > "${PG_HBA}.tmp"
         chown postgres:postgres "${PG_HBA}.tmp"
         chmod 0640 "${PG_HBA}.tmp"
         mv -f "${PG_HBA}.tmp" "${PG_HBA}"
 
-        install -d -m 0755 /etc/systemd/system/impromptu.service.d
+        install -d -m 0755 "${ROOT}/etc/systemd/system/impromptu.service.d"
         printf '[Unit]\nRequires=postgresql@16-main.service\nAfter=postgresql@16-main.service\n' \
-          > /etc/systemd/system/impromptu.service.d/10-local-postgres.conf
-        chmod 0644 /etc/systemd/system/impromptu.service.d/10-local-postgres.conf
+          > "${ROOT}/etc/systemd/system/impromptu.service.d/10-local-postgres.conf"
+        chmod 0644 "${ROOT}/etc/systemd/system/impromptu.service.d/10-local-postgres.conf"
         systemctl daemon-reload
         systemctl enable --now postgresql@16-main.service
 
@@ -919,21 +920,36 @@ write_files:
       else
         systemctl disable --now postgresql@16-main.service postgresql.service >/dev/null 2>&1 || true
         systemctl mask postgresql@16-main.service postgresql.service >/dev/null 2>&1 || true
-        rm -f /etc/systemd/system/impromptu.service.d/10-local-postgres.conf
+        rm -f "${ROOT}/etc/systemd/system/impromptu.service.d/10-local-postgres.conf"
         systemctl daemon-reload
 
         if [[ "${IMP_POSTGRES_MODE}" == "rds" || "${IMP_POSTGRES_MODE}" == "flexible" ]]; then
           [[ -n "${IMP_DB_HOST}" ]] || die "IMP_DB_HOST required for ${IMP_POSTGRES_MODE}"
           if [[ "${IMP_POSTGRES_MODE}" == "rds" ]]; then
             CA_PATH="/etc/impromptu/aws-rds-global-bundle.pem"
+            CA_FILE="${ROOT}${CA_PATH}"
             curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
               https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
-              -o "${CA_PATH}.tmp"
-            chmod 0644 "${CA_PATH}.tmp"
-            mv -f "${CA_PATH}.tmp" "${CA_PATH}"
+              -o "${CA_FILE}.tmp"
+            chmod 0644 "${CA_FILE}.tmp"
+            mv -f "${CA_FILE}.tmp" "${CA_FILE}"
           else
-            CA_PATH="/etc/ssl/certs/DigiCert_Global_Root_G2.pem"
-            [[ -r "${CA_PATH}" ]] || die "missing DigiCert Global Root G2 CA bundle: ${CA_PATH}"
+            # Azure Flexible Server rotates between DigiCert Global Root G2 and
+            # Microsoft RSA Root Certificate Authority 2017.
+            CA_PATH="/etc/impromptu/azure-pg-ca-bundle.pem"
+            CA_FILE="${ROOT}${CA_PATH}"
+            DC_CA="${ROOT}/etc/ssl/certs/DigiCert_Global_Root_G2.pem"
+            MS_CA="${ROOT}/etc/ssl/certs/Microsoft_RSA_Root_Certificate_Authority_2017.pem"
+            [[ -r "${DC_CA}" ]] || die "missing DigiCert Global Root G2 CA bundle: ${DC_CA}"
+            {
+              cat "${DC_CA}"
+              if [[ -r "${MS_CA}" ]]; then
+                printf '\n'
+                cat "${MS_CA}"
+              fi
+            } > "${CA_FILE}.tmp"
+            chmod 0644 "${CA_FILE}.tmp"
+            mv -f "${CA_FILE}.tmp" "${CA_FILE}"
           fi
           if [[ ! -f "${PG_ENV}" ]]; then
             [[ -s "${BOOT_DIR}/db.pass" ]] || die "missing bootstrap database password"
@@ -955,7 +971,7 @@ write_files:
             done
             # Rotate initial bootstrap password so UserData/customData cannot reuse it.
             printf 'ALTER ROLE "%s" WITH PASSWORD '\''%s'\'';\n' "${IMP_DB_USER}" "${NEW_PW}" \
-              | PGPASSFILE="${BOOT_DIR}/pgpass" PGSSLMODE=verify-full PGSSLROOTCERT="${CA_PATH}" \
+              | PGPASSFILE="${BOOT_DIR}/pgpass" PGSSLMODE=verify-full PGSSLROOTCERT="${CA_FILE}" \
                 psql -h "${IMP_DB_HOST}" -p "${IMP_DB_PORT}" -U "${IMP_DB_USER}" -d "${IMP_DB_NAME}" \
                 -v ON_ERROR_STOP=1 -q >/dev/null
             printf 'IMP_POSTGRES_URL=postgres://%s:%s@%s:%s/%s?sslmode=verify-full&sslrootcert=%s\n' \
@@ -970,7 +986,7 @@ write_files:
             || die "external DATABASE_URL must be postgres(ql):// with sslmode=require|verify-ca|verify-full"
       import pathlib, sys, urllib.parse
       raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").strip()
-      if not raw or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in raw):
+      if not raw or any(ord(c) <= 0x20 or ord(c) == 0x7F or c in "\"'\\" for c in raw):
         sys.exit(1)
       u = urllib.parse.urlsplit(raw)
       if u.scheme not in ("postgres", "postgresql") or not u.hostname:
@@ -989,7 +1005,9 @@ write_files:
       done
 
       # 10. Verify Ed25519 SHA256SUMS.sig + SHA-256 and install pre-built imp binary.
-      /usr/local/libexec/impromptu-install-release.sh
+      IMP_SIGNING_PUBKEY="${ROOT}/etc/impromptu/release-signing-key.pub" \
+        IMP_SLOTS_DIR="${STATE_DIR}/slots" \
+        "${ROOT}/usr/local/libexec/impromptu-install-release.sh"
 
       # 11. Render credential-free 0600 config.toml matching strict parsers.
       write_config() {
@@ -1156,6 +1174,13 @@ write_files:
           wait_readyz "http://127.0.0.1:7700/readyz" 60 2 || die "local /readyz failed after public_url update"
         fi
 
+        for _ in $(seq 1 15); do
+          [[ -S "${STATE_DIR}/run/tailscale-ui.sock" ]] && break
+          sleep 2
+        done
+        [[ -S "${STATE_DIR}/run/tailscale-ui.sock" ]] \
+          || die "Tailscale Serve Unix socket missing: ${STATE_DIR}/run/tailscale-ui.sock"
+
         SERVE_OK=0
         for _ in 1 2 3 4 5 6; do
           if tailscale serve --bg --https=443 "unix:${STATE_DIR}/run/tailscale-ui.sock" >/dev/null 2>&1; then
@@ -1183,7 +1208,8 @@ write_files:
         systemctl disable --now tailscaled.service >/dev/null 2>&1 || true
         try_caddy_host() {
           local host="$1" issuer="$2" attempts="$3"
-          python3 - /etc/impromptu/Caddyfile.tmpl /etc/caddy/Caddyfile "${host}" "${issuer}" <<'PY'
+          install -d -m 0755 "${ROOT}/etc/caddy"
+          python3 - "${ROOT}/etc/impromptu/Caddyfile.tmpl" "${ROOT}/etc/caddy/Caddyfile" "${host}" "${issuer}" <<'PY'
       import os, pathlib, sys
       tmpl, out, host, issuer = sys.argv[1:5]
       txt = pathlib.Path(tmpl).read_text(encoding="utf-8")
@@ -1193,7 +1219,7 @@ write_files:
       os.chmod(tmp, 0o644)
       os.replace(tmp, out)
       PY
-          caddy validate --config /etc/caddy/Caddyfile >/dev/null 2>&1 || return 1
+          caddy validate --config "${ROOT}/etc/caddy/Caddyfile" --adapter caddyfile >/dev/null 2>&1 || return 1
           systemctl enable caddy.service >/dev/null 2>&1
           systemctl restart caddy.service
           wait_readyz "https://${host}/readyz" "${attempts}" 3 "${host}"
@@ -1255,8 +1281,8 @@ write_files:
               >/dev/null 2>&1 || true
             ;;
           azure)
-            install -d -o root -g root -m 0700 /run/impromptu-pairing
-            install -o root -g root -m 0600 "${BOOT_DIR}/pair.url" /run/impromptu-pairing/pairing_url
+            install -d -o root -g root -m 0700 "${ROOT}/run/impromptu-pairing"
+            install -o root -g root -m 0600 "${BOOT_DIR}/pair.url" "${ROOT}/run/impromptu-pairing/pairing_url"
             systemd-run --unit=impromptu-pair-expire --on-active=15m \
               /bin/sh -c 'shred -u /run/impromptu-pairing/pairing_url 2>/dev/null || true; rmdir /run/impromptu-pairing 2>/dev/null || true' \
               >/dev/null 2>&1 || true
@@ -1265,8 +1291,8 @@ write_files:
       fi
 
       # 14. Scrub cached cloud-init user-data so bootstrap secrets never persist on disk.
-      if [[ -d /var/lib/cloud/instances ]]; then
-        find /var/lib/cloud/instances -maxdepth 2 -type f \
+      if [[ -d "${ROOT}/var/lib/cloud/instances" ]]; then
+        find "${ROOT}/var/lib/cloud/instances" -maxdepth 2 -type f \
           \( -name 'user-data.txt*' -o -name 'cloud-config.txt' \) \
           -exec shred -u {} + 2>/dev/null || true
       fi

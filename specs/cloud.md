@@ -134,9 +134,11 @@ boundary invariant in [`packages.md`](./packages.md) (`INV-PKG-01..18`) and
     directly into the user's own AWS, GCP, or Azure account with zero
     Impromptu-operated relay, proxy, or telemetry phone-home.
 -   **No automatic cloud-API provisioning from inside `imp`:** Launching from
-    the UI opens the official parameterized AWS CloudFormation, GCP Cloud Shell,
-    or Azure Portal deployment URL in the user's browser; `imp` never asks for
-    or stores user AWS IAM, GCP, or Azure subscription credentials.
+    the UI emits or runs (via `@lead` or copy-paste) the parameterized
+    `tools/deploy/cloud/launch.sh` script backed by the user's local `aws`,
+    `gcloud` + `terraform`, or `az` CLI (no S3 template mirror or browser
+    console redirects); `imp` never asks for or stores user AWS IAM, GCP, or
+    Azure subscription credentials.
 -   **No plain-HTTP remote operation or automatic Tailscale Funnel:** Remote
     pairing, provider auth, and Store access require HTTPS (Tailscale TLS or
     Caddy ACME TLS). Public unauthenticated Funnel remains blocked (`403`).
@@ -167,18 +169,20 @@ tools/deploy/cloud/
     Caddyfile.tmpl               # Mode B Auto-TLS reverse proxy (127.0.0.1:7700, query-stripped logs)
   render.py                      # Pure stdlib Python renderer & `--check` determinism verifier
   provider-cli-lock.json         # Latest canary-verified provider CLI semvers & auth contract hashes
+  launch.sh                      # Unified --provider aws|gcp|azure entrypoint (local or standalone)
+  lib.sh                         # Shared Ed25519 release preflight & secret-file helpers
   aws/
-    cloudformation.yaml          # 1-click AWS Free Tier CloudFormation template (EC2 + local PG or RDS)
+    cloudformation.yaml          # AWS Free Tier CloudFormation template (EC2 + local PG or RDS, <= 51,200 B)
+    launch.sh                    # Idempotent AWS CLI v2 wrapper (cloudformation deploy --template-file)
   gcp/
     main.tf                      # GCP Always-Free e2-micro + 30 GiB pd-standard Terraform module
     variables.tf                 # Validated inputs (region allowlist, disk type guard, connect/PG mode)
     outputs.tf                   # Instance URL, egress budget metadata, clean teardown hint
-    launch.sh                    # Idempotent Cloud Shell 1-click wrapper (Terraform + zero-SSH output)
-    cloudshell-tutorial.md       # 2-step guided Cloud Shell side-panel instructions
+    launch.sh                    # Idempotent local gcloud + Terraform wrapper (zero-SSH output)
   azure/
     main.bicep                   # Source-of-truth Bicep template (B1s + local PG or Flexible B1ms)
     azuredeploy.json             # Deterministically compiled ARM template (`az bicep build` parity)
-    createUiDefinition.json      # Clean 1-screen Azure Portal parameter blade
+    launch.sh                    # Idempotent Azure CLI wrapper (az deployment group create --template-file)
 ```
 
 All three cloud templates embed or fetch the exact same rendered
@@ -416,11 +420,11 @@ log_statement = 'none'
 
 <!-- mdformat off(reason: standard GFM table rendering) -->
 
-| Cloud | 1-Click Mechanism | Free-Tier Compute & Disk | Free-Tier PostgreSQL 16 Options | Network Firewall (Mode A vs. Mode B) | Free-Tier Duration |
+| Cloud | Deploy Script | Free-Tier Compute & Disk | Free-Tier PostgreSQL 16 Options | Network Firewall (Mode A vs. Mode B) | Free-Tier Duration |
 |---|---|---|---|---|---|
-| **AWS** | CloudFormation **"Launch Stack"** URL (`tools/deploy/cloud/aws/cloudformation.yaml`) | `t3.micro` default or `t2.micro` (`1 GiB` RAM, `30 GiB` encrypted `gp3` EBS; optional ARM `t4g.micro`) | **`local`** (tuned PG 16 on VM, default) **or** **`rds`** (Free-Tier RDS PG 16 `db.t4g.micro` / `db.t3.micro`, `20 GiB` Single-AZ, `PubliclyAccessible: false`, no autoscale) | **Mode A:** `0` inbound SG rules. **Mode B:** strictly `80/tcp` + `443/tcp`. (`0` `22/tcp`; RDS SG allows `5432/tcp` from `imp` EC2 SG only.) | **12 months** (classic Free Tier: `750 h/mo` EC2 + `750 h/mo` RDS + `30 GiB` EBS + `20 GiB` RDS + `750 h/mo` 1 IPv4; or up to 6-mo / `$200` credit on new Free Plan) |
-| **GCP** | **"Open in Cloud Shell"** 1-click Terraform / `gcloud` launcher (`tools/deploy/cloud/gcp/`) | `e2-micro` (`2` shared vCPU, `1 GiB` RAM, `30 GiB` **`pd-standard`** disk) in `us-west1`, `us-central1`, or `us-east1` | **`local`** (tuned PG 16 on VM, default) **or** **`external`** (user-supplied `postgres://` URL via hidden prompt into `0600` `postgres.env`, e.g. Neon/Supabase free tier with `sslmode=verify-full`; no always-free Cloud SQL) | **Mode A:** `0` inbound VPC firewall rules. **Mode B:** strictly `tcp:80,443` on tag `imp-cloud`. (`0` public `tcp:22`.) | **Always Free** (1 non-preemptible `e2-micro`/mo, `30 GB-mo` `pd-standard`, **`1 GB/mo` North America egress** excl. China/Australia) |
-| **Azure** | ARM / Bicep **"Deploy to Azure"** button (`tools/deploy/cloud/azure/azuredeploy.json`) | `Standard_B1s` (`1` vCPU, `1 GiB` RAM, `64 GiB` tier `P6` `Premium_LRS` disk; regional B-series v2 allowlist option) | **`local`** (tuned PG 16 on VM, default) **or** **`flexible`** (Free-Tier Azure Database for PostgreSQL Flexible Server `Standard_B1ms` Burstable, PG 16, `32 GiB`, `autoGrow: Disabled`, `sslmode=verify-full`) | **Mode A:** `0` inbound allow NSG rules. **Mode B:** strictly `80/tcp` + `443/tcp`. (`0` `22/tcp`; Flexible PG locked to VM `/32` or opt-in private VNet.) | **12 months** (`750 h/mo` `B1s`, `2 x 64 GiB` `P6` `Premium_LRS` SSD, `750 h/mo` `B1ms` PG + `32 GiB` storage, `750 h/mo` 1 public IPv4, `15 GB/mo` egress) |
+| **AWS** | `tools/deploy/cloud/aws/launch.sh` (`aws cloudformation deploy --template-file`, `cloudformation.yaml`) | `t3.micro` default or `t2.micro` (`1 GiB` RAM, `30 GiB` encrypted `gp3` EBS; optional ARM `t4g.micro`) | **`local`** (tuned PG 16 on VM, default) **or** **`rds`** (Free-Tier RDS PG 16 `db.t4g.micro` / `db.t3.micro`, `20 GiB` Single-AZ, `PubliclyAccessible: false`, no autoscale) | **Mode A:** `0` inbound SG rules. **Mode B:** strictly `80/tcp` + `443/tcp`. (`0` `22/tcp`; RDS SG allows `5432/tcp` from `imp` EC2 SG only.) | **12 months** (classic Free Tier: `750 h/mo` EC2 + `750 h/mo` RDS + `30 GiB` EBS + `20 GiB` RDS + `750 h/mo` 1 IPv4; or up to 6-mo / `$200` credit on new Free Plan) |
+| **GCP** | `tools/deploy/cloud/gcp/launch.sh` (local `gcloud` + Terraform, `tools/deploy/cloud/gcp/`) | `e2-micro` (`2` shared vCPU, `1 GiB` RAM, `30 GiB` **`pd-standard`** disk) in `us-west1`, `us-central1`, or `us-east1` | **`local`** (tuned PG 16 on VM, default) **or** **`external`** (user-supplied `postgres://` URL via hidden prompt into `0600` `postgres.env`, e.g. Neon/Supabase free tier with `sslmode=verify-full`; no always-free Cloud SQL) | **Mode A:** `0` inbound VPC firewall rules. **Mode B:** strictly `tcp:80,443` on tag `imp-cloud`. (`0` public `tcp:22`.) | **Always Free** (1 non-preemptible `e2-micro`/mo, `30 GB-mo` `pd-standard`, **`1 GB/mo` North America egress** excl. China/Australia) |
+| **Azure** | `tools/deploy/cloud/azure/launch.sh` (`az deployment group create --template-file`, `azuredeploy.json`) | `Standard_B1s` (`1` vCPU, `1 GiB` RAM, `64 GiB` tier `P6` `Premium_LRS` disk; regional B-series v2 allowlist option) | **`local`** (tuned PG 16 on VM, default) **or** **`flexible`** (Free-Tier Azure Database for PostgreSQL Flexible Server `Standard_B1ms` Burstable, PG 16, `32 GiB`, `autoGrow: Disabled`, `sslmode=verify-full`) | **Mode A:** `0` inbound allow NSG rules. **Mode B:** strictly `80/tcp` + `443/tcp`. (`0` `22/tcp`; Flexible PG locked to VM `/32` or opt-in private VNet.) | **12 months** (`750 h/mo` `B1s`, `2 x 64 GiB` `P6` `Premium_LRS` SSD, `750 h/mo` `B1ms` PG + `32 GiB` storage, `750 h/mo` 1 public IPv4, `15 GB/mo` egress) |
 
 <!-- mdformat on -->
 
@@ -430,15 +434,17 @@ log_statement = 'none'
 
 #### AWS Free Tier (`tools/deploy/cloud/aws/cloudformation.yaml`)
 
--   **1-Click Launch URL:**
-    `https://console.aws.amazon.com/cloudformation/home#/stacks/quickcreate?templateURL=https%3A%2F%2Fimpromptu-cloud-templates.s3.amazonaws.com%2F<tag>%2Fcloudformation.yaml&stackName=impromptu&param_PostgresMode=local&param_InstanceType=t3.micro`
-    (CloudFormation `quickcreate` requires an S3 HTTPS `templateURL` `<= 1 MB`;
-    `.github/workflows/release.yml` publishes the exact version-pinned
-    `cloudformation.yaml` recorded in `SHA256SUMS` and `manifest.json`, with
-    offline `"Upload a template file"` parity from
-    `tools/deploy/cloud/aws/cloudformation.yaml`; rendered EC2 `UserData` stays
-    strictly `<= 14 KiB` raw / gzipped under EC2's `16 KiB` cap; zero secret
-    parameters ever appear in the URL).
+-   **Deploy Script:** `tools/deploy/cloud/aws/launch.sh` (or `launch.sh`
+    `--provider aws --region <r> --postgres-mode <local|rds>`
+    `--instance-type <sku> --connect-mode <tailscale|pairing>`).
+    Downloads and Ed25519-verifies the version-pinned `cloudformation.yaml`
+    published by `.github/workflows/release.yml` (recorded in `SHA256SUMS` and
+    `manifest.json`), enforces `<= 51,200` bytes so
+    `aws cloudformation deploy --template-file` uploads directly with zero S3
+    bucket or mirror, and passes parameters (including `NoEcho` secrets) via a
+    `0600` `--parameter-overrides file://` JSON file shredded on exit (AWS CLI
+    v2 required; rendered EC2 `UserData` stays strictly `<= 14 KiB` raw under
+    EC2's `16 KiB` cap; zero secret parameters ever appear in `argv`).
 -   **Parameters (all have working defaults for true 1-click deploy):**
     -   `InstanceType`: `String`, default `t3.micro`,
         `AllowedValues: [t3.micro, t2.micro, t4g.micro]` (`t2.micro` covers
@@ -503,11 +509,13 @@ log_statement = 'none'
 
 #### GCP Always-Free Tier (`tools/deploy/cloud/gcp/`)
 
--   **1-Click Launch URL:**
-    `https://console.cloud.google.com/cloudshell/open?cloudshell_git_repo=https%3A%2F%2Fgithub.com%2Fdanielsuo%2Fimpromptu&cloudshell_git_branch=main&cloudshell_working_dir=tools%2Fdeploy%2Fcloud%2Fgcp&cloudshell_tutorial=cloudshell-tutorial.md`
-    (Cloud Shell is free and pre-installs `terraform` and `gcloud`; the tutorial
-    runs `./launch.sh` in one click with optional `IMP_GCP_REGION` and
-    `IMP_POSTGRES_MODE` flags).
+-   **Deploy Script:** `tools/deploy/cloud/gcp/launch.sh` (or `launch.sh`
+    `--provider gcp --region <r> --postgres-mode <local|external>`
+    `--connect-mode <tailscale|pairing>`), running directly via local `gcloud`
+    and `terraform >= 1.9.0` (supports `--dry-run`, `--destroy`,
+    `--no-retain-storage`, and `--state-dir`; standalone piped mode persists
+    `0600` `terraform.tfstate` under
+    `${XDG_STATE_HOME:-$HOME/.local/state}/impromptu/cloud/gcp/<project>-<name>/`).
 -   **Validated Inputs (`variables.tf` — fail closed against non-free SKUs):**
     -   `region`: default `"us-west1"`, Terraform `validation` enforces
         `contains(["us-west1", "us-central1", "us-east1"], var.region)` unless
@@ -556,7 +564,7 @@ log_statement = 'none'
         once to namespace `impromptu/pairing_url` guest attribute (readable only
         by project IAM holders with `compute.instances.getGuestAttributes`);
         `launch.sh` polls until present, prints the clickable link directly in
-        Cloud Shell, and immediately deletes the guest attribute (with an on-VM
+        the terminal, and immediately deletes the guest attribute (with an on-VM
         15-minute `systemd-run --on-active=15m` self-delete backstop).
 -   **Explicit 1 GB/Month Egress-Budget Guardrails:**
     -   Inbound traffic to GCE (including downloading `imp` releases, `apt`
@@ -586,24 +594,28 @@ log_statement = 'none'
 
 #### Azure Free Tier (`tools/deploy/cloud/azure/`)
 
--   **1-Click Launch URL:**
-    `https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Ftools%2Fdeploy%2Fcloud%2Fazure%2Fazuredeploy.json/createUIDefinitionUri/https%3A%2F%2Fraw.githubusercontent.com%2Fdanielsuo%2Fimpromptu%2Fmain%2Ftools%2Fdeploy%2Fcloud%2Fazure%2FcreateUiDefinition.json`
-    (`main.bicep` compiles deterministically to `azuredeploy.json`, gated in
-    CI).
+-   **Deploy Script:** `tools/deploy/cloud/azure/launch.sh` (or `launch.sh`
+    `--provider azure --region <r> --postgres-mode <local|flexible>`
+    `--instance-type <sku> --connect-mode <tailscale|pairing>`). Downloads and
+    Ed25519-verifies the version-pinned `azuredeploy.json` (`main.bicep`
+    compiles deterministically to `azuredeploy.json`, gated in CI) and runs
+    `az deployment group create --template-file ... --parameters @<0600 file>`
+    with zero Azure Portal redirect or S3 mirror.
 -   **Parameters:**
     -   `vmSize`: `string`, default `'Standard_B1s'`,
         `@allowed(['Standard_B1s', 'Standard_B2pts_v2', 'Standard_B2ats_v2'])`
         (`Standard_B1s` `1` vCPU / `1 GiB` RAM default; v2 SKUs available for
-        regions restricting `B1s` free-tier placement, labeled with exact
-        free-tier check notice in `createUiDefinition.json`).
-    -   `osDiskSizeGB`: `int`, default `64` (`@minValue(30)`, `@maxValue(64)`),
+        regions restricting `B1s` free-tier placement).
+    -   `osDiskSizeGB`: `int`, default `64` (`@minValue(33)`, `@maxValue(64)`),
         `storageAccountType: 'Premium_LRS'` (tier `P6`, matching Azure's
         12-month `2 x 64 GiB P6` free-tier managed disk allowance and supported
-        by `Standard_B1s` and `Standard_B2{pts,ats}_v2`; billable
-        `StandardSSD_LRS` `E6` is rejected unless `allowPaidSku == true`),
+        by `Standard_B1s` and `Standard_B2{pts,ats}_v2`; `<= 32 GiB` billable
+        `P4` is excluded and billable `StandardSSD_LRS` `E6` is rejected unless
+        `allowPaidSku == true`),
         `deleteOption: 'Detach'` default (configurable `'Delete'`).
-    -   `imageReference`: `Canonical` / `ubuntu-24_04-lts-gen2` / `server` /
-        `latest` (rolling Gen2 Ubuntu 24.04 LTS).
+    -   `imageReference`: `Canonical` / `ubuntu-24_04-lts` / `server` (or
+        `server-arm64` for `Standard_B2pts_v2`) / `latest` (rolling Gen2 Ubuntu
+        24.04 LTS; Gen1 uses `server-gen1`).
     -   `postgresMode`: `string`, default `'local'`,
         `@allowed(['local', 'flexible'])`.
     -   `flexibleNetworkMode`: `string`, default `'vm-ip-only'`,
@@ -635,7 +647,7 @@ log_statement = 'none'
         Gateway, zero Load Balancer, single Standard static IPv4 (`750 h/mo`
         free for 12 months).
     -   `outputs`: `workbenchUrl` (Tailscale HTTPS URL in Mode A, or one-time
-        pairing link / 1-click Cloud Shell retrieval command in Mode B),
+        pairing link / `az vm run-command invoke` retrieval command in Mode B),
         `connectMode`, `postgresMode`, and `freeTierNotice`.
 
 ### 2.5 Honest Free-Tier Eligibility, Cost Guardrails & Clean Teardown
@@ -859,7 +871,7 @@ third-party accounts and zero owned domains):
         /var/lib/impromptu/slots/current/bin/imp pair --regenerate
         --cloud-bootstrap [--ttl 900] [--add-device]` (runnable with zero SSH
         keys via AWS EC2 Instance Connect, GCP browser serial/IAP console, or
-        Azure Cloud Shell `az vm run-command invoke`):
+        Azure CLI `az vm run-command invoke`):
         -   Refuses with `E_OWNER_ALREADY_PAIRED` (exit `4`) if an active owner
             device already exists in `devices.db` unless `--add-device` is
             explicitly passed (preventing accidental owner takeover).
@@ -1725,13 +1737,14 @@ hunt through `Settings` to discover 1-click cloud setup:
             `One-time pairing link · no extra account`), (c) region
             `<imp-select>` constrained to free-tier-eligible regions, (d)
             collapsible 2-line eligibility & `$1` budget-alert summary, and (e)
-            **`Launch on <Cloud> ->`** opening the exact parameterized
-            CloudFormation / Cloud Shell / Azure Portal URL in a new tab
-            (`rel="noopener noreferrer"`). **Security rule:** No secret
-            (`TailscaleAuthKey`, external `DATABASE_URL`, or pairing token) is
-            **ever** interpolated into the launch URL query string or saved to
-            `localStorage`; sensitive values are entered directly into the cloud
-            console's `NoEcho` / `sensitive` / `@secure()` field.
+            script-first deploy actions (**Deploy via script with `@lead`** and
+            **Copy deploy script**) emitting the exact parameterized
+            `tools/deploy/cloud/launch.sh` command (zero browser console
+            redirects). **Security rule:** No secret (`TailscaleAuthKey`,
+            external `DATABASE_URL`, DB password, or pairing token) is **ever**
+            interpolated into the script command `argv` or saved to
+            `localStorage`; sensitive values are supplied via a `0600`/`0400`
+            file, environment variable, or silent `/dev/tty` prompt.
         -   **Step 2 — Connect Your Instance (Zero SSH):** Single input
             accepting either `https://imp.<tailnet>.ts.net` (Mode A) or the
             `https://<host>/?pair=<token>` pairing link from the cloud Outputs
@@ -1896,7 +1909,7 @@ wired into `tools/verify/doctor.sh --strict`, `tools/verify/test.sh`, and
         `pairing`, `0` `tcp:22`, `sensitive = true` on secrets, and
         `shellcheck -S warning` on `launch.sh`.
     -   **Azure:** `az bicep build` byte-for-byte parity check against
-        `tools/deploy/cloud/azure/azuredeploy.json` + ARM & `createUiDefinition.json`
+        `tools/deploy/cloud/azure/azuredeploy.json` + ARM
         schema/policy check asserting `Standard_B1s` default, `Premium_LRS`
         (tier `P6`) `<= 64 GiB` (rejecting billable `StandardSSD_LRS` `E6`),
         Flexible Server `Standard_B1ms <= 32 GiB` with `autoGrow: 'Disabled'`
@@ -2144,7 +2157,7 @@ Wave 3 (continuous ratchet lock-in):                [C7 3-Tier Anti-Staleness CI
 
 | Card | Single Concern | Exclusive File Slice (`0%` Overlap Across Parallel Cards) | Depends On | Invariants & Oracles Closed |
 |---|---|---|---|---|
-| **`C1`** | Shared `1 GiB` hardened `cloud-init`, tuned PG 16 drop-in, `systemd`/Caddy units, Ed25519 `SHA256SUMS.sig` release signing, `manifest.json`, and 1-click AWS CloudFormation, GCP Cloud Shell Terraform/`launch.sh`, & Azure Bicep/ARM templates (plus honest free-tier/budget docs in `tools/deploy/cloud/README.md`) | `tools/deploy/cloud/**`, `.github/workflows/release.yml` | None | `INV-CLOUD-01`, `INV-CLOUD-02` (bootstrap), `INV-CLOUD-03` (`T-CLOUD-01..03`) |
+| **`C1`** | Shared `1 GiB` hardened `cloud-init`, tuned PG 16 drop-in, `systemd`/Caddy units, Ed25519 `SHA256SUMS.sig` release signing, `manifest.json`, and script-based AWS CloudFormation, GCP Terraform, & Azure Bicep/ARM templates + `launch.sh` scripts (plus honest free-tier/budget docs in `tools/deploy/cloud/README.md`) | `tools/deploy/cloud/**`, `.github/workflows/release.yml` | None | `INV-CLOUD-01`, `INV-CLOUD-02` (bootstrap), `INV-CLOUD-03` (`T-CLOUD-01..03`) |
 | **`C2`** | Zero-SSH connection & pairing security: Mode A Tailscale first-owner CAS claim (`TailscaleOwnerLogin`, human-only check, Funnel `403`) + Mode B `256-bit` `15-min` single-use bootstrap token, `HttpOnly; Secure; SameSite=Strict` (`__Host-`) cookies, `GET` non-burn + instant URL strip, 5-attempt global lockout, and `imp pair --regenerate --cloud-bootstrap` | `state/http/src/{auth,device_auth,device_auth_handlers,tailscale}.rs`, `state/http/tests/cloud_pairing_test.rs`, `imp/src/cli/pair.rs` *(post-`W5`: `state/http/**`, `imp/src/cli/pair.rs`)* | None | `INV-CLOUD-04`, `INV-CLOUD-05` (`T-CLOUD-04`, `T-CLOUD-05`) |
 | **`C3`** | Headless in-browser provider auth backend: Path C 10-point raw pre-`reqwest::Url::parse` zero-SSRF PGID+port+state-pinned loopback OAuth callback bridge + spawn-piped OOB code bridge, volatile `P-256` HPKE `system:host_seal_key` (`hpke-p256-hkdf-sha256-aes256gcm`) for Direct-Store `setup.{secret_set_sealed,auth_callback_sealed}`, `0600` `provider-homes/*` scoping, and `claude`/`codex`/`gemini`/`acp` (`agy`, `gemini`, `opencode`) `[setup.auth]` metadata | `packages/services/Cargo.toml` *(workspace `p256`, `aes-gcm`, `subtle`; `0` new external crates)*, `packages/services/src/{plugin_setup/auth.rs,secrets.rs}`, `packages/services/tests/loopback_oauth_bridge_test.rs`, `clients/web/src/{api.rs,plugin_setup_rpc.rs}`, `packages/{claude,codex,gemini,acp}/plugin.toml` | None | `INV-CLOUD-06`, `INV-CLOUD-07`, `INV-CLOUD-08` (vault/homes) (`T-CLOUD-06`, `T-CLOUD-07`) |
 | **`C4`** | Universal streaming `imp state mirror` (`--from`, `--to`, `--follow`, `--status` over out-of-band `run/mirror_state.json` with `lag_events`/`lag_ms`/`bytes_synced` + pure 7-section injective `imp-state-parity-v1` SHA-256 digest), in-process `imp state backup`, and atomic `imp state migrate --cutover` (`maintenance_drain`, strict `read_only_fenced`, verified snapshot + `postgres.env.bak`, parity gate, opt-in HPKE `--secrets=transfer`) + 1-command `--rollback` (`source-resume`, `freeze-reverse`, `snapshot`) | `core/src/state/{mod.rs,parity.rs}`, `state/postgres/src/{mirror,mirror_tables,cutover}.rs`, `state/postgres/tests/state_mirror_migrate_test.rs`, `imp/src/{store_server,state_migrate}.rs` *(post-`W5`: `core/src/state/{mod.rs,parity.rs}`, `packages/postgres-store/**`, `imp/src/`)* | None *(HPKE `--secrets=transfer` wires `C3` helper when merged)* | `INV-CLOUD-08` (migrate), `INV-CLOUD-09`, `INV-CLOUD-10`, `INV-CLOUD-11` (`T-CLOUD-08..11`) |

@@ -475,8 +475,12 @@ jobs:
           if not ok:
             raise SystemExit(f"Azure SKU {want} unavailable or restricted in target region")
           PY
-              az vm image list --location "${CANARY_REGION}" --publisher Canonical \
-                --offer ubuntu-24_04-lts-gen2 --sku server --all --query '[-1].version' --output tsv >/dev/null
+              AZ_IMG_VER="$(az vm image list --location "${CANARY_REGION}" --publisher Canonical \
+                --offer ubuntu-24_04-lts --sku server --all --query '[-1].version' --output tsv)"
+              if [[ -z "${AZ_IMG_VER}" ]]; then
+                echo "Azure Canonical:ubuntu-24_04-lts:server image not found in ${CANARY_REGION}" >&2
+                exit 1
+              fi
               ;;
           esac
 

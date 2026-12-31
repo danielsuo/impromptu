@@ -17,8 +17,8 @@ param vmName string = 'impromptu'
 ])
 param vmSize string = 'Standard_B1s'
 
-@description('OS managed disk size in GiB (64 GiB maps to Azure 12-month free-tier P6 Premium_LRS).')
-@minValue(30)
+@description('OS managed disk size in GiB (33-64 GiB maps to Azure 12-month free-tier P6 Premium_LRS; <=32 GiB is billable P4).')
+@minValue(33)
 @maxValue(64)
 param osDiskSizeGB int = 64
 
@@ -82,7 +82,7 @@ param adminPublicKey string = ''
 
 var releaseTag = 'v0.0.1'
 var releaseBaseUrl = 'https://github.com/danielsuo/impromptu/releases'
-var cloudBundleSha256 = 'd6cfd421f484cbf47a58f61b4c0ee5123c10303a0b47612e9dc2799ad6e53f81'
+var cloudBundleSha256 = 'e40f0663975c70eae18fca0f4b223027d3f9fcc3086eb12e9638e6e032c3c644'
 var cloudInitStage0Template = loadTextContent('../cloud-init-stage0.yaml.tmpl')
 
 var adminUsername = 'impadmin'
@@ -340,7 +340,7 @@ resource pgDatabase 'Microsoft.DBforPostgreSQL/flexibleServers/databases@2024-08
   name: 'impromptu'
   properties: {
     charset: 'UTF8'
-    collation: 'C.UTF-8'
+    collation: 'C.utf8'
   }
 }
 
@@ -384,7 +384,7 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-03-01' = {
     storageProfile: {
       imageReference: {
         publisher: 'Canonical'
-        offer: 'ubuntu-24_04-lts-gen2'
+        offer: 'ubuntu-24_04-lts'
         sku: imageSku
         version: 'latest'
       }

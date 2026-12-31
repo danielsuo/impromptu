@@ -22,6 +22,7 @@ import os
 import pathlib
 import platform
 import re
+import runpy
 import shutil
 import ssl
 import stat
@@ -35,16 +36,59 @@ import tomllib
 from typing import Any
 import unittest
 
+
+def _maybe_exec_python3_shim() -> None:
+  """Allow a single-file test launcher to serve as `python3` for subshells."""
+  if os.environ.get("IMP_CLOUD_TEST_PY_SHIM") != "1":
+    return
+  os.environ.pop("IMP_CLOUD_TEST_PY_SHIM", None)
+  args = sys.argv[1:]
+  while args and args[0] == "-B":
+    args = args[1:]
+  if not args:
+    sys.exit(0)
+  if args[0] in ("-", "-c"):
+    if args[0] == "-":
+      code = sys.stdin.read()
+      sys.argv = args
+    else:
+      code = args[1]
+      sys.argv = ["-c", *args[2:]]
+    fd, tmp_path = tempfile.mkstemp(prefix="imp_py3_", suffix=".py")
+    try:
+      with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(code)
+      runpy.run_path(tmp_path, run_name="__main__")
+    finally:
+      if os.path.exists(tmp_path):
+        os.unlink(tmp_path)
+    sys.exit(0)
+  sys.argv = args
+  runpy.run_path(args[0], run_name="__main__")
+  sys.exit(0)
+
+
+_maybe_exec_python3_shim()
+
 yaml: Any = (
     importlib.import_module("yaml")
     if importlib.util.find_spec("yaml") is not None
     else None
 )
 
-CLOUD_DIR = pathlib.Path(__file__).resolve().parent
+_HERE = pathlib.Path(__file__).absolute().parent
+CLOUD_DIR = (
+    _HERE
+    if (_HERE / "render.py").is_file()
+    else pathlib.Path(__file__).resolve().parent
+)
 REPO_ROOT = CLOUD_DIR.parent.parent.parent
 RELEASE_YML = REPO_ROOT / ".github" / "workflows" / "release.yml"
 MIB = 1024 * 1024
+UNPROVISIONED_PUBKEY_STUB = (
+    "# Impromptu Ed25519 release-signing SPKI public key\n"
+    "# STATUS: UNPROVISIONED\n"
+)
 
 _SPEC = importlib.util.spec_from_file_location(
     "cloud_render", CLOUD_DIR / "render.py"
@@ -205,9 +249,13 @@ class _LocalHttpsServer:
     self.cert = cert_dir / "srv.crt"
     self.key = cert_dir / "srv.key"
     self.requests: list[str] = []
+    cnf = cert_dir / "openssl.cnf"
+    cnf.write_text("[req]\ndistinguished_name = dn\n[dn]\n", encoding="ascii")
     res = _run([
         "openssl",
         "req",
+        "-config",
+        str(cnf),
         "-x509",
         "-newkey",
         "ec",
@@ -261,18 +309,55 @@ class CloudTemplatesTest(unittest.TestCase):
   @classmethod
   def setUpClass(cls) -> None:
     super().setUpClass()
+    cls._orig_path = os.environ.get("PATH", "")
+    cls._shim_dir = pathlib.Path(tempfile.mkdtemp(prefix="imp-cloud-shim-"))
+    need_prepend = False
+    if sys.executable and shutil.which("python3"):
+      cls.python_bin = sys.executable
+    else:
+      argv0 = os.path.abspath(sys.argv[0])
+      py_shim = cls._shim_dir / "python3"
+      py_shim.write_text(
+          f'#!/bin/sh\nexec env IMP_CLOUD_TEST_PY_SHIM=1 "{argv0}" "$@"\n',
+          encoding="utf-8",
+      )
+      py_shim.chmod(0o755)
+      cls.python_bin = str(py_shim)
+      need_prepend = True
+    curl_bin = os.environ.get("CURL_BIN", "")
+    if curl_bin and not shutil.which("curl"):
+      curl_abs = pathlib.Path(curl_bin).resolve()
+      if curl_abs.is_file():
+        (cls._shim_dir / "curl").symlink_to(curl_abs)
+        need_prepend = True
+    if need_prepend:
+      os.environ["PATH"] = f"{cls._shim_dir}:{cls._orig_path}"
     cls.manifest = json.loads(
         (CLOUD_DIR / "manifest.json").read_text(encoding="utf-8")
     )
     cls.static_files = _static_files_map()
 
+  @classmethod
+  def tearDownClass(cls) -> None:
+    os.environ["PATH"] = cls._orig_path
+    shutil.rmtree(cls._shim_dir, ignore_errors=True)
+    super().tearDownClass()
+
   def test_render_check_and_zero_rust_crates(self) -> None:
     self.assertEqual(render.main(["--cloud-dir", str(CLOUD_DIR), "--check"]), 0)
     for path in CLOUD_DIR.rglob("*"):
       if path.is_file():
+        if "__pycache__" in path.parts or path.suffix == ".pyc":
+          continue
         self.assertNotEqual(path.name, "Cargo.toml")
         self.assertNotEqual(path.suffix, ".rs")
         raw = path.read_bytes()
+        if (
+            path.name == "__init__.py"
+            and not raw
+            and os.environ.get("TEST_SRCDIR")
+        ):
+          continue
         self.assertNotIn(b"\t", raw, f"literal tab in {path}")
         self.assertTrue(
             raw.endswith(b"\n"), f"missing trailing newline: {path}"
@@ -305,9 +390,30 @@ class CloudTemplatesTest(unittest.TestCase):
       m = json.loads((out1 / "manifest.json").read_text(encoding="utf-8"))
       self.assertEqual(m["release_tag"], "v1.2.3-rc.1")
       self.assertEqual(m["artifacts"]["azuredeploy_asset"], "azuredeploy.json")
-      self.assertIn("v1.2.3-rc.1", m["providers"]["aws"]["template_url"])
-      self.assertIn("v1.2.3-rc.1", m["providers"]["aws"]["default_launch_url"])
-      self.assertIn("v1.2.3-rc.1", m["providers"]["azure"]["template_url"])
+      self.assertNotIn("s3_mirror_status", m["artifacts"])
+      self.assertNotIn("s3_template_bucket", m["artifacts"])
+      self.assertEqual(
+          m["providers"]["aws"]["template_url"],
+          "https://github.com/danielsuo/impromptu/releases/download/v1.2.3-rc.1/cloudformation.yaml",
+      )
+      self.assertEqual(
+          m["providers"]["azure"]["template_url"],
+          "https://github.com/danielsuo/impromptu/releases/download/v1.2.3-rc.1/azuredeploy.json",
+      )
+      staged_man_txt = (out1 / "manifest.json").read_text(encoding="utf-8")
+      for banned in (
+          "s3.amazonaws.com",
+          "cloudshell",
+          "portal.azure.com",
+          "console.aws.amazon.com",
+          "launch_url_template",
+          "default_launch_url",
+      ):
+        self.assertNotIn(banned, staged_man_txt)
+      self.assertLessEqual(
+          len((out1 / "cloudformation.yaml").read_bytes()),
+          render.MAX_AWS_TEMPLATE_BYTES,
+      )
       bundle_sha = render.sha256_hex(
           (out1 / "cloud-init.bundle.json").read_bytes()
       )
@@ -690,7 +796,7 @@ class CloudTemplatesTest(unittest.TestCase):
         cfg_p = pathlib.Path(td) / f"{mode}-{bool(owner)}.toml"
         res = _run(
             [
-                sys.executable,
+                self.python_bin,
                 "-",
                 str(cfg_p),
                 mode,
@@ -732,11 +838,16 @@ class CloudTemplatesTest(unittest.TestCase):
 
   def test_shell_and_python_syntax_and_optional_shellcheck(self) -> None:
     scripts = {
-        "gcp/launch.sh": (
-            (CLOUD_DIR / "gcp" / "launch.sh").read_text(encoding="utf-8")
-        ),
-        "stage0.sh": render.STAGE0_SCRIPT,
+        rel: (CLOUD_DIR / rel).read_text(encoding="utf-8")
+        for rel in (
+            "lib.sh",
+            "launch.sh",
+            "aws/launch.sh",
+            "gcp/launch.sh",
+            "azure/launch.sh",
+        )
     }
+    scripts["stage0.sh"] = render.STAGE0_SCRIPT
     for path, item in self.static_files.items():
       if path.endswith(".sh"):
         scripts[path] = item["content"]
@@ -787,14 +898,21 @@ class CloudTemplatesTest(unittest.TestCase):
           render.inspect_signing_key(pub.read_text(encoding="utf-8"))[0],
           "pinned",
       )
+      unprov_pub = tmp / "unprovisioned.pub"
+      unprov_pub.write_text(UNPROVISIONED_PUBKEY_STUB, encoding="utf-8")
+      self.assertEqual(
+          render.inspect_signing_key(UNPROVISIONED_PUBKEY_STUB)[0],
+          "unprovisioned",
+      )
       self.assertEqual(
           render.inspect_signing_key(
               (CLOUD_DIR / "release-signing-key.pub").read_text(
                   encoding="utf-8"
               )
           )[0],
-          "unprovisioned",
+          "pinned",
       )
+      self.assertEqual(self.manifest["signing"]["public_key_status"], "pinned")
 
       installer = tmp / "install-release.sh"
       installer.write_text(
@@ -893,11 +1011,11 @@ class CloudTemplatesTest(unittest.TestCase):
         good_tar = _make_tar()
         bundle_bytes, bundle_sha = render.build_static_bundle(CLOUD_DIR)
 
-        # (0) Unprovisioned repo release-signing-key.pub fails closed.
+        # (0) Unprovisioned release-signing-key.pub fails closed.
         _publish({archive_name: good_tar})
         env_unprov = dict(
             base_env,
-            IMP_SIGNING_PUBKEY=str(CLOUD_DIR / "release-signing-key.pub"),
+            IMP_SIGNING_PUBKEY=str(unprov_pub),
         )
         self.assertNotEqual(
             _run([str(installer)], env=env_unprov).returncode, 0
@@ -1081,10 +1199,7 @@ class CloudTemplatesTest(unittest.TestCase):
     self.assertEqual(
         doc["jobs"]["publish"]["permissions"], {"contents": "write"}
     )
-    self.assertEqual(
-        doc["jobs"]["publish-cloud-s3"]["permissions"],
-        {"contents": "read", "id-token": "write"},
-    )
+    self.assertNotIn("publish-cloud-s3", doc["jobs"])
     targets = set()
     for jname in ("build-server", "build-macos-x64"):
       for m in doc["jobs"][jname]["strategy"]["matrix"]["include"]:
@@ -1106,9 +1221,7 @@ class CloudTemplatesTest(unittest.TestCase):
       _run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(k1)])
       _run(["openssl", "pkey", "-in", str(k1), "-pubout", "-out", str(p1)])
       _run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(k2)])
-      unprov = (CLOUD_DIR / "release-signing-key.pub").read_text(
-          encoding="utf-8"
-      )
+      unprov = UNPROVISIONED_PUBKEY_STUB
 
       def _exec_sign(
           pub_txt: str, priv_txt: str
@@ -1166,161 +1279,21 @@ class CloudTemplatesTest(unittest.TestCase):
       self.assertIn("signed=true", out)
       self.assertEqual(len((dist / "SHA256SUMS.sig").read_bytes()), 64)
 
-      # Verify publish hashes/uploads azuredeploy.json and publish-cloud-s3
-      # verifies SHA256SUMS.sig, uses ?/& OIDC separator, and clamps session.
+      # Verify publish hashes/uploads azuredeploy.json and cloudformation.yaml,
+      # and build-server stamps embedded manifest.json before cargo build.
       pub_runs = "\n".join(
           s.get("run", "") for s in doc["jobs"]["publish"]["steps"]
       )
       self.assertGreaterEqual(pub_runs.count("azuredeploy.json"), 2)
-      s3_steps = doc["jobs"]["publish-cloud-s3"]["steps"]
-      self.assertEqual(
-          s3_steps[0]["with"]["sparse-checkout"],
-          "tools/deploy/cloud/release-signing-key.pub",
-      )
-      self.assertIs(s3_steps[0]["with"]["persist-credentials"], False)
-      mirror_script = [s for s in s3_steps if s.get("id") == "mirror"][0]["run"]
-
-      def _exec_mirror(
-          pub_txt: str,
-          oidc_url: str,
-          rel_tag: str,
-          sig_mode: str = "valid",
-      ) -> tuple[int, str, str]:
-        ws = pathlib.Path(tempfile.mkdtemp(dir=tmp))
-        rt = pathlib.Path(tempfile.mkdtemp(dir=tmp))
-        src = pathlib.Path(tempfile.mkdtemp(dir=tmp))
-        fbin = pathlib.Path(tempfile.mkdtemp(dir=tmp))
-        (ws / "tools" / "deploy" / "cloud").mkdir(parents=True)
-        (
-            ws / "tools" / "deploy" / "cloud" / "release-signing-key.pub"
-        ).write_text(pub_txt, encoding="utf-8")
-        assets = {
-            "azuredeploy.json": b'{"ok":true}\n',
-            "cloudformation.yaml": b"AWSTemplateFormatVersion: '2010-09-09'\n",
-            "manifest.json": b'{"release_tag":"x"}\n',
-        }
-        sum_lines = []
-        for fname, data in sorted(assets.items()):
-          (src / fname).write_bytes(data)
-          sum_lines.append(f"{render.sha256_hex(data)}  {fname}\n")
-        sums = src / "SHA256SUMS"
-        sums.write_text("".join(sum_lines), encoding="ascii")
-        if sig_mode in ("valid", "tampered"):
-          sig_p = src / "SHA256SUMS.sig"
-          _run([
-              "openssl",
-              "pkeyutl",
-              "-sign",
-              "-inkey",
-              str(k1),
-              "-rawin",
-              "-in",
-              str(sums),
-              "-out",
-              str(sig_p),
-          ])
-          if sig_mode == "tampered":
-            raw = bytearray(sig_p.read_bytes())
-            raw[0] ^= 0x01
-            sig_p.write_bytes(bytes(raw))
-        aws_log = rt / "aws.log"
-        curl_log = rt / "curl.log"
-        (fbin / "gh").write_text(
-            "#!/bin/sh\nset -e\ndir=''\n"
-            "while [ $# -gt 0 ]; do\n"
-            '  case "$1" in\n'
-            '    --dir) dir="$2"; shift 2 ;;\n'
-            f'    --pattern) cp "{src}/$2" "$dir/$2"; shift 2 ;;\n'
-            "    *) shift ;;\n"
-            "  esac\ndone\n",
-            encoding="utf-8",
-        )
-        (fbin / "curl").write_text(
-            "#!/bin/sh\nset -e\ncfg=''; out=''\n"
-            "while [ $# -gt 0 ]; do\n"
-            '  case "$1" in\n'
-            '    -K) cfg="$2"; shift 2 ;;\n'
-            '    -o) out="$2"; shift 2 ;;\n'
-            "    *) shift ;;\n"
-            "  esac\ndone\n"
-            f'cp "$cfg" "{curl_log}"\n'
-            'printf \'{"value":"tok.jwt"}\\n\' > "$out"\n',
-            encoding="utf-8",
-        )
-        (fbin / "aws").write_text(
-            "#!/bin/sh\n"
-            'printf "%s | %s\\n" "$AWS_ROLE_SESSION_NAME" "$*" >>'
-            f' "{aws_log}"\n',
-            encoding="utf-8",
-        )
-        for tool in ("gh", "curl", "aws"):
-          (fbin / tool).chmod(0o755)
-        env = dict(
-            os.environ,
-            PATH=f"{fbin}:{os.environ['PATH']}",
-            GITHUB_WORKSPACE=str(ws),
-            RUNNER_TEMP=str(rt),
-            RELEASE_TAG=rel_tag,
-            S3_BUCKET="test-bucket",
-            ACTIONS_ID_TOKEN_REQUEST_URL=oidc_url,
-            ACTIONS_ID_TOKEN_REQUEST_TOKEN="oidc-secret",
-        )
-        res = _run(["bash", "-c", mirror_script], env=env)
-        self.assertFalse((rt / "cloud-s3").exists())
-        a_txt = aws_log.read_text(encoding="utf-8") if aws_log.exists() else ""
-        c_txt = (
-            curl_log.read_text(encoding="utf-8") if curl_log.exists() else ""
-        )
-        return res.returncode, a_txt, c_txt
-
-      long_tag = "v1.2.3-prerelease." + "a" * 60
-      rc, a_txt, c_txt = _exec_mirror(
-          p1.read_text(encoding="utf-8"),
-          "https://token.example.invalid/oidc",
-          long_tag,
-      )
-      self.assertEqual(rc, 0)
-      self.assertIn(
-          "url ="
-          ' "https://token.example.invalid/oidc?audience=sts.amazonaws.com"',
-          c_txt,
-      )
-      for fname in ("cloudformation.yaml", "azuredeploy.json", "manifest.json"):
-        self.assertIn(f"s3://test-bucket/{long_tag}/{fname}", a_txt)
-      for ln in a_txt.splitlines():
-        sess = ln.split(" | ", 1)[0]
-        self.assertEqual(len(sess), 64)
-        self.assertEqual(sess, f"impromptu-release-{long_tag}"[:64])
-
-      rc, _, c_txt = _exec_mirror(
-          p1.read_text(encoding="utf-8"),
-          "https://token.example.invalid/oidc?api-version=2.0",
-          "v1.2.3",
-      )
-      self.assertEqual(rc, 0)
-      self.assertIn(
-          "?api-version=2.0&audience=sts.amazonaws.com",
-          c_txt,
-      )
-
-      for bad_mode in ("tampered", "missing"):
-        rc, a_txt, _ = _exec_mirror(
-            p1.read_text(encoding="utf-8"),
-            "https://token.example.invalid/oidc",
-            "v1.2.3",
-            sig_mode=bad_mode,
-        )
-        self.assertNotEqual(rc, 0, bad_mode)
-        self.assertEqual(a_txt, "", bad_mode)
-
-      rc, a_txt, _ = _exec_mirror(
-          unprov,
-          "https://token.example.invalid/oidc",
-          "v1.2.3",
-          sig_mode="missing",
-      )
-      self.assertEqual(rc, 0)
-      self.assertIn("s3://test-bucket/v1.2.3/azuredeploy.json", a_txt)
+      self.assertGreaterEqual(pub_runs.count("cloudformation.yaml"), 2)
+      bs_steps = doc["jobs"]["build-server"]["steps"]
+      step_ids = [s.get("id") for s in bs_steps]
+      stamp_idx = step_ids.index("stamp-cloud-manifest")
+      build_idx = step_ids.index("build")
+      self.assertLess(stamp_idx, build_idx)
+      self.assertIn("tools/deploy/cloud/render.py", bs_steps[stamp_idx]["run"])
+      self.assertNotIn("S3_BUCKET", bs_steps[stamp_idx].get("env", {}))
+      self.assertNotIn("S3_BUCKET", bs_steps[build_idx].get("env", {}))
 
   def test_t_cloud_03_imds_wireserver_nftables_rules(self) -> None:
     guard_src = self.static_files["/usr/local/libexec/impromptu-imds-guard.sh"][
@@ -1440,7 +1413,7 @@ class CloudTemplatesTest(unittest.TestCase):
         tx_file.write_text(str(tx_bytes) + "\n", encoding="utf-8")
         res = _run(
             [
-                sys.executable,
+                self.python_bin,
                 str(script),
                 "--state-dir",
                 str(state),
@@ -1573,6 +1546,10 @@ class CloudTemplatesTest(unittest.TestCase):
             "HttpPutResponseHopLimit": 1,
         },
     )
+    self.assertEqual(
+        set(resources["ImpInstance"]["DependsOn"]),
+        {"ImpPublicDefaultRoute", "ImpPublicSubnetRouteAssoc"},
+    )
     self.assertIs(inst["Monitoring"], False)
     self.assertEqual(inst["CreditSpecification"], {"CPUCredits": "standard"})
     ebs = inst["BlockDeviceMappings"][0]["Ebs"]
@@ -1628,7 +1605,9 @@ class CloudTemplatesTest(unittest.TestCase):
 
     cfn_lint = shutil.which("cfn-lint")
     if cfn_lint:
-      res = _run([cfn_lint, str(cfn_path)])
+      # W1011 ignored: RdsMasterPassword uses NoEcho + first-boot rotation
+      # instead of a billable AWS Secrets Manager secret.
+      res = _run([cfn_lint, "-i", "W1011", "--", str(cfn_path)])
       self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
   def test_t_cloud_03_gcp_terraform_and_launch_sh(self) -> None:
@@ -1732,6 +1711,7 @@ class CloudTemplatesTest(unittest.TestCase):
       (fbin / "gcloud").write_text(
           f'#!/bin/sh\necho "gc $*" >> \'{log_p}\'\ncase "$*" in\n '
           f" *impromptu-pairing-ack=1*) touch '{ack_p}' ;;\n "
+          ' *json\\(disks\\)*) printf "%s\\n" "${FAKE_GCP_DISKS_JSON:-}" ;;\n '
           f" *get-guest-attributes*)\n    if [ ! -f '{ack_p}' ]; then echo"
           " 'https://203-0-113-5.sslip.io/?pair=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';"
           " fi ;;\nesac\n",
@@ -1787,33 +1767,98 @@ class CloudTemplatesTest(unittest.TestCase):
           f"DATABASE_URL=postgres://u:{secret_pw}@db.example.com/app?sslmode=verify-full\n",
           encoding="utf-8",
       )
-      res = _run(
+
+      # Unprovisioned signing key fails closed BEFORE terraform/gcloud run.
+      unprov_pub = tmp / "unprov.pub"
+      unprov_pub.write_text(UNPROVISIONED_PUBKEY_STUB, encoding="utf-8")
+      res_unprov = _run(
+          [str(launch), "--project", "p1", "--yes"],
+          env=dict(env, IMP_SIGNING_PUBKEY=str(unprov_pub)),
+      )
+      self.assertNotEqual(res_unprov.returncode, 0)
+      self.assertIn("unprovisioned", res_unprov.stderr)
+      self.assertFalse(log_p.exists())
+
+      # Unpaired budget flags fail closed before terraform/gcloud run.
+      res_half_budget = _run(
           [
               str(launch),
               "--project",
               "p1",
-              "--postgres-mode",
-              "external",
-              "--database-url-file",
-              str(bad_db),
+              "--billing-account",
+              "012345-ABCDEF-012345",
               "--yes",
           ],
-          env=env,
+          env=dict(env, IMP_SIGNING_PUBKEY=str(unprov_pub)),
       )
-      self.assertEqual(res.returncode, 0, res.stderr)
-      self.assertIn("https://203-0-113-5.sslip.io/?pair=", res.stdout)
-      calls = log_p.read_text(encoding="utf-8")
-      self.assertNotIn(secret_pw, calls)
-      self.assertIn("impromptu-pairing-ack=1", calls)
+      self.assertNotEqual(res_half_budget.returncode, 0)
+      self.assertIn("provided together", res_half_budget.stderr)
+      self.assertFalse(log_p.exists())
 
-      # Release tag / bundle SHA-256 overrides and post-apply tfstate chmod.
-      launch_dir = tmp / "gcp-copy"
-      launch_dir.mkdir()
-      launch_copy = launch_dir / "launch.sh"
-      shutil.copy2(launch, launch_copy)
-      tfstate = launch_dir / "terraform.tfstate"
-      tfstate.write_text("{}\n", encoding="utf-8")
-      tfstate.chmod(0o644)
+      # Set up local mock HTTPS server serving Ed25519-signed releases.
+      priv = tmp / "gcp-ed.key"
+      pub = tmp / "gcp-ed.pub"
+      self.assertEqual(
+          _run(
+              ["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(priv)]
+          ).returncode,
+          0,
+      )
+      self.assertEqual(
+          _run(
+              ["openssl", "pkey", "-in", str(priv), "-pubout", "-out", str(pub)]
+          ).returncode,
+          0,
+      )
+      srv_root = tmp / "gcp-srv"
+      latest_sha = "a" * 64
+      pin_sha = "b" * 64
+
+      def _write_signed_rel(
+          rel_dir: pathlib.Path, tag: str, b_sha: str, *, sign: bool = True
+      ) -> None:
+        rel_dir.mkdir(parents=True, exist_ok=True)
+        man_bytes = json.dumps({
+            "release_tag": tag,
+            "artifacts": {"cloud_init_bundle_sha256": b_sha},
+        }).encode("utf-8")
+        (rel_dir / "manifest.json").write_bytes(man_bytes)
+        man_sha = hashlib.sha256(man_bytes).hexdigest()
+        sums = rel_dir / "SHA256SUMS"
+        sums.write_text(
+            f"{b_sha}  cloud-init.bundle.json\n{man_sha}  manifest.json\n",
+            encoding="ascii",
+        )
+        sig = rel_dir / "SHA256SUMS.sig"
+        if sign:
+          self.assertEqual(
+              _run([
+                  "openssl",
+                  "pkeyutl",
+                  "-sign",
+                  "-inkey",
+                  str(priv),
+                  "-rawin",
+                  "-in",
+                  str(sums),
+                  "-out",
+                  str(sig),
+              ]).returncode,
+              0,
+          )
+        elif sig.exists():
+          sig.unlink()
+
+      _write_signed_rel(
+          srv_root / "latest" / "download", "v1.9.0", latest_sha, sign=False
+      )
+      _write_signed_rel(
+          srv_root / "download" / "v2.0.0-rc.1",
+          "v2.0.0-rc.1",
+          pin_sha,
+          sign=True,
+      )
+
       env_log = tmp / "tf_env.log"
       (fbin / "terraform").write_text(
           "#!/bin/sh\n"
@@ -1832,62 +1877,326 @@ class CloudTemplatesTest(unittest.TestCase):
           encoding="utf-8",
       )
       (fbin / "terraform").chmod(0o755)
-      self.assertNotEqual(
-          _run(
-              [str(launch_copy), "--project", "p1", "--release-tag", "bad"],
-              env=env,
-          ).returncode,
-          0,
-      )
-      self.assertNotEqual(
-          _run(
-              [
-                  str(launch_copy),
-                  "--project",
-                  "p1",
-                  "--cloud-bundle-sha256",
-                  "deadbeef",
-              ],
-              env=env,
-          ).returncode,
-          0,
-      )
-      ack_p.unlink()
-      pin_sha = "b" * 64
-      res_ov = _run(
+
+      with _LocalHttpsServer(srv_root, tmp) as srv:
+        signed_env = dict(
+            env,
+            IMP_RELEASE_BASE_URL=srv.base_url,
+            IMP_SIGNING_PUBKEY=str(pub),
+            CURL_CA_BUNDLE=str(srv.cert),
+        )
+        # Missing SHA256SUMS.sig fails closed before terraform/gcloud run.
+        res_nosig = _run(
+            [str(launch), "--project", "p1", "--yes"],
+            env=signed_env,
+        )
+        self.assertNotEqual(res_nosig.returncode, 0)
+        self.assertIn("SHA256SUMS.sig", res_nosig.stderr)
+        self.assertFalse(log_p.exists())
+
+        # Tampered manifest.json fails closed against signed SHA256SUMS.
+        _write_signed_rel(
+            srv_root / "latest" / "download", "v1.9.0", latest_sha, sign=True
+        )
+        (srv_root / "latest" / "download" / "manifest.json").write_text(
+            '{"release_tag":"v9.9.9","artifacts":{"cloud_init_bundle_sha256":"'
+            + latest_sha
+            + '"}}',
+            encoding="utf-8",
+        )
+        res_tamper = _run(
+            [str(launch), "--project", "p1", "--yes"],
+            env=signed_env,
+        )
+        self.assertNotEqual(res_tamper.returncode, 0)
+        self.assertFalse(log_p.exists())
+
+        # Valid signed latest release resolves v1.9.0 and latest_sha.
+        _write_signed_rel(
+            srv_root / "latest" / "download", "v1.9.0", latest_sha, sign=True
+        )
+        res = _run(
+            [
+                str(launch),
+                "--project",
+                "p1",
+                "--postgres-mode",
+                "external",
+                "--database-url-file",
+                str(bad_db),
+                "--billing-account",
+                "012345-ABCDEF-012345",
+                "--budget-email",
+                "alerts@example.com",
+                "--yes",
+            ],
+            env=signed_env,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("https://203-0-113-5.sslip.io/?pair=", res.stdout)
+        self.assertEqual(
+            env_log.read_text(encoding="utf-8").strip(),
+            f"v1.9.0|{latest_sha}",
+        )
+        calls = log_p.read_text(encoding="utf-8")
+        self.assertNotIn(secret_pw, calls)
+        self.assertIn("impromptu-pairing-ack=1", calls)
+        self.assertIn("cloudresourcemanager.googleapis.com", calls)
+
+        # Release tag / bundle SHA-256 overrides and post-apply tfstate chmod.
+        launch_dir = tmp / "gcp-copy"
+        launch_dir.mkdir()
+        shutil.copy2(CLOUD_DIR / "lib.sh", tmp / "lib.sh")
+        launch_copy = launch_dir / "launch.sh"
+        shutil.copy2(launch, launch_copy)
+        tfstate = launch_dir / "terraform.tfstate"
+        tfstate.write_text("{}\n", encoding="utf-8")
+        tfstate.chmod(0o644)
+        self.assertNotEqual(
+            _run(
+                [str(launch_copy), "--project", "p1", "--release-tag", "bad"],
+                env=signed_env,
+            ).returncode,
+            0,
+        )
+        self.assertNotEqual(
+            _run(
+                [
+                    str(launch_copy),
+                    "--project",
+                    "p1",
+                    "--cloud-bundle-sha256",
+                    "deadbeef",
+                ],
+                env=signed_env,
+            ).returncode,
+            0,
+        )
+        # Mismatched pinned --cloud-bundle-sha256 fails closed.
+        self.assertNotEqual(
+            _run(
+                [
+                    str(launch_copy),
+                    "--project",
+                    "p1",
+                    "--release-tag",
+                    "v2.0.0-rc.1",
+                    "--cloud-bundle-sha256",
+                    "c" * 64,
+                    "--yes",
+                ],
+                env=signed_env,
+            ).returncode,
+            0,
+        )
+        ack_p.unlink()
+        res_ov = _run(
+            [
+                str(launch_copy),
+                "--project",
+                "p1",
+                "--release-tag",
+                "v2.0.0-rc.1",
+                "--cloud-bundle-sha256",
+                pin_sha,
+                "--yes",
+            ],
+            env=signed_env,
+        )
+        self.assertEqual(res_ov.returncode, 0, res_ov.stderr)
+        self.assertEqual(
+            env_log.read_text(encoding="utf-8").strip(),
+            f"v2.0.0-rc.1|{pin_sha}",
+        )
+        self.assertEqual(stat.S_IMODE(tfstate.stat().st_mode), 0o600)
+        self.assertIn("enable-guest-attributes=FALSE", calls)
+
+        # P2.2: external --dry-run skips missing DATABASE_URL, validates set.
+        r_ext_dry = _run(
+            [
+                str(launch_copy),
+                "--project",
+                "p1",
+                "--postgres-mode",
+                "external",
+                "--dry-run",
+            ],
+            env=signed_env,
+        )
+        self.assertEqual(r_ext_dry.returncode, 0, r_ext_dry.stderr)
+        r_ext_bad = _run(
+            [
+                str(launch_copy),
+                "--project",
+                "p1",
+                "--postgres-mode",
+                "external",
+                "--dry-run",
+            ],
+            env=dict(
+                signed_env,
+                DATABASE_URL=(
+                    "postgres://u:pw@db.example.com/app?sslmode=disable"
+                ),
+            ),
+        )
+        self.assertNotEqual(r_ext_bad.returncode, 0)
+
+        # P2.3: reject non-Always-Free region & invalid IMP_RETAIN_STORAGE.
+        r_bad_reg = _run(
+            [
+                str(launch_copy),
+                "--project",
+                "p1",
+                "--region",
+                "europe-west1",
+                "--dry-run",
+            ],
+            env=signed_env,
+        )
+        self.assertNotEqual(r_bad_reg.returncode, 0)
+        self.assertIn("Always-Free", r_bad_reg.stderr)
+        r_bad_ret = _run(
+            [str(launch_copy), "--project", "p1", "--dry-run"],
+            env=dict(signed_env, IMP_RETAIN_STORAGE="maybe"),
+        )
+        self.assertNotEqual(r_bad_ret.returncode, 0)
+
+        # P1.1: non-TTY/piped deploy without --yes fails before init/APIs.
+        log_p.write_text("", encoding="utf-8")
+        r_notty_apply = subprocess.run(
+            [str(launch_copy), "--project", "p1", "--connect-mode", "pairing"],
+            env=signed_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            start_new_session=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertNotEqual(r_notty_apply.returncode, 0)
+        self.assertIn("--yes", r_notty_apply.stderr)
+        self.assertEqual(log_p.read_text(encoding="utf-8"), "")
+
+        # P3.1: ambient DATABASE_URL is not leaked into TF_VAR in local mode.
+        db_leak = tmp / "db-leak.txt"
+        orig_tf = (fbin / "terraform").read_text(encoding="utf-8")
+        (fbin / "terraform").write_text(
+            orig_tf.replace(
+                "#!/bin/sh\n",
+                f'#!/bin/sh\nprintf "%s" "${{TF_VAR_database_url:-}}" >'
+                f" '{db_leak}'\n",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        ack_p.unlink(missing_ok=True)
+        r_loc_amb = _run(
+            [
+                str(launch_copy),
+                "--project",
+                "p1",
+                "--postgres-mode",
+                "local",
+                "--yes",
+            ],
+            env=dict(
+                signed_env,
+                DATABASE_URL="postgres://ambient:secret@other.invalid/db",
+            ),
+        )
+        self.assertEqual(r_loc_amb.returncode, 0, r_loc_amb.stderr)
+        self.assertEqual(db_leak.read_text(encoding="utf-8"), "")
+        (fbin / "terraform").write_text(orig_tf, encoding="utf-8")
+
+      # P1.2: non-TTY --destroy --no-retain-storage without --yes fails before
+      # flipping boot-disk auto-delete or calling terraform.
+      log_p.write_text("", encoding="utf-8")
+      r_notty_del = subprocess.run(
           [
               str(launch_copy),
               "--project",
               "p1",
-              "--release-tag",
-              "v2.0.0-rc.1",
-              "--cloud-bundle-sha256",
-              pin_sha,
+              "--destroy",
+              "--no-retain-storage",
+          ],
+          env=dict(env, IMP_SIGNING_PUBKEY=str(unprov_pub)),
+          stdin=subprocess.DEVNULL,
+          capture_output=True,
+          text=True,
+          start_new_session=True,
+          check=False,
+          timeout=30,
+      )
+      self.assertNotEqual(r_notty_del.returncode, 0)
+      self.assertIn("--yes", r_notty_del.stderr)
+      self.assertEqual(log_p.read_text(encoding="utf-8"), "")
+
+      # --destroy --no-retain-storage works offline (even unprovisioned) and
+      # flips boot-disk auto-delete BEFORE terraform destroy.
+      log_p.write_text("", encoding="utf-8")
+      res_destroy = _run(
+          [
+              str(launch_copy),
+              "--project",
+              "p1",
+              "--postgres-mode",
+              "external",
+              "--destroy",
+              "--no-retain-storage",
               "--yes",
           ],
-          env=env,
+          env=dict(env, IMP_SIGNING_PUBKEY=str(unprov_pub)),
       )
-      self.assertEqual(res_ov.returncode, 0, res_ov.stderr)
-      self.assertEqual(
-          env_log.read_text(encoding="utf-8").strip(),
-          f"v2.0.0-rc.1|{pin_sha}",
+      self.assertEqual(res_destroy.returncode, 0, res_destroy.stderr)
+      d_calls = log_p.read_text(encoding="utf-8")
+      self.assertIn(
+          "set-disk-auto-delete impromptu --auto-delete --disk=impromptu",
+          d_calls,
       )
-      self.assertEqual(stat.S_IMODE(tfstate.stat().st_mode), 0o600)
-      self.assertIn("enable-guest-attributes=FALSE", calls)
+      self.assertLess(
+          d_calls.index("set-disk-auto-delete"),
+          d_calls.index("tf destroy"),
+      )
+      # P3.3: uses boot disk deviceName from describe when present.
+      log_p.write_text("", encoding="utf-8")
+      res_destroy_dev = _run(
+          [
+              str(launch_copy),
+              "--project",
+              "p1",
+              "--destroy",
+              "--no-retain-storage",
+              "--yes",
+          ],
+          env=dict(
+              env,
+              IMP_SIGNING_PUBKEY=str(unprov_pub),
+              FAKE_GCP_DISKS_JSON=json.dumps({
+                  "disks": [
+                      {"boot": False, "deviceName": "data-0"},
+                      {"boot": True, "deviceName": "persistent-disk-0"},
+                  ]
+              }),
+          ),
+      )
+      self.assertEqual(res_destroy_dev.returncode, 0, res_destroy_dev.stderr)
+      self.assertIn(
+          "--auto-delete --device-name=persistent-disk-0",
+          log_p.read_text(encoding="utf-8"),
+      )
 
-  def test_t_cloud_03_azure_bicep_arm_and_ui_definition(self) -> None:
+  def test_t_cloud_03_azure_bicep_and_arm(self) -> None:
     az_dir = CLOUD_DIR / "azure"
     bicep = (az_dir / "main.bicep").read_text(encoding="utf-8")
     arm_text = (az_dir / "azuredeploy.json").read_text(encoding="utf-8")
-    ui_text = (az_dir / "createUiDefinition.json").read_text(encoding="utf-8")
+    self.assertFalse((az_dir / "createUiDefinition.json").exists())
     arm = json.loads(arm_text)
-    ui = json.loads(ui_text)
 
     # Zero StandardSSD_LRS anywhere in Azure templates.
     for name, txt in (
         ("main.bicep", bicep),
         ("azuredeploy.json", arm_text),
-        ("createUiDefinition.json", ui_text),
     ):
       self.assertNotIn("StandardSSD_LRS", txt, name)
 
@@ -1928,6 +2237,7 @@ class CloudTemplatesTest(unittest.TestCase):
         ["Standard_B1s", "Standard_B2pts_v2", "Standard_B2ats_v2"],
     )
     self.assertEqual(ap["osDiskSizeGB"]["defaultValue"], 64)
+    self.assertEqual(ap["osDiskSizeGB"]["minValue"], 33)
     self.assertEqual(ap["osDiskSizeGB"]["maxValue"], 64)
     self.assertEqual(
         ap["osDiskStorageAccountType"]["defaultValue"], "Premium_LRS"
@@ -2004,8 +2314,14 @@ class CloudTemplatesTest(unittest.TestCase):
     )
     self.assertEqual(
         vm["properties"]["storageProfile"]["imageReference"]["offer"],
-        "ubuntu-24_04-lts-gen2",
+        "ubuntu-24_04-lts",
     )
+    pg_db = next(
+        r
+        for r in arm["resources"]
+        if r["type"] == "Microsoft.DBforPostgreSQL/flexibleServers/databases"
+    )
+    self.assertEqual(pg_db["properties"]["collation"], "C.utf8")
 
     # Single public IPv4 only.
     pips = [
@@ -2038,13 +2354,6 @@ class CloudTemplatesTest(unittest.TestCase):
     for ph in render.STAGE0_PLACEHOLDERS:
       self.assertIn("{{" + ph + "}}", bicep)
       self.assertIn("{{" + ph + "}}", arm_text)
-
-    # createUiDefinition outputs must be a subset of ARM parameters.
-    self.assertTrue(set(ui["parameters"]["outputs"]).issubset(arm_params))
-    self.assertEqual(
-        ui["parameters"]["outputs"]["osDiskStorageAccountType"], "Premium_LRS"
-    )
-    self.assertEqual(ui["parameters"]["outputs"]["osDiskSizeGB"], 64)
 
   @unittest.skipUnless(yaml is not None, "PyYAML required")
   def test_stage0_placeholder_substitution_all_three_clouds(self) -> None:
@@ -2372,18 +2681,39 @@ class CloudTemplatesTest(unittest.TestCase):
     )
     self.assertEqual(b_state["renderedCloudInit"], a_state["renderedCloudInit"])
 
-  def test_manifest_urls_secret_free_and_provider_cli_lock_valid(self) -> None:
+  def test_manifest_scripts_secret_free_and_provider_cli_lock_valid(
+      self,
+  ) -> None:
+    expected_url = (
+        "https://raw.githubusercontent.com/danielsuo/impromptu/main/"
+        "tools/deploy/cloud/launch.sh"
+    )
     for pid, pinfo in self.manifest["providers"].items():
-      urls = [pinfo["launch_url_template"], pinfo["default_launch_url"]]
+      for legacy in (
+          "launch_url_template",
+          "default_launch_url",
+          "ui_definition_path",
+      ):
+        self.assertNotIn(legacy, pinfo, f"{pid}.{legacy}")
+      self.assertEqual(
+          pinfo["script_path"], f"tools/deploy/cloud/{pid}/launch.sh"
+      )
+      self.assertTrue((REPO_ROOT / pinfo["script_path"]).is_file())
+      self.assertEqual(pinfo["script_url"], expected_url)
+      cmds = [pinfo["script_command_template"], pinfo["script_command"]]
       for pname, pmeta in pinfo["parameters"].items():
+        self.assertNotIn("url_param", pmeta, f"{pid}.{pname}")
         if pmeta.get("secret"):
-          self.assertIsNone(pmeta.get("url_param"), f"{pid}.{pname}")
-          for u in urls:
+          for c in cmds:
             self.assertNotIn(
-                pname.lower(), u.lower(), f"secret {pname} in {pid} URL"
+                pname.lower(), c.lower(), f"secret {pname} in {pid} command"
             )
-      for u in urls:
-        self.assertTrue(u.startswith("https://"))
+      for c in cmds:
+        self.assertTrue(
+            c.startswith(
+                f"curl -fsSL {expected_url} | bash -s -- --provider {pid} "
+            )
+        )
 
     lock = json.loads(
         (CLOUD_DIR / "provider-cli-lock.json").read_text(encoding="utf-8")
@@ -2391,6 +2721,1490 @@ class CloudTemplatesTest(unittest.TestCase):
     self.assertEqual(
         set(lock["providers"]), {"claude", "codex", "agy", "gemini", "opencode"}
     )
+
+  def test_script_command_matrix_and_no_console_or_s3_redirects(self) -> None:
+    """Expand all 204 UI script-command combos and forbid S3/console URLs."""
+    self.assertFalse((CLOUD_DIR / "gcp" / "cloudshell-tutorial.md").exists())
+    self.assertFalse((CLOUD_DIR / "azure" / "createUiDefinition.json").exists())
+    self.assertLessEqual(
+        len((CLOUD_DIR / "aws" / "cloudformation.yaml").read_bytes()),
+        render.MAX_AWS_TEMPLATE_BYTES,
+    )
+    banned_tokens = (
+        "impromptu-cloud-templates",
+        "s3.amazonaws.com",
+        "templateURL=",
+        "quickcreate",
+        "cloudshell",
+        "console.aws.amazon.com",
+        "console.cloud.google.com",
+        "portal.azure.com",
+        "createUiDefinition",
+        "IMP_AWS_TEMPLATE_S3_BUCKET",
+        "IMP_AWS_TEMPLATE_ROLE_ARN",
+        "publish-cloud-s3",
+    )
+    for rel in (
+        "manifest.json",
+        "render.py",
+        "README.md",
+        "lib.sh",
+        "launch.sh",
+        "aws/launch.sh",
+        "aws/cloudformation.yaml",
+        "gcp/launch.sh",
+        "azure/launch.sh",
+        "azure/main.bicep",
+        "azure/azuredeploy.json",
+    ):
+      txt = (CLOUD_DIR / rel).read_text(encoding="utf-8")
+      for tok in banned_tokens:
+        self.assertNotIn(tok, txt, f"{rel} contains {tok}")
+    rel_yml_txt = RELEASE_YML.read_text(encoding="utf-8")
+    for tok in banned_tokens:
+      self.assertNotIn(tok, rel_yml_txt, f"release.yml contains {tok}")
+
+    combos = 0
+    for pid, pinfo in self.manifest["providers"].items():
+      tpl_url = pinfo.get("template_url", "")
+      if tpl_url:
+        self.assertTrue(
+            tpl_url.startswith(
+                "https://github.com/danielsuo/impromptu/releases/"
+            ),
+            tpl_url,
+        )
+      default_pg = next(
+          m["id"] for m in pinfo["postgres_modes"] if m["default"]
+      )
+      self.assertEqual(
+          pinfo["script_command"],
+          pinfo["script_command_template"].format(
+              region=pinfo["default_region"],
+              postgres_mode=default_pg,
+              instance_type=pinfo["compute"]["default_sku"],
+              connect_mode="tailscale",
+          ),
+      )
+      for region in pinfo["regions"]:
+        for pg in pinfo["postgres_modes"]:
+          for sku in pinfo["compute"]["allowed_skus"]:
+            for mode in ("tailscale", "pairing"):
+              cmd = pinfo["script_command_template"].format(
+                  region=region,
+                  postgres_mode=pg["id"],
+                  instance_type=sku,
+                  connect_mode=mode,
+              )
+              self.assertNotIn("{", cmd)
+              self.assertNotIn("}", cmd)
+              self.assertIn(f"--provider {pid}", cmd)
+              self.assertIn(f"--region {region}", cmd)
+              self.assertIn(f"--postgres-mode {pg['id']}", cmd)
+              self.assertIn(f"--connect-mode {mode}", cmd)
+              if pid in ("aws", "azure"):
+                self.assertIn(f"--instance-type {sku}", cmd)
+              combos += 1
+    self.assertEqual(combos, 204)
+
+  def test_aws_azure_and_unified_launch_scripts(self) -> None:
+    """Hermetically test aws/azure/gcp launch.sh and unified launch.sh."""
+    aws_sh = CLOUD_DIR / "aws" / "launch.sh"
+    az_sh = CLOUD_DIR / "azure" / "launch.sh"
+    gcp_sh = CLOUD_DIR / "gcp" / "launch.sh"
+    uni_sh = CLOUD_DIR / "launch.sh"
+
+    for sh in (aws_sh, az_sh, gcp_sh, uni_sh):
+      self.assertEqual(_run([str(sh), "--help"]).returncode, 0, sh.name)
+      self.assertEqual(
+          _run([str(sh), "--tailscale-auth-key=secret"]).returncode, 2, sh.name
+      )
+    self.assertEqual(_run([str(aws_sh), "--db-password", "x"]).returncode, 2)
+    self.assertEqual(
+        _run([str(az_sh), "--postgres-admin-password=x"]).returncode, 2
+    )
+    self.assertNotEqual(_run([str(uni_sh)]).returncode, 0)
+    self.assertNotEqual(_run([str(uni_sh), "--provider", "oci"]).returncode, 0)
+
+    with tempfile.TemporaryDirectory() as td:
+      tmp = pathlib.Path(td)
+      fbin = tmp / "bin"
+      fbin.mkdir()
+      log_p = tmp / "cli.log"
+      cap_params = tmp / "captured-params.json"
+      cap_meta = tmp / "captured-meta.txt"
+      pair_tok = "A" * 43
+
+      (fbin / "aws").write_text(
+          "#!/usr/bin/env bash\n"
+          "set -euo pipefail\n"
+          f'printf "aws %s\\n" "$*" >> "{log_p}"\n'
+          'if [[ "${1:-}" == "--version" ]]; then echo'
+          ' "${FAKE_AWS_VER:-aws-cli/2.22.0 Python/3.12}"; exit 0; fi\n'
+          'if [[ "${1:-}" == "cloudformation" && "${2:-}" == "deploy" ]];'
+          " then\n"
+          "  while [[ $# -gt 0 ]]; do\n"
+          '    if [[ "$1" == "--parameter-overrides" ]]; then\n'
+          '      pf="${2#file://}"\n'
+          f'      cp "$pf" "{cap_params}"\n'
+          '      printf "%s|%s\\n" "$pf" "$(stat -c %a "$pf")" >'
+          f' "{cap_meta}"\n'
+          "    fi\n"
+          "    shift\n"
+          "  done\n"
+          "  exit 0\n"
+          "fi\n"
+          'if [[ "${1:-}" == "cloudformation" && "${2:-}" == "describe-stacks"'
+          " ]]; then\n"
+          '  if [[ "$*" == *StackStatus* ]]; then\n'
+          '    if [[ -n "${FAKE_AWS_STACK_INFO:-}" ]]; then\n'
+          '      printf "%s\\n" "${FAKE_AWS_STACK_INFO}"; exit 0\n'
+          "    fi\n"
+          "    exit 254\n"
+          "  fi\n"
+          "  echo 'https://imp.tailtest.ts.net'\n"
+          "  exit 0\n"
+          "fi\n"
+          'if [[ "${1:-}" == "ec2" && "${2:-}" == "describe-instances" ]];'
+          ' then echo "${FAKE_AWS_INST_STATE-running}"; exit 0; fi\n'
+          'if [[ "${1:-}" == "rds" && "${2:-}" == "describe-db-instances" ]];'
+          ' then echo "${FAKE_AWS_RDS_STATE-available}"; exit 0; fi\n'
+          'if [[ "${1:-}" == "cloudformation" && "${2:-}" =='
+          ' "describe-stack-resource" ]]; then\n'
+          '  case "$*" in\n'
+          "    *ImpInstance*) echo 'i-0123456789abcdef0' ;;\n"
+          "    *ImpRdsInstanceRetain*) echo 'imp-rds-retain-1' ;;\n"
+          "  esac\n"
+          "  exit 0\n"
+          "fi\n"
+          "exit 0\n",
+          encoding="utf-8",
+      )
+      (fbin / "az").write_text(
+          "#!/usr/bin/env bash\n"
+          "set -euo pipefail\n"
+          f'printf "az %s\\n" "$*" >> "{log_p}"\n'
+          'if [[ "${1:-}" == "group" && "${2:-}" == "exists" ]]; then'
+          ' echo "${FAKE_AZ_RG_EXISTS:-false}"; exit 0; fi\n'
+          'if [[ "${1:-}" == "vm" && "${2:-}" == "show" ]]; then'
+          ' printf "%s\\n" "${FAKE_AZ_EXISTING_VM:-}"; exit 0; fi\n'
+          'if [[ "${1:-}" == "postgres" && "${2:-}" == "flexible-server" ]];'
+          ' then printf "%s\\n" "${FAKE_AZ_EXISTING_PG:-}"; exit 0; fi\n'
+          'if [[ "${1:-}" == "deployment" && "${2:-}" == "group" && "${3:-}" =='
+          ' "create" ]]; then\n'
+          "  while [[ $# -gt 0 ]]; do\n"
+          '    if [[ "$1" == "--parameters" ]]; then\n'
+          '      pf="${2#@}"\n'
+          f'      cp "$pf" "{cap_params}"\n'
+          '      printf "%s|%s\\n" "$pf" "$(stat -c %a "$pf")" >'
+          f' "{cap_meta}"\n'
+          "    fi\n"
+          "    shift\n"
+          "  done\n"
+          "  exit 0\n"
+          "fi\n"
+          'if [[ "${1:-}" == "vm" && "${2:-}" == "run-command" ]]; then\n'
+          '  if [[ "$*" == *pairing_url* ]]; then\n'
+          f"    echo 'https://203-0-113-9.sslip.io/?pair={pair_tok}'\n"
+          "  else\n"
+          "    echo 'https://imp.tailtest.ts.net'\n"
+          "  fi\n"
+          "  exit 0\n"
+          "fi\n"
+          "exit 0\n",
+          encoding="utf-8",
+      )
+      for name in ("gcloud", "terraform"):
+        (fbin / name).write_text(
+            f'#!/bin/sh\necho "{name} $*" >> "{log_p}"\nexit 0\n',
+            encoding="utf-8",
+        )
+      for p in fbin.iterdir():
+        p.chmod(0o755)
+
+      priv = tmp / "ed.key"
+      pub = tmp / "ed.pub"
+      unprov = tmp / "unprov.pub"
+      unprov.write_text(UNPROVISIONED_PUBKEY_STUB, encoding="utf-8")
+      self.assertEqual(
+          _run(
+              ["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(priv)]
+          ).returncode,
+          0,
+      )
+      self.assertEqual(
+          _run(
+              ["openssl", "pkey", "-in", str(priv), "-pubout", "-out", str(pub)]
+          ).returncode,
+          0,
+      )
+
+      srv_root = tmp / "srv"
+      rel_dir = srv_root / "releases" / "latest" / "download"
+      rel_dir.mkdir(parents=True)
+      self.assertEqual(
+          render.main([
+              "--cloud-dir",
+              str(CLOUD_DIR),
+              "--stage-release",
+              "--tag",
+              "v3.1.0",
+              "--out-dir",
+              str(rel_dir),
+          ]),
+          0,
+      )
+      sum_lines = []
+      for fname in (
+          "azuredeploy.json",
+          "cloud-init.bundle.json",
+          "cloudformation.yaml",
+          "manifest.json",
+      ):
+        digest = hashlib.sha256((rel_dir / fname).read_bytes()).hexdigest()
+        sum_lines.append(f"{digest}  {fname}")
+      sums = rel_dir / "SHA256SUMS"
+      sums.write_text("\n".join(sum_lines) + "\n", encoding="ascii")
+      sig = rel_dir / "SHA256SUMS.sig"
+      self.assertEqual(
+          _run([
+              "openssl",
+              "pkeyutl",
+              "-sign",
+              "-inkey",
+              str(priv),
+              "-rawin",
+              "-in",
+              str(sums),
+              "-out",
+              str(sig),
+          ]).returncode,
+          0,
+      )
+
+      # Tampered release (valid signature, modified templates).
+      bad_dir = srv_root / "releases" / "download" / "v3.1.1"
+      shutil.copytree(rel_dir, bad_dir)
+      (bad_dir / "cloudformation.yaml").write_text(
+          "# tampered\n", encoding="utf-8"
+      )
+      (bad_dir / "azuredeploy.json").write_text("{}\n", encoding="utf-8")
+
+      # Unsigned release.
+      unsig_dir = srv_root / "releases" / "download" / "v3.1.2"
+      shutil.copytree(rel_dir, unsig_dir)
+      (unsig_dir / "SHA256SUMS.sig").unlink()
+
+      # Mirror minimal raw cloud files for standalone `bash -s --` test.
+      raw_dir = srv_root / "raw"
+      for rel in (
+          "lib.sh",
+          "manifest.json",
+          "cloud-init-stage0.yaml.tmpl",
+          "aws/launch.sh",
+          "azure/launch.sh",
+          "gcp/launch.sh",
+          "gcp/main.tf",
+          "gcp/variables.tf",
+          "gcp/outputs.tf",
+      ):
+        dst = raw_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(CLOUD_DIR / rel, dst)
+      shutil.copy2(pub, raw_dir / "release-signing-key.pub")
+
+      ts_secret = "tskey-auth-FakeSecretToken9999"
+      ts_file = tmp / "ts.key"
+      ts_file.write_text(ts_secret + "\n", encoding="ascii")
+      ts_file.chmod(0o600)
+
+      with _LocalHttpsServer(srv_root, tmp) as srv:
+        base_env = dict(
+            os.environ,
+            PATH=f"{fbin}:{os.environ['PATH']}",
+            CURL_CA_BUNDLE=str(srv.cert),
+            IMP_RELEASE_BASE_URL=f"{srv.base_url}/releases",
+            IMP_SIGNING_PUBKEY=str(pub),
+            IMP_NO_TTY="1",
+        )
+        for k in (
+            "TAILSCALE_AUTH_KEY",
+            "IMP_DB_PASSWORD",
+            "DATABASE_URL",
+            "IMP_GCP_STATE_DIR",
+        ):
+          base_env.pop(k, None)
+
+        # AWS CLI v1 rejected; unprovisioned/unsigned/tampered fail closed.
+        r_v1 = _run(
+            [str(aws_sh), "--dry-run"],
+            env=dict(base_env, FAKE_AWS_VER="aws-cli/1.32.0"),
+        )
+        self.assertNotEqual(r_v1.returncode, 0)
+        self.assertIn("AWS CLI v2", r_v1.stderr)
+
+        r_unp = _run(
+            [str(aws_sh), "--dry-run"],
+            env=dict(base_env, IMP_SIGNING_PUBKEY=str(unprov)),
+        )
+        self.assertNotEqual(r_unp.returncode, 0)
+        self.assertIn("unprovisioned", r_unp.stderr)
+
+        r_unsig = _run(
+            [str(aws_sh), "--release-tag", "v3.1.2", "--dry-run"], env=base_env
+        )
+        self.assertNotEqual(r_unsig.returncode, 0)
+        self.assertIn("unsigned", r_unsig.stderr)
+
+        for sh, asset in (
+            (aws_sh, "cloudformation.yaml"),
+            (az_sh, "azuredeploy.json"),
+        ):
+          r_bad = _run(
+              [str(sh), "--release-tag", "v3.1.1", "--dry-run"], env=base_env
+          )
+          self.assertNotEqual(r_bad.returncode, 0)
+          self.assertIn(f"{asset} SHA-256 mismatch", r_bad.stderr)
+
+        # --connect-mode enforcement (never silently falls back to pairing).
+        for sh, extra in (
+            (aws_sh, []),
+            (az_sh, []),
+            (gcp_sh, ["--project", "demo-proj-1"]),
+        ):
+          r_nokey = _run(
+              [str(sh), *extra, "--connect-mode", "tailscale", "--yes"],
+              env=base_env,
+          )
+          self.assertNotEqual(r_nokey.returncode, 0)
+          self.assertIn("TAILSCALE_AUTH_KEY", r_nokey.stderr)
+          r_conflict = _run(
+              [
+                  str(sh),
+                  *extra,
+                  "--connect-mode",
+                  "pairing",
+                  "--tailscale-key-file",
+                  str(ts_file),
+                  "--yes",
+              ],
+              env=base_env,
+          )
+          self.assertNotEqual(r_conflict.returncode, 0)
+
+        # Dry-run across all 3 providers makes zero mutating CLI calls.
+        log_p.write_text("", encoding="utf-8")
+        r_aws_dry = _run(
+            [
+                str(uni_sh),
+                "--provider",
+                "aws",
+                "--region",
+                "us-west-2",
+                "--postgres-mode",
+                "rds",
+                "--connect-mode",
+                "tailscale",
+                "--dry-run",
+            ],
+            env=base_env,
+        )
+        self.assertEqual(r_aws_dry.returncode, 0, r_aws_dry.stderr)
+        self.assertIn("dry-run OK: release=v3.1.0", r_aws_dry.stdout)
+        r_az_dry = _run(
+            [
+                str(uni_sh),
+                "--provider",
+                "azure",
+                "--region",
+                "westus2",
+                "--postgres-mode",
+                "flexible",
+                "--connect-mode",
+                "tailscale",
+                "--dry-run",
+            ],
+            env=base_env,
+        )
+        self.assertEqual(r_az_dry.returncode, 0, r_az_dry.stderr)
+        self.assertIn("dry-run OK: release=v3.1.0", r_az_dry.stdout)
+        r_gcp_dry = _run(
+            [
+                str(uni_sh),
+                "--provider",
+                "gcp",
+                "--project",
+                "demo-proj-1",
+                "--region",
+                "us-central1",
+                "--connect-mode",
+                "tailscale",
+                "--dry-run",
+            ],
+            env=base_env,
+        )
+        self.assertEqual(r_gcp_dry.returncode, 0, r_gcp_dry.stderr)
+        self.assertIn("dry-run OK: release=v3.1.0", r_gcp_dry.stdout)
+        self.assertEqual(
+            log_p.read_text(encoding="utf-8").strip(), "aws --version"
+        )
+
+        # AWS full deploy (rds + tailscale): 0600 params file, shredded on exit.
+        log_p.write_text("", encoding="utf-8")
+        r_aws = _run(
+            [
+                str(aws_sh),
+                "--region",
+                "us-east-2",
+                "--instance-type",
+                "t4g.micro",
+                "--postgres-mode",
+                "rds",
+                "--connect-mode",
+                "tailscale",
+                "--tailscale-key-file",
+                str(ts_file),
+                "--yes",
+            ],
+            env=base_env,
+        )
+        self.assertEqual(r_aws.returncode, 0, r_aws.stderr)
+        self.assertIn("https://imp.tailtest.ts.net", r_aws.stdout)
+        pf_path, pf_mode = (
+            cap_meta.read_text(encoding="utf-8").strip().split("|")
+        )
+        self.assertEqual(pf_mode, "600")
+        self.assertFalse(pathlib.Path(pf_path).exists())
+        aws_params = {
+            item["ParameterKey"]: item["ParameterValue"]
+            for item in json.loads(cap_params.read_text(encoding="utf-8"))
+        }
+        self.assertEqual(aws_params["InstanceType"], "t4g.micro")
+        self.assertEqual(aws_params["PostgresMode"], "rds")
+        self.assertEqual(aws_params["TailscaleAuthKey"], ts_secret)
+        self.assertRegex(
+            aws_params["RdsMasterPassword"], r'^[^/@" \t\r\n]{32}$'
+        )
+        aws_log = log_p.read_text(encoding="utf-8")
+        self.assertIn("aws cloudformation deploy", aws_log)
+        self.assertIn("--template-file", aws_log)
+        self.assertNotIn(ts_secret, aws_log)
+        self.assertNotIn(aws_params["RdsMasterPassword"], aws_log)
+
+        # P1.3 (AWS): re-run on existing RDS stack omits RdsMasterPassword
+        # (UsePreviousValue); REVIEW_IN_PROGRESS still generates one.
+        for stack_info, expect_present in (
+            ("CREATE_COMPLETE\trds", False),
+            ("UPDATE_COMPLETE\trds", False),
+            ("REVIEW_IN_PROGRESS\trds", True),
+            ("CREATE_COMPLETE\tlocal", True),
+        ):
+          r_aws_re = _run(
+              [
+                  str(aws_sh),
+                  "--postgres-mode",
+                  "rds",
+                  "--connect-mode",
+                  "pairing",
+                  "--yes",
+              ],
+              env=dict(base_env, FAKE_AWS_STACK_INFO=stack_info),
+          )
+          self.assertEqual(r_aws_re.returncode, 0, r_aws_re.stderr)
+          re_keys = {
+              item["ParameterKey"]
+              for item in json.loads(cap_params.read_text(encoding="utf-8"))
+          }
+          self.assertEqual(
+              "RdsMasterPassword" in re_keys, expect_present, stack_info
+          )
+
+        # AWS destroy requires --yes; --no-retain-storage drops EBS & snapshot.
+        self.assertNotEqual(
+            _run([str(aws_sh), "--destroy"], env=base_env).returncode, 0
+        )
+        self.assertEqual(
+            _run(
+                [str(aws_sh), "--destroy", "--dry-run"], env=base_env
+            ).returncode,
+            0,
+        )
+        log_p.write_text("", encoding="utf-8")
+        r_aws_del = _run(
+            [str(aws_sh), "--destroy", "--no-retain-storage", "--yes"],
+            env=base_env,
+        )
+        self.assertEqual(r_aws_del.returncode, 0, r_aws_del.stderr)
+        del_log = log_p.read_text(encoding="utf-8")
+        self.assertLess(
+            del_log.index("modify-instance-attribute"),
+            del_log.index("delete-stack"),
+        )
+        self.assertLess(
+            del_log.index("--skip-final-snapshot"),
+            del_log.index("delete-stack"),
+        )
+        # P2.4: retrying destroy skips terminated EC2 and deleting/gone RDS.
+        log_p.write_text("", encoding="utf-8")
+        r_aws_retry = _run(
+            [str(aws_sh), "--destroy", "--no-retain-storage", "--yes"],
+            env=dict(
+                base_env,
+                FAKE_AWS_INST_STATE="terminated",
+                FAKE_AWS_RDS_STATE="deleting",
+            ),
+        )
+        self.assertEqual(r_aws_retry.returncode, 0, r_aws_retry.stderr)
+        retry_log = log_p.read_text(encoding="utf-8")
+        self.assertNotIn("modify-instance-attribute", retry_log)
+        self.assertNotIn("delete-db-instance", retry_log)
+        self.assertIn("wait db-instance-deleted", retry_log)
+        log_p.write_text("", encoding="utf-8")
+        r_aws_gone = _run(
+            [str(aws_sh), "--destroy", "--no-retain-storage", "--yes"],
+            env=dict(
+                base_env,
+                FAKE_AWS_INST_STATE="",
+                FAKE_AWS_RDS_STATE="",
+            ),
+        )
+        self.assertEqual(r_aws_gone.returncode, 0, r_aws_gone.stderr)
+        self.assertNotIn(
+            "wait db-instance-deleted", log_p.read_text(encoding="utf-8")
+        )
+
+        # Azure full deploy (flexible+pairing, local+tailscale) and destroy.
+        log_p.write_text("", encoding="utf-8")
+        r_az_pair = _run(
+            [
+                str(az_sh),
+                "--resource-group",
+                "imp-test-rg",
+                "--postgres-mode",
+                "flexible",
+                "--connect-mode",
+                "pairing",
+                "--no-retain-storage",
+                "--yes",
+            ],
+            env=base_env,
+        )
+        self.assertEqual(r_az_pair.returncode, 0, r_az_pair.stderr)
+        self.assertIn(
+            f"https://203-0-113-9.sslip.io/?pair={pair_tok}", r_az_pair.stdout
+        )
+        pf_path, pf_mode = (
+            cap_meta.read_text(encoding="utf-8").strip().split("|")
+        )
+        self.assertEqual(pf_mode, "600")
+        self.assertFalse(pathlib.Path(pf_path).exists())
+        az_params = json.loads(cap_params.read_text(encoding="utf-8"))[
+            "parameters"
+        ]
+        self.assertEqual(az_params["osDiskDeleteOption"]["value"], "Delete")
+        self.assertEqual(az_params["postgresMode"]["value"], "flexible")
+        self.assertEqual(len(az_params["postgresAdminPassword"]["value"]), 32)
+        az_log = log_p.read_text(encoding="utf-8")
+        self.assertIn("az deployment group create", az_log)
+        self.assertNotIn(az_params["postgresAdminPassword"]["value"], az_log)
+
+        log_p.write_text("", encoding="utf-8")
+        r_az_ts = _run(
+            [
+                str(az_sh),
+                "--connect-mode",
+                "tailscale",
+                "--tailscale-key-file",
+                str(ts_file),
+                "--yes",
+            ],
+            env=base_env,
+        )
+        self.assertEqual(r_az_ts.returncode, 0, r_az_ts.stderr)
+        self.assertIn("https://imp.tailtest.ts.net", r_az_ts.stdout)
+        az_ts_log = log_p.read_text(encoding="utf-8")
+        self.assertNotIn(ts_secret, az_ts_log)
+        # P2.1: Tailscale readiness checks /readyz and active tailscale serve.
+        self.assertIn("http://127.0.0.1:7700/readyz", az_ts_log)
+        self.assertIn("tailscale serve status --json", az_ts_log)
+
+        # P1.3 (Azure): refuse re-deploy over existing VM or generated-password
+        # overwrite of an existing imp-pg-* Flexible Server.
+        log_p.write_text("", encoding="utf-8")
+        r_az_vm_exists = _run(
+            [
+                str(az_sh),
+                "--resource-group",
+                "imp-test-rg",
+                "--postgres-mode",
+                "flexible",
+                "--connect-mode",
+                "pairing",
+                "--yes",
+            ],
+            env=dict(
+                base_env,
+                FAKE_AZ_RG_EXISTS="true",
+                FAKE_AZ_EXISTING_VM="impromptu",
+            ),
+        )
+        self.assertNotEqual(r_az_vm_exists.returncode, 0)
+        self.assertIn("already exists", r_az_vm_exists.stderr)
+        self.assertNotIn(
+            "az deployment group create", log_p.read_text(encoding="utf-8")
+        )
+        log_p.write_text("", encoding="utf-8")
+        r_az_pg_exists = _run(
+            [
+                str(az_sh),
+                "--resource-group",
+                "imp-test-rg",
+                "--postgres-mode",
+                "flexible",
+                "--connect-mode",
+                "pairing",
+                "--yes",
+            ],
+            env=dict(
+                base_env,
+                FAKE_AZ_RG_EXISTS="true",
+                FAKE_AZ_EXISTING_PG="imp-pg-abc123",
+            ),
+        )
+        self.assertNotEqual(r_az_pg_exists.returncode, 0)
+        self.assertIn("imp-pg-abc123", r_az_pg_exists.stderr)
+        self.assertNotIn(
+            "az deployment group create", log_p.read_text(encoding="utf-8")
+        )
+        r_az_pg_explicit = _run(
+            [
+                str(az_sh),
+                "--resource-group",
+                "imp-test-rg",
+                "--postgres-mode",
+                "flexible",
+                "--connect-mode",
+                "pairing",
+                "--yes",
+            ],
+            env=dict(
+                base_env,
+                FAKE_AZ_RG_EXISTS="true",
+                FAKE_AZ_EXISTING_PG="imp-pg-abc123",
+                IMP_DB_PASSWORD="Explicit!Pass1234567890",
+            ),
+        )
+        self.assertEqual(
+            r_az_pg_explicit.returncode, 0, r_az_pg_explicit.stderr
+        )
+
+        # P2.5: Azure --destroy warning names OS disk and Flexible Server.
+        r_az_del_no = subprocess.run(
+            [str(az_sh), "--destroy"],
+            env=base_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            start_new_session=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertNotEqual(r_az_del_no.returncode, 0)
+        self.assertIn("OS disk and any Flexible Server", r_az_del_no.stderr)
+        log_p.write_text("", encoding="utf-8")
+        r_az_del = _run(
+            [
+                str(az_sh),
+                "--resource-group",
+                "imp-test-rg",
+                "--destroy",
+                "--yes",
+            ],
+            env=base_env,
+        )
+        self.assertEqual(r_az_del.returncode, 0, r_az_del.stderr)
+        self.assertIn(
+            "az group delete --name imp-test-rg --yes",
+            log_p.read_text(encoding="utf-8"),
+        )
+
+        # Standalone piped `bash -s --` mode outside a repo checkout.
+        state_root = tmp / "persist-state"
+        pipe_env = dict(
+            base_env,
+            IMP_CLOUD_RAW_BASE_URL=f"{srv.base_url}/raw",
+            IMP_CLOUD_STATE_DIR=str(state_root),
+        )
+        pipe_env.pop("IMP_SIGNING_PUBKEY", None)
+        uni_body = uni_sh.read_text(encoding="utf-8")
+        r_pipe_aws = _run(
+            ["bash", "-s", "--", "--provider", "aws", "--dry-run"],
+            env=pipe_env,
+            input_text=uni_body,
+        )
+        self.assertEqual(r_pipe_aws.returncode, 0, r_pipe_aws.stderr)
+        self.assertIn("dry-run OK: release=v3.1.0", r_pipe_aws.stdout)
+        r_pipe_gcp = _run(
+            [
+                "bash",
+                "-s",
+                "--",
+                "--provider",
+                "gcp",
+                "--project",
+                "demo-proj-1",
+                "--dry-run",
+            ],
+            env=pipe_env,
+            input_text=uni_body,
+        )
+        self.assertEqual(r_pipe_gcp.returncode, 0, r_pipe_gcp.stderr)
+        exp_state_dir = state_root / "gcp" / "demo-proj-1-impromptu"
+        self.assertIn(
+            f"state={exp_state_dir}/terraform.tfstate", r_pipe_gcp.stdout
+        )
+        self.assertEqual(stat.S_IMODE(exp_state_dir.stat().st_mode), 0o700)
+
+        # P1.1: piped standalone GCP deploy without --yes fails before any
+        # terraform init or gcloud services enable.
+        log_p.write_text("", encoding="utf-8")
+        r_pipe_gcp_notty = subprocess.run(
+            [
+                "bash",
+                "-s",
+                "--",
+                "--provider",
+                "gcp",
+                "--project",
+                "demo-proj-1",
+                "--connect-mode",
+                "pairing",
+            ],
+            env=pipe_env,
+            input=uni_body,
+            capture_output=True,
+            text=True,
+            start_new_session=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertNotEqual(r_pipe_gcp_notty.returncode, 0)
+        self.assertIn("--yes", r_pipe_gcp_notty.stderr)
+        self.assertEqual(log_p.read_text(encoding="utf-8"), "")
+
+        # P1.4: LibreSSL without `-rawin` fails with actionable OpenSSL hint;
+        # IMP_OPENSSL_BIN overrides PATH cleanly.
+        real_openssl = shutil.which("openssl")
+        self.assertIsNotNone(real_openssl)
+        fake_libre_dir = tmp / "libre-bin"
+        fake_libre_dir.mkdir()
+        fake_libre = fake_libre_dir / "openssl"
+        fake_libre.write_text(
+            "#!/bin/sh\n"
+            'if [ "${1:-}" = "version" ]; then echo "LibreSSL 3.3.6"; exit 0;'
+            " fi\n"
+            'echo "usage: pkeyutl [-verify]" >&2; exit 1\n',
+            encoding="utf-8",
+        )
+        fake_libre.chmod(0o755)
+        r_libre = _run(
+            [str(aws_sh), "--dry-run"],
+            env=dict(base_env, IMP_OPENSSL_BIN=str(fake_libre)),
+        )
+        self.assertNotEqual(r_libre.returncode, 0)
+        self.assertIn("brew install openssl@3", r_libre.stderr)
+        self.assertNotIn("invalid SPKI", r_libre.stderr)
+        r_libre_path = _run(
+            [str(aws_sh), "--dry-run"],
+            env=dict(
+                base_env,
+                PATH=f"{fake_libre_dir}:{base_env['PATH']}",
+                IMP_OPENSSL_BIN=str(real_openssl),
+            ),
+        )
+        self.assertEqual(r_libre_path.returncode, 0, r_libre_path.stderr)
+
+        # P3.2: piped launch.sh pins default RAW_BASE_URL to --release-tag.
+        curl_spy_dir = tmp / "curl-spy"
+        curl_spy_dir.mkdir()
+        curl_spy_log = tmp / "curl-spy.log"
+        curl_spy = curl_spy_dir / "curl"
+        curl_spy.write_text(
+            f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{curl_spy_log}"\nexit 22\n',
+            encoding="utf-8",
+        )
+        curl_spy.chmod(0o755)
+        pin_env = dict(pipe_env, PATH=f"{curl_spy_dir}:{pipe_env['PATH']}")
+        pin_env.pop("IMP_CLOUD_RAW_BASE_URL", None)
+        _run(
+            [
+                "bash",
+                "-s",
+                "--",
+                "--provider",
+                "gcp",
+                "--release-tag",
+                "v3.1.0",
+                "--dry-run",
+            ],
+            env=pin_env,
+            input_text=uni_body,
+        )
+        self.assertIn(
+            "https://raw.githubusercontent.com/danielsuo/impromptu/v3.1.0/tools/deploy/cloud/lib.sh",
+            curl_spy_log.read_text(encoding="utf-8"),
+        )
+
+  def test_hermetic_stage0_and_bootstrap_all_12_matrix_combos(self) -> None:
+    """Execute real stage0.sh -> impromptu-bootstrap.sh across all 12 combos."""
+    arch = platform.machine()
+    if arch not in ("x86_64", "aarch64"):
+      self.skipTest(f"unsupported test arch: {arch}")
+    real_curl = shutil.which("curl")
+    real_install = shutil.which("install")
+    self.assertIsNotNone(real_curl, "curl required")
+    self.assertIsNotNone(real_install, "install required")
+    assert real_curl is not None and real_install is not None
+
+    triple = f"{arch}-unknown-linux-gnu"
+    tag = "v0.9.42"
+    pkg = f"imp-{tag}-{triple}"
+    archive_name = f"{pkg}.tar.gz"
+    pair_tok = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde"
+    self.assertEqual(len(pair_tok), 43)
+    ts_secret = "tskey-auth-HERMETIC-SECRET-999"
+    init_db_pw = "InitBootstrapPw!12345678"
+    ext_dsn = "postgres://extuser:ExtSecretPw99@pg.example.invalid:5432/imp?sslmode=verify-full"
+
+    bundle_bytes, bundle_sha = render.build_static_bundle(CLOUD_DIR)
+
+    # Use a short /tmp prefix so AF_UNIX tailscale-ui.sock stays < 108 bytes.
+    with tempfile.TemporaryDirectory(prefix="icb-", dir="/tmp") as td:
+      tmp = pathlib.Path(td)
+      priv, pub = tmp / "k.pem", tmp / "p.pub"
+      self.assertEqual(
+          _run(
+              ["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(priv)]
+          ).returncode,
+          0,
+      )
+      self.assertEqual(
+          _run(
+              ["openssl", "pkey", "-in", str(priv), "-pubout", "-out", str(pub)]
+          ).returncode,
+          0,
+      )
+
+      srv_root = tmp / "srv"
+      dl = srv_root / "download" / tag
+      dl.mkdir(parents=True)
+      imp_stub = (
+          "#!/bin/sh\n"
+          'if [ "$1" = "--version" ]; then echo "imp 0.9.42"; exit 0; fi\n'
+          'if [ "$1" = "pair" ]; then\n'
+          f'  echo "https://placeholder.invalid/?pair={pair_tok}"\n'
+          "  exit 0\n"
+          "fi\n"
+          "exit 2\n"
+      ).encode("ascii")
+      tbuf = io.BytesIO()
+      with tarfile.open(
+          fileobj=tbuf, mode="w:gz", format=tarfile.USTAR_FORMAT
+      ) as tf:
+        ti = tarfile.TarInfo(f"{pkg}/bin/imp")
+        ti.size = len(imp_stub)
+        ti.mode = 0o755
+        tf.addfile(ti, io.BytesIO(imp_stub))
+      tar_bytes = tbuf.getvalue()
+      (dl / archive_name).write_bytes(tar_bytes)
+      (dl / "cloud-init.bundle.json").write_bytes(bundle_bytes)
+      sums = dl / "SHA256SUMS"
+      sums.write_text(
+          f"{hashlib.sha256(tar_bytes).hexdigest()}  {archive_name}\n"
+          f"{bundle_sha}  cloud-init.bundle.json\n",
+          encoding="ascii",
+      )
+      self.assertEqual(
+          _run([
+              "openssl",
+              "pkeyutl",
+              "-sign",
+              "-inkey",
+              str(priv),
+              "-rawin",
+              "-in",
+              str(sums),
+              "-out",
+              str(dl / "SHA256SUMS.sig"),
+          ]).returncode,
+          0,
+      )
+
+      fbin = tmp / "bin"
+      fbin.mkdir()
+
+      def _stub(name: str, body: str) -> None:
+        p = fbin / name
+        p.write_text(body, encoding="utf-8")
+        p.chmod(0o755)
+
+      for noop in (
+          "apt-get",
+          "sysctl",
+          "mkswap",
+          "swapon",
+          "ufw",
+          "useradd",
+          "chown",
+          "passwd",
+          "systemd-run",
+          "pg_isready",
+          "mount",
+          "mkfs.ext4",
+          "caddy",
+      ):
+        _stub(
+            noop,
+            f'#!/bin/sh\nprintf "%s %s\\n" "{noop}" "$*" >>'
+            ' "$ICB_LOG"\nexit 0\n',
+        )
+      _stub("sleep", "#!/bin/sh\nexit 0\n")
+      _stub("modprobe", "#!/bin/sh\nexit 1\n")
+      _stub("mountpoint", "#!/bin/sh\nexit 1\n")
+      _stub("blkid", "#!/bin/sh\nexit 1\n")
+      _stub("lsblk", "#!/bin/sh\nexit 0\n")
+      _stub("findmnt", "#!/bin/sh\necho /dev/sda1\n")
+      _stub("getconf", "#!/bin/sh\necho 'glibc 2.39'\n")
+      _stub(
+          "getent",
+          "#!/bin/sh\necho"
+          ' "impadmin:x:1000:1000::${IMP_STAGE0_ROOT}/home/impadmin:/bin/bash"\n',
+      )
+      _stub(
+          "id",
+          "#!/bin/sh\n"
+          'if [ "$1" = "-u" ] && [ "$2" = "imp" ]; then exit 1; fi\n'
+          'exec /usr/bin/id "$@"\n',
+      )
+      # Use bash array so -o/-g stripping preserves spaces cleanly.
+      _stub(
+          "install",
+          "#!/usr/bin/env bash\n"
+          "out=()\n"
+          "while [[ $# -gt 0 ]]; do\n"
+          '  case "$1" in -o|-g) shift 2 ;; *) out+=("$1"); shift ;; esac\n'
+          "done\n"
+          f'exec "{real_install}" "${{out[@]}}"\n',
+      )
+      _stub(
+          "dd",
+          "#!/bin/sh\n"
+          'printf "dd %s\\n" "$*" >> "$ICB_LOG"\n'
+          'for a in "$@"; do case "$a" in of=*) : > "${a#of=}" ;; esac; done\n',
+      )
+      _stub(
+          "gpg",
+          '#!/bin/sh\nout=""\nwhile [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then'
+          ' out="$2"; shift 2; else shift; fi; done\ncat > "$out"\n',
+      )
+      _stub(
+          "psql",
+          "#!/bin/sh\n"
+          'printf "psql %s\\n" "$*" >> "$ICB_LOG"\n'
+          "cat > /dev/null\n",
+      )
+      _stub(
+          "runuser",
+          "#!/usr/bin/env bash\n"
+          'printf "runuser %s\\n" "$*" >> "$ICB_LOG"\n'
+          'user="$2"; shift 3\n'
+          'if [[ "$1" == */initdb ]]; then\n'
+          '  mkdir -p "$3" && echo 16 > "$3/PG_VERSION"; exit 0\n'
+          "fi\n"
+          'exec "$@"\n',
+      )
+      _stub(
+          "systemctl",
+          "#!/usr/bin/env bash\n"
+          'printf "systemctl %s\\n" "$*" >> "$ICB_LOG"\n'
+          'if [[ "${ICB_CREATE_TS_SOCK:-0}" == "1" && "$*" =='
+          " *impromptu.service* ]]; then\n"
+          '  python3 -c "import os,socket,sys; p=sys.argv[1]; os.path.exists(p)'
+          ' or (s:=socket.socket(socket.AF_UNIX), s.bind(p), s.close())"'
+          ' "${IMP_STAGE0_ROOT}/var/lib/impromptu/run/tailscale-ui.sock"\n'
+          "fi\n"
+          "exit 0\n",
+      )
+      _stub(
+          "tailscale",
+          "#!/usr/bin/env bash\n"
+          'printf "tailscale %s\\n" "$*" >> "$ICB_LOG"\n'
+          'if [[ "$1" == "status" ]]; then\n'
+          "  echo"
+          ' \'{"BackendState":"Running","Self":{"DNSName":"imp.tailtest.ts.net."}}\'\n'
+          "fi\n"
+          "exit 0\n",
+      )
+      _stub(
+          "curl",
+          "#!/usr/bin/env bash\n"
+          "set -euo pipefail\n"
+          'orig=("$@")\n'
+          'out=""; data_file=""; cfg=""; method="GET"; url=""\n'
+          "while [[ $# -gt 0 ]]; do\n"
+          '  case "$1" in\n'
+          '    -o) out="$2"; shift 2 ;;\n'
+          '    --data-binary) data_file="${2#@}"; shift 2 ;;\n'
+          '    -K) cfg="$2"; shift 2 ;;\n'
+          '    -X) method="$2"; shift 2 ;;\n'
+          "    --proto|--proto-redir|--retry|--retry-delay|--max-time|-H|--resolve)"
+          " shift 2 ;;\n"
+          "    -*) shift ;;\n"
+          '    *) url="$1"; shift ;;\n'
+          "  esac\n"
+          "done\n"
+          'if [[ -n "$cfg" ]]; then\n'
+          "  while IFS= read -r ln; do\n"
+          '    if [[ "$ln" == \'url = "\'* ]]; then url="${ln#url = \\"}";'
+          ' url="${url%\\"}"; fi\n'
+          '  done < "$cfg"\n'
+          "fi\n"
+          'if [[ "$url" == "${ICB_REL_BASE}/"* ]]; then\n'
+          f'  exec "{real_curl}" "${{orig[@]}}"\n'
+          "fi\n"
+          'printf "curl %s %s\\n" "$method" "$url" >> "$ICB_LOG"\n'
+          'emit() { if [[ -n "$out" ]]; then printf "%s" "$1" > "$out"; else'
+          ' printf "%s" "$1"; fi; }\n'
+          'case "$url" in\n'
+          '  "https://cfn.example.invalid/signal") cp "$data_file" "$ICB_CFN"'
+          " ;;\n"
+          '  *"/guest-attributes/impromptu/"*) cp "$data_file"'
+          ' "${ICB_GA_DIR}/${url##*/}" ;;\n'
+          '  *"/latest/api/token") emit "imds-tok" ;;\n'
+          '  *public-ipv4*|*external-ip*|*publicIpAddress*) emit "203.0.113.9"'
+          " ;;\n"
+          "  *\"/global-bundle.pem\") emit $'FAKE-AWS-RDS-CA\\n' ;;\n"
+          "  *.gpg|*.key) emit $'FAKE-GPG\\n' ;;\n"
+          '  "https://203.0.113.9/readyz")\n'
+          '    [[ "${ICB_FAIL_IP_ACME:-0}" == "1" ]] && exit 22\n'
+          "    emit '{\"ok\":true}' ;;\n"
+          '  *"/readyz") emit \'{"ok":true}\' ;;\n'
+          '  *) echo "unexpected curl URL: $url" >&2; exit 1 ;;\n'
+          "esac\n",
+      )
+
+      def _run_case(
+          idx: int,
+          base_url: str,
+          cert: pathlib.Path,
+          provider: str,
+          pg_mode: str,
+          conn_mode: str,
+          *,
+          create_ts_sock: bool = True,
+          fail_ip_acme: bool = False,
+          db_url_override: str | None = None,
+      ) -> tuple[subprocess.CompletedProcess[str], pathlib.Path, pathlib.Path]:
+        pinfo = self.manifest["providers"][provider]
+        case_dir = tmp / f"c{idx}"
+        root = case_dir / "r"
+        boot = root / "run" / "impromptu-bootstrap"
+        etc_imp = root / "etc" / "impromptu"
+        certs = root / "etc" / "ssl" / "certs"
+        ga_dir = case_dir / "ga"
+        for d in (
+            boot,
+            etc_imp,
+            certs,
+            ga_dir,
+            root / "proc",
+            root / "var" / "log",
+            root / "var" / "lib" / "cloud" / "instances" / "i-1",
+            root / "home" / "impadmin" / ".ssh",
+        ):
+          d.mkdir(parents=True, exist_ok=True)
+        (root / "proc" / "swaps").write_text(
+            "Filename Type Size Used Priority\n", encoding="utf-8"
+        )
+        (root / "etc" / "fstab").write_text("# fstab\n", encoding="utf-8")
+        (root / "var" / "log" / "cloud-init.log").write_text(
+            "log\n", encoding="utf-8"
+        )
+        (
+            root
+            / "var"
+            / "lib"
+            / "cloud"
+            / "instances"
+            / "i-1"
+            / "user-data.txt"
+        ).write_text("secret\n", encoding="utf-8")
+        (root / "home" / "impadmin" / ".ssh" / "authorized_keys").write_text(
+            "placeholder\n", encoding="utf-8"
+        )
+        (certs / "DigiCert_Global_Root_G2.pem").write_text(
+            "FAKE-DIGICERT-G2\n", encoding="utf-8"
+        )
+        (
+            certs / "Microsoft_RSA_Root_Certificate_Authority_2017.pem"
+        ).write_text("FAKE-MS-RSA-2017\n", encoding="utf-8")
+        (etc_imp / "release-signing-key.pub").write_text(
+            pub.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+
+        db_host = "db.example.invalid" if pg_mode in ("rds", "flexible") else ""
+        (etc_imp / "cloud-provider.env").write_text(
+            "\n".join([
+                f"IMP_CLOUD_PROVIDER={provider}",
+                f"IMP_CONNECT_MODE={conn_mode}",
+                f"IMP_POSTGRES_MODE={pg_mode}",
+                "IMP_PUBLIC_DOMAIN=",
+                f"IMP_EGRESS_CAP_MB={pinfo['egress_cap_mb']}",
+                (
+                    f"IMP_EGRESS_CONSERVE={'true' if pinfo['egress_conserve_default'] else 'false'}"
+                ),
+                f"IMP_FREE_TIER_EXPIRES_MONTHS={pinfo['free_tier_expires_months']}",
+                f"IMP_RELEASE_TAG={tag}",
+                f"IMP_RELEASE_BASE_URL={base_url}",
+                f"IMP_CLOUD_BUNDLE_SHA256={bundle_sha}",
+                "IMP_TS_HOSTNAME=imp",
+                "IMP_TAILSCALE_OWNER_LOGIN=",
+                f"IMP_DB_HOST={db_host}",
+                "IMP_DB_PORT=5432",
+                "IMP_DB_NAME=impromptu",
+                "IMP_DB_USER=impromptu",
+                f"IMP_DISK_CLASS={pinfo['compute']['disk_class']}",
+                "IMP_ADMIN_SSH_KEY_PROVIDED=false",
+                "",
+            ]),
+            encoding="utf-8",
+        )
+        (boot / "ts.key").write_text(
+            ts_secret if conn_mode == "tailscale" else "", encoding="utf-8"
+        )
+        (boot / "db.pass").write_text(
+            init_db_pw if pg_mode in ("rds", "flexible") else "",
+            encoding="utf-8",
+        )
+        (boot / "db.url").write_text(
+            (db_url_override if db_url_override is not None else ext_dsn)
+            if pg_mode == "external"
+            else "",
+            encoding="utf-8",
+        )
+        (boot / "cfn.url").write_text(
+            "https://cfn.example.invalid/signal" if provider == "aws" else "",
+            encoding="utf-8",
+        )
+        (boot / "domain.txt").write_text("", encoding="utf-8")
+        (boot / "ts-owner.txt").write_text(
+            "Alice@Example.com" if conn_mode == "tailscale" else "",
+            encoding="utf-8",
+        )
+        stage0 = boot / "stage0.sh"
+        stage0.write_text(render.STAGE0_SCRIPT, encoding="utf-8")
+        stage0.chmod(0o700)
+
+        env = {
+            "PATH": f"{fbin}:{os.environ['PATH']}",
+            "HOME": str(case_dir),
+            "IMP_STAGE0_ROOT": str(root),
+            "CURL_CA_BUNDLE": str(cert),
+            "ICB_REL_BASE": base_url,
+            "ICB_LOG": str(case_dir / "calls.log"),
+            "ICB_CFN": str(case_dir / "cfn.json"),
+            "ICB_GA_DIR": str(ga_dir),
+            "ICB_CREATE_TS_SOCK": (
+                "1" if (conn_mode == "tailscale" and create_ts_sock) else "0"
+            ),
+            "ICB_FAIL_IP_ACME": "1" if fail_ip_acme else "0",
+        }
+        res = _run([str(stage0)], env=env)
+        return res, root, case_dir
+
+      with _LocalHttpsServer(srv_root, tmp) as srv:
+        idx = 0
+        for provider, pinfo in self.manifest["providers"].items():
+          for pg in pinfo["postgres_modes"]:
+            pg_mode = pg["id"]
+            for conn_mode in ("tailscale", "pairing"):
+              idx += 1
+              fail_ip = provider == "gcp" and conn_mode == "pairing"
+              label = f"{provider}/{pg_mode}/{conn_mode}"
+              res, root, case_dir = _run_case(
+                  idx,
+                  srv.base_url,
+                  srv.cert,
+                  provider,
+                  pg_mode,
+                  conn_mode,
+                  fail_ip_acme=fail_ip,
+              )
+              self.assertEqual(
+                  res.returncode, 0, f"{label}: {res.stdout}\n{res.stderr}"
+              )
+              self.assertIn(
+                  f"Bootstrap complete ({provider}, {conn_mode}, {pg_mode}).",
+                  res.stdout,
+              )
+              # Secrets & bootstrap dir shredded; logs & swap locked down.
+              self.assertFalse(
+                  (root / "run" / "impromptu-bootstrap").exists(), label
+              )
+              self.assertFalse(
+                  (
+                      root
+                      / "var"
+                      / "lib"
+                      / "cloud"
+                      / "instances"
+                      / "i-1"
+                      / "user-data.txt"
+                  ).exists(),
+                  label,
+              )
+              self.assertEqual(
+                  stat.S_IMODE(
+                      (root / "var" / "log" / "cloud-init.log").stat().st_mode
+                  ),
+                  0o600,
+              )
+              swap = root / "var" / "swap" / "impromptu.swap"
+              self.assertEqual(stat.S_IMODE(swap.stat().st_mode), 0o600)
+              self.assertIn(
+                  f"{swap} none swap sw,pri=10 0 0",
+                  (root / "etc" / "fstab").read_text(encoding="utf-8"),
+              )
+
+              # Systemd units & verified imp slot installed.
+              for unit in (
+                  "impromptu.service",
+                  "impromptu-backup.service",
+                  "impromptu-backup.timer",
+                  "impromptu-health.service",
+                  "impromptu-health.timer",
+                  "impromptu-imds-guard.service",
+              ):
+                self.assertTrue(
+                    (root / "etc" / "systemd" / "system" / unit).is_file(),
+                    f"{label}:{unit}",
+                )
+              state = root / "var" / "lib" / "impromptu"
+              self.assertTrue(
+                  (state / "slots" / "current" / "bin" / "imp").is_file(), label
+              )
+              self.assertTrue(
+                  (state / "slots" / "lkg" / "bin" / "imp").is_file(), label
+              )
+
+              calls = (case_dir / "calls.log").read_text(encoding="utf-8")
+              self.assertNotIn(ts_secret, calls, label)
+              self.assertNotIn(init_db_pw, calls, label)
+              self.assertNotIn("ExtSecretPw99", calls, label)
+              self.assertNotIn("ufw allow 22", calls, label)
+
+              if provider == "azure":
+                self.assertFalse(
+                    (
+                        root / "home" / "impadmin" / ".ssh" / "authorized_keys"
+                    ).exists(),
+                    label,
+                )
+                self.assertIn(
+                    "systemctl mask ssh.socket ssh.service", calls, label
+                )
+
+              # PostgreSQL 16 mode assertions.
+              pg_env = state / "config" / "postgres.env"
+              self.assertEqual(
+                  stat.S_IMODE(pg_env.stat().st_mode), 0o600, label
+              )
+              pg_env_txt = pg_env.read_text(encoding="utf-8").strip()
+              dropin = (
+                  root
+                  / "etc"
+                  / "systemd"
+                  / "system"
+                  / "impromptu.service.d"
+                  / "10-local-postgres.conf"
+              )
+              if pg_mode == "local":
+                self.assertTrue(dropin.is_file(), label)
+                pg_conf = (
+                    root
+                    / "etc"
+                    / "postgresql"
+                    / "16"
+                    / "main"
+                    / "conf.d"
+                    / "99-impromptu-1gib.conf"
+                ).read_text(encoding="utf-8")
+                self.assertIn("shared_buffers = 128MB", pg_conf)
+                self.assertIn("max_connections = 20", pg_conf)
+                if pinfo["compute"]["disk_class"] == "ssd":
+                  self.assertIn("random_page_cost = 1.1", pg_conf)
+                  self.assertIn("effective_io_concurrency = 200", pg_conf)
+                else:
+                  self.assertIn("random_page_cost = 2.0", pg_conf)
+                  self.assertIn("effective_io_concurrency = 2", pg_conf)
+                pg_hba = (
+                    root / "etc" / "postgresql" / "16" / "main" / "pg_hba.conf"
+                )
+                self.assertEqual(stat.S_IMODE(pg_hba.stat().st_mode), 0o640)
+                self.assertIn(
+                    "scram-sha-256", pg_hba.read_text(encoding="utf-8")
+                )
+                self.assertTrue(
+                    pg_env_txt.endswith(
+                        "@127.0.0.1:5432/impromptu?sslmode=disable"
+                    )
+                )
+              elif pg_mode == "rds":
+                self.assertFalse(dropin.exists(), label)
+                self.assertEqual(
+                    (
+                        root / "etc" / "impromptu" / "aws-rds-global-bundle.pem"
+                    ).read_text(encoding="utf-8"),
+                    "FAKE-AWS-RDS-CA\n",
+                )
+                self.assertNotIn(init_db_pw, pg_env_txt)
+                self.assertIn(
+                    "sslmode=verify-full&sslrootcert=/etc/impromptu/aws-rds-global-bundle.pem",
+                    pg_env_txt,
+                )
+              elif pg_mode == "flexible":
+                self.assertFalse(dropin.exists(), label)
+                ca_txt = (
+                    root / "etc" / "impromptu" / "azure-pg-ca-bundle.pem"
+                ).read_text(encoding="utf-8")
+                self.assertIn("FAKE-DIGICERT-G2", ca_txt)
+                self.assertIn("FAKE-MS-RSA-2017", ca_txt)
+                self.assertNotIn(init_db_pw, pg_env_txt)
+                self.assertIn(
+                    "sslmode=verify-full&sslrootcert=/etc/impromptu/azure-pg-ca-bundle.pem",
+                    pg_env_txt,
+                )
+              else:
+                self.assertFalse(dropin.exists(), label)
+                self.assertEqual(pg_env_txt, f"IMP_POSTGRES_URL={ext_dsn}")
+
+              # config.toml & ingress assertions.
+              cfg_p = state / "config" / "config.toml"
+              self.assertEqual(stat.S_IMODE(cfg_p.stat().st_mode), 0o600, label)
+              cfg = tomllib.loads(cfg_p.read_text(encoding="utf-8"))
+              self.assertEqual(cfg["store"]["backend"], "postgres")
+              if conn_mode == "tailscale":
+                self.assertNotIn("ufw allow 80/tcp", calls, label)
+                self.assertNotIn("ufw allow 443/tcp", calls, label)
+                self.assertIn("tailscale up --auth-key=file:", calls, label)
+                self.assertIn("tailscale funnel --https=443 off", calls, label)
+                self.assertIn(
+                    f"unix:{state}/run/tailscale-ui.sock", calls, label
+                )
+                self.assertEqual(
+                    cfg["ui"]["public_url"], "https://imp.tailtest.ts.net"
+                )
+                self.assertEqual(
+                    cfg["store"]["http"]["auth"]["tailscale"]["owner_login"],
+                    "alice@example.com",
+                )
+                if provider == "aws":
+                  sig = json.loads(
+                      (case_dir / "cfn.json").read_text(encoding="utf-8")
+                  )
+                  self.assertEqual(sig["Status"], "SUCCESS")
+                  self.assertEqual(sig["Data"], "https://imp.tailtest.ts.net")
+                elif provider == "gcp":
+                  self.assertEqual(
+                      (case_dir / "ga" / "workbench_url")
+                      .read_text(encoding="utf-8")
+                      .strip(),
+                      "https://imp.tailtest.ts.net",
+                  )
+              else:
+                want_host = "203-0-113-9.sslip.io" if fail_ip else "203.0.113.9"
+                want_url = f"https://{want_host}/?pair={pair_tok}"
+                self.assertIn("ufw allow 80/tcp", calls, label)
+                self.assertIn("ufw allow 443/tcp", calls, label)
+                self.assertIn("caddy validate --config", calls, label)
+                self.assertIn("--adapter caddyfile", calls, label)
+                caddy_txt = (root / "etc" / "caddy" / "Caddyfile").read_text(
+                    encoding="utf-8"
+                )
+                self.assertIn(f"https://{want_host} {{", caddy_txt)
+                self.assertNotIn("{{IMP_CADDY_", caddy_txt)
+                self.assertEqual(
+                    cfg["ui"]["public_url"], f"https://{want_host}"
+                )
+                self.assertIn(
+                    "pair --cloud-bootstrap --ttl 900 --config", calls, label
+                )
+                if provider == "aws":
+                  sig = json.loads(
+                      (case_dir / "cfn.json").read_text(encoding="utf-8")
+                  )
+                  self.assertEqual(sig["Status"], "SUCCESS")
+                  self.assertEqual(sig["Data"], want_url)
+                elif provider == "gcp":
+                  self.assertEqual(
+                      (case_dir / "ga" / "pairing_url")
+                      .read_text(encoding="utf-8")
+                      .strip(),
+                      want_url,
+                  )
+                else:
+                  pf = root / "run" / "impromptu-pairing" / "pairing_url"
+                  self.assertEqual(stat.S_IMODE(pf.stat().st_mode), 0o600)
+                  self.assertEqual(
+                      pf.read_text(encoding="utf-8").strip(), want_url
+                  )
+        self.assertEqual(idx, 12)
+
+        # Negative 1: missing tailscale-ui.sock signals CFN FAILURE.
+        res_ns, root_ns, cd_ns = _run_case(
+            90,
+            srv.base_url,
+            srv.cert,
+            "aws",
+            "local",
+            "tailscale",
+            create_ts_sock=False,
+        )
+        self.assertNotEqual(res_ns.returncode, 0)
+        self.assertIn("Tailscale Serve Unix socket missing", res_ns.stderr)
+        self.assertEqual(
+            json.loads((cd_ns / "cfn.json").read_text(encoding="utf-8"))[
+                "Status"
+            ],
+            "FAILURE",
+        )
+        self.assertFalse((root_ns / "run" / "impromptu-bootstrap").exists())
+
+        # Negative 2: external DATABASE_URL with sslmode=disable/quote fails.
+        for n_idx, bad_dsn in (
+            (91, "postgres://u:pw@pg.example.invalid/imp?sslmode=disable"),
+            (92, 'postgres://u:p"w@pg.example.invalid/imp?sslmode=verify-full'),
+        ):
+          res_bd, root_bd, _ = _run_case(
+              n_idx,
+              srv.base_url,
+              srv.cert,
+              "gcp",
+              "external",
+              "pairing",
+              db_url_override=bad_dsn,
+          )
+          self.assertNotEqual(res_bd.returncode, 0, bad_dsn)
+          self.assertFalse(
+              (
+                  root_bd
+                  / "var"
+                  / "lib"
+                  / "impromptu"
+                  / "config"
+                  / "postgres.env"
+              ).exists()
+          )
 
 
 if __name__ == "__main__":
