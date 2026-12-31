@@ -968,7 +968,8 @@ pub fn register_trigger_rpcs_and_tools(
                     })?
             }
         });
-    let tool_funcs = [
+    let builder = crate::automation::register_automation_rpcs(builder, Arc::clone(&rt));
+    let mut tool_funcs = vec![
         Func::tool_typed_null_safe_with_door(
             TOOL_CRON_TRIGGER_UPSERT,
             "Create or update a Store-backed cron trigger or per-tenant Source listener at runtime.",
@@ -1042,6 +1043,7 @@ pub fn register_trigger_rpcs_and_tools(
             },
         ),
     ];
+    tool_funcs.extend(crate::automation::automation_tool_funcs(rt));
     let decls: Vec<_> = tool_funcs.iter().map(|f| tool_decl_from_func(f, None)).collect();
     let tool_map: Arc<BTreeMap<String, Func>> =
         Arc::new(tool_funcs.into_iter().map(|f| (f.name.clone(), f)).collect());
@@ -1068,12 +1070,12 @@ async fn invoke_cron_tool(
         ));
     };
     let mut inp = Input::new(env.name, Event::new("tool.call", env.args), env.turn);
+    let mut ctx = Context::default();
+    ctx.cancel = cancel;
     if !env.trusted.is_empty() {
-        let mut ctx = Context::default();
-        ctx.cancel = cancel;
         ctx.set_trusted_map(Arc::new(env.trusted));
-        inp = inp.with_ctx(Arc::new(ctx));
     }
+    inp = inp.with_ctx(Arc::new(ctx));
     let state_fn: StateFn = Arc::new(move |key: String| {
         let slot = slot.clone();
         Box::pin(async move { slot.state_get(key).await.map_err(|e| e.message) })

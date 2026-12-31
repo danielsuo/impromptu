@@ -23,6 +23,10 @@ path = "tests/trigger_test.rs"
 name = "rpc_contract_test"
 path = "tests/rpc_contract_test.rs"
 
+[[test]]
+name = "automation_test"
+path = "tests/automation_test.rs"
+
 [[example]]
 name = "cron_host_bin"
 path = "tests/cron_host_bin.rs"

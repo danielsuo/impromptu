@@ -11,14 +11,14 @@ use impromptu_core::agent::ReasoningEffort;
 use impromptu_core::protocol::ScopeBudget;
 use impromptu_core::rpc::{validate_json_schema, validate_schema_definition};
 use impromptu_core::tool::{ContextToolExt, DoorClass, FuncToolExt};
-use impromptu_core::{Context, Func, Input, Output};
+use impromptu_core::{lock_or_recover, Context, Func, Input, Output};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
@@ -1387,11 +1387,225 @@ pub(crate) async fn invoke_agent_bounded(
     })
 }
 
+/// Default maximum number of idle `(trace_id, run_id)` entries retained by [`RunBudgetLedger`].
+pub const DEFAULT_MAX_LEDGER_RUNS: usize = 4_096;
+
+#[derive(Debug, Clone)]
+struct LedgerEntry {
+    remaining: ScopeBudget,
+    in_flight: usize,
+    seq: u64,
+}
+
+#[derive(Debug)]
+struct LedgerState {
+    entries: BTreeMap<(String, String), LedgerEntry>,
+    max_entries: usize,
+    next_seq: u64,
+}
+
+fn tighten_budget(a: &ScopeBudget, b: &ScopeBudget) -> ScopeBudget {
+    ScopeBudget {
+        tokens: a.tokens.min(b.tokens),
+        cost_micros: a.cost_micros.min(b.cost_micros),
+        steps: a.steps.min(b.steps),
+        agents: a.agents.min(b.agents),
+        global_repairs: a.global_repairs.min(b.global_repairs),
+        deadline_ms: a.deadline_ms.min(b.deadline_ms),
+        max_depth: a.max_depth.min(b.max_depth),
+    }
+}
+
+/// Shared, host-authoritative mutable [`ScopeBudget`] ledger keyed by `(trace_id, run_id)`.
+///
+/// Prevents sequential or concurrent sibling `agent.invoke` / `callable.run_program` calls that
+/// carry the same immutable `Context::trusted()["call_context"]` snapshot from double-spending
+/// `agents`, `steps`, or additive budget fields.
+#[derive(Debug, Clone)]
+pub struct RunBudgetLedger {
+    state: Arc<Mutex<LedgerState>>,
+}
+
+impl Default for RunBudgetLedger {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_LEDGER_RUNS)
+    }
+}
+
+impl RunBudgetLedger {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(LedgerState {
+                entries: BTreeMap::new(),
+                max_entries: max_entries.max(1),
+                next_seq: 1,
+            })),
+        }
+    }
+
+    /// Atomically derives a child [`CallContext`] against the live remaining budget for
+    /// `(parent_context.trace_id, parent_run_id)` and holds the child's reserved slice until
+    /// [`BudgetReservation::settle`] (or conservatively forever if dropped unsettled).
+    pub fn reserve_child(
+        &self,
+        parent_context: &CallContext,
+        parent_run_id: &str,
+        callable: &Callable,
+    ) -> Result<(CallContext, Option<BudgetReservation>), CallError> {
+        let Some(snapshot) = parent_context.budget else {
+            let (child_ctx, _) = parent_context.derive_child(parent_run_id, callable)?;
+            return Ok((child_ctx, None));
+        };
+        parent_context.validate()?;
+        validate_call_id("parent_run_id", parent_run_id)?;
+        let key = (parent_context.trace_id.clone(), parent_run_id.to_string());
+        let mut guard = lock_or_recover(&self.state);
+        let seq = guard.next_seq;
+        guard.next_seq = guard.next_seq.saturating_add(1);
+
+        let (child_ctx, reserved) = if let Some(entry) = guard.entries.get_mut(&key) {
+            let effective_budget = tighten_budget(&entry.remaining, &snapshot);
+            let mut effective_parent = parent_context.clone();
+            effective_parent.budget = Some(effective_budget);
+            let (child_ctx, eff_rem) = effective_parent.derive_child(parent_run_id, callable)?;
+            let reserved = child_ctx.budget.ok_or_else(|| {
+                CallError::new(CallErrorCode::BudgetExceeded, "missing derived child budget")
+            })?;
+            let new_rem = if entry.remaining == effective_budget {
+                eff_rem
+            } else {
+                split_child_budget(
+                    Some(&entry.remaining),
+                    Some(&reserved),
+                    callable.kind(),
+                    child_ctx.remaining_depth,
+                )?
+                .1
+            }
+            .ok_or_else(|| {
+                CallError::new(CallErrorCode::BudgetExceeded, "missing parent budget remainder")
+            })?;
+            entry.remaining = new_rem;
+            entry.in_flight = entry.in_flight.saturating_add(1);
+            entry.seq = seq;
+            (child_ctx, reserved)
+        } else {
+            let (child_ctx, parent_rem) = parent_context.derive_child(parent_run_id, callable)?;
+            let reserved = child_ctx.budget.ok_or_else(|| {
+                CallError::new(CallErrorCode::BudgetExceeded, "missing derived child budget")
+            })?;
+            let remaining = parent_rem.ok_or_else(|| {
+                CallError::new(CallErrorCode::BudgetExceeded, "missing parent budget remainder")
+            })?;
+            while guard.entries.len() >= guard.max_entries {
+                let oldest_idle = guard
+                    .entries
+                    .iter()
+                    .filter(|(_, e)| e.in_flight == 0)
+                    .min_by_key(|(_, e)| e.seq)
+                    .map(|(k, _)| k.clone());
+                match oldest_idle {
+                    Some(old_key) => {
+                        guard.entries.remove(&old_key);
+                    }
+                    None => break,
+                }
+            }
+            guard.entries.insert(
+                key.clone(),
+                LedgerEntry {
+                    remaining,
+                    in_flight: 1,
+                    seq,
+                },
+            );
+            (child_ctx, reserved)
+        };
+
+        Ok((
+            child_ctx,
+            Some(BudgetReservation {
+                state: Arc::clone(&self.state),
+                key,
+                reserved,
+                settled: false,
+            }),
+        ))
+    }
+
+    /// Returns the currently tracked remaining [`ScopeBudget`] for `(trace_id, run_id)`.
+    pub fn remaining(&self, trace_id: &str, run_id: &str) -> Option<ScopeBudget> {
+        let guard = lock_or_recover(&self.state);
+        guard
+            .entries
+            .get(&(trace_id.to_string(), run_id.to_string()))
+            .map(|e| e.remaining)
+    }
+
+    /// Removes a completed `(trace_id, run_id)` entry once no sibling reservations remain
+    /// in flight. Returns `true` when removed.
+    pub fn release_run(&self, trace_id: &str, run_id: &str) -> bool {
+        let mut guard = lock_or_recover(&self.state);
+        let key = (trace_id.to_string(), run_id.to_string());
+        if guard.entries.get(&key).is_some_and(|e| e.in_flight == 0) {
+            guard.entries.remove(&key);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Active linear [`ScopeBudget`] reservation inside a [`RunBudgetLedger`].
+///
+/// Dropping without calling [`Self::settle`] conservatively keeps the reserved slice debited.
+#[derive(Debug)]
+pub struct BudgetReservation {
+    state: Arc<Mutex<LedgerState>>,
+    key: (String, String),
+    reserved: ScopeBudget,
+    settled: bool,
+}
+
+impl BudgetReservation {
+    /// Returns the reserved child [`ScopeBudget`] slice.
+    pub const fn reserved(&self) -> ScopeBudget {
+        self.reserved
+    }
+
+    /// Debits observed `usage` from the reservation and returns unspent additive capacity to the
+    /// parent run's live remainder.
+    pub fn settle(mut self, usage: &BudgetUsage) -> Result<(), CallError> {
+        self.settled = true;
+        let mut guard = lock_or_recover(&self.state);
+        let Some(entry) = guard.entries.get_mut(&self.key) else {
+            return Ok(());
+        };
+        entry.in_flight = entry.in_flight.saturating_sub(1);
+        let next = settle_child_budget(&entry.remaining, &self.reserved, usage)?;
+        entry.remaining = next;
+        Ok(())
+    }
+}
+
+impl Drop for BudgetReservation {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let mut guard = lock_or_recover(&self.state);
+        if let Some(entry) = guard.entries.get_mut(&self.key) {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+        }
+    }
+}
+
 /// Symmetric executor driving nested `Callable::Program` and `Callable::Agent` hops.
 pub struct CallableExecutor {
     cfg: CodeModeConfig,
     tools: Arc<dyn HostToolClient>,
     invoker: Arc<dyn AgentInvoker>,
+    ledger: RunBudgetLedger,
 }
 
 impl CallableExecutor {
@@ -1406,7 +1620,24 @@ impl CallableExecutor {
             cfg,
             tools,
             invoker,
+            ledger: RunBudgetLedger::default(),
         })
+    }
+
+    /// Shares an explicit host-owned [`RunBudgetLedger`] across sibling executors or tool calls.
+    pub fn with_budget_ledger(mut self, ledger: RunBudgetLedger) -> Self {
+        self.ledger = ledger;
+        self
+    }
+
+    /// Returns the shared [`RunBudgetLedger`] tracking per-`(trace_id, run_id)` sibling budgets.
+    pub fn budget_ledger(&self) -> &RunBudgetLedger {
+        &self.ledger
+    }
+
+    /// Releases a finished `(trace_id, run_id)` budget entry once no child hops remain in flight.
+    pub fn release_run_budget(&self, trace_id: &str, run_id: &str) -> bool {
+        self.ledger.release_run(trace_id, run_id)
     }
 
     /// Executes a root (or pre-derived) [`Callable`] under `context` without decrementing
@@ -1420,10 +1651,12 @@ impl CallableExecutor {
         let effective_ctx = context.narrow_for_root(callable)?;
         self.execute_prepared(callable.clone(), effective_ctx, cancel)
             .await
+            .map_err(|(err, _)| err)
     }
 
-    /// Derives a strictly tightened child [`CallContext`] (decrementing `remaining_depth` by 1)
-    /// and executes `callable`.
+    /// Derives a strictly tightened child [`CallContext`] (decrementing `remaining_depth` by 1),
+    /// reserves its [`ScopeBudget`] slice in the shared [`RunBudgetLedger`] for
+    /// `(parent_context.trace_id, parent_run_id)`, and executes `callable`.
     pub async fn execute_child(
         &self,
         callable: &Callable,
@@ -1431,9 +1664,26 @@ impl CallableExecutor {
         parent_run_id: &str,
         cancel: CancellationToken,
     ) -> Result<CallResult, CallError> {
-        let (child_ctx, _) = parent_context.derive_child(parent_run_id, callable)?;
-        self.execute_prepared(callable.clone(), child_ctx, cancel)
+        let (child_ctx, reservation) =
+            self.ledger
+                .reserve_child(parent_context, parent_run_id, callable)?;
+        match self
+            .execute_prepared(callable.clone(), child_ctx, cancel)
             .await
+        {
+            Ok(res) => {
+                if let Some(r) = reservation {
+                    r.settle(&res.usage)?;
+                }
+                Ok(res)
+            }
+            Err((err, observed_usage)) => {
+                if let (Some(r), Some(usage)) = (reservation, observed_usage) {
+                    let _ = r.settle(&usage);
+                }
+                Err(err)
+            }
+        }
     }
 
     async fn execute_prepared(
@@ -1441,15 +1691,19 @@ impl CallableExecutor {
         callable: Callable,
         context: CallContext,
         cancel: CancellationToken,
-    ) -> Result<CallResult, CallError> {
-        let timeout =
-            effective_deadline_duration(context.timeout_s, context.budget.as_ref(), epoch_now_ms())?;
+    ) -> Result<CallResult, (CallError, Option<BudgetUsage>)> {
+        let timeout = effective_deadline_duration(
+            context.timeout_s,
+            context.budget.as_ref(),
+            epoch_now_ms(),
+        )
+        .map_err(|e| (e, Some(BudgetUsage::default())))?;
         let run_id = next_run_id(&context.trace_id);
         match callable {
             Callable::Agent(spec) => {
                 invoke_agent_bounded(&self.invoker, spec, context, run_id, timeout, &cancel)
                     .await
-                    .map_err(|f| f.error)
+                    .map_err(|f| (f.error, f.observed_usage))
             }
             Callable::Program(spec) => {
                 let started = Instant::now();
@@ -1457,7 +1711,7 @@ impl CallableExecutor {
                 let max_calls = self
                     .cfg
                     .effective_max_calls(spec.max_calls)
-                    .map_err(CallError::from)?;
+                    .map_err(|e| (CallError::from(e), Some(BudgetUsage::default())))?;
                 let prog_out = run_program_sandbox(ProgramSandboxRequest {
                     code: spec.code,
                     input: Some(spec.input.unwrap_or(Value::Null)),
@@ -1471,9 +1725,11 @@ impl CallableExecutor {
                     cancel,
                 })
                 .await
-                .map_err(CallError::from)?;
+                .map_err(|e| (CallError::from(e), None))?;
                 if let Some(ref s) = schema {
-                    validate_output_value(s, &prog_out.outcome.result)?;
+                    if let Err(err) = validate_output_value(s, &prog_out.outcome.result) {
+                        return Err((err, Some(prog_out.usage)));
+                    }
                 }
                 Ok(CallResult {
                     run_id,
@@ -1494,6 +1750,10 @@ impl CallableExecutor {
     }
 
     /// Evaluates an automation's `when` predicate and invokes `action` only when `fire == true`.
+    ///
+    /// Both phases run via [`Self::execute`] (so `when` debits only its reported `usage` with no
+    /// extra `1` agent/step slot). When `context.budget` is `None`, each phase gets a fresh
+    /// `context.timeout_s` (up to `2 * timeout_s` total); `budget.deadline_ms` caps both together.
     pub async fn execute_when_do(
         &self,
         req: WhenDoRequest<'_>,

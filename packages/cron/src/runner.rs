@@ -731,6 +731,10 @@ pub(crate) async fn run_job_tasks(
         stop.clone(),
     ));
     infra.spawn(run_store_watcher(Arc::clone(&rt), stop.clone()));
+    infra.spawn(crate::automation::dispatch::run_automation_daemon_tasks(
+        Arc::clone(&rt),
+        stop.clone(),
+    ));
 
     let mut running: HashMap<
         TriggerScopeKey,

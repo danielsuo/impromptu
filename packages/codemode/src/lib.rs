@@ -18,13 +18,13 @@ pub use bridge::{BoxFuture, HostToolClient, PeerAgentInvoker, PeerToolClient};
 pub use callable::{
     attach_trusted_call_context, extract_trusted_call_envelope, narrow_allowed_tools,
     settle_child_budget, validate_output_schema, validate_output_value, when_verdict_schema,
-    AgentInvokeOutput, AgentInvokeRequest, AgentInvokeSpec, AgentInvoker, BudgetUsage, CallContext,
-    CallError, CallErrorCode, CallResult, CallStatus, CallTraceEntry, Callable, CallableExecutor,
-    CallableKind, ProgramSpec, TrustedCallEnvelope, WhenDecision, WhenDoOptions, WhenDoRequest,
-    WhenDoResult, WhenVerdict, DEFAULT_CALL_DEPTH, DEFAULT_CALL_TIMEOUT_S,
-    DEFAULT_PROGRAM_TOOL_NAME, MAX_CALL_DEPTH, MAX_CALL_ID_LEN, MAX_CALL_TIMEOUT_S,
-    MAX_NEXT_CHECK_AFTER_S, MAX_OUTPUT_SCHEMA_BYTES, MAX_OUTPUT_SCHEMA_DEPTH, MAX_TOOL_NAME_LEN,
-    MIN_CALL_TIMEOUT_S, TRUSTED_CALL_CONTEXT_KEY,
+    AgentInvokeOutput, AgentInvokeRequest, AgentInvokeSpec, AgentInvoker, BudgetReservation,
+    BudgetUsage, CallContext, CallError, CallErrorCode, CallResult, CallStatus, CallTraceEntry,
+    Callable, CallableExecutor, CallableKind, ProgramSpec, RunBudgetLedger, TrustedCallEnvelope,
+    WhenDecision, WhenDoOptions, WhenDoRequest, WhenDoResult, WhenVerdict, DEFAULT_CALL_DEPTH,
+    DEFAULT_CALL_TIMEOUT_S, DEFAULT_MAX_LEDGER_RUNS, DEFAULT_PROGRAM_TOOL_NAME, MAX_CALL_DEPTH,
+    MAX_CALL_ID_LEN, MAX_CALL_TIMEOUT_S, MAX_NEXT_CHECK_AFTER_S, MAX_OUTPUT_SCHEMA_BYTES,
+    MAX_OUTPUT_SCHEMA_DEPTH, MAX_TOOL_NAME_LEN, MIN_CALL_TIMEOUT_S, TRUSTED_CALL_CONTEXT_KEY,
 };
 pub use contract::{
     codemode_host_methods, codemode_plugin_methods, format_bounded_execute_result,

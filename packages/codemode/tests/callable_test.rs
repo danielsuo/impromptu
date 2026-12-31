@@ -1279,3 +1279,273 @@ async fn oop_codemode_roundtrips_agent_invoke_via_trusted_call_context_without_d
         .await;
     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
 }
+
+#[tokio::test]
+async fn host_budget_ledger_prevents_sibling_double_spend_and_settles_linearly() {
+    let tools = FakeTools::new(&[]);
+    let invoker = FnInvoker::new(|req, _cancel| {
+        Box::pin(async move {
+            match req.spec.prompt.as_str() {
+                "slow" => {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    Ok(AgentInvokeOutput {
+                        output: json!({ "ok": true }),
+                        evidence_blobs: Vec::new(),
+                        usage: BudgetUsage {
+                            tokens: 25,
+                            ..Default::default()
+                        },
+                        children: Vec::new(),
+                    })
+                }
+                "boom" => Err(CallError::new(
+                    CallErrorCode::ExecutionFailed,
+                    "unknown-usage failure",
+                )),
+                "bad-schema" => Ok(AgentInvokeOutput {
+                    output: json!({ "wrong": 1 }),
+                    evidence_blobs: Vec::new(),
+                    usage: BudgetUsage {
+                        tokens: 10,
+                        ..Default::default()
+                    },
+                    children: Vec::new(),
+                }),
+                _ => Ok(AgentInvokeOutput {
+                    output: json!({ "ok": true }),
+                    evidence_blobs: Vec::new(),
+                    usage: BudgetUsage {
+                        tokens: 40,
+                        ..Default::default()
+                    },
+                    children: Vec::new(),
+                }),
+            }
+        })
+    });
+    let exec = Arc::new(
+        CallableExecutor::new(CodeModeConfig::default(), tools, Arc::clone(&invoker) as _)
+            .unwrap(),
+    );
+    let agent_tool = exec.agent_invoke_tool_func();
+    let prog_tool = exec.program_tool_func(DEFAULT_PROGRAM_TOOL_NAME);
+    let deadline_ms = now_ms() + 60_000;
+
+    // 1. Sequential sibling agent.invoke calls sharing one immutable Context (agents = 1).
+    let mut seq_call = CallContext::root("trace-ledger-seq");
+    seq_call.remaining_depth = 2;
+    seq_call.budget = Some(ScopeBudget {
+        tokens: 100,
+        cost_micros: 0,
+        steps: 2,
+        agents: 1,
+        global_repairs: 0,
+        deadline_ms,
+        max_depth: 2,
+    });
+    let mut seq_ctx = Context::default();
+    attach_trusted_call_context(&mut seq_ctx, "run-seq", seq_call).unwrap();
+    let seq_ctx = Arc::new(seq_ctx);
+
+    let first = agent_tool
+        .invoke(
+            Input::new(
+                TOOL_AGENT_INVOKE,
+                Event::new("tool.call", json!({ "prompt": "one" })),
+                1,
+            )
+            .with_ctx(Arc::clone(&seq_ctx)),
+            None,
+        )
+        .await
+        .expect("first sibling succeeds");
+    let first_res: CallResult = serde_json::from_str(first.value.as_str().unwrap()).unwrap();
+    assert_eq!(first_res.status, CallStatus::Succeeded);
+    let rem = exec
+        .budget_ledger()
+        .remaining("trace-ledger-seq", "run-seq")
+        .expect("ledger tracks run");
+    assert_eq!(rem.agents, 0);
+    assert_eq!(rem.tokens, 60);
+    assert_eq!(rem.steps, 2);
+
+    let second_err = agent_tool
+        .invoke(
+            Input::new(
+                TOOL_AGENT_INVOKE,
+                Event::new("tool.call", json!({ "prompt": "two" })),
+                1,
+            )
+            .with_ctx(Arc::clone(&seq_ctx)),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        serde_json::from_str::<CallError>(&second_err).unwrap().code,
+        CallErrorCode::BudgetExceeded
+    );
+
+    // Sibling callable.run_program can still spend remaining steps (0 agents), then exhausts steps.
+    let prog_agent_err = prog_tool
+        .invoke(
+            Input::new(
+                DEFAULT_PROGRAM_TOOL_NAME,
+                Event::new(
+                    "tool.call",
+                    json!({ "code": r#"return await agent.invoke({ prompt: "sneak" });"# }),
+                ),
+                1,
+            )
+            .with_ctx(Arc::clone(&seq_ctx)),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        serde_json::from_str::<CallError>(&prog_agent_err)
+            .unwrap()
+            .code,
+        CallErrorCode::BudgetExceeded
+    );
+    assert_eq!(invoker.count.load(Ordering::SeqCst), 1);
+    assert!(exec.release_run_budget("trace-ledger-seq", "run-seq"));
+    assert!(exec
+        .budget_ledger()
+        .remaining("trace-ledger-seq", "run-seq")
+        .is_none());
+
+    // 2. Concurrent sibling agent.invoke calls with agents = 1: strictly one succeeds.
+    let mut conc_call = CallContext::root("trace-ledger-conc");
+    conc_call.remaining_depth = 2;
+    conc_call.budget = Some(ScopeBudget {
+        tokens: 100,
+        cost_micros: 0,
+        steps: 1,
+        agents: 1,
+        global_repairs: 0,
+        deadline_ms,
+        max_depth: 2,
+    });
+    let mut conc_ctx = Context::default();
+    attach_trusted_call_context(&mut conc_ctx, "run-conc", conc_call).unwrap();
+    let conc_ctx = Arc::new(conc_ctx);
+    let (r1, r2) = tokio::join!(
+        agent_tool.invoke(
+            Input::new(
+                TOOL_AGENT_INVOKE,
+                Event::new("tool.call", json!({ "prompt": "slow" })),
+                1,
+            )
+            .with_ctx(Arc::clone(&conc_ctx)),
+            None,
+        ),
+        agent_tool.invoke(
+            Input::new(
+                TOOL_AGENT_INVOKE,
+                Event::new("tool.call", json!({ "prompt": "slow" })),
+                1,
+            )
+            .with_ctx(Arc::clone(&conc_ctx)),
+            None,
+        ),
+    );
+    assert_eq!(usize::from(r1.is_ok()) + usize::from(r2.is_ok()), 1);
+    let err_raw = r1.err().or_else(|| r2.err()).unwrap();
+    assert_eq!(
+        serde_json::from_str::<CallError>(&err_raw).unwrap().code,
+        CallErrorCode::BudgetExceeded
+    );
+    let conc_rem = exec
+        .budget_ledger()
+        .remaining("trace-ledger-conc", "run-conc")
+        .unwrap();
+    assert_eq!(conc_rem.agents, 0);
+    assert_eq!(conc_rem.tokens, 75);
+
+    // 3. Observed-usage schema failure settles unspent tokens; unknown-usage error holds slice.
+    let mut err_call = CallContext::root("trace-ledger-err");
+    err_call.remaining_depth = 2;
+    err_call.budget = Some(ScopeBudget {
+        tokens: 100,
+        cost_micros: 0,
+        steps: 0,
+        agents: 2,
+        global_repairs: 0,
+        deadline_ms,
+        max_depth: 2,
+    });
+    let mut err_ctx = Context::default();
+    attach_trusted_call_context(&mut err_ctx, "run-err", err_call).unwrap();
+    let err_ctx = Arc::new(err_ctx);
+
+    let schema_err = agent_tool
+        .invoke(
+            Input::new(
+                TOOL_AGENT_INVOKE,
+                Event::new(
+                    "tool.call",
+                    json!({
+                        "prompt": "bad-schema",
+                        "output_schema": {
+                            "type": "object",
+                            "required": ["ok"],
+                            "properties": { "ok": { "type": "boolean" } }
+                        }
+                    }),
+                ),
+                1,
+            )
+            .with_ctx(Arc::clone(&err_ctx)),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        serde_json::from_str::<CallError>(&schema_err).unwrap().code,
+        CallErrorCode::SchemaValidationFailed
+    );
+    let after_schema = exec
+        .budget_ledger()
+        .remaining("trace-ledger-err", "run-err")
+        .unwrap();
+    assert_eq!(after_schema.agents, 1);
+    assert_eq!(after_schema.tokens, 90);
+
+    let boom_err = agent_tool
+        .invoke(
+            Input::new(
+                TOOL_AGENT_INVOKE,
+                Event::new(
+                    "tool.call",
+                    json!({
+                        "prompt": "boom",
+                        "budget": {
+                            "tokens": 30,
+                            "cost_micros": 0,
+                            "steps": 0,
+                            "agents": 0,
+                            "global_repairs": 0,
+                            "deadline_ms": deadline_ms,
+                            "max_depth": 0
+                        }
+                    }),
+                ),
+                1,
+            )
+            .with_ctx(Arc::clone(&err_ctx)),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        serde_json::from_str::<CallError>(&boom_err).unwrap().code,
+        CallErrorCode::ExecutionFailed
+    );
+    let after_boom = exec
+        .budget_ledger()
+        .remaining("trace-ledger-err", "run-err")
+        .unwrap();
+    assert_eq!(after_boom.agents, 0);
+    assert_eq!(after_boom.tokens, 60);
+}

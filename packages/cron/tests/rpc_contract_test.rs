@@ -11,11 +11,15 @@ use impromptu_core::tool::parse_null_default;
 use impromptu_cron::contract::{
     cron_host_methods, cron_plugin_methods, cron_rpc_methods, methods, CronJobConfig, HelloParams,
     HelloReply, ToolCallParams, ToolCallResult, ToolsListResult, TriggerListReq, TriggerListRes,
-    TriggerUpsertReq, CALLBACK_EVENTS, CONSUMED_EVENTS, EMITTED_EVENTS, EVENT_CRON_FIRE,
-    EVENT_CRON_SIGNAL, EVENT_CRON_TICK, EVENT_TURN_START, METHOD_EVENT_EMIT, METHOD_PLUGIN_HELLO,
-    METHOD_PLUGIN_SHUTDOWN, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST, PLUGIN_NAME, RPC_METHODS_METHOD,
-    RPC_VERSION, TOOL_CRON_TRIGGER_DELETE, TOOL_CRON_TRIGGER_GET, TOOL_CRON_TRIGGER_LIST,
-    TOOL_CRON_TRIGGER_PAUSE, TOOL_CRON_TRIGGER_RESUME, TOOL_CRON_TRIGGER_UPSERT,
+    TriggerUpsertReq, CALLBACK_EVENTS, CONSUMED_EVENTS, EMITTED_EVENTS,
+    EVENT_CRON_AUTOMATION_ALERT, EVENT_CRON_FIRE, EVENT_CRON_SIGNAL, EVENT_CRON_TICK,
+    EVENT_TURN_START, METHOD_EVENT_EMIT, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+    METHOD_TOOLS_CALL, METHOD_TOOLS_LIST, PLUGIN_NAME, RPC_METHODS_METHOD, RPC_VERSION,
+    TOOL_AUTOMATION_CREATE, TOOL_AUTOMATION_DELETE, TOOL_AUTOMATION_GET, TOOL_AUTOMATION_LIST,
+    TOOL_AUTOMATION_PAUSE, TOOL_AUTOMATION_RESUME, TOOL_AUTOMATION_RUN_NOW,
+    TOOL_AUTOMATION_UPDATE, TOOL_CRON_TRIGGER_DELETE, TOOL_CRON_TRIGGER_GET,
+    TOOL_CRON_TRIGGER_LIST, TOOL_CRON_TRIGGER_PAUSE, TOOL_CRON_TRIGGER_RESUME,
+    TOOL_CRON_TRIGGER_UPSERT,
 };
 use impromptu_cron::{plugin_builder, CronRuntime};
 use serde_json::{json, Value};
@@ -192,7 +196,7 @@ fn contract_catalog_and_plugin_toml_events_are_self_consistent() {
             "MethodSpec '{name}' mismatch between contract.rs and PluginBuilder"
         );
     }
-    assert_eq!(cron_rpc_methods().len(), 7);
+    assert_eq!(cron_rpc_methods().len(), 16);
 
     // Verify positive schema bounds (>= 1) on CronJobConfig & TriggerUpsertReq.
     assert_positive_bounds(&schema_for::<CronJobConfig>());
@@ -347,6 +351,14 @@ async fn live_ndjson_cron_binary_matches_contract_and_handles_null_defaults() {
         TOOL_CRON_TRIGGER_DELETE,
         TOOL_CRON_TRIGGER_GET,
         TOOL_CRON_TRIGGER_LIST,
+        TOOL_AUTOMATION_CREATE,
+        TOOL_AUTOMATION_LIST,
+        TOOL_AUTOMATION_GET,
+        TOOL_AUTOMATION_UPDATE,
+        TOOL_AUTOMATION_PAUSE,
+        TOOL_AUTOMATION_RESUME,
+        TOOL_AUTOMATION_DELETE,
+        TOOL_AUTOMATION_RUN_NOW,
     ];
     let live_names: Vec<&str> = live_tools.tools.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(live_names, expected_tool_names);
@@ -2504,9 +2516,19 @@ async fn standalone_oop_cron_bridge_e2e_crud_uid_pin_profile_and_fail_closed() {
     assert!(spec.write_tables.is_empty());
     assert_eq!(
         spec.emit_allow,
-        vec![EVENT_CRON_FIRE, EVENT_CRON_TICK, EVENT_CRON_SIGNAL]
+        vec![
+            EVENT_CRON_FIRE,
+            EVENT_CRON_TICK,
+            EVENT_CRON_SIGNAL,
+            EVENT_CRON_AUTOMATION_ALERT,
+        ]
     );
-    for allowed_kind in [EVENT_CRON_FIRE, EVENT_CRON_TICK, EVENT_CRON_SIGNAL] {
+    for allowed_kind in [
+        EVENT_CRON_FIRE,
+        EVENT_CRON_TICK,
+        EVENT_CRON_SIGNAL,
+        EVENT_CRON_AUTOMATION_ALERT,
+    ] {
         validate_emit_msg(
             &spec.allowed,
             &spec.emit_allow,

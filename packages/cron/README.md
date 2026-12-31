@@ -45,6 +45,27 @@ true`, and blocking callbacks on `turn.start` and `cron._fire` with
     `cron_trigger_delete`, `cron_trigger_get`, `cron_trigger_list`) scoped per
     `(tenant_id, name)` across `DigestBuffer`, tick counters, and signal
     routing.
+-   Store-backed `Automation` and `AutomationRun` persistence
+    (`src/automation/`, `specs/automations.md`): `TypedNode`s `automation`
+    (`automation:<tenant_id>:<id>`) and `automation_run`
+    (`automation_run:<automation_id>:<run_id>`) linked atomically by the
+    `automation.run` `EdgeSchema` (`register_automation_graph_schemas`),
+    push-based daemon dispatch across `cron`, `store_event` (live
+    `Store::subscribe_all` + bounded `events_since` catch-up, including in-band
+    `store.emit` topics), `git_commit`, `webhook` (via `cron/signal_ingest`,
+    payload strictly nested), and `manual` (`run_now`), deterministic guardrails
+    (`ignore_self_runs`, `one_shot`, `cooldown_s`, `max_fires_per_hour`,
+    `max_depth`, `dedup_key` Store `Lease`, `max_consecutive_failures` emitting
+    `cron.automation_alert`, `next_check_after_s` adaptive backoff, bounded
+    `origin_chain`), and a shared mutable per-`(trace_id, run_id)`
+    `RunBudgetLedger`.
+-   Chat/agent tools `automation.{create,list,get,update,pause,resume,delete,run_now}`,
+    matching `cron/automation_*` RPCs, Direct-Store `CommandHandler`
+    (`register_automation_command_handlers` for `op = "automation.run_now"`),
+    and CLI subcommands `impromptu-cron automation` (`create`, `list`, `get`,
+    `update`, `pause`, `resume`, `delete`, `run-now`, `runs`)
+    (connecting to `impromptu-store` over `core::rpc` + `BridgeStoreBackend`
+    with zero `impromptu_store` crate dependency).
 -   `turn.start` fails closed if `[cron]` config or `cron` expression syntax is
     malformed and seeds `plugin_state["cron"]` (`CronState`) via `Result.next`.
 -   `cron._fire` updates `CronState` in `plugin_state["cron"]` via
@@ -71,5 +92,7 @@ cmd = "date"
 -   Library target: `:impromptu_cron` (`impromptu_core`, `schemars`, `serde`,
     `serde_json`, `tokio`, `tokio-util`; `impromptu_store` is dev-only)
 -   Binary target: `:impromptu-cron` (`src/bin/cron.rs`)
--   Behavioral tests: `:cron_test` (`tests/cron_test.rs`) and `:trigger_test`
-    (`tests/trigger_test.rs`)
+-   Behavioral tests: `:cron_test` (`tests/cron_test.rs`), `:trigger_test`
+    (`tests/trigger_test.rs`), `:rpc_contract_test`
+    (`tests/rpc_contract_test.rs`), and `:automation_test`
+    (`tests/automation_test.rs`)

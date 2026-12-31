@@ -3,6 +3,7 @@
 //! listeners, deterministic pre-filters, and `dedup_key` + `digest_window_ms` coalescing over
 //! `core::rpc`.
 
+pub mod automation;
 pub mod contract;
 pub mod digest;
 pub mod filter;
@@ -10,6 +11,14 @@ pub mod presence;
 mod runner;
 pub mod schedule;
 pub mod trigger;
+
+pub use automation::{
+    register_automation_command_handlers, register_automation_graph_schemas, run_automation_cli,
+    run_automation_cli_with_host, run_automation_cli_with_runtime, Automation, AutomationError,
+    AutomationRun, AutomationRunEdge, AutomationSignal, AutomationSource, AutomationSourceKind,
+    CallableDispatcher, DispatchOutcome, GateReason, GitCommitSignal, Guardrails,
+    PeerCallableDispatcher, RunBudgetLedger, WebhookSignal,
+};
 
 pub use contract::{CronJobConfig, CronState, CronStoreEventPayload, CronTickPayload, QuietHours};
 pub use presence::{
@@ -19,6 +28,22 @@ pub use presence::{
     DEFAULT_STALE_PRESENCE_MS,
 };
 
+use crate::automation::dispatch::{
+    build_git_commit_payload, build_webhook_payload, dispatch_envelope,
+    parse_automation_signal_from_ingest, run_automation_daemon_tasks, sync_automations_from_store,
+    AutomationRuntimeState, CallerScope, TriggerEnvelope,
+};
+use crate::automation::{
+    automation_node_id, extract_trusted_call_envelope, matches_git_commit, matches_webhook,
+    parse_automation_node_id, store_create_automation, store_delete_automation,
+    store_get_automation, store_list_automation_runs, store_list_automations,
+    store_pause_automation, store_resume_automation, store_update_automation,
+    AutomationCreateReq, AutomationDeleteReq, AutomationDeleteRes, AutomationGetReq,
+    AutomationGetRes, AutomationListItem, AutomationListReq, AutomationListRes,
+    AutomationPauseReq, AutomationResumeReq, AutomationRunNowReq, AutomationRunNowRes,
+    AutomationRunsReq, AutomationRunsRes, AutomationUpdateReq, AutomationVersionedRes,
+    AUTOMATION_ID_PREFIX, TOOL_AUTOMATION_GET, TOOL_AUTOMATION_LIST,
+};
 use crate::contract::{
     EVENT_CRON_FIRE, EVENT_CRON_SIGNAL, EVENT_CRON_TICK, EVENT_TURN_START, PLUGIN_NAME,
     PLUGIN_VERSION, TOOL_CRON_TRIGGER_DELETE, TOOL_CRON_TRIGGER_GET, TOOL_CRON_TRIGGER_LIST,
@@ -63,7 +88,7 @@ use impromptu_core::Input;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -71,6 +96,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, Notify};
+use tokio_util::sync::CancellationToken;
 
 const BRIDGE_CALLER_PRINCIPAL: &str = "agent:plugin.cron";
 const DEFAULT_PRIMARY_ALIAS: &str = "primary";
@@ -701,6 +727,7 @@ pub struct CronRuntime {
     job_ticks: Arc<StdMutex<BTreeMap<TriggerScopeKey, u64>>>,
     direct_tx: mpsc::UnboundedSender<CronTickPayload>,
     direct_rx: Arc<StdMutex<Option<mpsc::UnboundedReceiver<CronTickPayload>>>>,
+    pub(crate) automation: AutomationRuntimeState,
 }
 
 impl Default for CronRuntime {
@@ -824,6 +851,54 @@ impl CronRuntime {
         self
     }
 
+    /// Attaches a host-supplied [`CallableDispatcher`] used to evaluate automation `when` and `do`
+    /// callables (takes precedence over the OOP [`PeerCallableDispatcher`]).
+    pub fn with_callable_dispatcher(self, dispatcher: Arc<dyn CallableDispatcher>) -> Self {
+        *self
+            .automation
+            .dispatcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(dispatcher);
+        self
+    }
+
+    /// Sets the host-authoritative tool ceiling enforced on `automation.create`,
+    /// `automation.update`, and automation dispatch.
+    pub fn with_automation_tool_ceiling(self, ceiling: BTreeSet<String>) -> Self {
+        *self
+            .automation
+            .tool_ceiling
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(ceiling);
+        self
+    }
+
+    /// Shares an explicit host-owned [`RunBudgetLedger`] across automation runs.
+    pub fn with_automation_budget_ledger(self, ledger: RunBudgetLedger) -> Self {
+        *self
+            .automation
+            .ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = ledger;
+        self
+    }
+
+    /// Returns the shared [`RunBudgetLedger`] tracking per-run automation sibling budgets.
+    pub fn automation_budget_ledger(&self) -> RunBudgetLedger {
+        self.automation.ledger()
+    }
+
+    /// Overrides the UTC epoch-ms clock used by automation CRUD, backoff, cooldown, and rate-limit
+    /// checks (defaults to `StoreBackend::now_ms`).
+    pub fn with_automation_clock(self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        *self
+            .automation
+            .clock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(clock);
+        self
+    }
+
     fn new_inner(
         jobs: Vec<CronJobConfig>,
         config_err: Option<String>,
@@ -878,6 +953,7 @@ impl CronRuntime {
             job_ticks: Arc::new(StdMutex::new(BTreeMap::new())),
             direct_tx,
             direct_rx: Arc::new(StdMutex::new(Some(direct_rx))),
+            automation: AutomationRuntimeState::default(),
         };
         if rt.config_err.is_none() {
             let _ = rt.seed_and_sync();
@@ -1068,6 +1144,18 @@ impl CronRuntime {
         self.attach_store_inner(store, true, meta)
     }
 
+    pub(crate) fn attach_store_without_seed(
+        &self,
+        store: Arc<dyn StoreBackend>,
+    ) -> Result<(), String> {
+        if let Some(err) = &self.config_err {
+            return Err(err.clone());
+        }
+        *self.primary_target.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let meta = config_profile_clamp(self.store_host.as_deref(), self.cfg_path.as_deref(), None);
+        self.attach_store_inner(store, false, meta)
+    }
+
     fn attach_store_inner(
         &self,
         store: Arc<dyn StoreBackend>,
@@ -1091,13 +1179,17 @@ impl CronRuntime {
             let _map = self.triggers.lock().unwrap_or_else(|e| e.into_inner());
             self.trigger_epoch.fetch_add(1, Ordering::Release);
         }
+        self.automation.clear_for_store_swap();
         if allow_seed {
             self.seed_and_sync_inner()?;
         } else {
             let _ = self.sync_from_store_inner()?;
         }
+        let _ = sync_automations_from_store(self);
         self.store_notify.notify_one();
         self.trigger_notify.notify_one();
+        self.automation.store_notify.notify_one();
+        self.automation.notify.notify_waiters();
         Ok(())
     }
 
@@ -1123,9 +1215,12 @@ impl CronRuntime {
             map.clear();
             self.trigger_epoch.fetch_add(1, Ordering::Release);
         }
+        self.automation.clear_for_store_swap();
         *self.digest.lock().unwrap_or_else(|e| e.into_inner()) = DigestBuffer::default();
         self.store_notify.notify_one();
         self.trigger_notify.notify_one();
+        self.automation.store_notify.notify_one();
+        self.automation.notify.notify_waiters();
     }
 
     fn current_store_slot(&self) -> PrimaryStoreSlot {
@@ -1320,6 +1415,16 @@ impl CronRuntime {
         slot_ms: u64,
     ) -> Result<Option<CronSlotLease>, String> {
         let (store, caller) = self.require_lease_store()?;
+        self.claim_slot_lease_on(store.as_ref(), &caller, trigger_id, slot_ms)
+    }
+
+    pub(crate) fn claim_slot_lease_on(
+        &self,
+        store: &dyn StoreBackend,
+        caller: &Caller,
+        trigger_id: &str,
+        slot_ms: u64,
+    ) -> Result<Option<CronSlotLease>, String> {
         let holder_principal = caller.principal.clone();
         let holder_boot_id = self.boot_id.clone();
         let lease_id = cron_slot_lease_id(trigger_id, slot_ms);
@@ -1359,7 +1464,7 @@ impl CronRuntime {
                     match res {
                         Ok(_) => {
                             return Self::verify_claimed_lease(
-                                store.as_ref(),
+                                store,
                                 &lease_id,
                                 trigger_id,
                                 slot_ms,
@@ -1413,7 +1518,7 @@ impl CronRuntime {
                     match res {
                         Ok(_) => {
                             return Self::verify_claimed_lease(
-                                store.as_ref(),
+                                store,
                                 &lease_id,
                                 trigger_id,
                                 slot_ms,
@@ -1464,6 +1569,15 @@ impl CronRuntime {
         self.complete_slot_lease_inner(lease, Some((node, text)))
     }
 
+    pub(crate) fn complete_slot_lease_on(
+        &self,
+        store: &dyn StoreBackend,
+        caller: &Caller,
+        lease: &CronSlotLease,
+    ) -> Result<bool, String> {
+        self.complete_slot_lease_on_inner(store, caller, false, lease, None)
+    }
+
     fn complete_slot_lease_inner(
         &self,
         lease: &CronSlotLease,
@@ -1474,6 +1588,23 @@ impl CronRuntime {
         } else {
             self.require_lease_store_with_meta()?
         };
+        self.complete_slot_lease_on_inner(
+            store.as_ref(),
+            &caller,
+            store_meta.bridged,
+            lease,
+            tick,
+        )
+    }
+
+    fn complete_slot_lease_on_inner(
+        &self,
+        store: &dyn StoreBackend,
+        caller: &Caller,
+        bridged: bool,
+        lease: &CronSlotLease,
+        tick: Option<(&CronTriggerNode, &str)>,
+    ) -> Result<bool, String> {
         if caller.principal != lease.holder_principal || self.boot_id != lease.holder_boot_id {
             return Ok(false);
         }
@@ -1510,14 +1641,14 @@ impl CronRuntime {
                 Some(cron_event_commit_meta(
                     client_op_id,
                     provenance,
-                    store_meta.bridged,
+                    bridged,
                 ))
             }
             _ => None,
         };
         let res = match commit_meta {
             Some(ref meta) => store.commit_with_meta(&caller.principal, &pre, &ops, meta),
-            None => store.commit_as(&caller, &pre, &ops),
+            None => store.commit_as(caller, &pre, &ops),
         };
         match res {
             Ok(cr) => Ok(!cr.deduped),
@@ -1525,7 +1656,7 @@ impl CronRuntime {
                 Ok(false)
             }
             Err(CommitError::PermissionDenied(msg)) => {
-                if Self::is_lease_fenced(store.as_ref(), lease)? {
+                if Self::is_lease_fenced(store, lease)? {
                     Ok(false)
                 } else {
                     Err(msg)
@@ -1578,11 +1709,20 @@ impl CronRuntime {
     /// cancellation so another replica may reclaim the slot).
     pub fn release_slot_lease(&self, lease: &CronSlotLease) -> Result<bool, String> {
         let (store, caller) = self.require_lease_store()?;
+        self.release_slot_lease_on(store.as_ref(), &caller, lease)
+    }
+
+    pub(crate) fn release_slot_lease_on(
+        &self,
+        store: &dyn StoreBackend,
+        caller: &Caller,
+        lease: &CronSlotLease,
+    ) -> Result<bool, String> {
         if caller.principal != lease.holder_principal || self.boot_id != lease.holder_boot_id {
             return Ok(false);
         }
         let res = store.commit_as(
-            &caller,
+            caller,
             &[Precondition::NodeVersion {
                 id: lease.lease_id.clone(),
                 expected: lease.version,
@@ -1601,7 +1741,7 @@ impl CronRuntime {
             Ok(_) => Ok(true),
             Err(CommitError::PreconditionFailed(_)) => Ok(false),
             Err(CommitError::PermissionDenied(msg)) => {
-                if Self::is_lease_fenced(store.as_ref(), lease)? {
+                if Self::is_lease_fenced(store, lease)? {
                     Ok(false)
                 } else {
                     Err(msg)
@@ -1618,6 +1758,12 @@ impl CronRuntime {
                 || !self.seeded_jobs.is_empty()
                 || !self
                     .triggers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty()
+                || !self
+                    .automation
+                    .automations
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .is_empty())
@@ -2379,6 +2525,706 @@ impl CronRuntime {
         })
     }
 
+    pub(crate) fn automation_primary_store_and_caller(
+        &self,
+    ) -> Result<(Arc<dyn StoreBackend>, Caller), AutomationError> {
+        let (store, caller, _) = self
+            .require_event_store()
+            .map_err(AutomationError::from_store_msg)?;
+        Ok((store, caller))
+    }
+
+    fn resolve_automation_store(
+        &self,
+        requested_store: Option<&str>,
+        inp: Option<&Input>,
+        access: StoreAccessKind,
+        tenant_id: Option<&str>,
+    ) -> Result<(Arc<dyn StoreBackend>, Caller, PrimarySync), AutomationError> {
+        if let Some(err) = &self.config_err {
+            return Err(AutomationError::InvalidArguments(err.clone()));
+        }
+        let (target, caller, sync) = self
+            .resolve_store_for_turn(requested_store, inp, access, tenant_id)
+            .map_err(AutomationError::from_store_msg)?;
+        match target {
+            TriggerTarget::Backend(store) => Ok((store, caller, sync)),
+            TriggerTarget::Ephemeral(_) => Err(AutomationError::StoreUnavailable(
+                "automations require an attached Store backend (no Store configured)".into(),
+            )),
+        }
+    }
+
+    /// Computes the effective tool ceiling for a turn by intersecting the host ceiling with any
+    /// trusted `call_context.allowed_tools`.
+    ///
+    /// Note: `(None, None)` permits any non-wildcard tool name, so host integrations (such as
+    /// `imp/`) must call [`Self::with_automation_tool_ceiling`] to enforce a host-wide ceiling on
+    /// top-level turns without a `call_context`.
+    fn effective_caller_tool_ceiling(
+        &self,
+        inp: Option<&Input>,
+    ) -> Result<Option<BTreeSet<String>>, AutomationError> {
+        let host_ceiling = self.automation.tool_ceiling();
+        let ctx_env = extract_trusted_call_envelope(inp.and_then(|i| i.ctx.as_deref()))?;
+        Ok(match (host_ceiling, ctx_env) {
+            (Some(h), Some(env)) => Some(h.intersection(&env.context.allowed_tools).cloned().collect()),
+            (Some(h), None) => Some(h),
+            (None, Some(env)) => Some(env.context.allowed_tools),
+            (None, None) => None,
+        })
+    }
+
+    fn sync_updated_automation(&self, sync: PrimarySync, tenant_id: &str, res: &AutomationVersionedRes) {
+        if sync != PrimarySync::None {
+            self.automation.upsert_cached(AutomationListItem {
+                node_id: automation_node_id(tenant_id, &res.automation.id),
+                tenant_id: tenant_id.to_string(),
+                automation: res.automation.clone(),
+                version: res.version,
+            });
+        }
+    }
+
+    /// Reconciles the in-memory automation cache from the attached primary Store.
+    pub fn sync_automations(&self) -> Result<bool, String> {
+        if let Some(err) = &self.config_err {
+            return Err(err.clone());
+        }
+        self.ensure_primary_initialized()?;
+        sync_automations_from_store(self)
+    }
+
+    pub fn create_automation(
+        &self,
+        req: AutomationCreateReq,
+    ) -> Result<AutomationVersionedRes, AutomationError> {
+        self.create_automation_for_turn(req, None)
+    }
+
+    pub(crate) fn create_automation_for_turn(
+        &self,
+        req: AutomationCreateReq,
+        inp: Option<&Input>,
+    ) -> Result<AutomationVersionedRes, AutomationError> {
+        let ceiling = self.effective_caller_tool_ceiling(inp)?;
+        let tenant = normalize_tenant_id(req.tenant_id.as_deref())
+            .map_err(AutomationError::InvalidArguments)?;
+        let (store, caller, sync) = self.resolve_automation_store(
+            req.store.as_deref(),
+            inp,
+            StoreAccessKind::Write,
+            Some(&tenant),
+        )?;
+        let now_ms = self.automation.now_ms(Some(store.as_ref()));
+        let res = store_create_automation(store.as_ref(), &caller, req, ceiling.as_ref(), now_ms)?;
+        self.sync_updated_automation(sync, &tenant, &res);
+        Ok(res)
+    }
+
+    pub fn list_automations(
+        &self,
+        req: AutomationListReq,
+    ) -> Result<AutomationListRes, AutomationError> {
+        self.list_automations_for_turn(req, None)
+    }
+
+    pub(crate) fn list_automations_for_turn(
+        &self,
+        req: AutomationListReq,
+        inp: Option<&Input>,
+    ) -> Result<AutomationListRes, AutomationError> {
+        let (store, _, _) = self.resolve_automation_store(
+            req.store.as_deref(),
+            inp,
+            StoreAccessKind::Read,
+            req.tenant_id.as_deref(),
+        )?;
+        store_list_automations(store.as_ref(), &req)
+    }
+
+    pub fn get_automation(
+        &self,
+        req: AutomationGetReq,
+    ) -> Result<AutomationGetRes, AutomationError> {
+        self.get_automation_for_turn(req, None)
+    }
+
+    pub(crate) fn get_automation_for_turn(
+        &self,
+        req: AutomationGetReq,
+        inp: Option<&Input>,
+    ) -> Result<AutomationGetRes, AutomationError> {
+        let (store, _, _) = self.resolve_automation_store(
+            req.store.as_deref(),
+            inp,
+            StoreAccessKind::Read,
+            req.tenant_id.as_deref(),
+        )?;
+        let (automation, version) =
+            store_get_automation(store.as_ref(), req.tenant_id.as_deref(), &req.id)?
+                .ok_or_else(|| AutomationError::NotFound(format!("automation '{}' not found", req.id)))?;
+        let runs = if req.include_runs.unwrap_or(false) {
+            Some(store_list_automation_runs(
+                store.as_ref(),
+                req.tenant_id.as_deref(),
+                &automation.id,
+                req.runs_limit,
+            )?)
+        } else {
+            None
+        };
+        Ok(AutomationGetRes {
+            automation,
+            version,
+            runs,
+        })
+    }
+
+    pub fn update_automation(
+        &self,
+        req: AutomationUpdateReq,
+    ) -> Result<AutomationVersionedRes, AutomationError> {
+        self.update_automation_for_turn(req, None)
+    }
+
+    pub(crate) fn update_automation_for_turn(
+        &self,
+        req: AutomationUpdateReq,
+        inp: Option<&Input>,
+    ) -> Result<AutomationVersionedRes, AutomationError> {
+        let ceiling = self.effective_caller_tool_ceiling(inp)?;
+        let tenant = normalize_tenant_id(req.tenant_id.as_deref())
+            .map_err(AutomationError::InvalidArguments)?;
+        let (store, caller, sync) = self.resolve_automation_store(
+            req.store.as_deref(),
+            inp,
+            StoreAccessKind::Write,
+            Some(&tenant),
+        )?;
+        let now_ms = self.automation.now_ms(Some(store.as_ref()));
+        let res = store_update_automation(store.as_ref(), &caller, req, ceiling.as_ref(), now_ms)?;
+        self.sync_updated_automation(sync, &tenant, &res);
+        Ok(res)
+    }
+
+    pub fn pause_automation(
+        &self,
+        req: AutomationPauseReq,
+    ) -> Result<AutomationVersionedRes, AutomationError> {
+        self.pause_automation_for_turn(req, None)
+    }
+
+    pub(crate) fn pause_automation_for_turn(
+        &self,
+        req: AutomationPauseReq,
+        inp: Option<&Input>,
+    ) -> Result<AutomationVersionedRes, AutomationError> {
+        let tenant = normalize_tenant_id(req.tenant_id.as_deref())
+            .map_err(AutomationError::InvalidArguments)?;
+        let (store, caller, sync) = self.resolve_automation_store(
+            req.store.as_deref(),
+            inp,
+            StoreAccessKind::Write,
+            Some(&tenant),
+        )?;
+        let now_ms = self.automation.now_ms(Some(store.as_ref()));
+        let res = store_pause_automation(store.as_ref(), &caller, &req, now_ms)?;
+        self.sync_updated_automation(sync, &tenant, &res);
+        Ok(res)
+    }
+
+    pub fn resume_automation(
+        &self,
+        req: AutomationResumeReq,
+    ) -> Result<AutomationVersionedRes, AutomationError> {
+        self.resume_automation_for_turn(req, None)
+    }
+
+    pub(crate) fn resume_automation_for_turn(
+        &self,
+        req: AutomationResumeReq,
+        inp: Option<&Input>,
+    ) -> Result<AutomationVersionedRes, AutomationError> {
+        let tenant = normalize_tenant_id(req.tenant_id.as_deref())
+            .map_err(AutomationError::InvalidArguments)?;
+        let (store, caller, sync) = self.resolve_automation_store(
+            req.store.as_deref(),
+            inp,
+            StoreAccessKind::Write,
+            Some(&tenant),
+        )?;
+        let now_ms = self.automation.now_ms(Some(store.as_ref()));
+        let res = store_resume_automation(store.as_ref(), &caller, &req, now_ms)?;
+        self.sync_updated_automation(sync, &tenant, &res);
+        Ok(res)
+    }
+
+    pub fn delete_automation(
+        &self,
+        req: AutomationDeleteReq,
+    ) -> Result<AutomationDeleteRes, AutomationError> {
+        self.delete_automation_for_turn(req, None)
+    }
+
+    pub(crate) fn delete_automation_for_turn(
+        &self,
+        req: AutomationDeleteReq,
+        inp: Option<&Input>,
+    ) -> Result<AutomationDeleteRes, AutomationError> {
+        let tenant = normalize_tenant_id(req.tenant_id.as_deref())
+            .map_err(AutomationError::InvalidArguments)?;
+        let (store, caller, sync) = self.resolve_automation_store(
+            req.store.as_deref(),
+            inp,
+            StoreAccessKind::Write,
+            Some(&tenant),
+        )?;
+        let now_ms = self.automation.now_ms(Some(store.as_ref()));
+        let res = store_delete_automation(store.as_ref(), &caller, &req, now_ms)?;
+        if sync != PrimarySync::None {
+            self.automation
+                .remove_cached(&automation_node_id(&tenant, &res.id));
+        }
+        Ok(res)
+    }
+
+    pub fn list_automation_runs(
+        &self,
+        req: AutomationRunsReq,
+    ) -> Result<AutomationRunsRes, AutomationError> {
+        let (store, _, _) = self.resolve_automation_store(
+            req.store.as_deref(),
+            None,
+            StoreAccessKind::Read,
+            req.tenant_id.as_deref(),
+        )?;
+        let runs = store_list_automation_runs(
+            store.as_ref(),
+            req.tenant_id.as_deref(),
+            &req.id,
+            req.limit,
+        )?;
+        Ok(AutomationRunsRes { runs })
+    }
+
+    /// Manually evaluates and runs an automation once (`automation.run_now`).
+    pub async fn run_automation_now(
+        &self,
+        req: AutomationRunNowReq,
+        cancel: CancellationToken,
+    ) -> Result<AutomationRunNowRes, AutomationError> {
+        self.run_automation_now_for_turn(req, None, cancel).await
+    }
+
+    pub(crate) async fn run_automation_now_for_turn(
+        &self,
+        req: AutomationRunNowReq,
+        inp: Option<&Input>,
+        cancel: CancellationToken,
+    ) -> Result<AutomationRunNowRes, AutomationError> {
+        let caller_bounds = match extract_trusted_call_envelope(inp.and_then(|i| i.ctx.as_deref()))?
+        {
+            Some(env) => {
+                if env.context.remaining_depth == 0 {
+                    return Err(AutomationError::Forbidden(
+                        crate::automation::CallError::new(
+                            crate::automation::CallErrorCode::DepthLimitExceeded,
+                            "automation.run_now cannot execute nested automation at remaining_depth 0",
+                        )
+                        .to_string(),
+                    ));
+                }
+                let tool_ceiling = match self.automation.tool_ceiling() {
+                    Some(h) => h
+                        .intersection(&env.context.allowed_tools)
+                        .cloned()
+                        .collect(),
+                    None => env.context.allowed_tools,
+                };
+                Some((
+                    env.context.origin_automation_id,
+                    CallerScope {
+                        max_remaining_depth: env.context.remaining_depth - 1,
+                        tool_ceiling,
+                        max_timeout_s: env.context.timeout_s,
+                    },
+                ))
+            }
+            None => None,
+        };
+        let rt_c = self.clone();
+        let req_store = req.store.clone();
+        let req_tenant = req.tenant_id.clone();
+        let inp_owned = inp.cloned();
+        let (store, caller, sync) = tokio::task::spawn_blocking(move || {
+            rt_c.resolve_automation_store(
+                req_store.as_deref(),
+                inp_owned.as_ref(),
+                StoreAccessKind::Write,
+                req_tenant.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| AutomationError::Internal(format!("cron worker join: {e}")))??;
+        self.run_automation_now_inner(
+            store,
+            caller,
+            req,
+            caller_bounds,
+            sync != PrimarySync::None,
+            cancel,
+        )
+        .await
+    }
+
+    /// Runs `automation.run_now` directly against a caller-supplied Store (used by
+    /// [`register_automation_command_handlers`]).
+    pub async fn run_automation_now_on_store(
+        &self,
+        store: Arc<dyn StoreBackend>,
+        caller: Caller,
+        req: AutomationRunNowReq,
+        cancel: CancellationToken,
+    ) -> Result<AutomationRunNowRes, AutomationError> {
+        self.run_automation_now_inner(store, caller, req, None, false, cancel)
+            .await
+    }
+
+    async fn run_automation_now_inner(
+        &self,
+        store: Arc<dyn StoreBackend>,
+        caller: Caller,
+        req: AutomationRunNowReq,
+        caller_bounds: Option<(Option<String>, CallerScope)>,
+        sync_primary_cache: bool,
+        cancel: CancellationToken,
+    ) -> Result<AutomationRunNowRes, AutomationError> {
+        let tenant = normalize_tenant_id(req.tenant_id.as_deref())
+            .map_err(AutomationError::InvalidArguments)?;
+        let id = crate::automation::validate_automation_id(&req.id)?;
+        let (origin_automation_id, caller_scope) = match caller_bounds {
+            Some((orig, scope)) => (orig, Some(scope)),
+            None => (None, None),
+        };
+        let origin_chain = origin_automation_id.iter().cloned().collect();
+        let env = TriggerEnvelope {
+            tenant_id: tenant,
+            automation_id: id,
+            source_kind: AutomationSourceKind::Manual,
+            payload: req.event.unwrap_or_else(|| json!({})),
+            slot_key: None,
+            origin_automation_id,
+            origin_chain,
+            is_manual: true,
+            skip_when: req.skip_when.unwrap_or(false),
+            suppress_self_run_record: false,
+            now_override_ms: None,
+            caller_scope,
+        };
+        match dispatch_envelope(self, store, caller, env, sync_primary_cache, cancel).await? {
+            DispatchOutcome::Executed(run) => Ok(AutomationRunNowRes { run: *run }),
+            DispatchOutcome::Gated(reason) => Err(AutomationError::Internal(format!(
+                "automation.run_now gated: {reason:?}"
+            ))),
+        }
+    }
+
+    /// Dispatches a single scheduled `cron` tick for `(tenant_id, id)` at `now_ms`, guarded by a
+    /// fenced Store slot `Lease` and all deterministic guardrails.
+    pub async fn dispatch_cron_tick_at(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        slot_ms: u64,
+        now_ms: i64,
+        cancel: CancellationToken,
+    ) -> Result<DispatchOutcome, AutomationError> {
+        let tenant = normalize_tenant_id(Some(tenant_id)).map_err(AutomationError::InvalidArguments)?;
+        let clean_id = crate::automation::validate_automation_id(id)?;
+        let rt_c = self.clone();
+        let (store, caller) = tokio::task::spawn_blocking(move || {
+            rt_c.automation_primary_store_and_caller()
+        })
+        .await
+        .map_err(|e| AutomationError::Internal(format!("cron worker join: {e}")))??;
+        let node_id = automation_node_id(&tenant, &clean_id);
+        let env = TriggerEnvelope {
+            tenant_id: tenant,
+            automation_id: clean_id,
+            source_kind: AutomationSourceKind::Cron,
+            payload: json!({
+                "source_kind": "cron",
+                "slot_ms": slot_ms,
+                "occurred_at_ms": now_ms,
+            }),
+            slot_key: Some((node_id, slot_ms)),
+            origin_automation_id: None,
+            origin_chain: Vec::new(),
+            is_manual: false,
+            skip_when: false,
+            suppress_self_run_record: false,
+            now_override_ms: Some(now_ms),
+            caller_scope: None,
+        };
+        dispatch_envelope(self, store, caller, env, true, cancel).await
+    }
+
+    /// Dispatches an authenticated inbound [`WebhookSignal`] to all matching automations, keeping
+    /// `sig.payload` strictly nested under `"payload"`.
+    pub async fn dispatch_webhook(
+        &self,
+        sig: WebhookSignal,
+        cancel: CancellationToken,
+    ) -> Result<Vec<DispatchOutcome>, AutomationError> {
+        let tenant = normalize_tenant_id(sig.tenant_id.as_deref())
+            .map_err(AutomationError::InvalidArguments)?;
+        let rt_c = self.clone();
+        let (store, caller) = tokio::task::spawn_blocking(move || {
+            let pair = rt_c.automation_primary_store_and_caller()?;
+            let _ = sync_automations_from_store(&rt_c);
+            Ok::<_, AutomationError>(pair)
+        })
+        .await
+        .map_err(|e| AutomationError::Internal(format!("cron worker join: {e}")))??;
+        let now_ms = self.automation.now_ms(Some(store.as_ref()));
+        let payload = build_webhook_payload(&sig, &tenant, now_ms);
+        let matches: Vec<AutomationListItem> = self
+            .automation
+            .snapshot()
+            .into_iter()
+            .filter(|item| {
+                item.tenant_id == tenant
+                    && sig
+                        .target_node_id
+                        .as_deref()
+                        .is_none_or(|t| t == item.node_id)
+                    && matches_webhook(
+                        &item.automation.source,
+                        &sig.provider,
+                        sig.event.as_deref(),
+                    )
+            })
+            .collect();
+        let mut outcomes = Vec::with_capacity(matches.len());
+        for item in matches {
+            let slot_key = sig.delivery_id.as_ref().map(|did| {
+                let digest = sha256_hex_json(&json!([item.node_id, "wh", did]));
+                (format!("auto_wh:{digest}"), 0u64)
+            });
+            let env = TriggerEnvelope {
+                tenant_id: item.tenant_id,
+                automation_id: item.automation.id,
+                source_kind: AutomationSourceKind::Webhook,
+                payload: payload.clone(),
+                slot_key,
+                origin_automation_id: sig.origin_automation_id.clone(),
+                origin_chain: sig.origin_chain.clone(),
+                is_manual: false,
+                skip_when: false,
+                suppress_self_run_record: false,
+                now_override_ms: Some(now_ms),
+                caller_scope: None,
+            };
+            outcomes.push(
+                dispatch_envelope(
+                    self,
+                    Arc::clone(&store),
+                    caller.clone(),
+                    env,
+                    true,
+                    cancel.child_token(),
+                )
+                .await?,
+            );
+        }
+        Ok(outcomes)
+    }
+
+    /// Dispatches an inbound [`GitCommitSignal`] to all matching `git_commit` automations.
+    pub async fn dispatch_git_commit(
+        &self,
+        sig: GitCommitSignal,
+        cancel: CancellationToken,
+    ) -> Result<Vec<DispatchOutcome>, AutomationError> {
+        let tenant = normalize_tenant_id(sig.tenant_id.as_deref())
+            .map_err(AutomationError::InvalidArguments)?;
+        let rt_c = self.clone();
+        let (store, caller) = tokio::task::spawn_blocking(move || {
+            let pair = rt_c.automation_primary_store_and_caller()?;
+            let _ = sync_automations_from_store(&rt_c);
+            Ok::<_, AutomationError>(pair)
+        })
+        .await
+        .map_err(|e| AutomationError::Internal(format!("cron worker join: {e}")))??;
+        let now_ms = self.automation.now_ms(Some(store.as_ref()));
+        let payload = build_git_commit_payload(&sig, &tenant, now_ms);
+        let matches: Vec<AutomationListItem> = self
+            .automation
+            .snapshot()
+            .into_iter()
+            .filter(|item| {
+                item.tenant_id == tenant
+                    && sig
+                        .target_node_id
+                        .as_deref()
+                        .is_none_or(|t| t == item.node_id)
+                    && matches_git_commit(
+                        &item.automation.source,
+                        &sig.repo,
+                        sig.branch.as_deref(),
+                        &sig.paths,
+                    )
+            })
+            .collect();
+        let mut outcomes = Vec::with_capacity(matches.len());
+        for item in matches {
+            let slot_key = sig.sha.as_ref().map(|sha| {
+                let digest = sha256_hex_json(&json!([item.node_id, "git", sha]));
+                (format!("auto_git:{digest}"), 0u64)
+            });
+            let env = TriggerEnvelope {
+                tenant_id: item.tenant_id,
+                automation_id: item.automation.id,
+                source_kind: AutomationSourceKind::GitCommit,
+                payload: payload.clone(),
+                slot_key,
+                origin_automation_id: sig.origin_automation_id.clone(),
+                origin_chain: sig.origin_chain.clone(),
+                is_manual: false,
+                skip_when: false,
+                suppress_self_run_record: false,
+                now_override_ms: Some(now_ms),
+                caller_scope: None,
+            };
+            outcomes.push(
+                dispatch_envelope(
+                    self,
+                    Arc::clone(&store),
+                    caller.clone(),
+                    env,
+                    true,
+                    cancel.child_token(),
+                )
+                .await?,
+            );
+        }
+        Ok(outcomes)
+    }
+
+    /// Enqueues a [`WebhookSignal`] or [`GitCommitSignal`] onto the bounded background automation
+    /// daemon queue. Returns `false` when the queue is full or the daemon receiver has closed.
+    pub fn enqueue_automation_signal(&self, signal: AutomationSignal) -> bool {
+        self.automation.signal_tx.try_send(signal).is_ok()
+    }
+
+    /// Runs the push-based automation daemon (live Store subscriber, inbound signal loop, and
+    /// reconciled `cron` timers) until `stop` is cancelled.
+    pub async fn run_automation_daemon(self: Arc<Self>, stop: CancellationToken) {
+        run_automation_daemon_tasks(self, stop).await;
+    }
+
+    fn try_ingest_automation_signal(
+        &self,
+        req: &SignalIngestReq,
+    ) -> Result<Option<SignalIngestRes>, RpcError> {
+        if let Some(tid) = opt_trimmed(req.trigger_id.as_deref()) {
+            if !tid.starts_with(AUTOMATION_ID_PREFIX) {
+                return Ok(None);
+            }
+            let (node_tenant, auto_id) = parse_automation_node_id(&tid).ok_or_else(|| {
+                RpcError::new(
+                    RpcErrorCode::InvalidParams,
+                    format!("invalid automation trigger_id '{tid}'"),
+                )
+            })?;
+            if let Some(req_tenant) = opt_trimmed(req.tenant_id.as_deref()) {
+                let norm = normalize_tenant_id(Some(&req_tenant))
+                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                if norm != node_tenant {
+                    return Err(RpcError::new(
+                        RpcErrorCode::InvalidParams,
+                        format!("cron.signal tenant_id '{norm}' does not match automation '{tid}'"),
+                    ));
+                }
+            }
+            let (store, _) = self
+                .automation_primary_store_and_caller()
+                .map_err(|e| e.to_rpc_error())?;
+            let (automation, _) = store_get_automation(store.as_ref(), Some(&node_tenant), &auto_id)
+                .map_err(|e| e.to_rpc_error())?
+                .ok_or_else(|| {
+                    RpcError::new(
+                        RpcErrorCode::NotFound,
+                        format!("automation '{tid}' not found"),
+                    )
+                })?;
+            if !automation.enabled {
+                return Ok(Some(SignalIngestRes {
+                    accepted: false,
+                    filtered_out: false,
+                    paused: true,
+                    queued_digest: false,
+                    tenant_id: node_tenant,
+                    trigger_id: tid,
+                    payload: None,
+                }));
+            }
+            let sig = parse_automation_signal_from_ingest(
+                Some(&node_tenant),
+                Some(&tid),
+                req.dedup_key.as_deref(),
+                req.payload.as_ref(),
+                Some(automation.source.kind()),
+            )
+            .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?
+            .ok_or_else(|| {
+                RpcError::new(RpcErrorCode::InvalidParams, "missing automation signal payload")
+            })?;
+            let accepted = self.enqueue_automation_signal(sig);
+            return Ok(Some(SignalIngestRes {
+                accepted,
+                filtered_out: false,
+                paused: false,
+                queued_digest: false,
+                tenant_id: node_tenant,
+                trigger_id: tid,
+                payload: None,
+            }));
+        }
+
+        if opt_trimmed(req.job.as_deref()).is_some() {
+            return Ok(None);
+        }
+        let Some(sig) = parse_automation_signal_from_ingest(
+            req.tenant_id.as_deref(),
+            None,
+            req.dedup_key.as_deref(),
+            req.payload.as_ref(),
+            None,
+        )
+        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?
+        else {
+            return Ok(None);
+        };
+        let tenant = normalize_tenant_id(req.tenant_id.as_deref())
+            .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+        let label = match &sig {
+            AutomationSignal::Webhook(w) => format!("automation:webhook:{}", w.provider),
+            AutomationSignal::GitCommit(g) => format!("automation:git_commit:{}", g.repo),
+        };
+        let accepted = self.enqueue_automation_signal(sig);
+        Ok(Some(SignalIngestRes {
+            accepted,
+            filtered_out: false,
+            paused: false,
+            queued_digest: false,
+            tenant_id: tenant,
+            trigger_id: label,
+            payload: None,
+        }))
+    }
+
     pub fn ingest_signal_req(
         &self,
         req: SignalIngestReq,
@@ -2386,6 +3232,9 @@ impl CronRuntime {
     ) -> Result<SignalIngestRes, RpcError> {
         if let Some(err) = &self.config_err {
             return Err(RpcError::new(RpcErrorCode::InvalidParams, err.clone()));
+        }
+        if let Some(res) = self.try_ingest_automation_signal(&req)? {
+            return Ok(res);
         }
         let node = self.resolve_trigger_for_signal(
             req.tenant_id.as_deref(),
@@ -2853,6 +3702,16 @@ pub fn plugin_builder(runtime: CronRuntime) -> PluginBuilder {
                     }
                 }
             }
+            let has_tools_invoke = params
+                .granted
+                .iter()
+                .any(|c| c == Capability::ToolsInvoke.as_str());
+            *rt_hello
+                .automation
+                .peer_dispatcher
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = has_tools_invoke
+                .then(|| Arc::new(PeerCallableDispatcher::new(slot.clone())) as Arc<dyn CallableDispatcher>);
             reply.has_background_source = rt_hello.has_background_work(attached_store);
             Ok(())
         })
@@ -2913,13 +3772,14 @@ pub async fn run_stdio_plugin_with_host(
     run_plugin_io(tokio::io::stdin(), tokio::io::stdout(), runtime).await
 }
 
-/// Classifies a `cron_trigger_*` tool name as read or write, defaulting unknown or mutating tools
-/// to [`StoreAccessKind::Write`].
+/// Classifies a `cron_trigger_*` or `automation.*` tool name as read or write, defaulting unknown
+/// or mutating tools to [`StoreAccessKind::Write`].
 pub fn cron_tool_access_kind(name: &str) -> StoreAccessKind {
     match name {
-        TOOL_CRON_TRIGGER_GET | TOOL_CRON_TRIGGER_LIST => {
-            StoreAccessKind::from_door(DoorClass::Read)
-        }
+        TOOL_CRON_TRIGGER_GET
+        | TOOL_CRON_TRIGGER_LIST
+        | TOOL_AUTOMATION_GET
+        | TOOL_AUTOMATION_LIST => StoreAccessKind::from_door(DoorClass::Read),
         _ => StoreAccessKind::Write,
     }
 }

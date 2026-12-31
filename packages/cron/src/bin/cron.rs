@@ -1,6 +1,7 @@
-//! Standalone `impromptu-cron` NDJSON plugin entrypoint.
+//! Standalone `impromptu-cron` NDJSON plugin and `automation` CLI entrypoint.
 
 use impromptu_core::plugin::maybe_handle_build_info_flag;
+use impromptu_cron::automation::run_automation_cli;
 use impromptu_cron::run_stdio_plugin;
 use std::path::PathBuf;
 
@@ -27,7 +28,20 @@ async fn main() {
     if maybe_handle_build_info_flag(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")) {
         return;
     }
-    let cfg = parse_config_cli_arg(std::env::args());
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("automation") {
+        match run_automation_cli(&args[2..]).await {
+            Ok(out) => {
+                println!("{out}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("[cron automation] {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    let cfg = parse_config_cli_arg(args);
     if let Err(e) = run_stdio_plugin(cfg.as_deref()).await {
         eprintln!("[cron] {e}");
         std::process::exit(1);

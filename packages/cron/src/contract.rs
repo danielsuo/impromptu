@@ -1,6 +1,14 @@
 //! Single typed `core::rpc` contract, event constants, tool descriptors, and collected
 //! [`MethodSpec`] catalog for `packages/cron/`.
 
+use crate::automation::automation_rpc_methods;
+pub use crate::automation::{
+    EVENT_CRON_AUTOMATION_ALERT, RPC_AUTOMATION_CREATE, RPC_AUTOMATION_DELETE, RPC_AUTOMATION_GET,
+    RPC_AUTOMATION_LIST, RPC_AUTOMATION_PAUSE, RPC_AUTOMATION_RESUME, RPC_AUTOMATION_RUNS,
+    RPC_AUTOMATION_RUN_NOW, RPC_AUTOMATION_UPDATE, TOOL_AUTOMATION_CREATE, TOOL_AUTOMATION_DELETE,
+    TOOL_AUTOMATION_GET, TOOL_AUTOMATION_LIST, TOOL_AUTOMATION_PAUSE, TOOL_AUTOMATION_RESUME,
+    TOOL_AUTOMATION_RUN_NOW, TOOL_AUTOMATION_UPDATE,
+};
 use crate::filter::CronFilter;
 use crate::trigger::trigger_node_id;
 pub use impromptu_core::plugin::{
@@ -35,7 +43,12 @@ pub const EVENT_CRON_SIGNAL: &str = "cron.signal";
 pub const EVENT_CRON_TICK: &str = "cron.tick";
 
 pub const CONSUMED_EVENTS: &[&str] = &[EVENT_CRON_SIGNAL];
-pub const EMITTED_EVENTS: &[&str] = &[EVENT_CRON_FIRE, EVENT_CRON_TICK, EVENT_CRON_SIGNAL];
+pub const EMITTED_EVENTS: &[&str] = &[
+    EVENT_CRON_FIRE,
+    EVENT_CRON_TICK,
+    EVENT_CRON_SIGNAL,
+    EVENT_CRON_AUTOMATION_ALERT,
+];
 pub const CALLBACK_EVENTS: &[&str] = &[EVENT_TURN_START, EVENT_CRON_FIRE, EVENT_CRON_SIGNAL];
 
 // ── Typed `cron/*` RPC & `cron_trigger_*` tool identifiers ────────────────────────────────────────
@@ -446,7 +459,7 @@ pub struct SignalIngestRes {
 
 /// Typed `cron/*` RPC methods served by `impromptu-cron`.
 pub fn cron_rpc_methods() -> Vec<MethodSpec> {
-    vec![
+    let mut specs = vec![
         MethodSpec::rpc::<TriggerUpsertReq, CronTriggerNode>(RPC_TRIGGER_UPSERT),
         MethodSpec::rpc::<TriggerKeyReq, CronTriggerNode>(RPC_TRIGGER_PAUSE),
         MethodSpec::rpc::<TriggerKeyReq, CronTriggerNode>(RPC_TRIGGER_RESUME),
@@ -454,7 +467,9 @@ pub fn cron_rpc_methods() -> Vec<MethodSpec> {
         MethodSpec::rpc::<TriggerGetReq, Option<CronTriggerNode>>(RPC_TRIGGER_GET),
         MethodSpec::rpc::<Option<TriggerListReq>, TriggerListRes>(RPC_TRIGGER_LIST),
         MethodSpec::rpc::<SignalIngestReq, SignalIngestRes>(RPC_SIGNAL_INGEST),
-    ]
+    ];
+    specs.extend(automation_rpc_methods());
+    specs
 }
 
 /// Complete plugin-side `core::rpc` surface served by [`crate::plugin_builder`].

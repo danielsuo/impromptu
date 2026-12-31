@@ -124,13 +124,13 @@ from model-writable tool arguments):
     `derive_child` locally (failing fast at depth `0` without an RPC) and sends
     only `AgentInvokeSpec` to the host `agent.invoke` tool over `tools/call`;
     the host re-derives the child context from its own `trusted["call_context"]`
-    (zero double depth decrement, zero client-spoofable envelope). Because
-    `agent_invoke_tool_func` and `program_tool_func` read
-    `trusted["call_context"]` as an immutable per-call snapshot in `[Slice A]`,
-    `sandbox.rs` tracks cumulative sibling `ScopeBudget` locally while the host
-    tool enforces the per-call cap; `[Slice B]` hosts `MUST` maintain a shared
-    mutable per-`run_id` budget ledger (or update `call_context` between
-    sibling calls) to enforce cumulative sibling budgets host-side. OOP
+    (zero double depth decrement, zero client-spoofable envelope). Both
+    `CallableExecutor` (`packages/codemode`) and `CronRuntime`
+    (`packages/cron`) maintain a shared mutable per-`(trace_id, run_id)`
+    `RunBudgetLedger` so sequential or concurrent sibling `agent.invoke` and
+    `callable.run_program` calls carrying the same immutable
+    `trusted["call_context"]` snapshot reserve and settle linearly without
+    double-spending (alongside `sandbox.rs`'s local sibling tracking). OOP
     `PeerAgentInvoker` errors carry no `observed_usage`, so failed OOP calls
     conservatively hold their reserved slice on the plugin side.
 -   **Non-reentrancy invariant:** `packages/turn`'s
@@ -221,7 +221,7 @@ strings):
 ## 3. Primitive 2: `Automation` and `automation_run` Store Nodes
 
 Both `NodeKind`s and the linking `EdgeKind` satisfy `GRAPH_KIND_PATTERN`
-([`store.md`](./store.md) §1) and register as `TypedNode` / `TypedEdge` schemas
+([`store.md`](./store.md) §1) and register as `TypedNode` / `EdgeSchema` schemas
 on `GraphSchemaRegistry` in `[Slice B]`.
 
 ### 3.1 `Automation` (`NodeKind = "automation"`) `[Slice B]`
@@ -257,7 +257,7 @@ Tagged union (`kind`):
 |---|---|---|
 | `cron` | `expr: string`, `tz?: string` (IANA, default `UTC`) | 5-field `CronExpr` timer in `packages/cron` (reuses `parse_iana_tz` + slot `Lease`). |
 | `git_commit` | `repo: string`, `branch?: string`, `path_glob?: string` | Git post-commit hook or `packages/github` push event ingested into Store. |
-| `store_event` | `kind: string`, `channel?: string`, `topic?: string` | Live Store SSE / `store/watch` subscription (includes in-band `store.emit` topics). |
+| `store_event` | `event_kind: string`, `channel?: string`, `topic?: string` | Live Store SSE / `store/watch` subscription (includes in-band `store.emit` topics; `event_kind` avoids colliding with the `kind` tag). |
 | `webhook` | `provider: string`, `event?: string` | Authenticated inbound webhook routed through `cron/signal_ingest` (payload nested, never flattened). |
 | `manual` | *(none)* | Explicit `automation.run_now` from Chat, UI, or CLI only. |
 
@@ -317,7 +317,10 @@ Tagged union (`kind`):
 -   **Edge:** `EdgeKind = "automation.run"`, `from_kinds = {"automation"}`,
     `to_kinds = {"automation_run"}`, written atomically with the run `Node` in
     one `store/commit` batch.
--   **Projected tags:** `automation_run`, `automation:<id>`,
+-   **Projected tags:** `automation_run`, `automation:<id>` (hashed to
+    `automation:sha256:<hex48>` when exceeding `MAX_TAG_LEN = 128`, prefixed
+    with `sha256:`, or failing `normalize_tag`; `automation.run` edges and
+    `body.automation_id` stay exact),
     `when:fired | when:skipped | when:skipped_self_run`,
     `status:succeeded | status:failed | status:timed_out | status:cancelled |
     status:skipped`.
@@ -460,7 +463,7 @@ on `impromptu_core` in `[dependencies]`:
     `"call_context"` forwarding in `packages/turn`'s `FORWARDED_TRUSTED_KEYS`.
     Zero `core/` or `imp/` edits and zero new sibling crate edges.
 -   **Slice B:** Store `automation` / `automation_run` `TypedNode`s and
-    `automation.run` `TypedEdge`, push-based daemon dispatch in `packages/cron`
+    `automation.run` `EdgeSchema`, push-based daemon dispatch in `packages/cron`
     (invoking `Callable`s over `core::rpc` or composed in `imp/`, keeping
     `oss_l2_sibling_dep_edges = 0`; any shared Rust-type lift into
     `core::protocol` or CLI wiring in `imp/` takes explicit protected-root
