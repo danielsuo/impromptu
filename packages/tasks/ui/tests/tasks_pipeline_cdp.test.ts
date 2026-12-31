@@ -1316,7 +1316,8 @@ describe('Tasks Pipeline tab CDP (task-403)', { skip: !CHROME && !REQUIRE_CDP ? 
     assert.equal(optSnap.sameIcon, true, 'busy state reuses existing <imp-icon>');
     assert.match(optSnap.toastText, /Pausing dispatch/);
     releaseControl?.();
-    await waitFor(`document.querySelector('[data-lane-slot="breaker-toggle"]')?.dataset.laneCmd === 'resume_dispatch' && !document.querySelector('[data-lane-slot="breaker-toggle"]')?.disabled`, 'paused settled');
+    // tasks_pipeline clears busyKey before awaiting loadPipeline() and settles the toast afterward.
+    await waitFor(`document.querySelector('[data-lane-slot="breaker-toggle"]')?.dataset.laneCmd === 'resume_dispatch' && !document.querySelector('[data-lane-slot="breaker-toggle"]')?.disabled && Boolean(window.__wt?.textContent?.includes('Dispatch paused'))`, 'paused settled');
     const settled = await evalJs<{ sameToast: boolean; text: string; icon: string; sameIcon: boolean }>(`(() => {
       const ic = document.querySelector('[data-lane-slot="breaker-toggle"] > imp-icon');
       return {

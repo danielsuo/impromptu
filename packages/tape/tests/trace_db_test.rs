@@ -523,3 +523,112 @@ fn traces_db_path_for_store_hashes_remote_uris_without_leaking_credentials() {
         "{sidecar_s}"
     );
 }
+
+#[test] // allow_core_test
+fn open_readonly_handles_uninitialized_and_concurrent_schema_init() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Barrier,
+    };
+
+    let dir = td();
+
+    // 1. 0-byte file created by Connection::open before PRAGMA/DDL must return Ok(None)
+    //    without mutating the file or creating WAL sidecars.
+    let empty = dir.path().join("empty.db");
+    std::fs::File::create(&empty).unwrap();
+    assert!(TraceDb::open_readonly(&empty).unwrap().is_none(), "0-byte DB must return Ok(None)");
+    assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0);
+    assert!(!dir.path().join("empty.db-wal").exists());
+    assert!(!dir.path().join("empty.db-shm").exists());
+
+    // 2. WAL-initialized 0-table file (between PRAGMA journal_mode=WAL and SCHEMA_SQL).
+    let wal_only = dir.path().join("wal_only.db");
+    let wal_conn = Connection::open(&wal_only).unwrap();
+    wal_conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+    assert!(
+        TraceDb::open_readonly(&wal_only).unwrap().is_none(),
+        "WAL-only 0-table DB must return Ok(None)"
+    );
+    drop(wal_conn);
+
+    // 3. Partial schema (agent_traces only, before skill_usage) from an interrupted/older writer.
+    let partial = dir.path().join("partial.db");
+    let part_conn = Connection::open(&partial).unwrap();
+    part_conn
+        .execute_batch("CREATE TABLE agent_traces (seq INTEGER PRIMARY KEY AUTOINCREMENT);")
+        .unwrap();
+    assert!(
+        TraceDb::open_readonly(&partial).unwrap().is_none(),
+        "partial schema DB must return Ok(None)"
+    );
+    drop(part_conn);
+
+    // 4. Unrelated SQLite DB must not be silently masked as an uninitialized traces.db.
+    let unrelated = dir.path().join("unrelated.db");
+    let other_conn = Connection::open(&unrelated).unwrap();
+    other_conn.execute_batch("CREATE TABLE other_table (id INTEGER PRIMARY KEY);").unwrap();
+    drop(other_conn);
+    let other_db = TraceDb::open_readonly(&unrelated)
+        .unwrap()
+        .expect("unrelated SQLite DB must not be masked as uninitialized");
+    let other_err = other_db.since_seq(0, None, 10).unwrap_err();
+    assert!(other_err.contains("no such table: agent_traces"), "{other_err}");
+
+    // 5. Corrupt non-SQLite file must fail closed.
+    let corrupt = dir.path().join("corrupt.db");
+    std::fs::write(&corrupt, b"not a valid sqlite database header").unwrap();
+    assert!(TraceDb::open_readonly(&corrupt).err().is_some(), "corrupt DB must fail closed");
+
+    // 6. Fully initialized empty traces.db opens cleanly and serves empty queries;
+    //    re-opening while another writer holds BEGIN EXCLUSIVE avoids taking a write lock.
+    let init_db = dir.path().join("init.db");
+    drop(TraceDb::open(&init_db).unwrap());
+    let ro = TraceDb::open_readonly(&init_db).unwrap().expect("initialized DB must open");
+    assert!(ro.since_seq(0, None, 10).unwrap().is_empty());
+    assert!(ro.skill_usage(None, None, None, 10).unwrap().is_empty());
+    drop(ro);
+    let lock_conn = Connection::open(&init_db).unwrap();
+    lock_conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+    let reopened = TraceDb::open(&init_db).unwrap();
+    assert!(reopened.since_seq(0, None, 10).unwrap().is_empty());
+    drop(reopened);
+    lock_conn.execute_batch("COMMIT;").unwrap();
+    drop(lock_conn);
+
+    // 7. Concurrent TraceDb::open + append vs TraceDb::open_readonly must never observe
+    //    `no such table: agent_traces` or `no such table: skill_usage`.
+    for i in 0..32 {
+        let p = dir.path().join(format!("race-{i}.db"));
+        let pw = p.clone();
+        let barrier = Arc::new(Barrier::new(2));
+        let bw = Arc::clone(&barrier);
+        let done = Arc::new(AtomicBool::new(false));
+        let dw = Arc::clone(&done);
+        let writer = std::thread::spawn(move || {
+            bw.wait();
+            let db = TraceDb::open(&pw).unwrap();
+            db.append("agent:race", 0, 0, "app.start", json!({"i": i})).unwrap();
+            dw.store(true, Ordering::Release);
+        });
+        barrier.wait();
+        let mut saw_row = false;
+        loop {
+            let writer_done = done.load(Ordering::Acquire);
+            if let Some(db) = TraceDb::open_readonly(&p).unwrap() {
+                let rows = db.since_seq(0, None, 10).unwrap();
+                let _ = db.skill_usage_summary(None, None, 10).unwrap();
+                if !rows.is_empty() {
+                    saw_row = true;
+                    break;
+                }
+            }
+            if writer_done {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        writer.join().unwrap();
+        assert!(saw_row, "race-{i}: expected appended row after writer finished");
+    }
+}

@@ -72,7 +72,7 @@ fn ensure_sqlite_parent_dir(path: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
-fn sqlite_wal_init_sql(has_file: bool, schema_sql: &str) -> String {
+fn sqlite_wal_pragma_sql(has_file: bool) -> String {
     let wal = if has_file { "PRAGMA journal_mode=WAL; " } else { "" };
     let mmap = if has_file {
         format!("PRAGMA mmap_size={SQLITE_MMAP_SIZE_BYTES}; ")
@@ -81,7 +81,7 @@ fn sqlite_wal_init_sql(has_file: bool, schema_sql: &str) -> String {
     };
     format!(
         "PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}; {wal}PRAGMA synchronous=NORMAL; \
-         PRAGMA cache_size={SQLITE_CACHE_SIZE_KIB}; {mmap}PRAGMA temp_store=MEMORY; {schema_sql}"
+         PRAGMA cache_size={SQLITE_CACHE_SIZE_KIB}; {mmap}PRAGMA temp_store=MEMORY;"
     )
 }
 
@@ -136,6 +136,10 @@ const TELEMETRY_VERBOSE_KEYS: [&str; 5] = ["text", "thought", "signature", "call
 const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 const EVENTS: &str = "turn.start,step.start,model.thought,model.chunk,step.done,tool.call,tool.done,turn.done,compaction.done,app.shutdown";
 const SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS agent_traces (seq INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL, turn INTEGER NOT NULL, step INTEGER NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_agent_traces_agent_seq ON agent_traces(agent_id, seq); CREATE TABLE IF NOT EXISTS skill_usage (seq INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL, turn INTEGER NOT NULL, skill_name TEXT NOT NULL, origin TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '', path TEXT, via TEXT, mode TEXT NOT NULL DEFAULT 'injected', trigger TEXT NOT NULL DEFAULT '', matched TEXT, created_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_skill_usage_agent_turn ON skill_usage(agent_id, turn, seq); CREATE INDEX IF NOT EXISTS idx_skill_usage_skill_agent ON skill_usage(skill_name, agent_id, seq);";
+const SCHEMA_OBJECT_COUNT: i64 = 5;
+const SCHEMA_OBJECT_COUNT_SQL: &str = "SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('agent_traces', 'skill_usage')) OR (type = 'index' AND name IN ('idx_agent_traces_agent_seq', 'idx_skill_usage_agent_turn', 'idx_skill_usage_skill_agent'))";
+const SCHEMA_TABLE_COUNT: i64 = 2;
+const SCHEMA_TABLE_COUNTS_SQL: &str = "SELECT COALESCE(SUM(CASE WHEN name IN ('agent_traces', 'skill_usage') THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN name NOT IN ('agent_traces', 'skill_usage') AND name NOT GLOB 'sqlite_*' THEN 1 ELSE 0 END), 0) FROM sqlite_master WHERE type = 'table'";
 
 type Res<T> = Result<T, String>;
 type Entry = (u64, u32, String, Value);
@@ -154,17 +158,35 @@ pub struct TraceDb {
 impl TraceDb {
     fn init(path: Option<&Path>) -> Res<Self> {
         ensure_sqlite_parent_dir(path)?;
-        let conn =
+        let mut conn =
             path.map_or_else(Connection::open_in_memory, Connection::open).map_err(sq("open"))?;
-        let sql = sqlite_wal_init_sql(path.is_some(), SCHEMA_SQL);
-        retry_sqlite_busy(|| conn.execute_batch(&sql).map_err(sq("schema init")))?;
+        let pragmas = sqlite_wal_pragma_sql(path.is_some());
+        retry_sqlite_busy(|| conn.execute_batch(&pragmas).map_err(sq("schema init")))?;
+        // Skip BEGIN IMMEDIATE when all schema objects already exist so re-opening an
+        // initialized DB does not acquire a write lock; otherwise commit both tables and
+        // their indexes atomically while honoring busy_timeout.
+        let ready = path.is_some()
+            && retry_sqlite_busy(|| {
+                conn.query_row(SCHEMA_OBJECT_COUNT_SQL, [], |r| r.get::<_, i64>(0))
+                    .map(|n| n == SCHEMA_OBJECT_COUNT)
+                    .map_err(sq("schema init"))
+            })?;
+        if !ready {
+            retry_sqlite_busy(|| {
+                let tx = conn.transaction_with_behavior(Immediate).map_err(sq("schema init"))?;
+                tx.execute_batch(SCHEMA_SQL).map_err(sq("schema init"))?;
+                tx.commit().map_err(sq("schema init"))
+            })?;
+        }
         Ok(Self { conn: Arc::new(Mutex::new(conn)) })
     }
     pub fn open(p: impl AsRef<Path>) -> Res<Self> {
         Self::init(Some(p.as_ref()))
     }
     /// Opens an existing `traces.db` strictly read-only (`SQLITE_OPEN_READ_ONLY`), returning
-    /// `Ok(None)` if the file does not exist so callers never create or mutate `traces.db`.
+    /// `Ok(None)` if the file does not exist or has not yet committed its trace schema (with no
+    /// unrelated tables) so callers never create/mutate `traces.db` or race a concurrent
+    /// [`TraceDb::open`] between `Connection::open` and schema commit.
     pub fn open_readonly(p: impl AsRef<Path>) -> Res<Option<Self>> {
         let path = p.as_ref();
         if is_remote_store_target(&path.to_string_lossy()) || !path.is_file() {
@@ -174,6 +196,13 @@ impl TraceDb {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags).map_err(sq("open_readonly"))?;
         let _ = conn.busy_timeout(Duration::from_millis(250));
+        let (trace_tables, other_tables): (i64, i64) = retry_sqlite_busy(|| {
+            conn.query_row(SCHEMA_TABLE_COUNTS_SQL, [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(sq("open_readonly schema"))
+        })?;
+        if trace_tables < SCHEMA_TABLE_COUNT && other_tables == 0 {
+            return Ok(None);
+        }
         Ok(Some(Self { conn: Arc::new(Mutex::new(conn)) }))
     }
     pub fn open_in_memory() -> Res<Self> {

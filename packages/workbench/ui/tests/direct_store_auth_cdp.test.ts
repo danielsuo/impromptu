@@ -80,6 +80,7 @@ class RawCdp {
   readonly exceptions: string[] = [];
   readonly logs: string[] = [];
   readonly swErrors: string[] = [];
+  readonly topNavs: string[] = [];
 
   private constructor(ws: WebSocket) {
     this.ws = ws;
@@ -105,6 +106,9 @@ class RawCdp {
         if (entry?.text) this.logs.push(`${entry.level ?? 'info'}: ${entry.text}`);
       } else if (msg.method === 'ServiceWorker.workerErrorReported') {
         this.swErrors.push(JSON.stringify(msg.params?.['errorMessage'] ?? msg.params));
+      } else if (msg.method === 'Page.frameNavigated') {
+        const frame = msg.params?.['frame'] as { parentId?: string; url?: string } | undefined;
+        if (frame && !frame.parentId && typeof frame.url === 'string') this.topNavs.push(frame.url);
       }
     });
   }
@@ -155,6 +159,7 @@ describe('Direct-Store StaticUiHost 401 auth recovery CDP (task-7523)', () => {
     let rootLoads = 0;
     let storeHits = 0;
     let count401 = 0;
+    let logoutHits = 0;
     const sockets = new Set<Socket>();
     const sseRes = new Set<ServerResponse>();
     const importMapJson = JSON.stringify({ imports: buildImportMap() }).replace(/</g, '\\u003c');
@@ -276,6 +281,7 @@ ${wbCss}
       if (p.startsWith('/stores/primary/')) {
         storeHits++;
         if (p === '/stores/primary/api/auth/logout' && req.method === 'POST') {
+          logoutHits++;
           sendJson(res, 200, { ok: true }, {
             'set-cookie': 'imp_ui_device=; Max-Age=0; Path=/stores/primary/; HttpOnly; SameSite=Lax',
           });
@@ -464,14 +470,20 @@ ${wbCss}
         path: '/stores/primary/',
         httpOnly: true,
       }, sid);
-      const loadsBeforeStale = rootLoads;
+      // Count committed top-level navigations rather than non-preload server hits: once
+      // sw.js activates, it can serve / directly from navigationPreload or its shell cache.
+      const countRootNavs = (): number =>
+        cdp!.topNavs.filter((u) => u.startsWith(`${baseUrl}/`) && new URL(u).pathname === '/').length;
+      const navsBeforeStale = countRootNavs();
+      const logoutsBeforeStale = logoutHits;
       await cdp.send('Page.navigate', { url: `${baseUrl}/` }, sid);
       await waitUntil(
-        async () => rootLoads >= loadsBeforeStale + 2 && await cdp!.eval<boolean>(sid, `Boolean(window.__wb) && !document.querySelector('[data-imp-auth-required="1"]')`).catch(() => false),
+        async () => countRootNavs() >= navsBeforeStale + 2 && await cdp!.eval<boolean>(sid, `Boolean(window.__wb) && !document.querySelector('[data-imp-auth-required="1"]')`).catch(() => false),
         'seamless stale-cookie auto-recovery',
       );
       await sleep(300);
-      assert.equal(rootLoads, loadsBeforeStale + 2, 'stale-cookie recovery must navigate exactly once');
+      assert.equal(countRootNavs(), navsBeforeStale + 2, 'stale-cookie recovery must navigate exactly once');
+      assert.equal(logoutHits, logoutsBeforeStale + 1, 'stale-cookie recovery must call logout once');
 
       // Zero uncaught promise rejections or SW fetch/preload warnings.
       const badLogs = cdp.logs.filter((l) =>

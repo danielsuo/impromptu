@@ -310,8 +310,13 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
     return r.result.value as T;
   };
   const waitFor = async (expr: string, label: string): Promise<void> => {
-    for (let i = 0; i < 80; i += 1) {
-      if (await evalJs<boolean>(expr)) return;
+    for (let i = 0; i < 250; i += 1) {
+      try {
+        if (await evalJs<boolean>(expr)) return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/Execution context was destroyed|Cannot find context|Inspected target navigated/i.test(msg)) throw err;
+      }
       await new Promise((r) => setTimeout(r, 40));
     }
     assert.fail(`timed out waiting for ${label}`);
@@ -579,7 +584,20 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
     origin = `http://127.0.0.1:${addr.port}`;
     userDataDir = resolve(process.env['SWARM_TMP_ROOT'] || '/tmp', `tasks-views-cdp-${process.pid}-${Date.now()}`);
     mkdirSync(userDataDir, { recursive: true });
-    chrome = spawn(CHROME, ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--remote-debugging-port=0', `--user-data-dir=${userDataDir}`, 'about:blank'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    chrome = spawn(
+      CHROME,
+      [
+        '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
+        '--no-first-run', '--no-default-browser-check', '--no-proxy-server',
+        '--disable-background-networking', '--disable-extensions', '--disable-sync',
+        '--disable-dbus', '--password-store=basic',
+        '--remote-debugging-port=0', `--user-data-dir=${userDataDir}`, 'about:blank',
+      ],
+      {
+        stdio: ['ignore', 'ignore', 'pipe'],
+        env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: 'disabled:', XDG_RUNTIME_DIR: userDataDir },
+      },
+    );
     const port = await new Promise<number>((res, rej) => {
       const t = setTimeout(() => rej(new Error('Chrome DevTools timeout')), 15_000);
       let buf = '';
@@ -2023,10 +2041,12 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
       await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
       await send('Emulation.setTouchEmulationEnabled', { enabled: false });
       await send('Page.navigate', { url: `${origin}/?tab=explore&task=s-ip-0` });
-      await evalJs(`document.documentElement.dataset.theme = 'terminal-one-dark'; document.documentElement.dataset.scheme = 'dark';`);
-      // Reset scale/RTL, open Task Detail at 1440x900 and verify sticky pinning, push-off, and Activity collapse-while-stuck.
-      await evalJs(`document.documentElement.dir = 'ltr'; document.documentElement.style.removeProperty('--imp-text-scale'); document.documentElement.dataset.scheme = 'dark';`);
-      await waitFor(`Boolean(document.querySelector('#pane-task-detail .imp-tasks-detail details[data-part="activity"]'))`, 'detail activity ready');
+      await waitFor(
+        `location.search.includes('task=s-ip-0') && Boolean(document.querySelector('#pane-task-detail .imp-tasks-detail details[data-part="activity"]'))`,
+        'detail activity ready',
+      );
+      // Apply theme and reset scale/RTL once the new document mounts (Page.navigate can resolve before <html> is parsed).
+      await evalJs(`document.documentElement.dataset.theme = 'terminal-one-dark'; document.documentElement.dataset.scheme = 'dark'; document.documentElement.dir = 'ltr'; document.documentElement.style.removeProperty('--imp-text-scale');`);
       await raf3();
       const detSticky = await evalJs<{
         count: number; hasOpaque: boolean; detTop: number; detBot: number;

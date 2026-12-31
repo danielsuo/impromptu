@@ -816,8 +816,14 @@ describe('packages/diff/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
     tmp = mkdtempSync(join(process.env['SWARM_TMP_ROOT'] || process.env['TEST_TMPDIR'] || tmpdir(), 'diff-cdp-'));
     chrome = spawn(CHROME, [
       '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
+      '--no-first-run', '--no-default-browser-check', '--no-proxy-server',
+      '--disable-background-networking', '--disable-extensions', '--disable-sync',
+      '--disable-dbus', '--password-store=basic',
       '--remote-debugging-port=0', `--user-data-dir=${tmp}`, `http://127.0.0.1:${port}/?view=diff`,
-    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    ], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+      env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: 'disabled:', XDG_RUNTIME_DIR: tmp },
+    });
     const dbg = await new Promise<number>((ok, err) => {
       const t = setTimeout(() => err(new Error('Chrome port timeout')), 15_000);
       let buf = '';
@@ -1066,7 +1072,12 @@ describe('packages/diff/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
       );
       // Second Escape from inside the diff pane unwinds change back to the picker and restores row focus.
       await evalJs(cdp, `await window.__cdp.mounted.dispatcher.dispatch('workbench.view.diff', { change: 'review:acme:42', tab: 'tour' });`);
-      await waitFor(cdp, `document.querySelector('imp-diff-page imp-diff-view') && new URL(location.href).searchParams.get('change') === 'review:acme:42'`, 'reopen acme 42 for escape unwind');
+      // Wait for acme:42 (Part 1) itself to render rather than matching the stale acme:43 (Part 2) diff view.
+      await waitFor(
+        cdp,
+        `new URL(location.href).searchParams.get('change') === 'review:acme:42' && document.querySelector('.df-header .df-title')?.textContent?.includes('Part 1') && document.querySelector('imp-diff-page imp-diff-view') && document.querySelector('imp-diff-page [data-part="scroll"]')`,
+        'reopen acme 42 for escape unwind',
+      );
       await evalJs(cdp, `document.querySelector('imp-diff-page [data-part="scroll"]')?.focus?.();`);
       await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
       await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });

@@ -5,14 +5,13 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { type Server, type ServerResponse, createServer as createHttpServer } from 'node:http';
 import { type AddressInfo, createServer as createNetServer } from 'node:net';
 import { dirname, extname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent, stopChromeAndCleanProfile } from '../../../../clients/web/tests/craft_tier_a.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const WB_UI = resolve(TEST_DIR, '..');
@@ -59,13 +58,19 @@ function allocPort(): Promise<number> {
   });
 }
 
-async function waitUntil(fn: () => Promise<boolean> | boolean, label: string, timeoutMs = 10_000): Promise<void> {
+async function waitUntil(
+  fn: () => Promise<boolean> | boolean,
+  label: string,
+  timeoutMs = 10_000,
+  describeState?: () => Promise<string> | string,
+): Promise<void> {
   const end = Date.now() + timeoutMs;
   while (Date.now() < end) {
     if (await fn()) return;
     await sleep(25);
   }
-  throw new Error(`timed out waiting for ${label}`);
+  const detail = describeState ? await Promise.resolve().then(describeState).catch(() => '') : '';
+  throw new Error(detail ? `timed out waiting for ${label}: ${detail}` : `timed out waiting for ${label}`);
 }
 
 async function openCdp(wsUrl: string): Promise<CdpClient> {
@@ -372,31 +377,70 @@ new PerformanceObserver((l) => {
     });
     await new Promise<void>((res) => httpSrv.listen(port, '127.0.0.1', res));
 
-    const cPort = await allocPort();
     const userDir = mkdtempSync(join(resolveTmpParent(), 'imp-omni-kb-cdp-'));
     const chr: ChildProcess = spawn(
       CHROME,
       [
         '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
-        '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
-        `--remote-debugging-port=${cPort}`, `--user-data-dir=${userDir}`, 'about:blank',
+        '--no-first-run', '--no-default-browser-check', '--no-proxy-server',
+        '--disable-background-networking', '--disable-extensions', '--disable-sync',
+        '--disable-dbus', '--password-store=basic',
+        '--remote-debugging-port=0', `--user-data-dir=${userDir}`, 'about:blank',
       ],
-      { stdio: 'ignore' },
+      {
+        stdio: ['ignore', 'ignore', 'pipe'],
+        env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: 'disabled:', XDG_RUNTIME_DIR: userDir },
+      },
     );
+    let chromeStderr = '';
+    const appendStderr = (chunk: Buffer): void => {
+      chromeStderr = (chromeStderr + chunk.toString('utf8')).slice(-4096);
+    };
+    chr.stderr?.on('data', appendStderr);
+    const chromeDiag = (): string =>
+      `exit=${String(chr.exitCode)} signal=${String(chr.signalCode)} stderr=${chromeStderr.trim()}`;
     let cdp: CdpClient | null = null;
     let cleanupErr: unknown = null;
     const errors: string[] = [];
     const cspErrors: string[] = [];
 
     try {
+      const browserWs = await new Promise<string>((res, rej) => {
+        let settled = false;
+        const finish = (fn: () => void): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          chr.stderr?.off('data', onData);
+          chr.off('exit', onExit);
+          chr.off('error', onError);
+          fn();
+        };
+        const check = (): void => {
+          const m = /DevTools listening on (ws:\/\/[^\s]+)\s/.exec(chromeStderr);
+          if (m?.[1]) finish(() => res(m[1]!));
+        };
+        const onData = (): void => check();
+        const onExit = (): void => finish(() => rej(new Error(`chrome exited before debugger ready: ${chromeDiag()}`)));
+        const onError = (err: Error): void => finish(() => rej(new Error(`chrome spawn failed: ${err.message} (${chromeDiag()})`)));
+        const timer = setTimeout(() => finish(() => rej(new Error(`timed out waiting for chrome debugger: ${chromeDiag()}`))), 30_000);
+        chr.stderr?.on('data', onData);
+        chr.once('exit', onExit);
+        chr.once('error', onError);
+        check();
+      });
+      const cPort = new URL(browserWs).port;
       let wsUrl = '';
       await waitUntil(async () => {
+        if (chr.exitCode !== null || chr.signalCode !== null) {
+          throw new Error(`chrome exited before page target ready: ${chromeDiag()}`);
+        }
         try {
           const list = (await (await fetch(`http://127.0.0.1:${cPort}/json/list`)).json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
           wsUrl = list.find((t) => t.type === 'page')?.webSocketDebuggerUrl ?? '';
           return Boolean(wsUrl);
         } catch { return false; }
-      }, 'chrome debugger');
+      }, 'chrome debugger', 30_000, chromeDiag);
       cdp = await openCdp(wsUrl);
       const c = cdp;
       await c.send('Page.enable');
@@ -1075,6 +1119,7 @@ new PerformanceObserver((l) => {
         // 2d. Mobile thread/detail reply blurs cleanly on Send tap.
         await evalJs(c, `window.__impWorkbench.setParams({ view: 'stream', thread: 't-mob-1' });`);
         await waitUntil(() => evalJs<boolean>(c, `Boolean(document.getElementById('stream-thread'))`), `${tag}: thread open`);
+        await raf2();
         await touchTap('#workbench-omnibox [data-part="input"]');
         await waitUntil(() => evalJs<boolean>(c, `document.activeElement === window.__impWorkbench.omnibox.element.inputElement`), `${tag}: 1-tap focus in thread`);
         await evalJs(c, `window.__omniBlurs = 0;`);
@@ -1379,8 +1424,37 @@ new PerformanceObserver((l) => {
         };
       })()`);
       assert.deepEqual(rtlAfter, { focused: false, blurs: 1, activeIsSend: false, overflow: 0 }, 'RTL mobile send blurs cleanly with 0px overflow');
+      // Wait for the P1 rAF effects to restore the nav bar (data-kb-hidden="false") and let
+      // ResizeObserver/compositor commit the shifted omnibox rect before sampling centerOf()
+      // (otherwise centerOf() captures the pre-restore bottom position and taps a nav button).
+      await waitUntil(
+        () => evalJs<boolean>(c, `document.querySelector('[data-widget="workbench.nav"]')?.dataset.kbHidden === 'false'`),
+        'rtl mobile nav restored after keyboard dismiss',
+      );
+      await raf2();
+      assert.deepEqual(
+        await evalJs<{ kbHidden: string; overflow: number }>(c, `({
+          kbHidden: document.querySelector('[data-widget="workbench.nav"]')?.dataset.kbHidden ?? '',
+          overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        })`),
+        { kbHidden: 'false', overflow: 0 },
+        'RTL mobile nav restores with 0px overflow after keyboard dismiss settles',
+      );
       await touchTap('#workbench-omnibox [data-part="input"]');
-      await waitUntil(() => evalJs<boolean>(c, `document.activeElement === window.__impWorkbench.omnibox.element.inputElement`), 'rtl 1-tap re-focus after send');
+      await waitUntil(
+        () => evalJs<boolean>(c, `document.activeElement === window.__impWorkbench.omnibox.element.inputElement`),
+        'rtl 1-tap re-focus after send',
+        10_000,
+        () => evalJs<string>(c, `(() => {
+          const inp = document.querySelector('#workbench-omnibox [data-part="input"]');
+          const r = inp?.getBoundingClientRect();
+          const x = r ? Math.round(r.left + r.width / 2) : -1;
+          const y = r ? Math.round(r.top + r.height / 2) : -1;
+          const hit = r ? document.elementFromPoint(x, y) : null;
+          const ae = document.activeElement;
+          return JSON.stringify({ x, y, top: r?.top, bot: r?.bottom, ae: ae?.tagName, aePart: ae?.getAttribute('data-part'), hit: hit?.tagName, hitPart: hit?.getAttribute('data-part'), hitId: hit?.id });
+        })()`),
+      );
       await evalJs(c, `(() => { window.__impWorkbench.omnibox.element.inputElement.blur(); document.documentElement.removeAttribute('dir'); })()`);
       await raf2();
 
@@ -1573,6 +1647,7 @@ new PerformanceObserver((l) => {
             && performance.getEntriesByType('resource').some((e) => e.name.includes('ios_shell_warm'))
           )`), 'iOS Zone B workbench + ios_shell_warm mounted');
           // Wait for lazy ios_shell_warm module evaluation and upgrade omnibox once so baseline rects are stable.
+          await raf2();
           await touchTap('#workbench-omnibox [data-part="input"]');
           await waitUntil(() => evalJs<boolean>(c, `performance.getEntriesByType('resource').some((e) => e.name.includes('/omnibox.js'))`), 'iOS omnibox upgraded');
           await evalJs(c, `document.activeElement?.blur()`);
@@ -1831,25 +1906,8 @@ new PerformanceObserver((l) => {
       for (const r of sseClients) { try { r.end(); } catch { /* ignore */ } }
       httpSrv.closeAllConnections?.();
       await new Promise<void>((res) => httpSrv.close(() => res()));
-      const waitExit = (ms: number): Promise<void> => new Promise<void>((res) => {
-        if (chr.exitCode !== null || chr.signalCode !== null) { res(); return; }
-        const onExit = (): void => { clearTimeout(timer); res(); };
-        const timer = setTimeout(() => { chr.off('exit', onExit); res(); }, ms);
-        timer.unref();
-        chr.once('exit', onExit);
-      });
-      if (chr.exitCode === null && chr.signalCode === null) {
-        chr.kill('SIGTERM');
-        await waitExit(3000);
-        if (chr.exitCode === null && chr.signalCode === null) {
-          chr.kill('SIGKILL');
-          await waitExit(3000);
-        }
-      }
       try {
-        // Async `rm` re-runs `readdir` on `ENOTEMPTY` (unlike Node's `rmSync`, which only
-        // retries `rmdirSync`) if an exiting Chrome helper flushes a file into `Default/`.
-        await rm(userDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        await stopChromeAndCleanProfile(chr, userDir);
       } catch (rmErr) {
         cleanupErr = rmErr;
       }
