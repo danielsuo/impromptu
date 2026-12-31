@@ -6,11 +6,12 @@ use crate::backend::{
     is_actor_principal, is_agent_principal, is_human_principal, is_multi_user_backend,
     node_is_active_owner, node_is_revoked, resolve_store_members_caller_auth, validate_id,
     validate_store_relative_path, validate_table_revs_request, CommitAuthResolver, CommitError,
-    CommitOp, CommitPrivilege, CommitProvenance, EventQuery, EventsPageQuery, EventsPageResult,
-    Handle, IncomingSummary, IncomingTreeQuery, IncomingTreeResult, Node, NodeTagEntry,
-    Precondition, SqlVal, StoreBackend, StoreEvent, StoreEventKind, StoreRead, StoreReadResult,
-    TaggedPageQuery, TaggedPageResult, DEFAULT_HUMAN_PRINCIPAL, MAX_SNAPSHOT_READS,
-    STORE_MEMBERS_TABLE, STORE_PRINCIPAL,
+    CommitOp, CommitPrivilege, CommitProvenance, Edge, EventQuery, EventsPageQuery,
+    EventsPageResult, Handle, IncomingSummary, IncomingSummarySpec, IncomingTreeQuery,
+    IncomingTreeResult, Node, NodeTagEntry, Precondition, SqlVal, StoreBackend, StoreEvent,
+    StoreEventKind, StoreRead, StoreReadResult, TagExclusion, TaggedPageItem, TaggedPageQuery,
+    TaggedPageResult, DEFAULT_HUMAN_PRINCIPAL, MAX_SNAPSHOT_READS, STORE_MEMBERS_TABLE,
+    STORE_PRINCIPAL,
 };
 use crate::pipeline::{ReadAuthContext, ReadAuthorizerHandle, StoreReadFn};
 use crate::policy::{
@@ -2879,6 +2880,18 @@ impl SessionReadPolicy {
                 .query_tagged_page(req)
                 .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e));
         }
+        let summary_spec = match req.incoming_summary.as_ref() {
+            Some(spec) => {
+                let kinds = impromptu_core::state::wire::normalize_edge_kinds(&spec.edge_kinds)
+                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                let exclusion = spec
+                    .exclusion
+                    .normalized()
+                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                Some((spec, kinds, exclusion))
+            }
+            None => None,
+        };
         let owner_memo = Cell::new(None);
         let want = req.limit.unwrap_or(100).clamp(1, 500);
         let mut cur_ts = req.before_ts;
@@ -2889,10 +2902,14 @@ impl SessionReadPolicy {
 
         while visible.len() <= want {
             let batch_lim = (want + 1 - visible.len()).clamp(32, 500);
+            // Principal sessions must recompute incoming_summary with per-node visibility
+            // filtering; omit it on the raw (possibly over-fetched) page and batch-hydrate
+            // only the retained visible roots after truncating to `want`.
             let batch_req = TaggedPageQuery {
                 before_ts: cur_ts,
                 before_id: cur_id.clone(),
                 limit: Some(batch_lim),
+                incoming_summary: None,
                 ..req.clone()
             };
             let raw_page = backend
@@ -2957,44 +2974,7 @@ impl SessionReadPolicy {
                     }
                 }
                 item.out_edges = filtered_edges;
-                if let Some(spec) =
-                    req.incoming_summary.as_ref().filter(|_| item.incoming_summary.is_some())
-                {
-                    let tree = self.execute_incoming_tree_with_cache(
-                        backend,
-                        &IncomingTreeQuery {
-                            root_id: item.node.id.clone(),
-                            edge_kinds: spec.edge_kinds.clone(),
-                            exclusion: spec.exclusion.clone(),
-                            max_nodes: spec.max_descendants,
-                            limit: Some(500),
-                            ..Default::default()
-                        },
-                        &mut cache,
-                        &prefetched.owner_only,
-                    )?;
-                    if tree.items.is_empty() {
-                        item.incoming_summary = None;
-                    } else {
-                        let max_owners = spec.max_owners.min(16);
-                        let mut owners = Vec::new();
-                        for it in &tree.items {
-                            if owners.len() >= max_owners {
-                                break;
-                            }
-                            if !owners.contains(&it.node.owner) {
-                                owners.push(it.node.owner.clone());
-                            }
-                        }
-                        let last = tree.items.last();
-                        item.incoming_summary = Some(IncomingSummary {
-                            count: tree.items.len(),
-                            last_created_at: last.map(|it| it.edge.created_at),
-                            last_id: last.map(|it| it.node.id.clone()),
-                            owners,
-                        });
-                    }
-                }
+                item.incoming_summary = None;
                 visible.push(item);
                 if visible.len() > want {
                     break;
@@ -3024,6 +3004,17 @@ impl SessionReadPolicy {
         if has_more {
             visible.truncate(want);
         }
+        if let Some((spec, kinds, exclusion)) = summary_spec {
+            if !kinds.is_empty() && !visible.is_empty() {
+                self.hydrate_incoming_summaries_batched(
+                    backend,
+                    &mut visible,
+                    SummaryBatchSpec { spec, kinds: &kinds, exclusion: &exclusion },
+                    &mut cache,
+                    &owner_memo,
+                )?;
+            }
+        }
         let exhausted = !has_more && backend_exhausted;
         let (next_before_ts, next_before_id) = if exhausted {
             (None, None)
@@ -3034,6 +3025,149 @@ impl SessionReadPolicy {
                 .unwrap_or((None, None))
         };
         Ok(TaggedPageResult { items: visible, exhausted, next_before_ts, next_before_id })
+    }
+
+    fn hydrate_incoming_summaries_batched(
+        &self,
+        backend: &dyn StoreBackend,
+        items: &mut [TaggedPageItem],
+        batch: SummaryBatchSpec<'_>,
+        cache: &mut HashMap<String, bool>,
+        owner_memo: &OwnerMemo,
+    ) -> Result<(), RpcError> {
+        let max_nodes = batch.spec.max_descendants.unwrap_or(2000).clamp(1, 10_000);
+        let max_owners = batch.spec.max_owners.min(16);
+        let Some(subtrees) = collect_incoming_subtrees_batched(backend, items, &batch, max_nodes)
+        else {
+            return self.hydrate_incoming_summaries_fallback(
+                backend,
+                items,
+                batch.spec,
+                cache,
+                owner_memo,
+            );
+        };
+        let BatchedIncomingSubtrees { per_root, nodes } = subtrees;
+        let mut prefetched =
+            NodePrefetch { owner_only: Cell::new(owner_memo.get()), ..Default::default() };
+        for (item, mut desc) in items.iter_mut().zip(per_root) {
+            if desc.is_empty() {
+                item.incoming_summary = None;
+                continue;
+            }
+            self.check_target(backend, &StoreRead::Node { id: item.node.id.clone() })?;
+            if !backend_node_visible(
+                self,
+                backend,
+                &item.node.id,
+                cache,
+                &mut prefetched,
+                true,
+            )? {
+                return Err(self.forbidden_root_err(&item.node.id));
+            }
+            desc.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.src.cmp(&b.src)));
+            let start = desc.len().saturating_sub(SCOPED_SUMMARY_TREE_LIMIT);
+            item.incoming_summary = self.summarize_visible_descendants(
+                backend,
+                desc[start..].iter().filter_map(|edge| {
+                    nodes.get(&edge.src).and_then(Option::as_ref).map(|n| (edge.created_at, n))
+                }),
+                max_owners,
+                cache,
+                &prefetched.owner_only,
+            )?;
+        }
+        owner_memo.set(prefetched.owner_only.get());
+        Ok(())
+    }
+
+    fn hydrate_incoming_summaries_fallback(
+        &self,
+        backend: &dyn StoreBackend,
+        items: &mut [TaggedPageItem],
+        spec: &IncomingSummarySpec,
+        cache: &mut HashMap<String, bool>,
+        owner_memo: &OwnerMemo,
+    ) -> Result<(), RpcError> {
+        let max_owners = spec.max_owners.min(16);
+        let mut prefetched =
+            NodePrefetch { owner_only: Cell::new(owner_memo.get()), ..Default::default() };
+        for item in items {
+            let tree = backend
+                .query_incoming_tree(&IncomingTreeQuery {
+                    root_id: item.node.id.clone(),
+                    edge_kinds: spec.edge_kinds.clone(),
+                    exclusion: spec.exclusion.clone(),
+                    max_nodes: spec.max_descendants,
+                    limit: Some(SCOPED_SUMMARY_TREE_LIMIT),
+                    ..Default::default()
+                })
+                .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+            if tree.items.is_empty() {
+                item.incoming_summary = None;
+                continue;
+            }
+            self.check_target(backend, &StoreRead::Node { id: item.node.id.clone() })?;
+            if !backend_node_visible(
+                self,
+                backend,
+                &item.node.id,
+                cache,
+                &mut prefetched,
+                true,
+            )? {
+                return Err(self.forbidden_root_err(&item.node.id));
+            }
+            item.incoming_summary = self.summarize_visible_descendants(
+                backend,
+                tree.items.iter().map(|it| (it.edge.created_at, &it.node)),
+                max_owners,
+                cache,
+                &prefetched.owner_only,
+            )?;
+        }
+        owner_memo.set(prefetched.owner_only.get());
+        Ok(())
+    }
+
+    fn summarize_visible_descendants<'a>(
+        &self,
+        backend: &dyn StoreBackend,
+        entries: impl Iterator<Item = (i64, &'a Node)>,
+        max_owners: usize,
+        cache: &mut HashMap<String, bool>,
+        owner_memo: &OwnerMemo,
+    ) -> Result<Option<IncomingSummary>, RpcError> {
+        let mut count = 0usize;
+        let mut owners = Vec::new();
+        let mut last: Option<(i64, String)> = None;
+        for (created_at, node) in entries {
+            let vis = self.is_node_visible_cached(node, Some((backend, owner_memo)))?;
+            seed_active_node_cache(cache, node, vis);
+            if !vis {
+                continue;
+            }
+            count += 1;
+            if owners.len() < max_owners && !owners.contains(&node.owner) {
+                owners.push(node.owner.clone());
+            }
+            last = Some((created_at, node.id.clone()));
+        }
+        Ok((count > 0).then(|| IncomingSummary {
+            count,
+            last_created_at: last.as_ref().map(|(ts, _)| *ts),
+            last_id: last.map(|(_, id)| id),
+            owners,
+        }))
+    }
+
+    fn forbidden_root_err(&self, root_id: &str) -> RpcError {
+        if self.has_authorizer() {
+            return forbidden_err(crate::policy::OPAQUE_PERMISSION_DENIED);
+        }
+        let who = self.caller_label();
+        forbidden_err(format!("permission denied: '{who}' cannot read restricted root node '{root_id}'"))
     }
 
     pub fn execute_incoming_tree(
@@ -3063,14 +3197,7 @@ impl SessionReadPolicy {
         if !matches!(self, Self::AllowAll)
             && !backend_node_visible(self, backend, &req.root_id, cache, &mut prefetched, true)?
         {
-            if self.has_authorizer() {
-                return Err(forbidden_err(crate::policy::OPAQUE_PERMISSION_DENIED));
-            }
-            let who = self.caller_label();
-            return Err(forbidden_err(format!(
-                "permission denied: '{who}' cannot read restricted root node '{}'",
-                req.root_id
-            )));
+            return Err(self.forbidden_root_err(&req.root_id));
         }
         let mut tree = backend
             .query_incoming_tree(req)
@@ -3161,4 +3288,216 @@ impl SessionReadPolicy {
             .table_revs(&clean)
             .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))
     }
+}
+
+const SCOPED_SUMMARY_TREE_LIMIT: usize = 500;
+const MAX_BATCHED_SUMMARY_NODES: usize = 20_000;
+
+struct SummaryBatchSpec<'a> {
+    spec: &'a IncomingSummarySpec,
+    kinds: &'a [String],
+    exclusion: &'a TagExclusion,
+}
+
+struct BatchedIncomingSubtrees {
+    per_root: Vec<Vec<Edge>>,
+    nodes: HashMap<String, Option<Node>>,
+}
+
+struct RootBfsState {
+    visited: BTreeSet<String>,
+    frontier: Vec<String>,
+    desc: Vec<Edge>,
+}
+
+fn read_snapshot_chunk(
+    backend: &dyn StoreBackend,
+    reads: Vec<StoreRead>,
+) -> Option<Vec<StoreReadResult>> {
+    let expected = reads.len();
+    if expected == 0 {
+        return Some(Vec::new());
+    }
+    if expected == 1 {
+        let single = reads.into_iter().next()?;
+        return backend.read(single).ok().map(|r| vec![r]);
+    }
+    match backend.read(StoreRead::Snapshot { reads }) {
+        Ok(StoreReadResult::Snapshot(snap)) if snap.results.len() == expected => Some(snap.results),
+        _ => None,
+    }
+}
+
+/// Level-batched multi-root incoming-edge BFS matching `default_query_incoming_tree` ordering
+/// (`(created_at, src, kind)` per parent, `max_nodes` cap, `exclusion` pruning) via bounded
+/// `StoreRead::Snapshot` chunks. Returns `None` on any backend/snapshot error or when the total
+/// unique candidate node count exceeds `MAX_BATCHED_SUMMARY_NODES` so the caller falls back to
+/// per-root `query_incoming_tree`.
+fn collect_incoming_subtrees_batched(
+    backend: &dyn StoreBackend,
+    items: &[TaggedPageItem],
+    batch: &SummaryBatchSpec<'_>,
+    max_nodes: usize,
+) -> Option<BatchedIncomingSubtrees> {
+    let single_kind = (batch.kinds.len() == 1).then(|| batch.kinds[0].clone());
+    let mut states: Vec<RootBfsState> = items
+        .iter()
+        .map(|it| {
+            let mut visited = BTreeSet::new();
+            visited.insert(it.node.id.clone());
+            RootBfsState { visited, frontier: vec![it.node.id.clone()], desc: Vec::new() }
+        })
+        .collect();
+    let mut edges_by_dst: HashMap<String, Vec<Edge>> = HashMap::new();
+    let mut nodes: HashMap<String, Option<Node>> = HashMap::new();
+    for it in items {
+        if !it.node.deleted && is_seedable_node_id(&it.node.id) {
+            nodes.insert(it.node.id.clone(), Some(it.node.clone()));
+        }
+    }
+
+    let mut need_nodes = Vec::new();
+    let mut seen_nodes = HashSet::new();
+    loop {
+        let mut need_dsts = Vec::new();
+        let mut seen_dsts = HashSet::new();
+        for st in &states {
+            if st.frontier.is_empty() || st.desc.len() >= max_nodes {
+                continue;
+            }
+            for id in &st.frontier {
+                if !edges_by_dst.contains_key(id) && seen_dsts.insert(id.clone()) {
+                    need_dsts.push(id.clone());
+                }
+            }
+        }
+        for chunk in need_dsts.chunks(MAX_SNAPSHOT_READS) {
+            let reads = chunk
+                .iter()
+                .map(|id| StoreRead::Edges {
+                    src: None,
+                    dst: Some(format!("node:{id}")),
+                    kind: single_kind.clone(),
+                })
+                .collect();
+            let results = read_snapshot_chunk(backend, reads)?;
+            for (id, res) in chunk.iter().zip(results) {
+                let StoreReadResult::Edges(raw) = res else {
+                    return None;
+                };
+                let mut filtered: Vec<Edge> = raw
+                    .into_iter()
+                    .filter(|e| {
+                        let Some(dst_id) = e.dst.strip_prefix("node:") else {
+                            return false;
+                        };
+                        !dst_id.is_empty()
+                            && dst_id != e.src
+                            && batch.kinds.iter().any(|k| k == e.kind.trim())
+                    })
+                    .collect();
+                filtered.sort_by(|a, b| {
+                    a.created_at
+                        .cmp(&b.created_at)
+                        .then_with(|| a.src.cmp(&b.src))
+                        .then_with(|| a.kind.cmp(&b.kind))
+                });
+                edges_by_dst.insert(id.clone(), filtered);
+            }
+        }
+
+        let mut per_root_cands: Vec<Vec<Edge>> = Vec::with_capacity(states.len());
+        let mut any_cand = false;
+        for st in &mut states {
+            if st.frontier.is_empty() || st.desc.len() >= max_nodes {
+                st.frontier.clear();
+                per_root_cands.push(Vec::new());
+                continue;
+            }
+            let mut cands = Vec::new();
+            for parent in &st.frontier {
+                if let Some(edges) = edges_by_dst.get(parent) {
+                    for e in edges {
+                        if st.visited.insert(e.src.clone()) {
+                            cands.push(e.clone());
+                        }
+                    }
+                }
+            }
+            any_cand |= !cands.is_empty();
+            per_root_cands.push(cands);
+        }
+        if !any_cand {
+            break;
+        }
+        // Fetch candidate nodes in bounded windows of each root's remaining `max_nodes` budget
+        // so a root with huge fan-in and small `max_descendants` avoids hydrating excess nodes,
+        // while still advancing past deleted or excluded candidates to match exact BFS parity.
+        let mut cursors = vec![0usize; states.len()];
+        let mut next_frontiers = vec![Vec::new(); states.len()];
+        let mut refill_step = 0usize;
+        loop {
+            need_nodes.clear();
+            seen_nodes.clear();
+            for (idx, (st, cands)) in states.iter().zip(&per_root_cands).enumerate() {
+                let rem = max_nodes.saturating_sub(st.desc.len());
+                if rem == 0 || cursors[idx] >= cands.len() {
+                    continue;
+                }
+                let win = if refill_step == 0 { rem } else { rem.max(MAX_SNAPSHOT_READS) };
+                let end = cursors[idx].saturating_add(win).min(cands.len());
+                for e in &cands[cursors[idx]..end] {
+                    if !nodes.contains_key(&e.src) && seen_nodes.insert(e.src.clone()) {
+                        need_nodes.push(e.src.clone());
+                    }
+                }
+            }
+            if nodes.len().saturating_add(need_nodes.len()) > MAX_BATCHED_SUMMARY_NODES {
+                return None;
+            }
+            for chunk in need_nodes.chunks(MAX_SNAPSHOT_READS) {
+                let reads = chunk.iter().map(|id| StoreRead::Node { id: id.clone() }).collect();
+                let results = read_snapshot_chunk(backend, reads)?;
+                for (id, res) in chunk.iter().zip(results) {
+                    match res {
+                        StoreReadResult::Node(n) => {
+                            nodes.insert(id.clone(), n.filter(|node| !node.deleted));
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            let mut more = false;
+            for (idx, (st, cands)) in states.iter_mut().zip(&per_root_cands).enumerate() {
+                while cursors[idx] < cands.len() && st.desc.len() < max_nodes {
+                    let e = &cands[cursors[idx]];
+                    let Some(entry) = nodes.get(&e.src) else {
+                        more = true;
+                        break;
+                    };
+                    cursors[idx] += 1;
+                    let Some(node) = entry else {
+                        continue;
+                    };
+                    if batch.exclusion.excludes_node(node) {
+                        continue;
+                    }
+                    next_frontiers[idx].push(node.id.clone());
+                    st.desc.push(e.clone());
+                }
+            }
+            if !more {
+                break;
+            }
+            refill_step = refill_step.saturating_add(1);
+        }
+        for (st, next_frontier) in states.iter_mut().zip(next_frontiers) {
+            st.frontier = next_frontier;
+        }
+    }
+
+    Some(BatchedIncomingSubtrees {
+        per_root: states.into_iter().map(|s| s.desc).collect(),
+        nodes,
+    })
 }

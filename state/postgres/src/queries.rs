@@ -204,17 +204,11 @@ async fn load_out_edges_by_src_tx(
     Ok(out)
 }
 
-/// Traverses the non-excluded incoming-edge subtree rooted at `root_id` in exact
-/// `default_query_incoming_tree` BFS order using bounded `LATERAL` index scans over
-/// `idx_edges_incoming_chrono`, returning `(edge, owner)` without fetching node `body` JSONB.
-async fn collect_incoming_bfs_tx(
-    tx: &mut dyn PgTx,
+/// Builds the bounded `LATERAL` incoming-edge frontier SQL over `idx_edges_incoming_chrono`,
+/// returning `(sql, params, inner_limit_idx, outer_limit_idx)` without fetching node `body` JSONB.
+fn build_incoming_frontier_query(
     spec: &IncomingBfsSpec<'_>,
-    root_id: &str,
-) -> Result<Vec<(Edge, String)>, ReadTxFailure> {
-    if spec.kinds.is_empty() {
-        return Ok(Vec::new());
-    }
+) -> (String, Vec<PgValue>, usize, usize) {
     let mut sql = format!(
         "SELECT f.ord, e.src, e.dst, e.kind, e.created_at, e.owner \
          FROM unnest($2::TEXT[]) WITH ORDINALITY AS f(dst, ord) \
@@ -254,6 +248,21 @@ async fn collect_incoming_bfs_tx(
         inner_idx + 1,
         outer_idx + 1,
     ));
+    (sql, params, inner_idx, outer_idx)
+}
+
+/// Traverses the non-excluded incoming-edge subtree rooted at `root_id` in exact
+/// `default_query_incoming_tree` BFS order using bounded `LATERAL` index scans over
+/// `idx_edges_incoming_chrono`, returning `(edge, owner)` without fetching node `body` JSONB.
+async fn collect_incoming_bfs_tx(
+    tx: &mut dyn PgTx,
+    spec: &IncomingBfsSpec<'_>,
+    root_id: &str,
+) -> Result<Vec<(Edge, String)>, ReadTxFailure> {
+    if spec.kinds.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (sql, mut params, inner_idx, outer_idx) = build_incoming_frontier_query(spec);
 
     let mut visited = BTreeSet::new();
     visited.insert(root_id.to_string());
@@ -316,6 +325,69 @@ async fn collect_incoming_bfs_tx(
     Ok(out)
 }
 
+async fn fetch_depth1_incoming_batched(
+    tx: &mut dyn PgTx,
+    bfs: &IncomingBfsSpec<'_>,
+    active_roots: &[String],
+    max_rows: usize,
+) -> Result<BTreeMap<String, Vec<(Edge, String)>>, ReadTxFailure> {
+    let (sql, mut params, inner_idx, outer_idx) = build_incoming_frontier_query(bfs);
+    let outer_lim = max_rows.max(bfs.max_nodes);
+    params[inner_idx] = PgValue::int64(i64::try_from(bfs.max_nodes).unwrap_or(i64::MAX));
+    params[outer_idx] = PgValue::int64(i64::try_from(outer_lim).unwrap_or(i64::MAX));
+    let mut depth1: BTreeMap<String, Vec<(Edge, String)>> = BTreeMap::new();
+    let mut cursor = 0usize;
+    while cursor < active_roots.len() {
+        let chunk_end = (cursor + INCOMING_FRONTIER_CHUNK).min(active_roots.len());
+        params[1] = PgValue::text_array(
+            active_roots[cursor..chunk_end]
+                .iter()
+                .map(|id| format!("node:{id}"))
+                .collect(),
+        );
+        let rows = tx.query(&sql, &params).await?;
+        let row_count = rows.len();
+        let last_ord = match rows.last() {
+            Some(r) => usize::try_from(r.get_u64(0)?).unwrap_or(0),
+            None => 0,
+        };
+        // If `outer_lim` cut off mid-chunk at `last_ord >= 2`, discard `last_ord`'s partial rows
+        // and resume from it. When `last_ord == 1`, `outer_lim >= bfs.max_nodes` guarantees
+        // root `cursor` already received all `bfs.max_nodes` depth-1 rows; advance by 1.
+        let truncated_ord = (row_count == outer_lim && last_ord >= 2).then_some(last_ord);
+        for r in &rows {
+            let ord = usize::try_from(r.get_u64(0)?).unwrap_or(0);
+            if truncated_ord == Some(ord) || ord == 0 {
+                continue;
+            }
+            let Some(root_id) = active_roots.get(cursor + ord - 1) else {
+                continue;
+            };
+            let edge = Edge {
+                src: r.get_text(1)?,
+                dst: r.get_text(2)?,
+                kind: r.get_text(3)?,
+                created_at: r.get_i64(4)?,
+            };
+            let owner = r.get_text(5)?;
+            depth1
+                .entry(root_id.clone())
+                .or_default()
+                .push((edge, owner));
+        }
+        if row_count == outer_lim {
+            cursor = if last_ord >= 2 {
+                (cursor + last_ord - 1).min(chunk_end)
+            } else {
+                (cursor + 1).min(chunk_end)
+            };
+        } else {
+            cursor = chunk_end;
+        }
+    }
+    Ok(depth1)
+}
+
 async fn load_incoming_summaries_tx(
     tx: &mut dyn PgTx,
     edges_tbl: &str,
@@ -343,6 +415,19 @@ async fn load_incoming_summaries_tx(
             ],
         )
         .await?;
+    let mut active_roots = Vec::with_capacity(probe_rows.len());
+    let mut seen_roots = BTreeSet::new();
+    for r in &probe_rows {
+        let dst = r.get_text(0)?;
+        if let Some(root_id) = dst.strip_prefix("node:") {
+            if seen_roots.insert(root_id.to_string()) {
+                active_roots.push(root_id.to_string());
+            }
+        }
+    }
+    if active_roots.is_empty() {
+        return Ok(BTreeMap::new());
+    }
     let bfs = IncomingBfsSpec {
         edges_tbl,
         nodes_tbl,
@@ -351,13 +436,56 @@ async fn load_incoming_summaries_tx(
         exclusion: &summary.exclusion,
         max_nodes: summary.max_descendants,
     };
+
+    // Batch depth-1 children across all active roots (up to `max_descendants` per root), then
+    // probe only unsaturated depth-1 children for depth-2 edges so flat threads avoid the
+    // 2*N per-root BFS loop. Only roots with a nested child fall back to `collect_incoming_bfs_tx`.
+    let depth1 =
+        fetch_depth1_incoming_batched(tx, &bfs, &active_roots, INCOMING_FRONTIER_MAX_ROWS).await?;
+
+    let mut child_ids = BTreeSet::new();
+    for children in depth1.values() {
+        if children.len() < summary.max_descendants {
+            for (e, _) in children {
+                child_ids.insert(e.src.clone());
+            }
+        }
+    }
+    let mut nested_children = BTreeSet::new();
+    if !child_ids.is_empty() {
+        let child_vec: Vec<String> = child_ids.into_iter().collect();
+        for chunk in child_vec.chunks(INCOMING_FRONTIER_CHUNK) {
+            let child_dsts: Vec<String> = chunk.iter().map(|id| format!("node:{id}")).collect();
+            let hit_rows = tx
+                .query(
+                    &probe_sql,
+                    &[
+                        PgValue::text(scope),
+                        PgValue::text_array(child_dsts),
+                        PgValue::text_array(summary.kinds.clone()),
+                    ],
+                )
+                .await?;
+            for r in &hit_rows {
+                let dst = r.get_text(0)?;
+                if let Some(cid) = dst.strip_prefix("node:") {
+                    nested_children.insert(cid.to_string());
+                }
+            }
+        }
+    }
+
     let mut out = BTreeMap::new();
-    for r in &probe_rows {
-        let dst = r.get_text(0)?;
-        let Some(root_id) = dst.strip_prefix("node:") else {
-            continue;
+    for (root_id, children) in depth1 {
+        let needs_bfs = children.len() < summary.max_descendants
+            && children
+                .iter()
+                .any(|(e, _)| nested_children.contains(&e.src));
+        let mut desc = if needs_bfs {
+            collect_incoming_bfs_tx(tx, &bfs, &root_id).await?
+        } else {
+            children
         };
-        let mut desc = collect_incoming_bfs_tx(tx, &bfs, root_id).await?;
         if desc.is_empty() {
             continue;
         }
@@ -377,7 +505,7 @@ async fn load_incoming_summaries_tx(
         }
         let last = desc.last().map(|(e, _)| (e.created_at, e.src.clone()));
         out.insert(
-            root_id.to_string(),
+            root_id,
             IncomingSummary {
                 count: desc.len(),
                 last_created_at: last.as_ref().map(|(ts, _)| *ts),
@@ -2057,4 +2185,103 @@ pub(crate) async fn prune_op_dedupe_tx(
 
 pub(super) fn parse_bounded_json(raw: &str) -> Value {
     serde_json::from_str(raw).unwrap_or_else(|_| json!({ "truncated": true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+
+    struct StubFrontierTx {
+        children: BTreeMap<String, Vec<String>>,
+        calls: usize,
+    }
+
+    #[async_trait]
+    impl PgTx for StubFrontierTx {
+        async fn query(&mut self, _sql: &str, params: &[PgValue]) -> Result<Vec<PgRow>, PgError> {
+            self.calls += 1;
+            let PgValue::TextArray(dsts) = &params[1] else {
+                return Err(PgError::Query("expected dsts array".into()));
+            };
+            let PgValue::Int64(Some(inner)) = params[params.len() - 2] else {
+                return Err(PgError::Query("expected inner limit".into()));
+            };
+            let PgValue::Int64(Some(outer)) = params[params.len() - 1] else {
+                return Err(PgError::Query("expected outer limit".into()));
+            };
+            let inner_lim = usize::try_from(inner).unwrap_or(0);
+            let outer_lim = usize::try_from(outer).unwrap_or(0);
+            let mut out = Vec::new();
+            for (idx, dst) in dsts.iter().enumerate() {
+                let ord = i64::try_from(idx + 1).unwrap_or(1);
+                if let Some(list) = self.children.get(dst) {
+                    for (j, src) in list.iter().take(inner_lim).enumerate() {
+                        if out.len() >= outer_lim {
+                            return Ok(out);
+                        }
+                        out.push(PgRow::new(vec![
+                            PgValue::int64(ord),
+                            PgValue::text(src),
+                            PgValue::text(dst),
+                            PgValue::text("replies_to"),
+                            PgValue::int64(i64::try_from(j + 1).unwrap_or(1)),
+                            PgValue::text("human:alice"),
+                        ]));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        async fn execute(&mut self, _sql: &str, _params: &[PgValue]) -> Result<u64, PgError> {
+            Ok(0)
+        }
+        async fn batch_execute(&mut self, _sql: &str) -> Result<(), PgError> {
+            Ok(())
+        }
+        async fn commit(self: Box<Self>) -> Result<(), PgError> {
+            Ok(())
+        }
+        async fn rollback(self: Box<Self>) -> Result<(), PgError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_depth1_incoming_batched_resumes_cleanly_at_outer_limit() {
+        let mut children = BTreeMap::new();
+        children.insert("node:r1".into(), vec!["a1".into(), "a2".into()]);
+        children.insert(
+            "node:r2".into(),
+            vec!["b1".into(), "b2".into(), "b3".into()],
+        );
+        children.insert("node:r3".into(), vec!["c1".into()]);
+        let kinds = vec!["replies_to".to_string()];
+        let excl = TagExclusion::default();
+        let spec = IncomingBfsSpec {
+            edges_tbl: "\"edges\"",
+            nodes_tbl: "\"nodes\"",
+            scope: "s",
+            kinds: &kinds,
+            exclusion: &excl,
+            max_nodes: 3,
+        };
+        let roots = vec!["r1".to_string(), "r2".to_string(), "r3".to_string()];
+
+        // max_rows == 3 (== max_nodes): call 1 yields r1(2) + partial r2(1) -> last_ord=2,
+        // resumes at r2; call 2 yields full r2(3) -> last_ord=1, advances to r3; call 3 yields r3(1).
+        let mut tx = StubFrontierTx { children, calls: 0 };
+        let got = fetch_depth1_incoming_batched(&mut tx, &spec, &roots, 3)
+            .await
+            .expect("batched depth-1");
+        assert_eq!(tx.calls, 3);
+        let ids = |k: &str| -> Vec<String> {
+            got.get(k)
+                .map(|v| v.iter().map(|(e, _)| e.src.clone()).collect())
+                .unwrap_or_default()
+        };
+        assert_eq!(ids("r1"), vec!["a1", "a2"]);
+        assert_eq!(ids("r2"), vec!["b1", "b2", "b3"]);
+        assert_eq!(ids("r3"), vec!["c1"]);
+    }
 }

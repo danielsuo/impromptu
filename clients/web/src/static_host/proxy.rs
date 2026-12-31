@@ -13,6 +13,11 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_stream::{wrappers::ReceiverStream, StreamExt as _};
 
+/// Upper bound for coalescing fixed-length, non-SSE upstream responses into a single
+/// `Content-Length` body instead of chunked streaming (avoids splitting headers and small
+/// bodies across separate TCP writes on HTTP/1.1 keep-alive connections).
+const MAX_COALESCED_PROXY_RESP_BYTES: usize = 1024 * 1024;
+
 const HOP_BY_HOP: &[&str] = &[
     "connection",
     "keep-alive",
@@ -75,11 +80,16 @@ pub(super) async fn handle_proxy(
     })?;
     let status = upstream.status();
     let is_blob = is_blob_proxy_path(raw_rest);
-    let resp_hdrs = filter_resp_headers(upstream.headers(), store_id, &state.base_path, &method, is_blob);
+    let mut resp_hdrs = filter_resp_headers(upstream.headers(), store_id, &state.base_path, &method, is_blob);
+    let coalesce_cap = MAX_COALESCED_PROXY_RESP_BYTES.min(state.max_proxy_body_bytes);
     let body = if method == Method::HEAD
         || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
     {
         Body::empty()
+    } else if let Some(expected) = coalescable_response_len(&upstream, &resp_hdrs, coalesce_cap) {
+        let bytes = read_exact_upstream_body(&mut upstream, expected).await?;
+        resp_hdrs.insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+        Body::from(bytes)
     } else {
         // Stream via `Response::chunk()` without requiring reqwest's optional `stream` feature.
         let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
@@ -102,6 +112,64 @@ pub(super) async fn handle_proxy(
         Body::from_stream(ReceiverStream::new(rx))
     };
     Ok((status, resp_hdrs, body).into_response())
+}
+
+fn coalescable_response_len(
+    upstream: &reqwest::Response,
+    resp_hdrs: &HeaderMap,
+    cap: usize,
+) -> Option<usize> {
+    let is_sse = resp_hdrs.get_all(header::CONTENT_TYPE).iter().any(|v| {
+        v.to_str()
+            .ok()
+            .and_then(|s| s.split(';').next())
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/event-stream"))
+    });
+    if is_sse {
+        return None;
+    }
+    let len = usize::try_from(upstream.content_length()?).ok()?;
+    (len <= cap).then_some(len)
+}
+
+async fn read_exact_upstream_body(
+    upstream: &mut reqwest::Response,
+    expected: usize,
+) -> Result<Bytes, StatusCode> {
+    let mut single: Option<Bytes> = None;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut total = 0usize;
+    while let Some(chunk) = upstream.chunk().await.map_err(|e| {
+        if e.is_timeout() {
+            StatusCode::GATEWAY_TIMEOUT
+        } else {
+            StatusCode::BAD_GATEWAY
+        }
+    })? {
+        if chunk.is_empty() {
+            continue;
+        }
+        total = total.saturating_add(chunk.len());
+        if total > expected {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+        if buf.is_empty() {
+            match single.take() {
+                None => single = Some(chunk),
+                Some(first) => {
+                    buf.reserve_exact(expected);
+                    buf.extend_from_slice(&first);
+                    buf.extend_from_slice(&chunk);
+                }
+            }
+        } else {
+            buf.extend_from_slice(&chunk);
+        }
+    }
+    if total != expected {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    Ok(single.unwrap_or_else(|| Bytes::from(buf)))
 }
 
 async fn read_bounded_body(

@@ -2592,6 +2592,172 @@ fn native_tagged_page_and_incoming_tree_parity_and_query_budget() {
         "flat query_incoming_tree (25 leaves) must use <= 4 SQL queries (got {q_tree})"
     );
 
+    // Batched incoming_summary across 75 active flat roots (300 depth-1 replies) plus 1 nested root:
+    // must avoid the 1 + 2*N per-root BFS query loop while matching MemoryBackend identically.
+    let assert_batched_feed_summaries = |label: &str, target: &dyn StoreBackend| {
+        let mut feed_ops = Vec::new();
+        for i in 0..75 {
+            let rid = format!("fr-{i:02}");
+            feed_ops.push(CommitOp::PutNode {
+                id: Some(rid.clone()),
+                tags: vec!["feed_root".into()],
+                owner: "human:alice".into(),
+                body: json!({"i": i}),
+            });
+            for j in 0..4 {
+                let cid = format!("fc-{i:02}-{j}");
+                let owner = if j % 2 == 0 {
+                    "human:alice"
+                } else {
+                    "human:bob"
+                };
+                feed_ops.push(CommitOp::PutNode {
+                    id: Some(cid.clone()),
+                    tags: vec!["feed_reply".into()],
+                    owner: owner.into(),
+                    body: json!({}),
+                });
+                feed_ops.push(CommitOp::PutEdge {
+                    actor: owner.into(),
+                    src: cid,
+                    dst: Handle::Node(rid.clone()),
+                    kind: Some("replies_to".into()),
+                });
+            }
+        }
+        // Attach a depth-2 reply under fr-00 only, plus an excluded depth-1 reply under fr-01
+        // whose child must not leak into fr-01's summary.
+        feed_ops.push(CommitOp::PutNode {
+            id: Some("fg-00".into()),
+            tags: vec!["feed_reply".into()],
+            owner: "human:carol".into(),
+            body: json!({}),
+        });
+        feed_ops.push(CommitOp::PutEdge {
+            actor: "human:carol".into(),
+            src: "fg-00".into(),
+            dst: Handle::Node("fc-00-0".into()),
+            kind: Some("replies_to".into()),
+        });
+        feed_ops.push(CommitOp::PutNode {
+            id: Some("fx-01".into()),
+            tags: vec!["feed_reply".into(), "superseded".into()],
+            owner: "human:carol".into(),
+            body: json!({}),
+        });
+        feed_ops.push(CommitOp::PutEdge {
+            actor: "human:carol".into(),
+            src: "fx-01".into(),
+            dst: Handle::Node("fr-01".into()),
+            kind: Some("replies_to".into()),
+        });
+        feed_ops.push(CommitOp::PutNode {
+            id: Some("fx-01-child".into()),
+            tags: vec!["feed_reply".into()],
+            owner: "human:carol".into(),
+            body: json!({}),
+        });
+        feed_ops.push(CommitOp::PutEdge {
+            actor: "human:carol".into(),
+            src: "fx-01-child".into(),
+            dst: Handle::Node("fx-01".into()),
+            kind: Some("replies_to".into()),
+        });
+        target.commit(&[], &feed_ops).unwrap();
+
+        let ref_mem = MemoryBackend::new();
+        ref_mem.commit(&[], &feed_ops).unwrap();
+        let req = TaggedPageQuery {
+            tag: "feed_root".into(),
+            limit: Some(75),
+            include_out_edges: true,
+            incoming_summary: Some(IncomingSummarySpec {
+                edge_kinds: vec!["replies_to".into()],
+                exclusion: impromptu_store::TagExclusion {
+                    exclude_tags: vec!["superseded".into()],
+                    ..Default::default()
+                },
+                max_owners: 3,
+                max_descendants: Some(200),
+            }),
+            ..Default::default()
+        };
+        let got = target.query_tagged_page(&req).unwrap();
+        let want = ref_mem.query_tagged_page(&req).unwrap();
+        assert_eq!(got.items.len(), 75, "{label}");
+        for (g, w) in got.items.iter().zip(&want.items) {
+            assert_eq!(g.node.id, w.node.id, "{label}");
+            let gs = g.incoming_summary.as_ref().expect("got summary");
+            let ws = w.incoming_summary.as_ref().expect("want summary");
+            assert_eq!(gs.count, ws.count, "{label}: {}", g.node.id);
+            assert_eq!(gs.last_id, ws.last_id, "{label}: {}", g.node.id);
+            assert_eq!(gs.owners, ws.owners, "{label}: {}", g.node.id);
+        }
+        // max_descendants == 4 saturates every root at depth 1 (skips depth-2 probe & nested BFS).
+        let cap_req = TaggedPageQuery {
+            incoming_summary: Some(IncomingSummarySpec {
+                edge_kinds: vec!["replies_to".into()],
+                exclusion: impromptu_store::TagExclusion {
+                    exclude_tags: vec!["superseded".into()],
+                    ..Default::default()
+                },
+                max_owners: 3,
+                max_descendants: Some(4),
+            }),
+            ..req
+        };
+        let got_cap = target.query_tagged_page(&cap_req).unwrap();
+        assert!(
+            got_cap
+                .items
+                .iter()
+                .all(|it| it.incoming_summary.as_ref().map(|s| s.count) == Some(4)),
+            "{label}: expected all 75 roots capped at 4"
+        );
+    };
+    let feed_budget = pg.with_scope("q_feed_budget").unwrap();
+    assert_batched_feed_summaries("hermetic_feed", &feed_budget);
+    let q3 = driver.query_count.load(Ordering::SeqCst);
+    let feed_req = TaggedPageQuery {
+        tag: "feed_root".into(),
+        limit: Some(75),
+        include_out_edges: true,
+        incoming_summary: Some(IncomingSummarySpec {
+            edge_kinds: vec!["replies_to".into()],
+            exclusion: impromptu_store::TagExclusion {
+                exclude_tags: vec!["superseded".into()],
+                ..Default::default()
+            },
+            max_owners: 3,
+            max_descendants: Some(200),
+        }),
+        ..Default::default()
+    };
+    let _ = feed_budget.query_tagged_page(&feed_req).unwrap();
+    let q_feed = driver.query_count.load(Ordering::SeqCst) - q3;
+    // page (1) + out_edges (1) + root probe (1) + depth-1 LATERAL (1) + depth-2 probe (2 chunks
+    // for 300 children) + 1 nested root BFS (3) = 9 (vs 1 + 1 + 1 + 74*2 + 3 = 154).
+    assert!(
+        q_feed <= 10,
+        "75-root query_tagged_page (74 flat + 1 nested) must use <= 10 SQL queries (got {q_feed})"
+    );
+    let q4 = driver.query_count.load(Ordering::SeqCst);
+    let _ = feed_budget
+        .query_tagged_page(&TaggedPageQuery {
+            incoming_summary: Some(IncomingSummarySpec {
+                max_descendants: Some(4),
+                ..feed_req.incoming_summary.clone().unwrap()
+            }),
+            ..feed_req
+        })
+        .unwrap();
+    let q_cap = driver.query_count.load(Ordering::SeqCst) - q4;
+    // Saturated at depth 1: page (1) + out_edges (1) + root probe (1) + depth-1 LATERAL (1) = 4.
+    assert!(
+        q_cap <= 4,
+        "depth-1-saturated 75-root query_tagged_page must use <= 4 SQL queries (got {q_cap})"
+    );
+
     if let Some((_, live_seed)) = open_live_store_if_configured("q_parity") {
         for (mode, cap) in [("live_cached", 16), ("live_pooler", 0)] {
             let lclock = Arc::new(AtomicI64::new(100));
@@ -2609,6 +2775,8 @@ fn native_tagged_page_and_incoming_tree_parity_and_query_budget() {
                 .with_clock(Arc::new(move || lc.load(Ordering::SeqCst)));
             seed_tagged_page_and_tree_fixture(&lpg, &lclock);
             assert_tagged_page_and_tree_parity(mode, &mem, &lpg);
+            let lfeed = lpg.with_scope(&format!("qp_feed_{mode}")).unwrap();
+            assert_batched_feed_summaries(mode, &lfeed);
         }
     }
 }

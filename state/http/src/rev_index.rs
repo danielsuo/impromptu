@@ -1872,6 +1872,7 @@ pub(crate) fn collect_incoming_descendant_ids(
         return Ok((visited.into_iter().collect(), true));
     }
 
+    let single_kind = (kinds.len() == 1).then(|| kinds[0].clone());
     while !frontier.is_empty() {
         let mut next_frontier = Vec::new();
         for chunk in frontier.chunks(MAX_SNAPSHOT_READS) {
@@ -1880,7 +1881,7 @@ pub(crate) fn collect_incoming_descendant_ids(
                 .map(|id| StoreRead::Edges {
                     src: None,
                     dst: Some(format!("node:{id}")),
-                    kind: None,
+                    kind: single_kind.clone(),
                 })
                 .collect();
             let results = if reads.len() == 1 {
@@ -2417,5 +2418,115 @@ mod tests {
         );
         assert_eq!(narrow.node_rev("n:1"), 2);
         assert_eq!(narrow.tag_rev("t:1"), 3);
+    }
+
+    #[test]
+    fn collect_incoming_descendant_ids_pushes_single_edge_kind_filter() {
+        use impromptu_core::state::{
+            CommitError, CommitResult, Precondition, StoreSubscription, TableSchema,
+        };
+        use std::sync::Mutex;
+
+        struct KindSpy {
+            inner: MemoryBackend,
+            kinds: Mutex<Vec<Option<String>>>,
+        }
+        impl StoreBackend for KindSpy {
+            fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+                self.inner.ensure_table(schema)
+            }
+            fn commit(
+                &self,
+                pre: &[Precondition],
+                ops: &[CommitOp],
+            ) -> Result<CommitResult, CommitError> {
+                self.inner.commit(pre, ops)
+            }
+            fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+                let mut seen = self.kinds.lock().unwrap();
+                match &req {
+                    StoreRead::Edges { kind, .. } => seen.push(kind.clone()),
+                    StoreRead::Snapshot { reads } => {
+                        for r in reads {
+                            if let StoreRead::Edges { kind, .. } = r {
+                                seen.push(kind.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                drop(seen);
+                self.inner.read(req)
+            }
+            fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+                self.inner.subscribe(handles)
+            }
+            fn subscribe_all(&self) -> StoreSubscription {
+                self.inner.subscribe_all()
+            }
+        }
+
+        let spy = KindSpy {
+            inner: MemoryBackend::new(),
+            kinds: Mutex::new(Vec::new()),
+        };
+        spy.commit(
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("r".into()),
+                    tags: vec![],
+                    owner: "human:owner".into(),
+                    body: json!({}),
+                },
+                CommitOp::PutNode {
+                    id: Some("c1".into()),
+                    tags: vec![],
+                    owner: "human:owner".into(),
+                    body: json!({}),
+                },
+                CommitOp::PutNode {
+                    id: Some("c2".into()),
+                    tags: vec![],
+                    owner: "human:owner".into(),
+                    body: json!({}),
+                },
+                CommitOp::PutEdge {
+                    actor: "human:owner".into(),
+                    src: "c1".into(),
+                    dst: Handle::Node("r".into()),
+                    kind: Some("replies_to".into()),
+                },
+                CommitOp::PutEdge {
+                    actor: "human:owner".into(),
+                    src: "c2".into(),
+                    dst: Handle::Node("r".into()),
+                    kind: Some("forked_from".into()),
+                },
+            ],
+        )
+        .unwrap();
+
+        let (single, ok) =
+            collect_incoming_descendant_ids(&spy, &["r".into()], &["replies_to".into()], 64)
+                .unwrap();
+        assert!(ok);
+        assert_eq!(single, vec!["c1", "r"]);
+        assert_eq!(
+            *spy.kinds.lock().unwrap(),
+            vec![Some("replies_to".into()), Some("replies_to".into())]
+        );
+
+        spy.kinds.lock().unwrap().clear();
+        let (multi, ok) = collect_incoming_descendant_ids(
+            &spy,
+            &["r".into()],
+            &["replies_to".into(), "forked_from".into()],
+            64,
+        )
+        .unwrap();
+        assert!(ok);
+        assert_eq!(multi, vec!["c1", "c2", "r"]);
+        assert!(spy.kinds.lock().unwrap().iter().all(Option::is_none));
     }
 }

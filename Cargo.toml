@@ -14,7 +14,7 @@ members = [
 exclude = ["packages/imp"]
 
 [workspace.package]
-version = "0.0.2647"
+version = "0.0.2648"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/danielsuo/impromptu"

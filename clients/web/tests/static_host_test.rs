@@ -1047,6 +1047,183 @@ async fn proxy_streams_sse_incrementally_without_buffering() {
         .expect("upstream SSE stream should close when client disconnects");
 }
 
+#[tokio::test]
+async fn proxy_coalesces_bounded_fixed_length_responses_and_streams_others() {
+    let release_sse = Arc::new(Notify::new());
+    let sse_second_sent = Arc::new(AtomicBool::new(false));
+    let rel_sse = Arc::clone(&release_sse);
+    let sent_sse = Arc::clone(&sse_second_sent);
+
+    let release_chunked = Arc::new(Notify::new());
+    let chunked_second_sent = Arc::new(AtomicBool::new(false));
+    let rel_ch = Arc::clone(&release_chunked);
+    let sent_ch = Arc::clone(&chunked_second_sent);
+
+    let large_len = 1024 * 1024 + 17;
+    let upstream = spawn_router(
+        Router::new()
+            .route(
+                "/small",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "application/json")],
+                        Bytes::from_static(br#"{"ok":true,"store_ok":true}"#),
+                    )
+                }),
+            )
+            .route(
+                "/empty",
+                get(|| async { (StatusCode::OK, Bytes::new()) }),
+            )
+            .route(
+                "/gz",
+                get(|| async {
+                    (
+                        [
+                            (header::CONTENT_TYPE, "application/json"),
+                            (header::CONTENT_ENCODING, "gzip"),
+                        ],
+                        Bytes::from_static(b"\x1f\x8b\x08\x00\x00\x00\x00\x00"),
+                    )
+                }),
+            )
+            .route("/no-content", get(|| async { StatusCode::NO_CONTENT }))
+            .route("/not-modified", get(|| async { StatusCode::NOT_MODIFIED }))
+            .route(
+                "/large",
+                get(move || async move {
+                    (
+                        [(header::CONTENT_TYPE, "application/octet-stream")],
+                        Bytes::from(vec![b'x'; large_len]),
+                    )
+                }),
+            )
+            .route(
+                "/chunked",
+                get(move || {
+                    let rel = Arc::clone(&rel_ch);
+                    let sent = Arc::clone(&sent_ch);
+                    async move {
+                        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+                        tokio::spawn(async move {
+                            let _ = tx.send(Ok(Bytes::from_static(b"part1"))).await;
+                            rel.notified().await;
+                            sent.store(true, Ordering::SeqCst);
+                            let _ = tx.send(Ok(Bytes::from_static(b"part2"))).await;
+                        });
+                        (
+                            [(header::CONTENT_TYPE, "application/json")],
+                            Body::from_stream(ReceiverStream::new(rx)),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/sse-fixed",
+                get(move || {
+                    let rel = Arc::clone(&rel_sse);
+                    let sent = Arc::clone(&sent_sse);
+                    async move {
+                        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+                        tokio::spawn(async move {
+                            let _ = tx.send(Ok(Bytes::from_static(b"data: 1\n\n"))).await;
+                            rel.notified().await;
+                            sent.store(true, Ordering::SeqCst);
+                            let _ = tx.send(Ok(Bytes::from_static(b"data: 2\n\n"))).await;
+                        });
+                        (
+                            [
+                                (header::CONTENT_TYPE, "text/event-stream"),
+                                (header::CONTENT_LENGTH, "18"),
+                            ],
+                            Body::from_stream(ReceiverStream::new(rx)),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/truncated",
+                get(|| async {
+                    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+                    tokio::spawn(async move {
+                        let _ = tx.send(Ok(Bytes::from_static(b"abc"))).await;
+                        let _ = tx.send(Err(std::io::Error::other("boom"))).await;
+                    });
+                    (
+                        [
+                            (header::CONTENT_TYPE, "application/json"),
+                            (header::CONTENT_LENGTH, "10"),
+                        ],
+                        Body::from_stream(ReceiverStream::new(rx)),
+                    )
+                }),
+            ),
+    )
+    .await;
+
+    let mut cfg = StaticUiConfig::default();
+    cfg.proxy_stores
+        .insert("main".into(), Url::parse(&format!("http://{}", upstream.addr)).unwrap());
+    let srv = spawn_router(StaticUiHost::builder(cfg).build().unwrap().router()).await;
+    let client = http_client();
+
+    // Bounded fixed-length JSON (including repeated keep-alive), empty, and gzip responses emit
+    // Content-Length instead of chunked framing so headers + body coalesce in one write.
+    for _ in 0..2 {
+        let r = client.get(format!("http://{}/stores/main/small", srv.addr)).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()), Some("27"));
+        assert!(r.headers().get(header::TRANSFER_ENCODING).is_none());
+        assert_eq!(r.bytes().await.unwrap().as_ref(), br#"{"ok":true,"store_ok":true}"#);
+    }
+    let head_r = client.head(format!("http://{}/stores/main/small", srv.addr)).send().await.unwrap();
+    assert_eq!(head_r.status(), StatusCode::OK);
+    assert_eq!(head_r.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()), Some("27"));
+    assert!(head_r.bytes().await.unwrap().is_empty());
+
+    let empty_r = client.get(format!("http://{}/stores/main/empty", srv.addr)).send().await.unwrap();
+    assert_eq!(empty_r.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()), Some("0"));
+    assert!(empty_r.headers().get(header::TRANSFER_ENCODING).is_none());
+    assert!(empty_r.bytes().await.unwrap().is_empty());
+
+    let gz_r = client.get(format!("http://{}/stores/main/gz", srv.addr)).send().await.unwrap();
+    assert_eq!(gz_r.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()), Some("gzip"));
+    assert_eq!(gz_r.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()), Some("8"));
+    assert!(gz_r.headers().get(header::TRANSFER_ENCODING).is_none());
+    assert_eq!(gz_r.bytes().await.unwrap().len(), 8);
+
+    for (path, want) in [("/no-content", StatusCode::NO_CONTENT), ("/not-modified", StatusCode::NOT_MODIFIED)] {
+        let r = client.get(format!("http://{}/stores/main{path}", srv.addr)).send().await.unwrap();
+        assert_eq!(r.status(), want);
+        assert!(r.bytes().await.unwrap().is_empty());
+    }
+
+    // Responses > 1 MiB continue to stream without buffering.
+    let large_r = client.get(format!("http://{}/stores/main/large", srv.addr)).send().await.unwrap();
+    assert_eq!(large_r.status(), StatusCode::OK);
+    assert!(large_r.headers().get(header::CONTENT_LENGTH).is_none());
+    assert_eq!(large_r.bytes().await.unwrap().len(), large_len);
+
+    // Unknown-length chunked responses and SSE (even with Content-Length) stream incrementally.
+    let mut ch_r = client.get(format!("http://{}/stores/main/chunked", srv.addr)).send().await.unwrap();
+    let c1 = tokio::time::timeout(Duration::from_secs(2), ch_r.chunk()).await.unwrap().unwrap().unwrap();
+    assert_eq!(c1.as_ref(), b"part1");
+    assert!(!chunked_second_sent.load(Ordering::SeqCst));
+    release_chunked.notify_one();
+    assert_eq!(ch_r.bytes().await.unwrap().as_ref(), b"part2");
+
+    let mut sse_r = client.get(format!("http://{}/stores/main/sse-fixed", srv.addr)).send().await.unwrap();
+    let s1 = tokio::time::timeout(Duration::from_secs(2), sse_r.chunk()).await.unwrap().unwrap().unwrap();
+    assert_eq!(s1.as_ref(), b"data: 1\n\n");
+    assert!(!sse_second_sent.load(Ordering::SeqCst));
+    release_sse.notify_one();
+    assert_eq!(sse_r.bytes().await.unwrap().as_ref(), b"data: 2\n\n");
+
+    // Truncated/errored fixed-length upstream body fails closed with 502 Bad Gateway.
+    let trunc_r = client.get(format!("http://{}/stores/main/truncated", srv.addr)).send().await.unwrap();
+    assert_eq!(trunc_r.status(), StatusCode::BAD_GATEWAY);
+}
+
 #[test]
 fn config_validation_fails_closed() {
     let ok_url = Url::parse("http://127.0.0.1:8080").unwrap();

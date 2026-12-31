@@ -9816,10 +9816,11 @@ mod read_policy_batching_tests {
     };
     use impromptu_store::rpc_server::{build_store_registry_with_auth, StoreServerAuth};
     use impromptu_store::{
-        mint_store_auth_token, Caller, CommitMeta, Edge, EventQuery, IncomingTreeQuery,
-        IncomingTreeResult, Node, NodeTagEntry, ReadAuthContext, ReadAuthorizer,
-        SessionReadPolicy, StoreReadFn, StoreSessionAuth, StoreSnapshot, TableSchema,
-        TaggedPageQuery, TaggedPageResult, WatchFilter, MAX_SNAPSHOT_READS,
+        mint_store_auth_token, Caller, CommitMeta, Edge, EventQuery, IncomingSummary,
+        IncomingSummarySpec, IncomingTreeQuery, IncomingTreeResult, Node, NodeTagEntry,
+        ReadAuthContext, ReadAuthorizer, SessionReadPolicy, StoreReadFn, StoreSessionAuth,
+        StoreSnapshot, TableSchema, TagExclusion, TaggedPageQuery, TaggedPageResult, WatchFilter,
+        MAX_SNAPSHOT_READS,
     };
     use std::collections::{BTreeSet, HashMap};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -9829,6 +9830,9 @@ mod read_policy_batching_tests {
         node_reads: Vec<String>,
         snapshot_node_batches: Vec<Vec<String>>,
         other_reads: usize,
+        incoming_tree_calls: usize,
+        tagged_page_had_summary: Vec<bool>,
+        edge_read_kinds: Vec<Option<String>>,
         fail_node_ids: BTreeSet<String>,
         fail_all_node_reads: bool,
         fail_all_snapshots: bool,
@@ -9859,6 +9863,9 @@ mod read_policy_batching_tests {
             st.node_reads.clear();
             st.snapshot_node_batches.clear();
             st.other_reads = 0;
+            st.incoming_tree_calls = 0;
+            st.tagged_page_had_summary.clear();
+            st.edge_read_kinds.clear();
         }
 
         fn reset_faults(&self) {
@@ -9950,12 +9957,20 @@ mod read_policy_batching_tests {
                             ..Default::default()
                         }))
                     } else {
+                        for r in &reads {
+                            if let StoreRead::Edges { kind, .. } = r {
+                                st.edge_read_kinds.push(kind.clone());
+                            }
+                        }
                         st.other_reads += 1;
                         drop(st);
                         self.inner.read(StoreRead::Snapshot { reads })
                     }
                 }
                 other => {
+                    if let StoreRead::Edges { ref kind, .. } = other {
+                        st.edge_read_kinds.push(kind.clone());
+                    }
                     st.other_reads += 1;
                     drop(st);
                     self.inner.read(other)
@@ -9969,11 +9984,17 @@ mod read_policy_batching_tests {
             self.inner.subscribe_all()
         }
         fn query_tagged_page(&self, req: &TaggedPageQuery) -> Result<TaggedPageResult, String> {
-            self.state.lock().unwrap().other_reads += 1;
+            let mut st = self.state.lock().unwrap();
+            st.other_reads += 1;
+            st.tagged_page_had_summary.push(req.incoming_summary.is_some());
+            drop(st);
             self.inner.query_tagged_page(req)
         }
         fn query_incoming_tree(&self, req: &IncomingTreeQuery) -> Result<IncomingTreeResult, String> {
-            self.state.lock().unwrap().other_reads += 1;
+            let mut st = self.state.lock().unwrap();
+            st.other_reads += 1;
+            st.incoming_tree_calls += 1;
+            drop(st);
             self.inner.query_incoming_tree(req)
         }
     }
@@ -11747,6 +11768,397 @@ mod read_policy_batching_tests {
         assert_eq!(other, 3, "expected 3 EventsSince pages (1, 64, 128)");
         assert_eq!(nodes, vec!["gone-000"]);
         assert_eq!(batch_sizes(&snaps), vec![64, 64]);
+    }
+
+    #[test]
+    fn read_policy_tagged_page_batches_incoming_summaries_with_exact_parity() {
+        let be = CountingReadBackend::new();
+        let store = be.store();
+        let alice = Caller::human("alice").unwrap();
+        let w1 = Caller::agent("w1").unwrap();
+        let w2 = Caller::agent("w2").unwrap();
+        let w1_pol = policy_for("agent:w1");
+        let alice_pol = policy_for("human:alice");
+
+        let reference_summary =
+            |pol: &SessionReadPolicy, root_id: &str, spec: &IncomingSummarySpec| {
+                let tree = pol
+                    .execute_incoming_tree(
+                        be.inner.as_ref(),
+                        &IncomingTreeQuery {
+                            root_id: root_id.to_string(),
+                            edge_kinds: spec.edge_kinds.clone(),
+                            exclusion: spec.exclusion.clone(),
+                            max_nodes: spec.max_descendants,
+                            limit: Some(500),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                if tree.items.is_empty() {
+                    return None;
+                }
+                let max_owners = spec.max_owners.min(16);
+                let mut owners = Vec::new();
+                for it in &tree.items {
+                    if owners.len() >= max_owners {
+                        break;
+                    }
+                    if !owners.contains(&it.node.owner) {
+                        owners.push(it.node.owner.clone());
+                    }
+                }
+                let last = tree.items.last();
+                Some(IncomingSummary {
+                    count: tree.items.len(),
+                    last_created_at: last.map(|it| it.edge.created_at),
+                    last_id: last.map(|it| it.node.id.clone()),
+                    owners,
+                })
+            };
+
+        // 1. 75 roots (72 with 3 flat replies each = 216 replies, 3 empty), plus private,
+        //    owner_only, excluded intermediate, hidden-but-non-excluded intermediate, diamond,
+        //    cycle, and self-loop/multi-kind cases.
+        put_nodes(
+            &store,
+            &alice,
+            (0..75).map(|i| (format!("m-{i:02}"), vec!["msg"], json!({}))).collect(),
+        );
+        let mut reply_nodes_alice = Vec::new();
+        let mut reply_nodes_w2 = Vec::new();
+        let mut edge_ops = Vec::new();
+        for i in 0..72 {
+            for j in 0..3 {
+                let rid = format!("r-{i:02}-{j}");
+                if i == 0 && j == 0 {
+                    reply_nodes_w2.push((rid.clone(), vec!["rep"], json!({"visibility": "private"})));
+                } else if i == 0 && j == 1 {
+                    reply_nodes_alice.push((rid.clone(), vec!["rep", "visibility:owner_only"], json!({})));
+                } else if i == 1 && j == 0 {
+                    reply_nodes_alice.push((rid.clone(), vec!["rep", "superseded"], json!({})));
+                } else if j == 2 {
+                    reply_nodes_w2.push((rid.clone(), vec!["rep"], json!({})));
+                } else {
+                    reply_nodes_alice.push((rid.clone(), vec!["rep"], json!({})));
+                }
+                edge_ops.push(CommitOp::PutEdge {
+                    src: rid,
+                    dst: Handle::Node(format!("m-{i:02}")),
+                    kind: Some("replies_to".into()),
+                    actor: alice.principal.clone(),
+                });
+            }
+            // Unrelated edge kind must be ignored and filtered at the backend for single-kind specs.
+            edge_ops.push(CommitOp::PutEdge {
+                src: format!("r-{i:02}-0"),
+                dst: Handle::Node(format!("m-{i:02}")),
+                kind: Some("relates_to".into()),
+                actor: alice.principal.clone(),
+            });
+        }
+        // Hidden-but-non-excluded parent r-00-0 still exposes its public child g-00 (matching
+        // execute_incoming_tree); excluded parent r-01-0 blocks g-01.
+        reply_nodes_alice.push(("g-00".into(), vec!["rep"], json!({})));
+        reply_nodes_alice.push(("g-01".into(), vec!["rep"], json!({})));
+        // Diamond + cycle on m-02: d-02 points to both r-02-0 and r-02-1; m-02 points to d-02.
+        reply_nodes_alice.push(("d-02".into(), vec!["rep"], json!({})));
+        // Private-only root m-72: all replies hidden from w1, visible to w2.
+        reply_nodes_w2.push(("r-72-priv".into(), vec!["rep", "visibility:self"], json!({})));
+        put_nodes(&store, &alice, reply_nodes_alice);
+        put_nodes(&store, &w2, reply_nodes_w2);
+        put_nodes(&store, &w1, vec![("r-03-w1".into(), vec!["rep"], json!({}))]);
+        edge_ops.extend([
+            CommitOp::PutEdge {
+                src: "g-00".into(),
+                dst: Handle::Node("r-00-0".into()),
+                kind: Some("replies_to".into()),
+                actor: alice.principal.clone(),
+            },
+            CommitOp::PutEdge {
+                src: "g-01".into(),
+                dst: Handle::Node("r-01-0".into()),
+                kind: Some("replies_to".into()),
+                actor: alice.principal.clone(),
+            },
+            CommitOp::PutEdge {
+                src: "d-02".into(),
+                dst: Handle::Node("r-02-0".into()),
+                kind: Some("replies_to".into()),
+                actor: alice.principal.clone(),
+            },
+            CommitOp::PutEdge {
+                src: "d-02".into(),
+                dst: Handle::Node("r-02-1".into()),
+                kind: Some("replies_to".into()),
+                actor: alice.principal.clone(),
+            },
+            CommitOp::PutEdge {
+                src: "m-02".into(),
+                dst: Handle::Node("d-02".into()),
+                kind: Some("replies_to".into()),
+                actor: alice.principal.clone(),
+            },
+            CommitOp::PutEdge {
+                src: "r-72-priv".into(),
+                dst: Handle::Node("m-72".into()),
+                kind: Some("replies_to".into()),
+                actor: w2.principal.clone(),
+            },
+            CommitOp::PutEdge {
+                src: "r-03-w1".into(),
+                dst: Handle::Node("m-03".into()),
+                kind: Some("replies_to".into()),
+                actor: w1.principal.clone(),
+            },
+            CommitOp::PutEdge {
+                src: "r-03-w1".into(),
+                dst: Handle::Node("m-03".into()),
+                kind: Some("forked_from".into()),
+                actor: w1.principal.clone(),
+            },
+        ]);
+        store.commit_as(&alice, &[], &edge_ops).unwrap();
+
+        let spec = IncomingSummarySpec {
+            edge_kinds: vec!["replies_to".into()],
+            exclusion: TagExclusion {
+                exclude_tags: vec!["superseded".into()],
+                ..Default::default()
+            },
+            max_owners: 3,
+            max_descendants: Some(200),
+        };
+        let req = TaggedPageQuery {
+            tag: "msg".into(),
+            limit: Some(75),
+            incoming_summary: Some(spec.clone()),
+            ..Default::default()
+        };
+
+        be.reset_counts();
+        let page = w1_pol.execute_tagged_page(be.as_ref(), &req).unwrap();
+        assert_eq!(page.items.len(), 75);
+        let (nodes, snaps, other) = be.counts();
+        let (tree_calls, had_sum, edge_kinds) = {
+            let st = be.state.lock().unwrap();
+            (
+                st.incoming_tree_calls,
+                st.tagged_page_had_summary.clone(),
+                st.edge_read_kinds.clone(),
+            )
+        };
+        assert_eq!(tree_calls, 0, "expected 0 per-root query_incoming_tree calls");
+        assert_eq!(had_sum, vec![false], "backend batch_req should skip redundant incoming_summary");
+        assert!(
+            edge_kinds.iter().all(|k| k.as_deref() == Some("replies_to")),
+            "single-kind spec must push kind filter to StoreRead::Edges"
+        );
+        assert!(
+            nodes.len() + snaps.len() + other <= 16,
+            "expected batched reads <= 16 (got nodes={}, snaps={}, other={})",
+            nodes.len(),
+            snaps.len(),
+            other
+        );
+
+        for pol in [&w1_pol, &alice_pol] {
+            for s in [
+                spec.clone(),
+                IncomingSummarySpec { max_descendants: Some(2), max_owners: 1, ..spec.clone() },
+                IncomingSummarySpec {
+                    edge_kinds: vec!["replies_to".into(), "forked_from".into()],
+                    ..spec.clone()
+                },
+            ] {
+                let got = pol
+                    .execute_tagged_page(
+                        be.as_ref(),
+                        &TaggedPageQuery { incoming_summary: Some(s.clone()), ..req.clone() },
+                    )
+                    .unwrap();
+                for it in &got.items {
+                    assert_eq!(
+                        it.incoming_summary,
+                        reference_summary(pol, &it.node.id, &s),
+                        "summary mismatch for {} with spec {s:?}",
+                        it.node.id
+                    );
+                }
+            }
+        }
+
+        // 2. limit=1 only hydrates the single returned root (never the 32-item lookahead batch).
+        be.reset_counts();
+        let one = w1_pol
+            .execute_tagged_page(be.as_ref(), &TaggedPageQuery { limit: Some(1), ..req.clone() })
+            .unwrap();
+        assert_eq!(one.items.len(), 1);
+        assert!(!one.exhausted);
+        assert_eq!(one.items[0].node.id, "m-74");
+        assert!(one.items[0].incoming_summary.is_none());
+        {
+            let st = be.state.lock().unwrap();
+            assert_eq!(st.edge_read_kinds.len(), 1, "only 1 root probed for limit=1");
+            assert_eq!(st.tagged_page_had_summary, vec![false]);
+        }
+
+        // 3. Empty edge_kinds yields 0 extra reads; invalid edge_kind / exclusion tag fails closed.
+        be.reset_counts();
+        let empty_kind = w1_pol
+            .execute_tagged_page(
+                be.as_ref(),
+                &TaggedPageQuery {
+                    incoming_summary: Some(IncomingSummarySpec::default()),
+                    ..req.clone()
+                },
+            )
+            .unwrap();
+        assert!(empty_kind.items.iter().all(|it| it.incoming_summary.is_none()));
+        assert!(be.state.lock().unwrap().edge_read_kinds.is_empty());
+        assert!(w1_pol
+            .execute_tagged_page(
+                be.as_ref(),
+                &TaggedPageQuery {
+                    tag: "no_such_tag".into(),
+                    incoming_summary: Some(IncomingSummarySpec {
+                        edge_kinds: vec!["bad\0kind".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .is_err());
+        assert!(w1_pol
+            .execute_tagged_page(
+                be.as_ref(),
+                &TaggedPageQuery {
+                    tag: "no_such_tag".into(),
+                    incoming_summary: Some(IncomingSummarySpec {
+                        edge_kinds: vec!["replies_to".into()],
+                        exclusion: TagExclusion {
+                            exclude_tags: vec!["bad\0tag".into()],
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .is_err());
+
+        // 4. Snapshot failure and truncation fall back cleanly to execute_incoming_tree.
+        for mode in ["fail", "truncate"] {
+            be.reset_faults();
+            be.reset_counts();
+            {
+                let mut st = be.state.lock().unwrap();
+                if mode == "fail" {
+                    st.fail_all_snapshots = true;
+                } else {
+                    st.truncate_snapshots = true;
+                }
+            }
+            let fb = w1_pol.execute_tagged_page(be.as_ref(), &req).unwrap();
+            for it in &fb.items {
+                assert_eq!(
+                    it.incoming_summary,
+                    reference_summary(&w1_pol, &it.node.id, &spec),
+                    "fallback {mode} mismatch for {}",
+                    it.node.id
+                );
+            }
+        }
+        be.reset_faults();
+
+        // 5. >500 descendants preserve the limit=500 tail truncation before visibility filtering.
+        put_nodes(&store, &alice, vec![("big".into(), vec!["big_msg"], json!({}))]);
+        let mut big_nodes_alice = Vec::new();
+        let mut big_nodes_w2 = Vec::new();
+        let mut big_edges = Vec::new();
+        for i in 0..520 {
+            let id = format!("br-{i:03}");
+            if i == 519 {
+                big_nodes_w2.push((id.clone(), vec!["rep"], json!({"visibility": "private"})));
+            } else {
+                big_nodes_alice.push((id.clone(), vec!["rep"], json!({})));
+            }
+            big_edges.push(CommitOp::PutEdge {
+                src: id,
+                dst: Handle::Node("big".into()),
+                kind: Some("replies_to".into()),
+                actor: alice.principal.clone(),
+            });
+        }
+        put_nodes(&store, &alice, big_nodes_alice);
+        put_nodes(&store, &w2, big_nodes_w2);
+        store.commit_as(&alice, &[], &big_edges).unwrap();
+        let big_spec = IncomingSummarySpec { max_descendants: Some(1000), ..spec.clone() };
+        let big_page = w1_pol
+            .execute_tagged_page(
+                be.as_ref(),
+                &TaggedPageQuery {
+                    tag: "big_msg".into(),
+                    limit: Some(10),
+                    incoming_summary: Some(big_spec.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            big_page.items[0].incoming_summary,
+            reference_summary(&w1_pol, "big", &big_spec)
+        );
+        assert_eq!(big_page.items[0].incoming_summary.as_ref().unwrap().count, 499);
+
+        // 6. ReadAuthorizer can_read_target is enforced only on roots with non-empty incoming
+        //    subtrees (matching prior execute_incoming_tree gating) and fails closed.
+        #[derive(Debug)]
+        struct DenyTargetAuthz(&'static str);
+        impl ReadAuthorizer for DenyTargetAuthz {
+            fn name(&self) -> &str {
+                "deny_target_test_authz"
+            }
+            fn can_read_node(
+                &self,
+                _ctx: &ReadAuthContext,
+                _node: &Node,
+                _read: Option<&StoreReadFn<'_>>,
+            ) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn can_read_target(
+                &self,
+                _ctx: &ReadAuthContext,
+                req: &StoreRead,
+                _read: &StoreReadFn<'_>,
+            ) -> Result<bool, String> {
+                Ok(!matches!(req, StoreRead::Node { id } if id == self.0))
+            }
+        }
+        let deny_active = StoreSessionAuth::for_principal(
+            StoreServerAuth::unarmed().with_read_authorizer(Arc::new(DenyTargetAuthz("m-00"))),
+            "agent:w1",
+        )
+        .unwrap()
+        .read_policy();
+        let err = deny_active.execute_tagged_page(be.as_ref(), &req).unwrap_err();
+        assert_eq!(err.code, impromptu_core::rpc::RpcErrorCode::Forbidden.code());
+        let deny_empty = StoreSessionAuth::for_principal(
+            StoreServerAuth::unarmed().with_read_authorizer(Arc::new(DenyTargetAuthz("m-74"))),
+            "agent:w1",
+        )
+        .unwrap()
+        .read_policy();
+        assert!(deny_empty.execute_tagged_page(be.as_ref(), &req).is_ok());
+        // Fallback path preserves the same empty-root target-check gating and active-root denial.
+        be.state.lock().unwrap().fail_all_snapshots = true;
+        assert!(deny_empty.execute_tagged_page(be.as_ref(), &req).is_ok());
+        assert_eq!(
+            deny_active.execute_tagged_page(be.as_ref(), &req).unwrap_err().code,
+            impromptu_core::rpc::RpcErrorCode::Forbidden.code()
+        );
+        be.reset_faults();
     }
 
     async fn collect_watch_events(
