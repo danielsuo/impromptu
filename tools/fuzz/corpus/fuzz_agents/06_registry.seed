@@ -1,0 +1,1 @@
+{"schema_version":1,"agents":[{"name":"muse-peer","display_name":"Muse Peer","token_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","store_token_env":"IMP_STORE_TOKEN","created_at_ms":1735600000000}]}

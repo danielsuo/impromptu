@@ -1,0 +1,1 @@
+{"id":"chatcmpl-1","model":"grok-4.7","choices":[{"index":0,"message":{"role":"assistant","reasoning_content":"step","content":"ok","tool_calls":[{"id":"call_1","type":"function","function":{"name":"ping","arguments":"{}"}}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20,"cost_usd":0.001}}

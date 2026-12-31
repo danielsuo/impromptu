@@ -1,0 +1,1 @@
+{"grok":{"default_model":"grok-4.7","base_url":"http://127.0.0.1:8080/v1","allow_unauthenticated":true,"timeout_secs":30,"max_tokens":1024,"temperature":0.5,"reasoning_effort":"high","headers":{"X-Test":"1"}}}

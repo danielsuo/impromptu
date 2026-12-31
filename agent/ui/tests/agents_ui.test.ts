@@ -1021,6 +1021,17 @@ describe('agent/ui behavioral model & transport', () => {
       assert.equal(approvalPut.body['op'], 'plugin.setup.install');
       const expectedSha = createHash('sha256').update(canon(kParams)).digest('hex');
       assert.equal(approvalPut.body['params_sha256'], expectedSha);
+      const assignedEdge = opsArr
+        .map((o) => o['PutEdge'] as Record<string, unknown> | undefined)
+        .find((e) => e && e['kind'] === 'assigned_to');
+      assert.equal(assignedEdge?.['dst'], 'agent:lead');
+      await mod.dispatchAgentsDirectCommand(mockClient, dsCfg!, 'session.turn_cancel', 'two_way', { session_id: 's1' }, { clientOpId: 'custom-assignee-1', assignedTo: '  agent:custom  ' });
+      const customCommit = calls.find((c) => c.path === '/stores/s1/api/v1/commit' && (c.body as { client_op_id?: string }).client_op_id === 'custom-assignee-1');
+      const customOps = (customCommit!.body as { ops: Array<Record<string, unknown>> }).ops;
+      const customEdge = customOps
+        .map((o) => o['PutEdge'] as Record<string, unknown> | undefined)
+        .find((e) => e && e['kind'] === 'assigned_to');
+      assert.equal(customEdge?.['dst'], 'agent:custom');
 
       // 6. GET /api/v1/ops/{id} unwraps { record }, handles 409 E_OP_UNKNOWN + rejected, and throws 403
       const opOk = await mod.probeAgentsDirectOp(mockClient, dsCfg!, 'op-1');

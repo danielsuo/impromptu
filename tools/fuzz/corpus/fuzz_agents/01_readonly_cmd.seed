@@ -1,0 +1,1 @@
+git status --short && git branch --show-current && ls -la src && rg -g '*.{rs,toml}' foo src

@@ -1,0 +1,1 @@
+{"object":"list","data":[{"id":"grok-4.7","object":"model","owned_by":"xai","context_length":262144},{"id":"grok-4.3","object":"model","owned_by":"xai"},{"id":"../bad","owned_by":"xai"}]}

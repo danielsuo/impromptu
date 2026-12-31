@@ -1,0 +1,16 @@
+[plugins.agents]
+default_agent = "codex-dev"
+default_interaction_timeout_ms = 60000
+max_stop_continuations = 2
+max_spawn_depth = 3
+permission_policy = "auto_allow_read_only"
+
+[agents.codex-dev]
+runtime = "codex"
+model = "gpt-5"
+runtime_config = { sandbox = "workspace-write" }
+
+[deploy.peer]
+type = "codex-dev"
+principal = "peer-dev"
+leads = ["channel:main"]

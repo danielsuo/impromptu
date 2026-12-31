@@ -1961,7 +1961,7 @@ export async function dispatchAgentsDirectCommand(
   const clientOpId = (opts.clientOpId ?? '').trim() || mkClientOpId('agcmd');
   const rawPrincipal = opts.approvedBy?.trim() || (door === 'one_way' ? await resolveAgentsPrincipal(client, cfg) : (cfg.principal ?? ''));
   const normPrincipal = rawPrincipal ? (rawPrincipal.includes(':') ? rawPrincipal : `human:${rawPrincipal}`) : '';
-  const assignee = (opts.assignedTo ?? 'agent:agents').trim();
+  const assignee = (opts.assignedTo ?? 'agent:lead').trim();
   let headSeq = 0;
   let deduped = false;
   const transport: SyncTransport = {

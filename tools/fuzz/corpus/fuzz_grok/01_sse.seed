@@ -1,0 +1,8 @@
+data: {"choices":[{"delta":{"reasoning_content":"think","content":"hi"}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c1","function":{"name":"read","arguments":"{\"p\":\"a\"}"}}]}}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"completion_tokens_details":{"reasoning_tokens":2},"cost_in_usd_ticks":150000}}
+
+data: [DONE]
+

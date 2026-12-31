@@ -382,6 +382,14 @@ mod tests {
     }
 
     #[test]
+    fn fuzz_agents_does_not_read_arbitrary_host_paths() {
+        targets::fuzz_agents(b"/dev/zero");
+        targets::fuzz_agents(b"cat /dev/zero");
+        targets::fuzz_agents(b"/etc/passwd");
+        targets::fuzz_agents(b"touch /dev/zero\0/dev/zero");
+    }
+
+    #[test]
     fn all_registered_targets_have_unique_names_and_corpora() {
         let root = find_corpus_root().expect("corpus root");
         let mut names = std::collections::BTreeSet::new();
@@ -392,7 +400,7 @@ mod tests {
             let seeds = load_seed_corpus(&root.join(name)).expect("non-empty corpus");
             assert!(!seeds.is_empty());
         }
-        assert_eq!(targets::TARGETS.len(), 27);
+        assert_eq!(targets::TARGETS.len(), 29);
     }
 
     macro_rules! smoke_test {
@@ -408,6 +416,7 @@ mod tests {
 
     smoke_test!(fuzz_impromptu);
     smoke_test!(fuzz_acp);
+    smoke_test!(fuzz_agents);
     smoke_test!(fuzz_claude);
     smoke_test!(fuzz_codemode);
     smoke_test!(fuzz_codex);
@@ -418,6 +427,7 @@ mod tests {
     smoke_test!(fuzz_flywheel);
     smoke_test!(fuzz_gemini);
     smoke_test!(fuzz_github);
+    smoke_test!(fuzz_grok);
     smoke_test!(fuzz_mcp);
     smoke_test!(fuzz_media);
     smoke_test!(fuzz_net);

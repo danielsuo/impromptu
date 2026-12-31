@@ -392,13 +392,13 @@ else
     while IFS= read -r _cf; do
       [[ -z "${_cf}" ]] && continue
       case "${_cf}" in
-        core/src/*|imp/src/*|agent/src/*|tools/eval/src/*|clients/web/src/*|clients/web/manifest/src/*|clients/mobile/src/*|clients/mobile/push-relay/src/*|state/*/src/*|packages/*/src/*)
+        core/src/*|imp/src/*|agent/src/*|tools/eval/src/*|tools/fuzz/src/*|clients/web/src/*|clients/web/manifest/src/*|clients/mobile/src/*|clients/mobile/push-relay/src/*|state/*/src/*|packages/*/src/*)
           [[ -f "${ROOT}/${_cf}" ]] && SRC_DIRS+=("${ROOT}/${_cf}")
           ;;
       esac
     done <<< "${DOCTOR_CHANGED_FILES}"
   else
-    for d in "${ROOT}/core/src" "${ROOT}/imp/src" "${ROOT}/agent/src" "${ROOT}/tools/eval/src" "${ROOT}/clients/web/src" "${ROOT}/clients/web/manifest/src" "${ROOT}/clients/mobile/src" "${ROOT}/clients/mobile/push-relay/src"; do
+    for d in "${ROOT}/core/src" "${ROOT}/imp/src" "${ROOT}/agent/src" "${ROOT}/tools/eval/src" "${ROOT}/tools/fuzz/src" "${ROOT}/clients/web/src" "${ROOT}/clients/web/manifest/src" "${ROOT}/clients/mobile/src" "${ROOT}/clients/mobile/push-relay/src"; do
       [[ -d "${d}" ]] && SRC_DIRS+=("${d}")
     done
     for d in "${ROOT}"/state/*/src "${ROOT}"/packages/*/src; do
@@ -410,7 +410,7 @@ else
     grep -rnE "Mock[A-Za-z0-9_]*|MOCK_" "${SRC_DIRS[@]}" >&2
     exit 1
   fi
-  echo "  ✓ Zero Mock*/MOCK_ test doubles in production {core,imp,state/*,agent,packages/*,tools/eval,clients/web,clients/web/manifest,clients/mobile,clients/mobile/push-relay}/src"
+  echo "  ✓ Zero Mock*/MOCK_ test doubles in production {core,imp,state/*,agent,packages/*,tools/eval,tools/fuzz,clients/web,clients/web/manifest,clients/mobile,clients/mobile/push-relay}/src"
 fi
 
 _run_doctor_python "${ROOT}" "${VERBOSE}" "${STRICT_ARCH}" "${SCRIPT_DIR}" "${UI_ONLY}" "${SKIP_BUILD_FE}" \
@@ -2140,7 +2140,7 @@ if not ui_only:
     # `impromptu_turn` is the Layer-1 turn/tool contract leaf (DoorClass, FuncToolExt, ContextTurnExt,
     # ExecPlugins) replacing `impromptu_host` for `state/store`'s tool/hook registration surface.
     STORE_FORBIDDEN = frozenset({
-        "impromptu", "impromptu_agents", "impromptu_gemini", "impromptu_host", "impromptu_ui", "impromptu_eval", "impromptu_models", "impromptu_knowledge", "impromptu_feedback", "impromptu_flywheel", "impromptu_tasks", "impromptu_skills", "impromptu_speech2text",
+        "impromptu", "impromptu_agents", "impromptu_gemini", "impromptu_grok", "impromptu_host", "impromptu_ui", "impromptu_eval", "impromptu_models", "impromptu_knowledge", "impromptu_feedback", "impromptu_flywheel", "impromptu_tasks", "impromptu_skills", "impromptu_speech2text",
         "impromptu_codemode", "impromptu_shell", "impromptu_fs", "impromptu_github", "impromptu_compaction", "impromptu_cron",
         "impromptu_mcp", "impromptu_net", "impromptu_services", "impromptu_swarm", "impromptu_tape",
         "impromptu_telemetry", "impromptu_workbench", "impromptu_workspace",
@@ -2215,7 +2215,7 @@ if not ui_only:
                     if re.match(r"^\s*impromptu_store\s*[.=]", line) and "sqlite" in line:
                         add_finding("boundary-imp-plugins", imp_manifest_rel, "imp/BUILD must keep `impromptu_store` on `default = []`; isolate SQLite to `impromptu_store_sqlite` for `imp/src/builtins.rs`")
     imp_builtins_only_crates = (
-        "impromptu_agents", "impromptu_codemode", "impromptu_compaction", "impromptu_cron", "impromptu_feedback", "impromptu_flywheel", "impromptu_fs", "impromptu_gemini", "impromptu_github",
+        "impromptu_agents", "impromptu_codemode", "impromptu_compaction", "impromptu_cron", "impromptu_feedback", "impromptu_flywheel", "impromptu_fs", "impromptu_gemini", "impromptu_github", "impromptu_grok",
         "impromptu_tasks", "impromptu_knowledge", "impromptu_mcp",
         "impromptu_net", "impromptu_shell", "impromptu_skills", "impromptu_speech2text", "impromptu_store_sqlite",
         "SqliteStoreOpener", "SqliteBackend", "DefaultStoreOpener", "open_sqlite_store",

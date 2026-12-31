@@ -31,6 +31,7 @@ pub type FuzzTarget = (&'static str, &'static str, fn(&[u8]));
 pub const TARGETS: &[FuzzTarget] = &[
     ("fuzz_impromptu", "impromptu", fuzz_impromptu),
     ("fuzz_acp", "impromptu_acp", fuzz_acp),
+    ("fuzz_agents", "impromptu_agents", fuzz_agents),
     ("fuzz_claude", "impromptu_claude", fuzz_claude),
     ("fuzz_codemode", "impromptu_codemode", fuzz_codemode),
     ("fuzz_codex", "impromptu_codex", fuzz_codex),
@@ -41,6 +42,7 @@ pub const TARGETS: &[FuzzTarget] = &[
     ("fuzz_flywheel", "impromptu_flywheel", fuzz_flywheel),
     ("fuzz_gemini", "impromptu_gemini", fuzz_gemini),
     ("fuzz_github", "impromptu_github", fuzz_github),
+    ("fuzz_grok", "impromptu_grok", fuzz_grok),
     ("fuzz_mcp", "impromptu_mcp", fuzz_mcp),
     ("fuzz_media", "impromptu_media", fuzz_media),
     ("fuzz_net", "impromptu_net", fuzz_net),
@@ -201,6 +203,189 @@ pub fn fuzz_acp(data: &[u8]) {
         if let Ok(err) = serde_json::from_value::<impromptu_acp::protocol::AcpRpcError>(val) {
             let _ = impromptu_acp::protocol::classify_acp_error(&err);
         }
+    }
+}
+
+/// `impromptu_agents` (`agent/`): pure shell permission classifier, external MCP auth/UUID/Origin
+/// & token-registry validators, TOML/JSON agent config & runtime schema validation, checkpoint
+/// relative paths, hook/usage/MCP-bridge parsers (strictly zero host FS, network, DNS, or env I/O).
+pub fn fuzz_agents(data: &[u8]) {
+    use impromptu_agents::mcp_external::{
+        derive_session_agent_name, hash_bearer_token, is_origin_allowed, normalize_origin,
+        parse_token_sha256_hex, validate_bearer_token, validate_display_name,
+        validate_external_agent_name, McpTokenRegistryFile, SessionUuid, MAX_DISPLAY_NAME_BYTES,
+        MIN_MCP_BEARER_TOKEN_BYTES,
+    };
+    use impromptu_agents::permission_policy::{
+        classify_shell_permission, is_known_shell_tool_name, is_provably_read_only_shell_command,
+        is_workspace_scoped_non_destructive_shell_command, ShellPermissionMatch,
+    };
+
+    if data.len() > MAX_INPUT_BYTES {
+        return;
+    }
+    let text = String::from_utf8_lossy(data);
+    let (raw_a, raw_b) = split_two(data);
+    let a = String::from_utf8_lossy(raw_a);
+    let b = String::from_utf8_lossy(raw_b);
+
+    // 1. Shell permission policy (pure lexical checks; never creates `nonexistent-ws`).
+    let _ = is_known_shell_tool_name(&text);
+    let ro = is_provably_read_only_shell_command(&text);
+    let ws = SCRATCH_DIR.with(|dir| dir.path().join("nonexistent-ws"));
+    let ws_ok = is_workspace_scoped_non_destructive_shell_command(&text, None, &ws);
+    if ro {
+        assert!(!text.is_empty() && text.len() <= 4096);
+        assert!(ws_ok, "read-only command must also be workspace-scoped");
+    } else {
+        assert!(
+            !is_workspace_scoped_non_destructive_shell_command(&text, None, Path::new("/")),
+            "filesystem root must never scope a non-read-only command"
+        );
+        assert!(
+            !is_workspace_scoped_non_destructive_shell_command(&text, None, Path::new("rel-ws")),
+            "relative workspace root must never scope a non-read-only command"
+        );
+    }
+    if ws_ok {
+        assert!(!text.chars().any(|c| c.is_control() && c != '\t'));
+        assert!(
+            !text.contains('`')
+                && !text.contains("$(")
+                && !text.contains("${")
+                && !text.contains("[REDACTED")
+        );
+    }
+    let ro_a = is_provably_read_only_shell_command(&a);
+    let ws_cwd_ok = is_workspace_scoped_non_destructive_shell_command(&a, Some(Path::new(&*b)), &ws);
+    if ro_a {
+        assert!(ws_cwd_ok);
+    }
+
+    // 2. External MCP session UUIDs, principals, tokens, and Origin checks (no `load_token_registry`).
+    let check_uuid = |raw: &str, label: &str| {
+        if let Ok(uuid) = SessionUuid::parse(raw) {
+            let s = uuid.as_str();
+            assert_eq!(s.len(), 36);
+            assert_eq!(s, s.to_ascii_lowercase());
+            assert_ne!(s, "00000000-0000-0000-0000-000000000000");
+            assert_ne!(s, "ffffffff-ffff-ffff-ffff-ffffffffffff");
+            assert_eq!(SessionUuid::parse(s).as_ref().map(SessionUuid::as_str), Ok(s));
+            if let Ok(derived) = derive_session_agent_name(label, &FIXED_SECRET, &uuid) {
+                assert_eq!(
+                    validate_external_agent_name(&derived).as_deref(),
+                    Ok(derived.as_str())
+                );
+                assert_ne!(derived, "lead");
+            }
+        }
+    };
+    check_uuid(&text, &b);
+    check_uuid(&a, &b);
+    let fixed_uuid =
+        SessionUuid::parse("01941f29-7c00-7000-8000-000000000001").expect("valid fixed UUIDv7");
+    if let Ok(derived) = derive_session_agent_name(&text, &FIXED_SECRET, &fixed_uuid) {
+        assert_eq!(
+            validate_external_agent_name(&derived).as_deref(),
+            Ok(derived.as_str())
+        );
+    }
+    if let Ok(name) = validate_external_agent_name(&text) {
+        assert!(!name.is_empty() && name != "lead");
+    }
+    if let Ok(disp) = validate_display_name(Some(&text), "fallback") {
+        assert!(disp.len() <= MAX_DISPLAY_NAME_BYTES);
+        assert!(!disp.chars().any(char::is_control));
+    }
+    let tok_res = validate_bearer_token(&text);
+    if let Ok(tok) = tok_res {
+        assert!(tok.len() >= MIN_MCP_BEARER_TOKEN_BYTES && tok.is_ascii());
+    }
+    assert_eq!(tok_res.is_ok(), hash_bearer_token(&text).is_ok());
+    let _ = parse_token_sha256_hex(&text);
+
+    let mut allowed = BTreeSet::new();
+    if let Ok(norm_b) = normalize_origin(&b) {
+        allowed.insert(norm_b);
+    }
+    let norm_res = normalize_origin(&text);
+    if let Ok(ref orig) = norm_res {
+        assert!(orig.starts_with("http://") || orig.starts_with("https://"));
+        assert!(!orig.contains(['*', '@', '?', '#', '\\']));
+        assert_eq!(normalize_origin(orig).as_deref(), Ok(orig.as_str()));
+    }
+    let ip = take_ip(data);
+    let origin_ok = is_origin_allowed(&text, ip, &allowed);
+    if norm_res.is_err() {
+        assert!(!origin_ok, "malformed Origin must never be allowed");
+    }
+    let _ = is_origin_allowed(&a, IpAddr::V4(Ipv4Addr::LOCALHOST), &allowed);
+
+    // 3. Config/manifest, checkpoint path, hook, usage, and MCP-bridge validators.
+    if let Ok(cfg) = impromptu_agents::AgentsConfigSet::from_toml_str(&text) {
+        assert!(cfg.coordinator.default_interaction_timeout_ms >= 1);
+        assert!(cfg.coordinator.max_stop_continuations <= 16);
+        assert!(cfg.coordinator.max_spawn_depth <= 16);
+    }
+    let _ = impromptu_agents::normalize_agent_principal(&text);
+    let _ = impromptu_agents::normalize_channel_slug(&text);
+    let _ = impromptu_agents::normalize_channel_scope(&text);
+    let _ = impromptu_agents::normalize_standing_handle(&a, &b);
+    if let Ok(rel) = impromptu_agents::normalize_workspace_rel_path(&text) {
+        assert!(!rel.is_empty() && !has_parent_or_root(&rel));
+        assert!(!rel.contains('\0') && !rel.contains('\\'));
+    }
+    let _ = impromptu_agents::HookEventKind::parse(&text);
+    let _ = impromptu_agents::parse_subscribed_hooks(&[a.to_string(), b.to_string()]);
+    let _ = impromptu_agents::validate_key_fp8(&text);
+    let _ = impromptu_agents::validate_bucket_key_str(&text);
+    let _ = impromptu_agents::ValidatedOrigin::parse(&text);
+    let _ = impromptu_agents::is_forbidden_mcp_capability(&text);
+    let _ = impromptu_agents::is_forbidden_mcp_tool(&text);
+    let _ = impromptu_agents::validate_queued_input_id(&text);
+
+    if let Ok(val) = serde_json::from_slice::<Value>(data) {
+        for (tool, scope) in [
+            ("bash", None),
+            ("bash", Some(&*b)),
+            ("bash", Some("mcp:fuzz")),
+            (&*a, None),
+            (&*a, Some(&*b)),
+        ] {
+            let matched = classify_shell_permission(tool, scope, &val);
+            if scope.is_some_and(|s| s.trim().starts_with("mcp:")) {
+                assert!(!matches!(matched, ShellPermissionMatch::Shell(_)));
+            }
+            if let ShellPermissionMatch::Shell(inv) = matched {
+                assert!(!inv.command.trim().is_empty() && !inv.command.contains("[REDACTED"));
+                let _ = is_workspace_scoped_non_destructive_shell_command(
+                    &inv.command,
+                    inv.cwd.as_deref().map(Path::new),
+                    &ws,
+                );
+            }
+        }
+        if let Ok(cfg) = impromptu_agents::AgentsConfigSet::from_root_value(&val) {
+            assert!(cfg.coordinator.default_interaction_timeout_ms >= 1);
+            assert!(cfg.coordinator.max_stop_continuations <= 16);
+            assert!(cfg.coordinator.max_spawn_depth <= 16);
+        }
+        let _ = impromptu_agents::validate_runtime_config_schema("fuzz", &val);
+        let _ = impromptu_agents::validate_runtime_config("fuzz", &val, &val, "plugins.fuzz");
+        let _ = impromptu_agents::validate_runtime_config_layer("fuzz", &val, &val, "plugins.fuzz");
+        let _ = impromptu_agents::merge_runtime_config(&[("base", &val), ("overlay", &val)]);
+        let _ = impromptu_agents::HookDecision::from_callback_value(&val);
+        if let Ok(mut reg) = serde_json::from_value::<McpTokenRegistryFile>(val) {
+            let _ = reg.validate_and_normalize();
+        }
+    }
+    if let (Ok(va), Ok(vb)) = (
+        serde_json::from_slice::<Value>(raw_a),
+        serde_json::from_slice::<Value>(raw_b),
+    ) {
+        let _ = impromptu_agents::validate_runtime_config("fuzz", &va, &vb, "plugins.fuzz");
+        let _ = impromptu_agents::validate_runtime_config_layer("fuzz", &va, &vb, "plugins.fuzz");
+        let _ = impromptu_agents::merge_runtime_config(&[("base", &va), ("overlay", &vb)]);
     }
 }
 
@@ -530,6 +715,85 @@ pub fn fuzz_github(data: &[u8]) {
     if let Ok(val) = serde_json::from_slice::<Value>(data) {
         let _ = impromptu_github::config::GithubPluginConfig::from_value(&val);
         let _ = impromptu_github::scope_policy::GithubScopePolicy::from_value(&val);
+    }
+}
+
+/// `impromptu_grok`: incremental SSE decoding, chat/error/catalog wire parsers, model-ID
+/// validation, secret redaction invariants, and pure config overlay validation.
+pub fn fuzz_grok(data: &[u8]) {
+    use impromptu_grok::discover::parse_models_response;
+    use impromptu_grok::wire::{
+        extract_error_message, parse_chat_response, supports_implicit_reasoning_effort,
+        SseStreamDecoder,
+    };
+    use impromptu_grok::{
+        load_grok_config_from_root, normalize_model_id, redact_grok_text, redact_grok_with_secret,
+        validate_model_name,
+    };
+
+    if data.len() > MAX_INPUT_BYTES {
+        return;
+    }
+    let secret = concat!("xai-", "fuzz-sentinel-0123456789");
+
+    // Exercise incremental SSE decoding with arbitrary chunk splits and invalid UTF-8.
+    let split = data.first().map_or(0, |&b| (b as usize) % data.len().max(1));
+    let mut noop = |_: impromptu_core::agent::StreamChunk| {};
+    let mut sink: &mut (dyn FnMut(impromptu_core::agent::StreamChunk) + Send) = &mut noop;
+    let mut dec = SseStreamDecoder::new("grok-4.7", Some(secret), Instant::now());
+    let (head, tail) = data.split_at(split);
+    match dec
+        .feed_bytes(head, &mut sink)
+        .and_then(|()| dec.feed_bytes(tail, &mut sink))
+    {
+        Ok(()) => {
+            if let Err(err) = dec.finish(&mut sink) {
+                assert!(!err.to_string().contains(secret));
+            }
+        }
+        Err(err) => assert!(!err.to_string().contains(secret)),
+    }
+
+    // Exercise boundary parsers, model-ID validation, and secret redaction invariants.
+    let text = String::from_utf8_lossy(data);
+    let _ = normalize_model_id(&text);
+    let _ = supports_implicit_reasoning_effort(&text);
+    if let Ok(bare) = validate_model_name(&text) {
+        assert!(!bare.is_empty() && !bare.starts_with('-'));
+        assert!(!bare
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == ".."));
+    }
+    let scrubbed = redact_grok_with_secret(&text, Some(secret));
+    assert!(!scrubbed.contains(secret));
+    let _ = redact_grok_text(&text);
+    let err_msg = extract_error_message(&text, Some(secret));
+    assert!(!err_msg.contains(secret));
+    if text.len() <= 4096 {
+        let with_secret = format!("{text}{secret}");
+        assert!(!redact_grok_with_secret(&with_secret, Some(secret)).contains(secret));
+        assert!(!extract_error_message(&with_secret, Some(secret)).contains(secret));
+    }
+    if let Err(err) = parse_chat_response("grok-4.7", &text, Some(secret)) {
+        assert!(!err.to_string().contains(secret));
+    }
+    if let Ok(val) = serde_json::from_slice::<Value>(data) {
+        if let Ok(models) = parse_models_response(&val) {
+            assert!(models.len() <= 256);
+        }
+        if let Some(map) = val.as_object() {
+            if let Ok(cfg) = load_grok_config_from_root(map, None, None) {
+                if cfg.allow_unauthenticated {
+                    assert!(cfg.base_url.is_some());
+                }
+                if let Ok(serialized) = serde_json::to_value(&cfg) {
+                    if let Some(obj) = serialized.as_object() {
+                        assert!(!obj.contains_key("api_key"));
+                        assert!(!obj.contains_key("headers"));
+                    }
+                }
+            }
+        }
     }
 }
 

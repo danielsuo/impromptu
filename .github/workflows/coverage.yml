@@ -679,7 +679,7 @@ jobs:
             cargo mutants --list --all-features
             exit 0
           else
-            # The 9 core boundary crates contain ~50.7k candidate mutants; rotate
+            # The 10 core boundary crates contain >50k candidate mutants; rotate
             # deterministically across 32 daily shards so nightly sweeps finish
             # inside the runner timeout (pass mutant_shard=0/1 for unsharded).
             SHARD="${MUTANT_SHARD:-$(( 10#$(date -u +%j) % 32 ))/32}"
@@ -695,6 +695,7 @@ jobs:
               -p impromptu_claude \
               -p impromptu_codex \
               -p impromptu_gemini \
+              -p impromptu_grok \
               -p impromptu_mcp \
               -p impromptu_store \
               -p impromptu_store_http \

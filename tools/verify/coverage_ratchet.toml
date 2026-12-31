@@ -34,8 +34,8 @@ min_rpc_action_pct = 100.00
 max_uncovered_rpc_actions = 0
 
 [assurance]
-min_fuzz_targets = 27
-max_unfuzzed_boundary_crates = 1
+min_fuzz_targets = 29
+max_unfuzzed_boundary_crates = 0
 min_property_suites = 6
 min_model_check_suites = 3
 min_ui_invariant_suites = 2

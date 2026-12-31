@@ -597,7 +597,7 @@ fi
 # Ratcheted legacy OSS test files that pre-date the cl/<digits> gate (0 new allowed).
 PAT_TEST_CL='(^|[^A-Za-z0-9_./-])[c]l/[0-9]{6,}([^0-9]|$)'
 TEST_CL_DIRS=()
-for top in core imp state agent packages clients/web tools/eval clients/mobile/push-relay skills; do
+for top in core imp state agent packages clients/web tools/eval tools/fuzz clients/mobile/push-relay skills; do
   [[ -d "${ROOT}/${top}" ]] && TEST_CL_DIRS+=("${ROOT}/${top}")
 done
 if [[ "${#TEST_CL_DIRS[@]}" -gt 0 ]]; then
@@ -606,7 +606,7 @@ if [[ "${#TEST_CL_DIRS[@]}" -gt 0 ]]; then
     tf="${ROOT}/${rel_tf}"
     [[ "${rel_tf}" == */dist/* ]] && continue
     case "${rel_tf}" in
-      */tests/*|*_test.rs|*_tests.rs) ;;
+      */tests/*|*_test.rs|*_tests.rs|tools/fuzz/src/*|tools/fuzz/fuzz_targets/*) ;;
       *) continue ;;
     esac
     cl_hits="$(LC_ALL=C grep -nEi "${PAT_TEST_CL}" "${tf}" || true)"
@@ -625,9 +625,9 @@ if [[ "${#TEST_CL_DIRS[@]}" -gt 0 ]]; then
     fi
   done < <(
     cd "${ROOT}" && cat "${TMP_SCAN_LIST}" "${TMP_SCAN_MD_LIST}" \
-      | LC_ALL=C grep -zE '^\./(core|imp|state|agent|packages|clients/web|tools/eval|clients/mobile/push-relay|skills)/' \
+      | LC_ALL=C grep -zE '^\./(core|imp|state|agent|packages|clients/web|tools/eval|tools/fuzz|clients/mobile/push-relay|skills)/' \
       | LC_ALL=C grep -zvE '/(dist|node_modules)/' \
-      | LC_ALL=C grep -zE '(/tests/|_(test|tests)\.rs$)' \
+      | LC_ALL=C grep -zE '(/tests/|_(test|tests)\.rs$|^\./tools/fuzz/(src|fuzz_targets)/)' \
       | LC_ALL=C grep -zE '\.(rs|ts|py|sh|toml|md)$' \
       | xargs -0 -r -n 128 -P 8 sh -c '
           pat="$1"; shift
