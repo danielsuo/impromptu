@@ -1,0 +1,1 @@
+tool.door === "read" && tool.name.includes("file")

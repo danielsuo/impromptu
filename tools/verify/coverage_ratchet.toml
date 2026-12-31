@@ -34,14 +34,14 @@ min_rpc_action_pct = 74.05
 max_uncovered_rpc_actions = 41
 
 [assurance]
-min_fuzz_targets = 0
-max_unfuzzed_boundary_crates = 28
+min_fuzz_targets = 27
+max_unfuzzed_boundary_crates = 1
 min_property_suites = 6
 min_model_check_suites = 3
 min_ui_invariant_suites = 2
 min_ui_invariant_tags = 10
 min_ui_variant_cells = 20
-min_protocol_fake_harnesses = 2
+min_protocol_fake_harnesses = 5
 min_mutant_kill_rate_pct = 0.00
 min_mutant_covered_crates = 0
 

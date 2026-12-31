@@ -1,0 +1,4 @@
+[models]
+default = "gemini/gemini-2.5-flash"
+[ui]
+theme = "dark"

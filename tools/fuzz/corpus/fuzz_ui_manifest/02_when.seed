@@ -1,0 +1,1 @@
+editorFocus && !inputDisabled || (view == 'chat' && mod)

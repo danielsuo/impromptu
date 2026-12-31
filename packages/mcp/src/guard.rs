@@ -372,6 +372,9 @@ pub fn truncate_utf8(input: &str, max_bytes: usize) -> (String, bool) {
         cut -= 1;
     }
     let suffix = format!("\n\n[mcp output truncated: showed {cut} of {total} bytes]");
+    if suffix.len() > max_bytes {
+        return (input[..end].to_string(), true);
+    }
     let mut out = String::with_capacity(cut + suffix.len());
     out.push_str(&input[..cut]);
     out.push_str(&suffix);

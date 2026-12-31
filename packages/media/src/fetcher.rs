@@ -1535,7 +1535,7 @@ fn parse_xml_attrs(raw: &str) -> Vec<(String, String)> {
     let bytes = raw.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
             i += 1;
         }
         if i >= bytes.len() {

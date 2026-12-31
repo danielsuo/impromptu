@@ -1,0 +1,8 @@
+---
+name: demo-skill
+description: Demonstrates YAML frontmatter.
+tags:
+  - demo
+---
+# Demo
+Run steps.

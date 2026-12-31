@@ -768,6 +768,51 @@ else
   fail "duplicate FN/FNDA / dotfile / #[cfg(test)] regression check failed"
 fi
 
+# Multi-crate tools/fuzz/ discovery attributes targets strictly (no blanket dep credit).
+TF_WS="${TMP_ROOT}/tf_ws"
+cp -R "${WS}" "${TF_WS}"
+rm -rf "${TF_WS}/fuzz"
+mkdir -p "${TF_WS}/tools/fuzz/fuzz_targets"
+cat > "${TF_WS}/tools/fuzz/Cargo.toml" <<'EOF'
+[package]
+name = "impromptu_fuzz"
+version = "0.0.1"
+[dependencies]
+impromptu_core = { path = "../../core" }
+impromptu_store = { path = "../../state/store" }
+impromptu_acp = { path = "../../packages/acp" }
+[[bin]]
+name = "fuzz_core_custom"
+path = "fuzz_targets/fuzz_core_custom.rs"
+[[bin]]
+name = "fuzz_store"
+path = "fuzz_targets/fuzz_store.rs"
+EOF
+cat > "${TF_WS}/tools/fuzz/fuzz_targets/fuzz_core_custom.rs" <<'EOF'
+// fuzz-crate: impromptu_core
+fn main() {}
+EOF
+cat > "${TF_WS}/tools/fuzz/fuzz_targets/fuzz_store.rs" <<'EOF'
+fn main() {}
+EOF
+TF_JSON="${TMP_ROOT}/tf_report.json"
+expect_pass "tools/fuzz multi-crate assurance scan" \
+  --root "${TF_WS}" --assurance --json-out "${TF_JSON}"
+if "${PYTHON_BIN}" - "${TF_JSON}" <<'PY'
+import json, pathlib, sys
+fz = json.loads(pathlib.Path(sys.argv[1]).read_text())["assurance"]["fuzz"]
+assert fz["target_count"] == 2, fz
+assert fz["covered_boundary_crates"] == ["impromptu_core", "impromptu_store"], fz
+assert "impromptu_acp" in fz["uncovered_boundary_crates"], fz
+by_name = {t["name"]: t["crate"] for t in fz["targets"]}
+assert by_name == {"fuzz_core_custom": "impromptu_core", "fuzz_store": "impromptu_store"}, by_name
+PY
+then
+  pass "tools/fuzz multi-crate strict attribution ignores unused deps"
+else
+  fail "tools/fuzz multi-crate strict attribution failed"
+fi
+
 echo "=== [test_coverage] ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if [[ "${FAIL_COUNT}" -ne 0 ]]; then
   exit 1

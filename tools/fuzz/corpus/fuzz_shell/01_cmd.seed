@@ -1,0 +1,1 @@
+echo hello && kill -9 42 | cat ~/.ssh/id_rsa

@@ -1,0 +1,4 @@
+data: {"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1}}
+
+data: [DONE]
+

@@ -2280,6 +2280,62 @@ def _parse_mutants_outcomes(
   }
 
 
+_FUZZ_CRATE_TAG_RE = re.compile(
+    r"^\s*//\s*fuzz-crate:\s*([A-Za-z0-9_-]+)\s*$", re.M
+)
+
+
+def _resolve_fuzz_target_crates(
+    target_name: str,
+    target_path: Path,
+    owner_crate: str | None,
+    deps: set[str],
+) -> list[str]:
+  """Attribute a fuzz target strictly to the workspace crate(s) it exercises.
+
+  Single-crate fuzz manifests (`<crate>/fuzz/` or `len(deps) == 1`) preserve
+  direct attribution. Multi-crate manifests (such as `tools/fuzz/Cargo.toml`)
+  never blanket-credit unused dependencies: each target is matched against an
+  explicit `// fuzz-crate: <name>` marker, direct `<crate>::` reference in the
+  target source, or its `fuzz_<crate>` / `fuzz_<short>` stem, restricted to
+  declared `deps`.
+
+  Args:
+    target_name: Fuzz binary name or target file stem.
+    target_path: Path to the fuzz target Rust source file.
+    owner_crate: Owning crate name for `<crate>/fuzz/`, or None if shared.
+    deps: Workspace crate names declared in the fuzz manifest dependencies.
+
+  Returns:
+    Sorted list of attributed workspace crate names.
+  """
+  if owner_crate:
+    return [owner_crate]
+  if len(deps) <= 1:
+    return sorted(deps)
+  matched: set[str] = set()
+  if target_path.is_file():
+    try:
+      src = target_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+      src = ""
+    for m in _FUZZ_CRATE_TAG_RE.finditer(src):
+      cand = m.group(1)
+      if cand in deps:
+        matched.add(cand)
+    if not matched:
+      for dk in deps:
+        if re.search(rf"\b{re.escape(dk)}::", src):
+          matched.add(dk)
+  if not matched and target_name.startswith("fuzz_"):
+    stem = target_name[len("fuzz_") :]
+    for cand in (stem, f"impromptu_{stem}"):
+      if cand in deps:
+        matched.add(cand)
+        break
+  return sorted(matched)
+
+
 def analyze_assurance(
     root: Path,
     crates: list[CrateInfo],
@@ -2317,7 +2373,10 @@ def analyze_assurance(
 
   fuzz_targets: list[dict[str, Any]] = []
   fuzzed_crates: set[str] = set()
-  fuzz_dirs: list[tuple[Path, str | None]] = [(root / "fuzz", None)]
+  fuzz_dirs: list[tuple[Path, str | None]] = [
+      (root / "fuzz", None),
+      (root / "tools" / "fuzz", None),
+  ]
   for c in prod_crates:
     fuzz_dirs.append((root / c.rel / "fuzz", c.name))
   crate_names = {c.name for c in prod_crates}
@@ -2340,36 +2399,39 @@ def analyze_assurance(
         if isinstance(b, dict) and b.get("name"):
           bname = str(b["name"])
           bpath = str(b.get("path") or f"fuzz_targets/{bname}.rs")
-          rel = (fdir / bpath).relative_to(root).as_posix()
+          tpath = fdir / bpath
+          rel = tpath.relative_to(root).as_posix()
           seen_t.add(rel)
+          t_crates = _resolve_fuzz_target_crates(
+              bname, tpath, owner_crate, deps
+          )
           fuzz_targets.append({
               "name": bname,
               "path": rel,
-              "crate": (
-                  owner_crate or (sorted(deps)[0] if len(deps) == 1 else "")
-              ),
+              "crate": t_crates[0] if len(t_crates) == 1 else "",
               "manifest": ftoml.relative_to(root).as_posix(),
           })
-          if owner_crate:
-            fuzzed_crates.add(owner_crate)
-          fuzzed_crates.update(deps)
+          fuzzed_crates.update(t_crates)
     if tdir.is_dir():
       for entry in sorted(os.scandir(tdir), key=lambda e: e.name):
         if entry.is_file() and entry.name.endswith(".rs"):
-          rel = Path(entry.path).relative_to(root).as_posix()
+          tpath = Path(entry.path)
+          rel = tpath.relative_to(root).as_posix()
           if rel in seen_t:
             continue
+          bname = Path(entry.name).stem
+          t_crates = _resolve_fuzz_target_crates(
+              bname, tpath, owner_crate, deps
+          )
           fuzz_targets.append({
-              "name": Path(entry.name).stem,
+              "name": bname,
               "path": rel,
-              "crate": owner_crate or "",
+              "crate": t_crates[0] if len(t_crates) == 1 else "",
               "manifest": (
                   ftoml.relative_to(root).as_posix() if ftoml.is_file() else ""
               ),
           })
-          if owner_crate:
-            fuzzed_crates.add(owner_crate)
-          fuzzed_crates.update(deps)
+          fuzzed_crates.update(t_crates)
 
   # 2. Scan crate tests/ for proptest, stateright, fuzz, and fake_* harnesses.
   test_files: list[tuple[CrateInfo, Path]] = []

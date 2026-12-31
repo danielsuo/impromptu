@@ -1,0 +1,2 @@
+{ // comment
+  enabled: true, items: ['a', 'b',], }

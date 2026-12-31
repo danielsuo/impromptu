@@ -1,0 +1,4 @@
+[splits]
+train = ["task-a"]
+val = ["task-b"]
+test = ["task-c"]

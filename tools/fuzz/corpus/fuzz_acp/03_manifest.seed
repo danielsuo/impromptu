@@ -1,0 +1,4 @@
+name = "acp"
+version = "0.1.0"
+[setup]
+display_name = "ACP"

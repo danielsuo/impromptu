@@ -1,0 +1,1 @@
+/* comment */ :root { --imp-bg: #111; } @import url('x.css'); .a { color: var(--imp-bg); }

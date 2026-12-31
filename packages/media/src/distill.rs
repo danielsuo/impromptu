@@ -488,8 +488,8 @@ pub fn parse_distillation_json(raw: &str) -> Result<DistillationOutput, String> 
         let after = &trimmed[start + 7..];
         after.find("```").map_or(after, |end| &after[..end]).trim()
     } else if let Some(start) = trimmed.find('{') {
-        let end = trimmed.rfind('}').map(|i| i + 1).unwrap_or(trimmed.len());
-        &trimmed[start..end]
+        let after = &trimmed[start..];
+        after.rfind('}').map_or(after, |i| &after[..=i])
     } else {
         trimmed
     };

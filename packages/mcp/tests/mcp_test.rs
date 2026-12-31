@@ -1,5 +1,6 @@
 //! Hermetic integration tests for `impromptu_mcp` (`packages/mcp/`).
 
+mod fake_mcp_server;
 mod image_test;
 mod reconnect_test;
 use axum::body::Body;
@@ -240,6 +241,10 @@ fn guard_truncates_multibyte_utf8_and_redacts_error_secrets() {
     assert!(truncated);
     assert!(out.len() <= 260, "len={} > 260", out.len());
     assert!(out.contains("[mcp output truncated:"), "out={out}");
+
+    // Caps smaller than the truncation notice itself must still stay <= max_bytes on a char boundary.
+    assert_eq!(truncate_utf8("\0", 0), (String::new(), true));
+    assert_eq!(truncate_utf8("🦀🦀", 5), ("🦀".to_string(), true));
 
     let err_res = McpCallToolResult {
         content: vec![McpContentBlock {
@@ -682,6 +687,137 @@ async fn stdio_transport_shutdown_and_drop_reap_process_group_grandchildren() {
             drop(transport);
         }
         wait_for_exit(gpid).await;
+    }
+}
+
+/// Subprocess entrypoint invoked ONLY by `FakeMcpStdioHarness`'s generated wrapper script.
+#[test]
+#[ignore]
+fn fake_mcp_stdio_subprocess() {
+    fake_mcp_server::run_fake_mcp_stdio_from_env();
+}
+
+#[tokio::test]
+async fn fake_mcp_server_http_and_stdio_protocol_and_faults() {
+    use fake_mcp_server::{FakeMcpConfig, FakeMcpFault, FakeMcpHttpServer};
+
+    let srv = FakeMcpHttpServer::start(FakeMcpConfig {
+        expected_bearer: Some("test-mcp-token".to_string()),
+        sse_tool_calls: true,
+        ..Default::default()
+    })
+    .await;
+
+    // 1. Missing bearer token fails closed on connect.
+    let bad_mgr = McpManager::new().unwrap();
+    bad_mgr
+        .connect_all(McpConfig {
+            servers: BTreeMap::from([(
+                "unauth".to_string(),
+                McpServerConfig {
+                    url: Some(srv.url.clone()),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        })
+        .await;
+    assert!(bad_mgr.tool_decls().await.is_empty());
+    bad_mgr.shutdown().await;
+
+    // 2. Authenticated Streamable-HTTP: paginated tools, SSE call + notification, resources, prompts.
+    let mgr = McpManager::new().unwrap();
+    let mut rx = mgr.take_notification_rx().unwrap();
+    mgr.connect_all(McpConfig {
+        servers: BTreeMap::from([(
+            "fake".to_string(),
+            McpServerConfig {
+                url: Some(srv.url.clone()),
+                headers: BTreeMap::from([(
+                    "Authorization".to_string(),
+                    "Bearer test-mcp-token".to_string(),
+                )]),
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(mgr.tool_decls().await.len(), 2);
+    assert_eq!(
+        mgr.call_tool("mcp.fake.echo", json!({ "msg": "ping" }))
+            .await
+            .unwrap(),
+        "echo:ping"
+    );
+    let note = rx.try_recv().expect("expected SSE notification");
+    assert_eq!(note.method, "notifications/resources/updated");
+    assert!(mgr.call_tool("mcp.fake.fail", json!({})).await.is_err());
+    assert_eq!(mgr.list_resources("fake", None).await.unwrap().len(), 1);
+    assert_eq!(
+        mgr.read_resource("fake", "mem://readme").await.unwrap(),
+        "fake-mcp-resource-body"
+    );
+    assert!(mgr.read_resource("fake", "mem://missing").await.is_err());
+    assert_eq!(mgr.list_prompts("fake", None).await.unwrap().len(), 1);
+    assert!(mgr
+        .get_prompt("fake", "greet", Some(json!({ "who": "imp" })))
+        .await
+        .unwrap()
+        .contains("hello imp"));
+
+    // 3. Fault injection: JSON-RPC error, malformed JSON, HTTP 500.
+    srv.enqueue_fault(FakeMcpFault::JsonRpcError {
+        code: -32603,
+        message: "injected internal error".to_string(),
+    });
+    assert!(mgr.call_tool("mcp.fake.echo", json!({})).await.is_err());
+
+    srv.enqueue_fault(FakeMcpFault::MalformedJson);
+    assert!(mgr.call_tool("mcp.fake.echo", json!({})).await.is_err());
+
+    srv.enqueue_fault(FakeMcpFault::HttpStatus(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "boom".to_string(),
+    ));
+    assert!(mgr.call_tool("mcp.fake.echo", json!({})).await.is_err());
+
+    assert!(srv.recorded().iter().any(|r| {
+        r.method == "tools/call" && r.session_id.as_deref() == Some("fake-sess-1")
+    }));
+    mgr.shutdown().await;
+
+    // 4. Pure-Rust stdio fake MCP server round-trip.
+    #[cfg(unix)]
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let stdio = fake_mcp_server::FakeMcpStdioHarness::new(tmp.path());
+        let smgr = McpManager::new().unwrap();
+        smgr.connect_all(McpConfig {
+            servers: BTreeMap::from([(
+                "local".to_string(),
+                McpServerConfig {
+                    command: vec![stdio.bin_path.to_string_lossy().into_owned()],
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(
+            smgr.call_tool("mcp.local.echo", json!({ "msg": "stdio" }))
+                .await
+                .unwrap(),
+            "echo:stdio"
+        );
+        assert_eq!(
+            smgr.read_resource("local", "mem://readme").await.unwrap(),
+            "fake-mcp-resource-body"
+        );
+        smgr.shutdown().await;
+        let methods = stdio.read_methods();
+        assert!(methods.iter().any(|m| m == "initialize"));
+        assert!(methods.iter().any(|m| m == "tools/call"));
     }
 }
 

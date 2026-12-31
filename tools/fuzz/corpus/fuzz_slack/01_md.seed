@@ -1,0 +1,7 @@
+# Title
+
+**bold** _italic_ [link](https://example.com)
+
+```rust
+fn main() {}
+```

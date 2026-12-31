@@ -1,0 +1,3 @@
+[[ui.blocks]]
+kind = "fuzz.card"
+title = "Card"

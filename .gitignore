@@ -4,6 +4,8 @@
 /clients/mobile/bundle/
 /clients/mobile/rust/target/
 /clients/mobile/push-relay/target/
+/tools/fuzz/target/
+/tools/fuzz/artifacts/
 Cargo.lock
 .DS_Store
 *.swp

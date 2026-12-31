@@ -2,6 +2,8 @@
 //! `contract:agent_runtime@1`, and out-of-process `core::rpc` v1 integration tests for
 //! `packages/claude` (`impromptu_claude`).
 
+mod fake_claude_server;
+
 use hmac::{Hmac, Mac};
 use impromptu_claude::{
     api_key_credential, classify_claude_tool_door, classify_context_tier, claude_config_schema,
@@ -4301,4 +4303,125 @@ fn claude_single_gate_mcp_rejects_ambiguous_padded_and_bare_policy_tools() {
         has_bearer_auth: false,
     }])
     .is_err());
+}
+
+/// Subprocess entrypoint invoked ONLY by `FakeClaudeHarness`'s generated `fake-claude` wrapper.
+#[test]
+#[ignore]
+fn fake_claude_server_subprocess() {
+    fake_claude_server::run_fake_claude_from_env();
+}
+
+#[tokio::test]
+async fn fake_claude_server_end_to_end_protocol_and_fault_injection() {
+    use fake_claude_server::{FakeClaudeConfig, FakeClaudeHarness};
+
+    let tmp = TempDir::new().unwrap();
+    let cwd = tmp.path().join("work");
+    fs::create_dir_all(&cwd).unwrap();
+    let harness = FakeClaudeHarness::new(tmp.path(), &FakeClaudeConfig::default());
+
+    let ver_out = std::process::Command::new(&harness.bin_path)
+        .arg("--version")
+        .output()
+        .expect("run fake-claude --version");
+    assert!(ver_out.status.success());
+    assert!(String::from_utf8_lossy(&ver_out.stdout).contains("2.1.12"));
+
+    let rt = ClaudeRuntime::new(hermetic_opts(
+        tmp.path(),
+        &harness.bin_path,
+        BTreeMap::new(),
+        None,
+    ))
+    .unwrap();
+    let (sink, mut col) = EventCollector::pair();
+    let handle = rt
+        .open_session(base_spec("s-fake-proto", &cwd), sink)
+        .await
+        .expect("open session against fake_claude_server");
+    let rsid = handle.runtime_session_id.clone();
+
+    // 1. Model override + stream_event deltas + injected malformed NDJSON line resilience.
+    let mut t1 = turn_text("t-1", "STREAM_TEXT MALFORMED_LINE");
+    t1.model_override = Some("opus".into());
+    rt.start_turn(&rsid, t1).await.expect("start t-1");
+    let evs1 = col.recv_until_turn_completed(5_000).await;
+    let ckpt1 = evs1
+        .iter()
+        .find_map(|ev| match ev {
+            AgentEvent::TurnCompleted {
+                status: TurnCompletionStatus::Completed,
+                message,
+                checkpoint,
+                ..
+            } => {
+                assert_eq!(message.as_deref(), Some("ok:create:opus:1"));
+                checkpoint.clone()
+            }
+            _ => None,
+        })
+        .expect("expected completed turn with checkpoint");
+    assert_eq!(ckpt1.runtime_ref.as_deref(), Some("fake_ckpt_1"));
+    let reverted = rt.revert_session(&rsid, &ckpt1).await.expect("revert");
+    assert_eq!(reverted.runtime_ref.as_deref(), Some("fake_ckpt_1"));
+
+    // 2. Server-initiated `can_use_tool` permission control_request -> deny round-trip.
+    rt.start_turn(&rsid, turn_text("t-2", "APPROVE_BASH"))
+        .await
+        .expect("start t-2");
+    let (_, req) = col.recv_until_interaction(5_000).await;
+    rt.reply_interaction(
+        &rsid,
+        InteractionDecision::deny(&req.interaction_id, "blocked by test"),
+    )
+    .await
+    .expect("reply deny");
+    let evs2 = col.recv_until_turn_completed(5_000).await;
+    assert!(evs2.iter().any(|ev| matches!(
+        ev,
+        AgentEvent::TurnCompleted {
+            status: TurnCompletionStatus::Completed,
+            message: Some(m),
+            ..
+        } if m == "perm:deny:2"
+    )));
+
+    // 3. Injected error result frame fails the turn cleanly.
+    rt.start_turn(&rsid, turn_text("t-3", "ERROR_RESULT"))
+        .await
+        .expect("start t-3");
+    let evs3 = col.recv_until_turn_completed(5_000).await;
+    assert!(evs3.iter().any(|ev| matches!(
+        ev,
+        AgentEvent::TurnCompleted {
+            status: TurnCompletionStatus::Failed,
+            ..
+        }
+    )));
+
+    // 4. Injected abrupt non-zero crash surfaces as a failed turn.
+    rt.start_turn(&rsid, turn_text("t-4", "CRASH_NOW"))
+        .await
+        .expect("start t-4");
+    let evs4 = col.recv_until_turn_completed(5_000).await;
+    assert!(evs4.iter().any(|ev| matches!(
+        ev,
+        AgentEvent::TurnCompleted {
+            status: TurnCompletionStatus::Failed,
+            ..
+        }
+    )));
+
+    let _ = rt.close_session(&rsid).await;
+    let spawns = harness.read_spawns();
+    assert_eq!(spawns.len(), 1);
+    assert_eq!(spawns[0]["mode"], json!("create"));
+    let inbound = harness.read_inbound();
+    assert!(inbound
+        .iter()
+        .any(|m| m.pointer("/request/subtype") == Some(&json!("set_model"))));
+    assert!(inbound
+        .iter()
+        .any(|m| m.pointer("/request/subtype") == Some(&json!("rewind_files"))));
 }

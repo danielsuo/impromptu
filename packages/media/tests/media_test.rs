@@ -2394,3 +2394,25 @@ async fn standalone_media_plugin_rpc_serves_tools_status_reload_and_poller_lifec
     client.close();
     server.await.expect("join").expect("serve_io clean exit");
 }
+
+#[test]
+fn xml_attr_parser_terminates_on_stray_slashes() {
+    let xml = r#"<rss / version="2.0"><channel><item a/b //><item a/b / c="1"><title>Ok</title><link / href="https://example.com/x" //></item></channel></rss>"#;
+    let entries = parse_rss_or_atom_feed(xml).expect("parse rss with stray slashes");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].link, "https://example.com/x");
+
+    let segs = parse_timedtext_xml(r#"<transcript><text / start="1.5" a/b>hi</text></transcript>"#);
+    assert_eq!(segs.len(), 1);
+    assert_eq!(segs[0].text, "hi");
+
+    for enc in [None, Some(""), Some("identity")] {
+        assert!(
+            impromptu_media::decode_bounded_encoding(b"0123456789", enc, 4, "https://example.com")
+                .is_err(),
+            "identity/empty encoding must enforce max_bytes for {enc:?}"
+        );
+    }
+
+    assert!(impromptu_media::parse_distillation_json("} before {").is_err());
+}

@@ -854,6 +854,11 @@ pub fn decode_bounded_encoding(
 ) -> Result<Vec<u8>, MediaHttpError> {
     let enc = encoding.unwrap_or("").trim();
     if enc.is_empty() || enc == "identity" {
+        if raw.len() > max_bytes {
+            return Err(MediaHttpError::size_limit(format!(
+                "response body exceeded {max_bytes} byte cap for '{url}'"
+            )));
+        }
         return Ok(raw.to_vec());
     }
     let cap = (max_bytes as u64).saturating_add(1);

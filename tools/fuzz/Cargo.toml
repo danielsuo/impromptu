@@ -1,0 +1,251 @@
+[package]
+name = "impromptu_fuzz"
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Boundary fuzz harnesses, seed corpora, and deterministic smoke tests for Impromptu."
+autobins = false
+autotests = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone Cargo workspace outside root Cargo.toml (matching clients/mobile/push-relay and
+# standard cargo-fuzz layout) so root workspace builds/tests never link 27 fuzz binaries or pull
+# in libfuzzer-sys, and cargo-mutants stays scoped to production crates.
+[workspace]
+resolver = "2"
+
+[workspace.lints.rust]
+rust_2018_idioms = { level = "warn", priority = -1 }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(split_store_sqlite)'] }
+unsafe_op_in_unsafe_fn = "deny"
+unused_lifetimes = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+await_holding_lock = "warn"
+dbg_macro = "deny"
+lossy_float_literal = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "deny"
+
+[workspace.dependencies]
+flate2 = "1"
+libfuzzer-sys = "0.4"
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
+
+[features]
+default = []
+# Enable real libFuzzer entrypoints for `cargo fuzz run --fuzz-dir tools/fuzz --features libfuzzer <target>`.
+# Kept off by default so `cargo test --manifest-path tools/fuzz/Cargo.toml --lib` links cleanly
+# against libtest without compiling or clashing with libfuzzer.a's `main`.
+libfuzzer = ["dep:libfuzzer-sys"]
+
+[lib]
+name = "impromptu_fuzz"
+path = "src/lib.rs"
+
+[dependencies]
+flate2.workspace = true
+libfuzzer-sys = { workspace = true, optional = true }
+serde_json.workspace = true
+tempfile.workspace = true
+
+impromptu = { path = "../../imp" }
+impromptu_acp = { path = "../../packages/acp" }
+impromptu_claude = { path = "../../packages/claude" }
+impromptu_codemode = { path = "../../packages/codemode" }
+impromptu_codex = { path = "../../packages/codex" }
+impromptu_computer = { path = "../../packages/computer" }
+impromptu_core = { path = "../../core" }
+impromptu_cos = { path = "../../packages/cos" }
+impromptu_eval = { path = "../eval" }
+impromptu_flywheel = { path = "../../packages/flywheel" }
+impromptu_gemini = { path = "../../packages/gemini" }
+impromptu_github = { path = "../../packages/github" }
+impromptu_mcp = { path = "../../packages/mcp" }
+impromptu_media = { path = "../../packages/media" }
+impromptu_net = { path = "../../packages/net" }
+impromptu_postgres_store = { path = "../../state/postgres" }
+impromptu_services = { path = "../../packages/services" }
+impromptu_shell = { path = "../../packages/shell" }
+impromptu_skills = { path = "../../packages/skills" }
+impromptu_slack = { path = "../../packages/slack" }
+impromptu_speech2text = { path = "../../packages/speech2text" }
+impromptu_store = { path = "../../state/store" }
+impromptu_store_http = { path = "../../state/http" }
+impromptu_swarm = { path = "../../packages/swarm", features = ["store"] }
+impromptu_tape = { path = "../../packages/tape" }
+impromptu_ui = { path = "../../clients/web" }
+impromptu_ui_manifest = { path = "../../clients/web/manifest" }
+
+[[bin]]
+name = "fuzz_impromptu"
+path = "fuzz_targets/fuzz_impromptu.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_acp"
+path = "fuzz_targets/fuzz_acp.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_claude"
+path = "fuzz_targets/fuzz_claude.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_codemode"
+path = "fuzz_targets/fuzz_codemode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_codex"
+path = "fuzz_targets/fuzz_codex.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_computer"
+path = "fuzz_targets/fuzz_computer.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_core"
+path = "fuzz_targets/fuzz_core.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_cos"
+path = "fuzz_targets/fuzz_cos.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_eval"
+path = "fuzz_targets/fuzz_eval.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_flywheel"
+path = "fuzz_targets/fuzz_flywheel.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_gemini"
+path = "fuzz_targets/fuzz_gemini.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_github"
+path = "fuzz_targets/fuzz_github.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_mcp"
+path = "fuzz_targets/fuzz_mcp.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_media"
+path = "fuzz_targets/fuzz_media.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_net"
+path = "fuzz_targets/fuzz_net.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_postgres_store"
+path = "fuzz_targets/fuzz_postgres_store.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_services"
+path = "fuzz_targets/fuzz_services.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_shell"
+path = "fuzz_targets/fuzz_shell.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_skills"
+path = "fuzz_targets/fuzz_skills.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_slack"
+path = "fuzz_targets/fuzz_slack.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_speech2text"
+path = "fuzz_targets/fuzz_speech2text.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_store"
+path = "fuzz_targets/fuzz_store.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_store_http"
+path = "fuzz_targets/fuzz_store_http.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_swarm"
+path = "fuzz_targets/fuzz_swarm.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_tape"
+path = "fuzz_targets/fuzz_tape.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_ui"
+path = "fuzz_targets/fuzz_ui.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_ui_manifest"
+path = "fuzz_targets/fuzz_ui_manifest.rs"
+test = false
+doc = false
+
+[lints]
+workspace = true

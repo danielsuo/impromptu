@@ -1,0 +1,5 @@
+schema_version = 1
+provider = "fuzz"
+[[loops]]
+id = "triage"
+entry = "start"

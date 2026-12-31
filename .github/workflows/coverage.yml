@@ -415,6 +415,7 @@ jobs:
     needs: [coverage]
     if: >-
       always() && !cancelled() && (
+        github.event_name == 'pull_request' ||
         needs.coverage.outputs.has_gaps == 'true' ||
         needs.coverage.outputs.below_target == 'true' ||
         needs.coverage.outputs.changed_rust == 'true' ||
@@ -514,23 +515,42 @@ jobs:
             cargo test -p "${pkg}" "${FEAT_ARGS[@]}" --test "${tgt}"
           done
 
-      - name: Compile-check discovered fuzz targets
+      - name: Compile-check & smoke-test discovered fuzz targets
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BELOW_TARGET: ${{ needs.coverage.outputs.below_target }}
+          LOW_COV_CHANGED: ${{ needs.coverage.outputs.low_coverage_changed }}
+          HAS_GAPS: ${{ needs.coverage.outputs.has_gaps }}
         run: |
           set -euo pipefail
+          if [[ "${EVENT_NAME}" == "schedule" || "${LOW_COV_CHANGED}" == "true" ]]; then
+            export IMP_FUZZ_MUTATIONS=4000
+          elif [[ "${BELOW_TARGET}" == "true" || "${HAS_GAPS}" == "true" ]]; then
+            export IMP_FUZZ_MUTATIONS=2000
+          else
+            export IMP_FUZZ_MUTATIONS=1000
+          fi
           mapfile -t FUZZ_MANIFESTS < <(
             find . -maxdepth 4 -path '*/target/*' -prune -o \
               -path '*/fuzz/Cargo.toml' -type f -print | LC_ALL=C sort
           )
           if [[ "${#FUZZ_MANIFESTS[@]}" -eq 0 ]]; then
-            echo "ℹ 0 fuzz/Cargo.toml manifests present yet (tracked by coverage_ratchet.toml [assurance])."
-            echo "- Fuzz compile check: 0 manifests discovered (ratcheted in \`[assurance]\`)." >> "${GITHUB_STEP_SUMMARY}"
-          else
-            for mf in "${FUZZ_MANIFESTS[@]}"; do
-              echo "▶ Checking fuzz targets in ${mf}"
-              cargo check --manifest-path "${mf}" --bins
-            done
-            echo "- Fuzz compile check: ${#FUZZ_MANIFESTS[@]} manifest(s) compiled cleanly." >> "${GITHUB_STEP_SUMMARY}"
+            echo "No fuzz/Cargo.toml manifests discovered" >&2
+            exit 1
           fi
+          for mf in "${FUZZ_MANIFESTS[@]}"; do
+            echo "▶ Checking fuzz target binaries in ${mf}"
+            cargo check --manifest-path "${mf}" --target-dir target --bins
+            if grep -qE '^libfuzzer[[:space:]]*=' "${mf}"; then
+              echo "▶ Checking libFuzzer entrypoints in ${mf}"
+              cargo check --manifest-path "${mf}" --target-dir target --bins --features libfuzzer
+            fi
+            if [[ -f "$(dirname "${mf}")/src/lib.rs" ]]; then
+              echo "▶ Running deterministic fuzz corpus + smoke suite in ${mf} (IMP_FUZZ_MUTATIONS=${IMP_FUZZ_MUTATIONS})"
+              cargo test --manifest-path "${mf}" --target-dir target --lib
+            fi
+          done
+          echo "- Fuzz smoke: ${#FUZZ_MANIFESTS[@]} manifest(s) compiled & passed (\`IMP_FUZZ_MUTATIONS=${IMP_FUZZ_MUTATIONS}\`)." >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Enforce declarative surface & assurance ratchet
         run: |

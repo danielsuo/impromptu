@@ -1,5 +1,7 @@
 //! Behavioral tests for `impromptu_gemini` (`impromptu-gemini`, `GeminiModel`, discovery & probing).
 
+mod fake_gemini_server;
+
 use agent_test_common::http::{LoopbackServer, Resp};
 use agent_test_common::{env_lock, find_runfile, EnvRestore};
 use impromptu_core::agent::{
@@ -3644,4 +3646,118 @@ async fn default_model_fallback_and_builtin_catalog_when_unset() {
         srv.recorded()[0].path,
         format!("/v1beta/models/{DEFAULT_GEMINI_MODEL}:generateContent")
     );
+}
+
+#[tokio::test] // allow_core_test
+async fn fake_gemini_server_end_to_end_protocol_and_fault_injection() {
+    use fake_gemini_server::{
+        FakeGeminiConfig, FakeGeminiFault, FakeGeminiReply, FakeGeminiServer,
+    };
+    use impromptu_gemini::retry::GeminiRetryConfig;
+
+    let key = "test-fake-gemini-key";
+    let srv = FakeGeminiServer::start(FakeGeminiConfig {
+        expected_api_key: Some(key.to_string()),
+        ..Default::default()
+    })
+    .await;
+
+    let no_retry = GeminiRetryConfig { max_retries: 0, ..Default::default() };
+
+    // 1. Auth rejection fails closed with 401.
+    let bad_model = GeminiModel::new(GeminiConfig {
+        base_url: Some(srv.base_url().to_string()),
+        api_key: Some("wrong-key".to_string()),
+        stream: Some(false),
+        retry: no_retry.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    let auth_err = bad_model
+        .complete_model("gemini/gemini-2.5-flash", &[Message::user("hi")], &[], &mut |_| {})
+        .await
+        .expect_err("wrong api key must fail");
+    assert_eq!(auth_err.status(), Some(401));
+
+    // 2. Paginated /v1beta/models catalog discovery filters out non-generateContent models.
+    let unary_cfg = GeminiConfig {
+        base_url: Some(srv.base_url().to_string()),
+        api_key: Some(key.to_string()),
+        stream: Some(false),
+        retry: no_retry.clone(),
+        ..Default::default()
+    };
+    let report = discover_gemini_models(&unary_cfg).await.expect("discover models");
+    assert_eq!(report.models.len(), 2);
+
+    // 3. Unary :generateContent with thought + functionCall.
+    srv.enqueue_reply(
+        FakeGeminiReply::text("done")
+            .with_thought("check", 2)
+            .with_function_call("lookup", json!({ "q": "rust" })),
+    );
+    let unary = GeminiModel::new(unary_cfg).unwrap();
+    let rep = unary
+        .complete_model("gemini/gemini-2.5-flash", &[Message::user("hi")], &[], &mut |_| {})
+        .await
+        .expect("unary completion");
+    assert_eq!(rep.thought, "check");
+    assert_eq!(rep.text, "done");
+    assert_eq!(rep.calls.len(), 1);
+    assert_eq!(rep.calls[0].name, "lookup");
+
+    // 4. Streaming :streamGenerateContent SSE with thought + text.
+    srv.enqueue_reply(FakeGeminiReply::text("streamed").with_thought("plan", 3));
+    let sse = GeminiModel::new(GeminiConfig {
+        base_url: Some(srv.base_url().to_string()),
+        api_key: Some(key.to_string()),
+        stream: Some(true),
+        retry: no_retry,
+        ..Default::default()
+    })
+    .unwrap();
+    let sse_rep = sse
+        .complete_model("gemini/gemini-2.5-pro", &[Message::user("hi")], &[], &mut |_| {})
+        .await
+        .expect("sse completion");
+    assert_eq!(sse_rep.thought, "plan");
+    assert_eq!(sse_rep.text, "streamed");
+
+    // 5. Deterministic fault injection: 429, 503, malformed JSON, malformed SSE.
+    srv.enqueue_fault(FakeGeminiFault::RateLimited {
+        message: "quota hit".to_string(),
+        retry_delay: "1s".to_string(),
+    });
+    let err_429 = unary
+        .complete_model("gemini/gemini-2.5-flash", &[Message::user("hi")], &[], &mut |_| {})
+        .await
+        .expect_err("429 must fail");
+    assert_eq!(err_429.status(), Some(429));
+
+    srv.enqueue_fault(FakeGeminiFault::HttpError {
+        status: 503,
+        code_name: "UNAVAILABLE".to_string(),
+        message: "backend down".to_string(),
+    });
+    let err_503 = unary
+        .complete_model("gemini/gemini-2.5-flash", &[Message::user("hi")], &[], &mut |_| {})
+        .await
+        .expect_err("503 must fail");
+    assert_eq!(err_503.status(), Some(503));
+
+    srv.enqueue_fault(FakeGeminiFault::MalformedJson);
+    let err_json = unary
+        .complete_model("gemini/gemini-2.5-flash", &[Message::user("hi")], &[], &mut |_| {})
+        .await
+        .expect_err("malformed JSON must fail");
+    assert!(matches!(err_json, GeminiError::InvalidResponse { .. }), "{err_json:?}");
+
+    srv.enqueue_fault(FakeGeminiFault::MalformedSse);
+    let err_sse = sse
+        .complete_model("gemini/gemini-2.5-pro", &[Message::user("hi")], &[], &mut |_| {})
+        .await
+        .expect_err("malformed SSE must fail");
+    assert!(matches!(err_sse, GeminiError::InvalidResponse { .. }), "{err_sse:?}");
+
+    assert!(srv.recorded().iter().any(|r| r.path.contains("pageToken=p2")));
 }
