@@ -3522,14 +3522,25 @@ for needle in (
     "func scrollViewDidScroll(_ scrollView: UIScrollView)",
     "isResettingZoneAScrollOffset",
     "SafeInsets.dockedKeyboardOverlap(",
+    "SafeInsets.keyboardTransition(",
+    "SafeInsets.shouldPinOuterScrollOffset(",
+    "UIResponder.keyboardWillShowNotification",
     "UIResponder.keyboardDidChangeFrameNotification",
     "UIResponder.keyboardDidShowNotification",
+    "UIResponder.keyboardDidHideNotification",
+    "handleKeyboardDidHide",
+    "UIView.performWithoutAnimation",
+    "bounds.origin",
+    "windowScene?.screen",
+    "zoneAWebView?.endEditing(true)",
+    "zoneBContainer.endEditing(true)",
     "data-imp-host-kb",
     "data-imp-host-height",
     "layoutShrink",
     "effectiveKb",
 ):
     assert needle in rvc, f"RootViewController.swift missing inline-keyboard guard: {needle}"
+assert "forceZoneAResync" not in rvc, "RootViewController must resync Zone A, Zone B, and Demo together (not Zone A only)"
 assert not re.search(r"if insets\.keyboard == 0\s*\{\s*zoneAWebView\.resetKeyboardScrollOffsetIfUnzoomed\(\)", rvc), (
     "RootViewController.updateZoneAInsets must pin unzoomed Zone A scrollView while keyboard is open too"
 )
@@ -3539,12 +3550,59 @@ qr_fn = rvc[rvc.index("private func presentQRScanner()"):rvc.index("private func
 assert "view.endEditing(true)" in qr_fn, "presentQRScanner must dismiss active keyboard before presenting"
 
 bridge = (root / "clients/mobile/ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift").read_text(encoding="utf-8")
-assert "public static func dockedKeyboardOverlap(" in bridge
-assert "function computeEffectiveKb(rawKb)" in bridge
-assert "addListener.call(window, 'resize'" in bridge
+for needle in (
+    "public static func dockedKeyboardOverlap(",
+    "public static func keyboardTransition(",
+    "public static func shouldPinOuterScrollOffset(",
+    "public func toEventJSONValue(hostHeight:",
+    "function computeEffectiveKb(rawKb)",
+    "function makeEffectiveInsets(ins, effKb)",
+    "function resetOuterScroll(",
+    "function dispatchInsetResize()",
+    "data-imp-host-kb",
+    "data-imp-host-height",
+    "window.scrollTo(0, 0)",
+    "addListener.call(window, 'resize'",
+    "addListener.call(window, 'scroll'",
+):
+    assert needle in bridge, f"BridgeEnvelope.swift missing keyboard-viewport guard: {needle}"
+
+ivm = (ios_app / "InstanceViewManager.swift").read_text(encoding="utf-8")
+for needle in (
+    "UIScrollViewDelegate",
+    "wv.scrollView.delegate = self",
+    "wv.scrollView.delegate = nil",
+    "func scrollViewDidScroll(_ scrollView: UIScrollView)",
+    "isResettingScrollOffset",
+    "toEventJSONValue(hostHeight:",
+):
+    assert needle in ivm, f"InstanceViewManager.swift missing Zone B keyboard-viewport guard: {needle}"
+assert not re.search(r"if insets\.keyboard == 0\s*\{\s*resetKeyboardScrollOffsetIfUnzoomed\(\)", ivm), (
+    "InstanceViewManager.updateInsets must pin unzoomed Zone B scrollView while keyboard is open too"
+)
 
 demo = (ios_app / "EmbeddedDemoServer.swift").read_text(encoding="utf-8")
-assert "layoutShrink" in demo and "effectiveKb" in demo, "EmbeddedDemoServer fallback must deduplicate layout-viewport shrink"
+for needle in (
+    "UIScrollViewDelegate",
+    "wv.scrollView.delegate = self",
+    "wv.scrollView.delegate = nil",
+    "func scrollViewDidScroll(_ scrollView: UIScrollView)",
+    "isResettingScrollOffset",
+    "toEventJSONValue(hostHeight:",
+    "data-imp-host-kb",
+    "data-imp-host-height",
+    "window.scrollTo(0, 0)",
+    "window.dispatchEvent(new Event('resize'))",
+    "layoutShrink",
+    "effectiveKb",
+):
+    assert needle in demo, f"EmbeddedDemoServer.swift missing Demo keyboard-viewport guard: {needle}"
+assert not re.search(r"if insets\.keyboard == 0\s*\{\s*resetKeyboardScrollOffsetIfUnzoomed\(\)", demo), (
+    "EmbeddedDemoServer.updateInsets must pin unzoomed Demo scrollView while keyboard is open too"
+)
+assert "guard insets != latestInsets else { return }" not in demo, (
+    "EmbeddedDemoServer.updateInsets must re-apply insets on keyboardDidShow/DidChangeFrame/DidHide resyncs"
+)
 
 app_ts = (root / "clients/mobile/src/app.ts").read_text(encoding="utf-8")
 assert "scrollIntoView(" not in app_ts, "Zone A must scroll only .imp-za-scroll instead of calling scrollIntoView()"

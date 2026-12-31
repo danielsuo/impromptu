@@ -4000,7 +4000,7 @@ describe('instance.wipeSpacePartition and isValidWorkbenchSpaceId', () => {
     };
     const runSwiftInset = (
       script: string,
-      env: { innerHeight: number; scale: number; scrollY: number; keyboard: number; hostHeight: number },
+      env: { innerHeight: number; scale: number; scrollY: number; keyboard: number; hostHeight: number; offsetTop?: number },
     ) => {
       const attrs = new Map<string, string>();
       const styles = new Map<string, string>();
@@ -4028,7 +4028,7 @@ describe('instance.wipeSpacePartition and isValidWorkbenchSpaceId', () => {
           innerHeight: env.innerHeight,
           scrollX: 0,
           scrollY: env.scrollY,
-          visualViewport: { scale: env.scale },
+          visualViewport: { scale: env.scale, offsetTop: env.offsetTop ?? 0, offsetLeft: 0 },
           scrollTo: (x: number, y: number) => { scrolls.push([x, y]); },
           dispatchEvent: () => { resizes += 1; },
         },
@@ -4052,9 +4052,23 @@ describe('instance.wipeSpacePartition and isValidWorkbenchSpaceId', () => {
     assert.equal(rvcZoomed.styles.get('--imp-inset-kb'), '336px');
     assert.deepEqual(rvcZoomed.scrolls, [], 'pinch-zoomed scroll offset must not be reset');
 
+    const rvcVvPan = runSwiftInset(rvcScript, { innerHeight: 874, scale: 1, scrollY: 0, keyboard: 0, hostHeight: 874, offsetTop: 180 });
+    assert.deepEqual(rvcVvPan.scrolls, [[0, 0]], 'Zone A resets visualViewport.offsetTop pan even when scrollY is 0');
+
     const demoScript = extractSwiftScript('ios/App/EmbeddedDemoServer.swift', 'private func applyInsetsIfLoaded()');
-    assert.equal(runSwiftInset(demoScript, { innerHeight: 538, scale: 1, scrollY: 0, keyboard: 336, hostHeight: 874 }).styles.get('--imp-inset-kb'), '0px');
+    const demoShrunk = runSwiftInset(demoScript, { innerHeight: 538, scale: 1, scrollY: 120, keyboard: 336, hostHeight: 874 });
+    assert.equal(demoShrunk.styles.get('--imp-inset-kb'), '0px');
+    assert.equal(demoShrunk.attrs.get('data-imp-host'), 'ios');
+    assert.equal(demoShrunk.attrs.get('data-imp-host-kb'), '336');
+    assert.equal(demoShrunk.attrs.get('data-imp-host-height'), '874');
+    assert.deepEqual(demoShrunk.scrolls, [[0, 0]]);
+    assert.equal(demoShrunk.resizes, 1);
     assert.equal(runSwiftInset(demoScript, { innerHeight: 874, scale: 1, scrollY: 0, keyboard: 336, hostHeight: 874 }).styles.get('--imp-inset-kb'), '336px');
+    assert.deepEqual(
+      runSwiftInset(demoScript, { innerHeight: 874, scale: 1.5, scrollY: 160, keyboard: 0, hostHeight: 874, offsetTop: 80 }).scrolls,
+      [],
+      'Demo fallback preserves pinch-zoomed scroll offset',
+    );
 
     // Execute the actual BridgeEnvelope.swift computeEffectiveKb + applyInsetVars snippet (Zone B & Demo).
     const bridgeSrc = readFileSync(resolve(MOBILE_DIR, 'ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift'), 'utf8');
@@ -4086,6 +4100,13 @@ describe('instance.wipeSpacePartition and isValidWorkbenchSpaceId', () => {
     bState.activeTag = 'INPUT';
     bState.innerHeight = 538;
     assert.equal(bEff(0), 0);
+    bApply({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336 });
+    assert.equal(bStyles.get('--imp-inset-kb'), '0px');
+    // Blur-before-expand dismiss + rapid re-focus must not poison insetBaseH down to 538.
+    bState.activeTag = '';
+    bApply({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0 });
+    assert.equal(bStyles.get('--imp-inset-kb'), '0px');
+    bState.activeTag = 'INPUT';
     bApply({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336 });
     assert.equal(bStyles.get('--imp-inset-kb'), '0px');
     bState.innerHeight = 874;

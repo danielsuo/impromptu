@@ -225,7 +225,7 @@ enum OfflineOpenOutcome {
 
 /// One isolated Zone B `InstanceView` bound to a single `pairing_id` and `WKWebsiteDataStore(forIdentifier:)`.
 @MainActor
-final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply {
+final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply, UIScrollViewDelegate {
     let pairingId: String
     let pairingUUID: UUID
     let serverURL: NormalizedServerURL
@@ -253,6 +253,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     private var hasCompletedOnlineLoad = false
     private var nativeIntakeState = NativeIntakeSlotState()
     private var isPaused = false
+    private var isResettingScrollOffset = false
     private var watchdogTask: Task<Void, Never>?
     private var refreshTimerTask: Task<Void, Never>?
     private var pendingOfflineOpen: CheckedContinuation<OfflineOpenOutcome, Never>?
@@ -328,6 +329,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         wv.translatesAutoresizingMaskIntoConstraints = false
         wv.navigationDelegate = self
         wv.uiDelegate = self
+        wv.scrollView.delegate = self
         wv.allowsBackForwardNavigationGestures = false
         wv.scrollView.contentInsetAdjustmentBehavior = .never
         wv.scrollView.keyboardDismissMode = .interactive
@@ -563,7 +565,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             initialConstraints: owner?.currentEnvironment().hostConstraints
         )
         emitEvent(kind: "disarmOfflineGuard", payload: nil)
-        emitEvent(kind: "insets", payload: insets.toJSONValue())
+        emitInsets(insets)
         emitEvent(kind: "constraints", payload: latestConstraints.toJSONValue())
         for route in bufferedRoutes {
             emitEvent(kind: "deepLink", payload: route.toJSONValue())
@@ -724,6 +726,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             wv.stopLoading()
             wv.navigationDelegate = nil
             wv.uiDelegate = nil
+            wv.scrollView.delegate = nil
             let ucc = wv.configuration.userContentController
             ucc.removeScriptMessageHandler(forName: ImpromptuConstants.impHostHandlerName, contentWorld: .page)
             ucc.removeScriptMessageHandler(forName: ImpromptuConstants.nativeIntakeHandlerName, contentWorld: .page)
@@ -735,9 +738,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     }
 
     func updateInsets(_ insets: SafeInsets) {
-        if insets.keyboard == 0 {
-            resetKeyboardScrollOffsetIfUnzoomed()
-        }
+        resetKeyboardScrollOffsetIfUnzoomed()
         if insets != latestInsets {
             installBootstrapScript(
                 initialInsets: insets,
@@ -746,11 +747,29 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
                 rotateEventChannel: false
             )
         }
-        emitEvent(kind: "insets", payload: insets.toJSONValue())
+        emitInsets(insets)
+    }
+
+    private func emitInsets(_ insets: SafeInsets) {
+        let hostHeight = webView.map { Double($0.bounds.height) }
+        emitEvent(kind: "insets", payload: insets.toEventJSONValue(hostHeight: hostHeight))
     }
 
     func resetKeyboardScrollOffsetIfUnzoomed() {
         webView?.resetKeyboardScrollOffsetIfUnzoomed()
+    }
+
+    /// Zone B hosts the pinned `100dvh` Workbench shell that scrolls exclusively inside inner
+    /// containers. Pin unzoomed outer `WKScrollView` offsets to `(0, 0)` so WebKit's input-focus
+    /// pan cannot push the header off-screen while preserving inner scrolling, interactive
+    /// keyboard dismiss, and pinch-zoom.
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard let wv = webView, scrollView === wv.scrollView, !isResettingScrollOffset else {
+            return
+        }
+        isResettingScrollOffset = true
+        defer { isResettingScrollOffset = false }
+        wv.resetKeyboardScrollOffsetIfUnzoomed()
     }
 
     func updateConstraints(_ constraints: HostConstraints) {
@@ -1027,14 +1046,18 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        if let constraints = owner?.currentEnvironment().hostConstraints {
+        if let owner {
+            let constraints = owner.currentEnvironment().hostConstraints
             updateConstraints(constraints)
+            updateInsets(owner.currentInsets())
         }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        if let constraints = owner?.currentEnvironment().hostConstraints {
+        if let owner {
+            let constraints = owner.currentEnvironment().hostConstraints
             updateConstraints(constraints)
+            updateInsets(owner.currentInsets())
         }
         if isOfflineBootActive {
             let gen = bootGeneration
@@ -1640,7 +1663,7 @@ final class InstanceViewManager {
         guard slots[slot.pairingId] === slot, !slot.isBootCancelled else { return }
         let buffered = await coordinator.markOnlineLoadSucceeded(pairingId: slot.pairingId)
         guard slots[slot.pairingId] === slot, !slot.isBootCancelled else { return }
-        slot.emitEvent(kind: "insets", payload: currentInsets().toJSONValue())
+        slot.updateInsets(currentInsets())
         slot.updateConstraints(currentEnvironment().hostConstraints)
         for route in buffered {
             slot.emitEvent(kind: "deepLink", payload: route.toJSONValue())
@@ -1966,6 +1989,7 @@ final class InstanceViewManager {
         if let prevId = activePairingId, prevId != slot.pairingId, let prev = slots[prevId] {
             prev.cancelInFlightWarm()
             prev.emitEvent(kind: "pause", payload: nil)
+            prev.containerView.endEditing(true)
             prev.containerView.isHidden = true
             let prevTrimmed = prev.instanceId.trimmingCharacters(in: .whitespacesAndNewlines)
             if !prevTrimmed.isEmpty && prevTrimmed != nextInstanceId {

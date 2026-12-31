@@ -700,6 +700,61 @@ public struct SafeInsets: Equatable, Sendable {
         return max(0, viewMaxY - max(viewMinY, keyboardMinY))
     }
 
+    /// Returns `true` when an unzoomed pinned-shell `WKWebView` outer scroll view drifted away
+    /// from `(0, 0)` and should be snapped back, leaving active or settled pinch-zoom intact.
+    public static func shouldPinOuterScrollOffset(
+        isZooming: Bool,
+        isZoomBouncing: Bool,
+        zoomScale: Double,
+        offsetX: Double,
+        offsetY: Double
+    ) -> Bool {
+        !isZooming
+            && !isZoomBouncing
+            && zoomScale.isFinite
+            && zoomScale <= 1.01
+            && (offsetX != 0 || offsetY != 0)
+    }
+
+    /// Resolves the next docked keyboard height and whether all pinned `WKWebView` surfaces
+    /// (Zone A, Zone B, and Demo) must re-sync insets and/or reset outer scroll offsets.
+    /// `didChangeFrame` and `didHide` always re-sync all surfaces so post-animation layout
+    /// shrink or silent `visualViewport` restoration cannot leave stale padding on `<imp-shell>`.
+    public static func keyboardTransition(
+        previousHeight: Double,
+        event: KeyboardViewportEvent
+    ) -> KeyboardViewportTransition {
+        let prev = previousHeight.isFinite ? max(0, previousHeight) : 0
+        switch event {
+        case let .willChangeFrame(overlap):
+            let next = overlap.isFinite ? max(0, overlap) : 0
+            return KeyboardViewportTransition(
+                keyboardHeight: next,
+                shouldSyncAllInsets: next != prev,
+                shouldResetScrollOffsets: true
+            )
+        case let .didChangeFrame(overlap):
+            let next = overlap.isFinite ? max(0, overlap) : 0
+            return KeyboardViewportTransition(
+                keyboardHeight: next,
+                shouldSyncAllInsets: true,
+                shouldResetScrollOffsets: true
+            )
+        case .willHide:
+            return KeyboardViewportTransition(
+                keyboardHeight: 0,
+                shouldSyncAllInsets: prev != 0,
+                shouldResetScrollOffsets: true
+            )
+        case .didHide:
+            return KeyboardViewportTransition(
+                keyboardHeight: 0,
+                shouldSyncAllInsets: true,
+                shouldResetScrollOffsets: true
+            )
+        }
+    }
+
     public func toJSONValue() -> JSONValue {
         .object([
             "top": .double(top),
@@ -708,6 +763,44 @@ public struct SafeInsets: Equatable, Sendable {
             "left": .double(left),
             "keyboard": .double(keyboard),
         ])
+    }
+
+    /// Serializes an internal `insets` event payload, attaching the authoritative native
+    /// `WKWebView.bounds.height` when finite and positive so `BridgeEnvelope` can deduplicate
+    /// `interactive-widget=resizes-content` shrink without poisoning its baseline on blur/reload.
+    public func toEventJSONValue(hostHeight: Double?) -> JSONValue {
+        guard let hostHeight, hostHeight.isFinite, hostHeight > 0 else {
+            return toJSONValue()
+        }
+        return .object([
+            "top": .double(top),
+            "right": .double(right),
+            "bottom": .double(bottom),
+            "left": .double(left),
+            "keyboard": .double(keyboard),
+            "hostHeight": .double(hostHeight),
+        ])
+    }
+}
+
+/// Normalized UIKit keyboard notification driving pinned `WKWebView` viewport synchronization.
+public enum KeyboardViewportEvent: Equatable, Sendable {
+    case willChangeFrame(overlap: Double)
+    case didChangeFrame(overlap: Double)
+    case willHide
+    case didHide
+}
+
+/// Deterministic outcome of applying a `KeyboardViewportEvent` to the host keyboard state.
+public struct KeyboardViewportTransition: Equatable, Sendable {
+    public let keyboardHeight: Double
+    public let shouldSyncAllInsets: Bool
+    public let shouldResetScrollOffsets: Bool
+
+    public init(keyboardHeight: Double, shouldSyncAllInsets: Bool, shouldResetScrollOffsets: Bool) {
+        self.keyboardHeight = keyboardHeight
+        self.shouldSyncAllInsets = shouldSyncAllInsets
+        self.shouldResetScrollOffsets = shouldResetScrollOffsets
     }
 }
 
@@ -1433,6 +1526,11 @@ public enum ImpHostScripts {
           let currentInsets = normalizeInsets(\(insetsJSON));
           let insetBaseW = 0;
           let insetBaseH = 0;
+          let insetHostW = 0;
+          let insetHostH = 0;
+          let insetWasShrunk = false;
+          let dispatchingInsetResize = false;
+          let insetSettleRaf = 0;
           function isEditableActive() {
             const ae = document && document.activeElement;
             if (!ae) return false;
@@ -1440,33 +1538,94 @@ public enum ImpHostScripts {
             return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'IFRAME' || Boolean(ae.isContentEditable);
           }
           function computeEffectiveKb(rawKb) {
+            const root = document && document.documentElement;
             const vw = typeof window !== 'undefined' && typeof window.innerWidth === 'number' ? window.innerWidth : 0;
-            const vh = typeof window !== 'undefined' && typeof window.innerHeight === 'number' ? window.innerHeight : 0;
+            const vh = typeof window !== 'undefined' && typeof window.innerHeight === 'number' && window.innerHeight > 0
+              ? window.innerHeight
+              : (root && typeof root.clientHeight === 'number' ? root.clientHeight : 0);
             const vv = typeof window !== 'undefined' ? window.visualViewport : null;
             const unzoomed = !vv || typeof vv.scale !== 'number' || Math.abs((vv.scale || 1) - 1) < 0.05;
             if (vw > 0 && vh > 0 && unzoomed) {
-              if (Math.abs(vw - insetBaseW) > 2 || vh > insetBaseH || (rawKb === 0 && !isEditableActive())) {
+              if (insetHostH > 0 && insetHostW > 0 && Math.abs(vw - insetHostW) > 2) {
+                insetHostH = 0;
+                insetHostW = 0;
+              }
+              const widthChanged = Math.abs(vw - insetBaseW) > 2;
+              if (widthChanged || vh > insetBaseH || (rawKb === 0 && !isEditableActive() && !insetWasShrunk)) {
                 insetBaseW = vw;
                 insetBaseH = vh;
+                insetWasShrunk = false;
+              } else if (insetWasShrunk && vh >= insetBaseH - 2) {
+                insetWasShrunk = false;
               }
-              if (rawKb > 0 && insetBaseH - vh > 2) {
-                return Math.max(0, Math.round(rawKb - (insetBaseH - vh)));
+              const refH = insetHostH > 0 ? insetHostH : insetBaseH;
+              if (rawKb > 0 && refH - vh > 2) {
+                insetWasShrunk = true;
+                return Math.max(0, Math.round(rawKb - (refH - vh)));
               }
+              if (rawKb > 0) insetWasShrunk = false;
             }
             return rawKb;
           }
-          function applyInsetVars(ins) {
-            const root = document && document.documentElement;
-            if (!root) return;
-            if (typeof root.setAttribute === 'function' && (typeof root.getAttribute !== 'function' || root.getAttribute('data-imp-host') !== 'ios')) {
-              root.setAttribute('data-imp-host', 'ios');
+          function makeEffectiveInsets(ins, effKb) {
+            if (effKb === ins.keyboard) return ins;
+            return freeze({
+              top: ins.top,
+              right: ins.right,
+              bottom: ins.bottom,
+              left: ins.left,
+              keyboard: effKb,
+            });
+          }
+          function resetOuterScroll(includeVvPan) {
+            if (typeof window === 'undefined' || typeof window.scrollTo !== 'function') return false;
+            const vv = window.visualViewport;
+            if (vv && typeof vv.scale === 'number' && vv.scale > 1.01) return false;
+            const sx = typeof window.scrollX === 'number' ? window.scrollX : 0;
+            const sy = typeof window.scrollY === 'number' ? window.scrollY : 0;
+            const vvPan = Boolean(
+              includeVvPan
+              && vv
+              && ((typeof vv.offsetTop === 'number' && vv.offsetTop > 0)
+                || (typeof vv.offsetLeft === 'number' && vv.offsetLeft > 0))
+            );
+            if (sx !== 0 || sy !== 0 || vvPan) {
+              window.scrollTo(0, 0);
+              return true;
             }
-            if (!root.style || typeof root.style.setProperty !== 'function') return;
+            return false;
+          }
+          function dispatchInsetResize() {
+            if (dispatchingInsetResize || typeof window === 'undefined' || typeof window.dispatchEvent !== 'function' || typeof Event !== 'function') return;
+            dispatchingInsetResize = true;
+            try {
+              window.dispatchEvent(new Event('resize'));
+            } finally {
+              dispatchingInsetResize = false;
+            }
+          }
+          function applyInsetVars(ins) {
+            const effKb = computeEffectiveKb(ins.keyboard);
+            const root = document && document.documentElement;
+            if (!root) return effKb;
+            if (typeof root.setAttribute === 'function') {
+              if (typeof root.getAttribute !== 'function' || root.getAttribute('data-imp-host') !== 'ios') {
+                root.setAttribute('data-imp-host', 'ios');
+              }
+              root.setAttribute('data-imp-host-kb', String(ins.keyboard));
+              if (insetHostH > 0) {
+                root.setAttribute('data-imp-host-height', String(insetHostH));
+              } else if (typeof root.removeAttribute === 'function') {
+                root.removeAttribute('data-imp-host-height');
+              }
+            }
+            if (!root.style || typeof root.style.setProperty !== 'function') return effKb;
             root.style.setProperty('--imp-inset-top', ins.top + 'px');
             root.style.setProperty('--imp-inset-right', ins.right + 'px');
             root.style.setProperty('--imp-inset-bottom', ins.bottom + 'px');
             root.style.setProperty('--imp-inset-left', ins.left + 'px');
-            root.style.setProperty('--imp-inset-kb', computeEffectiveKb(ins.keyboard) + 'px');
+            root.style.setProperty('--imp-inset-kb', effKb + 'px');
+            return effKb;
           }
           const HEX6 = /^#[0-9a-fA-F]{6}$/;
           let lastStatusBarKey = '';
@@ -1670,8 +1829,12 @@ public enum ImpHostScripts {
           }
 
           addListener.call(window, 'resize', () => {
+            if (dispatchingInsetResize) return;
             if (currentInsets.keyboard > 0) applyInsetVars(currentInsets); else computeEffectiveKb(0);
           }, true);
+          addListener.call(window, 'scroll', () => {
+            if (resetOuterScroll(false)) dispatchInsetResize();
+          }, { passive: true });
 
           addListener.call(window, EVENT_CHANNEL, (ev) => {
             if (ev && typeof ev.stopImmediatePropagation === 'function') {
@@ -1734,9 +1897,34 @@ public enum ImpHostScripts {
                 }
               }
             } else if (kind === 'insets') {
+              const rawHostH = payload && typeof payload.hostHeight === 'number' && Number.isFinite(payload.hostHeight) && payload.hostHeight > 0
+                ? payload.hostHeight
+                : 0;
+              insetHostH = rawHostH;
+              insetHostW = rawHostH > 0 && typeof window !== 'undefined' && typeof window.innerWidth === 'number' ? window.innerWidth : 0;
               currentInsets = normalizeInsets(payload);
-              applyInsetVars(currentInsets);
-              emit(listeners.insets, currentInsets, true);
+              const effKb = applyInsetVars(currentInsets);
+              resetOuterScroll(true);
+              emit(listeners.insets, makeEffectiveInsets(currentInsets, effKb), true);
+              dispatchInsetResize();
+              if (insetSettleRaf && typeof window.cancelAnimationFrame === 'function') {
+                window.cancelAnimationFrame(insetSettleRaf);
+                insetSettleRaf = 0;
+              }
+              if (currentInsets.keyboard === 0 && typeof window.requestAnimationFrame === 'function') {
+                const vv0 = window.visualViewport;
+                const vvH0 = vv0 && typeof vv0.height === 'number' ? vv0.height : 0;
+                const vvT0 = vv0 && typeof vv0.offsetTop === 'number' ? vv0.offsetTop : 0;
+                insetSettleRaf = window.requestAnimationFrame(() => {
+                  insetSettleRaf = 0;
+                  if (currentInsets.keyboard !== 0) return;
+                  const scrolled = resetOuterScroll(true);
+                  const vv1 = window.visualViewport;
+                  const vvH1 = vv1 && typeof vv1.height === 'number' ? vv1.height : 0;
+                  const vvT1 = vv1 && typeof vv1.offsetTop === 'number' ? vv1.offsetTop : 0;
+                  if (scrolled || vvH1 !== vvH0 || vvT1 !== vvT0) dispatchInsetResize();
+                });
+              }
             } else if (kind === 'constraints' && capSet.has('constraints.v1') && payload && typeof payload === 'object') {
               currentConstraints = normalizeConstraints(payload);
               applyConstraintState(currentConstraints);
@@ -2031,7 +2219,7 @@ public enum ImpHostScripts {
               onMemoryWarning: (fn) => subscribe(listeners.memoryWarning, fn, false),
             }),
             insets: freeze({
-              get: () => currentInsets,
+              get: () => makeEffectiveInsets(currentInsets, computeEffectiveKb(currentInsets.keyboard)),
               onChange: (fn) => subscribe(listeners.insets, fn, false),
             }),
             constraints: freeze({

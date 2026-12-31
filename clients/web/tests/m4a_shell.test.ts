@@ -702,7 +702,18 @@ describe('M4-A V0 layout & shell components — static invariants & budgets', ()
       };
       let extKb = '0px';
       const docEl = new FakeEl();
-      const win = {
+      const win: {
+        innerWidth: number;
+        innerHeight: number;
+        visualViewport: { width: number; height: number; offsetTop: number; scale: number } | null;
+        matchMedia: () => { matches: boolean };
+        getComputedStyle: (el: FakeEl) => {
+          direction: string;
+          display: string;
+          visibility: string;
+          getPropertyValue: (k: string) => string;
+        };
+      } = {
         innerWidth: 1440,
         innerHeight: 900,
         visualViewport: null,
@@ -767,6 +778,41 @@ describe('M4-A V0 layout & shell components — static invariants & budgets', ()
       assert.equal(shell.vars.get('--imp-reserve-bottom'), '104px');
       assert.equal(shell.vars.get('--_shell-main-reserve-bottom'), '104px');
       assert.equal(shell.vars.get('--_shell-drawer-reserve-bottom'), '44px');
+
+      // 5. iOS visualViewport.offsetTop pan: --_shell-main-reserve-top subtracts vvTop so edge-to-edge
+      //    main (already shifted by padding-block-start: --_shell-vv-top) never double-counts vvTop.
+      const top = new FakeEl();
+      top.dataset['slot'] = 'topbar';
+      top.ownerDocument = doc;
+      top.parentElement = shell;
+      shell.children = [top, main, bot];
+      win.innerWidth = 390;
+      win.innerHeight = 844;
+      shell.box = rect(0, 844, 390);
+      extKb = '336px';
+      win.visualViewport = { width: 390, height: 508, offsetTop: 200, scale: 1 };
+      top.box = rect(200, 303, 390);
+      main.box = rect(200, 708, 390);
+      bot.box = rect(652, 708, 390);
+      shell.measure();
+      assert.equal(shell.vars.get('--_shell-vv-top'), '200px');
+      assert.equal(shell.vars.get('--imp-inset-kb'), '136px');
+      assert.equal(shell.vars.get('--imp-reserve-top'), '303px');
+      assert.equal(shell.vars.get('--_shell-main-reserve-top'), '103px');
+      assert.equal(shell.vars.get('--_shell-main-reserve-bottom'), '56px');
+      // Restore on dismiss: vvTop=0, --_shell-main-reserve-top matches --imp-reserve-top.
+      extKb = '0px';
+      win.visualViewport = { width: 390, height: 844, offsetTop: 0, scale: 1 };
+      top.box = rect(0, 103, 390);
+      main.box = rect(0, 844, 390);
+      bot.box = rect(724, 844, 390);
+      shell.measure();
+      assert.equal(shell.vars.get('--_shell-vv-top'), '0px');
+      assert.equal(shell.vars.get('--imp-inset-kb'), '0px');
+      assert.equal(shell.vars.get('--imp-reserve-top'), '103px');
+      assert.equal(shell.vars.get('--_shell-main-reserve-top'), '103px');
+      assert.equal(shell.vars.get('--_shell-main-reserve-bottom'), '120px');
+      assert.equal(shell.hasAttribute('data-kb-open'), false);
     } finally {
       hook.deregister();
       for (const [k, v] of [['Element', prevEl], ['HTMLElement', prevHtml], ['CustomEvent', prevCe]] as const) {

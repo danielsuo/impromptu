@@ -1070,6 +1070,85 @@ export function createSingleFlightRefresh(fn: () => Promise<boolean>): () => Pro
   };
 }
 
+const KB_LAYOUT_SHRINK_TOLERANCE_PX = 2;
+const KB_DISMISS_SETTLE_MS = 350;
+
+interface InsetViewportWindowLike {
+  readonly innerWidth?: number;
+  readonly innerHeight?: number;
+  readonly scrollX?: number;
+  readonly scrollY?: number;
+  readonly visualViewport?: {
+    readonly height?: number;
+    readonly offsetTop?: number;
+    readonly offsetLeft?: number;
+    readonly scale?: number;
+  } | null;
+  readonly document?: {
+    readonly activeElement?: { readonly tagName?: string; readonly isContentEditable?: boolean } | null;
+    readonly documentElement?: { readonly clientHeight?: number } | null;
+  } | null;
+  scrollTo?: (x: number, y: number) => void;
+  addEventListener?: (type: string, fn: () => void, o?: { passive?: boolean; capture?: boolean }) => void;
+  removeEventListener?: (type: string, fn: () => void, o?: { capture?: boolean }) => void;
+}
+
+function readNonNegativeAttr(root: RootAttributeTarget | null, name: string): number | null {
+  if (!root || typeof root.getAttribute !== 'function') return null;
+  const raw = root.getAttribute(name)?.trim() ?? '';
+  if (!raw) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.max(0, n) : null;
+}
+
+function isEditableFocusedIn(win: InsetViewportWindowLike | null): boolean {
+  const ae = win?.document?.activeElement;
+  if (!ae) return false;
+  const tag = typeof ae.tagName === 'string' ? ae.tagName : '';
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'IFRAME' || Boolean(ae.isContentEditable);
+}
+
+function readLayoutHeight(win: InsetViewportWindowLike | null): number {
+  if (!win) return 0;
+  if (typeof win.innerHeight === 'number' && win.innerHeight > 0) return win.innerHeight;
+  const ch = win.document?.documentElement?.clientHeight;
+  return typeof ch === 'number' && ch > 0 ? ch : 0;
+}
+
+function resetUnzoomedOuterScroll(win: InsetViewportWindowLike | null, includeVvPan: boolean): boolean {
+  if (!win || typeof win.scrollTo !== 'function') return false;
+  const vv = win.visualViewport;
+  if (vv && typeof vv.scale === 'number' && vv.scale > 1.01) return false;
+  const sx = typeof win.scrollX === 'number' ? win.scrollX : 0;
+  const sy = typeof win.scrollY === 'number' ? win.scrollY : 0;
+  const vvPan = Boolean(
+    includeVvPan
+    && vv
+    && ((typeof vv.offsetTop === 'number' && vv.offsetTop > 0)
+      || (typeof vv.offsetLeft === 'number' && vv.offsetLeft > 0)),
+  );
+  if (sx !== 0 || sy !== 0 || vvPan) {
+    win.scrollTo(0, 0);
+    return true;
+  }
+  return false;
+}
+
+function isViewportUnsettled(win: InsetViewportWindowLike | null): boolean {
+  if (!win) return false;
+  const vv = win.visualViewport;
+  if (vv && typeof vv.scale === 'number' && vv.scale > 1.01) return false;
+  if ((typeof win.scrollX === 'number' && win.scrollX !== 0) || (typeof win.scrollY === 'number' && win.scrollY !== 0)) {
+    return true;
+  }
+  if (!vv) return false;
+  if ((typeof vv.offsetTop === 'number' && vv.offsetTop > 0) || (typeof vv.offsetLeft === 'number' && vv.offsetLeft > 0)) {
+    return true;
+  }
+  const vh = readLayoutHeight(win);
+  return vh > 0 && typeof vv.height === 'number' && vv.height > 0 && vh - vv.height > KB_LAYOUT_SHRINK_TOLERANCE_PX;
+}
+
 /** Applies `SafeInsets` to `--imp-inset-{top,right,bottom,left,kb}` only when a value changed. */
 function applySafeInsets(
   style: { getPropertyValue(k: string): string; setProperty(k: string, v: string): void } | null | undefined,
@@ -1966,24 +2045,109 @@ export function attachNativePlatformBridge(opts: NativePlatformBridgeOptions): N
     }
   };
 
-  if (platform.capabilities.has(INSETS_CAPABILITY) && opts.rootStyle) {
-    // Track last seen values separately because native's bootstrap script updates
-    // `--imp-inset-*` on :root before emitting `insets.onChange`.
-    let lastKey = '';
-    const syncInsets = (ins: SafeInsets): void => {
-      if (disposed) return;
-      const styleChanged = applySafeInsets(opts.rootStyle, ins);
-      const key = `${ins.top},${ins.right},${ins.bottom},${ins.left},${ins.keyboard}`;
-      const valueChanged = lastKey !== '' ? key !== lastKey : key !== '0,0,0,0,0';
-      lastKey = key;
-      if (styleChanged || valueChanged) opts.onInsetsApplied?.(ins);
-    };
-    syncInsets(platform.insets.get());
-    unsubs.push(platform.insets.onChange(syncInsets));
-  }
-
   const scope = opts.globalScope === undefined ? defaultGlobalScope() : opts.globalScope;
   const rootElement = opts.rootElement === undefined ? defaultRootElement() : opts.rootElement;
+  const insetWin = (opts.hostWindow === undefined
+    ? (typeof globalThis.window !== 'undefined' ? globalThis.window : null)
+    : opts.hostWindow) as InsetViewportWindowLike | null;
+  let kbSettleTimer: TimerHandle | null = null;
+  const clearKbSettleTimer = (): void => {
+    if (kbSettleTimer !== null) {
+      clearTimer(kbSettleTimer);
+      kbSettleTimer = null;
+    }
+  };
+
+  if (platform.capabilities.has(INSETS_CAPABILITY) && opts.rootStyle) {
+    // Deduplicate native keyboard height against `interactive-widget=resizes-content` layout
+    // shrink so Zone B never clobbers `BridgeEnvelope`'s effective `--imp-inset-kb` back to the
+    // raw height (and older native hosts without `data-imp-host-kb` also stay single-shrunk).
+    let lastKey = '';
+    let baseW = 0;
+    let baseH = 0;
+    let wasLayoutShrunk = false;
+    let rawKb = 0;
+    let lastRawInsets: SafeInsets | null = null;
+    let lastEffectiveInsets: SafeInsets | null = null;
+    const computeEffectiveKb = (nextRawKb: number, hostH: number): number => {
+      const vw = insetWin && typeof insetWin.innerWidth === 'number' ? insetWin.innerWidth : 0;
+      const vh = readLayoutHeight(insetWin);
+      const vv = insetWin?.visualViewport;
+      const unzoomed = !vv || typeof vv.scale !== 'number' || Math.abs((vv.scale || 1) - 1) < 0.05;
+      if (vw > 0 && vh > 0 && unzoomed) {
+        const widthChanged = Math.abs(vw - baseW) > KB_LAYOUT_SHRINK_TOLERANCE_PX;
+        if (widthChanged || vh > baseH || (nextRawKb === 0 && !isEditableFocusedIn(insetWin) && !wasLayoutShrunk)) {
+          baseW = vw;
+          baseH = vh;
+          wasLayoutShrunk = false;
+        } else if (wasLayoutShrunk && vh >= baseH - KB_LAYOUT_SHRINK_TOLERANCE_PX) {
+          wasLayoutShrunk = false;
+        }
+        const refH = hostH > 0 ? hostH : baseH;
+        if (nextRawKb > 0 && refH - vh > KB_LAYOUT_SHRINK_TOLERANCE_PX) {
+          wasLayoutShrunk = true;
+          return Math.max(0, Math.round(nextRawKb - (refH - vh)));
+        }
+        if (nextRawKb > 0) wasLayoutShrunk = false;
+      }
+      return nextRawKb;
+    };
+    const syncInsets = (ins: SafeInsets, fromEvent: boolean): void => {
+      if (disposed) return;
+      clearKbSettleTimer();
+      lastRawInsets = ins;
+      const hostKb = readNonNegativeAttr(rootElement, 'data-imp-host-kb');
+      rawKb = hostKb !== null ? hostKb : (Number.isFinite(ins.keyboard) && ins.keyboard > 0 ? ins.keyboard : 0);
+      const hostH = hostKb !== null ? (readNonNegativeAttr(rootElement, 'data-imp-host-height') ?? 0) : 0;
+      const effKb = computeEffectiveKb(rawKb, hostH);
+      const effIns = effKb === ins.keyboard ? ins : Object.freeze({ ...ins, keyboard: effKb });
+      lastEffectiveInsets = effIns;
+      const styleChanged = applySafeInsets(opts.rootStyle, effIns);
+      const scrolled = fromEvent ? resetUnzoomedOuterScroll(insetWin, true) : false;
+      const key = `${effIns.top},${effIns.right},${effIns.bottom},${effIns.left},${effIns.keyboard}`;
+      const valueChanged = lastKey !== '' ? key !== lastKey : key !== '0,0,0,0,0';
+      lastKey = key;
+      // Always notify on live `insets.onChange` events so a duplicate `keyboardDidHide` (0)
+      // resync clears stale `<imp-shell>` visualViewport padding after silent WebKit restore.
+      if (styleChanged || valueChanged || scrolled || fromEvent) opts.onInsetsApplied?.(effIns);
+      if (fromEvent && rawKb === 0 && isViewportUnsettled(insetWin)) {
+        kbSettleTimer = setTimer(() => {
+          kbSettleTimer = null;
+          if (disposed || rawKb !== 0 || !lastEffectiveInsets) return;
+          resetUnzoomedOuterScroll(insetWin, true);
+          opts.onInsetsApplied?.(lastEffectiveInsets);
+        }, KB_DISMISS_SETTLE_MS);
+      }
+    };
+    syncInsets(platform.insets.get(), false);
+    unsubs.push(platform.insets.onChange((ins) => syncInsets(ins, true)));
+    if (insetWin && typeof insetWin.addEventListener === 'function' && typeof insetWin.removeEventListener === 'function') {
+      const onResize = (): void => {
+        if (disposed) return;
+        const hostKb = readNonNegativeAttr(rootElement, 'data-imp-host-kb');
+        if (hostKb !== null) rawKb = hostKb;
+        const hostH = hostKb !== null ? (readNonNegativeAttr(rootElement, 'data-imp-host-height') ?? 0) : 0;
+        const effKb = computeEffectiveKb(rawKb, hostH);
+        if (rawKb > 0 && lastRawInsets) {
+          const effIns = effKb === lastRawInsets.keyboard ? lastRawInsets : Object.freeze({ ...lastRawInsets, keyboard: effKb });
+          lastEffectiveInsets = effIns;
+          applySafeInsets(opts.rootStyle, effIns);
+        }
+      };
+      const onScroll = (): void => {
+        if (disposed) return;
+        if (resetUnzoomedOuterScroll(insetWin, false) && lastEffectiveInsets) {
+          opts.onInsetsApplied?.(lastEffectiveInsets);
+        }
+      };
+      insetWin.addEventListener('resize', onResize, { capture: true, passive: true });
+      insetWin.addEventListener('scroll', onScroll, { passive: true });
+      unsubs.push(() => {
+        insetWin.removeEventListener?.('resize', onResize, { capture: true });
+        insetWin.removeEventListener?.('scroll', onScroll);
+      });
+    }
+  }
   const constraintsSource = opts.constraintsSource === undefined
     ? (platform.capabilities.has(CONSTRAINTS_CAPABILITY) ? (platform.constraints ?? null) : null)
     : opts.constraintsSource;
@@ -2197,6 +2361,7 @@ export function attachNativePlatformBridge(opts: NativePlatformBridgeOptions): N
     disposed = true;
     resumeGen += 1;
     clearPauseTimer();
+    clearKbSettleTimer();
     bufferedLinks.length = 0;
     for (const u of unsubs) {
       try { u(); } catch { /* ignore */ }

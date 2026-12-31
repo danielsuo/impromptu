@@ -1310,4 +1310,296 @@ describe('iOS WKWebsiteDataStore offline shell warmer & Zone B bridge', () => {
     assert.deepEqual(routedViaAdapter, [{ view: 'chat', store: 'team-core', thread: 't-2' }]);
     bridge2.dispose();
   });
+
+  it('keeps Zone B keyboard insets deduplicated and restores layout across show/resize/hide/re-show and version skew (task-7725)', async () => {
+    const noopWarmer = { pause: () => {}, resume: () => {}, cancel: () => {}, reportQueuedCount: () => {} };
+
+    // 1. New iOS (real BridgeEnvelope.swift bootstrap) + new ios_shell_warm.ts (and old-server listener check).
+    const css = new Map<string, string>();
+    const attrs = new Map<string, string>();
+    const scrolls: Array<[number, number]> = [];
+    const vp = {
+      innerWidth: 390,
+      innerHeight: 844,
+      scrollX: 0,
+      scrollY: 0,
+      vvHeight: 844,
+      vvOffsetTop: 0,
+      vvOffsetLeft: 0,
+      scale: 1,
+      activeTag: '',
+    };
+    const pendingRafs = new Map<number, () => void>();
+    let rafSeq = 0;
+    const flushRafs = (): void => {
+      const batch = [...pendingRafs.values()];
+      pendingRafs.clear();
+      for (const fn of batch) fn();
+    };
+    const rootEl = {
+      get clientHeight() { return vp.innerHeight; },
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      setAttribute: (k: string, v: string) => { attrs.set(k, v); },
+      removeAttribute: (k: string) => { attrs.delete(k); },
+      style: {
+        getPropertyValue: (k: string) => css.get(k) ?? '',
+        setProperty: (k: string, v: string) => { css.set(k, v); },
+      },
+    };
+    const win = new EventTarget() as EventTarget & Record<string, unknown>;
+    const doc = new EventTarget() as EventTarget & Record<string, unknown>;
+    doc['documentElement'] = rootEl;
+    Object.defineProperty(doc, 'activeElement', {
+      get: () => (vp.activeTag ? { tagName: vp.activeTag, isContentEditable: false } : null),
+    });
+    const vv = {
+      get width() { return vp.innerWidth; },
+      get height() { return vp.vvHeight; },
+      get offsetTop() { return vp.vvOffsetTop; },
+      get offsetLeft() { return vp.vvOffsetLeft; },
+      get scale() { return vp.scale; },
+    };
+    Object.defineProperties(win, {
+      innerWidth: { get: () => vp.innerWidth },
+      innerHeight: { get: () => vp.innerHeight },
+      scrollX: { get: () => vp.scrollX },
+      scrollY: { get: () => vp.scrollY },
+      visualViewport: { get: () => vv },
+      document: { value: doc },
+    });
+    win['top'] = win;
+    win['location'] = { origin: 'https://lab.example.com', pathname: '/imp/' };
+    win['webkit'] = { messageHandlers: { impHost: { postMessage: () => Promise.resolve({ ok: true }) } } };
+    win['scrollTo'] = (x: number, y: number) => {
+      scrolls.push([x, y]);
+      vp.scrollX = x;
+      vp.scrollY = y;
+    };
+    win['requestAnimationFrame'] = (fn: () => void) => {
+      const id = ++rafSeq;
+      pendingRafs.set(id, fn);
+      return id;
+    };
+    win['cancelAnimationFrame'] = (id: number) => { pendingRafs.delete(id); };
+
+    const channel = '__imp_kb_ch';
+    const token = 'tok_kb';
+    const source = extractSwiftBootstrapScript({
+      origin: 'https://lab.example.com',
+      basePath: '/imp',
+      channel,
+      token,
+      guard: false,
+      bootGeneration: null,
+      capabilities: ['insets.v1', 'lifecycle.v1'],
+    });
+    vm.compileFunction(source, ['window', 'document'])(win, doc);
+    const emitNativeInsets = (payload: Record<string, unknown>): void => {
+      win.dispatchEvent(new CustomEvent(channel, { detail: { token, kind: 'insets', payload } }));
+    };
+
+    const rawHost = win['ImpHost'] as {
+      insets: { get(): SafeInsets; onChange(fn: (i: SafeInsets) => void): () => void };
+    };
+    const emittedToOldServer: number[] = [];
+    rawHost.insets.onChange((ins) => emittedToOldServer.push(ins.keyboard));
+
+    const clock = makeClock();
+    const applied: number[] = [];
+    const platform = platformMod.createPlatformAdapter({ host: rawHost });
+    const bridge = warmMod.attachNativePlatformBridge({
+      platform,
+      warmer: noopWarmer,
+      rootStyle: rootEl.style,
+      rootElement: rootEl,
+      hostWindow: win,
+      onInsetsApplied: (ins) => applied.push(ins.keyboard),
+      getQueuedCount: () => 0,
+      isOnline: () => true,
+      onPauseSse: () => {},
+      onNetworkState: () => {},
+      onReopenSse: () => {},
+      onDrainOutbox: () => {},
+      onResumeWarm: () => {},
+      onDeepLink: () => {},
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+    });
+    const kbSeenOnBubbleResize: string[] = [];
+    win.addEventListener('resize', () => kbSeenOnBubbleResize.push(css.get('--imp-inset-kb') ?? ''));
+
+    // Initial insets with authoritative hostHeight = 844.
+    emitNativeInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0, hostHeight: 844 });
+    assert.equal(css.get('--imp-inset-kb'), '0px');
+    assert.equal(attrs.get('data-imp-host-kb'), '0');
+    assert.equal(attrs.get('data-imp-host-height'), '844');
+
+    // (a) resize BEFORE insets (interactive-widget=resizes-content 844 -> 508): must NOT clobber 0px to 336px.
+    vp.activeTag = 'TEXTAREA';
+    vp.innerHeight = 508;
+    vp.vvHeight = 508;
+    vp.scrollY = 180;
+    win.dispatchEvent(new Event('resize'));
+    scrolls.length = 0;
+    kbSeenOnBubbleResize.length = 0;
+    emitNativeInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336, hostHeight: 844 });
+    assert.equal(css.get('--imp-inset-kb'), '0px', 'ios_shell_warm must not overwrite deduplicated 0px with raw 336px');
+    assert.equal(emittedToOldServer.at(-1), 0, 'BridgeEnvelope must emit effective keyboard inset for older servers');
+    assert.equal(rawHost.insets.get().keyboard, 0, 'ImpHost.insets.get() returns effective keyboard inset');
+    assert.deepEqual(scrolls, [[0, 0]], 'insets update resets drifted outer window scroll while keyboard is open');
+    assert.deepEqual(kbSeenOnBubbleResize, ['0px'], 'insets update dispatches resize once without recursion');
+
+    // (b) Partial shrink (844 -> 608, kb=336) -> 100px (never double-subtracted to 0px).
+    vp.innerHeight = 608;
+    emitNativeInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336, hostHeight: 844 });
+    assert.equal(css.get('--imp-inset-kb'), '100px');
+    assert.equal(emittedToOldServer.at(-1), 100);
+
+    // (c) Emoji/accessory resize (336 -> 380) at 608 -> 144px, then full shrink to 464 via resize alone -> 0px.
+    emitNativeInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 380, hostHeight: 844 });
+    assert.equal(css.get('--imp-inset-kb'), '144px');
+    kbSeenOnBubbleResize.length = 0;
+    vp.innerHeight = 464;
+    vp.vvHeight = 464;
+    win.dispatchEvent(new Event('resize'));
+    assert.equal(css.get('--imp-inset-kb'), '0px');
+    assert.deepEqual(kbSeenOnBubbleResize, ['0px'], 'capture-phase resize updates --imp-inset-kb before bubble listeners');
+
+    // (d) Blur-before-expand dismiss + rapid re-focus must NOT poison baseline to 464.
+    vp.activeTag = '';
+    emitNativeInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0, hostHeight: 844 });
+    assert.equal(css.get('--imp-inset-kb'), '0px');
+    vp.activeTag = 'INPUT';
+    emitNativeInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 380, hostHeight: 844 });
+    assert.equal(css.get('--imp-inset-kb'), '0px');
+
+    // (e) Unshrunk viewport (844) with visualViewport pan, keyboardWillChangeFrame(0) while vv is still panned,
+    // then silent vv restore on next rAF and duplicate keyboardDidHide insets(0) resync.
+    vp.innerHeight = 844;
+    vp.vvHeight = 508;
+    vp.vvOffsetTop = 200;
+    emitNativeInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336, hostHeight: 844 });
+    assert.equal(css.get('--imp-inset-kb'), '336px');
+    vp.activeTag = '';
+    scrolls.length = 0;
+    emitNativeInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0, hostHeight: 844 });
+    assert.equal(css.get('--imp-inset-kb'), '0px');
+    assert.ok(scrolls.length >= 1, 'vv.offsetTop > 0 triggers window.scrollTo(0, 0) on dismiss');
+    // Simulate silent WebKit visualViewport restore before rAF (no vv.resize event).
+    vp.vvHeight = 844;
+    vp.vvOffsetTop = 0;
+    kbSeenOnBubbleResize.length = 0;
+    flushRafs();
+    assert.equal(kbSeenOnBubbleResize.length, 1, 'next-rAF settle dispatches resize after silent visualViewport restore');
+    // Duplicate keyboardDidHide insets(0) with late scrollY drift still resets scroll, notifies bridge & dispatches resize.
+    vp.scrollY = 95;
+    applied.length = 0;
+    kbSeenOnBubbleResize.length = 0;
+    emitNativeInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0, hostHeight: 844 });
+    assert.equal(vp.scrollY, 0);
+    assert.equal(applied.length, 1, 'duplicate insets(0) on keyboardDidHide still triggers onInsetsApplied');
+    assert.equal(kbSeenOnBubbleResize.length, 1);
+
+    // (f) Outer window.scroll snaps back when unzoomed, preserved when pinch-zoomed (scale = 1.5).
+    vp.scrollY = 120;
+    win.dispatchEvent(new Event('scroll'));
+    assert.equal(vp.scrollY, 0);
+    vp.scale = 1.5;
+    vp.scrollY = 140;
+    scrolls.length = 0;
+    win.dispatchEvent(new Event('scroll'));
+    emitNativeInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336, hostHeight: 844 });
+    assert.equal(vp.scrollY, 140);
+    assert.deepEqual(scrolls, []);
+    vp.scale = 1;
+    vp.scrollY = 0;
+    emitNativeInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0, hostHeight: 844 });
+
+    // (g) Manual --imp-inset-kb is not clobbered by resize while native keyboard === 0.
+    css.set('--imp-inset-kb', '220px');
+    win.dispatchEvent(new Event('resize'));
+    assert.equal(css.get('--imp-inset-kb'), '220px');
+    bridge.dispose();
+
+    // 2. Old iOS host (no data-imp-host-kb / hostHeight, emits raw keyboard: 336, no keyboardDidHide resync) + new server.
+    const oldClock = makeClock();
+    const oldNative = makeFakeNative();
+    const oldCss = new Map<string, string>();
+    const oldAttrs = new Map<string, string>();
+    const oldVp = { w: 390, h: 844, vvH: 844, vvT: 0, sy: 0, scale: 1, activeTag: '' };
+    const oldWin = new EventTarget() as EventTarget & Record<string, unknown>;
+    const oldDoc = {
+      get activeElement() { return oldVp.activeTag ? { tagName: oldVp.activeTag, isContentEditable: false } : null; },
+    };
+    Object.defineProperties(oldWin, {
+      innerWidth: { get: () => oldVp.w },
+      innerHeight: { get: () => oldVp.h },
+      scrollX: { value: 0 },
+      scrollY: { get: () => oldVp.sy },
+      visualViewport: {
+        value: {
+          get height() { return oldVp.vvH; },
+          get offsetTop() { return oldVp.vvT; },
+          get offsetLeft() { return 0; },
+          get scale() { return oldVp.scale; },
+        },
+      },
+      document: { value: oldDoc },
+    });
+    oldWin['scrollTo'] = (_x: number, y: number) => { oldVp.sy = y; };
+    const oldApplied: number[] = [];
+    const oldBridge = warmMod.attachNativePlatformBridge({
+      platform: oldNative.platform,
+      warmer: noopWarmer,
+      rootStyle: {
+        getPropertyValue: (k: string) => oldCss.get(k) ?? '',
+        setProperty: (k: string, v: string) => { oldCss.set(k, v); },
+      },
+      rootElement: {
+        getAttribute: (k: string) => oldAttrs.get(k) ?? null,
+        setAttribute: (k: string, v: string) => { oldAttrs.set(k, v); },
+        removeAttribute: (k: string) => { oldAttrs.delete(k); },
+      },
+      hostWindow: oldWin,
+      onInsetsApplied: (ins) => oldApplied.push(ins.keyboard),
+      getQueuedCount: () => 0,
+      isOnline: () => true,
+      onPauseSse: () => {},
+      onNetworkState: () => {},
+      onReopenSse: () => {},
+      onDrainOutbox: () => {},
+      onResumeWarm: () => {},
+      onDeepLink: () => {},
+      now: oldClock.now,
+      setTimer: oldClock.setTimer,
+      clearTimer: oldClock.clearTimer,
+    });
+    // resize before raw insets(336) -> 0px; blur-before-expand -> re-focus stays 0px (no baseline poisoning).
+    oldVp.activeTag = 'INPUT';
+    oldVp.h = 508;
+    oldVp.vvH = 508;
+    oldWin.dispatchEvent(new Event('resize'));
+    oldNative.emitInsets({ top: 44, right: 0, bottom: 34, left: 0, keyboard: 336 });
+    assert.equal(oldCss.get('--imp-inset-kb'), '0px');
+    oldVp.activeTag = '';
+    oldNative.emitInsets({ top: 44, right: 0, bottom: 34, left: 0, keyboard: 0 });
+    oldVp.activeTag = 'INPUT';
+    oldNative.emitInsets({ top: 44, right: 0, bottom: 34, left: 0, keyboard: 336 });
+    assert.equal(oldCss.get('--imp-inset-kb'), '0px');
+    // Unshrunk dismiss while visualViewport is still panned triggers one-shot settle after 350ms.
+    oldVp.h = 844;
+    oldVp.vvH = 508;
+    oldVp.vvT = 200;
+    oldVp.activeTag = '';
+    oldNative.emitInsets({ top: 44, right: 0, bottom: 34, left: 0, keyboard: 0 });
+    oldApplied.length = 0;
+    oldVp.vvH = 844;
+    oldVp.vvT = 0;
+    oldVp.sy = 60;
+    await oldClock.advance(400);
+    assert.equal(oldVp.sy, 0);
+    assert.deepEqual(oldApplied, [0], 'one-shot settle re-measures after silent visualViewport restore on older hosts');
+    oldBridge.dispose();
+  });
 });

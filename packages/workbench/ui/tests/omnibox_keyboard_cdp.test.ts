@@ -1514,6 +1514,271 @@ new PerformanceObserver((l) => {
       })()`);
       assert.deepEqual(lazyMob, { focused: false, activeIsSend: false, blurs: 1, val: '' }, 'mobile lazy omnibox_bar pendingSubmit replay blurs input cleanly');
 
+      // iOS Zone B WKWebView 390x844 keyboard raise/resize/dismiss parity with PWA (task-7725):
+      // Inject the real BridgeEnvelope.swift bootstrap script and wait for lazy ios_shell_warm.js,
+      // then run 3 cycles of resizes-content AND 3 cycles of visualViewport shrink/pan + silent dismiss.
+      {
+        const bridgeSwift = readFileSync(
+          resolve(REPO_ROOT, 'clients/mobile/ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift'),
+          'utf8',
+        );
+        const m1 = '        return """\n';
+        const m2 = '\n        """\n    }\n\n    private static func jsonLiteral';
+        const s1 = bridgeSwift.indexOf(m1);
+        const s2 = bridgeSwift.indexOf(m2, s1);
+        assert.ok(s1 >= 0 && s2 > s1, 'expected ImpHost bootstrap literal in BridgeEnvelope.swift');
+        const iosBootstrap = bridgeSwift
+          .slice(s1 + m1.length, s2)
+          .split('\n')
+          .map((l) => (l.startsWith('        ') ? l.slice(8) : l))
+          .join('\n')
+          .replaceAll('\\(originJSON)', JSON.stringify(origin))
+          .replaceAll('\\(basePathJSON)', '""')
+          .replaceAll('\\(channelJSON)', '"__imp_kb_cdp_ev"')
+          .replaceAll('\\(tokenJSON)', '"imp_kb_cdp_tok"')
+          .replaceAll('\\(guardFlag)', 'false')
+          .replaceAll('\\(bootGenJSON)', 'null')
+          .replaceAll('\\(capsJSON)', JSON.stringify(['insets.v1', 'lifecycle.v1', 'haptics.v1', 'switcher.v1']))
+          .replaceAll('\\(isDemoContext ? "true" : "false")', 'false')
+          .replaceAll('\\(insetsJSON)', JSON.stringify({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0 }))
+          .replace(/\\\\/g, '\\');
+        const injected = await c.send('Page.addScriptToEvaluateOnNewDocument', {
+          source: `window.webkit={messageHandlers:{impHost:{postMessage:()=>Promise.resolve({ok:true})}}};${iosBootstrap}`,
+        });
+        try {
+          await setVp(390, 844, true);
+          await c.send('Page.navigate', { url: `${origin}/` });
+          await waitUntil(() => evalJs<boolean>(c, `Boolean(
+            window.__impWorkbench
+            && document.getElementById('pane-topbar')
+            && document.getElementById('pane-bottombar')
+            && document.getElementById('stream-scroll')
+            && document.querySelector('#workbench-omnibox [data-part="input"]')
+            && performance.getEntriesByType('resource').some((e) => e.name.includes('ios_shell_warm'))
+          )`), 'iOS Zone B workbench + ios_shell_warm mounted');
+          // Wait for lazy ios_shell_warm module evaluation and upgrade omnibox once so baseline rects are stable.
+          await touchTap('#workbench-omnibox [data-part="input"]');
+          await waitUntil(() => evalJs<boolean>(c, `performance.getEntriesByType('resource').some((e) => e.name.includes('/omnibox.js'))`), 'iOS omnibox upgraded');
+          await evalJs(c, `document.activeElement?.blur()`);
+          await sleep(100);
+          await raf2();
+          await raf2();
+
+          interface Box { x: number; y: number; width: number; height: number; top: number; bottom: number; left: number; right: number; }
+          interface IosSnap {
+            scrollX: number;
+            scrollY: number;
+            docH: number;
+            bodyH: number;
+            innerH: number;
+            rootKb: string;
+            shellKb: string;
+            shellVvTop: string;
+            kbOpen: boolean;
+            navHidden: boolean;
+            bbPadBottom: string;
+            insetBottom: string;
+            mainPadTop: number;
+            header: Box;
+            bottombar: Box;
+            omnibox: Box;
+          }
+          const emitIos = (keyboard: number, hostHeight = 844) => evalJs<void>(c, `
+            window.dispatchEvent(new CustomEvent('__imp_kb_cdp_ev', {
+              detail: {
+                token: 'imp_kb_cdp_tok',
+                kind: 'insets',
+                payload: { top: 59, right: 0, bottom: 34, left: 0, keyboard: ${keyboard}, hostHeight: ${hostHeight} },
+              },
+            }));
+          `);
+          const snapIos = () => evalJs<IosSnap>(c, `(() => {
+            const box = (el) => {
+              const r = el.getBoundingClientRect();
+              return { x: r.x, y: r.y, width: r.width, height: r.height, top: r.top, bottom: r.bottom, left: r.left, right: r.right };
+            };
+            const sh = document.getElementById('shell');
+            const tb = document.getElementById('pane-topbar');
+            const bb = document.getElementById('pane-bottombar');
+            const om = document.getElementById('workbench-omnibox');
+            const nav = document.querySelector('.imp-wb-nav');
+            const slotChild = document.querySelector('[data-slot="main"] .imp-wb-slot > *');
+            return {
+              scrollX: window.scrollX,
+              scrollY: window.scrollY,
+              docH: document.documentElement.clientHeight,
+              bodyH: document.body.getBoundingClientRect().height,
+              innerH: window.innerHeight,
+              rootKb: document.documentElement.style.getPropertyValue('--imp-inset-kb').trim(),
+              shellKb: sh.style.getPropertyValue('--imp-inset-kb').trim(),
+              shellVvTop: sh.style.getPropertyValue('--_shell-vv-top').trim(),
+              kbOpen: sh.hasAttribute('data-kb-open'),
+              navHidden: !nav || getComputedStyle(nav).display === 'none',
+              bbPadBottom: getComputedStyle(bb).paddingBlockEnd,
+              insetBottom: getComputedStyle(document.documentElement).getPropertyValue('--imp-inset-bottom').trim(),
+              mainPadTop: slotChild ? parseFloat(getComputedStyle(slotChild).paddingBlockStart) : -1,
+              header: box(tb),
+              bottombar: box(bb),
+              omnibox: box(om),
+            };
+          })()`);
+
+          await emitIos(0, 844);
+          await raf2();
+          await raf2();
+          const baseline = await snapIos();
+          assert.equal(baseline.header.y, 0, 'iOS 390x844 baseline header pinned at y=0');
+          assert.equal(baseline.bottombar.bottom, 844, 'iOS 390x844 baseline bottombar at 844');
+          assert.equal(baseline.docH, 844);
+          assert.equal(baseline.scrollY, 0);
+          assert.equal(baseline.kbOpen, false);
+          assert.equal(baseline.navHidden, false);
+          assert.equal(baseline.insetBottom, '34px');
+          assert.ok(Number(baseline.bbPadBottom.replace(/px$/, '')) > 0, `expected safe-area bottom chin, got ${baseline.bbPadBottom}`);
+
+          // Mode A: 3 cycles of interactive-widget=resizes-content (844 -> 508, partial 608, emoji 380).
+          for (let cycle = 1; cycle <= 3; cycle++) {
+            await evalJs(c, `window.__impWorkbench.omnibox.element.inputElement.focus()`);
+            if (cycle % 2 === 1) {
+              // resize arrives BEFORE native insets(336) (catches ios_shell_warm raw-336 clobber).
+              await setVp(390, 508, true);
+              await emitIos(336, 844);
+            } else {
+              // native insets(336) arrives BEFORE resize, plus partial shrink 608 -> 508.
+              await emitIos(336, 844);
+              await setVp(390, 608, true);
+              await emitIos(336, 844);
+              await raf2();
+              const partial = await snapIos();
+              assert.equal(partial.header.y, 0, `resizes-content c${cycle} partial header y=0`);
+              assert.equal(partial.rootKb, '100px', `resizes-content c${cycle} partial rootKb=100px`);
+              assert.equal(Math.round(partial.bottombar.bottom), 508, `resizes-content c${cycle} partial bottombar flush at 508`);
+              await setVp(390, 508, true);
+            }
+            await raf2();
+            const open = await snapIos();
+            assert.equal(open.header.y, 0, `resizes-content c${cycle}: header stays at y=0`);
+            assert.equal(open.rootKb, '0px', `resizes-content c${cycle}: zero double-shrink on :root --imp-inset-kb`);
+            assert.equal(open.shellKb, '0px', `resizes-content c${cycle}: zero double-shrink on shell --imp-inset-kb`);
+            assert.equal(open.bodyH, 508, `resizes-content c${cycle}: body height matches 100dvh (508)`);
+            assert.equal(Math.round(open.bottombar.bottom), 508, `resizes-content c${cycle}: bottombar flush above keyboard`);
+            assert.ok(open.omnibox.top >= open.header.bottom && open.omnibox.bottom <= 508, `resizes-content c${cycle}: omnibox visible above keyboard`);
+            assert.equal(open.kbOpen, true, `resizes-content c${cycle}: data-kb-open active`);
+            assert.equal(open.bbPadBottom, '0px', `resizes-content c${cycle}: 0px bottom chin while keyboard open`);
+
+            // Emoji keyboard resize (336 -> 380) while layout stays 508 -> 44px remaining inset.
+            await emitIos(380, 844);
+            await raf2();
+            const emoji = await snapIos();
+            assert.equal(emoji.header.y, 0, `resizes-content c${cycle} emoji: header y=0`);
+            assert.equal(Math.round(emoji.bottombar.bottom), 464, `resizes-content c${cycle} emoji: bottombar at 464`);
+
+            // Dismiss: blur + keyboardWillChangeFrame(0) before viewport restores, then restore + keyboardDidHide(0).
+            await evalJs(c, `document.activeElement?.blur()`);
+            await emitIos(0, 844);
+            await setVp(390, 844, true);
+            await emitIos(0, 844);
+            await raf2();
+            await raf2();
+            const closed = await snapIos();
+            assert.deepEqual(closed, baseline, `resizes-content c${cycle}: post-dismiss matches baseline bit-for-bit`);
+          }
+
+          // Mode B: 3 cycles of unshrunk 390x844 visualViewport shrink, outer scrollY pan, offsetTop pan,
+          // and silent visualViewport restore between keyboardWillChangeFrame(0) and keyboardDidHide(0).
+          await evalJs(c, `(() => {
+            window.__realVv = window.visualViewport;
+            const st = { width: 390, height: 844, offsetTop: 0, offsetLeft: 0, scale: 1 };
+            const et = new EventTarget();
+            Object.defineProperties(et, {
+              width: { get: () => st.width },
+              height: { get: () => st.height },
+              offsetTop: { get: () => st.offsetTop },
+              offsetLeft: { get: () => st.offsetLeft },
+              pageTop: { get: () => st.offsetTop + window.scrollY },
+              pageLeft: { get: () => st.offsetLeft + window.scrollX },
+              scale: { get: () => st.scale },
+            });
+            window.__vvState = st;
+            window.__vvTarget = et;
+            Object.defineProperty(window, 'visualViewport', { configurable: true, get: () => et });
+            window.dispatchEvent(new Event('resize'));
+          })()`);
+          await raf2();
+
+          for (let cycle = 1; cycle <= 3; cycle++) {
+            await evalJs(c, `window.__impWorkbench.omnibox.element.inputElement.focus()`);
+            // Simulate outer WKWebView scroll drift (temporarily allowing document overflow like WKScrollView pan).
+            await evalJs(c, `(() => {
+              document.documentElement.style.overflow = 'auto';
+              document.body.style.overflow = 'auto';
+              document.body.style.minBlockSize = '1200px';
+              window.scrollTo(0, 240);
+              window.__vvState.height = 508;
+              window.__vvState.offsetTop = 0;
+              window.__vvTarget.dispatchEvent(new Event('resize'));
+            })()`);
+            await emitIos(336, 844);
+            await raf2();
+            const open = await snapIos();
+            assert.equal(open.scrollY, 0, `vv c${cycle}: outer scrollY snapped back to 0 while keyboard open`);
+            assert.equal(open.header.y, 0, `vv c${cycle}: header pinned at y=0 while keyboard open`);
+            assert.equal(Math.round(open.bottombar.bottom), 508, `vv c${cycle}: bottombar flush at 508`);
+            assert.ok(open.omnibox.top >= open.header.bottom && open.omnibox.bottom <= 508, `vv c${cycle}: omnibox visible above keyboard`);
+            assert.equal(open.kbOpen, true, `vv c${cycle}: data-kb-open active`);
+
+            // Simulate transient visualViewport.offsetTop = 200 pan: main must NOT double-count vvTop in padding-block-start.
+            await evalJs(c, `(() => {
+              window.__vvState.height = 508;
+              window.__vvState.offsetTop = 200;
+              window.__vvTarget.dispatchEvent(new Event('scroll'));
+            })()`);
+            await raf2();
+            const panned = await snapIos();
+            assert.equal(panned.header.y, 200, `vv c${cycle} pan: header anchored to visualViewport top (screen y=0)`);
+            assert.equal(Math.round(panned.bottombar.bottom), 708, `vv c${cycle} pan: bottombar anchored to visualViewport bottom`);
+            assert.equal(panned.mainPadTop, Math.ceil(panned.header.height), `vv c${cycle} pan: main padding-block-start excludes vvTop`);
+
+            // Dismiss: keyboardWillChangeFrame(0) fires while vv is STILL shrunk/panned (508, offsetTop=200).
+            if (cycle === 3) {
+              // Cycle 3 dismisses by sending a message.
+              await c.send('Input.insertText', { text: 'ios-kb-send' });
+              await waitUntil(() => evalJs<boolean>(c, `!document.querySelector('#workbench-omnibox [data-part="send"]').disabled`), 'iOS send enabled');
+              await touchTap('#workbench-omnibox [data-part="send"]');
+              await waitUntil(() => evalJs<boolean>(c, `document.activeElement !== window.__impWorkbench.omnibox.element.inputElement`), 'iOS send blurred input');
+            } else {
+              await evalJs(c, `document.activeElement?.blur()`);
+            }
+            await emitIos(0, 844);
+            await raf2();
+            // Now WKWebView silently restores visualViewport WITHOUT firing vv.resize/vv.scroll, plus late scrollY drift.
+            await evalJs(c, `(() => {
+              window.__vvState.height = 844;
+              window.__vvState.offsetTop = 0;
+              window.scrollTo(0, 160);
+            })()`);
+            // keyboardDidHide re-emits insets(0) (same key as keyboardWillChangeFrame(0)).
+            await emitIos(0, 844);
+            await raf2();
+            assert.equal(await evalJs<number>(c, 'window.scrollY'), 0, `vv c${cycle}: keyboardDidHide clears late scrollY drift`);
+            await evalJs(c, `(() => {
+              document.documentElement.style.overflow = '';
+              document.body.style.overflow = '';
+              document.body.style.minBlockSize = '';
+            })()`);
+            await raf2();
+            await raf2();
+            const closed = await snapIos();
+            assert.deepEqual(closed, baseline, `vv c${cycle}: post-dismiss matches baseline bit-for-bit`);
+          }
+          await evalJs(c, `(() => { if (window.__realVv) Object.defineProperty(window, 'visualViewport', { configurable: true, get: () => window.__realVv }); })()`);
+        } finally {
+          if (typeof injected['identifier'] === 'string') {
+            await c.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: injected['identifier'] });
+          }
+        }
+      }
+
       assert.deepEqual(errors, [], `unexpected runtime errors: ${errors.join('\n')}`);
       assert.deepEqual(cspErrors, [], `unexpected CSP errors: ${cspErrors.join('\n')}`);
     } finally {

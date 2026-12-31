@@ -114,7 +114,7 @@ export class ImpShell extends HTMLElement {
     const next = mkRect(sr.left + (rtl ? insets.end : insets.start), sr.top + insets.top, sr.width - insets.start - insets.end, sr.height - insets.top - insets.bottom);
     const drwB = Math.max(0, insets.bottom - (hasBot ? bB : keyboardPx)), mainB = `${mainOver ? Math.max(0, insets.bottom - keyboardPx) : drwB}px`, prevMainB = st.getPropertyValue('--_shell-main-reserve-bottom');
     if (!kbDirty) writeKb(); writeBounds(); for (const k of ['top', 'bottom', 'start', 'end'] as const) setV(`--imp-reserve-${k}`, `${insets[k]}px`);
-    setV('--_shell-drawer-reserve-bottom', `${drwB}px`); setV('--_shell-main-reserve-bottom', mainB); if (!this.hasAttribute('data-safe-work-rect')) this.setAttribute('data-safe-work-rect', '');
+    setV('--_shell-drawer-reserve-bottom', `${drwB}px`); setV('--_shell-main-reserve-bottom', mainB); setV('--_shell-main-reserve-top', `${Math.max(0, insets.top - vvTop)}px`); if (!this.hasAttribute('data-safe-work-rect')) this.setAttribute('data-safe-work-rect', '');
     const tier = resolveViewportTier(sr.width || win.innerWidth); if (this.dataset['tier'] !== tier) this.dataset['tier'] = tier; this._kbOpen.value = kbOn; this._tier.value = tier;
     const prev = this._safeRect.peek(); this._insets.value = insets; this._safeRect.value = next;
     if (!sameRect(prev, next) || (prevMainB !== '' && mainB !== prevMainB)) { this._drivable?.bumpEpoch(); this.dispatchEvent(new CustomEvent('imp-safe-rect-change', { bubbles: true, composed: true, detail: { rect: next, insets, keyboardOpen: kbOn } })); }
@@ -141,6 +141,7 @@ export class ImpShell extends HTMLElement {
     const sched = (): void => { if (typeof requestAnimationFrame === 'function') this.scheduleMeasure(); };
     win?.addEventListener('resize', () => this.measure(), { passive: true, signal: ac.signal });
     win?.addEventListener('orientationchange', () => this.measure(), { passive: true, signal: ac.signal });
+    win?.addEventListener('scroll', sched, { passive: true, signal: ac.signal });
     if (win) this._bindVv(win);
     if (typeof ResizeObserver === 'function') { this._ro = new ResizeObserver(sched); this._syncRo(); }
     if (typeof MutationObserver === 'function') {

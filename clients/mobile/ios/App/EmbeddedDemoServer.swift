@@ -147,7 +147,7 @@ protocol EmbeddedDemoControllerDelegate: AnyObject {
 /// `impromptu_store` + `impromptu_ui` server and writable copy of `demo.sqlite`
 /// inside an isolated non-persistent `WKWebView` (`specs/mobile-native.md` §2.5–§2.6).
 @MainActor
-final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply {
+final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply, UIScrollViewDelegate {
     weak var delegate: EmbeddedDemoControllerDelegate?
 
     /// Default stage cadence (seconds) when Demo Mode auto-starts its 4-stage Dynamic Island preview.
@@ -177,6 +177,7 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
     private var loadGeneration: UInt64 = 0
     private var sessionEpoch: UInt64 = 0
     private var lifecycleBusy = false
+    private var isResettingScrollOffset = false
 
     private(set) var isActive = false
     private(set) var loadedUIVersion: String?
@@ -468,6 +469,7 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
             wv.stopLoading()
             wv.navigationDelegate = nil
             wv.uiDelegate = nil
+            wv.scrollView.delegate = nil
             let ucc = wv.configuration.userContentController
             ucc.removeScriptMessageHandler(forName: ImpromptuConstants.impHostHandlerName, contentWorld: .page)
             ucc.removeScriptMessageHandler(forName: ImpromptuConstants.nativeIntakeHandlerName, contentWorld: .page)
@@ -484,24 +486,35 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
     }
 
     func updateInsets(_ insets: SafeInsets) {
-        if insets.keyboard == 0 {
-            resetKeyboardScrollOffsetIfUnzoomed()
+        resetKeyboardScrollOffsetIfUnzoomed()
+        if insets != latestInsets {
+            latestInsets = insets
+            if let session, let wv = webView {
+                configureImpHostBridge(for: session, in: wv, rotateEventChannel: false)
+            }
+            #if DEBUG
+            if session == nil, let live = debugLiveServerURL, let wv = webView {
+                configureImpHostBridge(for: live, in: wv, rotateEventChannel: false)
+            }
+            #endif
         }
-        guard insets != latestInsets else { return }
-        latestInsets = insets
-        if let session, let wv = webView {
-            configureImpHostBridge(for: session, in: wv, rotateEventChannel: false)
-        }
-        #if DEBUG
-        if session == nil, let live = debugLiveServerURL, let wv = webView {
-            configureImpHostBridge(for: live, in: wv, rotateEventChannel: false)
-        }
-        #endif
         applyInsetsIfLoaded()
     }
 
     func resetKeyboardScrollOffsetIfUnzoomed() {
         webView?.resetKeyboardScrollOffsetIfUnzoomed()
+    }
+
+    /// Demo and Debug live-host views host the pinned `100dvh` Workbench shell. Pin unzoomed
+    /// outer `WKScrollView` offsets to `(0, 0)` so WebKit's input-focus pan cannot push the
+    /// header off-screen while preserving inner scrolling, interactive dismiss, and pinch-zoom.
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard let wv = webView, scrollView === wv.scrollView, !isResettingScrollOffset else {
+            return
+        }
+        isResettingScrollOffset = true
+        defer { isResettingScrollOffset = false }
+        wv.resetKeyboardScrollOffsetIfUnzoomed()
     }
 
     func updateConstraints(_ constraints: HostConstraints) {
@@ -675,6 +688,7 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         applyConstraintsIfLoaded()
+        applyInsetsIfLoaded()
         #if DEBUG
         if debugLiveServerURL != nil {
             // Allow page-initiated reloads (e.g. SSE `frontend_reload`) to stay committed.
@@ -852,6 +866,7 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         wv.translatesAutoresizingMaskIntoConstraints = false
         wv.navigationDelegate = self
         wv.uiDelegate = self
+        wv.scrollView.delegate = self
         wv.scrollView.contentInsetAdjustmentBehavior = .never
         wv.scrollView.keyboardDismissMode = .interactive
         wv.scrollView.bounces = false
@@ -1168,12 +1183,16 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         guard let wv = webView,
               let currentURL = wv.url,
               isSameDemoOrigin(currentURL) else { return }
-        if dispatchDemoEvent(kind: "insets", payload: latestInsets.toJSONValue()) {
+        let hostHeight = Double(wv.bounds.height)
+        if dispatchDemoEvent(kind: "insets", payload: latestInsets.toEventJSONValue(hostHeight: hostHeight)) {
             return
         }
         let script = """
         const root = document.documentElement;
         if (root) {
+          root.setAttribute('data-imp-host', 'ios');
+          root.setAttribute('data-imp-host-kb', String(keyboard));
+          root.setAttribute('data-imp-host-height', String(hostHeight));
           root.style.setProperty('--imp-inset-top', top + 'px');
           root.style.setProperty('--imp-inset-right', right + 'px');
           root.style.setProperty('--imp-inset-bottom', bottom + 'px');
@@ -1186,6 +1205,11 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
             : 0;
           const effectiveKb = keyboard > 0 ? Math.max(0, Math.round(keyboard - layoutShrink)) : 0;
           root.style.setProperty('--imp-inset-kb', effectiveKb + 'px');
+          const vvPan = Boolean(vv && ((vv.offsetTop || 0) > 0 || (vv.offsetLeft || 0) > 0));
+          if ((!vv || vv.scale <= 1.01) && (window.scrollX !== 0 || window.scrollY !== 0 || vvPan)) {
+            window.scrollTo(0, 0);
+          }
+          window.dispatchEvent(new Event('resize'));
         }
         """
         wv.callAsyncJavaScript(
@@ -1196,7 +1220,7 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
                 "bottom": latestInsets.bottom,
                 "left": latestInsets.left,
                 "keyboard": latestInsets.keyboard,
-                "hostHeight": Double(wv.bounds.height),
+                "hostHeight": hostHeight,
             ],
             in: nil,
             in: .page,

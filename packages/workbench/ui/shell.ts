@@ -19109,7 +19109,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       rootStyle: doc.documentElement?.style ?? null,
       rootElement: doc.documentElement ?? null,
       onInsetsApplied: () => {
-        shell.scheduleMeasure();
+        shell.measure?.();
         refreshViewport();
       },
       prefetch,

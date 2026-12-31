@@ -4668,6 +4668,80 @@ final class ImpromptuIOSCoreTests: XCTestCase {
             enableOfflineBootGuard: false
         )
         XCTAssertTrue(script.contains("function computeEffectiveKb(rawKb)"))
+        XCTAssertTrue(script.contains("function makeEffectiveInsets(ins, effKb)"))
+        XCTAssertTrue(script.contains("function resetOuterScroll("))
+        XCTAssertTrue(script.contains("function dispatchInsetResize()"))
+        XCTAssertTrue(script.contains("data-imp-host-kb"))
+        XCTAssertTrue(script.contains("data-imp-host-height"))
         XCTAssertTrue(script.contains("addListener.call(window, 'resize'"))
+        XCTAssertTrue(script.contains("addListener.call(window, 'scroll'"))
+
+        // Event payload carries authoritative hostHeight only when finite and positive;
+        // public toJSONValue() stays strictly 5-key.
+        let sample = SafeInsets(top: 59, right: 0, bottom: 34, left: 0, keyboard: 336)
+        XCTAssertEqual(sample.toEventJSONValue(hostHeight: nil), sample.toJSONValue())
+        XCTAssertEqual(sample.toEventJSONValue(hostHeight: 0), sample.toJSONValue())
+        XCTAssertEqual(sample.toEventJSONValue(hostHeight: .nan), sample.toJSONValue())
+        XCTAssertEqual(sample.toEventJSONValue(hostHeight: .infinity), sample.toJSONValue())
+        XCTAssertEqual(
+            sample.toEventJSONValue(hostHeight: 844),
+            .object([
+                "top": .double(59),
+                "right": .double(0),
+                "bottom": .double(34),
+                "left": .double(0),
+                "keyboard": .double(336),
+                "hostHeight": .double(844),
+            ])
+        )
+
+        // Outer WKScrollView pinning resets drifted unzoomed offsets while preserving pinch-zoom.
+        XCTAssertTrue(SafeInsets.shouldPinOuterScrollOffset(isZooming: false, isZoomBouncing: false, zoomScale: 1.0, offsetX: 0, offsetY: 240))
+        XCTAssertTrue(SafeInsets.shouldPinOuterScrollOffset(isZooming: false, isZoomBouncing: false, zoomScale: 1.01, offsetX: 12, offsetY: 0))
+        XCTAssertFalse(SafeInsets.shouldPinOuterScrollOffset(isZooming: false, isZoomBouncing: false, zoomScale: 1.0, offsetX: 0, offsetY: 0))
+        XCTAssertFalse(SafeInsets.shouldPinOuterScrollOffset(isZooming: true, isZoomBouncing: false, zoomScale: 1.0, offsetX: 0, offsetY: 240))
+        XCTAssertFalse(SafeInsets.shouldPinOuterScrollOffset(isZooming: false, isZoomBouncing: true, zoomScale: 1.0, offsetX: 0, offsetY: 240))
+        XCTAssertFalse(SafeInsets.shouldPinOuterScrollOffset(isZooming: false, isZoomBouncing: false, zoomScale: 1.25, offsetX: 0, offsetY: 240))
+        XCTAssertFalse(SafeInsets.shouldPinOuterScrollOffset(isZooming: false, isZoomBouncing: false, zoomScale: .nan, offsetX: 0, offsetY: 240))
+
+        // Full show -> didShow -> resize -> willChangeFrame(0) -> willHide -> didHide -> re-show cycle.
+        var h = 0.0
+        for _ in 0..<3 {
+            let willShow = SafeInsets.keyboardTransition(previousHeight: h, event: .willChangeFrame(overlap: 336))
+            XCTAssertEqual(willShow, KeyboardViewportTransition(keyboardHeight: 336, shouldSyncAllInsets: true, shouldResetScrollOffsets: true))
+            h = willShow.keyboardHeight
+
+            let dupWillShow = SafeInsets.keyboardTransition(previousHeight: h, event: .willChangeFrame(overlap: 336))
+            XCTAssertEqual(dupWillShow, KeyboardViewportTransition(keyboardHeight: 336, shouldSyncAllInsets: false, shouldResetScrollOffsets: true))
+
+            let didShow = SafeInsets.keyboardTransition(previousHeight: h, event: .didChangeFrame(overlap: 336))
+            XCTAssertEqual(didShow, KeyboardViewportTransition(keyboardHeight: 336, shouldSyncAllInsets: true, shouldResetScrollOffsets: true))
+            h = didShow.keyboardHeight
+
+            let emojiResize = SafeInsets.keyboardTransition(previousHeight: h, event: .willChangeFrame(overlap: 380))
+            XCTAssertEqual(emojiResize, KeyboardViewportTransition(keyboardHeight: 380, shouldSyncAllInsets: true, shouldResetScrollOffsets: true))
+            h = emojiResize.keyboardHeight
+
+            let willDrop = SafeInsets.keyboardTransition(previousHeight: h, event: .willChangeFrame(overlap: 0))
+            XCTAssertEqual(willDrop, KeyboardViewportTransition(keyboardHeight: 0, shouldSyncAllInsets: true, shouldResetScrollOffsets: true))
+            h = willDrop.keyboardHeight
+
+            let willHide = SafeInsets.keyboardTransition(previousHeight: h, event: .willHide)
+            XCTAssertEqual(willHide, KeyboardViewportTransition(keyboardHeight: 0, shouldSyncAllInsets: false, shouldResetScrollOffsets: true))
+
+            // didHide MUST always resync all surfaces even when willChangeFrame already zeroed height.
+            let didHide = SafeInsets.keyboardTransition(previousHeight: h, event: .didHide)
+            XCTAssertEqual(didHide, KeyboardViewportTransition(keyboardHeight: 0, shouldSyncAllInsets: true, shouldResetScrollOffsets: true))
+            h = didHide.keyboardHeight
+        }
+        // Direct willHide without preceding willChangeFrame(0) and non-finite overlap clamping.
+        XCTAssertEqual(
+            SafeInsets.keyboardTransition(previousHeight: 336, event: .willHide),
+            KeyboardViewportTransition(keyboardHeight: 0, shouldSyncAllInsets: true, shouldResetScrollOffsets: true)
+        )
+        XCTAssertEqual(
+            SafeInsets.keyboardTransition(previousHeight: 336, event: .willChangeFrame(overlap: .nan)),
+            KeyboardViewportTransition(keyboardHeight: 0, shouldSyncAllInsets: true, shouldResetScrollOffsets: true)
+        )
     }
 }

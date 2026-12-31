@@ -34,6 +34,7 @@
       grid-column: 2;
       min-inline-size: 0;
       min-block-size: 0;
+      --imp-reserve-top: var(--_shell-main-reserve-top, 0px);
       --imp-reserve-bottom: var(--_shell-main-reserve-bottom, 0px);
     }
     :scope:not([data-has-rail-start]) > :is(:not([data-slot]):not([data-part]), [data-slot='main']) {

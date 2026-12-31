@@ -5,6 +5,15 @@
     background: var(--imp-surface-1);
   }
 
+  /* Match Zone A on native iOS WKWebView: keep root box at 100dvh (not base.css's 100lvb)
+     so layout-viewport keyboard shrink cannot leave an oversized scrollable outer document. */
+  html[data-imp-host='ios'],
+  html[data-imp-host='ios'] body {
+    block-size: 100%;
+    min-block-size: 100dvh;
+    overscroll-behavior: contain;
+  }
+
   #imp-root[data-imp-shell='mvp'] {
     inline-size: 100%;
     block-size: 100vh;
