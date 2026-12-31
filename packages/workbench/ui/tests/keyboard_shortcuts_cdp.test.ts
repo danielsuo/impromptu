@@ -810,7 +810,8 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
       if (req?.method === 'PATCH' && !req.postData?.includes('"validateOnly":true') && !pausedId) {
         pausedId = rid;
       } else {
-        void cdp.send('Fetch.continueRequest', { requestId: rid });
+        // Ignore Invalid InterceptionId when a request aborts or races Fetch.disable.
+        void cdp.send('Fetch.continueRequest', { requestId: rid }).catch(() => undefined);
       }
     });
     const waitPaused = async (): Promise<string> => {
@@ -1013,23 +1014,28 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
       scopedOpt?.click();
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
-      for (let i = 0; i < 80 && !om.providers.some((p) => p.id === 'workbench.omnibox.slash'); i++) {
-        await new Promise((r) => setTimeout(r, 25));
+      // Register via registerPlugin so reactive syncProviders() preserves k2-static
+      // while non-empty '/' lazily upgrades omnibox.js and promotes deferred plugins.
+      const unregStatic = wb.registerPlugin({
+        plugin: 'k2-static',
+        omniboxProviders: [{
+          id: 'k2-static',
+          triggers: ['/'],
+          query: () => [{ id: 'k2-stale', label: 'K2 Stale Slot2', commandId: 'views.switch_slot_2', chords: ['Mod+2'] }],
+        }],
+      });
+      let staticKbdCount = -1;
+      try {
+        om.openBrowse('/', 'K2 Stale Slot2');
+        let staleOpt = null;
+        for (let i = 0; i < 80 && !staleOpt; i++) {
+          staleOpt = om.querySelector('[data-item-id="k2-stale"]');
+          if (!staleOpt) await new Promise((r) => setTimeout(r, 25));
+        }
+        staticKbdCount = staleOpt ? staleOpt.querySelectorAll('imp-kbd').length : -1;
+      } finally {
+        unregStatic();
       }
-      const prevProvs = om.providers;
-      om.providers = [{
-        id: 'k2-static',
-        triggers: ['/'],
-        query: () => [{ id: 'k2-stale', label: 'K2 Stale Slot2', commandId: 'views.switch_slot_2', chords: ['Mod+2'] }],
-      }, ...prevProvs];
-      om.openBrowse('/', 'K2 Stale Slot2');
-      let staleOpt = null;
-      for (let i = 0; i < 40 && !staleOpt; i++) {
-        await new Promise((r) => setTimeout(r, 25));
-        staleOpt = om.querySelector('[data-item-id="k2-stale"]');
-      }
-      const staticKbdCount = staleOpt ? staleOpt.querySelectorAll('imp-kbd').length : -1;
-      om.providers = prevProvs;
 
       om.openBrowse('/', 'Switch to view 2');
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
@@ -1228,9 +1234,10 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
 
     // 3g. Disable `views` -> unloads Mod+1..9 + custom overrides, shows collapsed Inactive plugin overrides; re-enable restores.
     await apiPatch([{ op: 'set', path: 'plugins.views.enabled', value: false }]);
+    // Per-slot bottombar aria-keyshortcuts effects run on P1 and can flush a frame after Settings.
     await waitFor(
-      `!document.querySelector('[data-shortcut-group="views"]') && Boolean(document.querySelector('[data-part="inactive-shortcuts"] [data-disc-key="sc:inactive"]')) && window.__impWorkbench.keyEngine.chordsFor('views.switch_slot_3').length === 0 && window.__impWorkbench.keyEngine.chordsFor('views.switch_slot_5').length === 0`,
-      'views disabled & moved to inactive overrides',
+      `!document.querySelector('[data-shortcut-group="views"]') && Boolean(document.querySelector('[data-part="inactive-shortcuts"] [data-disc-key="sc:inactive"]')) && window.__impWorkbench.keyEngine.chordsFor('views.switch_slot_3').length === 0 && window.__impWorkbench.keyEngine.chordsFor('views.switch_slot_5').length === 0 && document.querySelectorAll('#imp-wb-nav button[data-slot-id][aria-keyshortcuts]').length === 1`,
+      'views disabled, moved to inactive overrides & nav slot hints cleared',
     );
     const disState = await ev<{ expanded: string | null; hints: number; mod5Prevented: boolean; alt0Prevented: boolean }>(`
       const fire = (k, m) => { const e = new KeyboardEvent('keydown', { key: k, ...m, bubbles: true, cancelable: true }); document.dispatchEvent(e); return e.defaultPrevented; };
@@ -1518,12 +1525,13 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
     assert.ok(browserCdp, 'browser-level CDP target required to intercept SharedWorker GETs');
     const fetchCdp = browserCdp;
     const fulfill = (requestId: string, payload: Record<string, unknown>): void => {
+      // Ignore Invalid InterceptionId when Chrome aborts the paused request mid-navigation/teardown.
       void fetchCdp.send('Fetch.fulfillRequest', {
         requestId,
         responseCode: 200,
         responseHeaders: [{ name: 'content-type', value: 'application/json' }],
         body: Buffer.from(JSON.stringify(payload)).toString('base64'),
-      });
+      }).catch(() => undefined);
     };
     let modelsRefreshHits = 0;
     k3FetchHandler = (p) => {

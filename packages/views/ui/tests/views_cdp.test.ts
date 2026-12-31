@@ -3041,7 +3041,11 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
         writeFileSync(join(shotDir, 'views_filter_443x862_open.png'), Buffer.from(String(png['data']), 'base64'));
       }
       await trustedClick('[data-part="catalog-search"] [data-shortcut-id="status:trashed"] .imp-chip-btn');
-      await waitFor(`new URLSearchParams(location.search).get('status') === 'trashed'`, 'shortcut chip sets status=trashed');
+      // URL updates synchronously; ImpFilterBox -> ImpInput -> <input>.value settles across P1 rAFs.
+      await waitFor(
+        `new URLSearchParams(location.search).get('status') === 'trashed' && document.querySelector('[data-part="catalog-search"] input')?.value === 'status:trashed'`,
+        'shortcut chip sets status=trashed and syncs filter input',
+      );
       assert.deepEqual(await listIds(), ['vc_fb-trash']);
       assert.equal(await ev<string>(`return document.querySelector('[data-part="catalog-search"] input')?.value || '';`), 'status:trashed');
       assert.equal(await ev<string>(`return getComputedStyle(document.querySelector('[data-part="catalog-search"]'), '::after').content;`), 'none', 'active dot stays scoped to toggle button');
@@ -4224,7 +4228,7 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
       await setViewport(443, 862, true);
       await ev(`window.__vwOld14 = 1;`).catch(() => {});
       await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=views&tab=catalog&workbench=${ws}` });
-      await waitFor(`!window.__vwOld14 && window.__impWorkbench?.state?.sync?.peek?.()?.phase === 'live' && Boolean(document.querySelector('[data-class-id="vc_plus-grid"]') && document.querySelector('[data-class-id="vc_plus-page"]') && document.querySelector('[data-class-id="flywheel.glance"]') && (document.querySelector('#pane-topbar [data-action="new-class"]')?.getBoundingClientRect().width ?? 0) > 0)`, 'cold 443 catalog');
+      await waitFor(`!window.__vwOld14 && window.__impWorkbench?.state?.sync?.peek?.()?.phase === 'live' && Boolean(document.querySelector('[data-class-id="vc_plus-grid"]') && document.querySelector('[data-class-id="vc_plus-page"]') && document.querySelector('[data-class-id="flywheel.glance"]')) && (() => { const b = document.querySelector('#pane-topbar [data-action="new-class"]'); return Boolean(b && getComputedStyle(b).visibility !== 'hidden' && b.getBoundingClientRect().width > 0); })()`, 'cold 443 catalog');
       await ev(`
         while (window.__impWorkbench?.constructions?.dismissActive?.()) {}
         const r = document.documentElement;
@@ -4839,7 +4843,8 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
     await setViewport(1440, 900, false);
     await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=views&view_id=vc_review-queue&tab=catalog` });
     const surf = '[data-part="view-surface"]';
-    await waitFor(`document.querySelector('${surf}')?.getAttribute('data-state') === 'live' && document.querySelector('${surf} [data-node-id="total-badge"]')?.textContent?.trim() === '0'`, 'empty review-queue live');
+    await waitFor(`document.querySelector('${surf}')?.getAttribute('data-state') === 'live' && document.querySelector('${surf} [data-node-id="total-badge"]')?.textContent?.trim() === '0' && window.__impWorkbench?.state?.sync?.peek?.()?.phase === 'live'`, 'empty review-queue live');
+    await ev(`await window.__impWorkbench.state.ready;`);
     const emptyInfo = await ev<{ title: string; hidden: boolean; callout: string; syncLabel: string; dismissLabel: string; aria: string | null; overflow: number }>(`
       const s = document.querySelector('${surf}');
       const ec = s.querySelector('[data-node-id="empty-state"]');

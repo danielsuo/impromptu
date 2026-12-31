@@ -1801,6 +1801,9 @@ export async function createSettingsContractBridge(
     }
     if (p === '/api/read' && method === 'POST') {
       const read = await readJsonBody(req);
+      // Snapshot seq before the upstream read so concurrent emitEvent calls
+      // cannot stamp a pre-commit response with a post-commit watermark.
+      const readSeq = seq;
       const up = await fetch(
         `${opts.upstreamBase}/stores/default/api/v1/read`,
         {
@@ -1824,7 +1827,7 @@ export async function createSettingsContractBridge(
       sendJson(res, 200, data['result'] ?? data, {
         'x-imp-store-uid': storeUid,
         'x-imp-store-schema-version': '1',
-        'x-imp-store-seq': String(seq),
+        'x-imp-store-seq': String(readSeq),
         'x-imp-store-floor-seq': '0',
       });
       return true;

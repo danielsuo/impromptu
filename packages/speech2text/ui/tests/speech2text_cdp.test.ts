@@ -6,13 +6,13 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent, stopChromeAndCleanProfile } from '../../../../clients/web/tests/craft_tier_a.ts';
 import { dsParseFeedbackCommit, dsPatchSettings } from '../../../../clients/web/tests/direct_store_seed.ts';
 
 interface CdpSession {
@@ -315,18 +315,14 @@ async function startHarness(): Promise<LiveHarness> {
       waitMicReady,
       stop: async () => {
         cdp?.close();
-        chrome?.kill('SIGKILL');
-        srv?.kill('SIGTERM');
-        await new Promise<void>((r) => setTimeout(r, 150));
-        rmSync(tmpDir, { recursive: true, force: true });
+        await stopChromeAndCleanProfile(chrome, null);
+        await stopChromeAndCleanProfile(srv, tmpDir);
       },
     };
   } catch (err) {
     cdp?.close();
-    chrome?.kill('SIGKILL');
-    srv?.kill('SIGTERM');
-    await new Promise<void>((r) => setTimeout(r, 100));
-    rmSync(tmpDir, { recursive: true, force: true });
+    await stopChromeAndCleanProfile(chrome, null);
+    await stopChromeAndCleanProfile(srv, tmpDir);
     throw err;
   }
 }
@@ -1579,6 +1575,17 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
     h.pageErrors.length = 0;
     const consoleErrors: string[] = [];
     await h.cdp.send('Network.enable');
+    const inflightAssets = new Set<string>();
+    const offReqSent = h.cdp.on('Network.requestWillBeSent', (p) => {
+      const t = p['type'];
+      if (t === 'Script' || t === 'Stylesheet') inflightAssets.add(String(p['requestId'] ?? ''));
+    });
+    const offReqDone = h.cdp.on('Network.loadingFinished', (p) => {
+      inflightAssets.delete(String(p['requestId'] ?? ''));
+    });
+    const offReqFail = h.cdp.on('Network.loadingFailed', (p) => {
+      inflightAssets.delete(String(p['requestId'] ?? ''));
+    });
     const offConsole = h.cdp.on('Runtime.consoleAPICalled', (p) => {
       if (p['type'] === 'error') consoleErrors.push(JSON.stringify(p['args']));
     });
@@ -1727,6 +1734,7 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
         { width: 1440, height: 900, mobile: false, label: '1440x900' },
       ] as const) {
         await navigateAndWait('about:blank');
+        inflightAssets.clear();
         await setVp(vp.width, vp.height, vp.mobile);
         await navigateAndWait(`${h.baseUrl}/`);
         await h.waitMicReady();
@@ -1932,16 +1940,52 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
           inp.focus();
         })()`);
         await h.cdp.send('Input.insertText', { text: '/dictate' });
-        await h.evalJs(`(async () => {
-          for (let i = 0; i < 60; i++) {
-            const box = document.querySelector('imp-omnibox');
-            if (box?.popupOpen && box.querySelector('[role="option"][data-item-id="cmd:speech2text.toggle"]')) return;
-            await new Promise((r) => setTimeout(r, 25));
+        // Non-empty '/' lazily upgrades omnibox.js and promotes deferred [ui.omnibox] plugins,
+        // which can grow the top-anchored popup upward between touchEnd and synthesized click.
+        // Wait for the enter animation, plugin assets, async providers, and option rect to settle.
+        {
+          let lastSig = '';
+          let stable = 0;
+          let lastDiag = '';
+          for (let i = 0; i < 120; i++) {
+            const snap = await h.evalJs<{ ready: boolean; sig: string; diag: string }>(`(async () => {
+              await new Promise((r) => requestAnimationFrame(r));
+              const box = document.querySelector('imp-omnibox');
+              const pop = box?.querySelector('.imp-omnibox-popup');
+              const list = box?.querySelector('[role="listbox"]');
+              const opt = box?.querySelector('[role="option"][data-item-id="cmd:speech2text.toggle"]');
+              const opts = Array.from(box?.querySelectorAll('[role="option"]') ?? []).map((o) => o.getAttribute('data-item-id'));
+              const provs = (box?.providers ?? []).map((p) => p.id);
+              const upgraded = provs.includes('workbench.omnibox.cloud');
+              const busy = list?.getAttribute('aria-busy') === 'true';
+              const r = opt?.getBoundingClientRect();
+              const hit = r && r.width > 0 && r.height > 0
+                ? document.elementFromPoint(Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2))
+                : null;
+              const hitOk = Boolean(opt && hit && opt.contains(hit));
+              const ready = Boolean(box?.popupOpen && upgraded && pop?.dataset.state === 'open' && !pop.inert && !busy && hitOk);
+              const sig = r ? [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height), provs.length, opts.length].join(':') : '';
+              return {
+                ready,
+                sig,
+                diag: JSON.stringify({ val: box?.value, open: box?.popupOpen, state: pop?.dataset.state, upgraded, busy, hitOk, opts, provCount: provs.length }),
+              };
+            })()`);
+            lastDiag = `${snap.diag} inflight=${inflightAssets.size}`;
+            if (snap.ready && inflightAssets.size === 0) {
+              stable = snap.sig === lastSig ? stable + 1 : 1;
+              lastSig = snap.sig;
+              if (stable >= 4) break;
+            } else {
+              stable = 0;
+              lastSig = '';
+            }
+            await new Promise((r) => setTimeout(r, 50));
           }
-          const box = document.querySelector('imp-omnibox');
-          const opts = Array.from(box?.querySelectorAll('[role="option"]') ?? []).map((o) => o.getAttribute('data-item-id'));
-          throw new Error('Timed out waiting for /dictate palette option: val=' + JSON.stringify(box?.value) + ' open=' + String(box?.popupOpen) + ' opts=' + JSON.stringify(opts));
-        })()`);
+          if (stable < 4) {
+            throw new Error(`Timed out waiting for settled /dictate palette option: ${lastDiag}`);
+          }
+        }
         await h.evalJs(`window.__s2tOmniFocusCount = 0;`);
         await clickCenter('imp-omnibox [role="option"][data-item-id="cmd:speech2text.toggle"]', vp.mobile);
         const cmdRes = await h.evalJs<{ rec: string | null; activeIsInput: boolean; activeIsMic: boolean; focusCount: number }>(`(async () => {
@@ -2077,6 +2121,9 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
     } finally {
       offFetch();
       offConsole();
+      offReqSent();
+      offReqDone();
+      offReqFail();
       await h.cdp.send('Fetch.disable').catch(() => {});
       if (noSwId) {
         await h.cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: noSwId }).catch(() => {});

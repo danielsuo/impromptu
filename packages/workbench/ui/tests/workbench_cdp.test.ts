@@ -1725,7 +1725,15 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         const viewAfterCustomChord = document.querySelector('[data-widget="workbench.shell"]').dataset.view || '';
 
-        // Click per-row Reset on workbench.view.settings
+        // Click per-row Reset on workbench.view.settings (re-expand if P2 trimWarmViews hibernated Settings).
+        for (let i = 0; i < 80; i++) {
+          if (document.querySelector('[data-shortcut-reset="workbench.view.settings"]')) break;
+          for (const k of ['cat:appearance', 'sec:ui', 'sec:ui.shortcuts']) {
+            document.querySelector('[data-disc-key="' + k + '"][aria-expanded="false"]')?.click();
+          }
+          document.querySelector('[data-section-id="ui.shortcuts"]')?.scrollIntoView({ block: 'start', behavior: 'instant' });
+          await new Promise((r) => setTimeout(r, 40));
+        }
         const resetBtn = document.querySelector('[data-shortcut-reset="workbench.view.settings"]');
         resetBtn?.click();
         for (let i = 0; i < 80; i++) {
@@ -2749,6 +2757,12 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
         tap.replies.length = 0;
         tap.offlineReply = false;
         const initialComposerMode = getWrap()?.dataset.composerMode || '';
+        // Wait for the lazy omnibox upgrade before submitting so omnibox_bar cannot
+        // buffer this Enter in pendSub and replay it after peer_chat is registered.
+        getOmni()?.querySelector('[data-part="input"], textarea, input')?.focus();
+        for (let i = 0; i < 100 && !(getOmni()?.providers ?? []).some((p) => p.id === 'workbench.omnibox.cloud'); i++) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
         await sendFromOmni('bare prose without composer');
         const commandsModeSuppressed = tap.replies.length === 0 && pendingCount() === 0;
         const disposeSpoof = window.__impWorkbench.registerPlugin({
@@ -2798,7 +2812,7 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
         try {
           const mentionMsg = 'hi @alice and \`@bob\` in \`\`\`\\n@carol\\n\`\`\`';
           await sendFromOmni(mentionMsg);
-          for (let i = 0; i < 50 && tap.replies.length < 1; i++) await new Promise((r) => setTimeout(r, 40));
+          for (let i = 0; i < 100 && (tap.replies.length < 1 || pendingCount() > 0); i++) await new Promise((r) => setTimeout(r, 40));
           const first = tap.replies[0] || null;
           const mentionPayload = first
             ? { text: String(first.body ?? first.text ?? ''), mentions: Array.isArray(first.to) ? first.to : [] }
@@ -5294,26 +5308,31 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
 
     // Restore INITIAL_CONFIG_TOML cleanly, then test 7d: live `ui.shortcuts.preset = "standard"` reload & byte-identical Reset.
     writeFileSync(srv.configPath, INITIAL_CONFIG_TOML, { encoding: 'utf8', mode: 0o600 });
+    const restoredHash = buildW2SettingsSnapshot(srv.configPath, srv.port).baseHash;
     await navigateMvp(cdp, `${settingsProxy.url}/?view=settings`);
     const presetCheck = await evalJs<{ viewAfterModComma: string; viewAfterReset: string }>(
       cdp,
       `(async () => {
-        for (let i = 0; i < 60; i++) {
-          const snap = window.__impWorkbench?.settingsSnapshot.peek();
-          const hdrs = snap?.sections.find((s) => s.id === 'gemini')?.fields.find((f) => f.path === 'gemini.headers')?.effectiveValue;
-          const liveRestored = Boolean(snap) && !(hdrs && typeof hdrs === 'object' && Object.keys(hdrs).length > 0);
+        const expandShortcuts = () => {
           for (const k of ['cat:appearance', 'sec:ui', 'sec:ui.shortcuts']) {
             document.querySelector('[data-disc-key="' + k + '"][aria-expanded="false"]')?.click();
           }
-          if (liveRestored && document.querySelector('[data-setting-input="ui.shortcuts.preset"]')) break;
           document.querySelector('[data-section-id="ui.shortcuts"]')?.scrollIntoView({ block: 'start', behavior: 'instant' });
+        };
+        for (let i = 0; i < 80; i++) {
+          const wb = window.__impWorkbench;
+          const snap = wb?.settingsSnapshot.peek();
+          const liveRestored = snap?.file?.baseHash === ${JSON.stringify(restoredHash)} && wb?.state?.sync?.peek?.()?.phase === 'live';
+          const selEl = document.querySelector('[data-setting-input="ui.shortcuts.preset"]');
+          if (liveRestored && selEl && !selEl.disabled) break;
+          expandShortcuts();
           await new Promise((r) => setTimeout(r, 40));
         }
         const ke = window.__impWorkbench?.keys ?? window.__impWorkbench?.keyEngine;
         const sel = document.querySelector('[data-setting-input="ui.shortcuts.preset"]');
         sel.value = 'standard';
         sel.dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'standard' }, bubbles: true }));
-        for (let i = 0; i < 60; i++) {
+        for (let i = 0; i < 80; i++) {
           if (document.querySelector('[data-setting-path="ui.shortcuts.preset"]')?.dataset.modified === 'true' && ke?.preset?.peek?.() === 'standard') break;
           await new Promise((r) => setTimeout(r, 40));
         }
@@ -5326,13 +5345,25 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         const viewAfterModComma = document.querySelector('[data-widget="workbench.shell"]').dataset.view || '';
 
-        for (let i = 0; i < 40; i++) {
+        // If P2 trimWarmViews hibernated Settings while on chat (usedJSHeapSize > 60 MiB),
+        // remounting resets in-memory disclosures to collapsed/deferred; re-expand to reach Reset.
+        for (let i = 0; i < 80; i++) {
           if (document.querySelector('[data-setting-reset="ui.shortcuts.preset"]')) break;
+          expandShortcuts();
           await new Promise((r) => setTimeout(r, 40));
         }
         const resetBtn = document.querySelector('[data-setting-reset="ui.shortcuts.preset"]');
+        if (!resetBtn) {
+          throw new Error('Missing reset button for ui.shortcuts.preset: ' + JSON.stringify({
+            viewAfterModComma,
+            preset: ke?.preset?.peek?.(),
+            modified: document.querySelector('[data-setting-path="ui.shortcuts.preset"]')?.dataset?.modified ?? null,
+            lazy: document.querySelector('[data-section-id="ui.shortcuts"]')?.dataset?.lazy ?? null,
+            baseHash: window.__impWorkbench?.settingsSnapshot.peek()?.file?.baseHash ?? null,
+          }));
+        }
         (resetBtn.querySelector('button') || resetBtn).click();
-        for (let i = 0; i < 60; i++) {
+        for (let i = 0; i < 80; i++) {
           if (document.querySelector('[data-setting-path="ui.shortcuts.preset"]')?.dataset.modified === 'false' && ke?.preset?.peek?.() === 'minimal') break;
           await new Promise((r) => setTimeout(r, 40));
         }

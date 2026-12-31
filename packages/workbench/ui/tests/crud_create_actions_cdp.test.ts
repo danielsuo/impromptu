@@ -515,10 +515,14 @@ describe('CRUD create actions CDP', { skip: SKIP, timeout: 180_000 }, () => {
 
     // Right-click opens lazy <imp-menu> without clobbering aria-haspopup="dialog".
     await clickSel('#pane-topbar [data-action="new-class"]', 'right');
-    await waitFor(`Boolean(document.querySelector('imp-menu[data-part="view-action-menu"][open]'))`, 'action menu open');
+    await waitFor(`Boolean(document.querySelector('imp-menu[data-part="view-action-menu"][open][data-state="open"]'))`, 'action menu open');
     assert.equal(await ev<string | null>(`return document.querySelector('#pane-topbar [data-action="new-class"]')?.getAttribute('aria-haspopup');`), 'dialog');
     await clickSel('imp-menu[data-part="view-action-menu"] [data-item-id="place:after-refresh"]');
-    await waitFor(`!document.querySelector('imp-menu[data-part="view-action-menu"][open]')`, 'action menu closed');
+    // imp-menu closes synchronously while topbar's P1 view-actions effect flushes on rAF.
+    await waitFor(
+      `!document.querySelector('imp-menu[data-part="view-action-menu"][open]') && document.querySelector('#pane-topbar .imp-wb-topbar')?.dataset.createPlacement === 'after-refresh'`,
+      'action menu closed and after-refresh placement applied',
+    );
     const afterOrd = await visualOrder();
     assert.deepEqual(afterOrd.slice(0, 2), ['refresh-views', 'new-class']);
     assert.equal(afterOrd[afterOrd.length - 1], 'open-feedback');
@@ -541,12 +545,13 @@ describe('CRUD create actions CDP', { skip: SKIP, timeout: 180_000 }, () => {
     `);
     await cdp!.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37, modifiers: 1 });
     await cdp!.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37, modifiers: 1 });
-    await ev('await new Promise((r) => requestAnimationFrame(r));');
+    await ev('await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));');
     assert.deepEqual((await visualOrder()).slice(0, 2), ['new-class', 'refresh-views'], `preFocus=${preFocus}`);
     assert.equal(await ev<string | null>(`return document.activeElement?.getAttribute('data-action') ?? null;`), 'new-class');
 
     // Move to beside-title ('start') via command -> sits far left of refresh.
     await ev(`await window.__impWorkbench.dispatcher.dispatch('workbench.actions.move_create', { placement: 'start' });`);
+    await waitFor(`document.querySelector('#pane-topbar .imp-wb-topbar')?.dataset.createPlacement === 'start'`, 'start placement applied');
     const startGap = await ev<number>(`
       const c = document.querySelector('#pane-topbar [data-action="new-class"]').getBoundingClientRect();
       const r = document.querySelector('#pane-topbar [data-action="refresh-views"]').getBoundingClientRect();
@@ -556,6 +561,7 @@ describe('CRUD create actions CDP', { skip: SKIP, timeout: 180_000 }, () => {
 
     // Reset via command restores left-of-refresh at 0ms and toast Undo restores 'start'.
     await ev(`await window.__impWorkbench.dispatcher.dispatch('workbench.actions.reset');`);
+    await waitFor(`!document.querySelector('#pane-topbar .imp-wb-topbar')?.dataset.createPlacement`, 'default placement restored');
     const resetGap = await ev<number>(`
       const c = document.querySelector('#pane-topbar [data-action="new-class"]').getBoundingClientRect();
       const r = document.querySelector('#pane-topbar [data-action="refresh-views"]').getBoundingClientRect();
@@ -566,8 +572,8 @@ describe('CRUD create actions CDP', { skip: SKIP, timeout: 180_000 }, () => {
     await ev(`
       const t = [...document.querySelectorAll('imp-toast')].find((x) => !x.dismissed && (x.message || '').includes('Page actions reset to default'));
       t.triggerUndo();
-      await new Promise((r) => requestAnimationFrame(r));
     `);
+    await waitFor(`document.querySelector('#pane-topbar .imp-wb-topbar')?.dataset.createPlacement === 'start'`, 'undo restored start placement');
     assert.equal(await ev<string | null>(`return document.querySelector('#pane-topbar .imp-wb-topbar')?.dataset.createPlacement ?? null;`), 'start');
 
     // Tasks (solo create + shell reload-ui) moves after-refresh and stays uncustomized before move.
@@ -575,6 +581,7 @@ describe('CRUD create actions CDP', { skip: SKIP, timeout: 180_000 }, () => {
     await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="new-task"]'))`, 'tasks ready');
     assert.deepEqual((await visualOrder()).slice(0, 2), ['new-task', 'reload-ui']);
     await ev(`await window.__impWorkbench.dispatcher.dispatch('workbench.actions.move_create', { placement: 'after-refresh' });`);
+    await waitFor(`document.querySelector('#pane-topbar .imp-wb-topbar')?.dataset.createPlacement === 'after-refresh'`, 'tasks after-refresh placement applied');
     assert.deepEqual(await visualOrder(), ['reload-ui', 'new-task', 'open-feedback']);
 
     // Sign-out wipes scoped boot hint & persisted layout; fresh reload returns to default.

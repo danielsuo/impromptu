@@ -106,6 +106,7 @@ SERIAL_SUITES = frozenset({
     "packages/workbench/ui/tests/settings_instant_theme_cdp.test.ts",
     "packages/workbench/ui/tests/settings_lazy_cdp.test.ts",
     "packages/workbench/ui/tests/workbench_attachments_cdp.test.ts",
+    "packages/workbench/ui/tests/workbench_cdp.test.ts",
 })
 
 # Audited directory-valued screenshot environment variables in existing suites.

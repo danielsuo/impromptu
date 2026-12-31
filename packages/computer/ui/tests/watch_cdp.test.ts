@@ -1141,15 +1141,37 @@ describe('packages/computer/ui live watch & takeover CDP suite (CU-5)', { skip: 
       }
     }
     // 2nd tap closes, 3rd reopens, Escape closes + restores focus, outside tap closes.
+    // Wait for each host ?inspect= URL sync + a frame turn so the async sendParams
+    // echo (aux_views.ts -> watch_app.ts) cannot flip drw.open across the next toggle.
+    const waitInspectUrl = async (open: boolean, label: string): Promise<void> => {
+      await waitFor(
+        open
+          ? `new URLSearchParams(location.search).get('inspect') === '1'`
+          : `!new URLSearchParams(location.search).get('inspect')`,
+        label,
+        5000,
+      );
+      await ev(`await new Promise((r) => setTimeout(r, 0));`, cid);
+      await waitFor(
+        `${open ? '' : '!'}document.querySelector('#cu-inspector')?.hasAttribute('open')`,
+        `${label} (frame settled)`,
+        5000,
+        cid,
+      );
+    };
+    await waitInspectUrl(true, 'inspector open URL synced');
     await clickFrame(cid, '[data-action="inspect"] imp-icon');
     await waitFor(`!document.querySelector('#cu-inspector')?.hasAttribute('open') && document.querySelector('[data-action="inspect"]')?.getAttribute('aria-expanded') === 'false'`, 'inspector 2nd tap close', 5000, cid);
+    await waitInspectUrl(false, 'inspector 2nd tap close URL synced');
     await clickFrame(cid, '[data-action="inspect"]');
     await waitFor(`document.querySelector('#cu-inspector')?.hasAttribute('open')`, 'inspector 3rd tap reopen', 5000, cid);
+    await waitInspectUrl(true, 'inspector 3rd tap reopen URL synced');
     await sendKey('Escape', 'Escape', 27);
     await waitFor(`!document.querySelector('#cu-inspector')?.hasAttribute('open') && document.activeElement?.getAttribute('data-action') === 'inspect'`, 'inspector Escape close + focus restore', 5000, cid);
+    await waitInspectUrl(false, 'inspector Escape close URL synced');
     await clickFrame(cid, '[data-action="inspect"]');
     await waitFor(`document.querySelector('#cu-inspector')?.hasAttribute('open')`, 'inspector reopen for outside tap', 5000, cid);
-    await waitFor(`new URLSearchParams(location.search).get('inspect') === '1'`, 'inspector reopen URL synced', 5000);
+    await waitInspectUrl(true, 'inspector reopen URL synced');
     await ev(`document.querySelector('[data-part="stage"]').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));`, cid);
     await waitFor(`!document.querySelector('#cu-inspector')?.hasAttribute('open')`, 'inspector outside tap close', 5000, cid);
 
