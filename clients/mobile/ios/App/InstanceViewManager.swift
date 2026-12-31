@@ -4,8 +4,9 @@ import UIKit
 import UIKit.UIGestureRecognizerSubclass
 import WebKit
 
-/// Passive, non-cancelling gesture recognizer that records real user touches on a Zone B
-/// `WKWebView` so `openExternal`, `share.out`, and `offline.clearShellCache` stay gesture-gated.
+/// Passive, non-cancelling gesture recognizer that records real user touches and hardware
+/// keyboard presses (e.g. iPad `Cmd+Enter`) on a Zone B `WKWebView` so `openExternal` and
+/// `offline.clearShellCache` stay gesture-gated.
 final class TouchActivationRecognizer: UIGestureRecognizer {
     private let onTouch: () -> Void
 
@@ -19,6 +20,13 @@ final class TouchActivationRecognizer: UIGestureRecognizer {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         onTouch()
+        state = .failed
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent) {
+        if presses.contains(where: { $0.key != nil }) {
+            onTouch()
+        }
         state = .failed
     }
 
@@ -204,7 +212,6 @@ final class WebKitPartitionManager: WebDataPartitionManaging, @unchecked Sendabl
 @MainActor
 protocol InstanceViewManagerDelegate: AnyObject {
     func instanceViewManager(_ manager: InstanceViewManager, openExternal url: URL) async -> Bool
-    func instanceViewManager(_ manager: InstanceViewManager, shareOutTitle title: String?, text: String?, url: URL?) async -> Bool
     func instanceViewManager(_ manager: InstanceViewManager, triggerHaptic kind: HapticKind)
     func instanceViewManager(_ manager: InstanceViewManager, didUpdateStatusBar appearance: StatusBarAppearance?)
     func instanceViewManagerDidRequestSwitcher(_ manager: InstanceViewManager)
@@ -225,10 +232,11 @@ enum OfflineOpenOutcome {
 
 /// One isolated Zone B `InstanceView` bound to a single `pairing_id` and `WKWebsiteDataStore(forIdentifier:)`.
 @MainActor
-final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply, UIScrollViewDelegate {
+final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply {
     let pairingId: String
     let pairingUUID: UUID
     let serverURL: NormalizedServerURL
+    let isDemoContext: Bool
     let containerView: UIView
     fileprivate(set) var instanceId: String
     fileprivate(set) var workspaceLabel: String
@@ -236,6 +244,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     private let loadingMask: UIView
     private let spinner: UIActivityIndicatorView
     private let warmer = HiddenShellHTMLWarmer()
+    private let scrollPinner = PinnedWebViewScrollDelegate()
     private var webView: WKWebView?
     private var gate: ImpHostGate
     private var eventChannel: String
@@ -253,7 +262,6 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     private var hasCompletedOnlineLoad = false
     private var nativeIntakeState = NativeIntakeSlotState()
     private var isPaused = false
-    private var isResettingScrollOffset = false
     private var watchdogTask: Task<Void, Never>?
     private var refreshTimerTask: Task<Void, Never>?
     private var pendingOfflineOpen: CheckedContinuation<OfflineOpenOutcome, Never>?
@@ -269,6 +277,8 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         capabilities: [String],
         initialInsets: SafeInsets,
         initialConstraints: HostConstraints = .none,
+        dataStore: WKWebsiteDataStore? = nil,
+        isDemoContext: Bool = false,
         owner: InstanceViewManager
     ) {
         self.pairingId = pairingId
@@ -276,10 +286,11 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         self.instanceId = instanceId
         self.workspaceLabel = workspaceLabel
         self.serverURL = serverURL
+        self.isDemoContext = isDemoContext
         self.gate = ImpHostGate(
             pairedServer: serverURL,
             capabilities: capabilities,
-            isDemoContext: false
+            isDemoContext: isDemoContext
         )
         self.eventChannel = "__imp_host_ev_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
         self.eventToken = UUID().uuidString.replacingOccurrences(of: "-", with: "")
@@ -302,15 +313,6 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
 
         super.init()
 
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = WKWebsiteDataStore(forIdentifier: pairingUUID)
-        config.allowsInlineMediaPlayback = true
-        config.mediaTypesRequiringUserActionForPlayback = [.audio, .video]
-        config.preferences.javaScriptCanOpenWindowsAutomatically = false
-        let pagePrefs = WKWebpagePreferences()
-        pagePrefs.allowsContentJavaScript = true
-        config.defaultWebpagePreferences = pagePrefs
-
         let ucc = WKUserContentController()
         let weakHandler = WeakScriptMessageHandlerWithReply(delegate: self)
         ucc.addScriptMessageHandler(
@@ -323,26 +325,17 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             contentWorld: .page,
             name: ImpromptuConstants.nativeIntakeHandlerName
         )
-        config.userContentController = ucc
-
-        let wv = WKWebView(frame: .zero, configuration: config)
-        wv.translatesAutoresizingMaskIntoConstraints = false
-        wv.navigationDelegate = self
-        wv.uiDelegate = self
-        wv.scrollView.delegate = self
-        wv.allowsBackForwardNavigationGestures = false
-        wv.scrollView.contentInsetAdjustmentBehavior = .never
-        wv.scrollView.keyboardDismissMode = .interactive
-        wv.scrollView.bounces = false
-        wv.scrollView.alwaysBounceVertical = false
-        wv.scrollView.alwaysBounceHorizontal = false
-        wv.isOpaque = false
-        wv.backgroundColor = launchSurface
-        wv.scrollView.backgroundColor = launchSurface
-        wv.underPageBackgroundColor = launchSurface
-        #if DEBUG
-        wv.isInspectable = true
-        #endif
+        let config = WebViewShell.makeConfiguration(
+            dataStore: dataStore ?? WKWebsiteDataStore(forIdentifier: pairingUUID),
+            userContentController: ucc
+        )
+        let wv = WebViewShell.makeWebView(
+            configuration: config,
+            surfaceColor: launchSurface,
+            navigationDelegate: self,
+            uiDelegate: self,
+            scrollPinner: scrollPinner
+        )
 
         let touchRecognizer = TouchActivationRecognizer { [weak self] in
             self?.gate.recordUserActivation(at: ProcessInfo.processInfo.systemUptime)
@@ -374,9 +367,13 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
 
     var nativeIntakeToken: NativeIntakeSurfaceToken {
         NativeIntakeSurfaceToken(
-            surface: .normalizedZoneB(pairingId),
+            surface: isDemoContext ? .demo : .normalizedZoneB(pairingId),
             generation: nativeIntakeState.generation
         )
+    }
+
+    func recordUserActivation() {
+        gate.recordUserActivation(at: ProcessInfo.processInfo.systemUptime)
     }
 
     func nativeIntakeTarget() -> NativeIntakeTarget? {
@@ -428,7 +425,8 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         proxyHeaders: [String: String],
         insets: SafeInsets,
         route: InstanceRoute?,
-        reuseIfWarm: Bool
+        reuseIfWarm: Bool,
+        cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy
     ) {
         cancelWatchdog()
         if reuseIfWarm, isWarmOnline {
@@ -466,12 +464,25 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         )
         setLoadingMask(visible: false)
 
-        var request = URLRequest(url: entryURL, cachePolicy: .useProtocolCachePolicy)
+        var request = URLRequest(url: entryURL, cachePolicy: cachePolicy)
         for (name, value) in PairingCredentials.sanitizeProxyHeaders(proxyHeaders) {
             request.setValue(value, forHTTPHeaderField: name)
         }
         webView?.load(request)
     }
+
+    #if DEBUG
+    func reloadFromOriginOrLoad(_ entryURL: URL) {
+        guard let wv = webView else { return }
+        hasCompletedOnlineLoad = false
+        nativeIntakeState.beginOnlineLoad()
+        if let currentURL = wv.url, serverURL.contains(currentURL) {
+            wv.reloadFromOrigin()
+        } else {
+            wv.load(URLRequest(url: entryURL, cachePolicy: .reloadIgnoringLocalCacheData))
+        }
+    }
+    #endif
 
     func loadOffline(
         shellURL: URL,
@@ -723,15 +734,15 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         completedOfflineOutcome = nil
         cancelPendingOfflineContinuation()
         if let wv = webView {
-            wv.stopLoading()
-            wv.navigationDelegate = nil
-            wv.uiDelegate = nil
-            wv.scrollView.delegate = nil
-            let ucc = wv.configuration.userContentController
-            ucc.removeScriptMessageHandler(forName: ImpromptuConstants.impHostHandlerName, contentWorld: .page)
-            ucc.removeScriptMessageHandler(forName: ImpromptuConstants.nativeIntakeHandlerName, contentWorld: .page)
-            ucc.removeAllUserScripts()
-            wv.removeFromSuperview()
+            WebViewShell.teardown(
+                wv,
+                handlerNames: [
+                    ImpromptuConstants.impHostHandlerName,
+                    ImpromptuConstants.nativeIntakeHandlerName,
+                ],
+                scrollPinner: scrollPinner,
+                downloadCoordinator: owner?.downloadCoordinator
+            )
             webView = nil
         }
         containerView.removeFromSuperview()
@@ -759,19 +770,6 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         webView?.resetKeyboardScrollOffsetIfUnzoomed()
     }
 
-    /// Zone B hosts the pinned `100dvh` Workbench shell that scrolls exclusively inside inner
-    /// containers. Pin unzoomed outer `WKScrollView` offsets to `(0, 0)` so WebKit's input-focus
-    /// pan cannot push the header off-screen while preserving inner scrolling, interactive
-    /// keyboard dismiss, and pinch-zoom.
-    func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard let wv = webView, scrollView === wv.scrollView, !isResettingScrollOffset else {
-            return
-        }
-        isResettingScrollOffset = true
-        defer { isResettingScrollOffset = false }
-        wv.resetKeyboardScrollOffsetIfUnzoomed()
-    }
-
     func updateConstraints(_ constraints: HostConstraints) {
         if constraints != latestConstraints {
             installBootstrapScript(
@@ -790,9 +788,9 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         let surface = appearance.rgb?.uiColor ?? (UIColor(named: "LaunchBackground") ?? .systemBackground)
         containerView.backgroundColor = surface
         loadingMask.backgroundColor = surface
-        webView?.backgroundColor = surface
-        webView?.scrollView.backgroundColor = surface
-        webView?.underPageBackgroundColor = surface
+        if let webView {
+            WebViewShell.applySurfaceColor(surface, to: webView)
+        }
     }
 
     private func installBootstrapScript(
@@ -821,7 +819,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             enableOfflineBootGuard: enableOfflineBootGuard,
             bootGeneration: bootGeneration,
             capabilities: gate.capabilities,
-            isDemoContext: false,
+            isDemoContext: isDemoContext,
             initialConstraints: latestConstraints
         )
         let script = WKUserScript(
@@ -1002,10 +1000,24 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             decisionHandler(.cancel)
             return
         }
+        if navigationAction.shouldPerformDownload {
+            let sourceCtx = navigationAction.sourceFrame.makeFrameContext(webViewURL: webView.url)
+            if owner?.downloadCoordinator != nil,
+               WebDownloadPolicy.allowsZoneBDownload(
+                   url: url,
+                   sourceFrame: sourceCtx,
+                   pairedServer: serverURL
+               ) {
+                decisionHandler(.download)
+            } else {
+                decisionHandler(.cancel)
+            }
+            return
+        }
         // target="_blank" or main-frame navigation leaving (pairedOrigin, base_path) -> openExternal.
         if navigationAction.targetFrame == nil {
             decisionHandler(.cancel)
-            routeExternalIfAllowed(url, navigationType: navigationAction.navigationType)
+            routeExternalIfAllowed(url, navigationType: navigationAction.navigationType, isNewWindow: true)
             return
         }
         guard navigationAction.targetFrame?.isMainFrame == true else {
@@ -1028,16 +1040,52 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             }
             return
         }
-        routeExternalIfAllowed(url, navigationType: navigationAction.navigationType)
+        routeExternalIfAllowed(url, navigationType: navigationAction.navigationType, isNewWindow: false)
     }
 
-    private func routeExternalIfAllowed(_ url: URL, navigationType: WKNavigationType) {
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+    ) {
+        let policy = WebViewShell.responsePolicy(for: navigationResponse) { url in
+            owner?.downloadCoordinator != nil
+                && WebDownloadPolicy.allowsZoneBDownloadURL(url, pairedServer: serverURL)
+        }
+        decisionHandler(policy)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        navigationAction: WKNavigationAction,
+        didBecome download: WKDownload
+    ) {
+        owner?.downloadCoordinator?.attach(download, from: webView, scope: .zoneB(serverURL))
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        navigationResponse: WKNavigationResponse,
+        didBecome download: WKDownload
+    ) {
+        owner?.downloadCoordinator?.attach(download, from: webView, scope: .zoneB(serverURL))
+    }
+
+    private func routeExternalIfAllowed(
+        _ url: URL,
+        navigationType: WKNavigationType,
+        isNewWindow: Bool
+    ) {
         guard let safeURL = NormalizedServerURL.validateExternalURL(url.absoluteString) else {
             return
         }
         let now = ProcessInfo.processInfo.systemUptime
-        let activated = gate.activationGate.consume(at: now)
-            || (UIAccessibility.isVoiceOverRunning && navigationType == .linkActivated)
+        let activated = ExternalLinkActivationPolicy.isAllowed(
+            consumedGesture: gate.activationGate.consume(at: now),
+            isVoiceOverRunning: UIAccessibility.isVoiceOverRunning,
+            isLinkActivated: navigationType == .linkActivated,
+            isNewWindow: isNewWindow
+        )
         guard activated else { return }
         Task { @MainActor [weak owner] in
             guard let owner else { return }
@@ -1155,7 +1203,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
         if let url = navigationAction.request.url {
-            routeExternalIfAllowed(url, navigationType: navigationAction.navigationType)
+            routeExternalIfAllowed(url, navigationType: navigationAction.navigationType, isNewWindow: true)
         }
         return nil
     }
@@ -1186,10 +1234,22 @@ final class InstanceViewManager {
     let liveActivityManager: LiveActivityManager
     let backgroundEngine: BackgroundEngineController?
     let nativeIntakeController: NativeIntakeController?
+    let downloadCoordinator: WebViewDownloadCoordinator?
     weak var delegate: InstanceViewManagerDelegate?
 
     private var lru: LRUTracker<String>
     private var slots: [String: InstanceWebViewSlot] = [:]
+    #if DEBUG
+    private var debugLiveSlot: InstanceWebViewSlot?
+
+    var debugLiveServerURL: NormalizedServerURL? {
+        debugLiveSlot?.serverURL
+    }
+
+    var debugLiveStatusBarAppearance: StatusBarAppearance? {
+        debugLiveSlot?.statusBarAppearance
+    }
+    #endif
     private(set) var activePairingId: String? {
         didSet {
             backgroundEngine?.setActiveForegroundPairingId(activePairingId)
@@ -1197,14 +1257,38 @@ final class InstanceViewManager {
     }
     private var lastForegroundInstanceId: String?
 
+    var hasActiveEphemeralHost: Bool {
+        #if DEBUG
+        return debugLiveSlot != nil
+        #else
+        return false
+        #endif
+    }
+
     var activeInstanceId: String? {
         guard let activePairingId else { return nil }
         return slots[activePairingId]?.instanceId
     }
 
     func activeNativeIntakeTarget() -> NativeIntakeTarget? {
+        #if DEBUG
+        if let debugLiveSlot {
+            return debugLiveSlot.nativeIntakeTarget()
+        }
+        #endif
         guard let activePairingId, let slot = slots[activePairingId] else { return nil }
         return slot.nativeIntakeTarget()
+    }
+
+    func recordActiveUserActivation() {
+        #if DEBUG
+        if let debugLiveSlot {
+            debugLiveSlot.recordUserActivation()
+            return
+        }
+        #endif
+        guard let activePairingId, let slot = slots[activePairingId] else { return }
+        slot.recordUserActivation()
     }
 
     init(
@@ -1213,6 +1297,7 @@ final class InstanceViewManager {
         liveActivityManager: LiveActivityManager? = nil,
         backgroundEngine: BackgroundEngineController? = nil,
         nativeIntakeController: NativeIntakeController? = nil,
+        downloadCoordinator: WebViewDownloadCoordinator? = nil,
         lruCapacity: Int = ImpromptuConstants.maxInstanceViewLRUCapacity
     ) {
         self.coordinator = coordinator
@@ -1220,6 +1305,7 @@ final class InstanceViewManager {
         self.liveActivityManager = liveActivityManager ?? .shared
         self.backgroundEngine = backgroundEngine
         self.nativeIntakeController = nativeIntakeController
+        self.downloadCoordinator = downloadCoordinator
         self.lru = LRUTracker(capacity: lruCapacity)
     }
 
@@ -1435,7 +1521,79 @@ final class InstanceViewManager {
         slots[pairingId.lowercased()]?.cancelOptimisticBoot(generation: generation)
     }
 
+    #if DEBUG
+    /// Opens an unpaired live Impromptu host in an ephemeral `.nonPersistent()` Zone B slot
+    /// (Debug builds only), reusing the unified `InstanceWebViewSlot` and `WebViewShell` plumbing
+    /// without touching `PairingCoordinator`, Keychain, APNs, or persistent partitions.
+    @discardableResult
+    func openDebugLiveHost(_ serverURL: NormalizedServerURL) -> Bool {
+        guard let entryURL = DebugLiveHostConfig.entryURL(for: serverURL) else {
+            return false
+        }
+        deactivateActiveSlot(endLiveActivity: true)
+        let uuid = UUID()
+        let capabilities = liveActivityManager.capabilities(
+            extending: ImpromptuConstants.impHostDemoCapabilities
+        )
+        let slot = InstanceWebViewSlot(
+            pairingId: uuid.uuidString.lowercased(),
+            pairingUUID: uuid,
+            instanceId: ImpromptuLiveActivityLimits.demoInstanceId,
+            workspaceLabel: ImpromptuLiveActivityLimits.defaultDemoWorkspaceLabel,
+            serverURL: serverURL,
+            capabilities: capabilities,
+            initialInsets: currentInsets(),
+            initialConstraints: currentEnvironment().hostConstraints,
+            dataStore: .nonPersistent(),
+            isDemoContext: true,
+            owner: self
+        )
+        slot.containerView.translatesAutoresizingMaskIntoConstraints = false
+        hostContainer.addSubview(slot.containerView)
+        NSLayoutConstraint.activate([
+            slot.containerView.topAnchor.constraint(equalTo: hostContainer.topAnchor),
+            slot.containerView.leadingAnchor.constraint(equalTo: hostContainer.leadingAnchor),
+            slot.containerView.trailingAnchor.constraint(equalTo: hostContainer.trailingAnchor),
+            slot.containerView.bottomAnchor.constraint(equalTo: hostContainer.bottomAnchor),
+        ])
+        hostContainer.bringSubviewToFront(slot.containerView)
+        debugLiveSlot = slot
+        slot.loadOnline(
+            entryURL: entryURL,
+            proxyHeaders: [:],
+            insets: currentInsets(),
+            route: nil,
+            reuseIfWarm: false,
+            cachePolicy: .reloadIgnoringLocalCacheData
+        )
+        delegate?.instanceViewManager(self, didUpdateStatusBar: slot.statusBarAppearance)
+        return true
+    }
+
+    func reloadDebugLiveHost() {
+        guard let slot = debugLiveSlot,
+              let entryURL = DebugLiveHostConfig.entryURL(for: slot.serverURL) else {
+            return
+        }
+        slot.reloadFromOriginOrLoad(entryURL)
+    }
+
+    func closeDebugLiveHost() {
+        guard let slot = debugLiveSlot else { return }
+        debugLiveSlot = nil
+        nativeIntakeController?.revokeSurface(.demo)
+        slot.teardown()
+        let manager = liveActivityManager
+        Task { @MainActor in
+            await manager.handleDemoExit()
+        }
+    }
+    #endif
+
     func deactivateActiveSlot(endLiveActivity: Bool = false) {
+        #if DEBUG
+        closeDebugLiveHost()
+        #endif
         var instanceToRelease: String?
         var releasedPairingId = ""
         if let id = activePairingId, let slot = slots[id] {
@@ -1488,22 +1646,37 @@ final class InstanceViewManager {
 
     func handleMemoryWarning() {
         evictIdleSlots()
+        #if DEBUG
+        if let debugLiveSlot {
+            debugLiveSlot.cancelInFlightWarm()
+            debugLiveSlot.emitEvent(kind: "memoryWarning", payload: nil)
+        }
+        #endif
         guard let id = activePairingId, let slot = slots[id] else { return }
         slot.cancelInFlightWarm()
         slot.emitEvent(kind: "memoryWarning", payload: nil)
     }
 
     func updateInsets(_ insets: SafeInsets) {
+        #if DEBUG
+        debugLiveSlot?.updateInsets(insets)
+        #endif
         guard let id = activePairingId, let slot = slots[id] else { return }
         slot.updateInsets(insets)
     }
 
     func resetKeyboardScrollOffsetIfUnzoomed() {
+        #if DEBUG
+        debugLiveSlot?.resetKeyboardScrollOffsetIfUnzoomed()
+        #endif
         guard let id = activePairingId, let slot = slots[id] else { return }
         slot.resetKeyboardScrollOffsetIfUnzoomed()
     }
 
     func updateConstraints(_ constraints: HostConstraints) {
+        #if DEBUG
+        debugLiveSlot?.updateConstraints(constraints)
+        #endif
         for slot in slots.values {
             slot.updateConstraints(constraints)
         }
@@ -1660,6 +1833,16 @@ final class InstanceViewManager {
     }
 
     fileprivate func handleOnlineLoadFinished(for slot: InstanceWebViewSlot, intakeGeneration: UInt64) async {
+        #if DEBUG
+        if debugLiveSlot === slot, !slot.isBootCancelled {
+            slot.updateInsets(currentInsets())
+            slot.updateConstraints(currentEnvironment().hostConstraints)
+            if slot.markNativeIntakeReady(forGeneration: intakeGeneration) {
+                nativeIntakeController?.scheduleFlush()
+            }
+            return
+        }
+        #endif
         guard slots[slot.pairingId] === slot, !slot.isBootCancelled else { return }
         let buffered = await coordinator.markOnlineLoadSucceeded(pairingId: slot.pairingId)
         guard slots[slot.pairingId] === slot, !slot.isBootCancelled else { return }
@@ -1733,6 +1916,34 @@ final class InstanceViewManager {
         from slot: InstanceWebViewSlot,
         receivedBootGeneration: UInt64?
     ) async throws -> JSONValue {
+        #if DEBUG
+        if debugLiveSlot === slot {
+            switch request {
+            case .openInstanceSwitcher:
+                delegate?.instanceViewManagerDidRequestSwitcher(self)
+                return .object(["ok": .bool(true)])
+            case let .openExternal(url):
+                let opened = await delegate?.instanceViewManager(self, openExternal: url) ?? false
+                return .object(["opened": .bool(opened)])
+            case let .hapticsTrigger(kind):
+                delegate?.instanceViewManager(self, triggerHaptic: kind)
+                return .object(["ok": .bool(true)])
+            case let .statusBarSetStyle(appearance):
+                slot.applyStatusBarAppearance(appearance)
+                delegate?.instanceViewManager(self, didUpdateStatusBar: appearance)
+                return .object(["ok": .bool(true)])
+            case let .liveActivity(liveRequest):
+                return await liveActivityManager.handleBridgeRequest(
+                    liveRequest,
+                    instanceId: slot.instanceId,
+                    defaultWorkspaceLabel: slot.workspaceLabel,
+                    isDemoContext: true
+                )
+            default:
+                throw BridgeError.unknownOp("unsupported_in_demo")
+            }
+        }
+        #endif
         guard slots[slot.pairingId] === slot else {
             throw BridgeError.unauthorizedFrame("Instance view is no longer active")
         }
@@ -1786,10 +1997,6 @@ final class InstanceViewManager {
                 _ = await backgroundEngine.setPushMode(pairingId: slot.pairingId, mode: nil)
             }
             return .object(["ok": .bool(true)])
-
-        case let .shareOut(title, text, url):
-            let shared = await delegate?.instanceViewManager(self, shareOutTitle: title, text: text, url: url) ?? false
-            return .object(["shared": .bool(shared)])
 
         case let .hapticsTrigger(kind):
             delegate?.instanceViewManager(self, triggerHaptic: kind)
@@ -1983,6 +2190,9 @@ final class InstanceViewManager {
     }
 
     private func activateSlot(_ slot: InstanceWebViewSlot) {
+        #if DEBUG
+        closeDebugLiveHost()
+        #endif
         let nextInstanceId = slot.instanceId.trimmingCharacters(in: .whitespacesAndNewlines)
         var previousInstanceIdToRelease: String?
         var previousPairingId = ""

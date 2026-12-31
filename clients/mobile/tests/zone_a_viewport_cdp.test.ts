@@ -317,6 +317,72 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
             return orig.apply(this, args);
           };
         }
+        // Production Zone A fails closed without a native impZoneA bridge; provide a minimal
+        // in-memory test host stub for Zone A viewport/interaction tests on the local server
+        // (later addScriptToEvaluateOnNewDocument hooks may override or delete window.webkit).
+        if (location.origin === ${JSON.stringify(baseUrl)} && !window.webkit?.messageHandlers?.impZoneA) {
+          const hs = ${JSON.stringify(SAMPLE_HANDSHAKE)};
+          let reg = {
+            v: 1,
+            active_pairing_id: null,
+            instances: [],
+            prefs: { theme: 'dark', biometric_lock: false, auto_open_last_instance: false },
+          };
+          let pinned = false;
+          const bundleStatus = () => ({
+            activeSource: 'bundled',
+            activeVersion: 'bundled',
+            bundledVersion: 'bundled',
+            pinnedToBundled: pinned,
+          });
+          window.webkit = {
+            messageHandlers: {
+              impZoneA: {
+                async postMessage(env) {
+                  switch (env.op) {
+                    case 'registry.load':
+                      return { registry: reg, credentialPairingIds: [] };
+                    case 'registry.save':
+                      reg = env.args.registry;
+                      return { ok: true };
+                    case 'server.probe':
+                      return { status: 'ok', baseUrl: env.args.baseUrl, handshake: hs };
+                    case 'pair.scanQr':
+                      return { uri: null };
+                    case 'instance.open':
+                      return { state: 'opened_online', registry: reg };
+                    case 'instance.disconnect':
+                      reg = { ...reg, instances: reg.instances.filter((i) => i.pairing_id !== env.args.pairingId) };
+                      return { ok: true, serverRevoked: false, registry: reg };
+                    case 'instance.setPushMode':
+                      return { ok: true, status: env.args.mode === 'off' ? 'prompt' : 'granted', registry: reg };
+                    case 'instance.wipeSpacePartition':
+                      return { wiped: true };
+                    case 'auth.openSso':
+                      return { completed: false };
+                    case 'system.openExternal':
+                      return { opened: false };
+                    case 'system.reportIssue':
+                      return { submitted: true };
+                    case 'biometric.unlock':
+                      return { unlocked: true };
+                    case 'uiBundle.status':
+                    case 'uiBundle.apply':
+                    case 'uiBundle.reset':
+                      return bundleStatus();
+                    case 'uiBundle.check':
+                      return { outcome: pinned ? 'pinned' : 'up_to_date', status: bundleStatus() };
+                    case 'uiBundle.setPinned':
+                      pinned = Boolean(env.args.pinned);
+                      return bundleStatus();
+                    default:
+                      throw new Error('Unsupported test impZoneA op: ' + env.op);
+                  }
+                },
+              },
+            },
+          };
+        }
       })();`,
     });
   });
@@ -446,14 +512,19 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
       await waitFor(`document.getElementById('imp-root')?.dataset.zoneAReady === '1'`, 'zoneAReady');
       await applyInsets(vp.insetTop, vp.insetBottom);
 
-      // 1. Onboarding: default theme, above-the-fold Try Demo, zero boot storage writes.
+      // 1. Onboarding: default theme, retired Try Demo absent, zero boot storage writes.
       const obRes = await checkView('onboarding', 'onboarding', vp);
       assert.deepEqual(await cdp.eval<string[]>(`window.__zaStorageWrites`), [], 'boot must not write DOM storage');
-      const tryDemoAboveFold = await cdp.eval<boolean>(`(() => {
-        const r = document.querySelector('[data-testid="try-demo-btn"]').getBoundingClientRect();
-        return r.top >= 0 && r.bottom <= window.innerHeight - ${vp.insetBottom} + 1;
-      })()`);
-      assert.equal(tryDemoAboveFold, true, `Try Demo must be above the fold @ ${vp.width}x${vp.height}`);
+      assert.equal(
+        await cdp.eval<boolean>(`Boolean(document.querySelector('[data-testid="try-demo-btn"]'))`),
+        false,
+        `retired Try Demo button must stay removed @ ${vp.width}x${vp.height}`,
+      );
+      assert.equal(
+        await cdp.eval<boolean>(`Boolean(document.querySelector('[data-testid="host-unavailable-banner"]'))`),
+        false,
+        `host-unavailable banner must stay hidden when impZoneA is present @ ${vp.width}x${vp.height}`,
+      );
 
       // Verify mid-scroll keeps topbar pinned & opaque over the Dynamic Island/status bar.
       if (vp.insetTop > 0) {
@@ -475,17 +546,30 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
         assert.equal(scrollCheck.hitInTopbar, true, 'status-bar/Dynamic Island zone must stay covered by topbar');
       }
 
-      // 2. Try Demo handoff: launches native embedded Impromptu UI + demo.sqlite with
-      // zero bespoke Zone A demo screens, zero DOM storage writes, and zero network requests.
-      const reqCountBeforeDemo = httpRequests.length;
+      // 2. Retired Try Demo stays absent and fail-closed unavailable banner renders without impZoneA.
       assert.equal(await cdp.eval<boolean>(`Boolean(document.querySelector('[data-testid="demo-messages"]'))`), false);
-      await cdp.eval(`document.querySelector('[data-testid="try-demo-btn"]').click()`);
-      await waitFor(`document.getElementById('imp-root')?.dataset.demoActive === '1'`, 'native demo handoff active');
-      await checkView('onboarding-demo-handoff', 'onboarding', vp, { capture: false });
-      await cdp.eval(`window.dispatchEvent(new CustomEvent('imp:zone-a', { detail: { type: 'demo_exited' } }))`);
-      await waitFor(`!document.getElementById('imp-root')?.dataset.demoActive`, 'native demo exited');
-      assert.deepEqual(await cdp.eval<string[]>(`window.__zaStorageWrites`), [], `Try Demo must make zero DOM storage writes @ ${vp.width}x${vp.height}`);
-      assert.deepEqual(httpRequests.slice(reqCountBeforeDemo), [], `Try Demo must make zero network requests @ ${vp.width}x${vp.height}`);
+      if (vp.fullFlows) {
+        const noBridge = await cdp.send<{ identifier: string }>('Page.addScriptToEvaluateOnNewDocument', {
+          source: `delete window.webkit;`,
+        });
+        try {
+          await cdp.send('Page.reload', { ignoreCache: true });
+          await waitFor(`document.getElementById('imp-root')?.dataset.zoneAReady === '1'`, 'zoneAReady (no bridge)');
+          await applyInsets(vp.insetTop, vp.insetBottom);
+          assert.equal(
+            await cdp.eval<boolean>(`Boolean(document.querySelector('[data-testid="host-unavailable-banner"]'))`),
+            true,
+            `Zone A must show host-unavailable banner without impZoneA @ ${vp.width}x${vp.height}`,
+          );
+          await checkView('onboarding-unavailable', 'onboarding', vp, { capture: false });
+          assert.deepEqual(await cdp.eval<string[]>(`window.__zaStorageWrites`), [], 'unavailable bridge must not write DOM storage');
+        } finally {
+          await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: noBridge.identifier });
+        }
+        await cdp.send('Page.reload', { ignoreCache: true });
+        await waitFor(`document.getElementById('imp-root')?.dataset.zoneAReady === '1'`, 'zoneAReady (restored)');
+        await applyInsets(vp.insetTop, vp.insetBottom);
+      }
 
       // 3. Pairing flows (probe, paste link, 8-char code + device label, QR origin gate).
       if (vp.fullFlows) {
@@ -563,14 +647,15 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
         await checkView('onboarding-light', 'onboarding', vp);
         await cdp.eval(`document.querySelector('[data-testid="open-settings"]').click()`);
         await waitForView('settings');
-        // Verify Settings exposes UI Bundle hot-reload + Reset Demo Store controls with 0px overflow.
-        const settingsControls = await cdp.eval<{ check: boolean; pin: boolean; resetUi: boolean; resetDemo: boolean }>(`(() => ({
+        // Verify Settings exposes UI Bundle hot-reload controls (and no retired Demo controls) with 0px overflow.
+        const settingsControls = await cdp.eval<{ check: boolean; pin: boolean; resetUi: boolean; openDemo: boolean; resetDemo: boolean }>(`(() => ({
           check: Boolean(document.querySelector('[data-testid="settings-ui-bundle-check"]')),
           pin: Boolean(document.querySelector('[data-testid="settings-ui-bundle-pin"]')),
           resetUi: Boolean(document.querySelector('[data-testid="settings-ui-bundle-reset"]')),
+          openDemo: Boolean(document.querySelector('[data-testid="settings-open-demo"]')),
           resetDemo: Boolean(document.querySelector('[data-testid="settings-reset-demo"]')),
         }))()`);
-        assert.deepEqual(settingsControls, { check: true, pin: true, resetUi: true, resetDemo: true });
+        assert.deepEqual(settingsControls, { check: true, pin: true, resetUi: true, openDemo: false, resetDemo: false });
         await checkView('settings-light', 'settings', vp);
         await pickSelectOption('settings-theme-select', 'dark');
         await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
@@ -905,8 +990,7 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
         codeTop: number;
         labelTop: number;
         bodyLeft: number;
-        dockLeft: number;
-        hintTruncated: boolean;
+        bottomSlotHidden: boolean;
         inlineCodeLines: number;
         overflowPx: number;
       }>(`(() => {
@@ -915,7 +999,8 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
         );
         const cta = document.querySelector('[data-testid="prepare-pair-btn"]');
         const cr = cta.getBoundingClientRect();
-        const dockSlot = document.querySelector('[data-slot="bottombar"]').getBoundingClientRect();
+        const bottomSlot = document.querySelector('[data-slot="bottombar"]');
+        const mainRect = document.querySelector('[data-slot="main"]').getBoundingClientRect();
         const hit = document.elementFromPoint(cr.left + cr.width / 2, cr.top + cr.height / 2);
         const cat = document.querySelector('.imp-za-cat');
         const rows = [...cat.querySelectorAll('.imp-za-form-row')];
@@ -923,21 +1008,18 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
         const codeTop = document.querySelector('[data-testid="pair-code-input"]').getBoundingClientRect().top;
         const labelTop = document.querySelector('[data-testid="device-label-input"]').getBoundingClientRect().top;
         const bodyLeft = document.querySelector('.imp-za-body').getBoundingClientRect().left;
-        const dockLeft = document.querySelector('.imp-za-dock').getBoundingClientRect().left;
-        const hint = document.querySelector('.imp-za-dock-hint');
         const ic = document.querySelector('.imp-za-inline-code');
         return {
           urlBtnTops,
           ctaBottom: cr.bottom,
-          dockTop: dockSlot.top,
+          dockTop: mainRect.bottom,
           ctaHitOk: Boolean(hit && (cta.contains(hit) || hit.contains(cta))),
           catGap: getComputedStyle(cat).rowGap,
           rowGap,
           codeTop,
           labelTop,
           bodyLeft,
-          dockLeft,
-          hintTruncated: hint.scrollWidth > hint.clientWidth + 1,
+          bottomSlotHidden: Boolean(bottomSlot && bottomSlot.hidden),
           inlineCodeLines: ic.getClientRects().length,
           overflowPx: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
         };
@@ -946,17 +1028,15 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
       assert.ok(Math.max(...obGeo.urlBtnTops) - Math.min(...obGeo.urlBtnTops) <= 1,
         `URL actions must stay on 1 row @ ${vp.width}: ${JSON.stringify(obGeo.urlBtnTops)}`);
       assert.ok(obGeo.ctaBottom <= obGeo.dockTop,
-        `primary CTA clipped by dock @ ${vp.width}: bottom=${obGeo.ctaBottom} dockTop=${obGeo.dockTop}`);
+        `primary CTA clipped by main bottom @ ${vp.width}: bottom=${obGeo.ctaBottom} mainBottom=${obGeo.dockTop}`);
       assert.equal(obGeo.ctaHitOk, true, `primary CTA occluded @ ${vp.width}`);
       assert.equal(obGeo.catGap, '0px', `cat rowGap must be 0px for symmetric hairline padding @ ${vp.width}`);
       assert.ok(Math.abs(obGeo.rowGap) <= 1, `form rows must meet at hairline @ ${vp.width}: ${obGeo.rowGap}`);
-      assert.equal(obGeo.hintTruncated, false, `dock hint must not truncate @ ${vp.width}`);
+      assert.equal(obGeo.bottomSlotHidden, true, `onboarding must hide empty bottombar slot @ ${vp.width}`);
       assert.equal(obGeo.inlineCodeLines, 1, `inline code pill must not wrap mid-arrow @ ${vp.width}`);
       if (vp.width >= 600) {
         assert.ok(Math.abs(obGeo.codeTop - obGeo.labelTop) <= 1,
           `2-col inputs misaligned @ ${vp.width}: code=${obGeo.codeTop} label=${obGeo.labelTop}`);
-        assert.ok(Math.abs(obGeo.bodyLeft - obGeo.dockLeft) <= 1,
-          `body/dock misaligned @ ${vp.width}: body=${obGeo.bodyLeft} dock=${obGeo.dockLeft}`);
       }
 
       // 2. Paste link disclosure + soft-keyboard reveal on mobile (no clipping behind keyboard).
@@ -1191,10 +1271,10 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
       await applyInsets(vp.insetTop, vp.insetBottom);
       await assertTriggerParity(`onboarding@${vp.width}`, vp.insetTop);
 
-      const preGeo = await cdp.eval<{ tbT: number; dockB: number; dockH: number }>(`(() => {
+      const preGeo = await cdp.eval<{ tbT: number; mainB: number; mainH: number }>(`(() => {
         const tb = document.querySelector('.imp-za-topbar').getBoundingClientRect();
-        const dk = document.querySelector('.imp-za-dock').getBoundingClientRect();
-        return { tbT: Math.round(tb.top), dockB: Math.round(dk.bottom), dockH: Math.round(dk.height) };
+        const mn = document.querySelector('[data-slot="main"]').getBoundingClientRect();
+        return { tbT: Math.round(tb.top), mainB: Math.round(mn.bottom), mainH: Math.round(mn.height) };
       })()`);
 
       // Install controllable visualViewport mock to simulate iOS WKWebView keyboard shrink + offsetTop pan.
@@ -1260,12 +1340,12 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
           await pressEsc();
         }
         await assertCleanClosed(`fb-${exit}@${vp.width}`, 'report-issue-btn');
-        const postGeo = await cdp.eval<{ tbT: number; dockB: number; dockH: number }>(`(() => {
+        const postGeo = await cdp.eval<{ tbT: number; mainB: number; mainH: number }>(`(() => {
           const tb = document.querySelector('.imp-za-topbar').getBoundingClientRect();
-          const dk = document.querySelector('.imp-za-dock').getBoundingClientRect();
-          return { tbT: Math.round(tb.top), dockB: Math.round(dk.bottom), dockH: Math.round(dk.height) };
+          const mn = document.querySelector('[data-slot="main"]').getBoundingClientRect();
+          return { tbT: Math.round(tb.top), mainB: Math.round(mn.bottom), mainH: Math.round(mn.height) };
         })()`);
-        assert.deepEqual(postGeo, preGeo, `fb-${exit}@${vp.width}: topbar/dock geometry restored verbatim`);
+        assert.deepEqual(postGeo, preGeo, `fb-${exit}@${vp.width}: topbar/main geometry restored verbatim`);
       }
 
       // Empty-submit validation -> type clears error -> submit closes cleanly.
@@ -1351,18 +1431,16 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
       t.skip('Chrome/Chromium unavailable');
       return;
     }
-    const rootVc = readFileSync(resolve(HERE, '../ios/App/RootViewController.swift'), 'utf8');
-    const insetFnStart = rootVc.indexOf('private func updateZoneAInsets(');
-    assert.ok(insetFnStart >= 0, 'expected updateZoneAInsets in RootViewController.swift');
-    const scriptStartMarker = '        let script = """\n';
-    const scriptEndMarker = '\n        """';
-    const scriptStart = rootVc.indexOf(scriptStartMarker, insetFnStart);
-    const scriptEnd = rootVc.indexOf(scriptEndMarker, scriptStart);
-    assert.ok(scriptStart >= 0 && scriptEnd > scriptStart, 'expected Zone A inset script literal');
-    const zoneAInsetScript = rootVc
+    const bridgeSwift = readFileSync(resolve(HERE, '../ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift'), 'utf8');
+    const scriptStartMarker = 'public static let zoneASafeAreaSyncScript: String = """\n';
+    const scriptEndMarker = '\n    """';
+    const scriptStart = bridgeSwift.indexOf(scriptStartMarker);
+    const scriptEnd = bridgeSwift.indexOf(scriptEndMarker, scriptStart);
+    assert.ok(scriptStart >= 0 && scriptEnd > scriptStart, 'expected zoneASafeAreaSyncScript in BridgeEnvelope.swift');
+    const zoneAInsetScript = bridgeSwift
       .slice(scriptStart + scriptStartMarker.length, scriptEnd)
       .split('\n')
-      .map((line) => (line.startsWith('        ') ? line.slice(8) : line))
+      .map((line) => (line.startsWith('    ') ? line.slice(4) : line))
       .join('\n');
 
     const settle = () => cdp!.eval(`new Promise((r) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 80))`);
@@ -1460,21 +1538,27 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
       assert.equal(legacyDismiss.shPb, 0, `legacy dismiss resurrected padding @ ${vp.width}: ${JSON.stringify(legacyDismiss)}`);
       assert.equal(legacyDismiss.kbOpen, false);
 
-      // 2. Native RootViewController script: kb-before-resize, partial shrink (no double-subtract), full shrink, all fields.
+      // 2. Native zoneASafeAreaSyncScript: syncs safe-area insets only (never stamps data-imp-host
+      // or overrides --imp-inset-kb; <imp-shell> owns keyboard sizing via visualViewport + 100dvh).
       await runNativeInsets({ top: vp.insetTop, bottom: vp.insetBottom, keyboard: 0, hostHeight: vp.height });
       await settle();
       await cdp.eval(`document.querySelector('[data-testid="pair-code-input"] input').focus()`);
       await runNativeInsets({ top: vp.insetTop, bottom: vp.insetBottom, keyboard: kb, hostHeight: vp.height });
       await settle();
       const unshrunk = await readFormState();
-      assert.equal(unshrunk.shPb, kb, `unshrunk iOS viewport must keep full kb inset @ ${vp.width}`);
+      assert.equal(unshrunk.shPb, 0, `native safe-area sync must not inject --imp-inset-kb @ ${vp.width}`);
+      assert.equal(
+        await cdp.eval<string | null>(`document.documentElement.getAttribute('data-imp-host')`),
+        null,
+        `native safe-area sync must not stamp data-imp-host @ ${vp.width}`,
+      );
 
-      // Partial shrink (236px of 336px) -> exactly 100px remaining, never double-subtracted to 0.
+      // Partial shrink (236px of 336px) -> zero synthetic --imp-inset-kb override.
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: vp.width, height: vp.height - 236, deviceScaleFactor: 2, mobile: true });
       await runNativeInsets({ top: vp.insetTop, bottom: vp.insetBottom, keyboard: kb, hostHeight: vp.height });
       await settle();
       const partial = await readFormState();
-      assert.equal(partial.shPb, 100, `partial shrink must leave 100px @ ${vp.width}: ${JSON.stringify(partial)}`);
+      assert.equal(partial.shPb, 0, `partial shrink must not inject --imp-inset-kb @ ${vp.width}: ${JSON.stringify(partial)}`);
 
       // Full shrink arrives via resize alone (after keyboardWillChangeFrame).
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: vp.width, height: vp.height - kb, deviceScaleFactor: 2, mobile: true });
@@ -1537,8 +1621,8 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
       const panned = await readFormState();
       assert.equal(panned.scrollY, 0, `outer scrollY stayed panned @ ${vp.width}: ${JSON.stringify(panned)}`);
       assert.equal(panned.shTop, 0, `shell pushed off-screen @ ${vp.width}: ${JSON.stringify(panned)}`);
-      assert.equal(panned.shPb, kb);
-      assert.ok(panned.mainH >= vp.height - kb - panned.tbH - 2);
+      assert.equal(panned.shPb, 0);
+      assert.ok(panned.mainH >= vp.height - panned.tbH - 2);
       assert.ok(panned.activeTop >= panned.mainTop && panned.activeBot <= panned.mainBot);
       assert.ok(panned.visibleInputs >= 2);
       await cdp.eval(`(() => {
@@ -1650,7 +1734,7 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
       assert.equal(started.store_action, 'copied_initial');
       assert.match(started.base_url, /^http:\/\/127\.0\.0\.1:\d+$/);
 
-      // Authenticate via exact HttpOnly loopback session cookie matching EmbeddedDemoServer.swift.
+      // Authenticate via exact HttpOnly loopback session cookie emitted by imp-mobile-demo.
       const cookieHeader = `${started.cookie_name}=${started.auth_token}`;
       const authHeaders = {
         Cookie: cookieHeader,
@@ -1871,7 +1955,7 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
       assert.ok(bootStart >= 0 && bootEnd > bootStart, 'expected ImpHost bootstrap literal in BridgeEnvelope.swift');
       const iosCh = '__imp_cdp_ev';
       const iosTok = 'imp_cdp_tok';
-      const iosCaps = ['share.out_v1', 'haptics.v1', 'insets.v1', 'status_bar.v1', 'switcher.v1'];
+      const iosCaps = ['haptics.v1', 'insets.v1', 'status_bar.v1', 'switcher.v1'];
       const iosBootstrap = bridgeSwift
         .slice(bootStart + bootStartMarker.length, bootEnd)
         .split('\n')
@@ -1966,15 +2050,14 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
             errs: (window.__zaErrs || []).slice(),
           };
         })()`);
-        assert.equal(iosAudit.host, 'ios');
-        assert.equal(iosAudit.mainT, 0, 'main slot must start at y=0 behind translucent topbar');
-        assert.equal(iosAudit.mainB, 852, 'main slot must reach y=852 behind translucent bottombar');
+        assert.equal(iosAudit.host, null, 'BridgeEnvelope must not stamp data-imp-host');
+        assert.ok(Math.abs(iosAudit.mainT - iosAudit.tbB) <= 1, `canonical PWA main slot must sit below topbar: mainT=${iosAudit.mainT} tbB=${iosAudit.tbB}`);
+        assert.ok(Math.abs(iosAudit.mainB - (iosAudit.bbB - iosAudit.bbH)) <= 1, `canonical PWA main slot must end above bottombar: mainB=${iosAudit.mainB}`);
         assert.equal(iosAudit.tbT, 0);
         assert.equal(iosAudit.tbPadT, '59px');
         assert.equal(iosAudit.bbB, 852);
-        assert.ok(iosAudit.tbH + iosAudit.bbH <= 225, `expected reclaimed chrome <= 225pt (was 251pt), got ${iosAudit.tbH}+${iosAudit.bbH}`);
-        assert.match(iosAudit.tbBf, /blur\(/);
-        assert.match(iosAudit.bbBf, /blur\(/);
+        assert.equal(iosAudit.tbBf, 'none', 'canonical PWA topbar uses opaque chrome');
+        assert.equal(iosAudit.bbBf, 'none', 'canonical PWA bottombar uses opaque chrome');
         assert.ok(iosAudit.firstItemT !== null && iosAudit.firstItemT >= iosAudit.tbB, 'first feed item must clear topbar');
         assert.ok(iosAudit.btnCount >= 4, 'expected visible topbar controls');
         assert.deepEqual(iosAudit.badBtns, [], 'all visible topbar controls must sit >= 59pt with >= 44x44pt targets');
@@ -2140,7 +2223,7 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
         .replaceAll('\\(tokenJSON)', '"imp_cdp_tok"')
         .replaceAll('\\(guardFlag)', 'false')
         .replaceAll('\\(bootGenJSON)', 'null')
-        .replaceAll('\\(capsJSON)', JSON.stringify(['share.out_v1', 'haptics.v1', 'insets.v1', 'status_bar.v1', 'switcher.v1']))
+        .replaceAll('\\(capsJSON)', JSON.stringify(['haptics.v1', 'insets.v1', 'status_bar.v1', 'switcher.v1']))
         .replaceAll('\\(isDemoContext ? "true" : "false")', 'true')
         .replaceAll('\\(insetsJSON)', JSON.stringify({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0 }))
         .replace(/\\\\/g, '\\');

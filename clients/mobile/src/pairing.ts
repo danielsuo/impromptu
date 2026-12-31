@@ -151,6 +151,7 @@ export function normalizeDeviceLabel(raw: string): string {
 
 const NATIVE_PAIR_CANDIDATE_RE = /^impromptu:\/\/pair(?:\/)?(?:[?#]|$)/i;
 const WEB_PAIR_CANDIDATE_RE = /^https?:\/\/[^\s?#]+\/pair\/*[?#]/i;
+const CLOUD_PAIR_CANDIDATE_RE = /^https?:\/\/[^\s?#]+\?pair=/i;
 const QUERY_CODE_PARAM_RE = /[?&]code(?:=|$|&)/i;
 const INVALID_FRAGMENT_CODE_CHAR_RE = /[&#?=%+]/;
 export const STORE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -232,10 +233,81 @@ function resolveStoreTarget(
   return { ok: true, value: norm.value };
 }
 
-/** True when pasted text looks like a native `impromptu://pair` or unified `http(s)://.../pair` pairing link. */
+/** True when pasted text looks like a native `impromptu://pair`, unified `http(s)://.../pair`, or Cloud Mode B `http(s)://.../?pair=` pairing link. */
 export function isPairingUriCandidate(raw: string): boolean {
   const trimmed = raw.trim();
-  return NATIVE_PAIR_CANDIDATE_RE.test(trimmed) || WEB_PAIR_CANDIDATE_RE.test(trimmed);
+  return (
+    NATIVE_PAIR_CANDIDATE_RE.test(trimmed) ||
+    WEB_PAIR_CANDIDATE_RE.test(trimmed) ||
+    CLOUD_PAIR_CANDIDATE_RE.test(trimmed)
+  );
+}
+
+/**
+ * Parse a strict Cloud Mode B `https://<host>[<base_path>]/?pair=<token>` link
+ * (single `pair` query parameter, no fragment, non-`/pair` path, HTTPS only).
+ * Mirrors `ImpromptuURI.parseCloudBootstrapPairingURI` in `ServerURL.swift`.
+ */
+function parseCloudBootstrapPairingUri(
+  scheme: string,
+  rawAuthority: string,
+  rawPath: string,
+  rawQuery: string,
+  rawFragment: string | null,
+  beforeHash: string,
+): ParsePairingUriResult {
+  if (rawFragment !== null || !rawQuery.startsWith('pair=') || rawQuery.includes('&')) {
+    return {
+      ok: false,
+      error: QUERY_CODE_PARAM_RE.test(beforeHash)
+        ? 'Pairing code must not appear in the URL query string. Request a fresh pairing link.'
+        : 'Pairing link must not include query parameters.',
+    };
+  }
+  let cleanPath: string;
+  if (!rawPath || rawPath === '/') {
+    cleanPath = '';
+  } else if (rawPath.endsWith('/')) {
+    cleanPath = rawPath.slice(0, -1);
+    if (cleanPath.endsWith('/')) {
+      return { ok: false, error: 'Pairing link path is invalid.' };
+    }
+  } else {
+    cleanPath = rawPath;
+  }
+  if (cleanPath && !isValidBasePath(cleanPath)) {
+    return { ok: false, error: 'Pairing link path is invalid.' };
+  }
+  if (cleanPath === '/pair' || cleanPath.endsWith('/pair')) {
+    return { ok: false, error: 'Pairing link must not include query parameters.' };
+  }
+  const rawToken = rawQuery.slice('pair='.length);
+  const normUrl = normalizeServerUrl(`${scheme}://${rawAuthority}${cleanPath}`, {
+    requireExplicitScheme: true,
+  });
+  if (!normUrl.ok) {
+    return {
+      ok: false,
+      error: scrubPairingSecrets(normUrl.error, rawToken ? [rawToken] : []),
+      ...(normUrl.tailscaleHint !== undefined ? { tailscaleHint: normUrl.tailscaleHint } : {}),
+    };
+  }
+  if (normUrl.value.scheme !== 'https') {
+    return { ok: false, error: 'HTTPS is required for cloud pairing links.' };
+  }
+  if (!isValidQrSecret(rawToken)) {
+    return { ok: false, error: 'Pairing link contains an invalid pairing code.' };
+  }
+  return {
+    ok: true,
+    value: Object.freeze({
+      v: 1,
+      url: normUrl.value,
+      code: rawToken,
+      codeKind: 'qr_secret',
+      expectedInstanceId: null,
+    }),
+  };
 }
 
 function parseWebPairingUri(trimmed: string): ParsePairingUriResult {
@@ -260,13 +332,16 @@ function parseWebPairingUri(trimmed: string): ParsePairingUriResult {
   const beforeHash = hashIdx === -1 ? rawRest : rawRest.slice(0, hashIdx);
   const rawFragment = hashIdx === -1 ? null : rawRest.slice(hashIdx + 1);
 
-  if (beforeHash.includes('?')) {
-    return {
-      ok: false,
-      error: QUERY_CODE_PARAM_RE.test(beforeHash)
-        ? 'Pairing code must not appear in the URL query string. Request a fresh pairing link.'
-        : 'Pairing link must not include query parameters.',
-    };
+  const queryIdx = beforeHash.indexOf('?');
+  if (queryIdx !== -1) {
+    return parseCloudBootstrapPairingUri(
+      scheme,
+      rawAuthority,
+      beforeHash.slice(0, queryIdx),
+      beforeHash.slice(queryIdx + 1),
+      rawFragment,
+      beforeHash,
+    );
   }
 
   const cleanPath = beforeHash.length > 1 && beforeHash.endsWith('/') ? beforeHash.slice(0, -1) : beforeHash;
@@ -352,8 +427,9 @@ function parseWebPairingUri(trimmed: string): ParsePairingUriResult {
 }
 
 /**
- * Parse and strictly validate either `impromptu://pair?v=1&url=...&code=...(&iid=...)`
- * or unified `https://<host>[:port][<base_path>]/pair#code=<secret>` (`http://` loopback only).
+ * Parse and strictly validate `impromptu://pair?v=1&url=...&code=...(&iid=...)`,
+ * unified `https://<host>[:port][<base_path>]/pair#code=<secret>` (`http://` loopback only),
+ * or Cloud Mode B `https://<host>[:port][<base_path>]/?pair=<token>` (HTTPS only).
  * Never echoes pairing secrets, fragments, or embedded credentials in error text.
  */
 export function parsePairingUri(raw: string): ParsePairingUriResult {

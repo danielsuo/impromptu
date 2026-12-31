@@ -1617,15 +1617,17 @@ public enum LiveActivityBridgeContract {
 }
 
 /// Strictly classified incoming `impromptu://` host URL:
-/// - All `impromptu://open...` URLs MUST satisfy `LiveActivityDeepLink` (allowlisted
-///   `needs_you|chat|tasks|flywheel|diff` views, no `..`/leading-`.`, no port/fragment/extra query
-///   keys, no secret-like tokens); rejected `impromptu://open` URLs fail closed and never fall
-///   through to `ImpromptuURI.open`.
+/// - All `impromptu://open...` URLs MUST satisfy `LiveActivityDeepLink` (or its strict
+///   instance-less `impromptu://open?store=<id>[&...]` form: allowlisted
+///   `needs_you|chat|tasks|flywheel|diff` views, strict `store` space ID, no `..`/leading-`.`,
+///   no port/fragment/extra query keys, no secret-like tokens); rejected `impromptu://open` URLs
+///   fail closed and never fall through to `ImpromptuURI.open`.
 /// - `impromptu://action/{record,capture,search}` and `impromptu://share?id=<uuid>` resolve via
 ///   `NativeShortcutAction.parseActionURL` and `ShareIntakeURL.parse` (strict, fail-closed).
 /// - `impromptu://pair` and `impromptu://auth/callback` continue to resolve via `ImpromptuURI.parse`.
 public enum IncomingImpromptuURL: Equatable, Sendable {
     case openLiveActivity(LiveActivityDeepLink)
+    case openStore(route: InstanceRoute)
     case shortcut(NativeShortcutAction)
     case share(id: String)
     case pair(rawURI: String)
@@ -1637,6 +1639,9 @@ public enum IncomingImpromptuURL: Equatable, Sendable {
     ) -> IncomingImpromptuURL? {
         if let link = resolvedLiveActivity ?? LiveActivityCoordinator.validateDeepLink(url) {
             return .openLiveActivity(link)
+        }
+        if let storeRoute = LiveActivityDeepLink.parseStoreOnlyRoute(url) {
+            return .openStore(route: storeRoute)
         }
         if let shortcut = NativeShortcutAction.parseActionURL(url) {
             return .shortcut(shortcut)
@@ -1665,6 +1670,14 @@ public enum LiveActivityDeepLinkResolution: Equatable, Sendable {
     case navigateActiveInstance(pairingId: String, link: LiveActivityDeepLink, route: InstanceRoute)
     case openInstance(instance: SavedInstance, link: LiveActivityDeepLink, route: InstanceRoute)
     case chooseInstance(candidates: [SavedInstance], link: LiveActivityDeepLink, route: InstanceRoute)
+    case rejected
+}
+
+/// Host routing decision produced from a validated instance-less `impromptu://open?store=<id>&...` link.
+public enum StoreDeepLinkResolution: Equatable, Sendable {
+    case navigateActiveInstance(pairingId: String, route: InstanceRoute)
+    case openInstance(instance: SavedInstance, route: InstanceRoute)
+    case chooseInstance(candidates: [SavedInstance], route: InstanceRoute)
     case rejected
 }
 
@@ -1722,6 +1735,7 @@ public enum LiveActivityDeepLinkRouter {
             guard !matches.isEmpty else {
                 return .rejected
             }
+            matches = narrowToMatchingStoreMount(matches, store: link.store)
             let activeKey = isDemoActive ? nil : activePairingId?.lowercased()
             if let activeKey,
                let foreground = matches.first(where: { $0.pairingId.lowercased() == activeKey }) {
@@ -1734,28 +1748,69 @@ public enum LiveActivityDeepLinkRouter {
         }
     }
 
+    /// Resolves a validated instance-less `impromptu://open?store=<id>&...` route against paired
+    /// Zone B instances, preferring any pairing mounted at `/stores/<id>`, then the active slot,
+    /// then a sole saved server, or prompting when multiple saved servers match.
+    public static func resolveStoreRoute(
+        _ route: InstanceRoute,
+        registry: InstanceRegistry,
+        activePairingId: String?
+    ) -> StoreDeepLinkResolution {
+        guard let store = route.store,
+              Identifiers.isValidSpaceId(store),
+              !store.contains(".."),
+              LiveActivityView(rawValue: route.view) != nil,
+              !registry.instances.isEmpty else {
+            return .rejected
+        }
+        let candidates = narrowToMatchingStoreMount(registry.instances, store: store)
+        if let activeKey = activePairingId?.lowercased(),
+           let foreground = candidates.first(where: { $0.pairingId.lowercased() == activeKey }) {
+            return .navigateActiveInstance(pairingId: foreground.pairingId, route: route)
+        }
+        if candidates.count == 1, let single = candidates.first {
+            return .openInstance(instance: single, route: route)
+        }
+        return .chooseInstance(candidates: candidates, route: route)
+    }
+
+    private static func narrowToMatchingStoreMount(
+        _ instances: [SavedInstance],
+        store: String?
+    ) -> [SavedInstance] {
+        guard let store, !store.isEmpty else { return instances }
+        let expectedMount = "/stores/\(store)"
+        let mounted = instances.filter { $0.handshake.storeMountPrefix == expectedMount }
+        return mounted.isEmpty ? instances : mounted
+    }
+
     /// Translates an allowlisted `LiveActivityDeepLink` into canonical Workbench query parameters
     /// (mapping `needs_you` directly onto the Tasks Global `filter=needs_you` queue, or the specific
-    /// `chat` thread when `thread` is set).
+    /// `chat` thread when `thread` is set), prepending `store` when present.
     public static func workbenchQueryItems(for link: LiveActivityDeepLink) -> [URLQueryItem] {
+        var items: [URLQueryItem] = []
+        if let store = link.store {
+            items.append(URLQueryItem(name: "store", value: store))
+        }
         switch link.view {
         case .needsYou:
             if let thread = link.thread, !thread.isEmpty {
-                var items = [URLQueryItem(name: "view", value: LiveActivityView.chat.rawValue)]
+                items.append(URLQueryItem(name: "view", value: LiveActivityView.chat.rawValue))
                 if let channel = nonMainChannel(link.channel) {
                     items.append(URLQueryItem(name: "channel", value: channel))
                 }
                 items.append(URLQueryItem(name: "thread", value: thread))
                 return items
             }
-            return [
+            items.append(contentsOf: [
                 URLQueryItem(name: "view", value: LiveActivityView.tasks.rawValue),
                 URLQueryItem(name: "tab", value: "global"),
                 URLQueryItem(name: "filter", value: LiveActivityView.needsYou.rawValue),
-            ]
+            ])
+            return items
 
         case .chat:
-            var items = [URLQueryItem(name: "view", value: LiveActivityView.chat.rawValue)]
+            items.append(URLQueryItem(name: "view", value: LiveActivityView.chat.rawValue))
             if let channel = nonMainChannel(link.channel) {
                 items.append(URLQueryItem(name: "channel", value: channel))
             }
@@ -1765,7 +1820,8 @@ public enum LiveActivityDeepLinkRouter {
             return items
 
         case .tasks, .flywheel, .diff:
-            return [URLQueryItem(name: "view", value: link.view.rawValue)]
+            items.append(URLQueryItem(name: "view", value: link.view.rawValue))
+            return items
         }
     }
 

@@ -94,8 +94,64 @@ final class StatusBarBridgeTests: XCTestCase {
             capabilities: ImpromptuConstants.impHostDemoCapabilities
         )
         XCTAssertTrue(script.contains("\"status_bar.v1\""))
-        XCTAssertTrue(script.contains("data-imp-host"))
+        XCTAssertFalse(script.contains("setAttribute('data-imp-host'"))
+        XCTAssertFalse(script.contains("--imp-inset-kb"))
+        XCTAssertTrue(script.contains("data-imp-host-kb"))
         XCTAssertTrue(script.contains("statusBar.setStyle"))
         XCTAssertTrue(script.contains("meta[name=\"theme-color\"]"))
+    }
+
+    func testHostAppearancePolicyScopesZoneAThemeAwayFromZoneB() throws {
+        XCTAssertEqual(HostAppearancePolicy.windowThemeOverride, .system)
+        // Zone A visible: follows Zone A's own theme preference.
+        XCTAssertEqual(
+            HostAppearancePolicy.resolvedStatusBarStyle(isZoneBVisible: false, zoneBAppearance: nil, zoneATheme: .dark),
+            .lightContent
+        )
+        XCTAssertEqual(
+            HostAppearancePolicy.resolvedStatusBarStyle(isZoneBVisible: false, zoneBAppearance: nil, zoneATheme: .light),
+            .darkContent
+        )
+        XCTAssertEqual(
+            HostAppearancePolicy.resolvedStatusBarStyle(isZoneBVisible: false, zoneBAppearance: nil, zoneATheme: .system),
+            .auto
+        )
+        XCTAssertEqual(
+            HostAppearancePolicy.resolvedBannerTheme(isZoneBVisible: false, zoneBAppearance: nil, zoneATheme: .dark),
+            .dark
+        )
+        // Zone B visible: Zone A's .dark default must NEVER override Zone B `auto` / `nil`.
+        XCTAssertEqual(
+            HostAppearancePolicy.resolvedStatusBarStyle(isZoneBVisible: true, zoneBAppearance: nil, zoneATheme: .dark),
+            .auto
+        )
+        XCTAssertEqual(
+            HostAppearancePolicy.resolvedStatusBarStyle(
+                isZoneBVisible: true,
+                zoneBAppearance: try StatusBarAppearance(style: .auto),
+                zoneATheme: .dark
+            ),
+            .auto
+        )
+        XCTAssertEqual(
+            HostAppearancePolicy.resolvedStatusBarStyle(
+                isZoneBVisible: true,
+                zoneBAppearance: try StatusBarAppearance(style: .darkContent),
+                zoneATheme: .dark
+            ),
+            .darkContent
+        )
+        XCTAssertEqual(
+            HostAppearancePolicy.resolvedBannerTheme(isZoneBVisible: true, zoneBAppearance: nil, zoneATheme: .dark),
+            .system
+        )
+        XCTAssertEqual(
+            HostAppearancePolicy.resolvedBannerTheme(
+                isZoneBVisible: true,
+                zoneBAppearance: try StatusBarAppearance(style: .lightContent),
+                zoneATheme: .light
+            ),
+            .dark
+        )
     }
 }

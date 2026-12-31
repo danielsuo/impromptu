@@ -1,4 +1,4 @@
-// Canonical frozen Zone A <-> native `impZoneA` JSON bridge and web/headless fallback
+// Canonical frozen Zone A <-> native `impZoneA` JSON bridge (fails closed without a native host)
 // (specs/mobile-native.md). Shared 1:1 with native iOS Zone A host.
 
 import {
@@ -7,16 +7,13 @@ import {
   detectNativeIntakeBridge,
   isAndroidZoneAOrigin,
 } from '@imp/components/native_intake';
-import { getWebStorage } from '@imp/core/idb';
 import type { HostConstraintHint, PrefetchScheduler } from '@imp/core/prefetch';
 import {
-  APP_VERSION,
   type ServerProbeResult,
   isSafeExternalUrl,
   isValidInstanceId,
   normalizeServerUrl,
   parseDiscoveryHandshake,
-  probeServerHttp,
   proxiedStoreMountFromApiPrefix,
   scrubPairingSecrets,
   scrubPairingUrl,
@@ -25,7 +22,6 @@ import {
   type InstanceRoute,
   OIDC_MOBILE_REDIRECT_URI,
   type PairErrorCode,
-  classifyPairHttpError,
   describePairError,
   isPairErrorCode,
   isValidWorkbenchSpaceId,
@@ -36,13 +32,9 @@ import {
   FORBIDDEN_TIER1_KEYS,
   type InstanceRegistry,
   type PushMode,
-  clearOfflineShell,
-  computePrincipalHash,
   createEmptyRegistry,
   isUuidV4,
   parseInstanceRegistry,
-  removeInstance,
-  setInstancePushMode as applyInstancePushMode,
 } from './registry.js';
 import {
   type UiBundleCheckResult,
@@ -57,7 +49,6 @@ export const ZONE_A_EVENT_NAME = 'imp:zone-a' as const;
 export const ZONE_A_MAX_ENVELOPE_BYTES = 64 * 1024;
 export const ZONE_A_MAX_DEPTH = 16;
 export const ZONE_A_REGISTRY_STORAGE_KEY = 'imp.zone_a.v1:registry';
-const REVOKE_TIMEOUT_MS = 2_000;
 
 export { type InstanceRoute, parseInstanceRoute };
 
@@ -135,21 +126,6 @@ export interface ReportIssueArgs {
   readonly summary: string;
 }
 
-/** Outcome reported by native `Application Support/demo/store.db` provisioning. */
-export type DemoStoreAction =
-  | 'copied_initial'
-  | 'copied_updated'
-  | 'reused_existing'
-  | 'reset_from_bundle';
-
-/** Result payload returned by `demo.open` and `demo.reset` on `impZoneA`. */
-export interface DemoOpenResult {
-  readonly state: 'opened' | 'unavailable';
-  readonly uiVersion?: string;
-  readonly storeAction?: DemoStoreAction;
-  readonly reason?: string;
-}
-
 /** Optional manifest endpoint override passed to `uiBundle.check`. */
 export interface UiBundleCheckArgs {
   readonly manifestUrl?: string;
@@ -209,18 +185,6 @@ export interface ZoneAOpMap {
   readonly 'biometric.unlock': {
     readonly args: { readonly reason: string };
     readonly result: { readonly unlocked: boolean };
-  };
-  readonly 'demo.open': {
-    readonly args: Record<string, never>;
-    readonly result: DemoOpenResult;
-  };
-  readonly 'demo.reset': {
-    readonly args: Record<string, never>;
-    readonly result: DemoOpenResult;
-  };
-  readonly 'demo.exit': {
-    readonly args: Record<string, never>;
-    readonly result: { readonly ok: true };
   };
   readonly 'uiBundle.status': {
     readonly args: Record<string, never>;
@@ -283,7 +247,6 @@ export type ZoneANativeEvent =
       readonly pairingId?: string;
       readonly route: InstanceRoute;
     }
-  | { readonly type: 'demo_exited' }
   | { readonly type: 'ui_bundle_updated'; readonly status: UiBundleStatus }
   | { readonly type: 'host_constraints'; readonly lowData: boolean; readonly lowPower: boolean };
 
@@ -293,6 +256,7 @@ export type ZoneABridgeErrorCode =
   | 'invalid_response'
   | 'invalid_url'
   | 'token_leak_rejected'
+  | 'host_unavailable'
   | 'bridge_error';
 
 export class ZoneABridgeError extends Error {
@@ -322,7 +286,7 @@ export type ZoneAHostPlatform = 'ios' | 'android' | 'web';
 
 export interface ZoneAHostBridge {
   readonly version: 1;
-  readonly kind: 'webkit' | 'fallback';
+  readonly kind: 'webkit' | 'unavailable';
   readonly platform?: ZoneAHostPlatform;
   readonly nativeIntake?: ImpNativeIntakeBridge | null;
   call<K extends ZoneAOp>(op: K, args: ZoneAOpMap[K]['args']): Promise<ZoneAOpMap[K]['result']>;
@@ -339,9 +303,6 @@ export interface ZoneAHostBridge {
   openExternal(url: string): Promise<{ readonly opened: boolean }>;
   reportIssue(args: ReportIssueArgs): Promise<{ readonly submitted: boolean }>;
   unlockBiometric(reason: string): Promise<{ readonly unlocked: boolean }>;
-  openDemo(): Promise<DemoOpenResult>;
-  resetDemo(): Promise<DemoOpenResult>;
-  exitDemo(): Promise<{ readonly ok: true }>;
   getUiBundleStatus(): Promise<UiBundleStatus>;
   checkUiBundle(args?: UiBundleCheckArgs): Promise<UiBundleCheckResult>;
   applyUiBundle(): Promise<UiBundleStatus>;
@@ -350,43 +311,16 @@ export interface ZoneAHostBridge {
   onEvent(listener: (event: ZoneANativeEvent) => void, signal?: AbortSignal): () => void;
 }
 
-export interface FallbackZoneABridgeOptions {
-  readonly storage?: StorageLike | null;
-  readonly initialRegistry?: InstanceRegistry;
-  readonly initialCredentialPairingIds?: readonly string[];
-  readonly fetch?: typeof fetch;
+/** Options for constructing the fail-closed `createUnavailableZoneABridge`. */
+export interface UnavailableZoneABridgeOptions {
   readonly eventTarget?: EventTarget | null;
   readonly platform?: ZoneAHostPlatform;
   readonly nativeIntake?: ImpNativeIntakeBridge | null;
-  readonly onProbe?: (args: { readonly baseUrl: string; readonly timeoutMs?: number }) => Promise<ServerProbeResult>;
-  readonly onScanQr?: () => Promise<string | null>;
-  readonly onExchange?: (args: PairExchangeArgs) => Promise<PairExchangeResult>;
-  readonly onOpenInstance?: (
-    args: InstanceOpenArgs,
-    ctx: { readonly registry: InstanceRegistry; readonly hasCredential: boolean },
-  ) => Promise<InstanceOpenResult>;
-  readonly onRevoke?: (args: {
-    readonly pairingId: string;
-    readonly baseUrl: string;
-    readonly deviceId: string | null;
-  }) => Promise<boolean>;
-  readonly onWipePartition?: (args: {
-    readonly pairingId: string;
-    readonly instanceId: string;
-  }) => Promise<void> | void;
-  readonly onOpenSso?: (args: AuthOpenSsoArgs) => Promise<boolean | AuthOpenSsoResult>;
-  readonly onOpenExternal?: (url: string) => Promise<boolean>;
-  readonly onReportIssue?: (args: ReportIssueArgs) => Promise<boolean>;
-  readonly onBiometricUnlock?: (reason: string) => Promise<boolean>;
-  readonly onOpenDemo?: () => Promise<DemoOpenResult>;
-  readonly onResetDemo?: () => Promise<DemoOpenResult>;
-  readonly onExitDemo?: () => Promise<void> | void;
-  readonly onUiBundleStatus?: () => Promise<UiBundleStatus>;
-  readonly onUiBundleCheck?: (args: UiBundleCheckArgs) => Promise<UiBundleCheckResult>;
-  readonly onUiBundleApply?: () => Promise<UiBundleStatus>;
-  readonly onUiBundleSetPinned?: (pinned: boolean) => Promise<UiBundleStatus>;
-  readonly onUiBundleReset?: () => Promise<UiBundleStatus>;
 }
+
+/** User-facing message returned when Zone A runs without a native `impZoneA` bridge. */
+export const ZONE_A_HOST_UNAVAILABLE_MESSAGE =
+  'Native host bridge is unavailable. Open your Impromptu server directly in your browser or install the PWA.';
 
 const VALID_OPS: ReadonlySet<string> = new Set<ZoneAOp>([
   'registry.load',
@@ -402,44 +336,12 @@ const VALID_OPS: ReadonlySet<string> = new Set<ZoneAOp>([
   'system.openExternal',
   'system.reportIssue',
   'biometric.unlock',
-  'demo.open',
-  'demo.reset',
-  'demo.exit',
   'uiBundle.status',
   'uiBundle.check',
   'uiBundle.apply',
   'uiBundle.setPinned',
   'uiBundle.reset',
 ]);
-
-const DEMO_STORE_ACTIONS: ReadonlySet<string> = new Set<DemoStoreAction>([
-  'copied_initial',
-  'copied_updated',
-  'reused_existing',
-  'reset_from_bundle',
-]);
-
-function parseDemoOpenResult(rec: Record<string, unknown>, label: string): DemoOpenResult {
-  const state = rec['state'];
-  if (state !== 'opened' && state !== 'unavailable') {
-    throw new ZoneABridgeError('invalid_response', `${label} returned an invalid state.`);
-  }
-  const uiVersion = rec['uiVersion'];
-  if (uiVersion !== undefined && !isValidUiVersion(uiVersion)) {
-    throw new ZoneABridgeError('invalid_response', `${label} returned an invalid uiVersion.`);
-  }
-  const storeAction = rec['storeAction'];
-  if (storeAction !== undefined && (typeof storeAction !== 'string' || !DEMO_STORE_ACTIONS.has(storeAction))) {
-    throw new ZoneABridgeError('invalid_response', `${label} returned an invalid storeAction.`);
-  }
-  const reason = typeof rec['reason'] === 'string' ? rec['reason'] : undefined;
-  return Object.freeze({
-    state,
-    ...(uiVersion !== undefined ? { uiVersion } : {}),
-    ...(storeAction !== undefined ? { storeAction: storeAction as DemoStoreAction } : {}),
-    ...(reason !== undefined ? { reason } : {}),
-  });
-}
 
 function parseUiBundleStatus(raw: unknown, label: string): UiBundleStatus {
   const rec = asRecord(raw, label);
@@ -870,14 +772,6 @@ function validateResponse<K extends ZoneAOp>(
         throw new ZoneABridgeError('invalid_response', 'biometric.unlock expected boolean unlocked.');
       }
       return { unlocked: rec['unlocked'] } as ZoneAOpMap[K]['result'];
-    case 'demo.open':
-    case 'demo.reset':
-      return parseDemoOpenResult(rec, op) as ZoneAOpMap[K]['result'];
-    case 'demo.exit':
-      if (rec['ok'] !== true) {
-        throw new ZoneABridgeError('invalid_response', 'demo.exit expected ok: true.');
-      }
-      return { ok: true } as ZoneAOpMap[K]['result'];
     case 'uiBundle.status':
     case 'uiBundle.apply':
     case 'uiBundle.setPinned':
@@ -1000,9 +894,6 @@ export function parseZoneANativeEvent(raw: unknown): ZoneANativeEvent | null {
       }
       return Object.freeze({ type: 'deep_link', instanceId, route });
     }
-    if (type === 'demo_exited') {
-      return Object.freeze({ type: 'demo_exited' });
-    }
     if (type === 'ui_bundle_updated') {
       return Object.freeze({
         type: 'ui_bundle_updated',
@@ -1026,7 +917,7 @@ function defaultEventTarget(): EventTarget | null {
 }
 
 function buildFrozenBridge(
-  kind: 'webkit' | 'fallback',
+  kind: 'webkit' | 'unavailable',
   dispatch: <K extends ZoneAOp>(envelope: ZoneARequestEnvelope<K>) => Promise<unknown>,
   eventTarget: EventTarget | null,
   meta: { readonly platform: ZoneAHostPlatform; readonly nativeIntake: ImpNativeIntakeBridge | null },
@@ -1096,9 +987,6 @@ function buildFrozenBridge(
     openExternal: (url) => call('system.openExternal', { url }),
     reportIssue: (args) => call('system.reportIssue', args),
     unlockBiometric: (reason) => call('biometric.unlock', { reason }),
-    openDemo: () => call('demo.open', {}),
-    resetDemo: () => call('demo.reset', {}),
-    exitDemo: () => call('demo.exit', {}),
     getUiBundleStatus: () => call('uiBundle.status', {}),
     checkUiBundle: (args = {}) => call('uiBundle.check', args),
     applyUiBundle: () => call('uiBundle.apply', {}),
@@ -1124,23 +1012,6 @@ export function createWebKitZoneABridge(
     target,
     { platform: 'ios', nativeIntake },
   );
-}
-
-function defaultStorage(): StorageLike | null {
-  return getWebStorage('local');
-}
-
-function purgeScopedInstanceKeys(storage: StorageLike | null, instanceId: string): void {
-  if (!storage || typeof storage.length !== 'number' || typeof storage.key !== 'function') return;
-  const prefixes = [`imp.wb.v2:${instanceId}:`, `imp-ui-v2:lock:${instanceId}:`];
-  const exact = `imp:theme:${instanceId}`;
-  const toRemove: string[] = [];
-  for (let i = 0; i < storage.length; i += 1) {
-    const k = storage.key(i);
-    if (!k) continue;
-    if (k === exact || prefixes.some((p) => k.startsWith(p))) toRemove.push(k);
-  }
-  for (const k of toRemove) storage.removeItem(k);
 }
 
 /**
@@ -1181,384 +1052,39 @@ export function purgeScopedSpaceKeys(
   return toRemove.length;
 }
 
-interface EphemeralCredentialSlot {
-  readonly deviceId: string | null;
-  readonly accessToken: string | null;
-  readonly principal?: string | null;
-  readonly principalHash?: string | null;
-}
-
 /**
- * Create a frozen web/headless fallback `ZoneAHostBridge`.
- * Tier 2 `InstanceRegistry` persists to `storage` (only on explicit writes).
- * Tier 1 credentials live strictly in a private in-memory `Map` and are never
- * written to DOM storage or returned to callers.
+ * Create a frozen fail-closed `ZoneAHostBridge` used when Zone A loads without
+ * a native `window.webkit.messageHandlers.impZoneA` host bridge.
+ *
+ * `registry.load` and `uiBundle.status` return empty/bundled read-only defaults
+ * with zero DOM storage access so the shell can render an honest unavailable
+ * state (and host native-intake staging). Every other operation rejects with
+ * `ZoneABridgeError('host_unavailable', ...)` instead of fabricating success.
  */
-export function createFallbackZoneABridge(opts: FallbackZoneABridgeOptions = {}): ZoneAHostBridge {
-  const storage = opts.storage === undefined ? defaultStorage() : opts.storage;
+export function createUnavailableZoneABridge(opts: UnavailableZoneABridgeOptions = {}): ZoneAHostBridge {
   const target = opts.eventTarget === undefined ? defaultEventTarget() : opts.eventTarget;
-  const fetchFn = opts.fetch ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
   const platform: ZoneAHostPlatform = opts.platform ?? detectFallbackHostPlatform();
   const nativeIntake = opts.nativeIntake === undefined ? detectNativeIntakeBridge() : opts.nativeIntake;
-  const probedStoreMounts = new Map<string, string>();
-  const recordProbedStoreMount = (baseUrl: string, mount: string): void => {
-    probedStoreMounts.delete(baseUrl);
-    if (!mount) return;
-    probedStoreMounts.set(baseUrl, mount);
-    while (probedStoreMounts.size > 16) {
-      const oldest = probedStoreMounts.keys().next().value;
-      if (oldest === undefined) break;
-      probedStoreMounts.delete(oldest);
-    }
-  };
-
-  let memoryRegistry: InstanceRegistry = opts.initialRegistry
-    ? parseInstanceRegistry(opts.initialRegistry)
-    : createEmptyRegistry();
-  let loadedFromStorage = false;
-
-  // Private closure-only Tier 1 slot map: never serialized to DOM storage.
-  const credentials = new Map<string, EphemeralCredentialSlot>();
-  for (const id of opts.initialCredentialPairingIds ?? []) {
-    if (isUuidV4(id)) credentials.set(id.toLowerCase(), { deviceId: null, accessToken: null });
-  }
-
-  function readRegistry(): InstanceRegistry {
-    if (!loadedFromStorage && !opts.initialRegistry && storage) {
-      loadedFromStorage = true;
-      const raw = storage.getItem(ZONE_A_REGISTRY_STORAGE_KEY);
-      if (raw) {
-        const parsed: unknown = JSON.parse(raw);
-        memoryRegistry = parseInstanceRegistry(parsed);
-      }
-    }
-    return memoryRegistry;
-  }
-
-  function writeRegistry(next: InstanceRegistry): void {
-    const validated = parseInstanceRegistry(next);
-    memoryRegistry = validated;
-    loadedFromStorage = true;
-    if (storage) {
-      storage.setItem(ZONE_A_REGISTRY_STORAGE_KEY, JSON.stringify(validated));
-    }
-  }
-
-  let pinnedBundle = false;
 
   async function dispatch<K extends ZoneAOp>(envelope: ZoneARequestEnvelope<K>): Promise<unknown> {
-    switch (envelope.op) {
-      case 'registry.load':
-        return {
-          registry: readRegistry(),
-          credentialPairingIds: Array.from(credentials.keys()),
-        };
-      case 'registry.save': {
-        const { registry } = envelope.args as ZoneAOpMap['registry.save']['args'];
-        writeRegistry(registry);
-        return { ok: true };
-      }
-      case 'server.probe': {
-        const args = envelope.args as ZoneAOpMap['server.probe']['args'];
-        const result = opts.onProbe
-          ? await opts.onProbe(args)
-          : fetchFn
-            ? await probeServerHttp(args.baseUrl, {
-                ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
-                fetch: fetchFn,
-              })
-            : ({ status: 'unreachable', baseUrl: args.baseUrl, error: 'Network fetch is unavailable.' } as const);
-        if (result.status === 'ok') {
-          recordProbedStoreMount(
-            result.baseUrl,
-            proxiedStoreMountFromApiPrefix(result.handshake.store_api_prefix),
-          );
-        }
-        return result;
-      }
-      case 'pair.scanQr':
-        return { uri: opts.onScanQr ? await opts.onScanQr() : null };
-      case 'pair.exchange': {
-        const args = envelope.args as PairExchangeArgs;
-        if (opts.onExchange) {
-          const out = await opts.onExchange(args);
-          if (out.instanceId !== args.expectedInstanceId) {
-            throw new ZoneABridgeError('identity_mismatch', describePairError('identity_mismatch'));
-          }
-          credentials.set(args.pairingId.toLowerCase(), {
-            deviceId: out.deviceId,
-            accessToken: null,
-            principal: out.principal,
-            principalHash: out.principal ? computePrincipalHash(null, true, out.principal) : null,
-          });
-          return out;
-        }
-        if (!fetchFn) {
-          throw new ZoneABridgeError('network_error', describePairError('network_error'));
-        }
-        let res: Response;
-        const reqBody = JSON.stringify({
-          code: args.code,
-          device_label: args.deviceLabel,
-          platform,
-          app_version: APP_VERSION,
-        });
-        const savedInst = readRegistry().instances.find(
-          (i) => i.pairing_id === args.pairingId.toLowerCase() && i.base_url === args.baseUrl,
-        );
-        const storeMount =
-          proxiedStoreMountFromApiPrefix(savedInst?.handshake.store_api_prefix) ||
-          probedStoreMounts.get(args.baseUrl) ||
-          '';
-        try {
-          res = await fetchFn(`${args.baseUrl}${storeMount}/api/auth/pair/exchange`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-            cache: 'no-store',
-            body: reqBody,
-          });
-          if (res.status === 404) {
-            res = await fetchFn(`${args.baseUrl}${storeMount}/api/v1/auth/pair/exchange`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-              cache: 'no-store',
-              body: reqBody,
-            });
-          }
-        } catch (err) {
-          const baseMsg = err instanceof Error ? `${err.name} ${err.message}` : String(err);
-          const causeMsg =
-            err instanceof Error && err.cause
-              ? err.cause instanceof Error
-                ? ` ${err.cause.name} ${err.cause.message}`
-                : ` ${String(err.cause)}`
-              : '';
-          const code: PairErrorCode = TLS_ERR_RE.test(baseMsg + causeMsg) ? 'tls_failed' : 'network_error';
-          throw new ZoneABridgeError(code, describePairError(code));
-        }
-        const body: unknown = await res.json().catch(() => null);
-        if (!res.ok) {
-          const code = classifyPairHttpError(res.status, body);
-          throw new ZoneABridgeError(code, describePairError(code));
-        }
-        const rec = asRecord(body, 'pair.exchange HTTP');
-        const deviceId = rec['device_id'];
-        const instanceId = rec['instance_id'];
-        const principal = rec['principal'];
-        const scopes = rec['scopes'];
-        if (
-          typeof deviceId !== 'string' ||
-          typeof instanceId !== 'string' ||
-          typeof principal !== 'string' ||
-          !Array.isArray(scopes) ||
-          !scopes.every((s) => typeof s === 'string')
-        ) {
-          throw new ZoneABridgeError('invalid_response', 'Server returned malformed pairing response.');
-        }
-        if (instanceId !== args.expectedInstanceId) {
-          throw new ZoneABridgeError('identity_mismatch', describePairError('identity_mismatch'));
-        }
-        const accessToken = typeof rec['access_token'] === 'string' ? rec['access_token'] : null;
-        credentials.set(args.pairingId.toLowerCase(), {
-          deviceId,
-          accessToken,
-          principal,
-          principalHash: computePrincipalHash(null, true, principal),
-        });
-        // Never return access_token or refresh_token to Zone A callers.
-        return {
-          pairingId: args.pairingId.toLowerCase(),
-          deviceId,
-          instanceId,
-          principal,
-          scopes: [...scopes],
-        };
-      }
-      case 'instance.open': {
-        const args = envelope.args as InstanceOpenArgs;
-        const key = args.pairingId.toLowerCase();
-        const current = readRegistry();
-        const hasCredential = credentials.has(key);
-        if (opts.onOpenInstance) {
-          const res = await opts.onOpenInstance(args, { registry: current, hasCredential });
-          if (res.registry) writeRegistry(res.registry);
-          return res;
-        }
-        if (!hasCredential) {
-          return { state: 'fallback', reason: 'auth_required', registry: current };
-        }
-        if (args.mode === 'offline') {
-          const cleared = clearOfflineShell(current, key);
-          if (cleared !== current) writeRegistry(cleared);
-          return {
-            state: 'fallback',
-            reason: 'Cached offline shell is unavailable in the web fallback host.',
-            registry: cleared,
-          };
-        }
-        return { state: 'opened_online', registry: current };
-      }
-      case 'instance.disconnect': {
-        const { pairingId } = envelope.args as ZoneAOpMap['instance.disconnect']['args'];
-        const key = pairingId.toLowerCase();
-        const current = readRegistry();
-        const inst = current.instances.find((i) => i.pairing_id === key);
-        const slot = credentials.get(key) ?? null;
-        let serverRevoked = false;
-        if (inst) {
-          try {
-            if (opts.onRevoke) {
-              serverRevoked = await opts.onRevoke({
-                pairingId: key,
-                baseUrl: inst.base_url,
-                deviceId: slot?.deviceId ?? null,
-              });
-            } else if (fetchFn && slot?.deviceId && slot.accessToken) {
-              const ac = new AbortController();
-              const timer = setTimeout(() => ac.abort(), REVOKE_TIMEOUT_MS);
-              const storeMount = proxiedStoreMountFromApiPrefix(inst.handshake.store_api_prefix);
-              try {
-                const res = await fetchFn(
-                  `${inst.base_url}${storeMount}/api/auth/devices/${encodeURIComponent(slot.deviceId)}`,
-                  {
-                    method: 'DELETE',
-                    headers: { Authorization: `Bearer ${slot.accessToken}` },
-                    cache: 'no-store',
-                    signal: ac.signal,
-                  },
-                );
-                serverRevoked = res.ok || res.status === 404;
-              } finally {
-                clearTimeout(timer);
-              }
-            }
-          } catch {
-            serverRevoked = false;
-          }
-        }
-        // Unconditional local teardown even when offline or server revoke fails (specs/mobile-native.md).
-        const next = removeInstance(current, key);
-        if (inst) {
-          try {
-            await opts.onWipePartition?.({ pairingId: key, instanceId: inst.instance_id });
-          } catch {
-            // Continue deleting Tier 1 and Tier 2 records.
-          }
-          const sharedInstanceId = next.instances.some((i) => i.instance_id === inst.instance_id);
-          if (!sharedInstanceId) {
-            purgeScopedInstanceKeys(storage, inst.instance_id);
-          }
-        }
-        credentials.delete(key);
-        writeRegistry(next);
-        return { ok: true, serverRevoked, registry: next };
-      }
-      case 'instance.setPushMode': {
-        const { pairingId, mode } = envelope.args as ZoneAOpMap['instance.setPushMode']['args'];
-        const next = applyInstancePushMode(readRegistry(), pairingId, mode);
-        writeRegistry(next);
-        return { ok: true, status: mode === 'off' ? 'prompt' : 'granted', registry: next };
-      }
-      case 'instance.wipeSpacePartition':
-        return { wiped: true };
-      case 'auth.openSso': {
-        const args = envelope.args as AuthOpenSsoArgs;
-        if (!opts.onOpenSso) return { completed: false };
-        const res = await opts.onOpenSso(args);
-        return typeof res === 'boolean' ? { completed: res } : res;
-      }
-      case 'system.openExternal': {
-        const { url } = envelope.args as ZoneAOpMap['system.openExternal']['args'];
-        if (opts.onOpenExternal) return { opened: await opts.onOpenExternal(url) };
-        if (typeof globalThis.window !== 'undefined' && typeof globalThis.window.open === 'function') {
-          const win = globalThis.window.open(url, '_blank', 'noopener,noreferrer');
-          return { opened: win !== null };
-        }
-        return { opened: false };
-      }
-      case 'system.reportIssue': {
-        const args = envelope.args as ReportIssueArgs;
-        return { submitted: opts.onReportIssue ? await opts.onReportIssue(args) : true };
-      }
-      case 'biometric.unlock': {
-        const { reason } = envelope.args as ZoneAOpMap['biometric.unlock']['args'];
-        return { unlocked: opts.onBiometricUnlock ? await opts.onBiometricUnlock(reason) : true };
-      }
-      case 'demo.open': {
-        if (opts.onOpenDemo) return opts.onOpenDemo();
-        return {
-          state: 'opened',
-          uiVersion: 'bundled',
-          storeAction: 'copied_initial',
-        } satisfies DemoOpenResult;
-      }
-      case 'demo.reset': {
-        if (opts.onResetDemo) return opts.onResetDemo();
-        return {
-          state: 'opened',
-          uiVersion: 'bundled',
-          storeAction: 'reset_from_bundle',
-        } satisfies DemoOpenResult;
-      }
-      case 'demo.exit': {
-        await opts.onExitDemo?.();
-        return { ok: true };
-      }
-      case 'uiBundle.status': {
-        if (opts.onUiBundleStatus) return opts.onUiBundleStatus();
-        return {
-          activeSource: 'bundled',
-          activeVersion: 'bundled',
-          bundledVersion: 'bundled',
-          pinnedToBundled: pinnedBundle,
-        } satisfies UiBundleStatus;
-      }
-      case 'uiBundle.check': {
-        const args = envelope.args as UiBundleCheckArgs;
-        if (opts.onUiBundleCheck) return opts.onUiBundleCheck(args);
-        return {
-          outcome: pinnedBundle ? 'pinned' : 'up_to_date',
-          status: {
-            activeSource: 'bundled',
-            activeVersion: 'bundled',
-            bundledVersion: 'bundled',
-            pinnedToBundled: pinnedBundle,
-          },
-        } satisfies UiBundleCheckResult;
-      }
-      case 'uiBundle.apply': {
-        if (opts.onUiBundleApply) return opts.onUiBundleApply();
-        return {
-          activeSource: 'bundled',
-          activeVersion: 'bundled',
-          bundledVersion: 'bundled',
-          pinnedToBundled: pinnedBundle,
-        } satisfies UiBundleStatus;
-      }
-      case 'uiBundle.setPinned': {
-        const { pinned } = envelope.args as ZoneAOpMap['uiBundle.setPinned']['args'];
-        pinnedBundle = pinned;
-        if (opts.onUiBundleSetPinned) return opts.onUiBundleSetPinned(pinned);
-        return {
-          activeSource: 'bundled',
-          activeVersion: 'bundled',
-          bundledVersion: 'bundled',
-          pinnedToBundled: pinnedBundle,
-        } satisfies UiBundleStatus;
-      }
-      case 'uiBundle.reset': {
-        if (opts.onUiBundleReset) return opts.onUiBundleReset();
-        return {
-          activeSource: 'bundled',
-          activeVersion: 'bundled',
-          bundledVersion: 'bundled',
-          pinnedToBundled: pinnedBundle,
-        } satisfies UiBundleStatus;
-      }
+    if (envelope.op === 'registry.load') {
+      return {
+        registry: createEmptyRegistry(),
+        credentialPairingIds: [],
+      };
     }
+    if (envelope.op === 'uiBundle.status') {
+      return {
+        activeSource: 'bundled',
+        activeVersion: 'bundled',
+        bundledVersion: 'bundled',
+        pinnedToBundled: true,
+      } satisfies UiBundleStatus;
+    }
+    throw new ZoneABridgeError('host_unavailable', ZONE_A_HOST_UNAVAILABLE_MESSAGE);
   }
 
-  return buildFrozenBridge('fallback', dispatch, target, { platform, nativeIntake });
+  return buildFrozenBridge('unavailable', dispatch, target, { platform, nativeIntake });
 }
 
 /** Minimal `:root` element surface used to stamp Zone A constraint attributes. */
@@ -1646,9 +1172,6 @@ export function attachZoneAHostConstraints(opts: {
   dispose(): void;
 } {
   const root = opts.root === undefined ? defaultConstraintRoot() : opts.root;
-  if (root && opts.bridge.platform === 'android' && !root.getAttribute('data-imp-host')) {
-    root.setAttribute('data-imp-host', 'android');
-  }
   let current: ZoneAHostConstraints = opts.initial
     ? Object.freeze({ lowData: opts.initial.lowData === true, lowPower: opts.initial.lowPower === true })
     : readHostConstraintsFromRoot(root);
@@ -1867,10 +1390,10 @@ export function detectZoneAHostPlatform(
   return detectFallbackHostPlatform(win);
 }
 
-/** Create the active frozen `ZoneAHostBridge` (native WebKit when present, else Android/web fallback). */
+/** Create the active frozen `ZoneAHostBridge` (native WebKit when present, else fail-closed unavailable). */
 export function createZoneAHostBridge(opts: {
   readonly handler?: WebKitMessageHandlerLike | null;
-  readonly fallback?: FallbackZoneABridgeOptions;
+  readonly platform?: ZoneAHostPlatform;
   readonly eventTarget?: EventTarget | null;
   readonly nativeIntake?: ImpNativeIntakeBridge | null;
 } = {}): ZoneAHostBridge {
@@ -1881,8 +1404,8 @@ export function createZoneAHostBridge(opts: {
       ...(opts.nativeIntake !== undefined ? { nativeIntake: opts.nativeIntake } : {}),
     });
   }
-  return createFallbackZoneABridge({
-    ...opts.fallback,
+  return createUnavailableZoneABridge({
+    ...(opts.platform !== undefined ? { platform: opts.platform } : {}),
     ...(opts.eventTarget !== undefined ? { eventTarget: opts.eventTarget } : {}),
     ...(opts.nativeIntake !== undefined ? { nativeIntake: opts.nativeIntake } : {}),
   });

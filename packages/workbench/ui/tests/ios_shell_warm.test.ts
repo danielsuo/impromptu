@@ -138,7 +138,6 @@ function makeFakeNative(initialPolicy?: Partial<WarmPolicy>) {
     bridgeVersion: 1,
     capabilities: new Set([
       'auth.session_v1',
-      'share.out_v1',
       'haptics.v1',
       'lifecycle.v1',
       'insets.v1',
@@ -334,7 +333,6 @@ function extractSwiftBootstrapScript(vars: {
   assert.ok(start >= 0 && end > start, 'expected makeBootstrapScript literal in BridgeEnvelope.swift');
   const caps = vars.capabilities ?? [
     'auth.session_v1',
-    'share.out_v1',
     'haptics.v1',
     'lifecycle.v1',
     'insets.v1',
@@ -1436,16 +1434,19 @@ describe('iOS WKWebsiteDataStore offline shell warmer & Zone B bridge', () => {
       setTimer: clock.setTimer,
       clearTimer: clock.clearTimer,
     });
-    const kbSeenOnBubbleResize: string[] = [];
-    win.addEventListener('resize', () => kbSeenOnBubbleResize.push(css.get('--imp-inset-kb') ?? ''));
+    const kbSeenOnBubbleResize: number[] = [];
+    win.addEventListener('resize', () => kbSeenOnBubbleResize.push(rawHost.insets.get().keyboard));
 
     // Initial insets with authoritative hostHeight = 844.
+    // Neither BridgeEnvelope nor ios_shell_warm writes :root --imp-inset-kb (<imp-shell> owns it
+    // via visualViewport + 100dvh); ImpHost.insets still exposes deduplicated values for older servers.
     emitNativeInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0, hostHeight: 844 });
-    assert.equal(css.get('--imp-inset-kb'), '0px');
+    assert.equal(css.get('--imp-inset-kb'), undefined);
+    assert.equal(rawHost.insets.get().keyboard, 0);
     assert.equal(attrs.get('data-imp-host-kb'), '0');
     assert.equal(attrs.get('data-imp-host-height'), '844');
 
-    // (a) resize BEFORE insets (interactive-widget=resizes-content 844 -> 508): must NOT clobber 0px to 336px.
+    // (a) resize BEFORE insets (interactive-widget=resizes-content 844 -> 508): stays unset on :root, effective 0.
     vp.activeTag = 'TEXTAREA';
     vp.innerHeight = 508;
     vp.vvHeight = 508;
@@ -1454,35 +1455,41 @@ describe('iOS WKWebsiteDataStore offline shell warmer & Zone B bridge', () => {
     scrolls.length = 0;
     kbSeenOnBubbleResize.length = 0;
     emitNativeInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336, hostHeight: 844 });
-    assert.equal(css.get('--imp-inset-kb'), '0px', 'ios_shell_warm must not overwrite deduplicated 0px with raw 336px');
+    assert.equal(css.get('--imp-inset-kb'), undefined, 'neither BridgeEnvelope nor ios_shell_warm writes :root --imp-inset-kb');
     assert.equal(emittedToOldServer.at(-1), 0, 'BridgeEnvelope must emit effective keyboard inset for older servers');
     assert.equal(rawHost.insets.get().keyboard, 0, 'ImpHost.insets.get() returns effective keyboard inset');
     assert.deepEqual(scrolls, [[0, 0]], 'insets update resets drifted outer window scroll while keyboard is open');
-    assert.deepEqual(kbSeenOnBubbleResize, ['0px'], 'insets update dispatches resize once without recursion');
+    assert.deepEqual(kbSeenOnBubbleResize, [0], 'insets update dispatches resize once without recursion');
 
-    // (b) Partial shrink (844 -> 608, kb=336) -> 100px (never double-subtracted to 0px).
+    // (b) Partial shrink (844 -> 608, kb=336) -> effective 100 (never double-subtracted to 0).
     vp.innerHeight = 608;
     emitNativeInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336, hostHeight: 844 });
-    assert.equal(css.get('--imp-inset-kb'), '100px');
+    assert.equal(css.get('--imp-inset-kb'), undefined);
     assert.equal(emittedToOldServer.at(-1), 100);
+    assert.equal(rawHost.insets.get().keyboard, 100);
 
-    // (c) Emoji/accessory resize (336 -> 380) at 608 -> 144px, then full shrink to 464 via resize alone -> 0px.
+    // (c) Emoji/accessory resize (336 -> 380) at 608 -> effective 144, then full shrink to 464 via resize alone -> 0.
     emitNativeInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 380, hostHeight: 844 });
-    assert.equal(css.get('--imp-inset-kb'), '144px');
+    assert.equal(css.get('--imp-inset-kb'), undefined);
+    assert.equal(emittedToOldServer.at(-1), 144);
+    assert.equal(rawHost.insets.get().keyboard, 144);
     kbSeenOnBubbleResize.length = 0;
     vp.innerHeight = 464;
     vp.vvHeight = 464;
     win.dispatchEvent(new Event('resize'));
-    assert.equal(css.get('--imp-inset-kb'), '0px');
-    assert.deepEqual(kbSeenOnBubbleResize, ['0px'], 'capture-phase resize updates --imp-inset-kb before bubble listeners');
+    assert.equal(css.get('--imp-inset-kb'), undefined);
+    assert.equal(rawHost.insets.get().keyboard, 0);
+    assert.deepEqual(kbSeenOnBubbleResize, [0], 'capture-phase resize updates effective inset before bubble listeners');
 
     // (d) Blur-before-expand dismiss + rapid re-focus must NOT poison baseline to 464.
     vp.activeTag = '';
     emitNativeInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0, hostHeight: 844 });
-    assert.equal(css.get('--imp-inset-kb'), '0px');
+    assert.equal(css.get('--imp-inset-kb'), undefined);
+    assert.equal(emittedToOldServer.at(-1), 0);
     vp.activeTag = 'INPUT';
     emitNativeInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 380, hostHeight: 844 });
-    assert.equal(css.get('--imp-inset-kb'), '0px');
+    assert.equal(css.get('--imp-inset-kb'), undefined);
+    assert.equal(emittedToOldServer.at(-1), 0);
 
     // (e) Unshrunk viewport (844) with visualViewport pan, keyboardWillChangeFrame(0) while vv is still panned,
     // then silent vv restore on next rAF and duplicate keyboardDidHide insets(0) resync.
@@ -1490,11 +1497,14 @@ describe('iOS WKWebsiteDataStore offline shell warmer & Zone B bridge', () => {
     vp.vvHeight = 508;
     vp.vvOffsetTop = 200;
     emitNativeInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336, hostHeight: 844 });
-    assert.equal(css.get('--imp-inset-kb'), '336px');
+    assert.equal(css.get('--imp-inset-kb'), undefined);
+    assert.equal(emittedToOldServer.at(-1), 336);
+    assert.equal(rawHost.insets.get().keyboard, 336);
     vp.activeTag = '';
     scrolls.length = 0;
     emitNativeInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0, hostHeight: 844 });
-    assert.equal(css.get('--imp-inset-kb'), '0px');
+    assert.equal(css.get('--imp-inset-kb'), undefined);
+    assert.equal(emittedToOldServer.at(-1), 0);
     assert.ok(scrolls.length >= 1, 'vv.offsetTop > 0 triggers window.scrollTo(0, 0) on dismiss');
     // Simulate silent WebKit visualViewport restore before rAF (no vv.resize event).
     vp.vvHeight = 844;

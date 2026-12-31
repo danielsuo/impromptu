@@ -2501,6 +2501,105 @@ final class LiveActivityTests: XCTestCase {
             XCTAssertTrue(demoServer.allowsImpHost(for: entry))
         }
     }
+
+    func testStoreDeepLinkParsingAndRouting() throws {
+        let baseHandshake = CachedHandshake(
+            protocolVersion: 1,
+            minProtocolVersion: 1,
+            uiVersion: "0.0.2669",
+            authModes: ["pairing"],
+            capabilities: []
+        )
+        let teamHandshake = CachedHandshake(
+            protocolVersion: 1,
+            minProtocolVersion: 1,
+            uiVersion: "0.0.2669",
+            authModes: ["pairing"],
+            capabilities: [],
+            storeApiPrefix: "/stores/team-core/api/v1"
+        )
+        let pairingA = "11111111-1111-4111-8111-111111111111"
+        let pairingB = "22222222-2222-4222-8222-222222222222"
+        let instA = SavedInstance(
+            pairingId: pairingA,
+            instanceId: "inst-alpha",
+            baseURL: "https://alpha.example.ts.net",
+            displayName: "Alpha",
+            handshake: baseHandshake
+        )
+        let instTeam = SavedInstance(
+            pairingId: pairingB,
+            instanceId: "inst-alpha",
+            baseURL: "https://alpha.example.ts.net",
+            displayName: "Team Core",
+            handshake: teamHandshake
+        )
+        let registry = InstanceRegistry(instances: [instA, instTeam])
+
+        // Instance-less `impromptu://open?store=team-core` defaults to `chat` and narrows to the
+        // pairing mounted at `/stores/team-core` even when another pairing is foregrounded.
+        let storeOnlyURL = try XCTUnwrap(URL(string: "impromptu://open?store=team-core"))
+        let expectedRoute = try InstanceRoute(view: "chat", channel: nil, thread: nil, store: "team-core")
+        XCTAssertEqual(IncomingImpromptuURL.classify(storeOnlyURL), .openStore(route: expectedRoute))
+        XCTAssertEqual(
+            LiveActivityDeepLinkRouter.resolveStoreRoute(expectedRoute, registry: registry, activePairingId: pairingA),
+            .openInstance(instance: instTeam, route: expectedRoute)
+        )
+        XCTAssertEqual(
+            LiveActivityDeepLinkRouter.resolveStoreRoute(expectedRoute, registry: registry, activePairingId: pairingB),
+            .navigateActiveInstance(pairingId: pairingB, route: expectedRoute)
+        )
+        XCTAssertEqual(
+            LiveActivityDeepLinkRouter.resolveStoreRoute(expectedRoute, registry: .empty, activePairingId: nil),
+            .rejected
+        )
+
+        // When no pairing is specifically mounted at `/stores/other-space`, prefer active slot,
+        // else prompt when multiple saved servers exist.
+        let otherRoute = try InstanceRoute(view: "tasks", channel: nil, thread: nil, store: "other-space")
+        XCTAssertEqual(
+            LiveActivityDeepLinkRouter.resolveStoreRoute(otherRoute, registry: registry, activePairingId: pairingA),
+            .navigateActiveInstance(pairingId: pairingA, route: otherRoute)
+        )
+        XCTAssertEqual(
+            LiveActivityDeepLinkRouter.resolveStoreRoute(otherRoute, registry: registry, activePairingId: nil),
+            .chooseInstance(candidates: [instA, instTeam], route: otherRoute)
+        )
+
+        // Instance-scoped `impromptu://open?instance=inst-alpha&store=team-core&view=tasks`
+        // preserves `store` in both the resolved route and canonical Workbench query items.
+        let scopedURL = try XCTUnwrap(URL(string: "impromptu://open?instance=inst-alpha&store=team-core&view=tasks"))
+        let scopedLink = try LiveActivityDeepLink.parse(scopedURL)
+        XCTAssertEqual(scopedLink.store, "team-core")
+        XCTAssertEqual(IncomingImpromptuURL.classify(scopedURL), .openLiveActivity(scopedLink))
+        let scopedRoute = try InstanceRoute(view: "tasks", channel: nil, thread: nil, store: "team-core")
+        XCTAssertEqual(
+            LiveActivityDeepLinkRouter.resolve(scopedURL, registry: registry, activePairingId: nil, isDemoActive: false),
+            .openInstance(instance: instTeam, link: scopedLink, route: scopedRoute)
+        )
+        let server = try NormalizedServerURL.parse("https://alpha.example.ts.net/imp")
+        XCTAssertEqual(
+            LiveActivityDeepLinkRouter.workbenchEntryURL(for: server, link: scopedLink)?.absoluteString,
+            "https://alpha.example.ts.net/imp/?store=team-core&view=tasks"
+        )
+
+        // Malformed stores, disallowed views, fragments, and extra query keys fail closed.
+        for bad in [
+            "impromptu://open?store=",
+            "impromptu://open?store=..",
+            "impromptu://open?store=../etc",
+            "impromptu://open?store=all",
+            "impromptu://open?store=Team-Core",
+            "impromptu://open?store=team-core&view=settings",
+            "impromptu://open?store=team-core&extra=1",
+            "impromptu://open?store=team-core#frag",
+            "impromptu://open?store=team-core&store=other",
+            "impromptu://open?instance=inst-alpha&store=..&view=chat",
+        ] {
+            let url = try XCTUnwrap(URL(string: bad))
+            XCTAssertNil(IncomingImpromptuURL.classify(url), "Expected nil for \(bad)")
+        }
+    }
 }
 
 private final class ObservedTokensBox: @unchecked Sendable {

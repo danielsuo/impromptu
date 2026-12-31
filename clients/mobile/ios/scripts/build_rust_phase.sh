@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Build the embedded Rust `libimpromptu_mobile.a` staticlib (`impromptu_store` +
-# `impromptu_ui` + C-FFI bridge) for iOS device / simulator and ensure the
-# bundled `demo.sqlite` + content-hashed `ui-bundle/` are generated and verified.
+# Build the embedded Rust `libimpromptu_mobile.a` staticlib (UI bundle verifier,
+# Tier-1 fallback resolver, and C-FFI bridge) for iOS device / simulator and ensure
+# the content-hashed `ui-bundle/` (for Zone A OTA upgrade tracking) is staged.
 #
 # Invoked by the Impromptu.xcodeproj "Build Embedded Rust Runtime" build phase
 # (before linking) or standalone via:
@@ -51,7 +51,7 @@ while [[ $# -gt 0 ]]; do
 Usage: clients/mobile/ios/scripts/build_rust_phase.sh [--target <TRIPLE>] [--out <DIR>] [--release|--debug] [--skip-bundle] [--root <DIR>]
 
 Cross-compiles clients/mobile/rust/ (`libimpromptu_mobile.a`) for iOS (`aarch64-apple-ios`,
-`aarch64-apple-ios-sim`, or `x86_64-apple-ios`) and stages clients/mobile/bundle/{ui-bundle/,demo.sqlite}.
+`aarch64-apple-ios-sim`, or `x86_64-apple-ios`) and stages clients/mobile/bundle/ui-bundle/.
 EOF
       exit 0
       ;;
@@ -156,17 +156,18 @@ fi
 if [[ "${SKIP_BUNDLE}" == "0" ]]; then
   BUNDLE_DIR="${REPO_ROOT}/clients/mobile/bundle"
   if [[ "${IMP_SKIP_BUNDLE_SYNC:-0}" == "1" ]]; then
-    if [[ ! -s "${BUNDLE_DIR}/demo.sqlite" || ! -s "${BUNDLE_DIR}/ui-bundle/ui-bundle-manifest.json" ]]; then
-      echo "error: IMP_SKIP_BUNDLE_SYNC=1 set, but ${BUNDLE_DIR}/{demo.sqlite,ui-bundle/ui-bundle-manifest.json} is missing." >&2
+    if [[ ! -s "${BUNDLE_DIR}/ui-bundle/ui-bundle-manifest.json" ]]; then
+      echo "error: IMP_SKIP_BUNDLE_SYNC=1 set, but ${BUNDLE_DIR}/ui-bundle/ui-bundle-manifest.json is missing." >&2
       exit 1
     fi
-    echo "[ios-rust] Reusing pre-verified ${BUNDLE_DIR}/{ui-bundle,demo.sqlite}"
+    echo "[ios-rust] Reusing pre-verified ${BUNDLE_DIR}/ui-bundle"
   else
-    echo "[ios-rust] Syncing clients/mobile/bundle/{ui-bundle,demo.sqlite}..."
+    echo "[ios-rust] Syncing clients/mobile/bundle/ui-bundle..."
     env -u SDKROOT CARGO_TARGET_DIR="${CARGO_DIR}" bash "${REPO_ROOT}/clients/mobile/scripts/sync_bundle.sh" \
       --root "${REPO_ROOT}" \
       --out "${BUNDLE_DIR}" \
       --skip-frontend-build \
-      --skip-zone-a
+      --skip-zone-a \
+      --skip-store
   fi
 fi

@@ -137,16 +137,21 @@ public enum Identifiers {
         if let short = normalizeShortCode(trimmed) {
             return short
         }
-        let bytes = trimmed.utf8
-        guard (16...128).contains(bytes.count) else { return nil }
+        return isValidQRSecret(trimmed) ? trimmed : nil
+    }
+
+    /// Validates a 16..128-char base64url QR or Cloud Mode B bootstrap pairing token.
+    public static func isValidQRSecret(_ value: String) -> Bool {
+        let bytes = value.utf8
+        guard (16...128).contains(bytes.count) else { return false }
         for byte in bytes {
             let ok = (0x30...0x39).contains(byte)
                 || (0x41...0x5A).contains(byte)
                 || (0x61...0x7A).contains(byte)
                 || byte == 0x5F || byte == 0x2D
-            if !ok { return nil }
+            if !ok { return false }
         }
-        return trimmed
+        return true
     }
 
     private static func normalizeShortCode(_ trimmed: String) -> String? {
@@ -535,7 +540,7 @@ public struct NormalizedServerURL: Equatable, Hashable, Sendable {
             || lower.hasPrefix("/api/frame/")
     }
 
-    /// Validates an outbound URL for `openExternal` / `share.out` (`http:` / `https:` only,
+    /// Validates an outbound URL for `openExternal` (`http:` / `https:` only,
     /// rejecting `javascript:`, `file:`, `data:`, `impromptu:`, and embedded credentials).
     public static func validateExternalURL(_ raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1174,8 +1179,15 @@ public enum ImpromptuURI: Equatable, Sendable {
             rawFragment = nil
         }
 
-        if beforeHash.contains("?") {
-            throw URLValidationError.queryOrFragmentForbidden
+        if let queryIdx = beforeHash.firstIndex(of: "?") {
+            return try parseCloudBootstrapPairingURI(
+                trimmed: trimmed,
+                scheme: scheme,
+                rawAuthority: rawAuthority,
+                rawPath: String(beforeHash[..<queryIdx]),
+                rawQuery: String(beforeHash[beforeHash.index(after: queryIdx)...]),
+                rawFragment: rawFragment
+            )
         }
 
         let cleanPath = (beforeHash.count > 1 && beforeHash.hasSuffix("/"))
@@ -1232,6 +1244,103 @@ public enum ImpromptuURI: Equatable, Sendable {
         }
         return .pair(rawURI: trimmed, serverURL: targetURL, code: code, instanceId: instanceId)
     }
+
+    /// Parses a strict Cloud Mode B `https://<host>[<base_path>]/?pair=<token>` pairing link
+    /// (single `pair` query parameter, no fragment, non-`/pair` path, HTTPS only).
+    /// All other `http(s)://` pairing URLs containing `?` (including `/pair?code=...`) fail closed.
+    private static func parseCloudBootstrapPairingURI(
+        trimmed: String,
+        scheme: String,
+        rawAuthority: String,
+        rawPath: String,
+        rawQuery: String,
+        rawFragment: String?
+    ) throws -> ImpromptuURI {
+        guard rawFragment == nil,
+              rawQuery.hasPrefix("pair="),
+              !rawQuery.contains("&") else {
+            throw URLValidationError.queryOrFragmentForbidden
+        }
+        let cleanPath: String
+        if rawPath.isEmpty || rawPath == "/" {
+            cleanPath = ""
+        } else if rawPath.hasSuffix("/") {
+            cleanPath = String(rawPath.dropLast())
+            guard !cleanPath.hasSuffix("/") else {
+                throw URLValidationError.invalidBasePath
+            }
+        } else {
+            cleanPath = rawPath
+        }
+        let basePath = cleanPath.isEmpty ? "" : try NormalizedServerURL.normalizeBasePath(cleanPath)
+        if basePath == "/pair" || basePath.hasSuffix("/pair") {
+            throw URLValidationError.queryOrFragmentForbidden
+        }
+        let serverURL = try NormalizedServerURL.parse(
+            "\(scheme)://\(rawAuthority)\(basePath)",
+            requireExplicitScheme: true
+        )
+        guard serverURL.isHTTPS else {
+            throw URLValidationError.cleartextForbidden(
+                isTailscale: serverURL.isTailscaleCGNAT || serverURL.isTailscaleDNS
+            )
+        }
+        let rawToken = String(rawQuery.dropFirst("pair=".count))
+        guard Identifiers.isValidQRSecret(rawToken) else {
+            throw URLValidationError.invalidPairingCode
+        }
+        return .pair(rawURI: trimmed, serverURL: serverURL, code: rawToken, instanceId: nil)
+    }
+
+    /// Returns `true` when `rawQueryOrFragment` carries a `pair=<value>` parameter whose value
+    /// is at least 16 bytes (avoiding false positives on unrelated links like `?pair=2`).
+    private static func containsPairingTokenParam(_ rawQueryOrFragment: String?) -> Bool {
+        guard let raw = rawQueryOrFragment, !raw.isEmpty else { return false }
+        for part in raw.split(separator: "&", omittingEmptySubsequences: false) {
+            guard let eq = part.firstIndex(of: "=") else { continue }
+            let key = part[..<eq]
+            guard key == "pair" else { continue }
+            let value = part[part.index(after: eq)...]
+            if value.utf8.count >= 16 {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Classifies an outbound `http(s)://` URL so single-use Cloud Mode B `/?pair=<token>` links
+    /// are never auto-redeemed inside an isolated `SFSafariViewController` cookie jar.
+    public static func classifyExternalURL(_ url: URL) -> ExternalURLDisposition? {
+        guard let safe = NormalizedServerURL.validateExternalURL(url.absoluteString),
+              let components = URLComponents(url: safe, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        let isHTTPS = components.scheme?.lowercased() == "https"
+        let hasPairQuery = containsPairingTokenParam(components.percentEncodedQuery)
+        let hasPairFragment = containsPairingTokenParam(components.percentEncodedFragment)
+        if isHTTPS && hasPairQuery {
+            if case let .pair(rawURI, _, _, _) = try? ImpromptuURI.parse(safe.absoluteString) {
+                return .routeToZoneAPairing(rawURI: rawURI)
+            }
+            return .openInSystemBrowser(safe)
+        }
+        if isHTTPS && hasPairFragment {
+            return .openInSystemBrowser(safe)
+        }
+        return .openInSafariViewController(safe)
+    }
+}
+
+/// Host routing decision for a validated outbound `http(s)://` URL.
+public enum ExternalURLDisposition: Equatable, Sendable {
+    /// Open in an in-app `SFSafariViewController`.
+    case openInSafariViewController(URL)
+    /// Hand a strict Cloud Mode B `https://<host>[<base_path>]/?pair=<token>` link to Zone A
+    /// for mandatory exact-origin confirmation without burning it in `SFSafariViewController`.
+    case routeToZoneAPairing(rawURI: String)
+    /// Open an HTTPS URL carrying a non-canonical `pair=` token (e.g. extra query params or
+    /// `#pair=`) in the user's default browser rather than an isolated `SFSafariViewController`.
+    case openInSystemBrowser(URL)
 }
 
 #if DEBUG

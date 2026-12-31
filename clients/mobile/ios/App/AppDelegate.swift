@@ -183,9 +183,11 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         let root = RootViewController(configuration: configuration)
         let window = UIWindow(windowScene: windowScene)
         window.backgroundColor = UIColor(named: "LaunchBackground") ?? .systemBackground
+        // Keep the window interface style unspecified so Zone B `system` theme always
+        // tracks the OS `prefers-color-scheme`; Zone A scopes its own preference internally.
+        window.overrideUserInterfaceStyle = .unspecified
         window.rootViewController = root
         window.makeKeyAndVisible()
-        window.overrideUserInterfaceStyle = root.overrideUserInterfaceStyle
         self.window = window
         self.rootViewController = root
 

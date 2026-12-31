@@ -561,8 +561,10 @@ for path, build_job, rel_job, touched in specs:
         assert "IMP_UI_BUNDLE_PUBLIC_KEY_HEX" in raw_text
         assert "IMP_REQUIRE_BUNDLE_SIGNATURE=1" in raw_text
         assert "verify-bundle" in raw_text
-        assert "demo.sqlite" in raw_text and "ui-bundle-manifest.json" in raw_text
-        # Single-build pipeline: build frontend/Zone A/ui-bundle/demo.sqlite ONCE
+        assert "ui-bundle-manifest.json" in raw_text
+        assert "IMP_SYNC_DEMO_STORE" not in raw_text
+        assert 'test ! -e "${APP_BUNDLE}/demo.sqlite"' in raw_text
+        # Single-build pipeline: build frontend/Zone A/ui-bundle ONCE
         # on Linux and never re-install Node/tsc or run --force-build on xcode-27.
         assert raw_text.count("sync_web_phase.sh --sync-only --force-build") == 1
         assert raw_text.count("actions/setup-node@") == 1

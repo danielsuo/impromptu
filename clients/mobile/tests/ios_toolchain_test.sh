@@ -179,9 +179,8 @@ if [[ "${1:-}" == "archive" ]]; then
     mkdir -p "${app_dir}/ui-bundle/ui/dist" "${app_dir}/www"
     printf '<!doctype html>' > "${app_dir}/ui-bundle/ui/index.html"
     printf '{}' > "${app_dir}/ui-bundle/ui/dist/asset_manifest.json"
-    printf '{}' > "${app_dir}/ui-bundle/ui-bundle-manifest.json"
-    if [[ "${STUB_OMIT_DEMO_SQLITE:-0}" != "1" ]]; then
-      printf 'SQLite format 3' > "${app_dir}/demo.sqlite"
+    if [[ "${STUB_OMIT_UI_BUNDLE_MANIFEST:-0}" != "1" ]]; then
+      printf '{}' > "${app_dir}/ui-bundle/ui-bundle-manifest.json"
     fi
     printf '<!doctype html>' > "${app_dir}/www/index.html"
     live_act_xml=""
@@ -500,15 +499,15 @@ for case_spec in "27.0:27A266a:27.0" "27.2:27B52:27.2" "28.0:28A100:28.0"; do
 done
 
 # 7b. Post-archive bundled asset + Info.plist gate and OTA release feed fail-closed validation.
-log="${WORK_DIR}/log_missing_sqlite"
+log="${WORK_DIR}/log_missing_manifest"
 : > "${log}"
 rc=0
 out="$(STUB_LOG="${log}" STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
-  STUB_OMIT_DEMO_SQLITE="1" \
-  run_archive "${STUB_PATH}" "${WORK_DIR}/out_missing_sqlite" --export-only)" || rc=$?
-assert_eq "archive rejects missing demo.sqlite before exportArchive" "1" "${rc}"
-assert_contains "archive missing sqlite diagnostic" "demo.sqlite" "${out}"
-assert_not_contains "archive missing sqlite never exports IPA" "xcodebuild -exportArchive" "$(cat "${log}")"
+  STUB_OMIT_UI_BUNDLE_MANIFEST="1" \
+  run_archive "${STUB_PATH}" "${WORK_DIR}/out_missing_manifest" --export-only)" || rc=$?
+assert_eq "archive rejects missing ui-bundle-manifest.json before exportArchive" "1" "${rc}"
+assert_contains "archive missing manifest diagnostic" "ui-bundle/ui-bundle-manifest.json" "${out}"
+assert_not_contains "archive missing manifest never exports IPA" "xcodebuild -exportArchive" "$(cat "${log}")"
 
 log="${WORK_DIR}/log_truncated_plist"
 : > "${log}"
@@ -583,7 +582,6 @@ assert_not_contains "archive without pre-staged bundle omits IMP_SKIP_BUNDLE_SYN
   "IMP_SKIP_BUNDLE_SYNC=1" "$(cat "${log}")"
 
 mkdir -p "${fake_repo}/clients/mobile/bundle/ui-bundle"
-printf 'sqlite-fixture\n' > "${fake_repo}/clients/mobile/bundle/demo.sqlite"
 printf '{"signature":"signed-fixture"}\n' > "${fake_repo}/clients/mobile/bundle/ui-bundle/ui-bundle-manifest.json"
 
 log="${WORK_DIR}/log_with_bundle"
@@ -976,7 +974,7 @@ exit 2
 EOF
 chmod 0755 "${fail_repo}/clients/mobile/scripts/sync_web.sh" "${fail_repo}/clients/mobile/scripts/sync_bundle.sh"
 rc=0
-out="$(IMP_SYNC_DEMO_STORE=1 bash "${SYNC_WEB_PHASE_SCRIPT}" --sync-only --root "${fail_repo}" 2>&1)" || rc=$?
+out="$(bash "${SYNC_WEB_PHASE_SCRIPT}" --sync-only --root "${fail_repo}" 2>&1)" || rc=$?
 assert_eq "sync_web_phase propagates sync_bundle.sh exit code 2" "2" "${rc}"
 assert_not_contains "sync_web_phase does not report Verified after sync_bundle failure" \
   "[ios-sync] Verified" "${out}"
@@ -1153,18 +1151,19 @@ for needle in (
 ):
     assert needle in inst_mgr, f"InstanceViewManager.swift missing {needle}"
 
-demo_srv = (root / "clients/mobile/ios/App/EmbeddedDemoServer.swift").read_text(encoding="utf-8")
+assert not (root / "clients/mobile/ios/App/EmbeddedDemoServer.swift").exists(), (
+    "EmbeddedDemoServer.swift must stay deleted (retired Try Demo surface)"
+)
 for needle in (
-    "case let .liveActivity(liveRequest):",
-    "startDemoSimulation(",
-    "liveActivityManager.handleDemoExit()",
+    "func openDebugLiveHost(",
+    "func closeDebugLiveHost()",
+    "await manager.handleDemoExit()",
     "isDemoContext: true",
-    "deliverDeepLink(",
 ):
-    assert needle in demo_srv, f"EmbeddedDemoServer.swift missing {needle}"
-assert demo_srv.index("let active = session\n        session = nil") < demo_srv.index(
-    "await liveActivityManager.handleDemoExit()"
-), "EmbeddedDemoServer.close() must tear down WebView and detach session before awaiting handleDemoExit()"
+    assert needle in inst_mgr, f"InstanceViewManager.swift missing debug live-host hook {needle}"
+assert inst_mgr.index("debugLiveSlot = nil\n        nativeIntakeController?.revokeSurface(.demo)\n        slot.teardown()") < inst_mgr.index(
+    "await manager.handleDemoExit()"
+), "InstanceViewManager.closeDebugLiveHost() must tear down WebView and detach slot before awaiting handleDemoExit()"
 
 app_del = (root / "clients/mobile/ios/App/AppDelegate.swift").read_text(encoding="utf-8")
 for needle in (
@@ -3515,32 +3514,61 @@ for swift_path in sorted(ios_app.glob("*.swift")):
     for forbidden in ("NavigationLink", "NavigationStack", "navigationDestination", "pushViewController(", "UITextField", "UITextView", "addTextField"):
         assert forbidden not in src, f"{swift_path.name} must not introduce separate native input/push view: {forbidden}"
 
-rvc = (ios_app / "RootViewController.swift").read_text(encoding="utf-8")
+import plistlib
+shell = (ios_app / "WebViewShell.swift").read_text(encoding="utf-8")
 for needle in (
     "UIScrollViewDelegate",
-    "wv.scrollView.delegate = self",
+    "wv.scrollView.delegate = scrollPinner",
+    "webView.scrollView.delegate = nil",
     "func scrollViewDidScroll(_ scrollView: UIScrollView)",
-    "isResettingZoneAScrollOffset",
+    "isResettingScrollOffset",
+    "SafeInsets.isOuterScrollUnzoomed(",
+    "SafeInsets.shouldPinOuterScrollOffset(",
+    "UIView.performWithoutAnimation",
+    "bounds.origin",
+    "allowsInlineMediaPlayback = true",
+    "WKDownloadDelegate",
+    "WebDownloadPolicy.sanitizeFilename(",
+    "WebDownloadPolicy.allowsExpectedContentLength(",
+    "willPerformHTTPRedirection",
+    "webView.endEditing(true)",
+):
+    assert needle in shell, f"WebViewShell.swift missing shared shell guard: {needle}"
+
+info_plist = plistlib.loads((root / "clients/mobile/ios/Info.plist").read_bytes())
+assert isinstance(info_plist.get("NSPhotoLibraryAddUsageDescription"), str) and info_plist["NSPhotoLibraryAddUsageDescription"].strip(), (
+    "Info.plist must declare NSPhotoLibraryAddUsageDescription for Share Sheet Save Image"
+)
+pbxproj = (root / "clients/mobile/ios/Impromptu.xcodeproj/project.pbxproj").read_text(encoding="utf-8")
+assert "WebViewShell.swift" in pbxproj and "EmbeddedDemoServer.swift" not in pbxproj
+
+rvc = (ios_app / "RootViewController.swift").read_text(encoding="utf-8")
+for needle in (
+    "WebViewShell.makeConfiguration(",
+    "WebViewShell.makeWebView(",
+    "zoneAScrollPinner",
+    "WebViewDownloadCoordinator",
+    "WebDownloadPolicy.allowsZoneADownload(",
+    "ImpHostScripts.zoneASafeAreaSyncScript",
+    "HostAppearancePolicy.windowThemeOverride",
+    "zoneAWebView?.overrideUserInterfaceStyle = theme.uiUserInterfaceStyle",
+    "ImpromptuURI.classifyExternalURL(",
+    "case let .openStore(route):",
+    "override func pressesBegan(",
     "SafeInsets.dockedKeyboardOverlap(",
     "SafeInsets.keyboardTransition(",
-    "SafeInsets.shouldPinOuterScrollOffset(",
     "UIResponder.keyboardWillShowNotification",
     "UIResponder.keyboardDidChangeFrameNotification",
     "UIResponder.keyboardDidShowNotification",
     "UIResponder.keyboardDidHideNotification",
     "handleKeyboardDidHide",
-    "UIView.performWithoutAnimation",
-    "bounds.origin",
     "windowScene?.screen",
     "zoneAWebView?.endEditing(true)",
     "zoneBContainer.endEditing(true)",
-    "data-imp-host-kb",
-    "data-imp-host-height",
-    "layoutShrink",
-    "effectiveKb",
 ):
-    assert needle in rvc, f"RootViewController.swift missing inline-keyboard guard: {needle}"
-assert "forceZoneAResync" not in rvc, "RootViewController must resync Zone A, Zone B, and Demo together (not Zone A only)"
+    assert needle in rvc, f"RootViewController.swift missing inline-keyboard/shell guard: {needle}"
+assert "forceZoneAResync" not in rvc, "RootViewController must resync Zone A and Zone B together (not Zone A only)"
+assert "data-imp-host" not in rvc and "--imp-inset-kb" not in rvc, "RootViewController must not inject host-layout CSS overrides"
 assert not re.search(r"if insets\.keyboard == 0\s*\{\s*zoneAWebView\.resetKeyboardScrollOffsetIfUnzoomed\(\)", rvc), (
     "RootViewController.updateZoneAInsets must pin unzoomed Zone A scrollView while keyboard is open too"
 )
@@ -3553,8 +3581,13 @@ bridge = (root / "clients/mobile/ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swi
 for needle in (
     "public static func dockedKeyboardOverlap(",
     "public static func keyboardTransition(",
+    "public static func isOuterScrollUnzoomed(",
     "public static func shouldPinOuterScrollOffset(",
     "public func toEventJSONValue(hostHeight:",
+    "public enum WebDownloadPolicy",
+    "public enum ExternalLinkActivationPolicy",
+    "public enum HostAppearancePolicy",
+    "public static let zoneASafeAreaSyncScript",
     "function computeEffectiveKb(rawKb)",
     "function makeEffectiveInsets(ins, effKb)",
     "function resetOuterScroll(",
@@ -3565,44 +3598,26 @@ for needle in (
     "addListener.call(window, 'resize'",
     "addListener.call(window, 'scroll'",
 ):
-    assert needle in bridge, f"BridgeEnvelope.swift missing keyboard-viewport guard: {needle}"
+    assert needle in bridge, f"BridgeEnvelope.swift missing keyboard-viewport/shell guard: {needle}"
+assert "setAttribute('data-imp-host'" not in bridge, "BridgeEnvelope must not stamp data-imp-host='ios'"
+assert "setProperty('--imp-inset-kb'" not in bridge, "BridgeEnvelope must not inject --imp-inset-kb"
+assert "share.out" not in bridge and "onIncoming" not in bridge, "BridgeEnvelope must drop dead share bridge ops"
 
 ivm = (ios_app / "InstanceViewManager.swift").read_text(encoding="utf-8")
 for needle in (
-    "UIScrollViewDelegate",
-    "wv.scrollView.delegate = self",
-    "wv.scrollView.delegate = nil",
-    "func scrollViewDidScroll(_ scrollView: UIScrollView)",
-    "isResettingScrollOffset",
+    "WebViewShell.makeConfiguration(",
+    "WebViewShell.makeWebView(",
+    "WebViewShell.teardown(",
+    "WebDownloadPolicy.allowsZoneBDownload(",
+    "ExternalLinkActivationPolicy.isAllowed(",
+    "override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent)",
     "toEventJSONValue(hostHeight:",
 ):
-    assert needle in ivm, f"InstanceViewManager.swift missing Zone B keyboard-viewport guard: {needle}"
+    assert needle in ivm, f"InstanceViewManager.swift missing Zone B shell guard: {needle}"
 assert not re.search(r"if insets\.keyboard == 0\s*\{\s*resetKeyboardScrollOffsetIfUnzoomed\(\)", ivm), (
     "InstanceViewManager.updateInsets must pin unzoomed Zone B scrollView while keyboard is open too"
 )
-
-demo = (ios_app / "EmbeddedDemoServer.swift").read_text(encoding="utf-8")
-for needle in (
-    "UIScrollViewDelegate",
-    "wv.scrollView.delegate = self",
-    "wv.scrollView.delegate = nil",
-    "func scrollViewDidScroll(_ scrollView: UIScrollView)",
-    "isResettingScrollOffset",
-    "toEventJSONValue(hostHeight:",
-    "data-imp-host-kb",
-    "data-imp-host-height",
-    "window.scrollTo(0, 0)",
-    "window.dispatchEvent(new Event('resize'))",
-    "layoutShrink",
-    "effectiveKb",
-):
-    assert needle in demo, f"EmbeddedDemoServer.swift missing Demo keyboard-viewport guard: {needle}"
-assert not re.search(r"if insets\.keyboard == 0\s*\{\s*resetKeyboardScrollOffsetIfUnzoomed\(\)", demo), (
-    "EmbeddedDemoServer.updateInsets must pin unzoomed Demo scrollView while keyboard is open too"
-)
-assert "guard insets != latestInsets else { return }" not in demo, (
-    "EmbeddedDemoServer.updateInsets must re-apply insets on keyboardDidShow/DidChangeFrame/DidHide resyncs"
-)
+assert not (ios_app / "EmbeddedDemoServer.swift").exists(), "EmbeddedDemoServer.swift must stay deleted"
 
 app_ts = (root / "clients/mobile/src/app.ts").read_text(encoding="utf-8")
 assert "scrollIntoView(" not in app_ts, "Zone A must scroll only .imp-za-scroll instead of calling scrollIntoView()"

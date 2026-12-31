@@ -75,12 +75,12 @@ const {
 } = await import('../src/registry.ts');
 const {
   ZONE_A_REGISTRY_STORAGE_KEY,
-  createFallbackZoneABridge,
   createWebKitZoneABridge,
   fetchPostWakeStoresAll,
   parseInstanceRoute,
   purgeScopedSpaceKeys,
 } = await import('../src/host_bridge.ts');
+const { createFakeZoneABridge } = await import('./fake_zone_a_bridge.ts');
 const { ZoneAController } = await import('../src/controller.ts');
 
 import type { DiscoveryHandshake } from '../src/discovery.ts';
@@ -174,7 +174,7 @@ describe('M6.1 (a) PrincipalHash parity & dual-account same-host pairing', () =>
 
     let revokedDeviceId: string | null = null;
     const hs = makeOidcHandshake();
-    const bridge = createFallbackZoneABridge({
+    const bridge = createFakeZoneABridge({
       storage,
       eventTarget: new EventTarget(),
       onProbe: async ({ baseUrl }) => ({ status: 'ok', baseUrl, handshake: hs }),
@@ -267,7 +267,7 @@ describe('M6.1 (a) PrincipalHash parity & dual-account same-host pairing', () =>
       queued_outbox_count: 4,
     };
     const reStorage = new MemoryStorage();
-    const reBridge = createFallbackZoneABridge({
+    const reBridge = createFakeZoneABridge({
       storage: reStorage,
       initialRegistry: upsertInstance(createEmptyRegistry(), bobWithState, { makeActive: true }),
       initialCredentialPairingIds: [PAIR_BOB],
@@ -390,7 +390,7 @@ describe('M6.1 (b) OIDC PKCE (/api/auth/oidc/{start,callback,exchange}) fail-clo
 
     // 3. Exchange call counter to verify client-side PKCE/state gates fail closed BEFORE network call.
     let exchangeCalls = 0;
-    const rejectedBridge = createFallbackZoneABridge({
+    const rejectedBridge = createFakeZoneABridge({
       storage: new MemoryStorage(),
       eventTarget: new EventTarget(),
       onProbe: async ({ baseUrl }) => ({ status: 'ok', baseUrl, handshake: hs }),
@@ -458,7 +458,7 @@ describe('M6.1 (b) OIDC PKCE (/api/auth/oidc/{start,callback,exchange}) fail-clo
     // 4. End-to-end happy path: Alice then Bob authenticate via OIDC PKCE against the SAME host.
     let nextOidcAccount = 'human:alice';
     const issuedTokens = new Map<string, string>();
-    const okBridge = createFallbackZoneABridge({
+    const okBridge = createFakeZoneABridge({
       storage,
       eventTarget: new EventTarget(),
       onProbe: async ({ baseUrl }) => ({ status: 'ok', baseUrl, handshake: hs }),
@@ -602,7 +602,7 @@ describe('M6.1 (c) & (d) HPKE route.store, zero-content wake envelopes & /?store
       principal: 'human:alice',
       principal_hash: computePrincipalHash('human:alice', true),
     };
-    const bridge = createFallbackZoneABridge({
+    const bridge = createFakeZoneABridge({
       storage: new MemoryStorage(),
       initialRegistry: upsertInstance(createEmptyRegistry(), aliceInst, { makeActive: true }),
       initialCredentialPairingIds: [PAIR_ALICE],
@@ -778,7 +778,7 @@ describe('M6.1 (e) Zone A <-> Zone B Linked Workbenches alignment & single-space
     initReg = upsertInstance(initReg, hubInst);
 
     const wipedCallbacks: string[] = [];
-    const bridge = createFallbackZoneABridge({
+    const bridge = createFakeZoneABridge({
       storage,
       initialRegistry: initReg,
       initialCredentialPairingIds: [PAIR_ALICE, PAIR_BOB, PAIR_HUB],

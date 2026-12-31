@@ -334,7 +334,7 @@ try:
         '  <meta name="imp-zone" content="a">\n'
         '  <meta name="mobile-web-app-capable" content="yes">\n'
         '  <meta name="apple-mobile-web-app-capable" content="yes">\n'
-        '  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">\n'
+        '  <meta name="apple-mobile-web-app-status-bar-style" content="default">\n'
         '  <meta name="apple-mobile-web-app-title" content="Impromptu">\n'
         '  <link rel="icon" type="image/svg+xml" href="./icon.svg">\n'
         "  <title>Impromptu</title>\n"

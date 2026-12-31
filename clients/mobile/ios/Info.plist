@@ -67,6 +67,8 @@
   <string>Impromptu connects to self-hosted Impromptu servers that you add on your local network.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>Impromptu uses the microphone only when you start an audio recording, voice input, or record a video attachment.</string>
+  <key>NSPhotoLibraryAddUsageDescription</key>
+  <string>Impromptu saves images to your photo library only when you choose Save Image from the share sheet after downloading a file.</string>
   <key>NSSupportsLiveActivities</key>
   <true/>
   <key>UIApplicationSceneManifest</key>

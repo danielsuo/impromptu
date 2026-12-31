@@ -1,6 +1,6 @@
 // Headless Zone A companion shell controller (specs/mobile-native.md).
 // Owns cold-boot routing, mandatory origin confirmation, spoofed-ID fail-closed guards,
-// single-attempt loop-free offline fallback, native Zone B Demo Mode launch, and UI bundle updates.
+// single-attempt loop-free offline fallback, and UI bundle updates.
 
 import {
   DEFAULT_PROBE_TIMEOUT_MS,
@@ -16,8 +16,6 @@ import {
   scrubPairingUrl,
 } from './discovery.js';
 import {
-  type DemoOpenResult,
-  type DemoStoreAction,
   type InstanceOpenResult,
   type InstanceRoute,
   type PostWakeItemSummary,
@@ -190,14 +188,6 @@ export interface OnboardingDraft {
   readonly busy: boolean;
 }
 
-/** Live state of the native embedded Real-UI + `demo.sqlite` session. */
-export interface DemoSessionState {
-  readonly active: boolean;
-  readonly busy: boolean;
-  readonly uiVersion: string | null;
-  readonly storeAction: DemoStoreAction | null;
-}
-
 export interface ZoneAState {
   readonly view: ZoneAView;
   readonly registry: InstanceRegistry;
@@ -211,11 +201,10 @@ export interface ZoneAState {
   readonly onboarding: OnboardingDraft;
   readonly pendingConfirmation: OriginConfirmation | null;
   readonly statusCard: StatusCardState | null;
-  readonly demoSession: DemoSessionState;
   readonly uiBundle: UiBundleStatus | null;
   readonly uiBundleBusy: boolean;
   readonly notice: ZoneANotice | null;
-  readonly bridgeKind: 'webkit' | 'fallback';
+  readonly bridgeKind: 'webkit' | 'unavailable';
 }
 
 export interface SpaceRevokedWipeArgs {
@@ -328,12 +317,6 @@ export class ZoneAController {
   #onboarding: OnboardingDraft = emptyOnboarding();
   #pendingConfirmation: OriginConfirmation | null = null;
   #statusCard: StatusCardState | null = null;
-  #demoSession: DemoSessionState = Object.freeze({
-    active: false,
-    busy: false,
-    uiVersion: null,
-    storeAction: null,
-  });
   #uiBundle: UiBundleStatus | null = null;
   #uiBundleBusy = false;
   #notice: ZoneANotice | null = null;
@@ -391,7 +374,6 @@ export class ZoneAController {
       onboarding: this.#onboarding,
       pendingConfirmation: this.#pendingConfirmation,
       statusCard: this.#statusCard,
-      demoSession: this.#demoSession,
       uiBundle: this.#uiBundle,
       uiBundleBusy: this.#uiBundleBusy,
       notice: this.#notice,
@@ -706,7 +688,19 @@ export class ZoneAController {
   }
 
   async unlockBiometric(reason = 'Unlock Impromptu servers'): Promise<boolean> {
-    const res = await this.#bridge.unlockBiometric(reason);
+    let res: { readonly unlocked: boolean };
+    try {
+      res = await this.#bridge.unlockBiometric(reason);
+    } catch (err) {
+      this.#biometricUnlocked = false;
+      this.#view = 'locked';
+      this.#notice = {
+        tone: 'warning',
+        message: err instanceof ZoneABridgeError ? err.message : 'Biometric unlock is unavailable.',
+      };
+      this.#emit();
+      return false;
+    }
     this.#biometricUnlocked = res.unlocked;
     if (!res.unlocked) {
       this.#view = 'locked';
@@ -1312,10 +1306,20 @@ export class ZoneAController {
         : null;
     let handshake = existingProbe;
     if (!handshake) {
-      const res = await this.#bridge.probeServer({
-        baseUrl: norm.value.baseUrl,
-        timeoutMs: this.#probeTimeoutMs,
-      });
+      let res;
+      try {
+        res = await this.#bridge.probeServer({
+          baseUrl: norm.value.baseUrl,
+          timeoutMs: this.#probeTimeoutMs,
+        });
+      } catch (err) {
+        this.#notice = {
+          tone: 'warning',
+          message: err instanceof ZoneABridgeError ? err.message : 'Unable to probe server before OIDC sign-in.',
+        };
+        this.#emit();
+        return null;
+      }
       if (res.status !== 'ok') {
         this.#notice = { tone: 'danger', message: 'Server is unreachable or requires proxy SSO before OIDC.' };
         this.#emit();
@@ -1474,16 +1478,27 @@ export class ZoneAController {
         ...(args.pairingId !== undefined ? { pairingId: args.pairingId } : {}),
       });
       if (!pkce) return false;
-      const res = await this.#bridge.openSso({
-        baseUrl: pkce.baseUrl,
-        ...(args.pairingId !== undefined ? { pairingId: args.pairingId } : {}),
-        oidc: true,
-        startUrl: pkce.startUrl,
-        redirectUri: pkce.redirectUri,
-        codeChallenge: pkce.codeChallenge,
-        codeChallengeMethod: pkce.codeChallengeMethod,
-        state: pkce.state,
-      });
+      let res;
+      try {
+        res = await this.#bridge.openSso({
+          baseUrl: pkce.baseUrl,
+          ...(args.pairingId !== undefined ? { pairingId: args.pairingId } : {}),
+          oidc: true,
+          startUrl: pkce.startUrl,
+          redirectUri: pkce.redirectUri,
+          codeChallenge: pkce.codeChallenge,
+          codeChallengeMethod: pkce.codeChallengeMethod,
+          state: pkce.state,
+        });
+      } catch (err) {
+        this.#pendingOidc = null;
+        this.#notice = {
+          tone: 'warning',
+          message: err instanceof ZoneABridgeError ? err.message : 'SSO sign-in is unavailable.',
+        };
+        this.#emit();
+        return false;
+      }
       if (!res.completed) {
         this.#pendingOidc = null;
         this.#notice = { tone: 'info', message: 'SSO sign-in was cancelled.' };
@@ -1503,7 +1518,17 @@ export class ZoneAController {
       return true;
     }
 
-    const res = await this.#bridge.openSso(args);
+    let res;
+    try {
+      res = await this.#bridge.openSso(args);
+    } catch (err) {
+      this.#notice = {
+        tone: 'warning',
+        message: err instanceof ZoneABridgeError ? err.message : 'SSO sign-in is unavailable.',
+      };
+      this.#emit();
+      return false;
+    }
     if (!res.completed) {
       this.#notice = { tone: 'info', message: 'SSO sign-in was cancelled.' };
       this.#emit();
@@ -2017,11 +2042,21 @@ export class ZoneAController {
     if (normalizeShortCode(this.#onboarding.codeInput) !== null) {
       secrets.push(this.#onboarding.codeInput);
     }
-    const res = await this.#bridge.reportIssue({
-      ...(args.pairingId !== undefined ? { pairingId: args.pairingId } : {}),
-      ...(args.baseUrl !== undefined ? { baseUrl: scrubPairingUrl(args.baseUrl) } : {}),
-      summary: scrubPairingSecrets(clean, secrets),
-    });
+    let res: { readonly submitted: boolean };
+    try {
+      res = await this.#bridge.reportIssue({
+        ...(args.pairingId !== undefined ? { pairingId: args.pairingId } : {}),
+        ...(args.baseUrl !== undefined ? { baseUrl: scrubPairingUrl(args.baseUrl) } : {}),
+        summary: scrubPairingSecrets(clean, secrets),
+      });
+    } catch (err) {
+      this.#notice = {
+        tone: 'warning',
+        message: err instanceof ZoneABridgeError ? err.message : 'Report could not be submitted right now.',
+      };
+      this.#emit();
+      return false;
+    }
     this.#notice = res.submitted
       ? { tone: 'success', message: 'Report submitted.' }
       : { tone: 'warning', message: 'Report could not be submitted right now.' };
@@ -2030,8 +2065,17 @@ export class ZoneAController {
   }
 
   async updatePrefs(patch: Partial<RegistryPrefs>): Promise<void> {
+    const prev = this.#registry;
     const next = updatePrefs(this.#registry, patch);
-    await this.#persistRegistry(next);
+    try {
+      await this.#persistRegistry(next);
+    } catch (err) {
+      this.#registry = prev;
+      this.#notice = {
+        tone: 'warning',
+        message: err instanceof ZoneABridgeError ? err.message : 'Could not save preferences.',
+      };
+    }
     this.#emit();
   }
 
@@ -2143,16 +2187,6 @@ export class ZoneAController {
         }
         return;
       }
-      case 'demo_exited': {
-        this.#demoSession = Object.freeze({
-          active: false,
-          busy: false,
-          uiVersion: this.#demoSession.uiVersion,
-          storeAction: this.#demoSession.storeAction,
-        });
-        this.#emit();
-        return;
-      }
       case 'ui_bundle_updated': {
         this.#uiBundle = event.status;
         this.#emit();
@@ -2162,101 +2196,6 @@ export class ZoneAController {
         // Applied to :root and @imp/core/prefetch by attachZoneAHostConstraints.
         return;
       }
-    }
-  }
-
-  // ── Native Zone B Demo Mode (real Impromptu Web UI + embedded SQLite Store) ──
-
-  async enterDemo(): Promise<DemoOpenResult | null> {
-    if (this.#disposed || this.#demoSession.busy) return null;
-    this.#demoSession = Object.freeze({ ...this.#demoSession, busy: true });
-    this.#notice = null;
-    this.#emit();
-    try {
-      const res = await this.#bridge.openDemo();
-      if (this.#disposed) return res;
-      if (res.state === 'opened') {
-        this.#discardHeldPairing();
-        this.#pendingConfirmation = null;
-        this.#demoSession = Object.freeze({
-          active: true,
-          busy: false,
-          uiVersion: res.uiVersion ?? null,
-          storeAction: res.storeAction ?? null,
-        });
-      } else {
-        this.#demoSession = Object.freeze({ ...this.#demoSession, active: false, busy: false });
-        this.#notice = {
-          tone: 'danger',
-          message: res.reason ?? 'Demo workspace could not be opened on this device.',
-        };
-      }
-      this.#emit();
-      return res;
-    } catch (err) {
-      if (this.#disposed) return null;
-      this.#demoSession = Object.freeze({ ...this.#demoSession, active: false, busy: false });
-      this.#notice = {
-        tone: 'danger',
-        message: err instanceof ZoneABridgeError ? err.message : 'Unable to start the demo workspace.',
-      };
-      this.#emit();
-      return null;
-    }
-  }
-
-  async resetDemo(): Promise<DemoOpenResult | null> {
-    if (this.#disposed || this.#demoSession.busy) return null;
-    this.#demoSession = Object.freeze({ ...this.#demoSession, busy: true });
-    this.#notice = null;
-    this.#emit();
-    try {
-      const res = await this.#bridge.resetDemo();
-      if (this.#disposed) return res;
-      if (res.state === 'opened') {
-        this.#demoSession = Object.freeze({
-          active: true,
-          busy: false,
-          uiVersion: res.uiVersion ?? null,
-          storeAction: res.storeAction ?? 'reset_from_bundle',
-        });
-        this.#notice = {
-          tone: 'info',
-          message: 'Demo Store reset from the bundled sample database.',
-        };
-      } else {
-        this.#demoSession = Object.freeze({ ...this.#demoSession, active: false, busy: false });
-        this.#notice = {
-          tone: 'danger',
-          message: res.reason ?? 'Unable to reset the demo Store.',
-        };
-      }
-      this.#emit();
-      return res;
-    } catch (err) {
-      if (this.#disposed) return null;
-      this.#demoSession = Object.freeze({ ...this.#demoSession, busy: false });
-      this.#notice = {
-        tone: 'danger',
-        message: err instanceof ZoneABridgeError ? err.message : 'Unable to reset the demo Store.',
-      };
-      this.#emit();
-      return null;
-    }
-  }
-
-  async exitDemo(): Promise<void> {
-    if (this.#disposed) return;
-    try {
-      await this.#bridge.exitDemo();
-    } finally {
-      this.#demoSession = Object.freeze({
-        active: false,
-        busy: false,
-        uiVersion: this.#demoSession.uiVersion,
-        storeAction: this.#demoSession.storeAction,
-      });
-      this.showSwitcher();
     }
   }
 

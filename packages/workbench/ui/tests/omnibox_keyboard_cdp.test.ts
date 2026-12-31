@@ -1661,14 +1661,19 @@ new PerformanceObserver((l) => {
               await raf2();
               const partial = await snapIos();
               assert.equal(partial.header.y, 0, `resizes-content c${cycle} partial header y=0`);
-              assert.equal(partial.rootKb, '100px', `resizes-content c${cycle} partial rootKb=100px`);
-              assert.equal(Math.round(partial.bottombar.bottom), 508, `resizes-content c${cycle} partial bottombar flush at 508`);
+              assert.equal(partial.rootKb, '', `resizes-content c${cycle} partial: :root --imp-inset-kb stays unset`);
+              assert.equal(
+                await evalJs<number>(c, `window.ImpHost.insets.get().keyboard`),
+                100,
+                `resizes-content c${cycle} partial: ImpHost.insets reports effective 100`,
+              );
+              assert.equal(Math.round(partial.bottombar.bottom), 608, `resizes-content c${cycle} partial bottombar tracks 100dvh (608)`);
               await setVp(390, 508, true);
             }
             await raf2();
             const open = await snapIos();
             assert.equal(open.header.y, 0, `resizes-content c${cycle}: header stays at y=0`);
-            assert.equal(open.rootKb, '0px', `resizes-content c${cycle}: zero double-shrink on :root --imp-inset-kb`);
+            assert.equal(open.rootKb, '', `resizes-content c${cycle}: :root --imp-inset-kb stays unset`);
             assert.equal(open.shellKb, '0px', `resizes-content c${cycle}: zero double-shrink on shell --imp-inset-kb`);
             assert.equal(open.bodyH, 508, `resizes-content c${cycle}: body height matches 100dvh (508)`);
             assert.equal(Math.round(open.bottombar.bottom), 508, `resizes-content c${cycle}: bottombar flush above keyboard`);
@@ -1676,11 +1681,15 @@ new PerformanceObserver((l) => {
             assert.equal(open.kbOpen, true, `resizes-content c${cycle}: data-kb-open active`);
             assert.equal(open.bbPadBottom, '0px', `resizes-content c${cycle}: 0px bottom chin while keyboard open`);
 
-            // Emoji keyboard resize (336 -> 380) while layout stays 508 -> 44px remaining inset.
+            // Emoji keyboard resize (336 -> 380): ImpHost reports effective 44 before resize,
+            // then resizes-content shrinks layout viewport to 464 with bottombar flush at 464.
             await emitIos(380, 844);
+            assert.equal(await evalJs<number>(c, `window.ImpHost.insets.get().keyboard`), 44);
+            await setVp(390, 464, true);
             await raf2();
             const emoji = await snapIos();
             assert.equal(emoji.header.y, 0, `resizes-content c${cycle} emoji: header y=0`);
+            assert.equal(emoji.rootKb, '', `resizes-content c${cycle} emoji: :root --imp-inset-kb stays unset`);
             assert.equal(Math.round(emoji.bottombar.bottom), 464, `resizes-content c${cycle} emoji: bottombar at 464`);
 
             // Dismiss: blur + keyboardWillChangeFrame(0) before viewport restores, then restore + keyboardDidHide(0).

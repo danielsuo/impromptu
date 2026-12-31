@@ -2,7 +2,7 @@
 // (specs/mobile-native.md).
 
 /** Canonical native shell version stamped by `clients/mobile/scripts/release_meta.py`. */
-export const APP_VERSION = '0.0.2671';
+export const APP_VERSION = '0.0.2672';
 export const APP_MIN_PROTO = 1;
 export const APP_MAX_PROTO = 2;
 export const IMP_HOST_VERSION = 1;
@@ -147,8 +147,9 @@ function parseIpv4(host: string): readonly [number, number, number, number] | nu
 const URL_USERINFO_RE = /\b((?:https?|impromptu):\/\/)[^\s/?#"'<>]*@/gi;
 const ANY_SCHEME_USERINFO_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^\s/?#]*@/;
 const PAIR_URL_TAIL_RE = /\b((?:https?:\/\/[^\s?#"'<>]+\/pair\/*|impromptu:\/\/pair\/*))[?#][^\s"'<>]*/gi;
-const FRAGMENT_CODE_RE = /#code=[^\s&#"'<>]*/gi;
+const FRAGMENT_CODE_RE = /#(?:code|pair)=[^\s&#"'<>]*/gi;
 const QUERY_CODE_RE = /([?&])code=[^\s&#"'<>]*/gi;
+const QUERY_PAIR_RE = /([?&])pair=[^\s&#"'<>]*/gi;
 const HEXTET_RE = /^[0-9a-f]{1,4}$/;
 const PRINTABLE_ASCII_NO_PCT_RE = /^[\u0021-\u0024\u0026-\u007e]+$/;
 const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -173,7 +174,8 @@ export function scrubPairingSecrets(text: string, extraSecrets: readonly string[
     .replace(URL_USERINFO_RE, '$1')
     .replace(PAIR_URL_TAIL_RE, '$1')
     .replace(FRAGMENT_CODE_RE, '#[redacted]')
-    .replace(QUERY_CODE_RE, '$1code=[redacted]');
+    .replace(QUERY_CODE_RE, '$1code=[redacted]')
+    .replace(QUERY_PAIR_RE, '$1pair=[redacted]');
   for (const secret of extraSecrets) {
     if (secret) {
       out = out.split(secret).join('[redacted]');

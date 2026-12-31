@@ -1192,7 +1192,7 @@ category = "mobile_native"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["clients/mobile/rust", "clients/mobile/ios/App/EmbeddedDemoServer.swift"]
+paths = ["clients/mobile/rust"]
 owner_ref = "mobile"
 [feature.test_layers]
 l1_unit = ["clients/mobile/rust/tests/mobile_demo_test.rs", "clients/mobile/rust/tests/mobile_fallback_test.rs"]

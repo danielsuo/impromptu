@@ -375,11 +375,11 @@ fi
 bash "${SCRIPT_DIR}/select_xcode.sh" --check-only
 
 if [[ "${SKIP_WEB_SYNC}" != "1" ]]; then
-  IMP_SYNC_DEMO_STORE=1 bash "${SCRIPT_DIR}/sync_web_phase.sh" --sync-only
+  bash "${SCRIPT_DIR}/sync_web_phase.sh" --sync-only
 fi
 
 REPO_ROOT="$(cd "${IOS_DIR}/../../.." && pwd)"
-if [[ -s "${REPO_ROOT}/clients/mobile/bundle/demo.sqlite" && -s "${REPO_ROOT}/clients/mobile/bundle/ui-bundle/ui-bundle-manifest.json" ]]; then
+if [[ -s "${REPO_ROOT}/clients/mobile/bundle/ui-bundle/ui-bundle-manifest.json" ]]; then
   export IMP_SKIP_BUNDLE_SYNC=1
   # Pass as a build setting too: Xcode's build service does not forward
   # arbitrary caller env vars into PhaseScriptExecution run scripts.
@@ -1366,7 +1366,6 @@ for required_rel in \
   "www/index.html" \
   "ui-bundle/ui-bundle-manifest.json" \
   "ui-bundle/ui/dist/asset_manifest.json" \
-  "demo.sqlite" \
   "PlugIns/ImpromptuLiveActivityExtension.appex/Info.plist" \
   "PlugIns/ImpromptuLiveActivityExtension.appex/PrivacyInfo.xcprivacy" \
   "PlugIns/ImpromptuNotificationService.appex/Info.plist" \

@@ -23,7 +23,7 @@
     A10000000000000000000014 /* QRScannerViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000014 /* QRScannerViewController.swift */; };
     A10000000000000000000015 /* SSOAuthController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000015 /* SSOAuthController.swift */; };
     A10000000000000000000016 /* RootViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000016 /* RootViewController.swift */; };
-    A10000000000000000000017 /* EmbeddedDemoServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000017 /* EmbeddedDemoServer.swift */; };
+    A10000000000000000000017 /* WebViewShell.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000017 /* WebViewShell.swift */; };
     A10000000000000000000018 /* LiveActivityModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000018 /* LiveActivityModels.swift */; };
     A10000000000000000000019 /* LiveActivityBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000019 /* LiveActivityBridge.swift */; };
     A10000000000000000000027 /* StoreHttpClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000027 /* StoreHttpClient.swift */; };
@@ -142,7 +142,7 @@
     B10000000000000000000014 /* QRScannerViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRScannerViewController.swift; sourceTree = "<group>"; };
     B10000000000000000000015 /* SSOAuthController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SSOAuthController.swift; sourceTree = "<group>"; };
     B10000000000000000000016 /* RootViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootViewController.swift; sourceTree = "<group>"; };
-    B10000000000000000000017 /* EmbeddedDemoServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddedDemoServer.swift; sourceTree = "<group>"; };
+    B10000000000000000000017 /* WebViewShell.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebViewShell.swift; sourceTree = "<group>"; };
     B10000000000000000000018 /* LiveActivityModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityModels.swift; sourceTree = "<group>"; };
     B10000000000000000000019 /* LiveActivityBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityBridge.swift; sourceTree = "<group>"; };
     B10000000000000000000027 /* StoreHttpClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StoreHttpClient.swift; sourceTree = "<group>"; };
@@ -250,7 +250,7 @@
         B10000000000000000000014 /* QRScannerViewController.swift */,
         B10000000000000000000015 /* SSOAuthController.swift */,
         B10000000000000000000016 /* RootViewController.swift */,
-        B10000000000000000000017 /* EmbeddedDemoServer.swift */,
+        B10000000000000000000017 /* WebViewShell.swift */,
         B10000000000000000000020 /* LiveActivityManager.swift */,
         B10000000000000000000030 /* DirectStoreAppCoordinator.swift */,
         B10000000000000000000038 /* BackgroundEngineController.swift */,
@@ -606,7 +606,7 @@
         A10000000000000000000014 /* QRScannerViewController.swift */,
         A10000000000000000000015 /* SSOAuthController.swift in Sources */,
         A10000000000000000000016 /* RootViewController.swift in Sources */,
-        A10000000000000000000017 /* EmbeddedDemoServer.swift in Sources */,
+        A10000000000000000000017 /* WebViewShell.swift in Sources */,
         A10000000000000000000020 /* LiveActivityManager.swift in Sources */,
         A10000000000000000000030 /* DirectStoreAppCoordinator.swift in Sources */,
         A10000000000000000000038 /* BackgroundEngineController.swift in Sources */,

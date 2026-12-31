@@ -155,7 +155,6 @@ DERIVED_DATA="${DERIVED_DATA_OVERRIDE:-${IMP_IOS_DERIVED_DATA:-${IOS_DIR}/Derive
 CARGO_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/clients/mobile/rust/target}"
 WWW_INDEX="${REPO_ROOT}/clients/mobile/www/index.html"
 BUNDLE_DIR="${REPO_ROOT}/clients/mobile/bundle"
-BUNDLE_DB="${BUNDLE_DIR}/demo.sqlite"
 BUNDLE_MANIFEST="${BUNDLE_DIR}/ui-bundle/ui-bundle-manifest.json"
 
 SELECT_XCODE="${IOS_DIR}/scripts/select_xcode.sh"
@@ -668,12 +667,7 @@ if [[ "${SKIP_WEB}" == "1" ]]; then
   fi
   echo "[dev-run] Skipping web sync (--skip-web); reusing ${REPO_ROOT}/clients/mobile/www"
 else
-  SYNC_CMD=(bash "${SYNC_WEB_PHASE}" --sync-only --root "${REPO_ROOT}")
-  if [[ ! -s "${BUNDLE_DB}" ]]; then
-    SYNC_CMD=(env "CARGO_TARGET_DIR=${CARGO_DIR}" IMP_SYNC_DEMO_STORE=1 "${SYNC_CMD[@]}")
-  else
-    SYNC_CMD=(env "CARGO_TARGET_DIR=${CARGO_DIR}" "${SYNC_CMD[@]}")
-  fi
+  SYNC_CMD=(env "CARGO_TARGET_DIR=${CARGO_DIR}" bash "${SYNC_WEB_PHASE}" --sync-only --root "${REPO_ROOT}")
   if [[ "${DRY_RUN}" == "1" ]]; then
     print_cmd "[dev-run] [dry-run]" "${SYNC_CMD[@]}"
   else
@@ -710,7 +704,7 @@ if [[ "${SKIP_RUST}" == "1" ]]; then
   BUILD_SETTINGS+=("IMP_SKIP_RUST_BUILD=1")
 fi
 
-if [[ -s "${BUNDLE_DB}" && -s "${BUNDLE_MANIFEST}" ]]; then
+if [[ -s "${BUNDLE_MANIFEST}" ]]; then
   export IMP_SKIP_BUNDLE_SYNC=1
   BUILD_SETTINGS+=("IMP_SKIP_BUNDLE_SYNC=1")
 fi

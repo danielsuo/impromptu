@@ -349,10 +349,10 @@ assert_not_contains "--dry-run does not install" "device install app" "${LAST_LO
 assert_not_contains "--dry-run does not launch" "device process launch" "${LAST_LOG}"
 
 # Full physical device deploy: auto-selects wired iPhone over watchOS/iPad/wireless/offline,
-# syncs web + demo.sqlite once, passes warm DerivedData + CARGO_TARGET_DIR, installs & launches.
+# syncs web + ui-bundle (without retired demo.sqlite), passes warm DerivedData + CARGO_TARGET_DIR, installs & launches.
 run_case "${STUB_PATH}" env DEVELOPMENT_TEAM=ABCDE12345 bash "${DEV_RUN}" --root "${R1}"
 assert_eq "full device deploy exits 0" "0" "${LAST_RC}"
-assert_contains "first sync requests demo.sqlite" "sync_web_phase [env:DEMO=1 CARGO=${R1}/clients/mobile/rust/target]" "${LAST_LOG}"
+assert_contains "first sync skips retired demo.sqlite" "sync_web_phase [env:DEMO=0 CARGO=${R1}/clients/mobile/rust/target]" "${LAST_LOG}"
 assert_contains "xcodebuild uses hardware UDID" "-destination platform=iOS,id=00008140-USB" "${LAST_LOG}"
 assert_contains "xcodebuild uses warm DerivedData" "-derivedDataPath ${R1}/clients/mobile/ios/DerivedData" "${LAST_LOG}"
 assert_contains "xcodebuild receives CARGO_TARGET_DIR setting" "CARGO_TARGET_DIR=${R1}/clients/mobile/rust/target" "${LAST_LOG}"

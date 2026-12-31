@@ -100,7 +100,7 @@ const {
   ZONE_A_REGISTRY_STORAGE_KEY,
   ZoneABridgeError,
   computeEffectiveKeyboardInset,
-  createFallbackZoneABridge,
+  createUnavailableZoneABridge,
   createWebKitZoneABridge,
   createZoneAHostBridge,
   createZoneAKeyboardInsetTracker,
@@ -108,6 +108,7 @@ const {
   validateBridgeJson,
 } = await import('../src/host_bridge.ts');
 
+const { createFakeZoneABridge } = await import('./fake_zone_a_bridge.ts');
 const { ZoneAController } = await import('../src/controller.ts');
 const {
   UI_BUNDLE_AUTO_CHECK_MIN_INTERVAL_MS,
@@ -1033,7 +1034,7 @@ describe('QR URI, Crockford Base32 code & mandatory origin confirmation', () => 
   it('gates pair.exchange behind explicit exact-origin confirmation and never stores raw tokens', async () => {
     const storage = new MemoryStorage();
     let exchanges = 0;
-    const bridge = createFallbackZoneABridge({
+    const bridge = createFakeZoneABridge({
       storage,
       eventTarget: new EventTarget(),
       onProbe: async ({ baseUrl }) => ({
@@ -1094,7 +1095,7 @@ describe('QR URI, Crockford Base32 code & mandatory origin confirmation', () => 
 
   it('surfaces typed code_expired, code_burned, and rate_limited errors from pair.exchange', async () => {
     for (const code of ['code_expired', 'code_burned', 'rate_limited'] as const) {
-      const bridge = createFallbackZoneABridge({
+      const bridge = createFakeZoneABridge({
         storage: new MemoryStorage(),
         eventTarget: new EventTarget(),
         onProbe: async ({ baseUrl }) => ({ status: 'ok', baseUrl, handshake: makeHandshake() }),
@@ -1117,7 +1118,7 @@ describe('QR URI, Crockford Base32 code & mandatory origin confirmation', () => 
 
   it('blocks pairing confirmation when auth_modes omits device_pair and keeps pairing hints accurate', async () => {
     let exchangeCalls = 0;
-    const bridge = createFallbackZoneABridge({
+    const bridge = createFakeZoneABridge({
       storage: new MemoryStorage(),
       eventTarget: new EventTarget(),
       onProbe: async ({ baseUrl }) => ({
@@ -1169,7 +1170,7 @@ describe('QR URI, Crockford Base32 code & mandatory origin confirmation', () => 
     let scanCalls = 0;
     let exchangeCalls = 0;
     let reported: { baseUrl?: string; summary: string } | null = null;
-    const bridge = createFallbackZoneABridge({
+    const bridge = createFakeZoneABridge({
       storage,
       eventTarget: target,
       onScanQr: async () => {
@@ -1273,7 +1274,7 @@ describe('QR URI, Crockford Base32 code & mandatory origin confirmation', () => 
     let exchangeCalls = 0;
     let exchangedCode = '';
     const fetchUrls: string[] = [];
-    const bridge = createFallbackZoneABridge({
+    const bridge = createFakeZoneABridge({
       storage,
       eventTarget: new EventTarget(),
       fetch: (async (url: string, init?: RequestInit) => {
@@ -1357,7 +1358,7 @@ describe('QR URI, Crockford Base32 code & mandatory origin confirmation', () => 
     let probeCalls = 0;
     let exchangeCalls = 0;
     const storage = new MemoryStorage();
-    const bridge = createFallbackZoneABridge({
+    const bridge = createFakeZoneABridge({
       storage,
       eventTarget: new EventTarget(),
       onProbe: async ({ baseUrl }) => {
@@ -1586,7 +1587,7 @@ describe('impZoneA JSON bridge contract', () => {
       parseZoneANativeEvent({ type: 'deep_link', instanceId: INST_A, route: { view: 'chat', channel: 'main' } })?.type,
       'deep_link',
     );
-    assert.equal(createZoneAHostBridge({ handler: null, fallback: { storage: null } }).kind, 'fallback');
+    assert.equal(createZoneAHostBridge({ handler: null }).kind, 'unavailable');
   });
 });
 
@@ -1626,7 +1627,7 @@ describe('InstanceRegistry v1, missing-Tier-1 restore & spoofed instance_id', ()
     const storage = new MemoryStorage();
     storage.setItem(ZONE_A_REGISTRY_STORAGE_KEY, JSON.stringify(reg));
     let openCalls = 0;
-    const bridge = createFallbackZoneABridge({
+    const bridge = createFakeZoneABridge({
       storage,
       initialCredentialPairingIds: [PAIR_B],
       eventTarget: new EventTarget(),
@@ -1657,7 +1658,7 @@ describe('InstanceRegistry v1, missing-Tier-1 restore & spoofed instance_id', ()
     let serverAInstanceId = INST_A;
     let serverAOffline = false;
     const openCalls: string[] = [];
-    const bridge = createFallbackZoneABridge({
+    const bridge = createFakeZoneABridge({
       storage: new MemoryStorage(),
       initialRegistry: makeRegistry([instA], PAIR_A),
       initialCredentialPairingIds: [PAIR_A],
@@ -1746,7 +1747,7 @@ describe('Protocol-skew matrix ([1, 2]) & loop-free offline fallback', () => {
       [1, 2],
     ] as const) {
       let openCalls = 0;
-      const bridge = createFallbackZoneABridge({
+      const bridge = createFakeZoneABridge({
         storage: new MemoryStorage(),
         initialRegistry: makeRegistry([makeSavedInstance()], PAIR_A),
         initialCredentialPairingIds: [PAIR_A],
@@ -1779,7 +1780,7 @@ describe('Protocol-skew matrix ([1, 2]) & loop-free offline fallback', () => {
       [makeSavedInstance({ offline_shell: makeOfflineShell(), queued_outbox_count: 4, unread_count: 7 })],
       PAIR_A,
     );
-    const bridge = createFallbackZoneABridge({
+    const bridge = createFakeZoneABridge({
       storage: new MemoryStorage(),
       initialRegistry: initial,
       initialCredentialPairingIds: [PAIR_A],
@@ -1856,7 +1857,7 @@ describe('Protocol-skew matrix ([1, 2]) & loop-free offline fallback', () => {
       ],
       PAIR_A,
     );
-    const bridge = createFallbackZoneABridge({
+    const bridge = createFakeZoneABridge({
       storage: new MemoryStorage(),
       initialRegistry: initial,
       initialCredentialPairingIds: [PAIR_A],
@@ -1988,7 +1989,7 @@ describe('Atomic offline-safe Disconnect & Revoke and ephemeral Try Demo', () =>
     storage.setItem(`imp:theme:${INST_A}`, 'dark');
     storage.setItem(`imp.wb.v2:${INST_B}:session`, '{"u":"b"}');
     const wiped: string[] = [];
-    const bridge = createFallbackZoneABridge({
+    const bridge = createFakeZoneABridge({
       storage,
       initialRegistry: makeRegistry(
         [
@@ -2022,69 +2023,130 @@ describe('Atomic offline-safe Disconnect & Revoke and ephemeral Try Demo', () =>
     ctrl.dispose();
   });
 
-  it('hands Try Demo off to native embedded Impromptu UI + demo.sqlite with zero Tier 1/2/3 mutations and zero bespoke demo.ts', async () => {
+  it('retires Try Demo ops/events and fails closed on createUnavailableZoneABridge with zero fake success', async () => {
     assert.equal(existsSync(resolve(MOBILE_DIR, 'src/demo.ts')), false, 'legacy bespoke demo.ts must stay deleted');
-    const storage = new MemoryStorage();
-    const seenOps: string[] = [];
-    const target = new EventTarget();
-    const bridge = createWebKitZoneABridge(
-      {
-        postMessage(msg) {
-          const env = msg as ZoneARequestEnvelope;
-          seenOps.push(env.op);
-          if (env.op === 'registry.load') {
-            return Promise.resolve({ registry: createEmptyRegistry(), credentialPairingIds: [] });
-          }
-          if (env.op === 'demo.open') {
-            return Promise.resolve({
-              state: 'opened',
-              uiVersion: '10e7f7bc8a09d4db',
-              storeAction: 'copied_initial',
-            });
-          }
-          if (env.op === 'demo.reset') {
-            return Promise.resolve({
-              state: 'opened',
-              uiVersion: '10e7f7bc8a09d4db',
-              storeAction: 'reset_from_bundle',
-            });
-          }
-          if (env.op === 'demo.exit') {
-            return Promise.resolve({ ok: true });
-          }
-          throw new Error(`Unexpected bridge call during demo: ${env.op}`);
-        },
-      },
-      { eventTarget: target },
+    assert.equal(
+      existsSync(resolve(MOBILE_DIR, 'ios/App/EmbeddedDemoServer.swift')),
+      false,
+      'retired EmbeddedDemoServer.swift must stay deleted',
     );
-    const ctrl = new ZoneAController({ bridge, now: () => NOW });
+    assert.equal(parseZoneANativeEvent({ type: 'demo_exited' }), null);
+    const hbMod = await import('../src/host_bridge.ts');
+    assert.equal('createFallbackZoneABridge' in hbMod, false, 'production host_bridge must not export fake fallback');
+
+    const unavailable = createUnavailableZoneABridge({ eventTarget: new EventTarget() });
+    assert.equal(Object.isFrozen(unavailable), true);
+    assert.equal(unavailable.kind, 'unavailable');
+    assert.deepEqual(await unavailable.loadRegistry(), {
+      registry: createEmptyRegistry(),
+      credentialPairingIds: [],
+    });
+    assert.deepEqual(await unavailable.getUiBundleStatus(), {
+      activeSource: 'bundled',
+      activeVersion: 'bundled',
+      bundledVersion: 'bundled',
+      pinnedToBundled: true,
+    });
+
+    const expectUnavailable = async (fn: () => Promise<unknown>, label: string): Promise<void> => {
+      await assert.rejects(
+        fn,
+        (err: unknown) => err instanceof ZoneABridgeError && err.code === 'host_unavailable',
+        `${label} must reject with host_unavailable`,
+      );
+    };
+    await expectUnavailable(() => unavailable.saveRegistry(createEmptyRegistry()), 'registry.save');
+    await expectUnavailable(() => unavailable.probeServer({ baseUrl: 'https://imp.example.ts.net' }), 'server.probe');
+    await expectUnavailable(() => unavailable.scanQr(), 'pair.scanQr');
+    await expectUnavailable(
+      () => unavailable.exchangePair({
+        pairingId: PAIR_A,
+        baseUrl: 'https://imp.example.ts.net',
+        expectedInstanceId: INST_A,
+        code: 'K7M4-P9Q2',
+        deviceLabel: 'Phone',
+      }),
+      'pair.exchange',
+    );
+    await expectUnavailable(() => unavailable.openInstance({ pairingId: PAIR_A, mode: 'auto' }), 'instance.open');
+    await expectUnavailable(() => unavailable.disconnectInstance(PAIR_A), 'instance.disconnect');
+    await expectUnavailable(() => unavailable.setInstancePushMode(PAIR_A, 'e2ee'), 'instance.setPushMode');
+    await expectUnavailable(() => unavailable.wipeInstanceSpace(PAIR_A, 'team-core'), 'instance.wipeSpacePartition');
+    await expectUnavailable(() => unavailable.openSso({ baseUrl: 'https://imp.example.ts.net' }), 'auth.openSso');
+    await expectUnavailable(() => unavailable.openExternal('https://example.com'), 'system.openExternal');
+    await expectUnavailable(() => unavailable.reportIssue({ summary: 'bug' }), 'system.reportIssue');
+    await expectUnavailable(() => unavailable.unlockBiometric('Unlock'), 'biometric.unlock');
+    await expectUnavailable(() => unavailable.checkUiBundle(), 'uiBundle.check');
+    await expectUnavailable(() => unavailable.applyUiBundle(), 'uiBundle.apply');
+    await expectUnavailable(() => unavailable.setUiBundlePinned(false), 'uiBundle.setPinned');
+    await expectUnavailable(() => unavailable.resetUiBundle(), 'uiBundle.reset');
+
+    const rawCall = unavailable.call as (op: string, args: Record<string, unknown>) => Promise<unknown>;
+    for (const retiredOp of ['demo.open', 'demo.reset', 'demo.exit']) {
+      await assert.rejects(
+        () => rawCall(retiredOp, {}),
+        (err: unknown) => err instanceof ZoneABridgeError && err.code === 'invalid_envelope',
+        `${retiredOp} must be rejected as unknown op`,
+      );
+    }
+
+    // Controller surfaces honest failure without unhandled rejections or mutating prefs.
+    const ctrl = new ZoneAController({ bridge: unavailable, now: () => NOW });
     await ctrl.boot();
-
-    const opened = await ctrl.enterDemo();
-    assert.equal(opened?.state, 'opened');
-    assert.equal(ctrl.state.demoSession.active, true);
-    assert.equal(ctrl.state.demoSession.uiVersion, '10e7f7bc8a09d4db');
-    assert.equal(ctrl.state.demoSession.storeAction, 'copied_initial');
-
-    const reset = await ctrl.resetDemo();
-    assert.equal(reset?.storeAction, 'reset_from_bundle');
-    assert.equal(ctrl.state.demoSession.storeAction, 'reset_from_bundle');
-
-    // Native left-edge swipe / escape hatch emits `demo_exited` cleanly.
-    const exitEv = parseZoneANativeEvent({ type: 'demo_exited' });
-    assert.deepEqual(exitEv, { type: 'demo_exited' });
-    await ctrl.handleNativeEvent(exitEv!);
-    assert.equal(ctrl.state.demoSession.active, false);
-
-    // Explicit exitDemo also leaves onboarding intact and writes zero Tier 1/2/3 keys.
-    await ctrl.enterDemo();
-    await ctrl.exitDemo();
-    assert.equal(ctrl.state.demoSession.active, false);
     assert.equal(ctrl.state.view, 'onboarding');
-    assert.equal(ctrl.state.registry.instances.length, 0);
-    assert.deepEqual(seenOps, ['registry.load', 'demo.open', 'demo.reset', 'demo.open', 'demo.exit']);
-    assert.equal(storage.writes, 0);
+    assert.equal(ctrl.state.bridgeKind, 'unavailable');
+    assert.equal(await ctrl.reportIssue({ summary: 'bug' }), false);
+    assert.equal(ctrl.state.notice?.tone, 'warning');
+    assert.equal(await ctrl.openSso({ baseUrl: 'https://imp.example.ts.net', oidc: true }), false);
+    assert.equal(ctrl.state.notice?.tone, 'warning');
+    assert.equal(await ctrl.unlockBiometric('Unlock'), false);
+    assert.equal(ctrl.state.view, 'locked');
+    const prevTheme = ctrl.state.registry.prefs.theme;
+    await ctrl.updatePrefs({ theme: prevTheme === 'dark' ? 'light' : 'dark' });
+    assert.equal(ctrl.state.registry.prefs.theme, prevTheme);
     ctrl.dispose();
+
+    // Aligned forbidden Tier-1 cookie keys in registry + bridge envelope validator.
+    for (const key of ['imp_ui_session', 'imp_ui_device', '__Host-imp_ui_session', '__Host-imp_ui_device']) {
+      assert.throws(() => validateBridgeJson({ [key]: 'secret' }, 'test', { rejectTier1: true }));
+    }
+
+    // Cloud Mode B HTTPS `/?pair=<token>` pairing URI parity + secret scrubbing.
+    const tok = 'AbCdEfGhIjKlMnOpQrStUv';
+    assert.equal(isPairingUriCandidate(`https://cloud.example.com/?pair=${tok}`), true);
+    assert.equal(isPairingUriCandidate(`http://cloud.example.com/?pair=${tok}`), true);
+    const parsedRoot = parsePairingUri(`https://cloud.example.com/?pair=${tok}`);
+    assert.equal(parsedRoot.ok, true);
+    if (parsedRoot.ok) {
+      assert.equal(parsedRoot.value.url.baseUrl, 'https://cloud.example.com');
+      assert.equal(parsedRoot.value.code, tok);
+      assert.equal(parsedRoot.value.codeKind, 'qr_secret');
+      assert.equal(parsedRoot.value.expectedInstanceId, null);
+    }
+    const parsedSub = parsePairingUri(`https://cloud.example.com/imp/?pair=${tok}`);
+    assert.equal(parsedSub.ok, true);
+    if (parsedSub.ok) {
+      assert.equal(parsedSub.value.url.baseUrl, 'https://cloud.example.com/imp');
+    }
+    for (const bad of [
+      `http://cloud.example.com/?pair=${tok}`,
+      `http://127.0.0.1:8080/?pair=${tok}`,
+      'https://cloud.example.com/?pair=short',
+      `https://cloud.example.com/?pair=${tok}&extra=1`,
+      `https://cloud.example.com/?pair=${tok}#frag`,
+      `https://cloud.example.com/pair?pair=${tok}`,
+      `https://cloud.example.com/pair?code=${tok}`,
+      `https://cloud.example.com/imp//?pair=${tok}`,
+      `https://user:pass@cloud.example.com/?pair=${tok}`,
+    ]) {
+      const res = parsePairingUri(bad);
+      assert.equal(res.ok, false, `expected reject for ${bad}`);
+      if (!res.ok) assert.equal(res.error.includes(tok), false, 'error must not echo pairing token');
+    }
+    assert.equal(
+      scrubPairingSecrets(`open https://cloud.example.com/?pair=${tok} and #pair=${tok}`),
+      'open https://cloud.example.com/?pair=[redacted] and #[redacted]',
+    );
   });
 
   it('enforces fail-closed live UI hot-reload (Guideline 2.5.2 allowlist, SHA-256, Ed25519, 5s boot watchdog, rollback, quarantine, pin/reset)', async () => {
@@ -2238,7 +2300,7 @@ describe('Atomic offline-safe Disconnect & Revoke and ephemeral Try Demo', () =>
     loader.setPinned(false);
     assert.equal(loader.reset().activeVersion, 'v1-bundled');
 
-    const bridge = createFallbackZoneABridge({
+    const bridge = createFakeZoneABridge({
       onUiBundleCheck: async (args) => ({
         outcome: 'updated',
         status: {
@@ -2267,7 +2329,7 @@ describe('Atomic offline-safe Disconnect & Revoke and ephemeral Try Demo', () =>
     assert.equal(UI_BUNDLE_AUTO_CHECK_MIN_INTERVAL_MS, 30_000);
 
     // Default fallback adapter supports uiBundle.apply with full parity and no Tier 1 keys.
-    const defaultFallback = createFallbackZoneABridge();
+    const defaultFallback = createFakeZoneABridge();
     assert.equal(Object.isFrozen(defaultFallback), true);
     const defaultApplied = await defaultFallback.applyUiBundle();
     assert.deepEqual(defaultApplied, {
@@ -2352,7 +2414,7 @@ describe('Atomic offline-safe Disconnect & Revoke and ephemeral Try Demo', () =>
     let checkCount = 0;
     let applyMode: 'ok' | 'noop' | 'pinned' | 'fail' = 'ok';
     let releaseApply: (() => void) | null = null;
-    const bridge = createFallbackZoneABridge({
+    const bridge = createFakeZoneABridge({
       eventTarget: events,
       onUiBundleCheck: async () => {
         checkCount += 1;
@@ -2574,10 +2636,13 @@ describe('sync_web.sh determinism & clients/mobile/src token/primitive purity', 
     assert.equal(/\.imp-za-card\b|\.imp-za-demo-bar\b|\.imp-za-demo-trigger\b/.test(css), false, 'legacy boxed card & bespoke demo CSS removed');
 
     const rootVc = readFileSync(resolve(MOBILE_DIR, 'ios/App/RootViewController.swift'), 'utf8');
-    for (const key of ['top', 'right', 'bottom', 'left', 'kb']) {
-      assert.match(rootVc, new RegExp(`--imp-inset-${key}`), `RootViewController must sync --imp-inset-${key} to Zone A`);
+    const bridgeSwift = readFileSync(resolve(MOBILE_DIR, 'ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift'), 'utf8');
+    assert.match(rootVc, /ImpHostScripts\.zoneASafeAreaSyncScript/, 'RootViewController must sync Zone A safe-area insets via shared script');
+    const zaSyncBlock = bridgeSwift.slice(bridgeSwift.indexOf('public static let zoneASafeAreaSyncScript'));
+    for (const key of ['top', 'right', 'bottom', 'left']) {
+      assert.match(zaSyncBlock, new RegExp(`--imp-inset-${key}`), `zoneASafeAreaSyncScript must sync --imp-inset-${key} to Zone A`);
     }
-    assert.match(rootVc, /scrollView\.bounces\s*=\s*false/);
+    assert.equal(zaSyncBlock.includes('--imp-inset-kb'), false, 'zoneASafeAreaSyncScript must not inject --imp-inset-kb');
     assert.equal(
       /\bescapeButton\b/.test(rootVc),
       false,
@@ -2593,11 +2658,11 @@ describe('sync_web.sh determinism & clients/mobile/src token/primitive purity', 
       /override\s+func\s+accessibilityPerformEscape\(\)\s*->\s*Bool/,
       'RootViewController must support VoiceOver accessibilityPerformEscape back to Zone A',
     );
-    const demoSwift = readFileSync(resolve(MOBILE_DIR, 'ios/App/EmbeddedDemoServer.swift'), 'utf8');
-    assert.match(demoSwift, /ImpHostScripts\.makeBootstrapScript/, 'EmbeddedDemoServer must install canonical ImpHost bootstrap');
-    assert.match(demoSwift, /impHostDemoCapabilities/, 'EmbeddedDemoServer must scope ImpHost to demo capabilities');
-    assert.match(demoSwift, /injectionTime:\s*\.atDocumentStart/, 'EmbeddedDemoServer must inject ImpHost/insets at document start');
-    assert.match(demoSwift, /removeScriptMessageHandler/, 'EmbeddedDemoServer must remove script message handler on close');
+    assert.equal(existsSync(resolve(MOBILE_DIR, 'ios/App/EmbeddedDemoServer.swift')), false, 'EmbeddedDemoServer.swift must stay deleted');
+    const shellSwift = readFileSync(resolve(MOBILE_DIR, 'ios/App/WebViewShell.swift'), 'utf8');
+    assert.match(shellSwift, /removeScriptMessageHandler/, 'WebViewShell.teardown must remove script message handlers');
+    assert.match(shellSwift, /WKDownloadDelegate/, 'WebViewShell must provide shared WKDownloadDelegate');
+    assert.match(shellSwift, /allowsInlineMediaPlayback\s*=\s*true/, 'WebViewShell must enable inline media playback');
     const constantsSwift = readFileSync(resolve(MOBILE_DIR, 'ios/Sources/ImpromptuIOSCore/Constants.swift'), 'utf8');
     const demoCapsMatch = constantsSwift.match(/impHostDemoCapabilities:\s*\[String\]\s*=\s*\[([\s\S]*?)\]/);
     assert.ok(demoCapsMatch, 'Constants.swift must declare impHostDemoCapabilities');
@@ -2608,38 +2673,25 @@ describe('sync_web.sh determinism & clients/mobile/src token/primitive purity', 
     const fullCapsMatch = constantsSwift.match(/impHostCapabilities:\s*\[String\]\s*=\s*\[([\s\S]*?)\]/);
     assert.ok(fullCapsMatch, 'Constants.swift must declare impHostCapabilities');
     assert.match(fullCapsMatch[1], /"status_bar\.v1"/);
-    for (const swiftFile of ['RootViewController.swift', 'InstanceViewManager.swift', 'EmbeddedDemoServer.swift']) {
+    assert.match(shellSwift, /scrollView\.keyboardDismissMode\s*=\s*\.interactive/, 'WebViewShell must set interactive keyboard dismiss');
+    assert.match(shellSwift, /scrollView\.contentInsetAdjustmentBehavior\s*=\s*\.never/, 'WebViewShell must pin WKWebView edge-to-edge');
+    assert.match(shellSwift, /scrollView\.bounces\s*=\s*false/, 'WebViewShell must disable outer WKWebView scrollView bounce');
+    assert.match(shellSwift, /underPageBackgroundColor\s*=/, 'WebViewShell must sync underPageBackgroundColor to prevent flash');
+    for (const swiftFile of ['RootViewController.swift', 'InstanceViewManager.swift']) {
       const swiftSrc = readFileSync(resolve(MOBILE_DIR, 'ios/App', swiftFile), 'utf8');
-      assert.match(
-        swiftSrc,
-        /scrollView\.keyboardDismissMode\s*=\s*\.interactive/,
-        `${swiftFile} must set scrollView.keyboardDismissMode = .interactive`,
-      );
-      assert.match(
-        swiftSrc,
-        /scrollView\.contentInsetAdjustmentBehavior\s*=\s*\.never/,
-        `${swiftFile} must pin WKWebView edge-to-edge with contentInsetAdjustmentBehavior = .never`,
-      );
-      assert.match(
-        swiftSrc,
-        /scrollView\.bounces\s*=\s*false/,
-        `${swiftFile} must disable outer WKWebView scrollView bounce`,
-      );
-      assert.match(
-        swiftSrc,
-        /underPageBackgroundColor\s*=/,
-        `${swiftFile} must sync WKWebView.underPageBackgroundColor to prevent flash`,
-      );
+      assert.match(swiftSrc, /WebViewShell\.makeWebView\(/, `${swiftFile} must construct WKWebView via WebViewShell`);
+      assert.match(swiftSrc, /WebViewShell\.applySurfaceColor\(/, `${swiftFile} must sync surface color via WebViewShell`);
     }
     const instanceSwift = readFileSync(resolve(MOBILE_DIR, 'ios/App/InstanceViewManager.swift'), 'utf8');
     assert.match(instanceSwift, /case let \.statusBarSetStyle\(appearance\):/);
     assert.match(instanceSwift, /slot\.updateInsets\(insets\)/, 'Zone B must refresh bootstrap script insets on rotation');
     assert.match(instanceSwift, /if activePairingId == slot\.pairingId\s*\{\s*delegate\?\.instanceViewManager\(self, didUpdateStatusBar:/);
-    assert.match(demoSwift, /case let \.statusBarSetStyle\(appearance\):/);
+    assert.match(instanceSwift, /impHostDemoCapabilities/, 'Debug live-host slot must scope ImpHost to demo capabilities');
     assert.match(rootVc, /override func viewWillTransition\(to size: CGSize/);
     assert.match(rootVc, /registryStore\.load\(\)\.prefs\.theme/, 'RootViewController must load persisted theme before first paint');
     assert.match(rootVc, /activeZoneBStatusBar = nil/, 'RootViewController must clear Zone B status bar override on exit');
-    assert.match(rootVc, /view\.window\?\.backgroundColor = surface/);
+    assert.match(rootVc, /view\.window\?\.backgroundColor = zoneBContainer\.isHidden \? Self\.launchSurfaceColor : zoneBSurface/);
+    assert.match(rootVc, /zoneAWebView\?\.overrideUserInterfaceStyle = theme\.uiUserInterfaceStyle/);
   });
 
   it('matches the fixed Rust/TS/Swift cross-language Ed25519 UI bundle manifest vector', async () => {
@@ -3047,7 +3099,7 @@ describe('sync_web.sh determinism & clients/mobile/src token/primitive purity', 
     assert.deepEqual(openCall?.args['route'], { view: 'chat', channel: 'main', thread: 'msg-9' });
 
     // Fallback bridge supports instance.setPushMode for headless/web Zone A.
-    const fb = createFallbackZoneABridge({ initialRegistry: initial, initialCredentialPairingIds: [pairA, pairB] });
+    const fb = createFakeZoneABridge({ initialRegistry: initial, initialCredentialPairingIds: [pairA, pairB] });
     const fbRes = await fb.setInstancePushMode(pairA, 'wake');
     assert.equal(fbRes.ok, true);
     assert.equal(fbRes.registry.instances.find((i) => i.pairing_id === pairA)?.push.mode, 'wake');
@@ -3282,7 +3334,7 @@ describe('Direct-Store v2 discovery, pair/exchange fallback & cached handshake',
 
   it('falls back from /api/auth/pair/exchange 404 to /api/v1/auth/pair/exchange', async () => {
     const calls: string[] = [];
-    const bridge = createFallbackZoneABridge({
+    const bridge = createFakeZoneABridge({
       storage: new MemoryStorage(),
       eventTarget: new EventTarget(),
       fetch: async (input) => {
@@ -3394,7 +3446,7 @@ describe('Direct-Store v2 discovery, pair/exchange fallback & cached handshake',
       },
     };
     const storage = new MemoryStorage();
-    const bridge = createFallbackZoneABridge({
+    const bridge = createFakeZoneABridge({
       storage,
       eventTarget: new EventTarget(),
       fetch: async (input, init) => {
@@ -3703,7 +3755,7 @@ describe('instance.wipeSpacePartition and isValidWorkbenchSpaceId', () => {
 
     const instA = makeSavedInstance({ pairing_id: PAIR_A, instance_id: INST_A });
     const initial = upsertInstance(createEmptyRegistry(), instA, { makeActive: true });
-    const fb = createFallbackZoneABridge({
+    const fb = createFakeZoneABridge({
       storage: null,
       initialRegistry: initial,
       initialCredentialPairingIds: [PAIR_A],
@@ -3748,10 +3800,10 @@ describe('instance.wipeSpacePartition and isValidWorkbenchSpaceId', () => {
     };
     const androidBridge = hb.createZoneAHostBridge({
       handler: null,
+      platform: 'android',
       nativeIntake: fakeIntake,
-      fallback: { storage: null, platform: 'android' },
     });
-    assert.equal(androidBridge.kind, 'fallback');
+    assert.equal(androidBridge.kind, 'unavailable');
     assert.equal(androidBridge.platform, 'android');
     assert.equal(androidBridge.nativeIntake, fakeIntake);
 
@@ -3762,7 +3814,7 @@ describe('instance.wipeSpacePartition and isValidWorkbenchSpaceId', () => {
       removeAttribute: (k: string) => { attrs.delete(k); },
     };
     const hc = hb.attachZoneAHostConstraints({ bridge: androidBridge, root, globalScope: null });
-    assert.equal(attrs.get('data-imp-host'), 'android');
+    assert.equal(attrs.get('data-imp-host'), undefined);
     hc.dispose();
 
     const store = zaNi.createZoneAIntakeStore({ idbFactory: null, maxItems: 2, maxBytes: 1024 });
@@ -3986,18 +4038,8 @@ describe('instance.wipeSpacePartition and isValidWorkbenchSpaceId', () => {
       inlineInsetKb: '336px', hostKbAttr: '0', hostHeightAttr: '874',
     }), '0px');
 
-    // Execute the actual Swift-embedded RootViewController.updateZoneAInsets JS snippet.
+    // Execute the actual Swift-embedded ImpHostScripts.zoneASafeAreaSyncScript JS snippet.
     const vm = await import('node:vm');
-    const extractSwiftScript = (relPath: string, fnMarker: string): string => {
-      const src = readFileSync(resolve(MOBILE_DIR, relPath), 'utf8');
-      const fnIdx = src.indexOf(fnMarker);
-      assert.ok(fnIdx >= 0, `missing ${fnMarker} in ${relPath}`);
-      const startMarker = '        let script = """\n';
-      const start = src.indexOf(startMarker, fnIdx);
-      const end = src.indexOf('\n        """', start);
-      assert.ok(start >= 0 && end > start, `missing script literal in ${relPath}`);
-      return src.slice(start + startMarker.length, end);
-    };
     const runSwiftInset = (
       script: string,
       env: { innerHeight: number; scale: number; scrollY: number; keyboard: number; hostHeight: number; offsetTop?: number },
@@ -4037,52 +4079,42 @@ describe('instance.wipeSpacePartition and isValidWorkbenchSpaceId', () => {
       return { attrs, styles, scrolls, resizes };
     };
 
-    const rvcScript = extractSwiftScript('ios/App/RootViewController.swift', 'private func updateZoneAInsets(');
+    const bridgeForZa = readFileSync(resolve(MOBILE_DIR, 'ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift'), 'utf8');
+    const zaMarker = 'public static let zoneASafeAreaSyncScript: String = """\n';
+    const zaStart = bridgeForZa.indexOf(zaMarker);
+    const zaEnd = bridgeForZa.indexOf('\n    """', zaStart);
+    assert.ok(zaStart >= 0 && zaEnd > zaStart, 'expected zoneASafeAreaSyncScript in BridgeEnvelope.swift');
+    const rvcScript = bridgeForZa.slice(zaStart + zaMarker.length, zaEnd);
     const rvcShrunk = runSwiftInset(rvcScript, { innerHeight: 538, scale: 1, scrollY: 120, keyboard: 336, hostHeight: 874 });
-    assert.equal(rvcShrunk.styles.get('--imp-inset-kb'), '0px');
-    assert.equal(rvcShrunk.attrs.get('data-imp-host-kb'), '336');
-    assert.equal(rvcShrunk.attrs.get('data-imp-host-height'), '874');
+    assert.equal(rvcShrunk.styles.get('--imp-inset-top'), '59px');
+    assert.equal(rvcShrunk.styles.get('--imp-inset-bottom'), '34px');
+    assert.equal(rvcShrunk.styles.get('--imp-inset-kb'), undefined, 'Zone A must not inject --imp-inset-kb');
+    assert.equal(rvcShrunk.attrs.get('data-imp-host'), undefined, 'Zone A must not stamp data-imp-host');
+    assert.equal(rvcShrunk.attrs.get('data-imp-host-kb'), undefined);
+    assert.equal(rvcShrunk.attrs.get('data-imp-host-height'), undefined);
     assert.deepEqual(rvcShrunk.scrolls, [[0, 0]]);
     assert.equal(rvcShrunk.resizes, 1);
 
-    const rvcPartial = runSwiftInset(rvcScript, { innerHeight: 638, scale: 1, scrollY: 0, keyboard: 336, hostHeight: 874 });
-    assert.equal(rvcPartial.styles.get('--imp-inset-kb'), '100px');
-
     const rvcZoomed = runSwiftInset(rvcScript, { innerHeight: 538, scale: 1.5, scrollY: 200, keyboard: 336, hostHeight: 874 });
-    assert.equal(rvcZoomed.styles.get('--imp-inset-kb'), '336px');
     assert.deepEqual(rvcZoomed.scrolls, [], 'pinch-zoomed scroll offset must not be reset');
 
     const rvcVvPan = runSwiftInset(rvcScript, { innerHeight: 874, scale: 1, scrollY: 0, keyboard: 0, hostHeight: 874, offsetTop: 180 });
     assert.deepEqual(rvcVvPan.scrolls, [[0, 0]], 'Zone A resets visualViewport.offsetTop pan even when scrollY is 0');
 
-    const demoScript = extractSwiftScript('ios/App/EmbeddedDemoServer.swift', 'private func applyInsetsIfLoaded()');
-    const demoShrunk = runSwiftInset(demoScript, { innerHeight: 538, scale: 1, scrollY: 120, keyboard: 336, hostHeight: 874 });
-    assert.equal(demoShrunk.styles.get('--imp-inset-kb'), '0px');
-    assert.equal(demoShrunk.attrs.get('data-imp-host'), 'ios');
-    assert.equal(demoShrunk.attrs.get('data-imp-host-kb'), '336');
-    assert.equal(demoShrunk.attrs.get('data-imp-host-height'), '874');
-    assert.deepEqual(demoShrunk.scrolls, [[0, 0]]);
-    assert.equal(demoShrunk.resizes, 1);
-    assert.equal(runSwiftInset(demoScript, { innerHeight: 874, scale: 1, scrollY: 0, keyboard: 336, hostHeight: 874 }).styles.get('--imp-inset-kb'), '336px');
-    assert.deepEqual(
-      runSwiftInset(demoScript, { innerHeight: 874, scale: 1.5, scrollY: 160, keyboard: 0, hostHeight: 874, offsetTop: 80 }).scrolls,
-      [],
-      'Demo fallback preserves pinch-zoomed scroll offset',
-    );
-
-    // Execute the actual BridgeEnvelope.swift computeEffectiveKb + applyInsetVars snippet (Zone B & Demo).
-    const bridgeSrc = readFileSync(resolve(MOBILE_DIR, 'ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift'), 'utf8');
+    // Execute the actual BridgeEnvelope.swift computeEffectiveKb + applyInsetVars snippet (Zone B).
+    const bridgeSrc = bridgeForZa;
     const bStart = bridgeSrc.indexOf('let insetBaseW = 0;');
     const bEnd = bridgeSrc.indexOf('const HEX6 =');
     assert.ok(bStart >= 0 && bEnd > bStart, 'expected insetBaseW..HEX6 in BridgeEnvelope.swift');
     const bStyles = new Map<string, string>();
+    const bAttrs = new Map<string, string>();
     const bState = { innerWidth: 402, innerHeight: 874, scale: 1, activeTag: '' };
     const bCtx: Record<string, unknown> = {
       document: {
         get activeElement() { return bState.activeTag ? { tagName: bState.activeTag, isContentEditable: false } : null; },
         documentElement: {
-          getAttribute: () => 'ios',
-          setAttribute: () => {},
+          getAttribute: (k: string) => bAttrs.get(k) ?? null,
+          setAttribute: (k: string, v: string) => { bAttrs.set(k, v); },
           style: { setProperty: (k: string, v: string) => { bStyles.set(k, v); } },
         },
       },
@@ -4093,25 +4125,25 @@ describe('instance.wipeSpacePartition and isValidWorkbenchSpaceId', () => {
       },
     };
     vm.runInNewContext(`${bridgeSrc.slice(bStart, bEnd)}\nthis.apply = applyInsetVars; this.eff = computeEffectiveKb;`, bCtx);
-    const bApply = bCtx['apply'] as (ins: { top: number; right: number; bottom: number; left: number; keyboard: number }) => void;
+    const bApply = bCtx['apply'] as (ins: { top: number; right: number; bottom: number; left: number; keyboard: number }) => number;
     const bEff = bCtx['eff'] as (kb: number) => number;
-    bApply({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0 });
-    assert.equal(bStyles.get('--imp-inset-kb'), '0px');
+    assert.equal(bApply({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0 }), 0);
+    assert.equal(bStyles.get('--imp-inset-kb'), undefined, 'BridgeEnvelope must not inject --imp-inset-kb');
+    assert.equal(bAttrs.get('data-imp-host'), undefined, 'BridgeEnvelope must not stamp data-imp-host');
+    assert.equal(bAttrs.get('data-imp-host-kb'), '0');
     bState.activeTag = 'INPUT';
     bState.innerHeight = 538;
     assert.equal(bEff(0), 0);
-    bApply({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336 });
-    assert.equal(bStyles.get('--imp-inset-kb'), '0px');
+    assert.equal(bApply({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336 }), 0);
+    assert.equal(bAttrs.get('data-imp-host-kb'), '336');
     // Blur-before-expand dismiss + rapid re-focus must not poison insetBaseH down to 538.
     bState.activeTag = '';
-    bApply({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0 });
-    assert.equal(bStyles.get('--imp-inset-kb'), '0px');
+    assert.equal(bApply({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0 }), 0);
     bState.activeTag = 'INPUT';
-    bApply({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336 });
-    assert.equal(bStyles.get('--imp-inset-kb'), '0px');
+    assert.equal(bApply({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336 }), 0);
     bState.innerHeight = 874;
-    bApply({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336 });
-    assert.equal(bStyles.get('--imp-inset-kb'), '336px');
+    assert.equal(bApply({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336 }), 336);
+    assert.equal(bStyles.get('--imp-inset-kb'), undefined);
     // Verify resize handler does not clobber manual --imp-inset-kb when currentInsets.keyboard === 0.
     assert.match(bridgeSrc, /if \(currentInsets\.keyboard > 0\) applyInsetVars\(currentInsets\); else computeEffectiveKb\(0\);/);
 
@@ -4123,7 +4155,7 @@ describe('instance.wipeSpacePartition and isValidWorkbenchSpaceId', () => {
       assert.equal(qrParsed.value.code, 'K7M4-P9Q2');
       assert.equal(qrParsed.value.codeKind, 'short_code');
     }
-    const baseBridge = createFallbackZoneABridge({
+    const baseBridge = createFakeZoneABridge({
       fetch: async () => new Response(JSON.stringify(makeHandshake()), { status: 200, headers: { 'content-type': 'application/json' } }),
     });
     const scanBridge = {

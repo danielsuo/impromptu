@@ -57,7 +57,6 @@ export PATH
 WWW_DIR="${REPO_ROOT}/clients/mobile/www"
 WWW_INDEX="${WWW_DIR}/index.html"
 BUNDLE_DIR="${REPO_ROOT}/clients/mobile/bundle"
-BUNDLE_DB="${BUNDLE_DIR}/demo.sqlite"
 BUNDLE_UI="${BUNDLE_DIR}/ui-bundle"
 BUNDLE_UI_MANIFEST="${BUNDLE_UI}/ui-bundle-manifest.json"
 BUILD_FE="${REPO_ROOT}/clients/web/scripts/build_frontend.sh"
@@ -105,13 +104,8 @@ if [[ "${SKIP_SYNC}" != "1" ]]; then
     if [[ "${IMP_REQUIRE_BUNDLE_SIGNATURE:-0}" == "1" ]]; then
       BUNDLE_EXTRA_ARGS+=(--require-signature)
     fi
-    if [[ "${IMP_SYNC_DEMO_STORE:-0}" == "1" || -n "${IMP_MOBILE_DEMO_BIN:-}" || "${#BUNDLE_EXTRA_ARGS[@]}" -gt 0 ]]; then
-      echo "[ios-sync] Syncing bundled Impromptu Web UI pack & demo.sqlite..."
-      (cd "${REPO_ROOT}" && bash "${SYNC_BUNDLE}" --root "${REPO_ROOT}" --out "${BUNDLE_DIR}" --skip-frontend-build --skip-zone-a ${BUNDLE_EXTRA_ARGS[@]+"${BUNDLE_EXTRA_ARGS[@]}"}) || exit $?
-    else
-      echo "[ios-sync] Syncing bundled Impromptu Web UI pack..."
-      (cd "${REPO_ROOT}" && bash "${SYNC_BUNDLE}" --root "${REPO_ROOT}" --out "${BUNDLE_DIR}" --skip-frontend-build --skip-zone-a --skip-store) || exit $?
-    fi
+    echo "[ios-sync] Syncing bundled Impromptu Web UI pack..."
+    (cd "${REPO_ROOT}" && bash "${SYNC_BUNDLE}" --root "${REPO_ROOT}" --out "${BUNDLE_DIR}" --skip-frontend-build --skip-zone-a --skip-store ${BUNDLE_EXTRA_ARGS[@]+"${BUNDLE_EXTRA_ARGS[@]}"}) || exit $?
   fi
 fi
 
@@ -164,16 +158,7 @@ if [[ -f "${BUNDLE_UI_MANIFEST}" ]]; then
   echo "[ios-sync] Staged Impromptu Web UI bundle into ${DEST_UI}"
 fi
 
-if [[ -s "${BUNDLE_DB}" ]]; then
-  if [[ -L "${BUNDLE_DB}" ]]; then
-    echo "error: refusing to bundle symbolic link ${BUNDLE_DB}." >&2
-    exit 1
-  fi
-  cp -f "${BUNDLE_DB}" "${DEST_RESOURCES}/demo.sqlite"
-  if [[ -f "${BUNDLE_DIR}/demo.manifest.json" && ! -L "${BUNDLE_DIR}/demo.manifest.json" ]]; then
-    cp -f "${BUNDLE_DIR}/demo.manifest.json" "${DEST_RESOURCES}/demo.manifest.json"
-  fi
-  echo "[ios-sync] Staged bundled Sudoku demo Store into ${DEST_RESOURCES}/demo.sqlite"
-fi
+# Ensure incremental builds never retain a retired embedded demo SQLite payload.
+rm -f "${DEST_RESOURCES}/demo.sqlite" "${DEST_RESOURCES}/demo.manifest.json"
 
 echo "[ios-sync] Staged Zone A bundle into ${DEST_WWW}"

@@ -367,7 +367,7 @@ export function attachZoneANativeIntake(opts: ZoneANativeIntakeOptions): ZoneANa
 
   const isZoneBBusy = (): boolean => {
     const st = opts.controller.state;
-    return st.openingPairingId !== null || st.openedPairingId !== null || st.demoSession.active || st.demoSession.busy;
+    return st.openingPairingId !== null || st.openedPairingId !== null;
   };
 
   const renderStagedBar = (): void => {
@@ -862,7 +862,13 @@ export function attachZoneANativeIntake(opts: ZoneANativeIntakeOptions): ZoneANa
           const a = doc.createElement('a');
           a.href = url;
           a.download = file.name;
-          a.click();
+          a.hidden = true;
+          hostEl().appendChild(a);
+          try {
+            a.click();
+          } finally {
+            a.remove();
+          }
         });
         exp.setAttribute('size', 'sm');
         exp.title = `Export ${file.name}`;

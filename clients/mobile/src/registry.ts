@@ -147,6 +147,9 @@ export const FORBIDDEN_TIER1_KEYS: ReadonlySet<string> = new Set([
   'proxy_headers',
   'auth_token',
   'imp_ui_session',
+  'imp_ui_device',
+  '__Host-imp_ui_session',
+  '__Host-imp_ui_device',
 ]);
 
 export type PushMode = 'e2ee' | 'wake';

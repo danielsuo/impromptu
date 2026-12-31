@@ -1589,9 +1589,9 @@ final class ImpromptuIOSCoreTests: XCTestCase {
             let env = try BridgeEnvelope.parse(body: ["v": 1, "id": "1", "op": op, "args": args])
             return try ZoneARequest.decode(env)
         }
-        XCTAssertEqual(try decode("demo.open", [:]), .demoOpen)
-        XCTAssertEqual(try decode("demo.reset", [:]), .demoReset)
-        XCTAssertEqual(try decode("demo.exit", [:]), .demoExit)
+        XCTAssertThrowsError(try decode("demo.open", [:]))
+        XCTAssertThrowsError(try decode("demo.reset", [:]))
+        XCTAssertThrowsError(try decode("demo.exit", [:]))
         XCTAssertEqual(try decode("uiBundle.status", [:]), .uiBundleStatus)
         XCTAssertEqual(try decode("uiBundle.check", [:]), .uiBundleCheck(manifestURL: nil))
         XCTAssertEqual(
@@ -3754,7 +3754,9 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         XCTAssertTrue(demoScript.contains("\"insets.v1\""))
         XCTAssertTrue(demoScript.contains("\"switcher.v1\""))
         XCTAssertTrue(demoScript.contains("\"haptics.v1\""))
-        XCTAssertTrue(demoScript.contains("\"share.out_v1\""))
+        XCTAssertFalse(demoScript.contains("\"share.out_v1\""))
+        XCTAssertFalse(demoScript.contains("share.out"))
+        XCTAssertFalse(demoScript.contains("onIncoming"))
         XCTAssertFalse(demoScript.contains("\"auth.session_v1\""))
         XCTAssertFalse(demoScript.contains("\"offline.shell_warm_v1\""))
         XCTAssertTrue(script.contains("onMemoryWarning:"))
@@ -4673,6 +4675,11 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         XCTAssertTrue(script.contains("function dispatchInsetResize()"))
         XCTAssertTrue(script.contains("data-imp-host-kb"))
         XCTAssertTrue(script.contains("data-imp-host-height"))
+        XCTAssertFalse(script.contains("setAttribute('data-imp-host'"))
+        XCTAssertFalse(script.contains("--imp-inset-kb"))
+        XCTAssertFalse(ImpHostScripts.zoneASafeAreaSyncScript.contains("data-imp-host"))
+        XCTAssertFalse(ImpHostScripts.zoneASafeAreaSyncScript.contains("--imp-inset-kb"))
+        XCTAssertTrue(ImpHostScripts.zoneASafeAreaSyncScript.contains("--imp-inset-top"))
         XCTAssertTrue(script.contains("addListener.call(window, 'resize'"))
         XCTAssertTrue(script.contains("addListener.call(window, 'scroll'"))
 
@@ -4743,5 +4750,130 @@ final class ImpromptuIOSCoreTests: XCTestCase {
             SafeInsets.keyboardTransition(previousHeight: 336, event: .willChangeFrame(overlap: .nan)),
             KeyboardViewportTransition(keyboardHeight: 0, shouldSyncAllInsets: true, shouldResetScrollOffsets: true)
         )
+    }
+
+    func testWebDownloadPolicyAndFilenameSanitization() throws {
+        let server = try NormalizedServerURL.parse("https://imp.example.ts.net/imp", requireExplicitScheme: true)
+        let mainURL = try XCTUnwrap(URL(string: "https://imp.example.ts.net/imp/"))
+        let zoneBMain = FrameContext(
+            isMainFrame: true,
+            securityOrigin: server.origin,
+            frameURL: mainURL,
+            webViewURL: mainURL
+        )
+        let zoneBSubframe = FrameContext(
+            isMainFrame: false,
+            securityOrigin: server.origin,
+            frameURL: try XCTUnwrap(URL(string: "https://imp.example.ts.net/imp/widget_frame")),
+            webViewURL: mainURL
+        )
+        let sameBlob = try XCTUnwrap(URL(string: "blob:https://imp.example.ts.net/550e8400-e29b-41d4-a716-446655440000"))
+        let crossBlob = try XCTUnwrap(URL(string: "blob:https://evil.example/550e8400-e29b-41d4-a716-446655440000"))
+        let nullBlob = try XCTUnwrap(URL(string: "blob:null/550e8400-e29b-41d4-a716-446655440000"))
+        let credBlob = try XCTUnwrap(URL(string: "blob:https://user:pass@imp.example.ts.net/abc"))
+        let dataURL = try XCTUnwrap(URL(string: "data:image/png;base64,iVBORw0KGgo="))
+        let inScopeFile = try XCTUnwrap(URL(string: "https://imp.example.ts.net/imp/api/export.png"))
+        let outOfBasePath = try XCTUnwrap(URL(string: "https://imp.example.ts.net/other/export.png"))
+
+        XCTAssertTrue(WebDownloadPolicy.allowsZoneBDownload(url: sameBlob, sourceFrame: zoneBMain, pairedServer: server))
+        XCTAssertTrue(WebDownloadPolicy.allowsZoneBDownload(url: inScopeFile, sourceFrame: zoneBMain, pairedServer: server))
+        XCTAssertFalse(WebDownloadPolicy.allowsZoneBDownload(url: sameBlob, sourceFrame: zoneBSubframe, pairedServer: server))
+        XCTAssertFalse(WebDownloadPolicy.allowsZoneBDownload(url: crossBlob, sourceFrame: zoneBMain, pairedServer: server))
+        XCTAssertFalse(WebDownloadPolicy.allowsZoneBDownload(url: nullBlob, sourceFrame: zoneBMain, pairedServer: server))
+        XCTAssertFalse(WebDownloadPolicy.allowsZoneBDownload(url: credBlob, sourceFrame: zoneBMain, pairedServer: server))
+        XCTAssertFalse(WebDownloadPolicy.allowsZoneBDownload(url: dataURL, sourceFrame: zoneBMain, pairedServer: server))
+        XCTAssertFalse(WebDownloadPolicy.allowsZoneBDownload(url: outOfBasePath, sourceFrame: zoneBMain, pairedServer: server))
+        XCTAssertTrue(WebDownloadPolicy.allowsZoneBRedirect(to: inScopeFile, pairedServer: server))
+        XCTAssertFalse(WebDownloadPolicy.allowsZoneBRedirect(to: outOfBasePath, pairedServer: server))
+
+        let zoneAURL = try XCTUnwrap(URL(string: "capacitor://localhost/index.html"))
+        let zoneAMain = FrameContext(
+            isMainFrame: true,
+            securityOrigin: FrameGuard.zoneAOrigin,
+            frameURL: zoneAURL,
+            webViewURL: zoneAURL
+        )
+        let zoneABlob = try XCTUnwrap(URL(string: "blob:capacitor://localhost/12345678-1234-4234-8234-1234567890ab"))
+        XCTAssertTrue(WebDownloadPolicy.allowsZoneADownload(url: zoneABlob, sourceFrame: zoneAMain))
+        XCTAssertFalse(WebDownloadPolicy.allowsZoneADownload(url: sameBlob, sourceFrame: zoneAMain))
+        XCTAssertFalse(WebDownloadPolicy.allowsZoneADownload(url: nullBlob, sourceFrame: zoneAMain))
+        XCTAssertFalse(WebDownloadPolicy.allowsZoneARedirect(to: inScopeFile))
+
+        XCTAssertTrue(WebDownloadPolicy.allowsExpectedContentLength(-1))
+        XCTAssertTrue(WebDownloadPolicy.allowsExpectedContentLength(WebDownloadPolicy.maxExpectedBytes))
+        XCTAssertFalse(WebDownloadPolicy.allowsExpectedContentLength(WebDownloadPolicy.maxExpectedBytes + 1))
+
+        XCTAssertEqual(WebDownloadPolicy.sanitizeFilename("../../etc/passwd"), "passwd")
+        XCTAssertEqual(WebDownloadPolicy.sanitizeFilename("..\\..\\feedback.png"), "feedback.png")
+        XCTAssertEqual(WebDownloadPolicy.sanitizeFilename(".."), WebDownloadPolicy.fallbackFilename)
+        XCTAssertEqual(WebDownloadPolicy.sanitizeFilename(".hidden"), "hidden")
+        XCTAssertEqual(WebDownloadPolicy.sanitizeFilename(". .foo"), "foo")
+        XCTAssertEqual(WebDownloadPolicy.sanitizeFilename("a:b\u{0000}c\n.png"), "a_bc.png")
+        XCTAssertEqual(WebDownloadPolicy.sanitizeFilename("trailing/"), WebDownloadPolicy.fallbackFilename)
+        let longName = String(repeating: "x", count: 300) + ".png"
+        let sanitizedLong = WebDownloadPolicy.sanitizeFilename(longName)
+        XCTAssertLessThanOrEqual(sanitizedLong.utf8.count, WebDownloadPolicy.maxFilenameUTF8Bytes)
+        XCTAssertTrue(sanitizedLong.hasSuffix(".png"))
+    }
+
+    func testExternalLinkActivationCloudPairingAndPrunedBridge() throws {
+        // ExternalLinkActivationPolicy: gesture (touch or pressesBegan) or VoiceOver link/new-window.
+        XCTAssertTrue(ExternalLinkActivationPolicy.isAllowed(consumedGesture: true, isVoiceOverRunning: false, isLinkActivated: false, isNewWindow: true))
+        XCTAssertFalse(ExternalLinkActivationPolicy.isAllowed(consumedGesture: false, isVoiceOverRunning: false, isLinkActivated: true, isNewWindow: true))
+        XCTAssertTrue(ExternalLinkActivationPolicy.isAllowed(consumedGesture: false, isVoiceOverRunning: true, isLinkActivated: true, isNewWindow: false))
+        XCTAssertTrue(ExternalLinkActivationPolicy.isAllowed(consumedGesture: false, isVoiceOverRunning: true, isLinkActivated: false, isNewWindow: true))
+        XCTAssertFalse(ExternalLinkActivationPolicy.isAllowed(consumedGesture: false, isVoiceOverRunning: true, isLinkActivated: false, isNewWindow: false))
+
+        // Cloud Mode B `https://<host>[<base_path>]/?pair=<token>` parsing + SFSVC burn guard.
+        let token = "AbCdEfGhIjKlMnOpQrStUv"
+        let rootPair = "https://cloud.example.com/?pair=\(token)"
+        guard case let .pair(rawURI, serverURL, code, instanceId) = try ImpromptuURI.parse(rootPair) else {
+            return XCTFail("Expected Cloud Mode B pair URI")
+        }
+        XCTAssertEqual(rawURI, rootPair)
+        XCTAssertEqual(serverURL.baseURLString, "https://cloud.example.com")
+        XCTAssertEqual(code, token)
+        XCTAssertNil(instanceId)
+
+        guard case let .pair(_, subServer, subCode, _) = try ImpromptuURI.parse("https://cloud.example.com/imp/?pair=\(token)") else {
+            return XCTFail("Expected base-path Cloud Mode B pair URI")
+        }
+        XCTAssertEqual(subServer.baseURLString, "https://cloud.example.com/imp")
+        XCTAssertEqual(subCode, token)
+
+        for bad in [
+            "http://cloud.example.com/?pair=\(token)",
+            "http://127.0.0.1:8080/?pair=\(token)",
+            "https://cloud.example.com/?pair=short",
+            "https://cloud.example.com/?pair=\(token)&extra=1",
+            "https://cloud.example.com/?pair=\(token)#frag",
+            "https://cloud.example.com/pair?pair=\(token)",
+            "https://cloud.example.com/pair?code=\(token)",
+            "https://cloud.example.com/imp//?pair=\(token)",
+            "https://user:pass@cloud.example.com/?pair=\(token)",
+        ] {
+            XCTAssertThrowsError(try ImpromptuURI.parse(bad), "Expected reject for \(bad)")
+        }
+
+        XCTAssertEqual(
+            ImpromptuURI.classifyExternalURL(try XCTUnwrap(URL(string: rootPair))),
+            .routeToZoneAPairing(rawURI: rootPair)
+        )
+        let extraPairURL = try XCTUnwrap(URL(string: "https://cloud.example.com/?pair=\(token)&next=1"))
+        XCTAssertEqual(ImpromptuURI.classifyExternalURL(extraPairURL), .openInSystemBrowser(extraPairURL))
+        let fragPairURL = try XCTUnwrap(URL(string: "https://cloud.example.com/#pair=\(token)"))
+        XCTAssertEqual(ImpromptuURI.classifyExternalURL(fragPairURL), .openInSystemBrowser(fragPairURL))
+        let unrelatedURL = try XCTUnwrap(URL(string: "https://example.com/docs?pair=2"))
+        XCTAssertEqual(ImpromptuURI.classifyExternalURL(unrelatedURL), .openInSafariViewController(unrelatedURL))
+        XCTAssertNil(ImpromptuURI.classifyExternalURL(try XCTUnwrap(URL(string: "javascript:alert(1)"))))
+
+        // Pruned dead share.out bridge op and aligned forbidden Tier-1 cookie keys.
+        XCTAssertFalse(ImpromptuConstants.impHostCapabilities.contains("share.out_v1"))
+        XCTAssertFalse(ImpromptuConstants.impHostDemoCapabilities.contains("share.out_v1"))
+        let shareEnv = try BridgeEnvelope.parse(body: ["v": 1, "id": "1", "op": "share.out", "args": ["text": "hi"]])
+        XCTAssertThrowsError(try ImpHostRequest.decode(shareEnv))
+        for key in ["imp_ui_session", "imp_ui_device", "__Host-imp_ui_session", "__Host-imp_ui_device"] {
+            XCTAssertTrue(ImpromptuConstants.forbiddenTier1Keys.contains(key), "Missing forbidden key \(key)")
+        }
     }
 }

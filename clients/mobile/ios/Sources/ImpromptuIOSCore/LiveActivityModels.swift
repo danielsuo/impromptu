@@ -203,14 +203,16 @@ public struct LiveActivityDeepLink: Equatable, Hashable, Codable, Sendable {
     public let view: LiveActivityView
     public let channel: String?
     public let thread: String?
+    public let store: String?
 
-    private static let allowedQueryKeys: Set<String> = ["instance", "view", "channel", "thread"]
+    private static let allowedQueryKeys: Set<String> = ["instance", "store", "view", "channel", "thread"]
 
     public init(
         target: Target,
         view: LiveActivityView,
         channel: String? = nil,
-        thread: String? = nil
+        thread: String? = nil,
+        store: String? = nil
     ) throws {
         let normalizedTarget: Target
         switch target {
@@ -233,11 +235,13 @@ public struct LiveActivityDeepLink: Equatable, Hashable, Codable, Sendable {
 
         let normalizedChannel = try Self.validateOptionalToken(channel, field: "channel")
         let normalizedThread = try Self.validateOptionalToken(thread, field: "thread")
+        let normalizedStore = try Self.validateOptionalStore(store)
 
         self.target = normalizedTarget
         self.view = view
         self.channel = normalizedChannel
         self.thread = normalizedThread
+        self.store = normalizedStore
 
         guard urlString.utf8.count <= ImpromptuLiveActivityLimits.maxDeepLinkBytes,
               url != nil else {
@@ -250,6 +254,7 @@ public struct LiveActivityDeepLink: Equatable, Hashable, Codable, Sendable {
         self.view = view
         self.channel = nil
         self.thread = nil
+        self.store = nil
     }
 
     /// Returns `true` when `raw` is a Lock-Screen-safe non-Demo instance identifier (reserving `"demo"`
@@ -292,8 +297,11 @@ public struct LiveActivityDeepLink: Equatable, Hashable, Codable, Sendable {
         components.host = "open"
         var items: [URLQueryItem] = [
             URLQueryItem(name: "instance", value: target.instanceIdentifier),
-            URLQueryItem(name: "view", value: view.rawValue),
         ]
+        if let store {
+            items.append(URLQueryItem(name: "store", value: store))
+        }
+        items.append(URLQueryItem(name: "view", value: view.rawValue))
         if let channel {
             items.append(URLQueryItem(name: "channel", value: channel))
         }
@@ -310,7 +318,7 @@ public struct LiveActivityDeepLink: Equatable, Hashable, Codable, Sendable {
 
     /// Converts to the structured `InstanceRoute` delivered over `ImpHost.lifecycle.onDeepLink`.
     public func toInstanceRoute() throws -> InstanceRoute {
-        try InstanceRoute(view: view.rawValue, channel: channel, thread: thread)
+        try InstanceRoute(view: view.rawValue, channel: channel, thread: thread, store: store)
     }
 
     public static func parse(_ url: URL) throws -> LiveActivityDeepLink {
@@ -318,7 +326,69 @@ public struct LiveActivityDeepLink: Equatable, Hashable, Codable, Sendable {
     }
 
     /// Parses and validates an incoming `impromptu://open?...` URL against the strict view allowlist.
+    /// When `store` is supplied and `view` is omitted, defaults `view` to `.chat` (matching Zone A).
     public static func parse(_ raw: String) throws -> LiveActivityDeepLink {
+        let params = try parseOpenQueryParams(raw)
+        guard let rawInstance = params["instance"], !rawInstance.isEmpty else {
+            throw LiveActivityDeepLinkError.invalidTarget
+        }
+        let view = try resolveView(from: params, allowDefaultChat: params["store"] != nil)
+        let target: Target = rawInstance == ImpromptuLiveActivityLimits.demoInstanceId
+            ? .demo
+            : .instance(rawInstance)
+        return try LiveActivityDeepLink(
+            target: target,
+            view: view,
+            channel: params["channel"],
+            thread: params["thread"],
+            store: params["store"]
+        )
+    }
+
+    /// Parses and validates an instance-less `impromptu://open?store=<id>[&view=...][&channel=...][&thread=...]`
+    /// URL using the exact same strict `LiveActivityDeepLink` grammar and view allowlist.
+    public static func parseStoreOnlyRoute(_ url: URL) -> InstanceRoute? {
+        do {
+            let params = try parseOpenQueryParams(url.absoluteString)
+            guard params["instance"] == nil,
+                  let rawStore = params["store"],
+                  let store = try validateOptionalStore(rawStore) else {
+                return nil
+            }
+            let view = try resolveView(from: params, allowDefaultChat: true)
+            let channel = try validateOptionalToken(params["channel"], field: "channel")
+            let thread = try validateOptionalToken(params["thread"], field: "thread")
+            return try InstanceRoute(
+                view: view.rawValue,
+                channel: channel,
+                thread: thread,
+                store: store
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    private static func resolveView(
+        from params: [String: String],
+        allowDefaultChat: Bool
+    ) throws -> LiveActivityView {
+        guard let rawView = params["view"] else {
+            if allowDefaultChat {
+                return .chat
+            }
+            throw LiveActivityDeepLinkError.disallowedView("")
+        }
+        guard !rawView.isEmpty else {
+            throw LiveActivityDeepLinkError.disallowedView("")
+        }
+        guard let view = LiveActivityView(rawValue: rawView) else {
+            throw LiveActivityDeepLinkError.disallowedView(rawView)
+        }
+        return view
+    }
+
+    private static func parseOpenQueryParams(_ raw: String) throws -> [String: String] {
         guard !raw.isEmpty else {
             throw LiveActivityDeepLinkError.invalidURL
         }
@@ -384,25 +454,19 @@ public struct LiveActivityDeepLink: Equatable, Hashable, Codable, Sendable {
             params[item.name] = value
         }
 
-        guard let rawInstance = params["instance"], !rawInstance.isEmpty else {
-            throw LiveActivityDeepLinkError.invalidTarget
-        }
-        guard let rawView = params["view"], !rawView.isEmpty else {
-            throw LiveActivityDeepLinkError.disallowedView("")
-        }
-        guard let view = LiveActivityView(rawValue: rawView) else {
-            throw LiveActivityDeepLinkError.disallowedView(rawView)
-        }
+        return params
+    }
 
-        let target: Target = rawInstance == ImpromptuLiveActivityLimits.demoInstanceId
-            ? .demo
-            : .instance(rawInstance)
-        return try LiveActivityDeepLink(
-            target: target,
-            view: view,
-            channel: params["channel"],
-            thread: params["thread"]
-        )
+    private static func validateOptionalStore(_ raw: String?) throws -> String? {
+        guard let raw else { return nil }
+        guard Identifiers.isValidSpaceId(raw),
+              !raw.contains("..") else {
+            throw LiveActivityDeepLinkError.invalidRouteToken("store")
+        }
+        guard !LiveActivityRedactor.looksLikeSecretToken(raw) else {
+            throw LiveActivityDeepLinkError.redactedToken("store")
+        }
+        return raw
     }
 
     private static func validateOptionalToken(_ raw: String?, field: String) throws -> String? {

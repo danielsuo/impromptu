@@ -8,7 +8,7 @@ import WebKit
 /// Root container hosting the trusted bundled Zone A shell (`capacitor://localhost`),
 /// the isolated Zone B `InstanceViewManager`, and the always-reachable native escape hatch.
 @MainActor
-final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply, UIScrollViewDelegate, InstanceViewManagerDelegate, EmbeddedDemoControllerDelegate, BackgroundEngineHostDelegate, NativeIntakeHost {
+final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply, InstanceViewManagerDelegate, BackgroundEngineHostDelegate, NativeIntakeHost {
     private let configuration: AppConfiguration
     private let backgroundEngine: BackgroundEngineController
     private let coordinator: PairingCoordinator
@@ -25,8 +25,9 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private let uiBundleReloadButton = UIButton(type: .system)
     private let uiBundleDismissButton = UIButton(type: .system)
     private lazy var ssoController = SSOAuthController(presenter: self)
+    private let zoneAScrollPinner = PinnedWebViewScrollDelegate()
+    private var downloadCoordinator: WebViewDownloadCoordinator!
     private var instanceManager: InstanceViewManager!
-    private var demoController: EmbeddedDemoController!
     private let bundledZoneARootURL = Bundle.main.resourceURL?
         .appendingPathComponent(ImpromptuConstants.bundledZoneADirectory, isDirectory: true)
         .standardizedFileURL
@@ -34,7 +35,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private var zoneAWebView: WKWebView!
     private var zoneAReady = false
     private var zoneANativeIntakeReady = false
-    private var isOpeningDemo = false
     private var zoneAResolveGeneration: UInt64 = 0
     private var zoneALoadGeneration: UInt64 = 0
     private var zoneACurrentNavigation: WKNavigation?
@@ -55,10 +55,9 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         let probeTask: Task<OptimisticOpenOutcome, Error>?
     }
 
-    private let initialTheme: ThemePreference
+    private var zoneATheme: ThemePreference
     private var activeZoneBStatusBar: StatusBarAppearance?
     private var keyboardHeight: CGFloat = 0
-    private var isResettingZoneAScrollOffset = false
     private var backgroundedAtMs: Int64?
     private var lastMemoryWarningUptime: TimeInterval?
     private var currentOpenToken: UInt64 = 0
@@ -80,7 +79,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         let partitionManager = WebKitPartitionManager()
         let credentialStore = engine.credentialStore
         let registryStore = engine.registryStore
-        self.initialTheme = (try? registryStore.load().prefs.theme) ?? RegistryPrefs().theme
+        self.zoneATheme = (try? registryStore.load().prefs.theme) ?? RegistryPrefs().theme
         let apiClient = engine.apiClient
         self.coordinator = PairingCoordinator(
             apiClient: apiClient,
@@ -104,25 +103,21 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         self.nativeIntakeController = intake
         super.init(nibName: nil, bundle: nil)
         intake.host = self
+        let downloads = WebViewDownloadCoordinator { [weak self] fileURL in
+            _ = await self?.presentShareSheet(items: [fileURL])
+        }
+        self.downloadCoordinator = downloads
         let manager = InstanceViewManager(
             coordinator: coordinator,
             hostContainer: zoneBContainer,
             liveActivityManager: liveManager,
             backgroundEngine: engine,
-            nativeIntakeController: intake
+            nativeIntakeController: intake,
+            downloadCoordinator: downloads
         )
         manager.delegate = self
         self.instanceManager = manager
         partitionManager.attach(manager: manager)
-        let demo = EmbeddedDemoController(
-            appVersion: configuration.appVersion,
-            uiBundleManager: uiBundleManager,
-            hostContainer: zoneBContainer,
-            liveActivityManager: liveManager,
-            nativeIntakeController: intake
-        )
-        demo.delegate = self
-        self.demoController = demo
     }
 
     required init?(coder: NSCoder) {
@@ -138,27 +133,29 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     override var preferredStatusBarStyle: UIStatusBarStyle {
-        if !zoneBContainer.isHidden, let appearance = activeZoneBStatusBar {
-            switch appearance.style {
-            case .lightContent: return .lightContent
-            case .darkContent: return .darkContent
-            case .auto: break
-            }
-        }
-        switch overrideUserInterfaceStyle {
-        case .dark: return .lightContent
-        case .light: return .darkContent
-        default: return .default
+        switch HostAppearancePolicy.resolvedStatusBarStyle(
+            isZoneBVisible: !zoneBContainer.isHidden,
+            zoneBAppearance: activeZoneBStatusBar,
+            zoneATheme: zoneATheme
+        ) {
+        case .lightContent: return .lightContent
+        case .darkContent: return .darkContent
+        case .auto: return .default
         }
     }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        applyTheme(initialTheme)
+        overrideUserInterfaceStyle = HostAppearancePolicy.windowThemeOverride.uiUserInterfaceStyle
         view.backgroundColor = Self.launchSurfaceColor
         setupZoneA()
         setupZoneBAndEscapeHatch()
         setupUIBundleBanner()
+        applyTheme(zoneATheme)
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) {
+            (self: RootViewController, _: UITraitCollection) in
+            self.syncHostSurfaceAppearance()
+        }
         observeKeyboard()
 
         networkMonitor.onConnectivityChanged = { [weak self] online in
@@ -207,8 +204,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             let initialBundleStatus = await self.uiBundleManager.status()
             self.uiBundleUpdateCoordinator.recordExternalStatus(
                 initialBundleStatus,
-                isWebViewActive: self.demoController.isActive,
-                loadedVersion: self.demoController.loadedUIVersion
+                isWebViewActive: false,
+                loadedVersion: nil
             )
             if initialBundleStatus.pendingUpdateVersion != nil {
                 self.emitZoneAEvent(.uiBundleUpdated(status: initialBundleStatus))
@@ -238,13 +235,20 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        view.window?.overrideUserInterfaceStyle = overrideUserInterfaceStyle
+        view.window?.overrideUserInterfaceStyle = HostAppearancePolicy.windowThemeOverride.uiUserInterfaceStyle
         syncHostSurfaceAppearance()
         syncInsets()
         if !networkMonitor.hasReceivedInitialPath {
             awaitingInitialPathForColdLaunch = true
         }
         scheduleAutomaticUIBundleCheck(trigger: .coldLaunch)
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if !zoneBContainer.isHidden, presses.contains(where: { $0.key != nil }) {
+            instanceManager.recordActiveUserActivation()
+        }
+        super.pressesBegan(presses, with: event)
     }
 
     override func didReceiveMemoryWarning() {
@@ -270,11 +274,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private func setupZoneA() {
         let schemeHandler = ZoneASchemeHandler(wwwRoot: bundledZoneARootURL)
         self.zoneASchemeHandler = schemeHandler
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
-        config.setURLSchemeHandler(schemeHandler, forURLScheme: ImpromptuConstants.zoneAScheme)
-        config.preferences.javaScriptCanOpenWindowsAutomatically = false
-
         let ucc = WKUserContentController()
         let weakHandler = WeakScriptMessageHandlerWithReply(delegate: self)
         ucc.addScriptMessageHandler(
@@ -292,25 +291,20 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
         ))
-        config.userContentController = ucc
+        let config = WebViewShell.makeConfiguration(
+            dataStore: .default(),
+            userContentController: ucc
+        )
+        config.setURLSchemeHandler(schemeHandler, forURLScheme: ImpromptuConstants.zoneAScheme)
 
-        let wv = WKWebView(frame: .zero, configuration: config)
-        wv.translatesAutoresizingMaskIntoConstraints = false
-        wv.navigationDelegate = self
-        wv.uiDelegate = self
-        wv.scrollView.delegate = self
-        wv.scrollView.contentInsetAdjustmentBehavior = .never
-        wv.scrollView.keyboardDismissMode = .interactive
-        wv.scrollView.bounces = false
-        wv.scrollView.alwaysBounceVertical = false
-        wv.scrollView.alwaysBounceHorizontal = false
-        wv.isOpaque = false
-        wv.backgroundColor = Self.launchSurfaceColor
-        wv.scrollView.backgroundColor = Self.launchSurfaceColor
-        wv.underPageBackgroundColor = Self.launchSurfaceColor
-        #if DEBUG
-        wv.isInspectable = true
-        #endif
+        let wv = WebViewShell.makeWebView(
+            configuration: config,
+            surfaceColor: Self.launchSurfaceColor,
+            navigationDelegate: self,
+            uiDelegate: self,
+            scrollPinner: zoneAScrollPinner
+        )
+        wv.overrideUserInterfaceStyle = zoneATheme.uiUserInterfaceStyle
         self.zoneAWebView = wv
 
         view.addSubview(wv)
@@ -324,6 +318,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     private func setupZoneBAndEscapeHatch() {
         zoneBContainer.translatesAutoresizingMaskIntoConstraints = false
+        zoneBContainer.overrideUserInterfaceStyle = HostAppearancePolicy.windowThemeOverride.uiUserInterfaceStyle
         zoneBContainer.backgroundColor = Self.launchSurfaceColor
         zoneBContainer.isHidden = true
         view.addSubview(zoneBContainer)
@@ -345,7 +340,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     private func setupUIBundleBanner() {
         // Quiet, non-blocking, dismissible pill shown only when a verified OTA UI bundle is
-        // ready to reload (or briefly during a manual check from the Demo sheet). Anchored below
+        // ready to apply (or briefly during a manual update check). Anchored below
         // the Workbench topbar so it stays clear of both topbar buttons and the bottom composer.
         uiBundleBannerView.translatesAutoresizingMaskIntoConstraints = false
         uiBundleBannerView.isHidden = true
@@ -428,8 +423,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private func scheduleZoneAReloadForActiveBundle(force: Bool = false, yieldFirst: Bool = false) {
         guard isViewLoaded else { return }
         if !zoneBContainer.isHidden {
-            // Defer reloading Zone A while Zone B/Demo covers it so Zone A's
-            // auto_open_last_instance boot path cannot close Demo or prompt biometrics.
+            // Defer reloading Zone A while Zone B covers it so Zone A's
+            // auto_open_last_instance boot path cannot interrupt Zone B or prompt biometrics.
             zoneAReloadPendingOnShow = true
             return
         }
@@ -514,8 +509,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                     self.emitZoneAEvent(.uiBundleUpdated(status: confirmed))
                     self.uiBundleUpdateCoordinator.recordExternalStatus(
                         confirmed,
-                        isWebViewActive: self.demoController.isActive,
-                        loadedVersion: self.demoController.loadedUIVersion
+                        isWebViewActive: false,
+                        loadedVersion: nil
                     )
                     self.syncUIBundleBanner()
                 }
@@ -614,13 +609,10 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             }
             if let rolledBack {
                 self.emitZoneAEvent(.uiBundleUpdated(status: rolledBack))
-                if self.demoController.isActive {
-                    await self.demoController.hotReloadActiveBundle(expectedVersion: rolledBack.activeVersion)
-                }
                 self.uiBundleUpdateCoordinator.recordExternalStatus(
                     rolledBack,
-                    isWebViewActive: self.demoController.isActive,
-                    loadedVersion: self.demoController.loadedUIVersion
+                    isWebViewActive: false,
+                    loadedVersion: nil
                 )
                 self.syncUIBundleBanner()
             }
@@ -678,7 +670,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     @objc private func handleKeyboardDidChangeFrame(_ notification: Notification) {
-        // Re-sync all pinned surfaces (Zone A, Zone B, and Demo) after WebKit finishes any
+        // Re-sync all pinned surfaces (Zone A and Zone B) after WebKit finishes any
         // `interactive-widget=resizes-content` layout shrink or focus-reveal scroll.
         guard let overlap = keyboardOverlap(from: notification) else { return }
         applyKeyboardEvent(.didChangeFrame(overlap: overlap))
@@ -740,7 +732,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private func resetActiveWebViewKeyboardScrollOffsets() {
         zoneAWebView?.resetKeyboardScrollOffsetIfUnzoomed()
         instanceManager.resetKeyboardScrollOffsetIfUnzoomed()
-        demoController.resetKeyboardScrollOffsetIfUnzoomed()
     }
 
     private func currentSafeInsets() -> SafeInsets {
@@ -757,13 +748,11 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private func syncInsets() {
         let insets = currentSafeInsets()
         instanceManager.updateInsets(insets)
-        demoController.updateInsets(insets)
         updateZoneAInsets(insets)
     }
 
     private func syncHostConstraints(_ constraints: HostConstraints) {
         instanceManager.updateConstraints(constraints)
-        demoController.updateConstraints(constraints)
         updateZoneAConstraints(constraints)
         if zoneAReady {
             emitZoneAEvent(.hostConstraints(constraints))
@@ -795,56 +784,17 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private func updateZoneAInsets(_ insets: SafeInsets) {
         guard let zoneAWebView, zoneAWebView.url != nil else { return }
         zoneAWebView.resetKeyboardScrollOffsetIfUnzoomed()
-        let script = """
-        const root = document.documentElement;
-        if (root) {
-          root.setAttribute('data-imp-host', 'ios');
-          root.setAttribute('data-imp-host-kb', String(keyboard));
-          root.setAttribute('data-imp-host-height', String(hostHeight));
-          root.style.setProperty('--imp-inset-top', top + 'px');
-          root.style.setProperty('--imp-inset-right', right + 'px');
-          root.style.setProperty('--imp-inset-bottom', bottom + 'px');
-          root.style.setProperty('--imp-inset-left', left + 'px');
-          const vv = window.visualViewport;
-          const unzoomed = !vv || Math.abs((vv.scale || 1) - 1) < 0.05;
-          const vh = window.innerHeight || root.clientHeight || 0;
-          const layoutShrink = unzoomed && hostHeight > 0 && vh > 0 && hostHeight - vh > 2
-            ? hostHeight - vh
-            : 0;
-          const effectiveKb = keyboard > 0 ? Math.max(0, Math.round(keyboard - layoutShrink)) : 0;
-          root.style.setProperty('--imp-inset-kb', effectiveKb + 'px');
-          const vvPan = Boolean(vv && ((vv.offsetTop || 0) > 0 || (vv.offsetLeft || 0) > 0));
-          if ((!vv || vv.scale <= 1.01) && (window.scrollX !== 0 || window.scrollY !== 0 || vvPan)) {
-            window.scrollTo(0, 0);
-          }
-          window.dispatchEvent(new Event('resize'));
-        }
-        """
         zoneAWebView.callAsyncJavaScript(
-            script,
+            ImpHostScripts.zoneASafeAreaSyncScript,
             arguments: [
                 "top": insets.top,
                 "right": insets.right,
                 "bottom": insets.bottom,
                 "left": insets.left,
-                "keyboard": insets.keyboard,
-                "hostHeight": Double(zoneAWebView.bounds.height),
             ],
             in: nil,
             in: .page
         ) { _ in }
-    }
-
-    /// Zone A is a pinned `100dvh` shell that scrolls exclusively inside `.imp-za-scroll`.
-    /// Prevent WKWebView's programmatic input-focus pan from pushing the outer shell off-screen
-    /// while leaving inner CSS scrolling, interactive keyboard dismiss, and pinch-zoom intact.
-    func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard let wv = zoneAWebView, scrollView === wv.scrollView, !isResettingZoneAScrollOffset else {
-            return
-        }
-        isResettingZoneAScrollOffset = true
-        defer { isResettingZoneAScrollOffset = false }
-        wv.resetKeyboardScrollOffsetIfUnzoomed()
     }
 
     private func showZoneB() {
@@ -854,9 +804,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         zoneAWebView.isAccessibilityElement = false
         zoneAWebView.accessibilityElementsHidden = true
         syncHostSurfaceAppearance()
-        if !demoController.isActive {
-            dismissTransientUIBundleFeedback()
-        }
+        dismissTransientUIBundleFeedback()
         syncUIBundleBanner()
         nativeIntakeController.scheduleFlush()
     }
@@ -864,22 +812,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private func showZoneA() {
         zoneBContainer.endEditing(true)
         cancelActiveOpen(advanceToken: true)
-        let wasDemoActive = demoController.isActive
-        #if DEBUG
-        let wasDebugLive = demoController.debugLiveServerURL != nil
-        #else
-        let wasDebugLive = false
-        #endif
-        if wasDemoActive {
-            Task { @MainActor [weak self] in
-                await self?.demoController.close()
-            }
-        }
         instanceManager.deactivateActiveSlot()
         hideZoneBContainer()
-        if wasDemoActive && !wasDebugLive {
-            emitZoneAEvent(.demoExited)
-        }
     }
 
     private func hideZoneBContainer() {
@@ -922,17 +856,18 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     private func applyTheme(_ theme: ThemePreference) {
-        switch theme {
-        case .system: overrideUserInterfaceStyle = .unspecified
-        case .light: overrideUserInterfaceStyle = .light
-        case .dark: overrideUserInterfaceStyle = .dark
-        }
-        viewIfLoaded?.window?.overrideUserInterfaceStyle = overrideUserInterfaceStyle
+        // Scope Zone A's theme strictly to `zoneAWebView` so `window`, `RootViewController`,
+        // and `zoneBContainer` stay `.unspecified` and Zone B `system` tracks OS appearance.
+        zoneATheme = theme
+        overrideUserInterfaceStyle = HostAppearancePolicy.windowThemeOverride.uiUserInterfaceStyle
+        viewIfLoaded?.window?.overrideUserInterfaceStyle = HostAppearancePolicy.windowThemeOverride.uiUserInterfaceStyle
+        zoneBContainer.overrideUserInterfaceStyle = HostAppearancePolicy.windowThemeOverride.uiUserInterfaceStyle
+        zoneAWebView?.overrideUserInterfaceStyle = theme.uiUserInterfaceStyle
         syncHostSurfaceAppearance()
     }
 
     private func applyZoneBStatusBar(_ appearance: StatusBarAppearance?) {
-        // Keep overrideUserInterfaceStyle untouched so a `system` page theme continues
+        // Keep overrideUserInterfaceStyle unspecified so a `system` page theme continues
         // tracking the OS `prefers-color-scheme` while status-bar icons & surfaces match live.
         activeZoneBStatusBar = appearance
         syncHostSurfaceAppearance()
@@ -940,15 +875,18 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     private func syncHostSurfaceAppearance() {
         guard isViewLoaded else { return }
-        let surface: UIColor
-        if !zoneBContainer.isHidden, let rgb = activeZoneBStatusBar?.rgb {
-            surface = rgb.uiColor
-        } else {
-            surface = Self.launchSurfaceColor
+        let zoneAStyle = zoneATheme.uiUserInterfaceStyle
+        let zoneASurface = zoneAStyle == .unspecified
+            ? Self.launchSurfaceColor
+            : Self.launchSurfaceColor.resolvedColor(with: UITraitCollection(userInterfaceStyle: zoneAStyle))
+        if let zoneAWebView {
+            WebViewShell.applySurfaceColor(zoneASurface, to: zoneAWebView)
         }
-        view.backgroundColor = surface
-        zoneBContainer.backgroundColor = surface
-        view.window?.backgroundColor = surface
+        let zoneBSurface = activeZoneBStatusBar?.rgb?.uiColor ?? Self.launchSurfaceColor
+        zoneBContainer.backgroundColor = zoneBSurface
+        let activeSurface = zoneBContainer.isHidden ? zoneASurface : zoneBSurface
+        view.backgroundColor = activeSurface
+        view.window?.backgroundColor = zoneBContainer.isHidden ? Self.launchSurfaceColor : zoneBSurface
         syncUIBundleBannerAppearance()
         setNeedsStatusBarAppearanceUpdate()
     }
@@ -969,16 +907,15 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     func handleSceneDidDisconnect() {
         guard isViewLoaded else { return }
-        let wasDemo = demoController.isActive
+        downloadCoordinator.cancelAll()
+        #if DEBUG
+        instanceManager.closeDebugLiveHost()
+        #endif
         instanceManager.handlePause()
         backgroundEngine.handleSceneDidEnterBackground(environment: networkMonitor.snapshot())
-        let demo = demoController
         let directStore = directStoreCoordinator
         liveActivityManager.beginBackgroundFlush {
             await directStore.handleSceneDidDisconnect()
-            if wasDemo {
-                await demo?.close()
-            }
         }
     }
 
@@ -995,7 +932,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         let hiddenMs = max(0, EpochClock.nowMs() - started)
         let activePairingId = instanceManager.activePairingId
         let activeInstanceId = instanceManager.activeInstanceId
-        if !demoController.isActive, let activePairingId, let activeInstanceId {
+        if !instanceManager.hasActiveEphemeralHost, let activePairingId, let activeInstanceId {
             backgroundEngine.emitPendingForSlot(pairingId: activePairingId, instanceId: activeInstanceId)
         }
         let env = networkMonitor.snapshot()
@@ -1071,6 +1008,11 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                 await self.routeLiveActivityDeepLink(liveLink)
             }
 
+        case let .openStore(route):
+            Task { @MainActor in
+                await self.routeStoreDeepLink(route)
+            }
+
         case let .shortcut(action):
             nativeIntakeController.enqueueShortcut(action)
 
@@ -1097,15 +1039,11 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             registry: registry,
             activePairingId: instanceManager.activePairingId,
             activeLiveOwnerInstanceId: activeOwner,
-            isDemoActive: demoController.isActive
+            isDemoActive: false
         )
         switch resolution {
-        case let .navigateActiveDemo(_, route):
-            showZoneB()
-            demoController.deliverDeepLink(route)
-
-        case let .openDemo(demoLink, _):
-            _ = await openDemoWorkspace(initialDeepLink: demoLink)
+        case .navigateActiveDemo, .openDemo:
+            return
 
         case let .navigateActiveInstance(pairingId, _, route):
             if await instanceManager.deliverDeepLinkIfActive(pairingId: pairingId, route: route) {
@@ -1132,6 +1070,41 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                 biometricLock: registry.prefs.biometricLock
             )
 
+        case .rejected:
+            return
+        }
+    }
+
+    private func routeStoreDeepLink(_ route: InstanceRoute) async {
+        let registry = (try? await coordinator.loadReconciledRegistry().registry) ?? .empty
+        let resolution = LiveActivityDeepLinkRouter.resolveStoreRoute(
+            route,
+            registry: registry,
+            activePairingId: instanceManager.activePairingId
+        )
+        switch resolution {
+        case let .navigateActiveInstance(pairingId, resolvedRoute):
+            if await instanceManager.deliverDeepLinkIfActive(pairingId: pairingId, route: resolvedRoute) {
+                showZoneB()
+                return
+            }
+            await openPairedInstanceFromDeepLink(
+                pairingId: pairingId,
+                route: resolvedRoute,
+                biometricLock: registry.prefs.biometricLock
+            )
+        case let .openInstance(instance, resolvedRoute):
+            await openPairedInstanceFromDeepLink(
+                pairingId: instance.pairingId,
+                route: resolvedRoute,
+                biometricLock: registry.prefs.biometricLock
+            )
+        case let .chooseInstance(candidates, resolvedRoute):
+            presentInstanceChooser(
+                candidates: candidates,
+                route: resolvedRoute,
+                biometricLock: registry.prefs.biometricLock
+            )
         case .rejected:
             return
         }
@@ -1203,82 +1176,9 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         return true
     }
 
-    private func presentDemoEscapeSheet() {
-        #if DEBUG
-        if let liveURL = demoController.debugLiveServerURL {
-            presentDebugLiveHostEscapeSheet(serverURL: liveURL)
-            return
-        }
-        #endif
-        Task { @MainActor [weak self] in
-            guard let self,
-                  self.demoController.isActive,
-                  self.presentedViewController == nil else { return }
-            let bundleStatus = await self.uiBundleManager.status()
-            let liveStatus = await self.liveActivityManager.currentStatus()
-            guard self.demoController.isActive,
-                  self.presentedViewController == nil else { return }
-            let pendingVersion = self.uiBundleUpdateCoordinator.pendingReloadVersion
-            let displayedVersion = self.demoController.loadedUIVersion ?? bundleStatus.activeVersion
-            let sourceLabel = displayedVersion == bundleStatus.bundledVersion ? "Bundled UI" : "Live UI"
-            let pendingSuffix = pendingVersion.map { " · Update ready (\($0))" } ?? ""
-            let islandSuffix = (liveStatus.active && liveStatus.isDemo) ? " · Dynamic Island active" : ""
-            let sheet = UIAlertController(
-                title: "Demo Workspace",
-                message: "Offline sample SQLite Store · \(sourceLabel) \(displayedVersion)\(pendingSuffix)\(islandSuffix)",
-                preferredStyle: .actionSheet
-            )
-            if self.liveActivityManager.isSupported {
-                sheet.addAction(UIAlertAction(title: "Dynamic Island Preview…", style: .default) { [weak self] _ in
-                    self?.presentDemoLiveActivityPreviewSheet()
-                })
-            }
-            if let pendingVersion {
-                sheet.addAction(UIAlertAction(title: "Update & Reload UI (\(pendingVersion))", style: .default) { [weak self] _ in
-                    self?.handleUIBundleReloadTapped()
-                })
-            }
-            sheet.addAction(UIAlertAction(title: "Reset Demo Store", style: .default) { [weak self] _ in
-                guard let self else { return }
-                Task { @MainActor in
-                    _ = await self.demoController.reset()
-                    self.syncUIBundleBanner()
-                }
-            })
-            if !bundleStatus.pinnedToBundled {
-                sheet.addAction(UIAlertAction(title: "Check for UI Update", style: .default) { [weak self] _ in
-                    guard let self else { return }
-                    Task { @MainActor in
-                        _ = await self.performManualUIBundleCheck(manifestURL: nil, showBannerFeedback: true)
-                    }
-                })
-            }
-            let pinTitle = bundleStatus.pinnedToBundled ? "Allow Live UI Updates" : "Pin to Bundled UI"
-            sheet.addAction(UIAlertAction(title: pinTitle, style: .default) { [weak self] _ in
-                guard let self else { return }
-                Task { @MainActor in
-                    if let updated = try? await self.uiBundleManager.setPinnedToBundled(!bundleStatus.pinnedToBundled) {
-                        self.emitZoneAEvent(.uiBundleUpdated(status: updated))
-                        if updated.pinnedToBundled {
-                            self.clearUIBundleBannerAndPendingReload()
-                            self.zoneASchemeHandler?.updateWWWRoot(self.bundledZoneARootURL)
-                            self.scheduleZoneAReloadForActiveBundle(force: false)
-                            await self.demoController.hotReloadActiveBundle(expectedVersion: updated.activeVersion)
-                        }
-                    }
-                }
-            })
-            sheet.addAction(UIAlertAction(title: "Exit Demo to Servers", style: .destructive) { [weak self] _ in
-                self?.showZoneA()
-            })
-            sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-            self.configurePopover(sheet, sourceView: self.view)
-            self.present(sheet, animated: true)
-        }
-    }
-
+    #if DEBUG
     private func presentDemoLiveActivityPreviewSheet() {
-        guard demoController.isActive,
+        guard instanceManager.debugLiveServerURL != nil,
               liveActivityManager.isSupported,
               presentedViewController == nil else {
             return
@@ -1291,6 +1191,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         )
         present(preview, animated: true)
     }
+    #endif
 
     private func scheduleAutomaticUIBundleCheck(trigger: UIBundleUpdateTrigger) {
         guard uiBundleChannelConfig.autoCheckEnabled else { return }
@@ -1300,8 +1201,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             let decision = await self.uiBundleUpdateCoordinator.triggerCheck(
                 trigger,
                 isOnline: isOnline,
-                isWebViewActive: { [weak self] in self?.demoController.isActive ?? false },
-                loadedVersion: { [weak self] in self?.demoController.loadedUIVersion }
+                isWebViewActive: { false },
+                loadedVersion: { nil }
             )
             if case let .completed(result, deduplicated, _) = decision {
                 if !deduplicated {
@@ -1333,8 +1234,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             .manual,
             manifestURL: manifestURL,
             isOnline: networkMonitor.snapshot().isSatisfied,
-            isWebViewActive: { [weak self] in self?.demoController.isActive ?? false },
-            loadedVersion: { [weak self] in self?.demoController.loadedUIVersion }
+            isWebViewActive: { false },
+            loadedVersion: { nil }
         )
         switch decision {
         case let .completed(result, deduplicated, _):
@@ -1370,7 +1271,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     /// Re-verifies, activates, and hot-reloads a staged OTA UI bundle after explicit user opt-in
-    /// (from the native Update/Reload pill, Demo escape sheet, or Zone A `uiBundle.apply`).
+    /// (from the native Update pill or Zone A `uiBundle.apply`).
     @discardableResult
     private func applyPendingUIBundleUpdate(
         yieldZoneAReload: Bool,
@@ -1383,8 +1284,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             let current = await uiBundleManager.status()
             uiBundleUpdateCoordinator.recordExternalStatus(
                 current,
-                isWebViewActive: demoController.isActive,
-                loadedVersion: demoController.loadedUIVersion
+                isWebViewActive: false,
+                loadedVersion: nil
             )
             if uiBundleUpdateCoordinator.pendingReloadVersion == nil {
                 syncUIBundleBanner()
@@ -1396,17 +1297,11 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             if !self.zoneBContainer.isHidden {
                 self.zoneAReloadPendingOnShow = true
                 self.syncUIBundleBanner()
-                if self.demoController.isActive {
-                    await self.demoController.hotReloadActiveBundle(expectedVersion: activated.activeVersion)
-                }
             } else {
                 if yieldZoneAReload {
                     self.scheduleZoneAReloadForActiveBundle(force: false, yieldFirst: true)
                 } else {
                     await self.reloadZoneAForActiveBundle(force: false)
-                }
-                if self.demoController.isActive {
-                    await self.demoController.hotReloadActiveBundle(expectedVersion: activated.activeVersion)
                 }
                 if showBannerFeedback {
                     self.showingManualUIBundleFeedback = true
@@ -1464,12 +1359,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     private var canShowUIBundleBanner: Bool {
-        #if DEBUG
-        if !zoneBContainer.isHidden, demoController.debugLiveServerURL != nil {
-            return false
-        }
-        #endif
-        return zoneBContainer.isHidden || demoController.isActive
+        zoneBContainer.isHidden
     }
 
     private func scheduleTransientUIBundleBannerDismissIfNeeded() {
@@ -1494,16 +1384,11 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     private func syncUIBundleBannerAppearance() {
-        let style: UIUserInterfaceStyle
-        if !zoneBContainer.isHidden, let appearance = activeZoneBStatusBar {
-            switch appearance.style {
-            case .lightContent: style = .dark
-            case .darkContent: style = .light
-            case .auto: style = .unspecified
-            }
-        } else {
-            style = .unspecified
-        }
+        let style = HostAppearancePolicy.resolvedBannerTheme(
+            isZoneBVisible: !zoneBContainer.isHidden,
+            zoneBAppearance: activeZoneBStatusBar,
+            zoneATheme: zoneATheme
+        ).uiUserInterfaceStyle
         uiBundleBannerView.overrideUserInterfaceStyle = style
         let traits = uiBundleBannerView.traitCollection
         uiBundleBannerView.layer.borderWidth = 1.0 / max(1.0, traits.displayScale)
@@ -1528,13 +1413,10 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             }
         }
         if let pending = uiBundleUpdateCoordinator.visibleReloadBannerVersion {
-            let isLiveDemo = demoController.isActive && !zoneBContainer.isHidden
             presentUIBundleBanner(
                 text: "UI update ready",
-                actionTitle: isLiveDemo ? "Reload" : "Update",
-                actionAccessibilityLabel: isLiveDemo
-                    ? "Update and reload UI to \(pending)"
-                    : "Update UI to \(pending)"
+                actionTitle: "Update",
+                actionAccessibilityLabel: "Update UI to \(pending)"
             )
         } else {
             setUIBundleBannerVisible(false, animated: true)
@@ -1762,24 +1644,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             let unlocked = await evaluateBiometric(reason: reason)
             return .object(["unlocked": .bool(unlocked)])
 
-        case .demoOpen:
-            return await openDemoWorkspace(initialDeepLink: nil)
-
-        case .demoReset:
-            let wasActive = demoController.isActive
-            let reply = await demoController.reset(autoStartLiveActivity: wasActive)
-            if !wasActive && reply.objectValue?["state"]?.stringValue == "opened" {
-                // Keep Zone A visible when reset is triggered from Settings.
-                await demoController.close()
-            }
-            syncUIBundleBanner()
-            return reply
-
-        case .demoExit:
-            await demoController.close()
-            showZoneA()
-            return .object(["ok": .bool(true)])
-
         case .uiBundleStatus:
             return (await uiBundleManager.status()).toJSONValue()
 
@@ -1799,9 +1663,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             if pinned {
                 clearUIBundleBannerAndPendingReload()
                 zoneASchemeHandler?.updateWWWRoot(bundledZoneARootURL)
-                if demoController.isActive {
-                    await demoController.hotReloadActiveBundle(expectedVersion: updated.activeVersion)
-                }
                 scheduleZoneAReloadForActiveBundle(force: false, yieldFirst: true)
             }
             return updated.toJSONValue()
@@ -1811,9 +1672,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             emitZoneAEvent(.uiBundleUpdated(status: updated))
             clearUIBundleBannerAndPendingReload()
             zoneASchemeHandler?.updateWWWRoot(bundledZoneARootURL)
-            if demoController.isActive {
-                await demoController.hotReloadActiveBundle(expectedVersion: updated.activeVersion)
-            }
             scheduleZoneAReloadForActiveBundle(force: false, yieldFirst: true)
             return updated.toJSONValue()
         }
@@ -1886,12 +1744,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             }
             switch plan {
             case let .openOnline(instance, serverURL, entryURL, session, registry):
-                if demoController.isActive {
-                    await demoController.close()
-                    guard openToken == currentOpenToken else {
-                        return await cancelledOpenReply()
-                    }
-                }
                 await recordDefaultUIBundleManifest(for: serverURL)
                 guard openToken == currentOpenToken else {
                     return await cancelledOpenReply()
@@ -1971,12 +1823,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         initialRegistry: InstanceRegistry
     ) async throws -> (reply: JSONValue, superseded: Bool) {
         activeOpen = ActiveOpen(token: openToken, pairingId: instance.pairingId, generation: generation, probeTask: nil)
-        if demoController.isActive {
-            await demoController.close()
-            guard openToken == currentOpenToken else {
-                return await cancelledOpenReply()
-            }
-        }
         showZoneB()
         let mounted = await instanceManager.beginOptimisticOpen(
             instance: instance,
@@ -2193,12 +2039,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         generation: UInt64?,
         registry: InstanceRegistry
     ) async -> (reply: JSONValue, superseded: Bool) {
-        if demoController.isActive {
-            await demoController.close()
-            guard openToken == currentOpenToken else {
-                return await cancelledOpenReply()
-            }
-        }
         showZoneB()
         let outcome = await instanceManager.openOffline(
             instance: instance,
@@ -2280,39 +2120,11 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         )
     }
 
-    private func openDemoWorkspace(initialDeepLink: LiveActivityDeepLink?) async -> JSONValue {
-        isOpeningDemo = true
-        defer {
-            isOpeningDemo = false
-            nativeIntakeController.scheduleFlush()
-        }
-        cancelActiveOpen(advanceToken: true)
-        instanceManager.deactivateActiveSlot(endLiveActivity: true)
-        activeZoneBStatusBar = nil
-        demoController.updateInsets(currentSafeInsets())
-        demoController.updateConstraints(networkMonitor.currentConstraints())
-        let reply = await demoController.open(initialDeepLink: initialDeepLink)
-        if reply.objectValue?["state"]?.stringValue == "opened" {
-            activeZoneBStatusBar = demoController.statusBarAppearance
-            showZoneB()
-            let status = await uiBundleManager.status()
-            if demoController.isActive {
-                uiBundleUpdateCoordinator.recordExternalStatus(
-                    status,
-                    isWebViewActive: true,
-                    loadedVersion: demoController.loadedUIVersion
-                )
-                syncUIBundleBanner()
-            }
-        }
-        return reply
-    }
-
     #if DEBUG
     /// Opens `--live-url` / `IMP_DEV_LIVE_URL` on launch (Debug builds only).
     /// Reuses an existing paired instance when `baseURL` matches (preserving its Keychain session,
     /// APNs push, and persistent partition while honoring `biometricLock`); otherwise opens the
-    /// host directly in `EmbeddedDemoController`'s isolated `.nonPersistent()` Zone B `WKWebView`.
+    /// host directly in `InstanceViewManager`'s isolated `.nonPersistent()` Zone B slot.
     private func openDebugLiveHostIfConfigured() async -> Bool {
         guard let liveURL = DebugLiveHostConfig.resolve() else { return false }
         if let snapshot = try? await coordinator.loadReconciledRegistry(),
@@ -2331,33 +2143,25 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             }
             return false
         }
-        isOpeningDemo = true
-        defer {
-            isOpeningDemo = false
-            nativeIntakeController.scheduleFlush()
-        }
         cancelActiveOpen(advanceToken: true)
-        instanceManager.deactivateActiveSlot(endLiveActivity: true)
         activeZoneBStatusBar = nil
-        demoController.updateInsets(currentSafeInsets())
-        demoController.updateConstraints(networkMonitor.currentConstraints())
-        guard await demoController.openDebugLiveHost(liveURL) else {
+        guard instanceManager.openDebugLiveHost(liveURL) else {
             return false
         }
-        activeZoneBStatusBar = demoController.statusBarAppearance
+        activeZoneBStatusBar = instanceManager.debugLiveStatusBarAppearance
         showZoneB()
         return true
     }
 
     private func presentDebugLiveHostEscapeSheet(serverURL: NormalizedServerURL) {
-        guard demoController.isActive, presentedViewController == nil else { return }
+        guard instanceManager.debugLiveServerURL != nil, presentedViewController == nil else { return }
         let sheet = UIAlertController(
             title: "Debug Live Host",
             message: serverURL.baseURLString,
             preferredStyle: .actionSheet
         )
         sheet.addAction(UIAlertAction(title: "Reload Live Host", style: .default) { [weak self] _ in
-            self?.demoController.reloadDebugLiveHost()
+            self?.instanceManager.reloadDebugLiveHost()
         })
         if liveActivityManager.isSupported {
             sheet.addAction(UIAlertAction(title: "Dynamic Island Preview…", style: .default) { [weak self] _ in
@@ -2409,6 +2213,15 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             decisionHandler(.cancel)
             return
         }
+        if navigationAction.shouldPerformDownload {
+            let sourceCtx = navigationAction.sourceFrame.makeFrameContext(webViewURL: webView.url)
+            if WebDownloadPolicy.allowsZoneADownload(url: url, sourceFrame: sourceCtx) {
+                decisionHandler(.download)
+            } else {
+                decisionHandler(.cancel)
+            }
+            return
+        }
         if navigationAction.targetFrame?.isMainFrame == true,
            FrameGuard.allowsZoneAMainFrameNavigation(to: url) {
             decisionHandler(.allow)
@@ -2421,6 +2234,33 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                 _ = await self?.presentExternalURL(safe)
             }
         }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+    ) {
+        let policy = WebViewShell.responsePolicy(for: navigationResponse) { url in
+            WebDownloadPolicy.allowsZoneADownloadURL(url)
+        }
+        decisionHandler(policy)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        navigationAction: WKNavigationAction,
+        didBecome download: WKDownload
+    ) {
+        downloadCoordinator.attach(download, from: webView, scope: .zoneA)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        navigationResponse: WKNavigationResponse,
+        didBecome download: WKDownload
+    ) {
+        downloadCoordinator.attach(download, from: webView, scope: .zoneA)
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
@@ -2543,14 +2383,11 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     func nativeIntakeActiveTarget() -> NativeIntakeTarget? {
         guard isViewLoaded else { return nil }
         if !zoneBContainer.isHidden {
-            if demoController.isActive {
-                return demoController.nativeIntakeTarget()
-            }
             return instanceManager.activeNativeIntakeTarget()
         }
-        // Hold pending actions while a Zone B or Demo transition is in flight so
+        // Hold pending actions while a Zone B transition is in flight so
         // they land directly in the opening Workbench (or flush to Zone A on fallback).
-        guard activeOpen == nil, !isOpeningDemo else { return nil }
+        guard activeOpen == nil else { return nil }
         guard zoneAReady || zoneANativeIntakeReady,
               zoneACurrentLoadCommitted,
               let url = zoneAWebView.url,
@@ -2578,61 +2415,10 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         return zoneAWebView
     }
 
-    // MARK: - EmbeddedDemoControllerDelegate
-
-    func embeddedDemoDidRequestExternalURL(_ url: URL) {
-        guard let safe = NormalizedServerURL.validateExternalURL(url.absoluteString) else { return }
-        Task { @MainActor [weak self] in
-            _ = await self?.presentExternalURL(safe)
-        }
-    }
-
-    func embeddedDemoOpenExternal(_ url: URL) async -> Bool {
-        guard let safe = NormalizedServerURL.validateExternalURL(url.absoluteString) else { return false }
-        return await presentExternalURL(safe)
-    }
-
-    func embeddedDemoShareOut(title: String?, text: String?, url: URL?) async -> Bool {
-        await shareOut(title: title, text: text, url: url)
-    }
-
-    func embeddedDemoTriggerHaptic(_ kind: HapticKind) {
-        triggerNativeHaptic(kind)
-    }
-
-    func embeddedDemoDidUpdateStatusBar(_ appearance: StatusBarAppearance) {
-        guard demoController.isActive, !zoneBContainer.isHidden else { return }
-        applyZoneBStatusBar(appearance)
-    }
-
-    func embeddedDemoDidRequestSwitcher() {
-        presentDemoEscapeSheet()
-    }
-
-    func embeddedDemoDidUpdateUIBundle(_ status: UIBundleStatus) {
-        if status.activeSource == .bundled, zoneALoadedSource == .hotReload {
-            zoneASchemeHandler?.updateWWWRoot(bundledZoneARootURL)
-            scheduleZoneAReloadForActiveBundle(force: false)
-        } else if status.activeSource == .hotReload, status.activeVersion != zoneALoadedVersion {
-            scheduleZoneAReloadForActiveBundle(force: false)
-        }
-        emitZoneAEvent(.uiBundleUpdated(status: status))
-        uiBundleUpdateCoordinator.recordExternalStatus(
-            status,
-            isWebViewActive: demoController.isActive,
-            loadedVersion: demoController.loadedUIVersion
-        )
-        syncUIBundleBanner()
-    }
-
     // MARK: - InstanceViewManagerDelegate
 
     func instanceViewManager(_ manager: InstanceViewManager, openExternal url: URL) async -> Bool {
         await presentExternalURL(url)
-    }
-
-    func instanceViewManager(_ manager: InstanceViewManager, shareOutTitle title: String?, text: String?, url: URL?) async -> Bool {
-        await shareOut(title: title, text: text, url: url)
     }
 
     func instanceViewManager(_ manager: InstanceViewManager, triggerHaptic kind: HapticKind) {
@@ -2640,22 +2426,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     func instanceViewManager(_ manager: InstanceViewManager, didUpdateStatusBar appearance: StatusBarAppearance?) {
-        guard !demoController.isActive else { return }
         applyZoneBStatusBar(appearance)
-    }
-
-    private func shareOut(title: String?, text: String?, url: URL?) async -> Bool {
-        var items: [Any] = []
-        if let text, !text.isEmpty {
-            items.append(text)
-        } else if let title, !title.isEmpty {
-            items.append(title)
-        }
-        if let url {
-            items.append(url)
-        }
-        guard !items.isEmpty else { return false }
-        return await presentShareSheet(items: items)
     }
 
     private func triggerNativeHaptic(_ kind: HapticKind) {
@@ -2674,13 +2445,19 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     func instanceViewManagerDidRequestSwitcher(_ manager: InstanceViewManager) {
+        #if DEBUG
+        if let liveURL = manager.debugLiveServerURL {
+            presentDebugLiveHostEscapeSheet(serverURL: liveURL)
+            return
+        }
+        #endif
         showZoneA()
     }
 
     func instanceViewManager(_ manager: InstanceViewManager, didDetachActiveSlot pairingId: String) {
         // Hide Zone B immediately when a wipe detaches the active WKWebView without cancelling
         // the in-flight probe task that is finishing the wipe and reporting its typed abort.
-        if manager.activePairingId == nil && !demoController.isActive {
+        if manager.activePairingId == nil && !manager.hasActiveEphemeralHost {
             hideZoneBContainer()
         }
     }
@@ -2693,7 +2470,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         revoked: Bool
     ) {
         let key = pairingId.lowercased()
-        let isForeground = !demoController.isActive
+        let isForeground = !manager.hasActiveEphemeralHost
             && (manager.activePairingId == nil || manager.activePairingId == key)
             && (activeOpen == nil || activeOpen?.pairingId == key)
         if revoked {
@@ -2736,12 +2513,12 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     // MARK: - BackgroundEngineHostDelegate
 
     func backgroundEngine(_ engine: BackgroundEngineController, didStageDelta delta: StagedDeltaRecord, forPairingId pairingId: String) {
-        guard !demoController.isActive else { return }
+        guard !instanceManager.hasActiveEphemeralHost else { return }
         instanceManager.emitStagedDelta(delta, forPairingId: pairingId)
     }
 
     func backgroundEngine(_ engine: BackgroundEngineController, didSettleOutboxReceipts receipts: [BackgroundOutboxReceipt], forPairingId pairingId: String) {
-        guard !demoController.isActive else { return }
+        guard !instanceManager.hasActiveEphemeralHost else { return }
         instanceManager.emitOutboxReceipts(receipts, forPairingId: pairingId)
     }
 
@@ -2782,7 +2559,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             await self.clearStalePairedHostUIBundleManifest(remaining: result.registry)
             await self.clearStaleDirectStoreSessions(remaining: result.registry)
             await self.emitRegistryUpdated(result.registry)
-            if self.instanceManager.activePairingId == nil && !self.demoController.isActive {
+            if self.instanceManager.activePairingId == nil && !self.instanceManager.hasActiveEphemeralHost {
                 self.showZoneA()
             }
         }
@@ -2792,8 +2569,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         emitZoneAEvent(.uiBundleUpdated(status: status))
         uiBundleUpdateCoordinator.recordExternalStatus(
             status,
-            isWebViewActive: demoController.isActive,
-            loadedVersion: demoController.loadedUIVersion
+            isWebViewActive: false,
+            loadedVersion: nil
         )
         syncUIBundleBanner()
     }
@@ -2803,7 +2580,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     func backgroundEngineIsDemoActive(_ engine: BackgroundEngineController) -> Bool {
-        demoController.isActive
+        instanceManager.hasActiveEphemeralHost
     }
 
     // MARK: - Native Modals & System Helpers
@@ -2820,25 +2597,44 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     private func presentExternalURL(_ url: URL) async -> Bool {
-        guard let safe = NormalizedServerURL.validateExternalURL(url.absoluteString) else {
+        guard let disposition = ImpromptuURI.classifyExternalURL(url) else {
             return false
         }
-        let safari = SFSafariViewController(url: safe)
-        safari.dismissButtonStyle = .done
-        let host = topPresenter()
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            host.present(safari, animated: true) {
-                continuation.resume()
+        switch disposition {
+        case let .routeToZoneAPairing(rawURI):
+            // Hand single-use Cloud Mode B `/?pair=<token>` links to Zone A for mandatory
+            // exact-origin confirmation instead of auto-burning them in SFSafariViewController.
+            showZoneA()
+            emitZoneAEvent(.pairURI(uri: rawURI))
+            return true
+        case let .openInSystemBrowser(safe):
+            return await UIApplication.shared.open(safe)
+        case let .openInSafariViewController(safe):
+            let safari = SFSafariViewController(url: safe)
+            safari.dismissButtonStyle = .done
+            let host = topPresenter()
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                host.present(safari, animated: true) {
+                    continuation.resume()
+                }
             }
+            return true
         }
-        return true
     }
 
     private func presentShareSheet(items: [Any]) async -> Bool {
         let host = topPresenter()
+        guard host.viewIfLoaded?.window != nil,
+              !host.isBeingPresented,
+              !host.isBeingDismissed else {
+            return false
+        }
         return await withCheckedContinuation { continuation in
+            var resumed = false
             let activity = UIActivityViewController(activityItems: items, applicationActivities: nil)
             activity.completionWithItemsHandler = { _, completed, _, _ in
+                guard !resumed else { return }
+                resumed = true
                 continuation.resume(returning: completed)
             }
             configurePopover(activity, sourceView: host.view)
@@ -2913,51 +2709,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     private func configurePopover(_ controller: UIViewController, sourceView: UIView) {
-        if let popover = controller.popoverPresentationController {
-            popover.sourceView = sourceView
-            popover.sourceRect = CGRect(x: sourceView.bounds.midX, y: sourceView.bounds.midY, width: 1, height: 1)
-            popover.permittedArrowDirections = []
-        }
+        WebViewShell.configurePopover(controller, sourceView: sourceView)
     }
 }
 
-extension WKWebView {
-    /// Clears WKWebView outer keyboard-pan offset on a pinned shell while leaving intentional
-    /// user pinch-zoom and WebKit-managed `contentInset` untouched. Runs without UIView
-    /// animations and removes any in-flight `bounds.origin` animation so WebKit's animated
-    /// focus-reveal scroll cannot slide the pinned shell off-screen.
-    func resetKeyboardScrollOffsetIfUnzoomed() {
-        let isZooming = scrollView.isZooming
-        let isZoomBouncing = scrollView.isZoomBouncing
-        let zoomScale = Double(scrollView.zoomScale)
-        if SafeInsets.shouldPinOuterScrollOffset(
-            isZooming: isZooming,
-            isZoomBouncing: isZoomBouncing,
-            zoomScale: zoomScale,
-            offsetX: Double(scrollView.contentOffset.x),
-            offsetY: Double(scrollView.contentOffset.y)
-        ) {
-            UIView.performWithoutAnimation {
-                scrollView.setContentOffset(.zero, animated: false)
-            }
-        }
-        if !isZooming,
-           !isZoomBouncing,
-           zoomScale.isFinite,
-           zoomScale <= 1.01,
-           scrollView.layer.animation(forKey: "bounds.origin") != nil {
-            scrollView.layer.removeAnimation(forKey: "bounds.origin")
-        }
-    }
-}
-
-extension StatusBarRGB {
-    var uiColor: UIColor {
-        UIColor(
-            red: CGFloat(red) / 255.0,
-            green: CGFloat(green) / 255.0,
-            blue: CGFloat(blue) / 255.0,
-            alpha: 1.0
-        )
-    }
-}

@@ -548,7 +548,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
   function syncTheme(pref: ThemePref): void {
     if (appliedScheme === pref) return;
     appliedScheme = pref;
-    // persist: false keeps boot and Try Demo free of localStorage writes;
+    // persist: false keeps Zone A boot free of localStorage writes;
     // Tier 2 InstanceRegistry.prefs.theme is the single source of truth for color scheme.
     setTheme({ scheme: pref }, { persist: false });
     syncThemeColorMeta(pref);
@@ -1112,6 +1112,17 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     ]);
 
     const nodes: HTMLElement[] = [];
+    if (state.bridgeKind === 'unavailable') {
+      nodes.push(
+        callout(
+          doc,
+          'warning',
+          'Native host unavailable',
+          'Open your Impromptu server directly in your browser or install the PWA to connect.',
+          { testId: 'host-unavailable-banner' },
+        ),
+      );
+    }
     const notice = renderNotice(state);
     if (notice) nodes.push(notice);
 
@@ -1370,24 +1381,9 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       ),
     );
 
-    // Docked above-the-fold Try Demo bar (feedback trigger lives in the top-right topbar, matching Workbench).
-    const dock = el(doc, 'div', 'imp-za-dock');
-    dock.dataset['hideOnKb'] = '';
-    const dockStart = el(doc, 'div', 'imp-za-dock-start');
-    dockStart.append(
-      button(doc, 'Try Demo', () => void controller.enterDemo(), {
-        variant: 'outline',
-        leadingIcon: 'play',
-        testId: 'try-demo-btn',
-      }),
-      el(doc, 'span', 'imp-za-dock-hint', 'Offline · sample store'),
-    );
-    dock.append(dockStart);
-
     return {
       topbar,
       main: [scrollPane(doc, 'zone-a.onboarding', 'Connect to your server', nodes, true)],
-      bottombar: dock,
     };
   }
 
@@ -1682,11 +1678,6 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
 
     const dock = el(doc, 'div', 'imp-za-dock imp-za-dock-wide');
     dock.append(
-      button(doc, 'Try Demo', () => void controller.enterDemo(), {
-        variant: 'outline',
-        leadingIcon: 'play',
-        testId: 'try-demo-btn',
-      }),
       button(doc, 'Add server', () => controller.showAddServer(), {
         variant: 'primary',
         leadingIcon: 'plus',
@@ -1919,12 +1910,12 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       settingRow('Device lock', 'app.biometric_lock', 'Prompt for biometrics before opening paired servers.', [bioSw], prefs.biometric_lock),
     );
 
-    const bundleCat = category(doc, 'Web UI & Demo Workspace');
+    const bundleCat = category(doc, 'Web UI');
     bundleCat.appendChild(
       sectionHead(
         doc,
-        'Live UI updates & demo Store',
-        'Verified Impromptu Web UI asset bundles with instant fallback to the app-bundled UI, plus the sample SQLite Store.',
+        'Live UI updates',
+        'Verified Impromptu Web UI asset bundles with instant fallback to the app-bundled UI.',
       ),
     );
     const uiStatus = state.uiBundle;
@@ -2013,23 +2004,6 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       void controller.setUiBundlePinned(checked);
     });
 
-    const demoActions = el(doc, 'div', 'imp-za-btn-row');
-    demoActions.append(
-      button(doc, 'Open Demo', () => void controller.enterDemo(), {
-        variant: 'outline',
-        size: 'sm',
-        disabled: state.demoSession.busy,
-        testId: 'settings-open-demo',
-      }),
-      button(doc, 'Reset Demo Store', () => void controller.resetDemo(), {
-        variant: 'ghost',
-        size: 'sm',
-        leadingIcon: 'refresh-cw',
-        disabled: state.demoSession.busy,
-        testId: 'settings-reset-demo',
-      }),
-    );
-
     bundleControls.push(bundleActions);
 
     bundleCat.append(
@@ -2050,13 +2024,6 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
         'Disable live UI hot-reloads and always serve the version shipped in the app binary.',
         [pinSw],
         Boolean(uiStatus?.pinnedToBundled),
-      ),
-      settingRow(
-        'Sample workspace',
-        'demo.store',
-        'Opens the full Impromptu Web UI backed by the local seeded demo.sqlite Store.',
-        [demoActions],
-        false,
       ),
     );
 
@@ -2146,11 +2113,6 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     prevView = state.view;
     syncTheme(state.registry.prefs.theme);
     root.dataset['zoneAView'] = state.view;
-    if (state.demoSession.active) {
-      root.dataset['demoActive'] = '1';
-    } else {
-      delete root.dataset['demoActive'];
-    }
 
     let frame: ViewFrame;
     switch (state.view) {

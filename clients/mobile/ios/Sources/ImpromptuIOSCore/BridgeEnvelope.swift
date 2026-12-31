@@ -126,12 +126,169 @@ public enum FrameGuard {
 
     /// Decides whether a Zone A main-frame navigation may proceed (`allowNavigation: []`).
     public static func allowsZoneAMainFrameNavigation(to url: URL) -> Bool {
-        let expected = WebOrigin(
+        WebOrigin.from(url: url) == zoneAOrigin
+    }
+
+    public static var zoneAOrigin: WebOrigin {
+        WebOrigin(
             scheme: ImpromptuConstants.zoneAScheme,
             host: ImpromptuConstants.zoneAHost,
             port: nil
         )
-        return WebOrigin.from(url: url) == expected
+    }
+}
+
+/// Pure, fail-closed policy governing `WKDownloadDelegate` downloads across Zone A and Zone B.
+/// Permits only main-frame-initiated same-origin `blob:` and in-scope `<a download>` URLs,
+/// rejecting sandboxed subframes, `blob:null/`, `data:`, cross-origin URLs, and path traversal.
+public enum WebDownloadPolicy {
+    public static let maxExpectedBytes: Int64 = 256 * 1024 * 1024
+    public static let maxFilenameUTF8Bytes = 180
+    public static let fallbackFilename = "download"
+
+    /// Extracts the embedded tuple origin of a `blob:<scheme>://<host>[:<port>]/<id>` URL.
+    /// Rejects opaque `blob:null/...`, embedded credentials, whitespace, and empty paths.
+    public static func blobOrigin(of url: URL) -> WebOrigin? {
+        guard url.scheme?.lowercased() == "blob" else { return nil }
+        let raw = url.absoluteString
+        guard raw.count > 5 else { return nil }
+        let inner = String(raw.dropFirst(5))
+        guard !inner.isEmpty,
+              !inner.contains("\\"),
+              !inner.lowercased().hasPrefix("null/"),
+              let schemeRange = inner.range(of: "://") else {
+            return nil
+        }
+        let afterScheme = inner[schemeRange.upperBound...]
+        let authEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+        guard !afterScheme[..<authEnd].contains("@"),
+              let components = URLComponents(string: inner),
+              components.user == nil,
+              components.password == nil,
+              components.path.count > 1,
+              components.path.hasPrefix("/"),
+              let innerURL = components.url else {
+            return nil
+        }
+        return WebOrigin.from(url: innerURL)
+    }
+
+    /// Allows Zone A downloads strictly from the verified Zone A main frame targeting
+    /// `capacitor://localhost` or `blob:capacitor://localhost/<id>`.
+    public static func allowsZoneADownload(url: URL, sourceFrame: FrameContext) -> Bool {
+        guard (try? FrameGuard.verifyZoneA(sourceFrame)) != nil else { return false }
+        return allowsZoneADownloadURL(url)
+    }
+
+    /// Validates a Zone A download URL (used for main-frame responses without a source frame).
+    public static func allowsZoneADownloadURL(_ url: URL) -> Bool {
+        if let origin = blobOrigin(of: url) {
+            return origin == FrameGuard.zoneAOrigin
+        }
+        return FrameGuard.allowsZoneAMainFrameNavigation(to: url)
+    }
+
+    /// Allows Zone B downloads strictly from the verified paired main frame targeting
+    /// `(pairedOrigin, base_path)` or `blob:<pairedOrigin>/<id>`.
+    public static func allowsZoneBDownload(
+        url: URL,
+        sourceFrame: FrameContext,
+        pairedServer: NormalizedServerURL
+    ) -> Bool {
+        guard (try? FrameGuard.verifyZoneB(sourceFrame, pairedServer: pairedServer)) != nil else {
+            return false
+        }
+        return allowsZoneBDownloadURL(url, pairedServer: pairedServer)
+    }
+
+    /// Validates a Zone B download URL (used for main-frame responses without a source frame).
+    public static func allowsZoneBDownloadURL(_ url: URL, pairedServer: NormalizedServerURL) -> Bool {
+        if let origin = blobOrigin(of: url) {
+            return origin == pairedServer.origin
+        }
+        return FrameGuard.allowsZoneBMainFrameNavigation(to: url, pairedServer: pairedServer)
+    }
+
+    /// Allows HTTP redirects during a Zone A download only within `capacitor://localhost`.
+    public static func allowsZoneARedirect(to url: URL) -> Bool {
+        FrameGuard.allowsZoneAMainFrameNavigation(to: url)
+    }
+
+    /// Allows HTTP redirects during a Zone B download only within `(pairedOrigin, base_path)`.
+    public static func allowsZoneBRedirect(to url: URL, pairedServer: NormalizedServerURL) -> Bool {
+        FrameGuard.allowsZoneBMainFrameNavigation(to: url, pairedServer: pairedServer)
+    }
+
+    /// Rejects responses advertising a payload larger than `maxExpectedBytes` (allowing `-1` unknown).
+    public static func allowsExpectedContentLength(_ expectedBytes: Int64) -> Bool {
+        expectedBytes <= 0 || expectedBytes <= maxExpectedBytes
+    }
+
+    /// Sanitizes an untrusted `suggestedFilename` into a single safe basename inside a temp dir.
+    public static func sanitizeFilename(_ suggested: String) -> String {
+        let unified = suggested.replacingOccurrences(of: "\\", with: "/")
+        let lastSegment = unified.split(separator: "/", omittingEmptySubsequences: false).last.map(String.init) ?? ""
+        var cleanedScalars = String.UnicodeScalarView()
+        cleanedScalars.reserveCapacity(lastSegment.unicodeScalars.count)
+        for scalar in lastSegment.unicodeScalars {
+            if scalar.value <= 0x1F || scalar.value == 0x7F {
+                continue
+            }
+            if scalar == ":" {
+                cleanedScalars.append("_")
+            } else {
+                cleanedScalars.append(scalar)
+            }
+        }
+        var name = String(cleanedScalars).trimmingCharacters(in: .whitespacesAndNewlines)
+        while let first = name.first, first == "." || first.isWhitespace || first.isNewline {
+            name.removeFirst()
+        }
+        name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name != ".", name != ".." else {
+            return fallbackFilename
+        }
+        if name.utf8.count <= maxFilenameUTF8Bytes {
+            return name
+        }
+        var stem = name
+        var ext = ""
+        if let dotIdx = name.lastIndex(of: "."), dotIdx > name.startIndex {
+            let candidateExt = String(name[dotIdx...])
+            if candidateExt.utf8.count <= 16,
+               candidateExt.unicodeScalars.allSatisfy({ $0.isASCII }) {
+                stem = String(name[..<dotIdx])
+                ext = candidateExt
+            }
+        }
+        let budget = max(1, maxFilenameUTF8Bytes - ext.utf8.count)
+        var truncated = ""
+        var used = 0
+        for ch in stem {
+            let len = ch.utf8.count
+            if used + len > budget { break }
+            truncated.append(ch)
+            used += len
+        }
+        if truncated.isEmpty {
+            return fallbackFilename + ext
+        }
+        return truncated + ext
+    }
+}
+
+/// Pure user-activation check for outbound external links triggered from `WKWebView`.
+/// WebKit already gates `createWebViewWith` (`window.open`) on transient activation because
+/// `javaScriptCanOpenWindowsAutomatically = false`, so VoiceOver may open both `.linkActivated`
+/// links and new-window actions without having delivered a raw `UITouch` to the recognizer.
+public enum ExternalLinkActivationPolicy {
+    public static func isAllowed(
+        consumedGesture: Bool,
+        isVoiceOverRunning: Bool,
+        isLinkActivated: Bool,
+        isNewWindow: Bool
+    ) -> Bool {
+        consumedGesture || (isVoiceOverRunning && (isLinkActivated || isNewWindow))
     }
 }
 
@@ -161,7 +318,7 @@ public struct TokenBucket: Equatable, Sendable {
     }
 }
 
-/// Native-side recent user activation gate for `openExternal`, `share.out`, and `clearShellCache`.
+/// Native-side recent user activation gate for `openExternal` and `clearShellCache`.
 public struct UserActivationGate: Equatable, Sendable {
     public let windowSeconds: TimeInterval
     private var lastActivation: TimeInterval?
@@ -288,9 +445,6 @@ public enum ZoneARequest: Equatable, Sendable {
     case systemOpenExternal(url: URL)
     case systemReportIssue(pairingId: String?, baseURL: String?, summary: String)
     case biometricUnlock(reason: String)
-    case demoOpen
-    case demoReset
-    case demoExit
     case uiBundleStatus
     case uiBundleCheck(manifestURL: String?)
     case uiBundleApply
@@ -453,15 +607,6 @@ public enum ZoneARequest: Equatable, Sendable {
             }
             return .biometricUnlock(reason: String(reason.trimmingCharacters(in: .whitespacesAndNewlines).prefix(256)))
 
-        case "demo.open":
-            return .demoOpen
-
-        case "demo.reset":
-            return .demoReset
-
-        case "demo.exit":
-            return .demoExit
-
         case "uiBundle.status":
             return .uiBundleStatus
 
@@ -529,7 +674,6 @@ public enum ZoneANativeEvent: Equatable, Sendable {
     case pairURI(uri: String)
     case deepLink(instanceId: String, route: InstanceRoute)
     case pairingDeepLink(pairingId: String, instanceId: String, route: InstanceRoute)
-    case demoExited
     case uiBundleUpdated(status: UIBundleStatus)
     case hostConstraints(HostConstraints)
 
@@ -565,10 +709,6 @@ public enum ZoneANativeEvent: Equatable, Sendable {
                 "pairingId": .string(pairingId.lowercased()),
                 "instanceId": .string(instanceId),
                 "route": route.toJSONValue(),
-            ])
-        case .demoExited:
-            return .object([
-                "type": .string("demo_exited"),
             ])
         case let .uiBundleUpdated(status):
             return .object([
@@ -613,6 +753,43 @@ public struct StatusBarRGB: Equatable, Sendable {
         self.red = red
         self.green = green
         self.blue = blue
+    }
+}
+
+/// Pure appearance-scoping policy ensuring Zone A's `ThemePreference` never overrides the
+/// `UIWindow` or locks Zone B's `system` theme away from the OS `prefers-color-scheme`.
+public enum HostAppearancePolicy {
+    /// Window, root controller, and Zone B container always follow the OS trait collection.
+    public static let windowThemeOverride: ThemePreference = .system
+
+    public static func resolvedStatusBarStyle(
+        isZoneBVisible: Bool,
+        zoneBAppearance: StatusBarAppearance?,
+        zoneATheme: ThemePreference
+    ) -> StatusBarStyle {
+        if isZoneBVisible {
+            return zoneBAppearance?.style ?? .auto
+        }
+        switch zoneATheme {
+        case .dark: return .lightContent
+        case .light: return .darkContent
+        case .system: return .auto
+        }
+    }
+
+    public static func resolvedBannerTheme(
+        isZoneBVisible: Bool,
+        zoneBAppearance: StatusBarAppearance?,
+        zoneATheme: ThemePreference
+    ) -> ThemePreference {
+        if isZoneBVisible {
+            switch zoneBAppearance?.style {
+            case .lightContent: return .dark
+            case .darkContent: return .light
+            case .auto, .none: return .system
+            }
+        }
+        return zoneATheme
     }
 }
 
@@ -700,6 +877,19 @@ public struct SafeInsets: Equatable, Sendable {
         return max(0, viewMaxY - max(viewMinY, keyboardMinY))
     }
 
+    /// Returns `true` when a pinned-shell `WKWebView` outer scroll view is neither actively
+    /// zooming nor settled at a pinch-zoom scale above `1.01`.
+    public static func isOuterScrollUnzoomed(
+        isZooming: Bool,
+        isZoomBouncing: Bool,
+        zoomScale: Double
+    ) -> Bool {
+        !isZooming
+            && !isZoomBouncing
+            && zoomScale.isFinite
+            && zoomScale <= 1.01
+    }
+
     /// Returns `true` when an unzoomed pinned-shell `WKWebView` outer scroll view drifted away
     /// from `(0, 0)` and should be snapped back, leaving active or settled pinch-zoom intact.
     public static func shouldPinOuterScrollOffset(
@@ -709,15 +899,15 @@ public struct SafeInsets: Equatable, Sendable {
         offsetX: Double,
         offsetY: Double
     ) -> Bool {
-        !isZooming
-            && !isZoomBouncing
-            && zoomScale.isFinite
-            && zoomScale <= 1.01
-            && (offsetX != 0 || offsetY != 0)
+        isOuterScrollUnzoomed(
+            isZooming: isZooming,
+            isZoomBouncing: isZoomBouncing,
+            zoomScale: zoomScale
+        ) && (offsetX != 0 || offsetY != 0)
     }
 
     /// Resolves the next docked keyboard height and whether all pinned `WKWebView` surfaces
-    /// (Zone A, Zone B, and Demo) must re-sync insets and/or reset outer scroll offsets.
+    /// (Zone A and Zone B) must re-sync insets and/or reset outer scroll offsets.
     /// `didChangeFrame` and `didHide` always re-sync all surfaces so post-animation layout
     /// shrink or silent `visualViewport` restoration cannot leave stale padding on `<imp-shell>`.
     public static func keyboardTransition(
@@ -838,7 +1028,6 @@ public enum ImpHostRequest: Equatable, Sendable {
     case pushGetStatus
     case pushEnable(mode: PushMode)
     case pushDisable
-    case shareOut(title: String?, text: String?, url: URL?)
     case hapticsTrigger(kind: HapticKind)
     case statusBarSetStyle(StatusBarAppearance)
     case liveActivity(LiveActivityBridgeRequest)
@@ -865,7 +1054,7 @@ public enum ImpHostRequest: Equatable, Sendable {
 
     public var requiresUserActivation: Bool {
         switch self {
-        case .openExternal, .shareOut, .offlineClearShellCache:
+        case .openExternal, .offlineClearShellCache:
             return true
         default:
             return false
@@ -909,20 +1098,6 @@ public enum ImpHostRequest: Equatable, Sendable {
             return .pushEnable(mode: mode)
         case "push.disable":
             return .pushDisable
-        case "share.out":
-            let title = try optionalString(args, key: "title", maxChars: 512)
-            let text = try optionalString(args, key: "text", maxChars: 16_384)
-            var url: URL?
-            if let rawURL = try optionalString(args, key: "url", maxChars: 8_192), !rawURL.isEmpty {
-                guard let valid = NormalizedServerURL.validateExternalURL(rawURL) else {
-                    throw BridgeError.invalidURL
-                }
-                url = valid
-            }
-            guard title != nil || text != nil || url != nil else {
-                throw BridgeError.invalidArguments("share.out requires title, text, or url")
-            }
-            return .shareOut(title: title, text: text, url: url)
         case "haptics.trigger":
             guard let raw = args["kind"]?.stringValue, let kind = HapticKind(rawValue: raw) else {
                 throw BridgeError.invalidArguments("haptics.trigger kind is invalid")
@@ -1424,7 +1599,6 @@ public enum ImpHostScripts {
             memoryWarning: new Set(),
             insets: new Set(),
             constraints: new Set(),
-            share: new Set(),
             stagedDelta: new Set(),
             outboxReceipts: new Set(),
           };
@@ -1609,9 +1783,9 @@ public enum ImpHostScripts {
             const root = document && document.documentElement;
             if (!root) return effKb;
             if (typeof root.setAttribute === 'function') {
-              if (typeof root.getAttribute !== 'function' || root.getAttribute('data-imp-host') !== 'ios') {
-                root.setAttribute('data-imp-host', 'ios');
-              }
+              // Keep raw keyboard/host-height metadata for older servers' ios_shell_warm.ts
+              // deduplication, without stamping a host-layout attribute or overriding keyboard CSS
+              // (canonical PWA <imp-shell> owns keyboard sizing via visualViewport + 100dvh).
               root.setAttribute('data-imp-host-kb', String(ins.keyboard));
               if (insetHostH > 0) {
                 root.setAttribute('data-imp-host-height', String(insetHostH));
@@ -1624,7 +1798,6 @@ public enum ImpHostScripts {
             root.style.setProperty('--imp-inset-right', ins.right + 'px');
             root.style.setProperty('--imp-inset-bottom', ins.bottom + 'px');
             root.style.setProperty('--imp-inset-left', ins.left + 'px');
-            root.style.setProperty('--imp-inset-kb', effKb + 'px');
             return effKb;
           }
           const HEX6 = /^#[0-9a-fA-F]{6}$/;
@@ -1929,8 +2102,6 @@ public enum ImpHostScripts {
               currentConstraints = normalizeConstraints(payload);
               applyConstraintState(currentConstraints);
               emit(listeners.constraints, currentConstraints, true);
-            } else if (kind === 'share' && payload && typeof payload === 'object') {
-              emit(listeners.share, freeze(Object.assign({}, payload)), true);
             } else if (kind === 'stagedDelta' && !IS_DEMO_CONTEXT && (capSet.has('background.delta_v1') || capSet.has('background.v1')) && payload && typeof payload === 'object' && !Array.isArray(payload)) {
               emit(listeners.stagedDelta, freeze(Object.assign({}, payload)), true);
             } else if (kind === 'outboxReceipts' && !IS_DEMO_CONTEXT && (capSet.has('background.outbox_v1') || capSet.has('background.v1')) && Array.isArray(payload)) {
@@ -2200,10 +2371,6 @@ public enum ImpHostScripts {
               enable: (mode) => call('push.enable', { mode }).then((r) => Boolean(r && r.enabled)),
               disable: () => call('push.disable', {}).then(() => undefined),
             }),
-            share: freeze({
-              out: (item) => call('share.out', item || {}).then((r) => Boolean(r && r.shared)),
-              onIncoming: (fn) => subscribe(listeners.share, fn, false),
-            }),
             haptics: freeze({
               trigger: (kind) => { call('haptics.trigger', { kind }).catch(() => {}); },
             }),
@@ -2268,4 +2435,22 @@ public enum ImpHostScripts {
     private static func jsonLiteral(_ value: JSONValue) -> String {
         (try? value.encodeString()) ?? "null"
     }
+
+    /// Shared Zone A safe-area + outer-scroll resync script. Never stamps `data-imp-host` or
+    /// injects `--imp-inset-kb`; `<imp-shell>` owns keyboard sizing via `visualViewport` + `100dvh`.
+    public static let zoneASafeAreaSyncScript: String = """
+    const root = document.documentElement;
+    if (root) {
+      root.style.setProperty('--imp-inset-top', top + 'px');
+      root.style.setProperty('--imp-inset-right', right + 'px');
+      root.style.setProperty('--imp-inset-bottom', bottom + 'px');
+      root.style.setProperty('--imp-inset-left', left + 'px');
+      const vv = window.visualViewport;
+      const vvPan = Boolean(vv && ((vv.offsetTop || 0) > 0 || (vv.offsetLeft || 0) > 0));
+      if ((!vv || vv.scale <= 1.01) && (window.scrollX !== 0 || window.scrollY !== 0 || vvPan)) {
+        window.scrollTo(0, 0);
+      }
+      window.dispatchEvent(new Event('resize'));
+    }
+    """
 }

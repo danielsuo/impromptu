@@ -99,7 +99,7 @@ jobs:
     name: Bundle, Rust Tests & Contract Checks
     needs: [changes]
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/mobile-v') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.ios_touched == 'true')
-    # Build the frontend, Zone A, signed ui-bundle, and demo.sqlite ONCE on fast
+    # Build the frontend, Zone A, and signed ui-bundle ONCE on fast
     # Linux (plus portable Rust/TS/shell suites) so macOS xcode-27 never repeats
     # Node/tsc or host `--features demo` compilation.
     runs-on: ubuntu-24.04
@@ -204,7 +204,7 @@ jobs:
           restore-keys: |
             v1-mobile-rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust_key.outputs.rustc_hash }}-
 
-      - name: Build frontend, sync Zone A & pack verified UI + demo.sqlite
+      - name: Build frontend, sync Zone A & pack verified UI bundle
         if: steps.supersede.outputs.superseded != 'true'
         id: bundle
         env:
@@ -219,7 +219,6 @@ jobs:
           set +x
           export PYTHONDONTWRITEBYTECODE=1
           export TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc"
-          export IMP_SYNC_DEMO_STORE=1
           BUNDLE_SIGNED="false"
           if [[ "${EVENT_NAME}" == "pull_request" ]]; then
             # Never touch OTA signing secrets on pull_request.
@@ -242,7 +241,7 @@ jobs:
           fi
           ./clients/mobile/ios/scripts/sync_web_phase.sh --sync-only --force-build
           test -s clients/mobile/www/index.html
-          test -s clients/mobile/bundle/demo.sqlite
+          test ! -e clients/mobile/bundle/demo.sqlite
           test -s clients/mobile/bundle/ui-bundle/ui-bundle-manifest.json
           test -s clients/mobile/bundle/ui-bundle/ui/dist/asset_manifest.json
 
@@ -257,13 +256,15 @@ jobs:
           # Verify bundled UI manifest integrity, SHA-256 parity, Ed25519 signature
           # (when pinned on non-PR runs), and min_app_version <= archive MARKETING_VERSION.
           DEMO_BIN="${PWD}/clients/mobile/rust/target/debug/imp-mobile-demo"
+          if [[ ! -x "${DEMO_BIN}" ]]; then
+            cargo build --manifest-path clients/mobile/rust/Cargo.toml --target-dir clients/mobile/rust/target --features demo --bin imp-mobile-demo
+          fi
           test -x "${DEMO_BIN}"
           VERIFY_ARGS=(verify-bundle --dir clients/mobile/bundle/ui-bundle --app-version "${VERSION}")
           if [[ "${BUNDLE_SIGNED}" == "true" ]]; then
             VERIFY_ARGS+=(--public-key-hex "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX}")
           fi
           "${DEMO_BIN}" "${VERIFY_ARGS[@]}" >/dev/null
-          "${DEMO_BIN}" verify-store --db clients/mobile/bundle/demo.sqlite >/dev/null
 
           # Snapshot the exact verified bundle immediately and pin its SHA-256
           # for the downstream xcode-27 job (uploaded only after tests pass).
@@ -430,7 +431,7 @@ jobs:
           rm -rf clients/mobile/www clients/mobile/bundle
           tar -xzf "${TAR_PATH}"
           test -s clients/mobile/www/index.html
-          test -s clients/mobile/bundle/demo.sqlite
+          test ! -e clients/mobile/bundle/demo.sqlite
           test -s clients/mobile/bundle/ui-bundle/ui-bundle-manifest.json
           test -s clients/mobile/bundle/ui-bundle/ui/dist/asset_manifest.json
 
@@ -477,7 +478,7 @@ jobs:
           test -s "${APP_BUNDLE}/www/index.html"
           test -s "${APP_BUNDLE}/ui-bundle/ui-bundle-manifest.json"
           test -s "${APP_BUNDLE}/ui-bundle/ui/dist/asset_manifest.json"
-          test -s "${APP_BUNDLE}/demo.sqlite"
+          test ! -e "${APP_BUNDLE}/demo.sqlite"
           test -d "${APP_BUNDLE}/PlugIns/ImpromptuLiveActivityExtension.appex"
           test -s "${APP_BUNDLE}/PlugIns/ImpromptuLiveActivityExtension.appex/Info.plist"
           test -s "${APP_BUNDLE}/PlugIns/ImpromptuLiveActivityExtension.appex/PrivacyInfo.xcprivacy"
@@ -648,7 +649,7 @@ jobs:
           rm -rf clients/mobile/www clients/mobile/bundle
           tar -xzf "${TAR_PATH}"
           test -s clients/mobile/www/index.html
-          test -s clients/mobile/bundle/demo.sqlite
+          test ! -e clients/mobile/bundle/demo.sqlite
           test -s clients/mobile/bundle/ui-bundle/ui-bundle-manifest.json
           test -s clients/mobile/bundle/ui-bundle/ui/dist/asset_manifest.json
 
@@ -698,7 +699,7 @@ jobs:
           test -s "${APP_BUNDLE}/www/index.html"
           test -s "${APP_BUNDLE}/ui-bundle/ui-bundle-manifest.json"
           test -s "${APP_BUNDLE}/ui-bundle/ui/dist/asset_manifest.json"
-          test -s "${APP_BUNDLE}/demo.sqlite"
+          test ! -e "${APP_BUNDLE}/demo.sqlite"
           test -d "${APP_BUNDLE}/PlugIns/ImpromptuLiveActivityExtension.appex"
           test -s "${APP_BUNDLE}/PlugIns/ImpromptuLiveActivityExtension.appex/Info.plist"
           test -s "${APP_BUNDLE}/PlugIns/ImpromptuLiveActivityExtension.appex/PrivacyInfo.xcprivacy"

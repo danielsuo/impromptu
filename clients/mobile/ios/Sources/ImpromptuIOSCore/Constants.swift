@@ -8,7 +8,7 @@ import CoreFoundation
 public enum ImpromptuConstants {
     public static let defaultBundleIdentifier = "is.suo.impromptu"
     public static let defaultAppGroupIdentifier = "group.is.suo.impromptu"
-    public static let defaultAppVersion = "0.0.2671"
+    public static let defaultAppVersion = "0.0.2672"
     public static let platformName = "ios"
     public static let serviceName = "impromptu"
     public static let urlScheme = "impromptu"
@@ -98,7 +98,6 @@ public enum ImpromptuConstants {
         "push.relay_wake_v1",
         "background.delta_v1",
         "background.outbox_v1",
-        "share.out_v1",
         "haptics.v1",
         "lifecycle.v1",
         "insets.v1",
@@ -108,12 +107,11 @@ public enum ImpromptuConstants {
         "offline.shell_warm_v1",
         "switcher.v1",
     ]
-    /// Capabilities exposed in embedded offline Demo Mode (`EmbeddedDemoServer.swift`):
-    /// activates inline Workbench `Switch server`, document-start safe-area insets, live
-    /// low-data/low-power host constraints, live status-bar theme sync, local Dynamic Island
-    /// Live Activities, share, and haptics, while omitting remote session auth and offline SW warming.
+    /// Capabilities exposed in isolated, unpaired demo/Debug-host contexts:
+    /// activates inline Workbench `Switch server`, safe-area insets, live low-data/low-power
+    /// host constraints, live status-bar theme sync, local Dynamic Island Live Activities,
+    /// and haptics, while omitting remote session auth, push, background, and offline warming.
     public static let impHostDemoCapabilities: [String] = [
-        "share.out_v1",
         "haptics.v1",
         "insets.v1",
         "constraints.v1",
@@ -163,8 +161,7 @@ public enum ImpromptuConstants {
     public static let minInstanceViewLRUCapacity = 1
     public static let maxInstanceViewLRUCapacity = 2
 
-    /// Embedded Demo Mode & content-hashed live UI hot-reload constants (§2.5–§2.6).
-    public static let bundledDemoStoreFile = "demo.sqlite"
+    /// Content-hashed live UI hot-reload constants (§2.5–§2.6).
     public static let bundledUIBundleDirectory = "ui-bundle"
     public static let bundledZoneADirectory = "www"
     public static let zoneAEntryPointFile = "index.html"
@@ -217,6 +214,9 @@ public enum ImpromptuConstants {
         "proxy_headers",
         "auth_token",
         "imp_ui_session",
+        "imp_ui_device",
+        "__Host-imp_ui_session",
+        "__Host-imp_ui_device",
     ]
 
     /// Headers that user-configured per-instance SSO proxy headers may never override.
