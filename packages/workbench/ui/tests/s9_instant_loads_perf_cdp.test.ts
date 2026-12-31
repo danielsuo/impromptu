@@ -26,7 +26,8 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import {
   Agent as HttpAgent,
   type IncomingMessage,
@@ -56,6 +57,15 @@ import type { InboundSyncEvent, StateStorage, SyncTransport } from '../../../../
 import type * as StateOpsMod from '../../../../clients/web/core/state_ops.ts';
 import type * as SwMod from '../../../../clients/web/core/sw.ts';
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import {
+  dsCommit,
+  dsEnsureTables,
+  dsSeedTask,
+  MODELS_TABLE_SPEC,
+  QUOTA_PROFILES_TABLE_SPEC,
+  QUOTA_SNAPSHOTS_TABLE_SPEC,
+  storeV1Url,
+} from '../../../../clients/web/tests/direct_store_seed.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(TEST_DIR, '../../../..');
@@ -87,9 +97,10 @@ const DOM_MOBILE_TARGET = 3_000;
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
-function removeTmpDir(dir: string): void {
+async function removeTmpDir(dir: string): Promise<void> {
+  if (!dir) return;
   try {
-    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   } catch {
     // Best-effort cleanup if a dying headless Chrome helper briefly races unlink.
   }
@@ -223,6 +234,9 @@ async function launchChrome(chromeBin: string, prefix: string): Promise<{
       '--no-sandbox',
       '--disable-gpu',
       '--disable-dev-shm-usage',
+      '--disable-background-networking',
+      '--disable-extensions',
+      '--disable-component-update',
       '--no-first-run',
       '--no-default-browser-check',
       `--user-data-dir=${userDataDir}`,
@@ -248,25 +262,27 @@ async function launchChrome(chromeBin: string, prefix: string): Promise<{
       cdp,
       async close() {
         cdp.close();
-        if (proc.exitCode === null) {
+        if (proc.exitCode === null && proc.signalCode === null) {
+          const exited = new Promise<void>((r) => proc.once('exit', () => r()));
           proc.kill('SIGTERM');
-          await Promise.race([new Promise((r) => proc.once('exit', r)), sleep(1_500)]);
-          if (proc.exitCode === null) {
+          await Promise.race([exited, sleep(3_000)]);
+          if (proc.exitCode === null && proc.signalCode === null) {
             proc.kill('SIGKILL');
-            await Promise.race([new Promise((r) => proc.once('exit', r)), sleep(1_000)]);
+            await Promise.race([exited, sleep(2_000)]);
           }
         }
         proc.unref();
-        removeTmpDir(userDataDir);
+        await removeTmpDir(userDataDir);
       },
     };
   } catch (err) {
-    if (proc.exitCode === null) {
+    if (proc.exitCode === null && proc.signalCode === null) {
+      const exited = new Promise<void>((r) => proc.once('exit', () => r()));
       proc.kill('SIGKILL');
-      await Promise.race([new Promise((r) => proc.once('exit', r)), sleep(1_000)]);
+      await Promise.race([exited, sleep(2_000)]);
     }
     proc.unref();
-    removeTmpDir(userDataDir);
+    await removeTmpDir(userDataDir);
     throw err;
   }
 }
@@ -290,8 +306,21 @@ interface LiveServerHandle {
   readonly proxyUrl: string;
   readonly log: ProxyRecord[];
   readonly activeSse: Set<ServerResponse>;
-  delayUrl: ((url: string) => number) | null;
+  delayUrl: ((url: string, reqBody: string) => number) | null;
   close(): Promise<void>;
+}
+
+function isStoreReadUrl(url: string): boolean {
+  return url.startsWith('/api/read') || /^\/stores\/[^/]+\/api\/v1\/read(?:\?|$)/.test(url);
+}
+function isStoreQueryUrl(url: string): boolean {
+  return /^\/stores\/[^/]+\/api\/v1\/query(?:\?|$)/.test(url);
+}
+function isStoreEventsUrl(url: string): boolean {
+  return url.startsWith('/api/events') || /^\/stores\/[^/]+\/api\/v1\/(?:relay\/)?events(?:\?|$)/.test(url);
+}
+function isApiUrl(url: string): boolean {
+  return url.startsWith('/api/') || /^\/stores\/[^/]+\/api\//.test(url);
 }
 
 async function startProxiedImpServer(
@@ -321,6 +350,7 @@ async function startProxiedImpServer(
     IMP_STORE_NO_DAEMON: '1',
     ...extraEnv,
   });
+  if (env['IMP_UI_ASSETS_ROOT'] === '') delete env['IMP_UI_ASSETS_ROOT'];
   let srvLog = '';
   const srv: ChildProcess = spawn(
     impBin,
@@ -358,7 +388,7 @@ async function startProxiedImpServer(
         method,
         url,
         status: 0,
-        reqBody: url.startsWith('/api/read') ? raw.toString('utf8') : '',
+        reqBody: (isStoreReadUrl(url) || isStoreQueryUrl(url)) ? raw.toString('utf8') : '',
         hasInm: Boolean(req.headers['if-none-match']),
         etag: '',
         vary: '',
@@ -366,7 +396,7 @@ async function startProxiedImpServer(
         bytes: 0,
       };
       log.push(rec);
-      const forward = (): void => {
+      const forward = (retried = false): void => {
         if (proxyClosed) {
           if (!res.headersSent) res.writeHead(502);
           res.end();
@@ -379,7 +409,7 @@ async function startProxiedImpServer(
             rec.etag = String(upRes.headers['etag'] ?? '');
             rec.vary = String(upRes.headers['vary'] ?? '');
             rec.cacheControl = String(upRes.headers['cache-control'] ?? '');
-            if (url.startsWith('/api/events')) {
+            if (isStoreEventsUrl(url)) {
               activeSse.add(res);
               res.on('close', () => activeSse.delete(res));
             }
@@ -388,7 +418,13 @@ async function startProxiedImpServer(
             upRes.pipe(res);
           },
         );
-        up.on('error', () => {
+        up.on('error', (err: NodeJS.ErrnoException) => {
+          if (!retried && !res.headersSent && !proxyClosed && up.reusedSocket && (method === 'GET' || method === 'HEAD')) {
+            forward(true);
+            return;
+          }
+          rec.status = 502;
+          rec.reqBody = `proxy-err:${err.code ?? err.message}`;
           if (!res.headersSent) res.writeHead(502);
           res.end();
         });
@@ -397,7 +433,7 @@ async function startProxiedImpServer(
         });
         up.end(raw);
       };
-      const delayMs = handleRef?.delayUrl?.(url) ?? 0;
+      const delayMs = handleRef?.delayUrl?.(url, rec.reqBody) ?? 0;
       if (delayMs > 0) {
         const tm = setTimeout(() => { delayTimers.delete(tm); forward(); }, delayMs);
         tm.unref();
@@ -420,18 +456,19 @@ async function startProxiedImpServer(
     upAgent.destroy();
     proxy.closeAllConnections?.();
     await new Promise<void>((r) => proxy.close(() => r()));
-    if (srv.exitCode === null) {
+    if (srv.exitCode === null && srv.signalCode === null) {
+      const exited = new Promise<void>((r) => srv.once('exit', () => r()));
       srv.kill('SIGTERM');
-      await Promise.race([new Promise((r) => srv.once('exit', r)), sleep(2_000)]);
-      if (srv.exitCode === null) {
+      await Promise.race([exited, sleep(2_000)]);
+      if (srv.exitCode === null && srv.signalCode === null) {
         srv.kill('SIGKILL');
-        await Promise.race([new Promise((r) => srv.once('exit', r)), sleep(1_000)]);
+        await Promise.race([exited, sleep(1_000)]);
       }
     }
     srv.stdout?.destroy();
     srv.stderr?.destroy();
     srv.unref();
-    removeTmpDir(tmp);
+    await removeTmpDir(tmp);
   };
 
   try {
@@ -452,6 +489,9 @@ async function startProxiedImpServer(
 function isFullStoreEdgesDump(payload: unknown): boolean {
   if (!payload || typeof payload !== 'object') return false;
   const obj = payload as Record<string, unknown>;
+  if (obj['read'] && typeof obj['read'] === 'object') {
+    return isFullStoreEdgesDump(obj['read']);
+  }
   const edges = obj['Edges'];
   if (edges && typeof edges === 'object') {
     const e = edges as Record<string, unknown>;
@@ -468,7 +508,7 @@ function isFullStoreEdgesDump(payload: unknown): boolean {
 function countFullEdgeDumps(records: readonly ProxyRecord[]): number {
   let hits = 0;
   for (const r of records) {
-    if (!r.url.startsWith('/api/read') || !r.reqBody) continue;
+    if (!isStoreReadUrl(r.url) || !r.reqBody) continue;
     try {
       if (isFullStoreEdgesDump(JSON.parse(r.reqBody))) hits += 1;
     } catch {
@@ -481,7 +521,7 @@ function countFullEdgeDumps(records: readonly ProxyRecord[]): number {
 function findDuplicateApiGets(records: readonly ProxyRecord[]): Array<[string, number]> {
   const counts = new Map<string, number>();
   for (const r of records) {
-    if (r.method !== 'GET' || !r.url.startsWith('/api/') || r.url.startsWith('/api/events')) continue;
+    if (r.method !== 'GET' || !isApiUrl(r.url) || isStoreEventsUrl(r.url)) continue;
     counts.set(r.url, (counts.get(r.url) ?? 0) + 1);
   }
   return [...counts.entries()].filter(([, n]) => n > 1);
@@ -1214,7 +1254,8 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
       return;
     }
 
-    // 3a. Multi-viewer trusted-proxy + auth-token server: HTTP/2, bfcache GET /, viewer-scoped private ETags.
+    // 3a. Multi-viewer trusted-proxy + auth-token server: HTTP/2, stateless bfcache GET /,
+    //     and auth-fenced viewer-scoped private ETags on Direct-Store `/stores/default/api/v1/*`.
     const authToken = 's9-viewer-etag-secret-token';
     const srv = await startProxiedImpServer(
       impBin,
@@ -1224,7 +1265,13 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
         'user_name = "alice"',
         'hot_reload = false',
         'trusted_proxies = ["127.0.0.1/32"]',
-        '[flywheel]',
+        '[store.http]',
+        'trusted_proxies = ["127.0.0.1/32"]',
+        '[store.http.auth.proxy]',
+        'enabled = true',
+        'header = "x-auth-request-email"',
+        'allowed_domains = ["example.com"]',
+        '[plugins.flywheel]',
         'enabled = true',
         '',
       ].join('\n'),
@@ -1232,45 +1279,56 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
       { IMP_UI_TOKEN: authToken },
     );
     try {
-      const cookieHdr = `imp_ui_auth=${authToken}`;
-      const aliceHdrs = { cookie: cookieHdr, 'x-forwarded-user': 'alice' };
-      const bobHdrs = { cookie: cookieHdr, 'x-forwarded-user': 'bob' };
-      const bearerAliceHdrs = { authorization: `Bearer ${authToken}`, 'x-forwarded-user': 'alice' };
+      const aliceHdrs = { 'x-auth-request-email': 'alice@example.com' };
+      const bobHdrs = { 'x-auth-request-email': 'bob@example.com' };
+      const bearerHdrs = { authorization: `Bearer ${authToken}` };
+      const postBaseHdrs = { origin: srv.upstreamUrl, 'content-type': 'application/json', accept: 'application/json' };
 
-      // Unauthenticated GET / is fenced (never serves cached authenticated shell or 304).
-      const unauthRoot = await fetch(`${srv.upstreamUrl}/`);
-      await unauthRoot.text();
-      assert.equal(unauthRoot.status, 401);
-
-      // Authenticated GET /: `private, max-age=0, must-revalidate` (bfcache-eligible, not `no-store`) + ETag/304 + Vary: Cookie.
-      const rootAlice = await fetch(`${srv.upstreamUrl}/`, { headers: aliceHdrs });
-      await rootAlice.text();
-      assert.equal(rootAlice.status, 200);
-      assert.equal(rootAlice.headers.get('cache-control'), 'private, max-age=0, must-revalidate');
-      const rootVary = rootAlice.headers.get('vary') ?? '';
-      assert.ok(hasVaryToken(rootVary, 'Cookie'), `GET / missing Vary: Cookie (${rootVary})`);
-      assert.ok(hasVaryToken(rootVary, 'Authorization'), `GET / missing Vary: Authorization (${rootVary})`);
-      const rootEtag = rootAlice.headers.get('etag') ?? '';
+      // StaticUiHost serves a public stateless shell on GET / (`no-cache`, bfcache-eligible,
+      // never `no-store`) with weak ETag/304 and zero secret/auth-token leakage, while fencing
+      // all Direct-Store auth/data routes at `/stores/default/api/*` with 401.
+      const rootRes = await fetch(`${srv.upstreamUrl}/`);
+      const rootHtml = await rootRes.text();
+      assert.equal(rootRes.status, 200);
+      assert.equal(rootHtml.includes(authToken), false, 'GET / must never embed auth token');
+      const rootCc = rootRes.headers.get('cache-control') ?? '';
+      assert.equal(rootCc, 'no-cache', `GET / must be bfcache-eligible no-cache (got ${rootCc})`);
+      assert.equal(rootCc.includes('no-store'), false, 'GET / must not set no-store');
+      const rootEtag = rootRes.headers.get('etag') ?? '';
       assert.ok(rootEtag.startsWith('W/"'), `GET / missing weak ETag (${rootEtag})`);
 
       const root304 = await fetch(`${srv.upstreamUrl}/`, {
-        headers: { ...aliceHdrs, 'if-none-match': rootEtag },
-      });
-      assert.equal(root304.status, 304, 'same viewer If-None-Match on GET / must return 304');
-      assert.equal(root304.headers.get('cache-control'), 'private, max-age=0, must-revalidate');
-
-      const rootBobWithAliceEtag = await fetch(`${srv.upstreamUrl}/`, {
-        headers: { ...bobHdrs, 'if-none-match': rootEtag },
-      });
-      await rootBobWithAliceEtag.text();
-      assert.equal(rootBobWithAliceEtag.status, 200, 'Alice GET / ETag must never 304 for Bob');
-      assert.notEqual(rootBobWithAliceEtag.headers.get('etag'), rootEtag);
-
-      const rootUnauthWithEtag = await fetch(`${srv.upstreamUrl}/`, {
         headers: { 'if-none-match': rootEtag },
       });
-      await rootUnauthWithEtag.text();
-      assert.equal(rootUnauthWithEtag.status, 401, 'logged-out GET / with prior ETag must fail closed with 401');
+      assert.equal(root304.status, 304, 'If-None-Match on GET / must return 304');
+      assert.equal(root304.headers.get('cache-control'), 'no-cache');
+
+      // Static plugin manifest also returns weak ETag + 304 with `no-cache`.
+      const mvpRes = await fetch(`${srv.upstreamUrl}/api/mvp/plugins`);
+      await mvpRes.arrayBuffer();
+      assert.equal(mvpRes.status, 200, '/api/mvp/plugins initial GET');
+      assert.equal(mvpRes.headers.get('cache-control'), 'no-cache');
+      const mvpEtag = mvpRes.headers.get('etag') ?? '';
+      assert.ok(mvpEtag.startsWith('W/"'), `/api/mvp/plugins missing weak ETag (${mvpEtag})`);
+      const mvp304 = await fetch(`${srv.upstreamUrl}/api/mvp/plugins`, {
+        headers: { 'if-none-match': mvpEtag },
+      });
+      await mvp304.arrayBuffer();
+      assert.equal(mvp304.status, 304, '/api/mvp/plugins repeat If-None-Match must return 304');
+
+      // Unauthenticated Direct-Store auth/status and retired legacy BFF routes fail closed.
+      const unauthStatus = await fetch(`${srv.upstreamUrl}/stores/default/api/auth/status`);
+      await unauthStatus.text();
+      assert.equal(unauthStatus.status, 401, 'unauthenticated /stores/default/api/auth/status must return 401');
+      const aliceStatus = (await (await fetch(`${srv.upstreamUrl}/stores/default/api/auth/status`, { headers: aliceHdrs })).json()) as { principal?: string };
+      const bobStatus = (await (await fetch(`${srv.upstreamUrl}/stores/default/api/auth/status`, { headers: bobHdrs })).json()) as { principal?: string };
+      assert.equal(aliceStatus.principal, 'human:alice');
+      assert.equal(bobStatus.principal, 'human:bob');
+      for (const retired of ['/api/settings', '/api/feed', '/api/tasks', '/api/inbox']) {
+        const rr = await fetch(`${srv.upstreamUrl}${retired}`, { headers: bearerHdrs });
+        await rr.arrayBuffer();
+        assert.equal(rr.status, 404, `retired BFF route ${retired} must return 404`);
+      }
 
       // HTTP/2 (h2c prior-knowledge) serves conditional 304 cleanly over a single multiplexed connection.
       const h2Status = await new Promise<number>((res, rej) => {
@@ -1279,8 +1337,6 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
         const req = client.request({
           ':method': 'GET',
           ':path': '/',
-          cookie: cookieHdr,
-          'x-forwarded-user': 'alice',
           'if-none-match': rootEtag,
         });
         req.on('response', (hdrs) => {
@@ -1295,49 +1351,71 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
       });
       assert.equal(h2Status, 304);
 
-      // Viewer-scoped private weak ETag + 304 + `Vary: Cookie` across data endpoints; zero cross-principal/transport 304.
-      const endpoints = [
-        '/api/mvp/plugins',
-        '/api/settings',
-        '/api/channels',
-        '/api/feed?channel=main&limit=25',
-        '/api/tasks?view=global&limit=25',
-        '/api/tasks/summary',
-        '/api/inbox',
-        '/api/waiting',
-        '/api/agents',
-        '/api/flywheel/health',
+      // Viewer-scoped private weak ETag + 304 + `Vary: Cookie, Authorization` across Direct-Store
+      // data endpoints; zero unauthenticated or cross-principal/credential 304.
+      const probes: ReadonlyArray<{ label: string; endpoint: string; body: unknown }> = [
+        { label: 'settings', endpoint: 'read', body: { op: 'read', read: { Node: { id: 'policy:store.settings' } } } },
+        { label: 'channels', endpoint: 'read', body: { op: 'read', read: { Nodes: { tags: ['user_channel'], limit: 25 } } } },
+        { label: 'feed', endpoint: 'read', body: { op: 'read', read: { Nodes: { tags: ['message', 'channel:main'], limit: 25 } } } },
+        { label: 'tasks', endpoint: 'read', body: { op: 'read', read: { Nodes: { tags: ['task'], limit: 25 } } } },
+        { label: 'inbox', endpoint: 'read', body: { op: 'read', read: { Nodes: { tags: ['inbox', 'status:pending'], limit: 25 } } } },
+        { label: 'agents', endpoint: 'read', body: { op: 'read', read: { Nodes: { tags: ['actor'], limit: 25 } } } },
+        { label: 'flywheel', endpoint: 'read', body: { op: 'read', read: { Nodes: { tags: ['flywheel_binding'], limit: 25 } } } },
+        { label: 'query:tasks', endpoint: 'query', body: { op: 'tagged_page', query: { tag: 'task', limit: 25 } } },
+        { label: 'table_revs', endpoint: 'table_revs', body: { tables: ['ui_read_markers'] } },
       ];
-      for (const ep of endpoints) {
-        const r1 = await fetch(`${srv.upstreamUrl}${ep}`, { headers: aliceHdrs });
-        await r1.arrayBuffer();
-        assert.equal(r1.status, 200, `${ep} initial GET`);
+      for (const probe of probes) {
+        const url = storeV1Url(srv.upstreamUrl, probe.endpoint);
+        const body = JSON.stringify(probe.body);
+
+        const rUnauth = await fetch(url, { method: 'POST', headers: postBaseHdrs, body });
+        await rUnauth.arrayBuffer();
+        assert.equal(rUnauth.status, 401, `${probe.label} unauthenticated must return 401`);
+
+        const r1 = await fetch(url, { method: 'POST', headers: { ...postBaseHdrs, ...aliceHdrs }, body });
+        const r1Text = await r1.text();
+        assert.equal(r1.status, 200, `${probe.label} initial POST: ${r1Text}`);
         const cc = r1.headers.get('cache-control') ?? '';
         const vary = r1.headers.get('vary') ?? '';
         const etag = r1.headers.get('etag') ?? '';
-        assert.ok(cc.includes('private') && !cc.includes('public'), `${ep} Cache-Control must be private: ${cc}`);
-        assert.ok(hasVaryToken(vary, 'Cookie'), `${ep} missing Vary: Cookie (${vary})`);
-        assert.ok(hasVaryToken(vary, 'Authorization'), `${ep} missing Vary: Authorization (${vary})`);
-        assert.ok(etag.startsWith('W/"'), `${ep} missing weak ETag (${etag})`);
+        assert.ok(cc.includes('private') && !cc.includes('public'), `${probe.label} Cache-Control must be private: ${cc}`);
+        assert.ok(hasVaryToken(vary, 'Cookie'), `${probe.label} missing Vary: Cookie (${vary})`);
+        assert.ok(hasVaryToken(vary, 'Authorization'), `${probe.label} missing Vary: Authorization (${vary})`);
+        assert.ok(etag.startsWith('W/"'), `${probe.label} missing weak ETag (${etag})`);
 
-        const r304 = await fetch(`${srv.upstreamUrl}${ep}`, {
-          headers: { ...aliceHdrs, 'if-none-match': etag },
+        const r304 = await fetch(url, {
+          method: 'POST',
+          headers: { ...postBaseHdrs, ...aliceHdrs, 'if-none-match': etag },
+          body,
         });
         await r304.arrayBuffer();
-        assert.equal(r304.status, 304, `${ep} repeat If-None-Match must return 304`);
+        assert.equal(r304.status, 304, `${probe.label} repeat If-None-Match must return 304`);
 
-        const rBob = await fetch(`${srv.upstreamUrl}${ep}`, {
-          headers: { ...bobHdrs, 'if-none-match': etag },
+        const rUnauthEtag = await fetch(url, {
+          method: 'POST',
+          headers: { ...postBaseHdrs, 'if-none-match': etag },
+          body,
+        });
+        await rUnauthEtag.arrayBuffer();
+        assert.equal(rUnauthEtag.status, 401, `${probe.label} unauthenticated with prior ETag must fail closed with 401`);
+
+        const rBob = await fetch(url, {
+          method: 'POST',
+          headers: { ...postBaseHdrs, ...bobHdrs, 'if-none-match': etag },
+          body,
         });
         await rBob.arrayBuffer();
-        assert.equal(rBob.status, 200, `${ep} Alice ETag must never 304 for Bob`);
-        assert.notEqual(rBob.headers.get('etag'), etag, `${ep} viewer ETag must differ between Alice and Bob`);
+        assert.equal(rBob.status, 200, `${probe.label} Alice ETag must never 304 for Bob`);
+        assert.notEqual(rBob.headers.get('etag'), etag, `${probe.label} viewer ETag must differ between Alice and Bob`);
 
-        const rBearer = await fetch(`${srv.upstreamUrl}${ep}`, {
-          headers: { ...bearerAliceHdrs, 'if-none-match': etag },
+        const rBearer = await fetch(url, {
+          method: 'POST',
+          headers: { ...postBaseHdrs, ...bearerHdrs, 'if-none-match': etag },
+          body,
         });
         await rBearer.arrayBuffer();
-        assert.equal(rBearer.status, 200, `${ep} cookie ETag must not 304 for Bearer credential`);
+        assert.equal(rBearer.status, 200, `${probe.label} proxy-viewer ETag must not 304 for Bearer credential`);
+        assert.notEqual(rBearer.headers.get('etag'), etag, `${probe.label} viewer ETag must differ between Alice and Bearer`);
       }
     } finally {
       await srv.close();
@@ -1433,6 +1511,8 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
         'poll_ms = 250',
         '[flywheel]',
         'enabled = true',
+        '[plugins.flywheel]',
+        'enabled = true',
         '',
       ].join('\n'),
     );
@@ -1503,61 +1583,44 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
           },
         });
       }
-      const commitRes = await fetch(`${srv.upstreamUrl}/api/commit`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ client_op_id: 's9-cdp-seed-1', ops }),
-      });
-      assert.equal(commitRes.status, 200, await commitRes.text());
+      await dsCommit(srv.upstreamUrl, ops, { clientOpId: 's9-cdp-seed-1' });
 
       const taskIds: string[] = [];
       for (let i = 1; i <= 12; i += 1) {
-        const tr = await fetch(`${srv.upstreamUrl}/api/tasks`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            title: `S9 task ${i}`,
-            description: `S9 task ${i} description verifying zero-flash keep-alive detail and frame-0 SWR.`,
-            status: i <= 3 ? 'needs_decision' : 'in_progress',
-            priority: ((i - 1) % 3) + 1,
-          }),
+        const seeded = await dsSeedTask(srv.upstreamUrl, {
+          title: `S9 task ${i}`,
+          description: `S9 task ${i} description verifying zero-flash keep-alive detail and frame-0 SWR.`,
+          status: i <= 3 ? 'needs_decision' : 'in_progress',
+          priority: ((i - 1) % 3) + 1,
         });
-        assert.equal(tr.ok, true);
-        const tj = (await tr.json()) as { id?: string; task?: { id?: string } };
-        taskIds.push(String(tj.task?.id ?? tj.id ?? ''));
+        taskIds.push(seeded.id);
       }
-      // Seed one silent read marker and warm lazy-DDL endpoints so fresh-store ORM table creation
-      // (`ui_read_markers`, `message_reactions`, `models`, etc.) cannot bump `schema_version` mid-F5.
-      const rmPrincipal = 'human:tester';
+      // Ensure ORM tables upfront and seed one silent read marker so fresh-store table creation
+      // (`ui_read_markers`, `models`, `quota_profiles`, `quota_snapshots`) cannot bump `schema_version` mid-F5.
+      await dsEnsureTables(srv.upstreamUrl, [
+        MODELS_TABLE_SPEC,
+        QUOTA_PROFILES_TABLE_SPEC,
+        QUOTA_SNAPSHOTS_TABLE_SPEC,
+      ]);
+      const rmPrincipal = 'human:owner';
       const rmScope = 'channel:main';
-      const rmRes = await fetch(`${srv.upstreamUrl}/api/commit`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-impromptu-principal': rmPrincipal },
-        body: JSON.stringify({
-          client_op_id: 's9-cdp-seed-rm',
-          ops: [{
-            TablePut: {
-              table: 'ui_read_markers',
-              pk: { Text: `rm:${rmPrincipal.length}:${rmPrincipal}:${rmScope}` },
-              values: {
-                principal: { Text: rmPrincipal },
-                scope_key: { Text: rmScope },
-                last_read_seq: { Int: 0 },
-              },
-              silent: true,
+      await dsCommit(
+        srv.upstreamUrl,
+        [{
+          TablePut: {
+            table: 'ui_read_markers',
+            pk: { Text: `rm:${rmPrincipal.length}:${rmPrincipal}:${rmScope}` },
+            values: {
+              principal: { Text: rmPrincipal },
+              scope_key: { Text: rmScope },
+              last_read_seq: { Int: 0 },
             },
-          }],
-        }),
-      });
-      assert.equal(rmRes.status, 200, await rmRes.text());
-      for (const warmEp of [
-        '/',
-        '/api/feed?channel=main&limit=75',
-        '/api/settings',
-        '/api/quota/summary?window=5m',
-        '/api/models/catalog?include_unavailable=true',
-        '/api/flywheel/health',
-      ]) {
+            silent: true,
+          },
+        }],
+        { clientOpId: 's9-cdp-seed-rm' },
+      );
+      for (const warmEp of ['/', '/api/mvp/plugins', '/config.json', '/stores/default/api/hello']) {
         await (await fetch(`${srv.upstreamUrl}${warmEp}`)).arrayBuffer();
       }
 
@@ -1669,7 +1732,7 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
           for (const req of await c.keys()) {
             assetCount += 1;
             const p = new URL(req.url).pathname;
-            if (p.startsWith('/api/')) apiEntries.push(p);
+            if (p.startsWith('/api/') || p.startsWith('/stores/')) apiEntries.push(p);
           }
         }
         const resNames = performance.getEntriesByType('resource').map((r) => r.name);
@@ -1679,7 +1742,9 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
           cacheKeys,
           apiEntries,
           assetCount,
-          instanceId: document.querySelector('meta[name="imp-instance-id"]')?.getAttribute('content') || '',
+          instanceId: document.querySelector('meta[name="imp-instance-id"]')?.getAttribute('content')
+            || window.__impWorkbench?.offlineCache?.partition?.instanceId
+            || '',
           uiVersion: document.querySelector('meta[name="imp-ui-build-id"]')?.getAttribute('content') || '',
           idbNames: dbs.map((d) => d.name || '').filter(Boolean),
           lazySettingsLoaded: window.__s9Boot?.firstPaintLazy
@@ -1711,33 +1776,47 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
         await sleep(200);
         if (srv.log.length === before && i >= 3) break;
       }
+      let lastIdbDiag = '';
       await waitUntil(async () => {
-        const hello = (await (await fetch(`${srv.upstreamUrl}/api/hello`)).json()) as {
+        const hello = (await (await fetch(`${srv.upstreamUrl}/stores/default/api/hello`)).json()) as {
           schema_version?: number;
         };
         const wantSv = hello.schema_version ?? 0;
-        if (wantSv <= 0) return false;
+        if (wantSv <= 0) {
+          lastIdbDiag = `wantSv=${wantSv}`;
+          return false;
+        }
         await evalJs(cdp, `window.__impWorkbench?.state?.flushCheckpoint?.()`);
-        return evalJs<boolean>(cdp, `(async () => {
+        const snap = await evalJs<{ ok: boolean; diag: string }>(cdp, `(async () => {
           const sync = window.__impWorkbench?.state?.sync?.peek();
-          if (!sync || sync.phase !== 'live' || !(sync.lastSeq > 0)) return false;
-          const name = (await indexedDB.databases()).map((d) => d.name).find((n) => n && n.startsWith('imp-ui-v2:'));
-          if (!name) return false;
-          const db = await new Promise((res, rej) => {
-            const r = indexedDB.open(name); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
-          });
-          const meta = await new Promise((res) => {
-            const r = db.transaction('meta').objectStore('meta').get('m');
-            r.onsuccess = () => res(r.result?.v ?? null);
-          });
-          const count = await new Promise((res) => {
-            const r = db.transaction('boot_snapshot').objectStore('boot_snapshot').getAllKeys();
-            r.onsuccess = () => res(r.result.length);
-          });
-          db.close();
-          return Boolean(meta && meta.schemaVersion === ${wantSv} && meta.lastSeq >= sync.lastSeq && count > 0);
+          const names = (await indexedDB.databases()).map((d) => d.name).filter((n) => n && n.startsWith('imp-ui-v2:'));
+          const details = [];
+          let ok = false;
+          for (const name of names) {
+            const db = await new Promise((res, rej) => {
+              const r = indexedDB.open(name); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+            });
+            const meta = db.objectStoreNames.contains('meta') ? await new Promise((res) => {
+              const r = db.transaction('meta').objectStore('meta').get('m');
+              r.onsuccess = () => res(r.result?.v ?? null);
+            }) : null;
+            const count = db.objectStoreNames.contains('boot_snapshot') ? await new Promise((res) => {
+              const r = db.transaction('boot_snapshot').objectStore('boot_snapshot').getAllKeys();
+              r.onsuccess = () => res(r.result.length);
+            }) : -1;
+            db.close();
+            details.push({ name, meta, count });
+            if (sync && sync.phase === 'live' && sync.lastSeq > 0 && meta && meta.schemaVersion === ${wantSv} && meta.lastSeq >= sync.lastSeq && count > 0) {
+              ok = true;
+            }
+          }
+          return { ok, diag: JSON.stringify({ wantSv: ${wantSv}, sync, details }) };
         })()`);
-      }, 'IDB meta + boot_snapshot committed at steady-state schema_version', 20_000, 150);
+        lastIdbDiag = snap.diag;
+        return snap.ok;
+      }, 'IDB meta + boot_snapshot committed at steady-state schema_version', 15_000, 150).catch((e: unknown) => {
+        throw new Error(`${String(e)} (${lastIdbDiag})`);
+      });
 
       // Warm F5 reload gate: 0 skeleton/empty/false-Clear-filter flashes, 0 dup GETs,
       // <= 2 /api/read, 0 full Edges, SW precache hits (> 0), and CLS <= 0.01 (<= 0.02 hard cap).
@@ -1767,7 +1846,7 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
         return { ...window.__s9Boot, swHits };
       })()`);
       const warmLog = [...srv.log];
-      const warmReads = warmLog.filter((r) => r.url.startsWith('/api/read'));
+      const warmReads = warmLog.filter((r) => isStoreReadUrl(r.url));
       const warmDupGets = findDuplicateApiGets(warmLog);
       assert.equal(countFullEdgeDumps(warmLog), 0, 'warm F5 must issue 0 full-store Edges dumps');
       assert.ok(
@@ -1861,13 +1940,31 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
           };
           let cls = 0;
           let curStep = 'init';
+          let allowPillF0 = false;
+          let pillOpenY = null;
+          let pillPreY = null;
+          let pillPostY = null;
           const stepCls = Object.create(null);
+          const stepSrc = [];
+          const isPillChromeOnly = (e) => {
+            const srcs = e.sources || [];
+            if (!srcs.length) return false;
+            return srcs.some((x) => x.node?.id === 'pane-bottombar')
+              && srcs.every((x) => Boolean(x.node?.closest?.('#pane-bottombar, #pane-topbar')));
+          };
           const recordShifts = (entries) => {
             for (const e of entries) {
               if (e.hadRecentInput) continue;
+              // S6 (resolveOmniboxTargetPill) intentionally toggles the omnibox destination pill
+              // ([data-part="target"], 44px coarse-pointer clear button) synchronously on
+              // openDetail/closeDetail; real taps exempt that frame via hadRecentInput.
+              // Exclude only that single synchronous chrome-only f0 frame; any content-pane
+              // shift or post-f0 settle shift still counts against CLS_TARGET_CAP/CLS_HARD_CAP.
+              if (allowPillF0 && isPillChromeOnly(e)) { allowPillF0 = false; continue; }
               const v = e.value || 0;
               cls += v;
               stepCls[curStep] = (stepCls[curStep] || 0) + v;
+              if (v > 0.0005) stepSrc.push({ step: curStep, v: Number(v.toFixed(4)), s: (e.sources || []).map((x) => (x.node?.tagName || '?') + '#' + (x.node?.id || '') + '.' + String(x.node?.className || '').slice(0, 40) + ':' + Math.round(x.previousRect?.y ?? 0) + '->' + Math.round(x.currentRect?.y ?? 0) + ',' + Math.round(x.previousRect?.x ?? 0) + '->' + Math.round(x.currentRect?.x ?? 0)) });
             }
           };
           const po = new PerformanceObserver((list) => recordShifts(list.getEntries()));
@@ -1913,13 +2010,28 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
             ['settings', () => wb.navigateView('settings'), '[data-widget="workbench.settings"]', true],
             ['chat', () => wb.navigateView('chat'), '[data-surface="swarm.feed"]', true],
           ];
+          const pillVis = () => {
+            const t = document.querySelector('#workbench-omnibox [data-part="target"]');
+            return Boolean(t && !t.hidden);
+          };
+          const botY = () => Math.round(document.getElementById('pane-bottombar')?.getBoundingClientRect().top ?? 0);
           for (const [name, go, sel, chkEmpty] of steps) {
             recordShifts(po.takeRecords());
             curStep = name;
+            const pb = pillVis();
+            if (name === 'task-detail') pillPreY = botY();
             go();
+            const isPillStep = name === 'task-detail' || name === 'tasks-close-detail';
+            const pillToggledF0 = isPillStep && pb !== pillVis();
+            allowPillF0 = pillToggledF0;
             audit(name + ':f0', sel, chkEmpty);
             await raf();
+            if (isPillStep && !pillToggledF0 && pb !== pillVis()) {
+              allowPillF0 = true;
+            }
             audit(name + ':f1', sel, chkEmpty);
+            if (name === 'task-detail') pillOpenY = botY();
+            if (name === 'tasks-close-detail') pillPostY = botY();
           }
           await raf();
           recordShifts(po.takeRecords());
@@ -1928,6 +2040,10 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
           return {
             cls: Number(cls.toFixed(4)),
             maxStepCls: Number(maxStepCls.toFixed(4)),
+            stepSrc,
+            pillPreY,
+            pillOpenY,
+            pillPostY,
             skelFlashes,
             emptyFlashes,
             clearFilterLeaks,
@@ -1973,10 +2089,15 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
         // Programmatic `wb.navigateView` skips the browser's 500 ms `hadRecentInput` window, so
         // per-view topbar button toggles accumulate across all 9 steps: enforce the <= 0.01 target
         // per transition and the <= 0.02 hard cap cumulatively across the full 9-step warm tour.
-        assert.ok(tourRes.cls <= CLS_HARD_CAP, `${label}: warm tour CLS ${tourRes.cls} > ${CLS_HARD_CAP}`);
+        assert.equal(
+          (tourRes as { pillPostY?: number | null }).pillPostY,
+          (tourRes as { pillPreY?: number | null }).pillPreY,
+          `${label}: closing task-detail must symmetrically restore #pane-bottombar top`,
+        );
+        assert.ok(tourRes.cls <= CLS_HARD_CAP, `${label}: warm tour CLS ${tourRes.cls} > ${CLS_HARD_CAP} (${JSON.stringify((tourRes as { stepSrc?: unknown }).stepSrc)})`);
         assert.ok(
           tourRes.maxStepCls <= CLS_TARGET_CAP,
-          `${label}: warm tour max per-step CLS ${tourRes.maxStepCls} > ${CLS_TARGET_CAP}`,
+          `${label}: warm tour max per-step CLS ${tourRes.maxStepCls} > ${CLS_TARGET_CAP} (${JSON.stringify((tourRes as { stepSrc?: unknown }).stepSrc)})`,
         );
         assert.ok(tourRes.peakTotalDom <= DOM_HARD_CAP, `${label}: total DOM ${tourRes.peakTotalDom} > ${DOM_HARD_CAP}`);
         const domTarget = mobile ? DOM_MOBILE_TARGET : DOM_DESKTOP_TARGET;
@@ -2017,7 +2138,7 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
         'state.sync live after reconnect',
       );
       await sleep(300);
-      const reconnReads = srv.log.filter((r) => r.url.startsWith('/api/read'));
+      const reconnReads = srv.log.filter((r) => isStoreReadUrl(r.url));
       const reconnDups = findDuplicateApiGets(srv.log);
       assert.equal(countFullEdgeDumps(srv.log), 0, 'SSE reconnect must issue 0 full-store Edges dumps');
       assert.ok(
@@ -2040,7 +2161,7 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
       }>(cdp, `(async () => {
         const wb = window.__impWorkbench;
         const oc = wb.offlineCache;
-        const inst = document.querySelector('meta[name="imp-instance-id"]').getAttribute('content');
+        const inst = document.querySelector('meta[name="imp-instance-id"]')?.getAttribute('content') || oc.partition.instanceId;
         const swPfx = 'imp-sw-v2:' + encodeURIComponent(inst) + ':';
         const idbPfx = 'imp-ui-v2:' + encodeURIComponent(inst) + ':';
         let bcNotified = false;
@@ -2138,40 +2259,16 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
       return;
     }
 
-    // Prepare isolated Ring 2 `imp.frame@1` plugin + ungranted Ring 3b `.impromptu/` plugin.
+    // Prepare isolated `ui_dir` (`[ui].frontend_dir`) holding Ring 2 `imp.frame@1` plugin
+    // and tainted Ring 3b declarative plugin assets for `StaticUiHost`'s `mvp_plugins.json` contract.
     const extRoot = mkdtempSync(join(resolveTmpParent(), 'imp-s9-ring-'));
-    const r2Dir = join(extRoot, 'r2_guest');
-    const r3bDir = join(extRoot, 'workspace/.impromptu/plugins/r3b_local');
+    const r2Sha = '0123456789abcdef';
+    const r3bSha = 'fedcba9876543210';
+    const r2Dir = join(extRoot, 'plugin-assets', 'r2_guest', r2Sha);
+    const r3bDir = join(extRoot, 'plugin-assets', 'r3b_local', r3bSha);
     mkdirSync(join(r2Dir, 'ui/dist'), { recursive: true });
     mkdirSync(join(r3bDir, 'ui/dist'), { recursive: true });
 
-    writeFileSync(
-      join(r2Dir, 'plugin.toml'),
-      [
-        'name = "r2_guest"',
-        'version = "0.1.0"',
-        '[ui]',
-        '[[ui.blocks]]',
-        'kind = "r2_guest.card"',
-        'title = "R2 Guest Card"',
-        '[ui.blocks.capabilities]',
-        'capabilities = ["ui.read"]',
-        'reads = ["nodes"]',
-        '[[ui.blocks.representations]]',
-        'paradigm = "imp.module@1"',
-        'min_version = 1',
-        'max_version = 1',
-        'offline = "interactive"',
-        'entry = "ui/dist/index.js"',
-        '[[ui.blocks.representations]]',
-        'paradigm = "imp.frame@1"',
-        'min_version = 1',
-        'max_version = 1',
-        'offline = "online_only"',
-        'entry = "ui/dist/index.js"',
-        '',
-      ].join('\n'),
-    );
     writeFileSync(
       join(r2Dir, 'ui/dist/index.js'),
       [
@@ -2180,7 +2277,7 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
         'await bf.registerTools([{',
         '  name: "audit_isolation",',
         '  title: "Audit Ring 2 frame isolation",',
-        '  description: "Checks opaque origin and denial of IDB, SW, parent, and /api/*",',
+        '  description: "Checks opaque origin and denial of IDB, SW, parent, and /api/* + /stores/*",',
         '  door: "read",',
         '  capabilities: ["ui.read"],',
         '  run: async () => {',
@@ -2193,13 +2290,15 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
         '      try { await navigator.serviceWorker.getRegistrations(); } catch { swBlocked = true; }',
         '    }',
         '    let apiBlocked = false;',
-        '    try { await fetch("/api/settings"); } catch { apiBlocked = true; }',
+        '    try { await fetch("/stores/default/api/v1/read", { method: "POST", body: "{}" }); } catch { apiBlocked = true; }',
+        '    let hostApiBlocked = false;',
+        '    try { await fetch("/api/hello"); } catch { hostApiBlocked = true; }',
         '    return {',
         '      origin: window.origin,',
         '      parentBlocked,',
         '      idbBlocked,',
         '      swBlocked,',
-        '      apiBlocked,',
+        '      apiBlocked: apiBlocked && hostApiBlocked,',
         '      hasImpHost: typeof window.ImpHost !== "undefined",',
         '      hasMainWb: typeof window.__impWorkbench !== "undefined",',
         '      modulePath: new URL(import.meta.url).pathname,',
@@ -2211,40 +2310,6 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
       ].join('\n'),
     );
 
-    writeFileSync(
-      join(r3bDir, 'plugin.toml'),
-      [
-        'name = "r3b_local"',
-        'version = "0.1.0"',
-        '[ui]',
-        '[[ui.blocks]]',
-        'kind = "r3b_local.note"',
-        'title = "R3b Note"',
-        '[ui.blocks.capabilities]',
-        'capabilities = ["ui.read", "state.read", "state.write"]',
-        'reads = ["nodes"]',
-        'writes = ["nodes"]',
-        '[[ui.blocks.representations]]',
-        'paradigm = "imp.module@1"',
-        'min_version = 1',
-        'max_version = 1',
-        'offline = "interactive"',
-        'entry = "ui/dist/index.js"',
-        '[[ui.blocks.representations]]',
-        'paradigm = "imp.frame@1"',
-        'min_version = 1',
-        'max_version = 1',
-        'offline = "online_only"',
-        'entry = "ui/dist/index.js"',
-        '[[ui.blocks.representations]]',
-        'paradigm = "imp.doc@1"',
-        'min_version = 1',
-        'max_version = 1',
-        'offline = "snapshot"',
-        'spec_ref = "ui/note.json"',
-        '',
-      ].join('\n'),
-    );
     writeFileSync(join(r3bDir, 'ui/dist/index.js'), 'window.__r3bEscaped = true;\n');
     writeFileSync(
       join(r3bDir, 'ui/note.json'),
@@ -2252,7 +2317,7 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
         schemaVersion: 1,
         id: 'r3b_local.note',
         title: 'R3b Note',
-        capabilities: { capabilities: ['ui.read', 'state.read'], reads: ['nodes'], tainted: true },
+        capabilities: { capabilities: ['ui.read', 'state.read'], reads: ['r3b_local:notes'], tainted: true },
         root: { id: 'root', tag: 'imp-state-card', props: { kind: 'empty', title: 'R3b', description: 'Tainted' } },
       }),
     );
@@ -2264,16 +2329,11 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
         'developer_mode = true',
         'user_name = "tester"',
         'hot_reload = false',
-        '[plugins]',
-        `paths = [${JSON.stringify(r2Dir)}, ${JSON.stringify(r3bDir)}]`,
-        '[plugins.r2_guest]',
-        'enabled = true',
-        'allow = ["widgets"]',
-        '[plugins.r3b_local]',
-        'enabled = true',
-        'allow = ["widgets"]',
+        `frontend_dir = ${JSON.stringify(extRoot)}`,
         '',
       ].join('\n'),
+      ['--no-auth', '--no-hot-reload'],
+      { IMP_UI_ASSETS_ROOT: '' },
     );
     let chr: Awaited<ReturnType<typeof launchChrome>> | null = null;
     try {
@@ -2291,7 +2351,8 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
           const orig = window.fetch.bind(window);
           window.fetch = async (input, init) => {
             const u = typeof input === 'string' ? input : (input?.url ?? '');
-            if (window.__s9HoldTasks && (u.includes('/api/tasks/pipeline') || u.includes('/api/tasks?'))) {
+            const b = typeof init?.body === 'string' ? init.body : '';
+            if (window.__s9HoldTasks && (u.includes('/api/v1/query') || u.includes('/api/v1/read')) && b.includes('"task"')) {
               await new Promise((r) => setTimeout(r, 220));
             }
             return orig(input, init);
@@ -2373,8 +2434,8 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
       assert.equal(chatFourWay.clearedHasClear, false, 'clearing Chat filter must remove Clear filter');
 
       // Same 4-way distinction on Tasks (cold 0-120ms quiet, unfiltered-empty 0 Clear, filtered-empty Clear, warm-cached 0 flash).
-      // Delay `/api/tasks/pipeline` and `/api/tasks?` at the proxy as well so SharedWorker-coalesced GETs cannot race the 40 ms quiet probe.
-      srv.delayUrl = (u) => (u.startsWith('/api/tasks/pipeline') || u.startsWith('/api/tasks?') ? 220 : 0);
+      // Delay Direct-Store task reads/queries at the proxy as well so SharedWorker-coalesced calls cannot race the 40 ms quiet probe.
+      srv.delayUrl = (u, b) => ((isStoreReadUrl(u) || isStoreQueryUrl(u)) && b.includes('"task"') ? 220 : 0);
       const tasksFourWay = await evalJs<{
         quietFrame: { sk: number; empty: number; clr: number };
         unfilteredHasClear: boolean;
@@ -2417,12 +2478,7 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
       assert.equal(tasksFourWay.filteredHasClear, true, 'filtered-empty Tasks must show Clear filters');
 
       // (4) Warm-cached: create a task, let it render, switch away & back -> frame-0 row with 0 skeleton/empty/Clear.
-      const addTask = await fetch(`${srv.upstreamUrl}/api/tasks`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ title: 'S9 warm cached task', status: 'in_progress', priority: 2 }),
-      });
-      assert.equal(addTask.ok, true);
+      await dsSeedTask(srv.upstreamUrl, { title: 'S9 warm cached task', status: 'in_progress', priority: 2 });
       const warmCachedOk = await evalJs<boolean>(cdp, `(async () => {
         const wb = window.__impWorkbench;
         wb.navigateView('tasks', { tab: 'pipeline' });
@@ -2445,7 +2501,85 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
       })()`);
       assert.equal(warmCachedOk, true, 'warm-cached Tasks revisit renders frame-0 rows with 0 skeleton/empty');
 
-      // --- Part B: Ring 2/3 `<imp-frame>` isolation (kn-000010 sec. 4.4) ---
+      // --- Part B: Ring 2/3 `<imp-frame>` isolation via `StaticUiHost` `mvp_plugins.json` ---
+      // Capture embedded Ring 1 manifest, verify `StaticUiHost` rejects forbidden Ring 2/3b
+      // escalations fail-closed with 403, then publish the valid clamped manifest and verify
+      // Ring 3b executable JS & frame minting stay 403 before mounting Ring 2 in `<imp-frame>`.
+      const baseMvp = (await (await fetch(`${srv.upstreamUrl}/api/mvp/plugins`)).json()) as {
+        enabled: Array<Record<string, unknown>>;
+        [k: string]: unknown;
+      };
+      const mvpPath = join(extRoot, 'mvp_plugins.json');
+      const r2Valid = {
+        name: 'r2_guest',
+        sha16: r2Sha,
+        trust: 'sandboxed',
+        ring: 'ring2',
+        blocks: [{
+          kind: 'r2_guest.card',
+          title: 'R2 Guest Card',
+          capabilities: { capabilities: ['ui.read'], reads: ['r2_guest:summary'], writes: [] },
+          representations: [{
+            paradigm: 'imp.frame@1',
+            min_version: 1,
+            max_version: 1,
+            offline: 'online_only',
+            entry: 'ui/dist/index.js',
+          }],
+        }],
+      };
+      const r3bValid = {
+        name: 'r3b_local',
+        sha16: r3bSha,
+        trust: 'sandboxed',
+        ring: 'ring3b',
+        tainted: true,
+        blocks: [{
+          kind: 'r3b_local.note',
+          title: 'R3b Note',
+          capabilities: { capabilities: ['ui.read'], reads: ['r3b_local:notes'], writes: [], tainted: true },
+          representations: [{
+            paradigm: 'imp.doc@1',
+            min_version: 1,
+            max_version: 1,
+            offline: 'snapshot',
+            spec_ref: 'ui/note.json',
+          }],
+        }],
+      };
+      const forbiddenEntries: ReadonlyArray<[string, Record<string, unknown>]> = [
+        ['ring2 entryUrl', { ...r2Valid, entryUrl: `/plugin-assets/r2_guest/${r2Sha}/ui/dist/index.js` }],
+        ['ring2 imp.module@1', {
+          ...r2Valid,
+          blocks: [{ ...r2Valid.blocks[0], representations: [{ paradigm: 'imp.module@1', min_version: 1, max_version: 1, offline: 'interactive', entry: 'ui/dist/index.js' }] }],
+        }],
+        ['ring3b imp.frame@1', {
+          ...r3bValid,
+          blocks: [{ ...r3bValid.blocks[0], representations: [{ paradigm: 'imp.frame@1', min_version: 1, max_version: 1, offline: 'online_only', entry: 'ui/dist/index.js' }] }],
+        }],
+        ['ring3b writes', {
+          ...r3bValid,
+          blocks: [{ ...r3bValid.blocks[0], capabilities: { capabilities: ['ui.read'], reads: ['r3b_local:notes'], writes: ['r3b_local:notes'], tainted: true } }],
+        }],
+      ];
+      for (const [label, bad] of forbiddenEntries) {
+        writeFileSync(mvpPath, JSON.stringify({ ...baseMvp, enabled: [...baseMvp.enabled, bad] }));
+        const badRes = await fetch(`${srv.upstreamUrl}/api/mvp/plugins`);
+        await badRes.arrayBuffer();
+        assert.equal(badRes.status, 403, `StaticUiHost must reject ${label} with 403`);
+      }
+      writeFileSync(mvpPath, JSON.stringify({ ...baseMvp, enabled: [...baseMvp.enabled, r2Valid, r3bValid] }));
+      const r3bJsRes = await fetch(`${srv.upstreamUrl}/plugin-assets/r3b_local/${r3bSha}/ui/dist/index.js`);
+      await r3bJsRes.arrayBuffer();
+      assert.equal(r3bJsRes.status, 403, 'Ring 3b executable JS must be rejected with 403');
+      const r3bMintRes = await fetch(`${srv.upstreamUrl}/api/frame`, {
+        method: 'POST',
+        headers: { origin: srv.upstreamUrl, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' },
+        body: JSON.stringify({ srcUrl: `/plugin-assets/r3b_local/${r3bSha}/ui/dist/index.js` }),
+      });
+      await r3bMintRes.arrayBuffer();
+      assert.equal(r3bMintRes.status, 403, 'Ring 3b /api/frame mint must be rejected with 403');
+
       // Navigate directly to upstream origin so capability-scoped frame host-origin checks match 1:1.
       await cdp.send('Page.navigate', { url: `${srv.upstreamUrl}/` });
       await waitUntil(
@@ -2554,7 +2688,7 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
         try {
           await srv.close();
         } finally {
-          removeTmpDir(extRoot);
+          await removeTmpDir(extRoot);
         }
       }
     }

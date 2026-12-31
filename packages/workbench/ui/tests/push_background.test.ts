@@ -417,6 +417,74 @@ describe('BG-2 Service Worker push, delta pre-warm, deep-link, sync outbox & pur
     assert.equal(res.remaining, 0);
     assert.deepEqual(probed, ['op-already-committed']);
     assert.deepEqual(committed, ['op-fresh-queued']);
+
+    // Direct-Store StaticUiHost: before storeApiBase is set, a retired /api/commit 404 keeps the
+    // op queued (never permanently failed); once storeApiBase is set, handleSync probes
+    // ${storeApiBase}/api/v1/ops/{id} (unwrapping `record`) and commits to ${storeApiBase}/api/v1/commit.
+    outboxMap.clear();
+    outboxMap.set('0', {
+      order: 0,
+      entry: {
+        clientOpId: 'op-ds-fresh',
+        storeId: 'default',
+        door: 'two-way',
+        dependsOn: [],
+        preconditions: [],
+        ops: [{ PutNode: { id: 'msg-ds', tags: ['message'], body: { body: 'offline' } } }],
+        baseSnapshot: {},
+        status: 'queued',
+        attempts: 0,
+        createdAt: Date.now(),
+      },
+    });
+    const dsUrls: string[] = [];
+    const dsSw = swMod.createSwController({
+      origin: 'https://imp.example.test',
+      instanceId: 'inst_s',
+      caches,
+      indexedDB: factory,
+      fetch: (async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        dsUrls.push(url);
+        if (url === 'https://imp.example.test/stores/default/api/v1/ops/op-ds-done') {
+          return new Response(JSON.stringify({ record: { status: 'committed', seq: 51 } }), { status: 200 });
+        }
+        if (url === 'https://imp.example.test/stores/default/api/v1/commit') {
+          return new Response(JSON.stringify({ head_seq: 52 }), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      }) as typeof fetch,
+    });
+    await dsSw.setPushContext({ principalHash: 'ph_u', storeId: 'default' });
+    const preRes = await dsSw.handleSync(swMod.SW_OUTBOX_SYNC_TAG);
+    assert.equal(preRes.flushed, 0);
+    assert.equal(preRes.remaining, 1, 'retired /api/commit 404 without storeApiBase must keep op queued');
+    const queuedRow = (outboxMap.get('0') as { entry: Record<string, unknown> }).entry;
+    assert.equal(queuedRow['status'], 'queued');
+    outboxMap.set('1', {
+      order: 1,
+      entry: {
+        clientOpId: 'op-ds-done',
+        storeId: 'default',
+        door: 'two-way',
+        dependsOn: [],
+        preconditions: [],
+        ops: [],
+        baseSnapshot: {},
+        status: 'inflight',
+        attempts: 1,
+        createdAt: Date.now(),
+        needsProbe: true,
+      },
+    });
+    await dsSw.setPushContext({ principalHash: 'ph_u', storeId: 'default', storeApiBase: '/stores/default/' });
+    const dsRes = await dsSw.handleSync(swMod.SW_OUTBOX_SYNC_TAG);
+    assert.equal(dsRes.ok, true);
+    assert.equal(dsRes.flushed, 1);
+    assert.equal(dsRes.deduped, 1);
+    assert.equal(dsRes.remaining, 0);
+    assert.ok(dsUrls.includes('https://imp.example.test/stores/default/api/v1/commit'));
+    assert.ok(dsUrls.includes('https://imp.example.test/stores/default/api/v1/ops/op-ds-done'));
   });
 });
 

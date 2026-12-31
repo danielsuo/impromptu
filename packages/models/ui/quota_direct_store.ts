@@ -530,3 +530,55 @@ export async function refreshModelsViaDirectStore(
   }
   return { ok: true, seq: headSeq, event: { seq: headSeq }, queued: true };
 }
+
+let defaultModelOpSeq = 0;
+
+/**
+ * Persists or clears `models.default` on `policy:store.settings` with optimistic
+ * `NodeVersion` concurrency when `StaticUiHost` runs without a published settings schema.
+ */
+export async function setDefaultModelViaDirectStore(
+  client: ModelsClientLike,
+  cfg: ModelsDirectStoreConfig,
+  opts: {
+    readonly storeId?: string;
+    readonly model: string;
+    readonly reset: boolean;
+    readonly signal?: AbortSignal;
+  },
+): Promise<{
+  readonly ok: boolean;
+  readonly error?: string;
+  readonly prevModified?: boolean;
+  readonly prevValue?: string;
+}> {
+  const storeBase = resolveStoreBase(cfg, client, opts.storeId);
+  const { result } = await postStoreRead(client, storeBase, { Node: { id: 'policy:store.settings' } }, opts.signal);
+  const node = isObj(result['Node']) && result['Node']['deleted'] !== true ? result['Node'] : null;
+  const expected = node && isSafeInt(node['version']) ? node['version'] : 0;
+  const body = node && isObj(node['body']) ? node['body'] : {};
+  const prevValue = asStr(body['models.default']) || (isObj(body['models']) ? asStr(body['models']['default']) : '');
+  const prevModified = prevValue.length > 0;
+  const clientOpId = `models-default-${Date.now()}-${++defaultModelOpSeq}`;
+  const raw = await client.json<unknown>(`${storeBase}${STORE_V1}/commit`, {
+    method: 'POST',
+    cache: 'no-store',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({
+      client_op_id: clientOpId,
+      preconditions: [{ NodeVersion: { id: 'policy:store.settings', expected } }],
+      ops: [{
+        PatchNode: {
+          id: 'policy:store.settings',
+          patch: { 'models.default': opts.reset ? null : opts.model },
+        },
+      }],
+    }),
+    ...(opts.signal ? { signal: opts.signal } : {}),
+  });
+  const obj = isObj(raw) ? raw : {};
+  if (obj['ok'] === false) {
+    return { ok: false, error: asStr(obj['error']) || 'Could not update models.default.', prevModified, prevValue };
+  }
+  return { ok: true, prevModified, prevValue };
+}

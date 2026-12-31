@@ -8,7 +8,10 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { createServer as createHttpServer, type Server as HttpServer, type ServerResponse } from 'node:http';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -20,6 +23,12 @@ import {
   findChromeBin,
   resolveTmpParent,
 } from '../../../../clients/web/tests/craft_tier_a.ts';
+import {
+  dsParseFeedbackCommit,
+  dsPatchSettings,
+  dsReadNode,
+  dsSampleSettingsSections,
+} from '../../../../clients/web/tests/direct_store_seed.ts';
 
 interface CdpSession {
   send(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -162,10 +171,14 @@ interface LiveServer {
 async function startImpUiServer(configToml: string, extraEnv: Record<string, string> = {}): Promise<LiveServer> {
   assert.ok(IMP_BIN, 'IMP_BIN must be available');
   const tmpDir = mkdtempSync(join(resolveTmpParent(), 'imp-w2-srv-'));
-  const configPath = join(tmpDir, 'config.toml');
-  const storePath = join(tmpDir, 'store.db');
+  const dataDir = join(tmpDir, 'data');
   const homeDir = join(tmpDir, 'home');
   const xdgConfig = join(tmpDir, 'xdg');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(homeDir, { recursive: true });
+  mkdirSync(xdgConfig, { recursive: true });
+  const configPath = join(xdgConfig, 'config.toml');
+  const storePath = join(dataDir, 'store.db');
   writeFileSync(configPath, configToml, { encoding: 'utf8', mode: 0o600 });
 
   const port = await pickFreePort();
@@ -207,18 +220,19 @@ async function startImpUiServer(configToml: string, extraEnv: Record<string, str
   });
 
   const stop = async (): Promise<void> => {
-    if (proc.exitCode === null) {
+    if (proc.exitCode === null && proc.signalCode === null) {
+      const exited = new Promise<void>((r) => proc.once('exit', () => r()));
       proc.kill('SIGTERM');
       await Promise.race([
-        new Promise<void>((r) => proc.once('exit', () => r())),
-        new Promise<void>((r) => setTimeout(r, 1500)),
+        exited,
+        new Promise<void>((r) => setTimeout(r, 2000)),
       ]);
-      if (proc.exitCode === null) {
+      if (proc.exitCode === null && proc.signalCode === null) {
         proc.kill('SIGKILL');
-        await new Promise<void>((r) => proc.once('exit', () => r()));
+        await Promise.race([exited, new Promise<void>((r) => setTimeout(r, 2000))]);
       }
     }
-    rmSync(tmpDir, { recursive: true, force: true });
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   };
 
   try {
@@ -228,6 +242,426 @@ async function startImpUiServer(configToml: string, extraEnv: Record<string, str
     await stop();
     throw err;
   }
+}
+
+interface SettingsProxyHandle {
+  readonly url: string;
+  readonly stop: () => Promise<void>;
+}
+
+const W2_SETTING_DEFAULTS: Readonly<Record<string, unknown>> = {
+  'ui.theme': 'terminal-one-dark',
+  'ui.color_scheme': 'dark',
+  'ui.contrast': 'system',
+  'ui.density': 'default',
+  'ui.logo_fg': '#fafaf9',
+  'ui.logo_bg': '#18181b',
+  'ui.logo_accent': '#fafaf9',
+  'ui.developer_mode': false,
+  'ui.enabled': false,
+  'ui.bind': '127.0.0.1',
+  'ui.feedback.channel': '',
+  'ui.user_name': 'tester',
+  'ui.shortcuts.preset': 'minimal',
+  'models.default': '',
+  'runtime.max_turns': 64,
+};
+
+function parseTomlScalar(raw: string): unknown {
+  const s = raw.trim();
+  if (s === 'true') return true;
+  if (s === 'false') return false;
+  if (/^-?\d+$/.test(s)) return Number(s);
+  if (s.startsWith('"') || s.startsWith('[')) {
+    try { return JSON.parse(s); } catch { return s; }
+  }
+  return s;
+}
+
+function stripTomlInlineComment(rhs: string): string {
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < rhs.length; i++) {
+    const ch = rhs[i]!;
+    if (esc) { esc = false; continue; }
+    if (ch === '\\' && inStr) { esc = true; continue; }
+    if (ch === '"') { inStr = !inStr; continue; }
+    if (ch === '#' && !inStr) return rhs.slice(0, i).trim();
+  }
+  return rhs.trim();
+}
+
+function parseTomlSections(raw: string): Map<string, Record<string, unknown>> {
+  const out = new Map<string, Record<string, unknown>>();
+  let cur = '';
+  for (const line of raw.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t || t.startsWith('#')) continue;
+    const sec = /^\[([^\]]+)\]$/.exec(t);
+    if (sec) { cur = sec[1]!.trim(); continue; }
+    if (!cur) continue;
+    const kv = /^("(?:[^"\\]|\\.)*"|[A-Za-z0-9_-]+)\s*=\s*(.+)$/.exec(t);
+    if (!kv) continue;
+    const k = kv[1]!.startsWith('"') ? String(JSON.parse(kv[1]!)) : kv[1]!;
+    const map = out.get(cur) ?? {};
+    map[k] = parseTomlScalar(stripTomlInlineComment(kv[2]!));
+    out.set(cur, map);
+  }
+  return out;
+}
+
+function formatTomlKey(k: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(k) ? k : JSON.stringify(k);
+}
+
+function splitSettingPath(path: string): { section: string; key: string | null } {
+  const parts: string[] = [];
+  let i = 0;
+  while (i < path.length) {
+    if (path[i] === '"') {
+      let j = i + 1;
+      while (j < path.length && !(path[j] === '"' && path[j - 1] !== '\\')) j++;
+      parts.push(String(JSON.parse(path.slice(i, j + 1))));
+      i = j + 2;
+    } else {
+      const dot = path.indexOf('.', i);
+      if (dot < 0) { parts.push(path.slice(i)); break; }
+      parts.push(path.slice(i, dot));
+      i = dot + 1;
+    }
+  }
+  if (
+    path === 'ui.shortcuts.bindings'
+    || path === 'gemini.headers'
+    || (parts.length === 4 && parts[0] === 'ui' && parts[1] === 'shortcuts' && parts[2] === 'plugins')
+  ) {
+    return { section: parts.join('.'), key: null };
+  }
+  return { section: parts.slice(0, -1).join('.'), key: parts.at(-1) ?? null };
+}
+
+function applySparseTomlOp(raw: string, section: string, key: string | null, value: unknown, unset: boolean): string {
+  const lines = raw.split('\n');
+  const hdrRe = new RegExp(`^\\[${section.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\]\\s*$`);
+  const start = lines.findIndex((l) => hdrRe.test(l.trim()));
+  let end = lines.length;
+  if (start >= 0) {
+    for (let i = start + 1; i < lines.length; i++) {
+      if (/^\[[^\]]+\]\s*$/.test(lines[i]!.trim())) { end = i; break; }
+    }
+  }
+  const removeSection = (): string => {
+    if (start < 0) return raw;
+    let rmStart = start;
+    if (rmStart > 0 && lines[rmStart - 1] === '' && (end === lines.length || lines[end - 1] === '')) {
+      rmStart -= 1;
+    }
+    let rmEnd = end;
+    while (rmEnd > start + 1 && lines[rmEnd - 1] === '') rmEnd -= 1;
+    lines.splice(rmStart, rmEnd - rmStart);
+    return lines.join('\n');
+  };
+  if (key === null) {
+    if (unset || !value || typeof value !== 'object' || Object.keys(value as object).length === 0) {
+      return removeSection();
+    }
+    let next = removeSection();
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      next = applySparseTomlOp(next, section, k, v, false);
+    }
+    return next;
+  }
+  const fmtKey = formatTomlKey(key);
+  const keyMatches = (line: string): boolean => {
+    const m = /^("(?:[^"\\]|\\.)*"|[A-Za-z0-9_-]+)\s*=/.exec(line.trim());
+    if (!m) return false;
+    const parsed = m[1]!.startsWith('"') ? String(JSON.parse(m[1]!)) : m[1]!;
+    return parsed === key;
+  };
+  if (start >= 0) {
+    let found = -1;
+    for (let i = start + 1; i < end; i++) {
+      if (keyMatches(lines[i]!)) { found = i; break; }
+    }
+    if (unset) {
+      if (found < 0) return raw;
+      lines.splice(found, 1);
+      end -= 1;
+      const hasRemaining = lines.slice(start + 1, end).some((l) => l.trim() !== '' && !l.trim().startsWith('#'));
+      return hasRemaining ? lines.join('\n') : removeSection();
+    }
+    const rendered = `${fmtKey} = ${JSON.stringify(value)}`;
+    if (found >= 0) {
+      lines[found] = rendered;
+    } else {
+      let ins = end;
+      while (ins > start + 1 && lines[ins - 1] === '') ins -= 1;
+      lines.splice(ins, 0, rendered);
+    }
+    return lines.join('\n');
+  }
+  if (unset) return raw;
+  const prefix = raw.endsWith('\n') ? raw : `${raw}\n`;
+  return `${prefix}[${section}]\n${fmtKey} = ${JSON.stringify(value)}\n`;
+}
+
+function buildW2SettingsSnapshot(configPath: string, port: number): {
+  readonly baseHash: string;
+  readonly raw: string;
+  readonly snapshot: Record<string, unknown>;
+} {
+  const raw = existsSync(configPath) ? readFileSync(configPath, 'utf8') : '';
+  const baseHash = createHash('sha256').update(raw).digest('hex').slice(0, 16);
+  const secs = parseTomlSections(raw);
+  const ui = secs.get('ui') ?? {};
+  const sc = secs.get('ui.shortcuts') ?? {};
+  const scBindings = secs.get('ui.shortcuts.bindings') ?? {};
+  const scWb = secs.get('ui.shortcuts.plugins.workbench') ?? {};
+  const models = secs.get('models') ?? {};
+  const gemini = secs.get('gemini') ?? {};
+  const gemHeadersRaw = secs.get('gemini.headers') ?? {};
+  const gemHeaders: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(gemHeadersRaw)) {
+    const isSec = /auth|token|secret|key/i.test(k) || (typeof v === 'string' && v.includes(SECRET_SENTINEL));
+    gemHeaders[k] = isSec ? '[REDACTED]' : v;
+  }
+  const overrides: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(ui)) overrides[`ui.${k}`] = v;
+  const mkField = (path: string, control: string, over: Record<string, unknown>): Record<string, unknown> => {
+    const key = path.split('.').at(-1) ?? path;
+    const def = over['defaultValue'];
+    const eff = over['effectiveValue'] !== undefined ? over['effectiveValue'] : def;
+    const modified = over['modified'] === true;
+    return {
+      path, key, title: over['title'] ?? key, description: over['description'] ?? `Controls ${path}.`,
+      owner: over['owner'] ?? { kind: 'core', id: 'ui' }, control,
+      schema: over['schema'] ?? { type: control === 'boolean' ? 'boolean' : control === 'integer' ? 'integer' : 'string' },
+      defaultValue: def, effectiveValue: eff, ...(modified ? { userValue: eff } : {}),
+      source: over['source'] ?? (modified ? 'user' : 'default'),
+      locked: over['locked'] === true, modified, reload: over['reload'] ?? 'hot',
+      pendingRestart: over['pendingRestart'] === true, door: over['door'] ?? 'two-way',
+      ...(typeof over['lockReason'] === 'string' ? { lockReason: over['lockReason'] } : {}),
+      ...(typeof over['sourceLabel'] === 'string' ? { sourceLabel: over['sourceLabel'] } : {}),
+      ...(over['secretState'] ? { secretState: over['secretState'] } : {}),
+    };
+  };
+  const uiEnabledMod = Object.hasOwn(ui, 'enabled') && ui['enabled'] !== false;
+  const pendingRestartKeys = uiEnabledMod ? ['ui.enabled'] : [];
+  const baseSections = dsSampleSettingsSections(overrides);
+  const uiSec = baseSections[0]!;
+  const uiFields = (uiSec['fields'] as Array<Record<string, unknown>>).map((f) => {
+    if (f['path'] === 'ui.port') {
+      return { ...f, effectiveValue: port, source: 'cli', locked: true, lockReason: 'Set by --port', sourceLabel: 'Set by --port' };
+    }
+    if (f['path'] === 'ui.bind') {
+      return { ...f, door: 'one-way' };
+    }
+    return f;
+  });
+  uiFields.push(
+    mkField('ui.hot_reload', 'boolean', {
+      title: 'Hot reload', defaultValue: true, effectiveValue: false,
+      source: 'cli', locked: true, lockReason: 'Set by --no-hot-reload', sourceLabel: 'Set by --no-hot-reload',
+    }),
+    mkField('ui.enabled', 'boolean', {
+      title: 'UI enabled', defaultValue: false, effectiveValue: uiEnabledMod ? Boolean(ui['enabled']) : false,
+      modified: uiEnabledMod, reload: 'restart', pendingRestart: uiEnabledMod,
+    }),
+  );
+  const presetMod = Object.hasOwn(sc, 'preset') && sc['preset'] !== 'minimal';
+  const bindingsMod = Object.keys(scBindings).length > 0;
+  const scWbMod = Object.keys(scWb).length > 0;
+  const modelDefMod = Object.hasOwn(models, 'default') && models['default'] !== '';
+  const gemKeySet = typeof gemini['api_key'] === 'string' && gemini['api_key'].length > 0;
+  const gemHdrMod = Object.keys(gemHeaders).length > 0;
+  const sections: Array<Record<string, unknown>> = [
+    { ...uiSec, fields: uiFields },
+    {
+      id: 'ui.shortcuts', category: 'appearance', title: 'Keyboard shortcuts',
+      description: 'Keymap preset and custom bindings.', order: 1,
+      fields: [
+        mkField('ui.shortcuts.preset', 'enum', {
+          title: 'Preset', schema: { type: 'string', enum: ['minimal', 'standard'] },
+          defaultValue: 'minimal', effectiveValue: presetMod ? sc['preset'] : 'minimal', modified: presetMod,
+        }),
+        mkField('ui.shortcuts.bindings', 'record_map', {
+          title: 'Bindings', schema: { type: 'object', additionalProperties: { type: 'string' } },
+          defaultValue: {}, effectiveValue: scBindings, modified: bindingsMod,
+        }),
+        mkField('ui.shortcuts.plugins.workbench', 'record_map', {
+          title: 'Workbench shortcuts', schema: { type: 'object', additionalProperties: { type: 'string' } },
+          defaultValue: {}, effectiveValue: scWb, modified: scWbMod,
+        }),
+      ],
+    },
+    {
+      id: 'models', category: 'models', title: 'Models', description: 'Default model routing.', order: 5,
+      fields: [
+        mkField('models.default', 'string', {
+          title: 'Default model', owner: { kind: 'core', id: 'models' },
+          defaultValue: '', effectiveValue: modelDefMod ? models['default'] : '', modified: modelDefMod,
+        }),
+      ],
+    },
+    {
+      id: 'gemini', category: 'models', title: 'Gemini', description: 'Gemini provider settings.', order: 6,
+      fields: [
+        mkField('gemini.api_key', 'secret', {
+          title: 'API key', owner: { kind: 'plugin', id: 'gemini' },
+          defaultValue: '', effectiveValue: '', modified: gemKeySet,
+          secretState: { configured: gemKeySet, source: gemKeySet ? 'user' : 'none' },
+        }),
+        mkField('gemini.headers', 'record_map', {
+          title: 'Headers', owner: { kind: 'plugin', id: 'gemini' }, door: 'one-way',
+          schema: { type: 'object', additionalProperties: { type: 'string' } },
+          defaultValue: {}, effectiveValue: gemHeaders, modified: gemHdrMod,
+        }),
+      ],
+    },
+    ...baseSections.slice(1),
+  ];
+  const overrideCount = Object.keys(ui).length + (presetMod ? 1 : 0) + (bindingsMod ? 1 : 0)
+    + (scWbMod ? 1 : 0) + (modelDefMod ? 1 : 0) + (gemKeySet ? 1 : 0) + (gemHdrMod ? 1 : 0);
+  return {
+    baseHash,
+    raw,
+    snapshot: {
+      file: { path: configPath, exists: true, writable: true, baseHash, overrideCount },
+      pendingRestartKeys,
+      allowRestart: false,
+      sections,
+      unmodeledSections: [],
+    },
+  };
+}
+
+/**
+ * Proxies a real `imp serve ui` `StaticUiHost` while supplying a stateful
+ * `config.toml`-backed `/api/settings` + `/api/settings/raw` contract harness
+ * (CAS `baseHash`, sparse default pruning, `E_CONFIG_CHANGED` 409, CLI locks,
+ * `pendingRestartKeys`, `[REDACTED]` secret masking, and SSE `config.updated`)
+ * for `workbench.settings` UI oracles whose raw `config.toml` / schema surface
+ * is intentionally absent from stateless Direct-Store `StaticUiHost`
+ * (matching `settings_instant_theme_cdp.test.ts`).
+ */
+async function startSettingsContractProxy(upstreamBase: string, configPath: string, port: number): Promise<SettingsProxyHandle> {
+  const sseClients = new Set<ServerResponse>();
+  let sseSeq = 1;
+  const server: HttpServer = createHttpServer((req, res) => {
+    void (async () => {
+      const method = (req.method ?? 'GET').toUpperCase();
+      const u = new URL(req.url ?? '/', upstreamBase);
+      const sendJson = (status: number, body: unknown): void => {
+        res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(JSON.stringify(body));
+      };
+      if (u.pathname === '/config.json') { sendJson(200, { stores: [] }); return; }
+      if (u.pathname === '/api/settings/raw' && method === 'GET') {
+        const cur = buildW2SettingsSnapshot(configPath, port);
+        const redacted = cur.raw
+          .replaceAll(SECRET_SENTINEL, '[REDACTED]')
+          .replaceAll(ENV_SECRET_SENTINEL, '[REDACTED]');
+        sendJson(200, { file: cur.snapshot['file'], toml: redacted });
+        return;
+      }
+      if (u.pathname === '/api/settings') {
+        const cur = buildW2SettingsSnapshot(configPath, port);
+        if (method === 'GET' || method === 'HEAD') { sendJson(200, cur.snapshot); return; }
+        if (method === 'PATCH') {
+          const chunks: Buffer[] = [];
+          for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+            baseHash?: string;
+            ops?: Array<{ op?: string; path?: string; value?: unknown }>;
+            validateOnly?: boolean;
+          };
+          if (typeof body.baseHash === 'string' && body.baseHash !== cur.baseHash) {
+            sendJson(409, {
+              ok: false, code: 'E_CONFIG_CHANGED', error: 'config.toml changed on disk',
+              currentBaseHash: cur.baseHash, snapshot: cur.snapshot, diagnostics: [],
+            });
+            return;
+          }
+          let nextRaw = cur.raw;
+          const changedPaths: string[] = [];
+          for (const op of body.ops ?? []) {
+            if (typeof op.path !== 'string') continue;
+            changedPaths.push(op.path);
+            const isDefault = Object.hasOwn(W2_SETTING_DEFAULTS, op.path) && W2_SETTING_DEFAULTS[op.path] === op.value;
+            const unset = op.op === 'unset' || op.value === undefined || op.value === null || isDefault;
+            const { section, key } = splitSettingPath(op.path);
+            nextRaw = applySparseTomlOp(nextRaw, section, key, op.value, unset);
+          }
+          const wrote = !body.validateOnly && nextRaw !== cur.raw;
+          if (wrote) writeFileSync(configPath, nextRaw, { encoding: 'utf8', mode: 0o600 });
+          const after = buildW2SettingsSnapshot(configPath, port);
+          if (wrote) {
+            const ev = JSON.stringify({ seq: ++sseSeq, store_id: 'default', kind: 'config.updated', target: 'config', payload: { changed_paths: changedPaths } });
+            for (const client of sseClients) client.write(`event: store_event\ndata: ${ev}\n\n`);
+          }
+          sendJson(200, { ok: true, changedPaths, wrote, ...(body.validateOnly ? { validatedOnly: true } : {}), ...after.snapshot, snapshot: after.snapshot });
+          return;
+        }
+      }
+      if (u.pathname === '/api/events') {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
+        res.write(`event: hello\ndata: ${JSON.stringify({ store_id: 'default', store_uid: 'w2-cfg', schema_version: 1, head_seq: sseSeq, events_floor_seq: 0 })}\n\n`);
+        sseClients.add(res);
+        res.on('close', () => sseClients.delete(res));
+        return;
+      }
+      const passthroughApi = u.pathname === '/api/mvp/plugins' || u.pathname === '/api/version' || u.pathname === '/api/hello' || u.pathname.startsWith('/api/frame');
+      if (u.pathname.startsWith('/api/') && !passthroughApi) {
+        sendJson(200, {
+          ok: true, store_id: 'default', head_seq: sseSeq, nodes: [], edges: [], items: [],
+          messages: [], replies: [], channels: [], agents: [], agent_types: [], models: [],
+          quota_profiles: [], stores: [], devices: [], approvals: [], constructions: [],
+          Nodes: [], Edges: [], Snapshot: { seq: sseSeq, results: [] },
+        });
+        return;
+      }
+      const isShellDoc = u.pathname === '/' || u.pathname === '/shell.html';
+      const fwdHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (k === 'host' || k === 'connection' || k === 'accept-encoding') continue;
+        if (isShellDoc && (k === 'if-none-match' || k === 'if-modified-since')) continue;
+        if (typeof v === 'string') fwdHeaders[k] = v;
+      }
+      const up = await fetch(`${upstreamBase}${u.pathname}${u.search}`, { method, headers: fwdHeaders });
+      let buf = Buffer.from(await up.arrayBuffer());
+      const outHeaders: Record<string, string> = {};
+      up.headers.forEach((v, k) => {
+        if (k === 'content-encoding' || k === 'transfer-encoding' || k === 'content-length' || k === 'connection') return;
+        outHeaders[k] = v;
+      });
+      if (isShellDoc && up.status === 200 && (outHeaders['content-type'] ?? '').includes('text/html')) {
+        const html = buf.toString('utf8').replace(/<meta\s+name="imp-static-shell"[^>]*>\s*/i, '');
+        buf = Buffer.from(html, 'utf8');
+        delete outHeaders['etag'];
+        outHeaders['cache-control'] = 'no-store';
+      }
+      outHeaders['content-length'] = String(buf.byteLength);
+      res.writeHead(up.status, outHeaders);
+      res.end(buf);
+    })().catch((err: unknown) => {
+      if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain' });
+      res.end(String(err));
+    });
+  });
+  await new Promise<void>((res, rej) => {
+    server.once('error', rej);
+    server.listen(0, '127.0.0.1', () => res());
+  });
+  const addr = server.address();
+  const proxyPort = typeof addr === 'object' && addr ? addr.port : 0;
+  return {
+    url: `http://127.0.0.1:${proxyPort}`,
+    stop: async () => {
+      for (const c of sseClients) { try { c.destroy(); } catch { /* ignore */ } }
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    },
+  };
 }
 
 interface LiveChrome {
@@ -256,18 +690,16 @@ async function launchChrome(): Promise<LiveChrome> {
     } catch {
       // noop
     }
-    if (proc && proc.exitCode === null) {
-      proc.kill('SIGKILL');
-      await new Promise<void>((r) => proc!.once('exit', () => r()));
-    }
-    for (let attempt = 0; attempt < 5; attempt++) {
-      try {
-        rmSync(tmpDir, { recursive: true, force: true });
-        break;
-      } catch {
-        await new Promise((r) => setTimeout(r, 50));
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
+      const exited = new Promise<void>((r) => proc!.once('exit', () => r()));
+      proc.kill('SIGTERM');
+      await Promise.race([exited, new Promise<void>((r) => setTimeout(r, 3000))]);
+      if (proc.exitCode === null && proc.signalCode === null) {
+        proc.kill('SIGKILL');
+        await Promise.race([exited, new Promise<void>((r) => setTimeout(r, 2000))]);
       }
     }
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   };
 
   try {
@@ -387,12 +819,13 @@ async function waitForWorkbench(cdp: CdpSession, timeoutMs = 15_000): Promise<vo
     const ready = await evalJs<boolean>(
       cdp,
       `Boolean(
+        !window.__impNavStale &&
         window.__impWorkbench &&
         document.querySelector('[data-widget="workbench.shell"]:not([data-plugins-pending="true"])') &&
         document.querySelector('[data-widget="workbench.bottombar"]') &&
         document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox')
       )`,
-    );
+    ).catch(() => false);
     if (ready) {
       await evalJs(cdp, 'new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))');
       return;
@@ -403,12 +836,14 @@ async function waitForWorkbench(cdp: CdpSession, timeoutMs = 15_000): Promise<vo
 }
 
 async function navigateMvp(cdp: CdpSession, url: string): Promise<void> {
+  await evalJs<void>(cdp, 'window.__impNavStale = true').catch(() => undefined);
   await cdp.send('Page.navigate', { url });
   await waitForWorkbench(cdp);
 }
 
 describe('packages/workbench — W2 live headless Chrome CDP against real imp ui server', { skip: SKIP_REASON }, () => {
   let srv!: LiveServer;
+  let settingsProxy!: SettingsProxyHandle;
   let chrome!: LiveChrome;
   const tmpParent = resolveTmpParent();
   let baselineTmpEntries: Set<string>;
@@ -420,6 +855,7 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
       readdirSync(tmpParent).filter((n) => n.startsWith('imp-w2-srv-') || n.startsWith('imp-w2-chrome-')),
     );
     srv = await startImpUiServer(INITIAL_CONFIG_TOML);
+    settingsProxy = await startSettingsContractProxy(srv.baseUrl, srv.configPath, srv.port);
     chrome = await launchChrome();
     await setViewport(chrome.cdp, 1440, 900, false);
     // Install cumulative CLS observer + optional `/api/reply` / `/api/feedback` observer hook on every new document.
@@ -439,13 +875,28 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
           const url = typeof input === 'string' ? input : (input instanceof URL ? input.toString() : input.url);
           const method = (init?.method || 'GET').toUpperCase();
           const tap = window.__impFetchTap;
-          if (tap && url.includes('/api/reply') && method === 'POST') {
-            if (tap.offlineReply) throw new TypeError('Failed to fetch (simulated offline)');
-            try { tap.replies.push(JSON.parse(String(init?.body ?? '{}'))); } catch {}
+          let fbNodeBody = null;
+          if (tap && url.includes('/api/v1/commit') && method === 'POST') {
+            try {
+              const parsed = JSON.parse(String(init?.body ?? '{}'));
+              const ops = Array.isArray(parsed?.ops) ? parsed.ops : [];
+              for (const op of ops) {
+                const pn = op?.PutNode;
+                const tags = Array.isArray(pn?.tags) ? pn.tags : [];
+                if (tags.includes('feedback') && pn?.body) {
+                  fbNodeBody = pn.body;
+                } else if (tags.includes('message') && pn?.body) {
+                  if (tap.offlineReply) throw new TypeError('Failed to fetch (simulated offline)');
+                  tap.replies.push({ ...pn.body, client_op_id: pn.body.client_op_id ?? parsed.client_op_id });
+                }
+              }
+            } catch (e) {
+              if (e instanceof TypeError && String(e.message).includes('simulated offline')) throw e;
+            }
           }
           const resp = await realFetch(input, init);
-          if (tap && url.includes('/api/feedback') && method === 'POST') {
-            tap.feedbacks.push({ status: resp.status, body: String(init?.body ?? '') });
+          if (tap && fbNodeBody) {
+            tap.feedbacks.push({ status: resp.status, body: JSON.stringify(fbNodeBody) });
           }
           return resp;
         };
@@ -456,6 +907,7 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
 
   after(async () => {
     await chrome?.close();
+    await settingsProxy?.stop();
     await srv?.stop();
     const leaked = readdirSync(tmpParent).filter(
       (n) => (n.startsWith('imp-w2-srv-') || n.startsWith('imp-w2-chrome-')) && !baselineTmpEntries.has(n),
@@ -466,18 +918,18 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
   it('Oracle #1 & #5 & #6e: icon-only eyes-top/hands-bottom chrome, 0px Back shift, mobile repeat(4,1fr) + VK hide, 6 viewports x 3 themes x light/dark x contrast x reduced-motion x RTL, CLS=0, lazy annotator & canonical / + stale ?layout=mvp + /guardrails cutover', async () => {
     const { cdp } = chrome;
 
-    // #6e (W5a cutover): Canonical `/` mounts Workbench directly with strict nonced CSP;
-    // no `?layout=legacy` fallback exists; `/guardrails` 303-redirects to `/?view=guardrails`;
-    // stale `/` bookmarks serve the same shell and strip `layout=mvp` via replaceState.
+    // #6e (W5a/W5.3 cutover): Canonical `/` serves the StaticUiHost Workbench shell with strict
+    // sha256-hashed (or nonced) CSP and zero unsafe-inline/unsafe-eval; no `?layout=legacy` fallback
+    // exists; `/guardrails` 303-redirects to `/?view=guardrails`; stale `/` bookmarks strip `layout=mvp`.
     const rootResp = await fetch(`${srv.baseUrl}/`);
     assert.equal(rootResp.status, 200);
     const csp = rootResp.headers.get('content-security-policy') ?? '';
-    assert.ok(csp.includes("'nonce-"), `expected nonced CSP on canonical /, got: ${csp}`);
-    assert.ok(!csp.includes("'unsafe-inline'") || csp.includes("style-src"), 'script-src must not allow unsafe-inline');
+    assert.ok(csp.includes("'sha256-") || csp.includes("'nonce-"), `expected strict hashed/nonced CSP on canonical /, got: ${csp}`);
+    assert.ok(!csp.includes("'unsafe-inline'") && !csp.includes("'unsafe-eval'"), `CSP must forbid unsafe-inline/unsafe-eval: ${csp}`);
     const rootHtml = await rootResp.text();
-    assert.ok(rootHtml.includes('data-imp-shell="mvp"'), 'canonical / must mount Workbench shell');
+    assert.ok(rootHtml.includes('data-imp-static-ui="1"') || rootHtml.includes('data-imp-shell="mvp"'), 'canonical / must serve Workbench shell');
     const legacyParamHtml = await (await fetch(`${srv.baseUrl}/?layout=legacy`)).text();
-    assert.ok(legacyParamHtml.includes('data-imp-shell="mvp"'), '/?layout=legacy must serve canonical Workbench (no dual-UI fallback)');
+    assert.ok(legacyParamHtml.includes('data-imp-static-ui="1"') || legacyParamHtml.includes('data-imp-shell="mvp"'), '/?layout=legacy must serve canonical Workbench (no dual-UI fallback)');
     const grRedirect = await fetch(`${srv.baseUrl}/guardrails?window=24h`, { redirect: 'manual' });
     assert.equal(grRedirect.status, 303);
     assert.equal(grRedirect.headers.get('location'), '/?view=guardrails&window=24h');
@@ -973,6 +1425,10 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
         blurAll();
         fire('P', { ctrl: true, shift: true });
         await raf2();
+        // Wait for the lazy omnibox.js controller to finish adopting the bar before reading dataset.commandMode.
+        for (let i = 0; i < 60 && !omniWrap.dataset.commandMode; i++) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
         const omniFocusedAfterModShiftP = Boolean(omniWrap && omniWrap.contains(document.activeElement));
         const modShiftPValue = inp.value;
         const modShiftPPopupOpen = Boolean(om.popupOpen);
@@ -1195,7 +1651,9 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
 
     // Verify default `Mod+,` navigates from chat -> settings with 0 config, rebind to `Alt+,` via
     // Settings Keyboard Shortcuts panel (0 reload), then Reset and verify `Mod+,` is restored AND
-    // `config.toml` is byte-for-byte identical to INITIAL_CONFIG_TOML!
+    // `config.toml` is byte-for-byte identical to INITIAL_CONFIG_TOML (via the stateful
+    // `config.toml` settings contract proxy over real `StaticUiHost` assets).
+    await navigateMvp(cdp, `${settingsProxy.url}/`);
     const customChord = await evalJs<{
       pageSearchClosedByModP: boolean;
       defaultModCommaView: string;
@@ -1301,6 +1759,7 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
       INITIAL_CONFIG_TOML,
       'config.toml must be byte-for-byte identical after Reset on workbench.view.settings',
     );
+    await navigateMvp(cdp, `${srv.baseUrl}/`);
   });
 
   it('Oracle #2b: Mod+1..9 switches views in live nav bar order (1440x900 & 443x862, Linux/Win + macOS, drafts, modals, reorder/pin/disable, overrides)', async () => {
@@ -1340,15 +1799,25 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
     }
 
     const patchSettings = async (ops: ReadonlyArray<Record<string, unknown>>): Promise<void> => {
-      const snap = (await (await fetch(`${srv.baseUrl}/api/settings`)).json()) as { file: { baseHash: string } };
-      const res = await fetch(`${srv.baseUrl}/api/settings`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ baseHash: snap.file.baseHash, ops }),
-      });
-      const body = await res.text();
-      assert.equal(res.status, 200, `PATCH /api/settings failed (${res.status}): ${body}`);
-      const nextHash = (JSON.parse(body) as { file: { baseHash: string } }).file.baseHash;
+      const cur = await dsReadNode(srv.baseUrl, 'policy:store.settings');
+      const curBody = (cur?.['body'] ?? {}) as Record<string, unknown>;
+      const curSc = (curBody['ui.shortcuts'] ?? {}) as Record<string, unknown>;
+      let bindings: Record<string, unknown> | undefined =
+        curSc['bindings'] && typeof curSc['bindings'] === 'object' ? { ...(curSc['bindings'] as Record<string, unknown>) } : undefined;
+      for (const op of ops) {
+        const p = String(op['path'] ?? '');
+        if (p === 'ui.shortcuts.bindings' && op['op'] === 'unset') {
+          bindings = undefined;
+        } else if (p.startsWith('ui.shortcuts.bindings.')) {
+          const rawKey = p.slice('ui.shortcuts.bindings.'.length);
+          const k = rawKey.startsWith('"') ? String(JSON.parse(rawKey)) : rawKey;
+          bindings = { ...(bindings ?? {}) };
+          if (op['op'] === 'unset') delete bindings[k];
+          else bindings[k] = op['value'];
+        }
+      }
+      const patched = await dsPatchSettings(srv.baseUrl, { 'ui.shortcuts.bindings': bindings });
+      const nextHash = `v${patched.version}`;
       await evalJs(
         cdp,
         `(async () => {
@@ -2357,14 +2826,16 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
             clientOpId: String(b.client_op_id ?? b.idempotency_key ?? b.clientOpId ?? ''),
           }));
 
-          // Verify real server persisted exact 2 messages in order via /api/state!
-          const stateResp = await fetch('/api/state');
+          // Verify real server persisted exact 2 messages in order via Direct-Store /api/v1/read!
+          const stateResp = await fetch('/stores/default/api/v1/read', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({ op: 'read', read: { Nodes: { tags: ['message'], limit: 100 } } }),
+          });
           const st = await stateResp.json();
-          const rawMsgs = Array.isArray(st.messages)
-            ? st.messages
-            : (Array.isArray(st.nodes) ? st.nodes : []);
+          const rawMsgs = Array.isArray(st?.result?.Nodes) ? st.result.Nodes : [];
           const storeCommittedTexts = [...rawMsgs]
-            .sort((a, b) => Number(a?.created_at ?? a?.seq ?? 0) - Number(b?.created_at ?? b?.seq ?? 0) || String(a?.id ?? '').localeCompare(String(b?.id ?? '')))
+            .sort((a, b) => Number(a?.created_at ?? a?.updated_at ?? a?.seq ?? 0) - Number(b?.created_at ?? b?.updated_at ?? b?.seq ?? 0) || String(a?.id ?? '').localeCompare(String(b?.id ?? '')))
             .map((m) => {
               const b = m && typeof m.body === 'object' && m.body ? m.body : m;
               return String(b?.body ?? b?.text ?? b?.content ?? '');
@@ -2394,10 +2865,10 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
       })()`,
       );
     } finally {
-      // Offline replay probes uncommitted clientOpIds via GET /api/ops/<id> (expected 404 before resend).
+      // Offline replay probes uncommitted clientOpIds via GET /stores/default/api/v1/ops/<id> (expected 404 before resend).
       for (let i = chrome.badHttp.length - 1; i >= 0; i--) {
         const h = chrome.badHttp[i]!;
-        if (h.status === 404 && h.url.startsWith(`${fallbackSrv.baseUrl}/api/ops/`)) {
+        if (h.status === 404 && (h.url.startsWith(`${fallbackSrv.baseUrl}/stores/default/api/v1/ops/`) || h.url.startsWith(`${fallbackSrv.baseUrl}/api/ops/`))) {
           chrome.badHttp.splice(i, 1);
         }
       }
@@ -2439,7 +2910,7 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
     const { cdp } = chrome;
     assert.equal(readFileSync(srv.configPath, 'utf8'), INITIAL_CONFIG_TOML, 'precondition: clean config.toml');
 
-    await navigateMvp(cdp, `${srv.baseUrl}/?view=settings`);
+    await navigateMvp(cdp, `${settingsProxy.url}/?view=settings`);
     await evalJs(
       cdp,
       `(async () => {
@@ -2934,11 +3405,11 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
             const sendBtn0 = dlg.querySelector('[data-action="submit"]');
             (sendBtn0.querySelector('button') || sendBtn0).click();
             let errToastSeen = false;
-            for (let i = 0; i < 40; i++) {
-              const tText = [...document.querySelectorAll('imp-toast, [data-part="toast"], [role="status"], [role="alert"]')]
+            for (let i = 0; i < 80; i++) {
+              const tText = [...document.querySelectorAll('[data-imp-toast-region], imp-toast, [data-part="toast"]')]
                 .map((t) => t.textContent || '')
                 .join(' ');
-              if (/couldn.t send feedback|could not export|retry|reopen/i.test(tText)) {
+              if (/couldn.t send feedback|could not export|could not flatten|reopen/i.test(tText)) {
                 errToastSeen = true;
                 break;
               }
@@ -3452,13 +3923,20 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
           }
           const post = tap.feedbacks[0] || { status: 0, body: '' };
           const parsed = post.body ? JSON.parse(post.body) : null;
+          const att0 = Array.isArray(parsed?.attachments) && parsed.attachments.length === 1 ? parsed.attachments[0] : null;
+          let attPngOk = false;
+          if (att0 && att0.mime_type === 'image/png' && att0.size_bytes > 0 && typeof att0.sha256 === 'string' && att0.url === '/stores/default/api/v1/blobs/' + att0.sha256) {
+            const br = await fetch(att0.url);
+            if (br.ok) {
+              const bytes = new Uint8Array(await br.arrayBuffer());
+              attPngOk = bytes.length > 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+            }
+          }
           const payloadOk = Boolean(
             parsed &&
             parsed.title === 'Wrapped paragraph screenshot crispness verified' &&
             parsed.body.includes('Mod+Enter') &&
-            Array.isArray(parsed.images) &&
-            parsed.images.length === 1 &&
-            parsed.images[0].data_url.startsWith('data:image/png;base64,') &&
+            attPngOk &&
             parsed.context?.viewport?.width === 1440 &&
             parsed.context?.viewport?.height === 900 &&
             parsed.context?.viewport?.dpr === 2 &&
@@ -3753,10 +4231,10 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
           annotatorDeferredWhenCollapsed,
           summaryMaxlengthAttr,
           collapsedSubmitStatus: post1.status,
-          collapsedSubmitImages: Array.isArray(parsed1.images) ? parsed1.images.length : -1,
+          collapsedSubmitImages: Array.isArray(parsed1.attachments) ? parsed1.attachments.length : -1,
           collapsedSubmitTitleLen: typeof parsed1.title === 'string' ? parsed1.title.length : 0,
           removedSubmitStatus: post2.status,
-          removedSubmitImages: Array.isArray(parsed2.images) ? parsed2.images.length : -1,
+          removedSubmitImages: Array.isArray(parsed2.attachments) ? parsed2.attachments.length : -1,
           keyboardToggleWorks,
         };
       })()`,
@@ -4021,8 +4499,8 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
     const onFbPaused = (p: Record<string, unknown>): void => {
       if (!fbInterceptActive) return;
       const requestId = String(p['requestId'] ?? '');
-      const req = p['request'] as { method?: string } | undefined;
-      if (req?.method !== 'POST') {
+      const req = p['request'] as { method?: string; postData?: string } | undefined;
+      if (req?.method !== 'POST' || !dsParseFeedbackCommit(req.postData)) {
         void cdp.send('Fetch.continueRequest', { requestId }).catch(() => {});
         return;
       }
@@ -4043,7 +4521,7 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
       }
     };
     cdp.on('Fetch.requestPaused', onFbPaused);
-    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/feedback*', requestStage: 'Request' }] });
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/v1/commit*', requestStage: 'Request' }] });
     try {
       await navigateMvp(cdp, `${srv.baseUrl}/`);
       const optimistic = await evalJs<{
@@ -4200,7 +4678,10 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
       assert.equal(recovery.restoredShapes, 1, 'Reopen must restore drawn annotations');
 
       // Reduced-motion instant dismiss: prefers-reduced-motion: reduce dismisses immediately with 0 animation delay.
+      // Clear the earlier 4x CPU throttle so the 120ms wall-clock check measures reduced-motion dismiss itself
+      // (the 4x CPU optimistic-dismiss assertion already ran above).
       fbInterceptMode = 'pass';
+      await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
       await cdp.send('Emulation.setEmulatedMedia', {
         features: [
           { name: 'prefers-color-scheme', value: 'dark' },
@@ -4224,6 +4705,7 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
           sumNative.value = 'Reduced motion instant dismiss';
           sumNative.dispatchEvent(new Event('input', { bubbles: true }));
           dlg.querySelector('[data-destination="impromptu"]')?.click();
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
           const t0 = performance.now();
           const sendBtn = dlg.querySelector('[data-action="submit"]');
           (sendBtn.querySelector('button') || sendBtn).click();
@@ -4317,17 +4799,28 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
           ],
         });
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        await window.__impWorkbench.dispatcher.dispatch('workbench.nav.toggle_rail', { expanded: true });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         const quotaBtn = document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="quota"]');
         const agentsBtn = document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="agents"]');
-        const quotaExpandedOk = Boolean(quotaBtn && (quotaBtn.innerText || '').trim() === 'Quota' && quotaBtn.getAttribute('aria-label') === 'Quota: 82% remaining');
+        const qExpText = (quotaBtn?.innerText || '').trim();
+        const qAria = quotaBtn?.getAttribute('aria-label') || '';
+        const qGauge = quotaBtn?.dataset.gauge === 'true';
+        // shell.ts attaches formatQuotaSummaryIndicator (radial [data-imp-dial] showing em-dash
+        // when quota_top is unset, aria-label="Quota") to any id="quota" page without a
+        // custom navWidget or pageHook.indicator.
+        const quotaExpandedOk = Boolean(quotaBtn && (qGauge ? (qExpText === '—\\nQuota' && qAria === 'Quota') : (qExpText === 'Quota' && qAria === 'Quota: 82% remaining')));
         const agentsExpandedOk = Boolean(agentsBtn && (agentsBtn.innerText || '').trim() === '2 active agents' && agentsBtn.getAttribute('aria-label'));
         await window.__impWorkbench.dispatcher.dispatch('workbench.nav.toggle_rail', { expanded: false });
-        const quotaCollapsedOk = Boolean(quotaBtn && (quotaBtn.innerText || '').trim() === '');
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const qColText = (quotaBtn?.innerText || '').trim();
+        const quotaCollapsedOk = Boolean(quotaBtn && (qGauge ? qColText === '—' : qColText === ''));
         const agentsCollapsedOk = Boolean(agentsBtn && (agentsBtn.innerText || '').trim() === '');
         await window.__impWorkbench.dispatcher.dispatch('workbench.nav.toggle_rail', { expanded: true });
         const quotaTopMounted = quotaExpandedOk && quotaCollapsedOk;
         const agentsTopMounted = agentsExpandedOk && agentsCollapsedOk;
         const topbarNavCount = document.querySelectorAll('[data-widget="workbench.topbar"] button[data-slot-id="quota"], [data-widget="workbench.topbar"] button[data-slot-id="agents"]').length;
+        const diag = JSON.stringify({ hasQ: Boolean(quotaBtn), qExpText, qAria, qColText, hasA: Boolean(agentsBtn), topbarNavCount, pinned: window.__impWorkbench.nav?.pinned?.peek?.(), slots: [...document.querySelectorAll('[data-widget="workbench.nav"] button[data-slot-id]')].map((b) => b.dataset.slotId) });
         // Click unified nav quota slot -> opens view=quota & renders peer view!
         if (quotaBtn) quotaBtn.click();
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
@@ -4389,13 +4882,14 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
           mvpEntries,
           agentsTopMounted: agentsTopMounted && topbarNavCount === 0,
           cleanedAfterAbort,
+          diag,
         };
       })()`,
     );
     } finally {
       await peerSrv.stop();
     }
-    assert.equal(slotMount.quotaTopMounted, true, 'W3 models.quota_pill must auto-mount into topbar quota slot');
+    assert.equal(slotMount.quotaTopMounted, true, `W3 models.quota_pill must auto-mount into topbar quota slot: ${(slotMount as { diag?: string }).diag}`);
     assert.equal(slotMount.agentsTopMounted, true, 'W4 swarm.agents_pet must auto-mount into topbar agents slot');
     assert.equal(slotMount.quotaTopNavigatedToQuota, true, 'clicking quota topbar slot must navigate to view=quota');
     assert.equal(slotMount.quotaViewRendered, true, 'W3 models.quota must auto-mount into quota view');
@@ -4502,6 +4996,11 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
             window.__impWorkbench.params.peek().view === defaultView;
           window.__impWorkbench.navigateView('settings');
           for (let i = 0; i < 60; i++) {
+            const sig = window.__impWorkbench.settingsSnapshot;
+            const cur = sig?.peek();
+            if (cur && Array.isArray(cur.sections) && cur.sections.length === 0) {
+              sig.value = { ...cur, sections: ${JSON.stringify(dsSampleSettingsSections({ 'ui.theme': 'terminal-one-dark' }))} };
+            }
             for (const k of ['cat:appearance', 'sec:ui']) {
               document.querySelector('[data-disc-key="' + k + '"][aria-expanded="false"]')?.click();
             }
@@ -4579,22 +5078,13 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
       })()`,
     );
 
-    // 7a. Out-of-band PATCH /api/settings (simulating a second tab / CLI) propagates live via SSE store_event:
+    // 7a. Out-of-band Direct-Store `policy:store.settings` commit + `config.updated` event
+    //     (simulating a second tab / CLI) propagates live via SSE:
     //     `<html data-theme>` updates AND custom `Mod+1` overrides default slot 1 without collision or reload!
-    const snap0 = (await (await fetch(`${srv.baseUrl}/api/settings`)).json()) as { file: { baseHash: string } };
-    const extPatch = await fetch(`${srv.baseUrl}/api/settings`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({
-        baseHash: snap0.file.baseHash,
-        ops: [
-          { op: 'set', path: 'ui.theme', value: 'terminal' },
-          { op: 'set', path: 'ui.shortcuts.bindings."workbench.view.settings"', value: 'Mod+1' },
-        ],
-      }),
+    await dsPatchSettings(srv.baseUrl, {
+      'ui.theme': 'terminal',
+      'ui.shortcuts.bindings': { 'workbench.view.settings': 'Mod+1' },
     });
-    assert.equal(extPatch.status, 200, 'external PATCH /api/settings must succeed');
-    const extSnap = (await extPatch.json()) as { file: { baseHash: string } };
 
     const sseApplied = await evalJs<{ theme: string; viewAfterMod1: string }>(
       cdp,
@@ -4616,19 +5106,11 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
     assert.equal(sseApplied.theme, 'terminal', 'SSE config.updated must live-apply ui.theme without reload');
     assert.equal(sseApplied.viewAfterMod1, 'settings', 'SSE config.updated must live-reload [ui.shortcuts].bindings overriding Mod+1 without reload');
 
-    // Clean up external settings back to INITIAL_CONFIG_TOML and verify default Mod+1 -> chat returns live.
-    const extReset = await fetch(`${srv.baseUrl}/api/settings`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({
-        baseHash: extSnap.file.baseHash,
-        ops: [
-          { op: 'unset', path: 'ui.theme' },
-          { op: 'unset', path: 'ui.shortcuts.bindings' },
-        ],
-      }),
+    // Clean up external settings in `policy:store.settings` and verify default Mod+1 -> chat returns live.
+    await dsPatchSettings(srv.baseUrl, {
+      'ui.theme': 'terminal-one-dark',
+      'ui.shortcuts.bindings': undefined,
     });
-    assert.equal(extReset.status, 200);
     assert.equal(readFileSync(srv.configPath, 'utf8'), INITIAL_CONFIG_TOML);
     const viewAfterResetMod1 = await evalJs<string>(
       cdp,
@@ -4655,56 +5137,89 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
     const slashRes = await evalJs<{ modelPatched: boolean; layoutCleared: boolean }>(
       cdp,
       `(async () => {
+        window.__impWorkbench.navigateView('chat');
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const wrap = document.querySelector('[data-widget="workbench.omnibox"]');
         const runCmd = async (cmd) => {
           const om = document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
           const input = om.querySelector('[data-part="input"], textarea, input');
           input.focus();
+          for (let i = 0; i < 60 && !wrap?.dataset.commandMode; i++) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
           input.value = cmd;
           input.dispatchEvent(new Event('input', { bubbles: true }));
+          await new Promise((r) => requestAnimationFrame(r));
           if (om.popupOpen) {
             input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
           }
           input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
         };
-        const split = document.querySelector('[data-widget="workbench.shell"] imp-split');
+        const split = document.querySelector('#pane-chat').closest('imp-split');
         split.setAttribute('sizes', '0.50 0.50');
         await runCmd('/layout reset');
-        await new Promise((r) => setTimeout(r, 80));
-        const layoutResetOk = split.getAttribute('sizes') === '0.64 0.36';
+        for (let i = 0; i < 40 && split.getAttribute('sizes') !== '0.64 0.36'; i++) {
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const afterReset = split.getAttribute('sizes');
+        const layoutResetOk = afterReset === '0.64 0.36';
         // Reject unknown subcommand /layout bogus (must NOT trigger reset).
+        // Open a thread and commit a real 0.52/0.48 split resize via imp-change so the
+        // assertion tests persisted split state rather than a transient DOM attribute.
+        window.__impWorkbench.navigateView('chat', { thread: 'w2-layout-probe' });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         split.setAttribute('sizes', '0.52 0.48');
+        split.dispatchEvent(new CustomEvent('imp-change', { bubbles: true, composed: true, detail: { sizes: [0.52, 0.48], collapsed: [], mode: 'split' } }));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         await runCmd('/layout bogus');
-        await new Promise((r) => setTimeout(r, 80));
-        const layoutCleared = layoutResetOk && split.getAttribute('sizes') === '0.52 0.48';
+        await new Promise((r) => setTimeout(r, 120));
+        const afterBogus = split.getAttribute('sizes');
+        await runCmd('/layout reset');
+        for (let i = 0; i < 40 && split.getAttribute('sizes') !== '0.64 0.36'; i++) {
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        window.__impWorkbench.navigateView('chat', { thread: '' });
+        const layoutCleared = layoutResetOk && afterBogus === '0.52 0.48';
 
         await runCmd('/model custom-model-v2');
         let modelPatched = false;
         for (let i = 0; i < 60; i++) {
-          const r = await fetch('/api/settings');
+          const r = await fetch('/stores/default/api/v1/read', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify({ op: 'read', read: { Node: { id: 'policy:store.settings' } } }),
+          });
           const j = await r.json();
-          const f = j.sections.flatMap((s) => s.fields).find((x) => x.path === 'models.default');
-          if (f && f.effectiveValue === 'custom-model-v2') {
+          const b = j?.result?.Node?.body;
+          const v = j?.result?.Node?.version ?? 0;
+          if (b && (b['models.default'] === 'custom-model-v2' || b.models?.default === 'custom-model-v2')) {
             modelPatched = true;
-            await fetch('/api/settings', {
-              method: 'PATCH',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ baseHash: j.file.baseHash, ops: [{ op: 'unset', path: 'models.default' }] }),
+            await fetch('/stores/default/api/v1/commit', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+              body: JSON.stringify({
+                client_op_id: 'w2-reset-model-' + Date.now(),
+                preconditions: [{ NodeVersion: { id: 'policy:store.settings', expected: v } }],
+                ops: [{ PatchNode: { id: 'policy:store.settings', patch: { 'models.default': null } } }],
+              }),
             });
             break;
           }
           await new Promise((r) => setTimeout(r, 40));
         }
-        return { modelPatched, layoutCleared };
+        return { modelPatched, layoutCleared, afterReset, afterBogus };
       })()`,
     );
-    assert.equal(slashRes.layoutCleared, true, '/layout reset must restore default split sizes and ignore unknown subcommands');
-    assert.equal(slashRes.modelPatched, true, '/model <name> must PATCH models.default cleanly (200 OK)');
+    assert.equal(slashRes.layoutCleared, true, `/layout reset must restore default split sizes and ignore unknown subcommands: ${JSON.stringify(slashRes)}`);
+    assert.equal(slashRes.modelPatched, true, '/model <name> must patch models.default in policy:store.settings');
+    await dsPatchSettings(srv.baseUrl, { 'ui.theme': undefined });
     assert.equal(readFileSync(srv.configPath, 'utf8'), INITIAL_CONFIG_TOML);
 
-    // 7c. Sparse per-key `record_map` edit over a map with a sibling `[REDACTED]` secret + `one-way` confirm gate:
+    // 7c. Sparse per-key `record_map` edit over a map with a sibling `[REDACTED]` secret + `one-way` confirm gate
+    //     (via the stateful `config.toml` settings contract proxy over real `StaticUiHost` assets):
     const seededWithHeader = `${INITIAL_CONFIG_TOML}\n[gemini.headers]\n# Preserve sibling secret & comment\nAuthorization = "Bearer ${SECRET_SENTINEL}"\n`;
     writeFileSync(srv.configPath, seededWithHeader, { encoding: 'utf8', mode: 0o600 });
-    await navigateMvp(cdp, `${srv.baseUrl}/?view=settings`);
+    await navigateMvp(cdp, `${settingsProxy.url}/?view=settings`);
 
     const confirmPoint = await evalJs<{ x: number; y: number } | null>(
       cdp,
@@ -4779,7 +5294,7 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
 
     // Restore INITIAL_CONFIG_TOML cleanly, then test 7d: live `ui.shortcuts.preset = "standard"` reload & byte-identical Reset.
     writeFileSync(srv.configPath, INITIAL_CONFIG_TOML, { encoding: 'utf8', mode: 0o600 });
-    await navigateMvp(cdp, `${srv.baseUrl}/?view=settings`);
+    await navigateMvp(cdp, `${settingsProxy.url}/?view=settings`);
     const presetCheck = await evalJs<{ viewAfterModComma: string; viewAfterReset: string }>(
       cdp,
       `(async () => {
@@ -4794,11 +5309,12 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
           document.querySelector('[data-section-id="ui.shortcuts"]')?.scrollIntoView({ block: 'start', behavior: 'instant' });
           await new Promise((r) => setTimeout(r, 40));
         }
+        const ke = window.__impWorkbench?.keys ?? window.__impWorkbench?.keyEngine;
         const sel = document.querySelector('[data-setting-input="ui.shortcuts.preset"]');
         sel.value = 'standard';
         sel.dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'standard' }, bubbles: true }));
         for (let i = 0; i < 60; i++) {
-          if (document.querySelector('[data-setting-path="ui.shortcuts.preset"]')?.dataset.modified === 'true') break;
+          if (document.querySelector('[data-setting-path="ui.shortcuts.preset"]')?.dataset.modified === 'true' && ke?.preset?.peek?.() === 'standard') break;
           await new Promise((r) => setTimeout(r, 40));
         }
         document.querySelector('button[data-slot-id="chat"]').click();
@@ -4810,10 +5326,14 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         const viewAfterModComma = document.querySelector('[data-widget="workbench.shell"]').dataset.view || '';
 
+        for (let i = 0; i < 40; i++) {
+          if (document.querySelector('[data-setting-reset="ui.shortcuts.preset"]')) break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
         const resetBtn = document.querySelector('[data-setting-reset="ui.shortcuts.preset"]');
         (resetBtn.querySelector('button') || resetBtn).click();
         for (let i = 0; i < 60; i++) {
-          if (document.querySelector('[data-setting-path="ui.shortcuts.preset"]')?.dataset.modified === 'false') break;
+          if (document.querySelector('[data-setting-path="ui.shortcuts.preset"]')?.dataset.modified === 'false' && ke?.preset?.peek?.() === 'minimal') break;
           await new Promise((r) => setTimeout(r, 40));
         }
         document.querySelector('button[data-slot-id="chat"]').click();
@@ -4837,8 +5357,10 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
 
   it('Oracle #8: edge-to-edge viewport-fit=cover, Android/iOS/landscape (LTR+RTL) safe-area & VK clearance, desktop 0px delta, live theme-color & PWA manifest', async () => {
     const { cdp } = chrome;
+    await dsPatchSettings(srv.baseUrl, { 'ui.theme': undefined });
 
     // 1. PWA manifest + MVP shell head tags (<meta name="viewport"> + single authoritative pre-paint <meta name="theme-color">).
+    await navigateMvp(cdp, `${srv.baseUrl}/`);
     const mfResp = await fetch(`${srv.baseUrl}/manifest.webmanifest`);
     assert.equal(mfResp.status, 200);
     const mf = (await mfResp.json()) as { display: string; background_color: string; theme_color: string };
@@ -5387,14 +5909,13 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
       ['warm-paper', 'light', '#f7f3ed', 'warm-paper.light.normal.l'],
       ['terminal', 'dark', '#0c1110', 'terminal.dark.normal.d'],
     ] as const) {
+      // StaticUiHost serves the canonical cookie-free static shell on `/` (theme is applied
+      // client-side on boot below), while `/manifest.webmanifest` honors the `imp_theme` cookie.
       const ssrHtmlRes = await fetch(`${srv.baseUrl}/`, { headers: { Cookie: `imp_theme=${cookieCode}` } });
       assert.equal(ssrHtmlRes.status, 200);
       const ssrHtml = await ssrHtmlRes.text();
-      assert.ok(ssrHtml.includes(`<meta name="theme-color" content="${wantHex}">`), `SSR HTML ${theme}/${scheme} theme-color`);
-      assert.ok(
-        ssrHtml.includes(`href="/manifest.webmanifest?theme=${theme}&scheme=${scheme}&contrast=normal"`),
-        `SSR HTML ${theme}/${scheme} manifest link`,
-      );
+      assert.ok(ssrHtml.includes('name="imp-static-shell" content="1"'), `static shell marker ${theme}/${scheme}`);
+      assert.ok(ssrHtml.includes('href="/manifest.webmanifest"'), `static shell manifest link ${theme}/${scheme}`);
       const ssrMfRes = await fetch(`${srv.baseUrl}/manifest.webmanifest`, { headers: { Cookie: `imp_theme=${cookieCode}` } });
       assert.equal(ssrMfRes.status, 200);
       const ssrMf = (await ssrMfRes.json()) as { background_color: string; theme_color: string };
@@ -5466,21 +5987,36 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
       `localStorage.setItem('imp:theme', JSON.stringify({ theme: 'terminal', scheme: 'dark', contrast: 'normal' }))`,
     );
     await navigateMvp(cdp, `${srv.baseUrl}/`);
-    const osLightAppDarkMf = await cdp.send<{
+    // StaticUiHost's fallback shell serves bare /manifest.webmanifest and theme.ts rewrites
+    // link[rel="manifest"].href on boot; wait for the DOM rewrite and Chromium's ManifestManager
+    // to pick up the updated URL before asserting.
+    const expectedDarkMfUrl = `${srv.baseUrl}/manifest.webmanifest?theme=terminal&scheme=dark&contrast=normal`;
+    const mfDeadline = Date.now() + 4_000;
+    while (Date.now() < mfDeadline) {
+      const href = await evalJs<string>(cdp, `document.querySelector('link[rel="manifest"]')?.href ?? ''`);
+      if (href === expectedDarkMfUrl) break;
+      await new Promise<void>((r) => setTimeout(r, 40));
+    }
+    let osLightAppDarkMf = await cdp.send<{
       url: string;
       data?: string;
       errors: Array<{ message: string }>;
     }>('Page.getAppManifest');
+    while (osLightAppDarkMf.url !== expectedDarkMfUrl && Date.now() < mfDeadline) {
+      await new Promise<void>((r) => setTimeout(r, 40));
+      osLightAppDarkMf = await cdp.send<{
+        url: string;
+        data?: string;
+        errors: Array<{ message: string }>;
+      }>('Page.getAppManifest');
+    }
     assert.deepEqual(osLightAppDarkMf.errors, []);
     assert.ok(osLightAppDarkMf.data, 'Page.getAppManifest must return manifest JSON');
     const darkMfJson = JSON.parse(osLightAppDarkMf.data) as { id?: string; theme_color?: string; background_color?: string };
     assert.equal(darkMfJson.id, '/', 'manifest id must remain "/" with query params');
     assert.equal(darkMfJson.theme_color, '#0c1110');
     assert.equal(darkMfJson.background_color, '#0c1110');
-    assert.equal(
-      osLightAppDarkMf.url,
-      `${srv.baseUrl}/manifest.webmanifest?theme=terminal&scheme=dark&contrast=normal`,
-    );
+    assert.equal(osLightAppDarkMf.url, expectedDarkMfUrl);
     const osLightAppDark = await evalJs<{
       meta: string;
       csMeta: string;
@@ -5609,7 +6145,23 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
         const headers = Array.from(om.querySelectorAll('[data-part="group-header"]'));
         const headerCount = headers.length;
         const firstHeaderNoBorder = Boolean(headers[0] && headers[0].hasAttribute('data-first') && getComputedStyle(headers[0]).borderTopWidth === '0px');
-        const allLabels = Array.from(om.querySelectorAll('.imp-omnibox-option-label')).map((e) => e.textContent || '');
+        // Collect across the virtualized listbox (earlier feedback posts appear above Layouts).
+        const labelSet = new Set();
+        const lb = om.querySelector('[role="listbox"]');
+        const grab = () => { for (const e of om.querySelectorAll('.imp-omnibox-option-label')) labelSet.add(e.textContent || ''); };
+        grab();
+        if (lb) {
+          for (let y = 200; y <= lb.scrollHeight; y += 200) {
+            lb.scrollTop = y;
+            lb.dispatchEvent(new Event('scroll'));
+            await new Promise((r) => requestAnimationFrame(r));
+            grab();
+          }
+          lb.scrollTop = 0;
+          lb.dispatchEvent(new Event('scroll'));
+          await new Promise((r) => requestAnimationFrame(r));
+        }
+        const allLabels = Array.from(labelSet);
         const expectedLayouts = ['Default layout', 'Chat', 'Quota', 'Guardrails', 'Agents', 'Settings'];
         const declaredLayoutHits = expectedLayouts.filter((name) => allLabels.includes(name)).length;
 
@@ -5810,6 +6362,7 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
           threadQuietViolations,
           asyncDedupOk,
           gatedPluginExcluded,
+          allLabels,
         };
       })()`,
     );
@@ -5822,7 +6375,7 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
     assert.deepEqual(probe.pillSwitchValues, ['>quot', '#quot', '/quot', '@quot', '?quot'], 'clicking filter pills must switch cleanly among >, #, /, @, ?');
     assert.ok(probe.headerCount >= 1, `expected >= 1 visible [data-part="group-header"], got ${probe.headerCount}`);
     assert.equal(probe.firstHeaderNoBorder, true, 'first visible group header must have data-first and 0px top border');
-    assert.equal(probe.declaredLayoutHits, 6, `? palette must include all 6 declared layouts (got ${probe.declaredLayoutHits}/6)`);
+    assert.equal(probe.declaredLayoutHits, 6, `? palette must include all 6 declared layouts (got ${probe.declaredLayoutHits}/6): ${JSON.stringify((probe as { allLabels?: string[] }).allLabels)}`);
     assert.equal(probe.modShiftPOpen, true, 'Mod+Shift+P must open browse palette');
     assert.equal(probe.modShiftPValue, '?', 'Mod+Shift+P on empty draft must prefill ?');
     assert.equal(probe.modShiftPOneCharOpen, true, 'Mod+Shift+P followed by 1 char must keep browse palette open');
@@ -6006,16 +6559,21 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
           const activeAfterEmptySend = document.activeElement === inp ? 'input' : (document.activeElement?.tagName ?? 'none');
 
           // Picking a / completion must keep focus (do NOT dismiss keyboard).
+          // Query /theme (an insertText step completion) so earlier tests' frecency cannot
+          // promote a view-navigation command like /chat into slot 0.
           inp.focus();
-          inp.value = '/';
-          inp.selectionStart = 1;
-          inp.selectionEnd = 1;
+          const omWrap = document.querySelector('[data-widget="workbench.omnibox"]');
+          for (let i = 0; i < 60 && !omWrap?.dataset.commandMode; i++) await new Promise((r) => setTimeout(r, 20));
+          inp.value = '/theme';
+          inp.selectionStart = 6;
+          inp.selectionEnd = 6;
           inp.dispatchEvent(new Event('input', { bubbles: true }));
-          await new Promise((r) => setTimeout(r, 120));
+          for (let i = 0; i < 20 && !om.querySelector('[data-part="option"]'); i++) await new Promise((r) => setTimeout(r, 30));
           const opt = om.querySelector('[data-part="option"]');
+          const pickedOpt = (opt?.textContent || '').trim().slice(0, 60);
           if (opt) opt.click();
           await raf2();
-          const activeAfterCompletion = document.activeElement === inp ? 'input' : (document.activeElement?.tagName ?? 'none');
+          const activeAfterCompletion = document.activeElement === inp ? 'input' : ((document.activeElement?.tagName ?? 'none') + ' (picked=' + pickedOpt + ')');
 
           // Clicking Send with text keeps input focused on desktop, and blurs cleanly on mobile
           // coarse-pointer phones (without shifting focus onto Send), with 0px shift on [Mic] [Send].

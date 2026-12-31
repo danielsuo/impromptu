@@ -1398,7 +1398,8 @@ export async function swarmDirectFetch(
     }
     const channel = dsStrOf(body['channel'], 'main').trim() || 'main';
     const text = dsStrOf(body['body'], dsStrOf(body['text']));
-    const tags = ['message', ...(channel !== 'main' ? [`channel:${channel}`] : [])];
+    const sourceView = dsStrOf(body['source_view']).trim() === 'brief' ? 'brief' : '';
+    const tags = ['message', ...(channel !== 'main' ? [`channel:${channel}`] : []), ...(sourceView ? ['view:brief'] : [])];
     const msgBody = {
       text,
       body: text,
@@ -1406,6 +1407,7 @@ export async function swarmDirectFetch(
       channel,
       ...(threadId ? { thread_id: threadId } : {}),
       ...(replyTo ? { reply_to: replyTo } : {}),
+      ...(sourceView ? { source_view: sourceView } : {}),
       ...(Array.isArray(body['attachments']) ? { attachments: body['attachments'] } : {}),
       ...(Array.isArray(body['mentions']) ? { mentions: body['mentions'] } : {}),
       created_at: meta.tsMs,
@@ -1418,6 +1420,13 @@ export async function swarmDirectFetch(
       client_op_id: clientOpId,
     }, sig);
     if (!resp.ok) return jsonResp(resp.status, data);
+    if (sourceView && replyTo && data['deduped'] !== true) {
+      await swarmDirectFetch(client, `${SWARM_NODES_PREFIX}${encodeURIComponent(replyTo)}/waiting`, {
+        method: 'POST',
+        body: JSON.stringify({ remove: [principal, 'role:human'], reason: 'replied' }),
+        signal: sig,
+      }, fx);
+    }
     const headSeq = dsNumOf(data['head_seq'], 0);
     return jsonResp(200, { ok: true, id: meta.msgId, seq: headSeq, head_seq: headSeq, deduped: data['deduped'] === true });
   }

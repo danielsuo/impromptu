@@ -1386,6 +1386,7 @@ export function createDirectStoreSyncTransport(opts: {
             storeUid,
             schemaVersion,
             eventsFloorSeq: hasSince || sawEvent ? floor : Math.max(floor, p['head_seq']),
+            ...(isSafeInt(p['max_gap']) && p['max_gap'] > 0 ? { maxGap: p['max_gap'] } : {}),
             ...(revEpoch ? { revEpoch } : {}),
           });
         }
@@ -1414,7 +1415,7 @@ export function createDirectStoreSyncTransport(opts: {
             kind: 'resync',
             storeId: sid,
             reason,
-            headSeq: isSafeInt(p['head_seq']) ? p['head_seq'] : 0,
+            ...(isSafeInt(p['head_seq']) ? { headSeq: p['head_seq'] } : {}),
             storeUid,
             schemaVersion,
             eventsFloorSeq: isSafeInt(p['events_floor_seq']) ? p['events_floor_seq'] : 0,

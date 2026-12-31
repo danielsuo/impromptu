@@ -1091,12 +1091,12 @@ async fn handle_root(State(state): State<Arc<HostState>>, OriginalUri(uri): Orig
         }
     }
     let rel_path = rel_req_path(&state, &uri)?;
-    serve_resolved_asset(&state, req.method(), req.headers(), rel_path, resolve_asset_route(rel_path)?).await
+    serve_resolved_asset(&state, req.method(), req.headers(), rel_path, uri.query(), resolve_asset_route(rel_path)?).await
 }
 
 async fn handle_asset(State(state): State<Arc<HostState>>, method: Method, OriginalUri(uri): OriginalUri, headers: HeaderMap) -> Result<Response, StatusCode> {
     let rel_path = rel_req_path(&state, &uri)?;
-    serve_resolved_asset(&state, &method, &headers, rel_path, resolve_asset_route(rel_path)?).await
+    serve_resolved_asset(&state, &method, &headers, rel_path, uri.query(), resolve_asset_route(rel_path)?).await
 }
 
 fn is_static_shell_html(txt: &str) -> bool {
@@ -1568,7 +1568,7 @@ fn inject_inline_mvp_plugins(
     (body, etag)
 }
 
-async fn serve_resolved_asset(state: &Arc<HostState>, method: &Method, headers: &HeaderMap, rel_path: &str, r: AssetRoute) -> Result<Response, StatusCode> {
+async fn serve_resolved_asset(state: &Arc<HostState>, method: &Method, headers: &HeaderMap, rel_path: &str, query: Option<&str>, r: AssetRoute) -> Result<Response, StatusCode> {
     let (rel, segs, mime, cc, kind) = (r.rel, r.segs, r.mime, r.cc, r.kind);
     let ov = plugin_assets::refresh_overlay(state).await;
     if segs.first().map(String::as_str) == Some("plugin-assets") {
@@ -1648,8 +1648,9 @@ async fn serve_resolved_asset(state: &Arc<HostState>, method: &Method, headers: 
         Lookup::Found(b, e) if rel == "manifest.webmanifest" => {
             let upgraded = is_legacy_manifest_stub(&b);
             let source = if upgraded { Bytes::from_static(DEFAULT_MANIFEST_BYTES) } else { b };
-            if !state.base_path.is_empty() {
-                serve_bytes_cached(method, headers, rewrite_manifest_base(source, &state.base_path), mime, cc, None)?
+            let theme_hex = resolve_manifest_theme_hex(query, headers);
+            if !state.base_path.is_empty() || theme_hex.is_some() {
+                serve_bytes_cached(method, headers, rewrite_manifest(source, &state.base_path, theme_hex), mime, cc, None)?
             } else if upgraded {
                 serve_bytes_cached(method, headers, source, mime, cc, None)?
             } else {
@@ -1667,7 +1668,8 @@ async fn serve_resolved_asset(state: &Arc<HostState>, method: &Method, headers: 
         }
         Lookup::Found(b, e) => serve_bytes_cached(method, headers, b, mime, cc, Some(e))?,
         Lookup::Absent if rel == "manifest.webmanifest" => {
-            serve_bytes_cached(method, headers, rewrite_manifest_base(Bytes::from_static(DEFAULT_MANIFEST_BYTES), &state.base_path), mime, cc, None)?
+            let theme_hex = resolve_manifest_theme_hex(query, headers);
+            serve_bytes_cached(method, headers, rewrite_manifest(Bytes::from_static(DEFAULT_MANIFEST_BYTES), &state.base_path, theme_hex), mime, cc, None)?
         }
         Lookup::Absent => return Err(StatusCode::NOT_FOUND),
     };
@@ -1885,7 +1887,7 @@ async fn handle_fallback(State(state): State<Arc<HostState>>, method: Method, Or
     if rel_path.contains("..") || rel_path.contains('\\') || rel_path.contains("//") || has_bad_percent_escape(rel_path) || rel_path.bytes().any(|b| b <= 0x20 || b >= 0x7f) { return Err(StatusCode::BAD_REQUEST); }
     if rel_path == "/manifest.json" {
         if !matches!(method, Method::GET | Method::HEAD) { return Err(StatusCode::METHOD_NOT_ALLOWED); }
-        return serve_resolved_asset(&state, &method, &headers, rel_path, resolve_asset_route("/manifest.webmanifest")?).await;
+        return serve_resolved_asset(&state, &method, &headers, rel_path, uri.query(), resolve_asset_route("/manifest.webmanifest")?).await;
     }
     if let Some(asset) = LogoAsset::from_path(rel_path) {
         if !matches!(method, Method::GET | Method::HEAD) { return Err(StatusCode::METHOD_NOT_ALLOWED); }
@@ -1905,7 +1907,7 @@ async fn handle_fallback(State(state): State<Arc<HostState>>, method: Method, Or
     if masked || !matches!(method, Method::GET | Method::HEAD) || rel_path.rsplit('/').next().is_some_and(|s| s.contains('.')) {
         return Ok(json_resp(StatusCode::NOT_FOUND, Bytes::from_static(br#"{"error":"not found"}"#)));
     }
-    match serve_resolved_asset(&state, &method, &headers, "/", resolve_asset_route("/")?).await {
+    match serve_resolved_asset(&state, &method, &headers, "/", uri.query(), resolve_asset_route("/")?).await {
         Ok(r) => Ok(r), Err(StatusCode::NOT_FOUND) => Ok(json_resp(StatusCode::NOT_FOUND, Bytes::from_static(br#"{"error":"not found"}"#))), Err(st) => Err(st),
     }
 }
@@ -1946,26 +1948,84 @@ fn rewrite_manifest_icons(icons: Option<&mut serde_json::Value>, base_path: &str
     }
 }
 
-fn rewrite_manifest_base(raw: Bytes, base_path: &str) -> Bytes {
-    if base_path.is_empty() { return raw; }
+/// Resolves the canonical PWA surface hex matching `clients/web/theme/theme.ts` when an explicit
+/// `theme`/`scheme`/`contrast` query parameter or `imp_theme` cookie is supplied. Returns `None`
+/// otherwise so default and custom manifests remain byte-identical.
+fn resolve_manifest_theme_hex(query: Option<&str>, headers: &HeaderMap) -> Option<&'static str> {
+    let (mut theme, mut scheme, mut contrast, mut cookie_dark) = (None, None, None, None);
+    let mut explicit = false;
+    for raw in headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()) {
+        for part in raw.split(';') {
+            if let Some(("imp_theme", val)) = part.trim().split_once('=') {
+                let mut segs = val.trim().split('.');
+                if let Some(t) = segs.next().filter(|s| !s.is_empty()) { theme = Some(t); explicit = true; }
+                if let Some(s) = segs.next().filter(|s| !s.is_empty()) { scheme = Some(s); }
+                if let Some(c) = segs.next().filter(|s| !s.is_empty()) { contrast = Some(c); }
+                if let Some(d) = segs.next() {
+                    cookie_dark = match d { "d" => Some(true), "l" => Some(false), _ => None };
+                }
+            }
+        }
+    }
+    for pair in query.into_iter().flat_map(|q| q.split('&')) {
+        let Some((k, v)) = pair.split_once('=') else { continue };
+        match k {
+            "theme" if !v.is_empty() => { theme = Some(v); explicit = true; }
+            "scheme" if !v.is_empty() => { scheme = Some(v); explicit = true; }
+            "contrast" if !v.is_empty() => { contrast = Some(v); explicit = true; }
+            _ => {}
+        }
+    }
+    if !explicit { return None; }
+    let ch_dark = headers
+        .get("sec-ch-prefers-color-scheme")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| match v.trim().trim_matches('"') { "dark" => Some(true), "light" => Some(false), _ => None });
+    let dark = match scheme {
+        Some("dark") => true,
+        Some("light") => false,
+        _ => cookie_dark.or(ch_dark).unwrap_or(true),
+    };
+    let (light_hex, dark_hex) = if contrast == Some("more") {
+        ("#ffffff", "#050607")
+    } else {
+        match theme.unwrap_or("terminal-one-dark") {
+            "warm-paper" => ("#f7f3ed", "#17130f"),
+            "terminal" => ("#f2f5f4", "#0c1110"),
+            "terminal-one-dark" => ("#f3f4f6", "#282c34"),
+            // "default" and unknown themes fall back to the default palette, matching theme.ts.
+            _ => ("#fbfbfa", "#101012"),
+        }
+    };
+    Some(if dark { dark_hex } else { light_hex })
+}
+
+fn rewrite_manifest(raw: Bytes, base_path: &str, theme_hex: Option<&str>) -> Bytes {
+    if base_path.is_empty() && theme_hex.is_none() { return raw; }
     let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&raw) else { return raw };
     if let Some(obj) = val.as_object_mut() {
-        for key in ["id", "start_url", "scope"] {
-            if let Some(s) = obj.get(key).and_then(|v| v.as_str()).filter(|s| s.starts_with('/')).map(str::to_string) { obj.insert(key.into(), serde_json::Value::String(prefix_base_path(base_path, &s))); }
-        }
-        rewrite_manifest_icons(obj.get_mut("icons"), base_path);
-        for sc in obj.get_mut("shortcuts").and_then(|v| v.as_array_mut()).into_iter().flatten() {
-            if let Some(m) = sc.as_object_mut() {
-                if let Some(url) = m.get("url").and_then(|v| v.as_str()).filter(|s| s.starts_with('/')).map(str::to_string) {
-                    m.insert("url".into(), serde_json::Value::String(prefix_base_path(base_path, &url)));
+        if !base_path.is_empty() {
+            for key in ["id", "start_url", "scope"] {
+                if let Some(s) = obj.get(key).and_then(|v| v.as_str()).filter(|s| s.starts_with('/')).map(str::to_string) { obj.insert(key.into(), serde_json::Value::String(prefix_base_path(base_path, &s))); }
+            }
+            rewrite_manifest_icons(obj.get_mut("icons"), base_path);
+            for sc in obj.get_mut("shortcuts").and_then(|v| v.as_array_mut()).into_iter().flatten() {
+                if let Some(m) = sc.as_object_mut() {
+                    if let Some(url) = m.get("url").and_then(|v| v.as_str()).filter(|s| s.starts_with('/')).map(str::to_string) {
+                        m.insert("url".into(), serde_json::Value::String(prefix_base_path(base_path, &url)));
+                    }
+                    rewrite_manifest_icons(m.get_mut("icons"), base_path);
                 }
-                rewrite_manifest_icons(m.get_mut("icons"), base_path);
+            }
+            if let Some(st) = obj.get_mut("share_target").and_then(|v| v.as_object_mut()) {
+                if let Some(action) = st.get("action").and_then(|v| v.as_str()).filter(|s| s.starts_with('/')).map(str::to_string) {
+                    st.insert("action".into(), serde_json::Value::String(prefix_base_path(base_path, &action)));
+                }
             }
         }
-        if let Some(st) = obj.get_mut("share_target").and_then(|v| v.as_object_mut()) {
-            if let Some(action) = st.get("action").and_then(|v| v.as_str()).filter(|s| s.starts_with('/')).map(str::to_string) {
-                st.insert("action".into(), serde_json::Value::String(prefix_base_path(base_path, &action)));
-            }
+        if let Some(hex) = theme_hex {
+            obj.insert("background_color".into(), serde_json::Value::String(hex.into()));
+            obj.insert("theme_color".into(), serde_json::Value::String(hex.into()));
         }
         if let Ok(out) = serde_json::to_vec(&val) { return Bytes::from(out); }
     }

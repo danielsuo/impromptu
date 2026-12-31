@@ -211,6 +211,12 @@ export interface SyncEngineOptions {
   readonly document?: Document | null;
   readonly signal?: AbortSignal;
   readonly getDirectBinding: () => DirectStoreBinding | null;
+  /**
+   * Optional live SSE watermark used when no persisted sync cursor exists yet,
+   * so the first `events_page` does not replay historical pre-boot ACL events
+   * and wipe a freshly committed same-boot IDB checkpoint.
+   */
+  readonly getInitialSinceSeq?: (storeId: string) => number;
   readonly getActiveView: () => string;
   readonly getActiveChannel: () => string;
   readonly getChannels: () => readonly SyncEngineChannelInfo[];
@@ -1201,7 +1207,10 @@ export function createSyncEngine(opts: SyncEngineOptions): SyncEngine {
       while (pages < MAX_EVENTS_PAGES_PER_PASS && !sig.aborted && isEnvironmentAllowed()) {
         if (!(await waitForPreemptionClear(sig))) return 'aborted';
         pages++;
-        const prevSeq = cursor.eventsSeq;
+        const unboundCursor =
+          cursor.eventsSeq === 0 && !cursor.storeUid && !cursor.revEpoch && cursor.aclEpoch === 0;
+        const seedSeq = unboundCursor ? (opts.getInitialSinceSeq?.(storeId) ?? 0) : 0;
+        const prevSeq = unboundCursor && isSafeInt(seedSeq) && seedSeq > 0 ? seedSeq : cursor.eventsSeq;
         const query: Record<string, unknown> = {
           since_seq: prevSeq,
           limit: 200,
@@ -2817,7 +2826,10 @@ export type ShellSyncHostTuple = readonly [
   resolvedNav: { peek(): { readonly pinned: readonly SyncEnginePageInfo[] } },
   manifestEntries: { peek(): readonly { readonly name: string; readonly entryUrl?: string; readonly styleBundleUrl?: string }[] },
   disabledPlugins: { peek(): readonly string[] },
-  sync: { readonly value: { readonly storeId?: string }; peek(): { readonly storeId?: string } },
+  sync: {
+    readonly value: { readonly storeId?: string; readonly phase?: string; readonly lastSeq?: number };
+    peek(): { readonly storeId?: string; readonly phase?: string; readonly lastSeq?: number };
+  },
   getBinding: () => DirectStoreBinding | null,
   isLoaded: (name: string) => boolean,
   isOffline: () => boolean,
@@ -2846,6 +2858,12 @@ export function attachShellSyncEngine(a: ShellSyncHostTuple): SyncEngine {
     document: doc,
     signal,
     getDirectBinding: getBinding,
+    getInitialSinceSeq: (sid) => {
+      const s = sync.peek();
+      return s.phase === 'live' && (s.storeId || storeId) === sid && isSafeInt(s.lastSeq) && s.lastSeq > 0
+        ? s.lastSeq
+        : 0;
+    },
     getActiveView: () => params.peek().view,
     getActiveChannel: () => (params.peek().channel || 'main').trim() || 'main',
     getChannels: () => [{ id: (params.peek().channel || 'main').trim() || 'main' }],

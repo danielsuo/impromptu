@@ -283,6 +283,25 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
       assert.equal(replyPut['thread_id'], 'msg-1');
       assert.equal(replyPut['reply_to'], 'reply-1');
 
+      // Brief reply stamps `view:brief` tag + clears the replier's wait on the target node.
+      const beforeBriefCalls = calls.length;
+      const rBrief = await req('POST', '/api/reply', {
+        node_id: 'msg-1',
+        thread_id: 'msg-1',
+        body: 'Ship it',
+        source_view: 'brief',
+        client_op_id: 'brief-rep-1',
+      });
+      assert.equal(rBrief.ok, true);
+      const briefCommits = calls.slice(beforeBriefCalls).filter((c) => c.path === '/stores/s1/api/v1/commit');
+      const briefPut = (briefCommits[0]!.body as { ops: Array<{ PutNode: { tags: string[]; body: Record<string, unknown> } }> }).ops[0]!.PutNode;
+      assert.ok(briefPut.tags.includes('view:brief'));
+      assert.equal(briefPut.body['source_view'], 'brief');
+      assert.ok(
+        briefCommits.some((c) => JSON.stringify(c.body).includes('"RemoveTags"') && JSON.stringify(c.body).includes('waiting:human:alice')),
+        'Brief reply must clear waiting:human:alice on target node',
+      );
+
       const agApi = agentCrudMod.createHttpAgentsApi({ client: dsClient });
       const agList = await agApi.getAgentTypes();
       assert.equal(agList.ok, true);

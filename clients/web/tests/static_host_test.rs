@@ -4770,6 +4770,32 @@ async fn static_host_gzip_negotiation_honors_rfc9110_head_etag_and_vary() {
     assert!(has_vary_token(mf.headers(), "Cookie"));
     assert!(has_vary_token(mf.headers(), "Sec-CH-Prefers-Color-Scheme"));
     assert!(has_vary_token(mf.headers(), "Accept-Encoding"));
+
+    // 6. manifest.webmanifest honors explicit theme/scheme/contrast query params and imp_theme
+    //    cookie (query wins over cookie) while keeping WebAPK id="/" and rejecting arbitrary hex.
+    for (q, cookie, want) in [
+        ("?theme=warm-paper&scheme=light", None, "#f7f3ed"),
+        ("?theme=warm-paper&scheme=dark", None, "#17130f"),
+        ("?theme=terminal&scheme=light", None, "#f2f5f4"),
+        ("?theme=terminal&scheme=dark", None, "#0c1110"),
+        ("?theme=terminal-one-dark&scheme=light", None, "#f3f4f6"),
+        ("?theme=terminal-one-dark&scheme=dark", None, "#282c34"),
+        ("?theme=warm-paper&scheme=light&contrast=more", None, "#ffffff"),
+        ("?theme=unknown&scheme=dark", None, "#101012"),
+        ("", Some("imp_theme=warm-paper.light.normal.l"), "#f7f3ed"),
+        ("?theme=terminal&scheme=dark", Some("imp_theme=warm-paper.light.normal.l"), "#0c1110"),
+    ] {
+        let mut req = client.get(format!("http://{}/manifest.webmanifest{q}", srv.addr));
+        if let Some(c) = cookie {
+            req = req.header(header::COOKIE, c);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "manifest {q} {cookie:?}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["id"], "/", "manifest id {q}");
+        assert_eq!(body["background_color"], want, "manifest bg {q} {cookie:?}");
+        assert_eq!(body["theme_color"], want, "manifest theme_color {q} {cookie:?}");
+    }
 }
 
 #[cfg(unix)]

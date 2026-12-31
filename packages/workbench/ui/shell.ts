@@ -7234,6 +7234,13 @@ const hasStaticOrGlobalDirectStore = (doc?: Document | null): boolean =>
   Boolean((globalThis as Record<string, unknown>)['__impDirectStoreConfig'])
   || Boolean(doc && readMetaContent(doc, 'imp-static-shell') === '1');
 
+function isValuesPayload(v: unknown): v is SettingsValuesResponse {
+  return isRecord(v) && v['view'] === 'values' && typeof v['schemaHash'] === 'string' && isRecord(v['file']) && isRecord(v['values']);
+}
+function isSchemaPayload(v: unknown): v is SettingsSchemaResponse {
+  return isRecord(v) && v['view'] === 'schema' && typeof v['schemaHash'] === 'string' && Array.isArray(v['sections']);
+}
+
 export function createHttpWorkbenchBackend(
   clientOrFetch?: ImpClient | typeof fetch,
   directStoreInput?: DirectStoreInput | boolean | Promise<DirectStoreBinding | null>,
@@ -7340,17 +7347,13 @@ export function createHttpWorkbenchBackend(
       const ds = await dsReady();
       if (ds) return ds.m.fetchSettingsValuesDirect(client, ds.b) as Promise<SettingsValuesResponse>;
       const j = await getSettingsJson('/api/settings?view=values');
-      return isRecord(j) && j['view'] === 'values' && typeof j['schemaHash'] === 'string' && isRecord(j['file']) && isRecord(j['values'])
-        ? j as unknown as SettingsValuesResponse
-        : toSnap(j);
+      return isValuesPayload(j) ? j : toSnap(j);
     },
     async getSettingsSchema(): Promise<SettingsSchemaResponse | SettingsSnapshot> {
       const ds = await dsReady();
       if (ds) return ds.m.fetchSettingsSnapshotDirect(client, ds.b) as unknown as SettingsSnapshot;
       const j = await getSettingsJson('/api/settings?view=schema');
-      return isRecord(j) && j['view'] === 'schema' && typeof j['schemaHash'] === 'string' && Array.isArray(j['sections'])
-        ? j as unknown as SettingsSchemaResponse
-        : toSnap(j);
+      return isSchemaPayload(j) ? j : toSnap(j);
     },
     getRawSettings: async (): Promise<RawSettingsResponse> => {
       const ds = await dsReady();
@@ -10457,14 +10460,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     if (!liveSync || ac.signal.aborted || signedOut) return Promise.resolve();
     const cleanSeq = Number.isSafeInteger(targetSeq) && targetSeq > 0 ? targetSeq : 0;
     if (force) {
-      edgeFetchGen += 1;
-      edgeFetchAc?.abort();
-      edgeFetchAc = null;
-      edgeScopeSeq.clear();
-      edgeInflightScopes.clear();
-      edgeInflightOps.length = 0;
-      edgeLoadedSeq = -1;
-      edgeHydratedFromCache = false;
+      resetEdgeSeqWatermark();
       edgeRequiredSeq = cleanSeq;
       for (const req of edgeActiveScopes.values()) queueEdgeScope(req);
     } else {
@@ -10478,9 +10474,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         }
       }
     }
-    if (edgePendingScopes.size > 0 && !isClientOffline()) {
-      scheduleEdgeScopeFlush();
-    }
+    if (edgePendingScopes.size && !isClientOffline()) scheduleEdgeScopeFlush();
     return Promise.resolve();
   };
   const resetEdgeSeqWatermark = (clearCachedEdges = false): void => {
@@ -10495,12 +10489,14 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     edgeLoadedSeq = -1;
     edgeRequiredSeq = 0;
     edgeHydratedFromCache = false;
-    if (clearCachedEdges) edgeSnapUid = '';
-    if (clearCachedEdges && edgeSnapTotal > 0) {
-      edgeSnapOut.clear();
-      edgeSnapIn.clear();
-      edgeSnapTotal = 0;
-      edgeSnapVersion.value = edgeSnapVersion.peek() + 1;
+    if (clearCachedEdges) {
+      edgeSnapUid = '';
+      if (edgeSnapTotal) {
+        edgeSnapOut.clear();
+        edgeSnapIn.clear();
+        edgeSnapTotal = 0;
+        edgeSnapVersion.value = edgeSnapVersion.peek() + 1;
+      }
     }
   };
 
@@ -11104,14 +11100,10 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
               if (uidRotated) void hydrateBootstrap();
             }
             const maxGap = typeof ev.maxGap === 'number' && ev.maxGap > 0 ? ev.maxGap : 0;
-            const gapFloor = maxGap > 0 && ev.headSeq > maxGap ? ev.headSeq - maxGap : 0;
+            const gapFloor = Math.max(ev.eventsFloorSeq, maxGap > 0 && ev.headSeq > maxGap ? ev.headSeq - maxGap : 0);
             const sameStreamUid = !streamUid || !ev.storeUid || streamUid === ev.storeUid;
             const sameStreamSchema = !streamSchema || !ev.schemaVersion || streamSchema === ev.schemaVersion;
-            const isHelloGap = sameStreamUid
-              && sameStreamSchema
-              && gapFloor > ev.eventsFloorSeq
-              && streamSeq >= ev.eventsFloorSeq
-              && streamSeq < gapFloor;
+            const isHelloGap = sameStreamUid && sameStreamSchema && streamSeq < gapFloor;
             const edgeSeqGap = uidRotated
               || (!isColdSchemaHandshake && willResync)
               || isHelloGap
@@ -11138,22 +11130,16 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             //    swallow only the single trailing same-head/same-schema `schema_changed` echo.
             if (ev.storeUid) streamUid = ev.storeUid;
             if (ev.schemaVersion) streamSchema = ev.schemaVersion;
-            if (isColdSchemaHandshake) {
-              helloTriggeredSync = { reason: 'schema_changed', headSeq: ev.headSeq, schemaVersion: ev.schemaVersion };
-              streamSeq = ev.headSeq;
+            if (isColdSchemaHandshake || isHelloGap) {
+              helloTriggeredSync = {
+                reason: isColdSchemaHandshake ? 'schema_changed' : 'gap_exceeded',
+                headSeq: ev.headSeq,
+                schemaVersion: ev.schemaVersion,
+              };
+              streamSeq = appliedSeq = ev.headSeq;
               txOffset = 0;
-              appliedSeq = ev.headSeq;
               quotaRowDigests.clear();
-              onEvent(ev);
-              return;
-            }
-            if (isHelloGap) {
-              helloTriggeredSync = { reason: 'gap_exceeded', headSeq: ev.headSeq, schemaVersion: ev.schemaVersion };
-              streamSeq = ev.headSeq;
-              txOffset = 0;
-              appliedSeq = ev.headSeq;
-              quotaRowDigests.clear();
-              onEvent({ ...ev, eventsFloorSeq: gapFloor });
+              onEvent(isColdSchemaHandshake ? { ...ev, lastTxSeq: ev.headSeq } : { ...ev, eventsFloorSeq: gapFloor });
               return;
             }
             if (
@@ -11171,9 +11157,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
               // deltas `prevAppliedSeq + 1 .. prevAppliedSeq + K`.
               helloTriggeredSync = null;
               suppressUntilResync = true;
-              streamSeq = ev.headSeq;
+              streamSeq = appliedSeq = ev.headSeq;
               txOffset = 0;
-              appliedSeq = ev.headSeq;
               quotaRowDigests.clear();
               onEvent({ ...ev, eventsFloorSeq: ev.headSeq });
               return;
@@ -11278,17 +11263,16 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
               quotaVersion.value = quotaVersion.peek() + 1;
               catalogVersion.value = catalogVersion.peek() + 1;
             }
-            const swallowTrailingSync = helloTriggeredSync !== null
-              && ev.reason === helloTriggeredSync.reason
-              && !uidRotated
-              && typeof ev.headSeq === 'number'
-              && ev.headSeq === helloTriggeredSync.headSeq
-              && (
-                helloTriggeredSync.reason !== 'schema_changed'
-                || (typeof ev.schemaVersion === 'number' && ev.schemaVersion === helloTriggeredSync.schemaVersion)
-              );
+            const h = helloTriggeredSync;
             helloTriggeredSync = null;
-            if (swallowTrailingSync) return;
+            // Forward so `createState` consumes its own one-shot trailing-echo guard too.
+            if (
+              h
+              && ev.reason === h.reason
+              && !uidRotated
+              && ev.headSeq === h.headSeq
+              && (h.reason !== 'schema_changed' || ev.schemaVersion === h.schemaVersion)
+            ) return onEvent(ev);
             suppressUntilResync = false;
             txOffset = 0;
             if (typeof ev.headSeq === 'number') appliedSeq = ev.headSeq;
@@ -11654,16 +11638,17 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       payload: { ui_constructions: serialized } as unknown as JsonValue,
     }).catch(() => false);
   };
+  const initSv = initialSchemaMeta ?? bootSession?.schemaVersion;
+  let resyncClear = 0; // 0 = idle, 1 = armed by onStoreUidEvent, 2 = inside follow-up clearRemoteCache
   const offlineCacheHooks = {
     maxBlobsBytes: MAX_THUMB_BLOBS_BYTES,
     // Seed the SSR (or persisted warm-session) store schema fence up front so genuine
     // cross-boot schema bumps always wipe remote pages, while leaving a brand-new cold boot
     // unbound so `adoptUnboundPages` preserves fresh same-boot `snap:*` pages on first `hello`.
-    ...(initialSchemaMeta !== undefined
-      ? { schemaVersion: initialSchemaMeta }
-      : (bootSession?.schemaVersion !== undefined ? { schemaVersion: bootSession.schemaVersion } : {})),
+    ...(initSv !== undefined ? { schemaVersion: initSv } : {}),
     onRemoteClear: (info: { readonly includePinnedPages: boolean; readonly includeBlobs: boolean }): void => {
-      if (info.includeBlobs || edgeHydratedFromCache) {
+      const wipeLive = info.includeBlobs && resyncClear < 2;
+      if (wipeLive || edgeHydratedFromCache) {
         resetEdgeSeqWatermark(true);
       } else {
         cancelEdgePersist();
@@ -11671,8 +11656,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           scheduleEdgeSnapshotPersist();
         }
       }
-      resetSettingsRemoteStateRef?.(info.includeBlobs);
-      if (info.includeBlobs) {
+      resetSettingsRemoteStateRef?.(wipeLive);
+      if (wipeLive) {
         edgeStoreUid = '';
         resetAttachmentRecentsRef?.();
       } else {
@@ -11781,13 +11766,14 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             return;
           }
           adoptColdSchemaPages = false;
-          await idbStateStorage.clearRemoteCache(includeBlobs);
-          if (
-            !signedOut
-            && !ac.signal.aborted
-            && offlineCache
-            && (initialSchemaMeta !== undefined || !includeBlobs)
-          ) {
+          // `onStoreUidEvent` already wiped live edges/settings synchronously before launching
+          // the post-`store_changed` refresh; don't let `createState`'s follow-up IDB wipe abort it.
+          if (includeBlobs === true && resyncClear) resyncClear = 2;
+          const clearP = idbStateStorage.clearRemoteCache(includeBlobs);
+          if (resyncClear === 2) resyncClear = 0;
+          await clearP;
+          if (signedOut || ac.signal.aborted) return;
+          if (offlineCache && (initialSchemaMeta !== undefined || !includeBlobs)) {
             await offlineCache
               .syncStoreFence({ schemaVersion: knownSchemaVersion, pagesAndBlobsOnly: true })
               .catch(() => false);
@@ -12507,6 +12493,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         void offlineCache?.clearRemoteCache({ includeBlobs: true }).catch(() => undefined);
       }
       syncUid();
+      resyncClear = 1;
       syncEng?.purge();
       resetKeepAliveDetailsRef?.(true);
     } else syncUid();
@@ -13461,10 +13448,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     revokeAllVideoPreviews();
   }, { once: true });
   const handleAttachmentAuthError = (err: unknown): void => {
-    const status = typeof (err as { status?: unknown } | null)?.status === 'number'
-      ? (err as { status: number }).status
-      : 0;
-    if (status === 401 && !ac.signal.aborted) {
+    if ((err as { status?: unknown } | null)?.status === 401 && !ac.signal.aborted) {
       pfExpire();
       resetAttachmentRecents();
       void activeOfflineCache.handleAuthRequired().catch(() => undefined);
@@ -14058,9 +14042,13 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     drawerBelowPx: DRAWER_BREAKPOINT_PX,
     stackBelowPx: MOBILE_BREAKPOINT_PX,
   };
+  const pagePrimSlotId = (pg: WorkbenchPageDescriptor): string =>
+    pg.mode === 'frame' ? `frame:${pg.id}:primary` : (pg.widget ?? `page:${pg.id}`);
+  const pageDetSlotId = (pg: WorkbenchPageDescriptor): string =>
+    pg.mode === 'frame' ? `frame:${pg.id}:detail` : (pg.detailWidget ?? `page:${pg.id}:detail`);
   const createPageDomEntry = (pg: WorkbenchPageDescriptor): PageDomEntry => {
     const pac = new AbortController();
-    const primSlotId = pg.mode === 'frame' ? `frame:${pg.id}:primary` : (pg.widget ?? `page:${pg.id}`);
+    const primSlotId = pagePrimSlotId(pg);
     if (pg.layout === 'split') {
       const sp = pageSplitCfg(pg);
       const split = doc.createElement('imp-split') as ImpSplit;
@@ -14086,7 +14074,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       primarySlot.dataset['widgetSlot'] = primSlotId;
       primaryPane.append(primarySlot);
 
-      const detSlotId = pg.mode === 'frame' ? `frame:${pg.id}:detail` : (pg.detailWidget ?? `page:${pg.id}:detail`);
+      const detSlotId = pageDetSlotId(pg);
       const detailPane = doc.createElement('imp-pane') as ImpPane;
       detailPane.id = pageDetailPaneId(pg);
       detailPane.dataset['pageRole'] = 'detail';
@@ -16028,6 +16016,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     composer: activeComposer,
     composerPending,
     ensureComposer: () => ensureComposerRef?.() ?? Promise.resolve(Boolean(activeComposer.peek())),
+    ensurePlugins: () => ensureOmniboxPluginsRef?.(),
     ensureChannelsReady,
     getPageTitle: (pid) => pageRegistry.peek().byId.get(pid)?.title,
     isPluginDisabled: (plugin) => disabledPlugins.value.includes(plugin),
@@ -18035,7 +18024,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     query: ({ query, signal: qSig }) => {
       if (!qSig?.aborted) {
         kickComposer();
-        if (query.trim().length > 0) void ensureOmniboxPluginsRef?.();
+        if (query.trim()) void ensureOmniboxPluginsRef?.();
       }
       const buildGo = (snap: SettingsSnapshot | null): readonly OmniboxItem[] =>
         buildWorkbenchGoItems({
@@ -18133,9 +18122,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     return redactSettingsForCache(payload) as unknown as SettingsSnapshot;
   };
   const handleSettingsAuthError = (err: unknown): boolean => {
-    const status = typeof (err as { status?: unknown } | null)?.status === 'number'
-      ? (err as { status: number }).status
-      : 0;
+    const status = (err as { status?: unknown } | null)?.status;
     if (status === 401 && !ac.signal.aborted) {
       pfExpire();
       void activeOfflineCache.handleAuthRequired().catch(() => undefined);
@@ -18416,36 +18403,22 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   let cancelDeferredSettings: (() => void) | null = null;
   const resetSettingsRemoteState = (wipeLive: boolean): void => {
     settingsScopeEpoch++;
-    settingsAuxMem = null;
-    settingsAuxPrimed = false;
-    settingsAuxPrimePromise = null;
-    settingsCachePrimed = false;
-    settingsCachePrimePromise = null;
-    providersStaleWhileHidden = false;
+    settingsAuxMem = settingsAuxPrimePromise = settingsCachePrimePromise = null;
+    settingsAuxPrimed = settingsCachePrimed = providersStaleWhileHidden = false;
     clearProvidersRefreshTimer();
     if (wipeLive) {
       settingsLiveEpoch++;
       settingsInflightGen++;
-      settingsInflight = null;
-      settingsInflightFresh = false;
-      settingsHydratedLive = false;
       settingsValuesInflightGen++;
-      settingsValuesInflight = null;
-      settingsValuesHydratedLive = false;
-      latestSettingsValues = null;
-      settingsSchemaCache = null;
+      settingsInflight = settingsValuesInflight = latestSettingsValues = settingsSchemaCache = null;
+      settingsInflightFresh = settingsHydratedLive = settingsValuesHydratedLive = false;
       cancelSettingsIdleWarm?.();
       cancelSettingsIdleWarm = null;
-      settingsSnapshot.value = null;
-      settingsFullSnapshot.value = null;
+      settingsSnapshot.value = settingsFullSnapshot.value = null;
       mountedSettings?.resetRemoteState();
     }
   };
   resetSettingsRemoteStateRef = resetSettingsRemoteState;
-  const isValuesPayload = (v: unknown): v is SettingsValuesResponse =>
-    isRecord(v) && v['view'] === 'values' && typeof v['schemaHash'] === 'string' && isRecord(v['file']) && isRecord(v['values']);
-  const isSchemaPayload = (v: unknown): v is SettingsSchemaResponse =>
-    isRecord(v) && v['view'] === 'schema' && typeof v['schemaHash'] === 'string' && Array.isArray(v['sections']);
   const buildSparseValuesSnapshot = (vals: SettingsValuesResponse): SettingsSnapshot => {
     const metaMap = isRecord(vals.meta) ? vals.meta : {};
     const fields: SettingFieldView[] = [];
@@ -18606,32 +18579,23 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         const res = await getVals.call(backend.settings);
         if (ac.signal.aborted || signedOut || liveEp !== settingsLiveEpoch) return settingsSnapshot.peek();
         if (isValuesPayload(res)) {
-          if (settingsHydratedLive && isFullSettingsSnapshot(settingsSnapshot.peek())) {
+          if ((settingsHydratedLive && isFullSettingsSnapshot(settingsSnapshot.peek())) || pendingSettingWrites || commitGen !== settingsCommitGen) {
             return settingsSnapshot.peek();
           }
-          if (pendingSettingWrites !== 0 || commitGen !== settingsCommitGen) return settingsSnapshot.peek();
           latestSettingsValues = res;
           settingsValuesHydratedLive = true;
           const first = settingsSnapshot.peek() === null;
-          if (settingsSchemaCache && settingsSchemaCache.schemaHash === res.schemaHash && loadedSettingsModule) {
-            const merged = loadedSettingsModule.mergeSettingsSchemaAndValues(settingsSchemaCache, res);
-            if (merged) {
-              settingsHydratedLive = true;
-              cacheSettingsSnapshot(merged);
-              settingsSnapshot.value = merged;
-              applySnapshot(merged, first);
-              return merged;
-            }
-          }
-          const sparse = buildSparseValuesSnapshot(res);
-          settingsSnapshot.value = sparse;
-          applySnapshot(sparse, first);
-          return sparse;
+          const merged = settingsSchemaCache?.schemaHash === res.schemaHash
+            ? loadedSettingsModule?.mergeSettingsSchemaAndValues(settingsSchemaCache, res)
+            : null;
+          if (merged) { settingsHydratedLive = true; cacheSettingsSnapshot(merged); }
+          const next = merged || buildSparseValuesSnapshot(res);
+          settingsSnapshot.value = next;
+          applySnapshot(next, first);
+          return next;
         }
         if (!isRecord(res) || !Array.isArray(res['sections'])) return settingsSnapshot.peek();
-        settingsHydratedLive = true;
-        settingsValuesHydratedLive = true;
-        settingsHydrateRequested = true;
+        settingsHydratedLive = settingsValuesHydratedLive = settingsHydrateRequested = true;
         if (pendingSettingWrites === 0 && commitGen === settingsCommitGen) {
           cacheSettingsSnapshot(res);
           const first = settingsSnapshot.peek() === null;
@@ -18647,14 +18611,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         if (settingsValuesInflightGen === vg) settingsValuesInflight = null;
       }
     })();
-    settingsValuesInflight = run;
-    return run;
+    return (settingsValuesInflight = run);
   };
   const hydrateSettings = (forceFreshValues = true): Promise<SettingsSnapshot | null> => {
     cancelDeferredSettings?.();
     cancelDeferredSettings = null;
-    settingsHydrateRequested = true;
-    settingsValuesRequested = true;
+    settingsHydrateRequested = settingsValuesRequested = true;
     seedSettingsFromL1();
     const effFresh = forceFreshValues
       || !backend.settings.getSettingsValues
@@ -18674,9 +18636,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         if (ac.signal.aborted || signedOut || liveEp !== settingsLiveEpoch || settingsInflightGen !== g || !isRecord(snap) || !Array.isArray(snap['sections'])) {
           return settingsFullSnapshot.peek();
         }
-        settingsHydratedLive = true;
-        settingsValuesHydratedLive = true;
-        if (pendingSettingWrites === 0 && commitGen === settingsCommitGen) {
+        settingsHydratedLive = settingsValuesHydratedLive = true;
+        if (!pendingSettingWrites && commitGen === settingsCommitGen) {
           cacheSettingsSnapshot(snap);
           const first = !isFullSettingsSnapshot(settingsSnapshot.peek());
           settingsSnapshot.value = snap;
@@ -18694,28 +18655,22 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         }
       }
     })();
-    settingsInflight = run;
-    return run;
+    return (settingsInflight = run);
   };
 
   const refreshSettingsFromEvent = async (changed: readonly string[]): Promise<void> => {
     if (pendingSettingWrites > 0 || signedOut) return;
-    if (changed.length === 0 && !settingsHydrateRequested && !settingsValuesRequested) {
-      if (cancelDeferredSettings !== null || !activePluginsSettled.peek()) return;
-      await hydrateSettingsValues();
-      return;
-    }
-    if (changed.length === 0 && settingsInflight) {
-      await settingsInflight;
-      return;
-    }
-    if (changed.length === 0 && !settingsHydrateRequested && settingsValuesInflight) {
-      await settingsValuesInflight;
-      return;
+    if (!changed.length) {
+      if (!settingsHydrateRequested && !settingsValuesRequested) {
+        if (!cancelDeferredSettings && activePluginsSettled.peek()) await hydrateSettingsValues();
+        return;
+      }
+      const p = settingsInflight || (!settingsHydrateRequested && settingsValuesInflight);
+      if (p) { await p; return; }
     }
     const ep = settingsScopeEpoch;
     try {
-      if (!settingsHydrateRequested && !mountedSettings && backend.settings.getSettingsValues && changed.length === 0) {
+      if (!settingsHydrateRequested && !mountedSettings && backend.settings.getSettingsValues && !changed.length) {
         settingsValuesHydratedLive = false;
         await hydrateSettingsValues();
         return;
@@ -18723,17 +18678,16 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       latestSettingsValues = null;
       const snap = await fetchFullSettings(true);
       if (ac.signal.aborted || signedOut || ep !== settingsScopeEpoch || pendingSettingWrites > 0) return;
-      settingsHydratedLive = true;
-      settingsValuesHydratedLive = true;
+      settingsHydratedLive = settingsValuesHydratedLive = true;
       cacheSettingsSnapshot(snap);
       settingsSnapshot.value = snap;
-      applySnapshot(snap, false, changed);
+      applySnapshot(!snap.sections.length && latestSettingsValues ? buildSparseValuesSnapshot(latestSettingsValues) : snap, false, changed);
       void mountedSettings?.refreshRawIfOpen();
       void mountedSettings?.refreshDevices({
-        reprobe: changed.length === 0 || changed.includes('ui.device_auth'),
+        reprobe: !changed.length || changed.includes('ui.device_auth'),
         silent: true,
       });
-      if (changed.length === 0) invalidateProvidersCache(false);
+      if (!changed.length) invalidateProvidersCache(false);
     } catch (err) {
       handleSettingsAuthError(err);
       // Ignore transient error; keep cached snapshot rendered.
@@ -19615,12 +19569,10 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
 
   const unmountPageDomEntry = (entry: PageDomEntry): void => {
     const pg = entry.page;
-    const primSlotId = pg.mode === 'frame' ? `frame:${pg.id}:primary` : (pg.widget ?? `page:${pg.id}`);
-    unmountSlot(primSlotId);
+    unmountSlot(pagePrimSlotId(pg));
     entry.primarySlot.replaceChildren();
     if (entry.detailSlot) {
-      const detSlotId = pg.mode === 'frame' ? `frame:${pg.id}:detail` : (pg.detailWidget ?? `page:${pg.id}:detail`);
-      unmountSlot(detSlotId);
+      unmountSlot(pageDetSlotId(pg));
       entry.detailSlot.replaceChildren();
     }
     entry.abort.abort();

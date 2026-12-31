@@ -14173,6 +14173,18 @@ export function registerWorkbenchPlugin(wb: ModelsWorkbenchHost): () => void {
     let res: Awaited<ReturnType<NonNullable<ModelsWorkbenchHost['persistSetting']>>>;
     try {
       res = await wb.persistSetting('models.default', model, { reset: doReset });
+      if (!res.ok && res.error === 'Unknown setting models.default.' && isModelsDirectStoreCandidate()) {
+        const ds = await import('./quota_direct_store.js');
+        const cfg = await ds.resolveModelsDirectStore(client, cmdSig);
+        if (cfg) {
+          res = await ds.setDefaultModelViaDirectStore(client, cfg, {
+            storeId: sid,
+            model,
+            reset: doReset,
+            ...(cmdSig ? { signal: cmdSig } : {}),
+          });
+        }
+      }
     } catch (err) {
       return fail(err);
     } finally {

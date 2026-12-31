@@ -426,8 +426,9 @@ export function createState(cfg: StateOptions): StateController {
     },
     resume = (r = n, t?: boolean) => { t && clrB(); e.forEach((t) => probe(t, r)); kick(lOb()); },
     resync = (d: ResyncReason, ed?: string, ee = 0, k?: number, y?: boolean, et?: number | null) => {
-      let b = n;
-      if (d !== 'gap_exceeded') ef.length = 0;
+      const b = n;
+      const ng = d !== 'gap_exceeded';
+      if (ng) ef.length = 0;
       let j: Promise<void> = (v ?? safe()).then(async () => {
         if (!okN(b)) return;
         let h = d === 'store_changed', es = [...a], ea = et != N && et !== z;
@@ -441,8 +442,8 @@ export function createState(cfg: StateOptions): StateController {
         batch(() => {
           if (ed) p = ed;
           if (u && ea) z = et!;
-          for (let e of [en, x, er, l]) e.clear(); sep++;
-          r = u ? mx(d === 'gap_exceeded' ? r : 0, ee, u.length && mn(...u.map((e, t) => (aRd(e, es[t]), e.asOfSeq)))) : ee;
+          for (const e of [en, x, er, l]) e.clear(); if (ng) sep++;
+          r = u ? mx(ng ? 0 : r, ee, u.length && mn(...u.map((e, t) => (aRd(e, es[t]), e.asOfSeq)))) : ee;
           if (y && i !== 'offline' && i !== 'auth_required') { g = clr(g); i = tr = 'live'; }
           retire(); pub(); flV();
         });
@@ -458,7 +459,13 @@ export function createState(cfg: StateOptions): StateController {
     conn = () => {
       ex?.abort();
       if (t || i === 'auth_required') return;
-      let g = ex = new AbortController(), j = n, y = -1, k = '', m0 = r;
+      const g = ex = new AbortController();
+      const j = n;
+      let y = -1;
+      let k = '';
+      let yp = p;
+      let yz = z;
+      const m0 = r;
       f.connect({
         storeId: s, storeUid: p, sinceSeq: r, schemaVersion: z,
         shouldHydrate: (e) => wM(kOf(e)!, iK(e.table, e.pk)) || (e.id ? wN(e.tags, e.owner) : [...a].some((t) => t.sc === e.table)),
@@ -471,12 +478,15 @@ export function createState(cfg: StateOptions): StateController {
         let o = e.headSeq ?? 0, n = e.schemaVersion, x = e.storeUid, d0 = e.lastTxSeq, h = [...a],
           c0 = u0 && !p && !r && !u.size && !h.some((e) => e.ld), q = u0 ? mx(e.eventsFloorSeq ?? 0, o - (e.maxGap ?? o)) : 0;
         if (u0 && e.uiVersion && cfg.currentUiVersion && e.uiVersion !== cfg.currentUiVersion) ti = e.uiVersion;
-        if (c0) z = cfg.schemaVersion ?? n ?? z;
-        let t = !u0 ? e.reason : p && x && x !== p ? 'store_changed' : (n ?? z) !== z ? 'schema_changed' : r > o ? 'cursor_ahead' : !c0 && r < q ? 'gap_exceeded' : N;
-        if (!u0 && y === e.headSeq && (t === k || (t![0] === 'g' && k[0] !== 'c')) && (x || p) === p && (n ?? z) === z) return void (y = -1);
-        if (t) return void (y = u0 ? (k = t, o) : -1, resync(t, x, o, d0, u0, n));
+        const z0 = z;
+        const u1 = u0 && !p && !r;
+        if (u1) z = cfg.schemaVersion ?? n ?? z;
+        const sc = u1 && z !== z0;
+        const t = !u0 ? e.reason : p && x && x !== p ? 'store_changed' : (n ?? z) !== z ? 'schema_changed' : r > o ? 'cursor_ahead' : !c0 && r < q ? 'gap_exceeded' : N;
+        if (!u0 && y === e.headSeq && (t === k || (t![0] === 'g' && k[0] !== 'c')) && (x || yp) === yp && (n ?? yz) === yz) return void (y = -1);
+        if (t) return void (y = u0 ? (k = sc ? 'schema_changed' : t, yp = x || p, yz = n ?? z, o) : -1, resync(t, x, o, d0, u0, n));
         let i = u0 && !ey && !v && r === o, b = i && !c0 && !!l.size, e0 = q > 0 && (c0 || (i && m0 < q && !m.size && h.every((e) => e.ld)));
-        y = e0 ? (k = 'gap_exceeded', o) : -1; p = x || p; ea = d();
+        p = x || p; y = sc || e0 ? (k = sc ? 'schema_changed' : 'gap_exceeded', yp = p, yz = z, o) : -1; ea = d();
         if ((d0 != N && (c0 || r === o)) || e0) { if (d0 != N || !ei.lastTxSeq) ei.reset(d0 ?? o); r = o; }
         batch(() => { setP('live'); w = b ? o : -1; for (let e of a) e.ld || (b && wHit(e)) || e.load(); });
         if (c0 && m.size) for (let e of SO.rsyReqs<TransportReadQuery>(h, m.values()).slice(h.length)) safe(f.read(s, e, c)).then((e) => e && okN(j) && wD(() => aRd(e), !0));

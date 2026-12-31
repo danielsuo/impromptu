@@ -1698,11 +1698,11 @@ shell_html_bytes = (
     '  <meta name="imp-base-path" content="">\n'
     '  <meta name="imp-static-shell" content="1">\n'
     "  <title>Impromptu</title>\n"
+    '  <link rel="manifest" href="./manifest.webmanifest" crossorigin="use-credentials">\n'
     f"  <script>{theme_bootstrap}</script>\n"
     f'  <script type="importmap">{static_importmap}</script>\n'
     f"  <style>{shell_skeleton_css}</style>\n"
     f'  <link rel="stylesheet" href="./assets/{manifest_hash}/ui/bundle.css" data-imp-ui-bundle="1">\n'
-    '  <link rel="manifest" href="./manifest.webmanifest" crossorigin="use-credentials">\n'
     "</head>\n"
     "<body>\n"
     f'  <div id="imp-root" data-imp-shell="mvp">{shell_skeleton_html}</div>\n'

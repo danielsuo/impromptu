@@ -720,7 +720,10 @@ export function createSwController(o: SwControllerOptions): SwController {
     async handleSync(tag) {
       if (tag !== SW_OUTBOX_SYNC_TAG || exp) return { ok: true, flushed: 0, deduped: 0, remaining: 0 };
       await loadPushCtx();
-      const ph = pushPh, sid = pushSid || 'default', myP = pEp;
+      const ph = pushPh;
+      const sid = pushSid || 'default';
+      const sb = pushStoreBase;
+      const myP = pEp;
       if (exp || !ph || !sid || !idbF) return { ok: true, flushed: 0, deduped: 0, remaining: 0 };
       const runFlush = async (): Promise<SwSyncResult> => {
         const db = await openSwIdb(idbF, swIdbName(iid, ph, sid), 1200, false);
@@ -740,7 +743,8 @@ export function createSwController(o: SwControllerOptions): SwController {
         };
         try {
           const entries = sortOb(await idbReq(db.transaction('outbox', 'readonly').objectStore('outbox').getAll()).catch(() => []));
-          const sq = sid !== 'default' ? `?store_id=${encodeURIComponent(sid)}` : '';
+          const apiBase = sb ? `${sb}/api/v1` : `${origin}${base}/api`;
+          const sq = !sb && sid !== 'default' ? `?store_id=${encodeURIComponent(sid)}` : '';
           const byId = new Map(entries.map((e) => [String(e['clientOpId']), e]));
           const depsReady = (e: Record<string, unknown>): boolean => (Array.isArray(e['dependsOn']) ? e['dependsOn'].filter(isS) : []).every((d) => { const dep = byId.get(d); return !dep || dep['status'] === 'acked'; });
           for (const e of entries) {
@@ -750,11 +754,13 @@ export function createSwController(o: SwControllerOptions): SwController {
             if ((st !== 'queued' && st !== 'inflight') || !depsReady(e) || !/^[\w.:-]{1,128}$/.test(opId) || opId === '.' || opId === '..') continue;
             if (e['needsProbe'] === true || st === 'inflight' || (isQ(e['attempts']) && e['attempts'] > 0)) {
               let pr: Response;
-              try { pr = await fx(new Request(`${origin}${base}/api/ops/${encodeURIComponent(opId)}${sq}`, { credentials: 'same-origin', cache: 'no-store' })); }
+              try { pr = await fx(new Request(`${apiBase}/ops/${encodeURIComponent(opId)}${sq}`, { credentials: 'same-origin', cache: 'no-store' })); }
               catch { break; }
               if (pr.status === 401) { drop(pr); await purgeAllSw(true); break; }
               if (pr.status === 200) {
-                const pd: unknown = await pr.json().catch(() => null), ps0 = isO(pd) && isS(pd['status']) ? pd['status'] : 'unknown';
+                const rawPd: unknown = await pr.json().catch(() => null);
+                const pd = sb && isO(rawPd) && isO(rawPd['record']) ? rawPd['record'] : rawPd;
+                const ps0 = isO(pd) && isS(pd['status']) ? pd['status'] : 'unknown';
                 if (ps0 === 'committed') { e['status'] = 'acked'; e['needsProbe'] = false; if (isO(pd) && isQ(pd['seq'])) e['ackSeq'] = pd['seq']; deduped += 1; }
                 else if (ps0 === 'pending') { e['status'] = 'queued'; e['needsProbe'] = true; }
                 else if (ps0 === 'rejected') { e['status'] = 'failed'; e['needsProbe'] = false; }
@@ -768,7 +774,7 @@ export function createSwController(o: SwControllerOptions): SwController {
             if (!(await persistOne(e))) continue;
             let cr: Response;
             try {
-              cr = await fx(new Request(`${origin}${base}/api/commit${sq}`, {
+              cr = await fx(new Request(`${apiBase}/commit${sq}`, {
                 method: 'POST', credentials: 'same-origin', cache: 'no-store',
                 headers: { 'content-type': 'application/json' },
                 body: JSON.stringify({ client_op_id: opId, preconditions: (Array.isArray(e['preconditions']) ? e['preconditions'] : []).map(encOp), ops: (Array.isArray(e['ops']) ? e['ops'] : []).map(encOp) }),
@@ -778,6 +784,7 @@ export function createSwController(o: SwControllerOptions): SwController {
             const cd: unknown = await cr.json().catch(() => null);
             if (cr.status !== 202 && cr.ok && isO(cd) && isQ(cd['head_seq'])) { e['status'] = 'acked'; e['ackSeq'] = cd['head_seq']; e['needsProbe'] = false; flushed += 1; await persistOne(e); }
             else if (cr.status === 409) { e['status'] = 'conflict'; e['needsProbe'] = false; await persistOne(e); }
+            else if (cr.status === 404 && !sb) { e['status'] = 'queued'; e['needsProbe'] = false; await persistOne(e); break; }
             else if (cr.status >= 400 && cr.status < 500 && cr.status !== 408 && cr.status !== 429) { e['status'] = 'failed'; e['needsProbe'] = false; await persistOne(e); }
             else { e['status'] = 'queued'; await persistOne(e); break; }
           }

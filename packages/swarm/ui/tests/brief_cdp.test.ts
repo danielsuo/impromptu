@@ -17,13 +17,16 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { createServer as createHttpServer, type Server as HttpServer, type ServerResponse } from 'node:http';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
 import { CLS_OBSERVER_INIT_JS } from '../../../../clients/web/tests/density_audit.ts';
+import { dsRead, dsReadNode, dsSeedReply, dsSeedTask } from '../../../../clients/web/tests/direct_store_seed.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -237,9 +240,9 @@ async function killProc(proc: ChildProcess | null): Promise<void> {
   proc.stderr?.destroy();
 }
 
-function rmQuiet(dir: string): void {
+async function rmQuiet(dir: string): Promise<void> {
   if (!dir) return;
-  try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* best-effort */ }
+  try { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* best-effort */ }
 }
 
 async function startServer(extraToml = ''): Promise<{ baseUrl: string; tmp: string; proc: ChildProcess; stop: () => Promise<void> }> {
@@ -273,13 +276,131 @@ async function startServer(extraToml = ''): Promise<{ baseUrl: string; tmp: stri
     baseUrl, tmp, proc,
     stop: async () => {
       await killProc(proc);
-      rmQuiet(tmp);
+      await rmQuiet(tmp);
+    },
+  };
+}
+
+/**
+ * Proxies a real `imp serve ui` `StaticUiHost` (real assets, plugins, CSS, SW,
+ * and `/api/mvp/plugins`) with `imp-static-shell` stripped so CDP `Fetch.enable`
+ * fixture tests (2, 4, 5, 6, 7, S3) continue exercising `brief.ts`'s full
+ * `BriefSnapshot` wire contract (`answered` strip + 15m SLA, `card`, `one_way`
+ * `confirm`, `resolves: false` blocked actions, and `/api/flywheel/triage/*` /
+ * `/api/tasks/*` actions) that `swarm_aux.ts`'s `buildBriefPayload` does not
+ * synthesize. Tests 1, 3, 9, task-7493, and task-7502 run directly against
+ * `StaticUiHost` + Direct-Store `/stores/default/api/v1/*`.
+ */
+async function startBriefFixtureProxy(upstreamBase: string): Promise<{ url: string; stop: () => Promise<void> }> {
+  const sseClients = new Set<ServerResponse>();
+  const emptyRead = (q: unknown): Record<string, unknown> => {
+    if (!q || typeof q !== 'object') return { Nodes: [] };
+    const r = q as Record<string, unknown>;
+    if ('Snapshot' in r) {
+      const reads = Array.isArray((r['Snapshot'] as { reads?: unknown[] } | null)?.reads)
+        ? (r['Snapshot'] as { reads: unknown[] }).reads
+        : [];
+      return { Snapshot: { seq: 1, results: reads.map(emptyRead) } };
+    }
+    if ('Node' in r) return { Node: null };
+    if ('Edges' in r) return { Edges: [] };
+    if ('TableQuery' in r) return { TableRows: [] };
+    if ('TableGet' in r) return { TableRow: null };
+    return { Nodes: [] };
+  };
+  const server: HttpServer = createHttpServer((req, res) => {
+    void (async () => {
+      const method = (req.method ?? 'GET').toUpperCase();
+      const u = new URL(req.url ?? '/', upstreamBase);
+      const sendJson = (status: number, body: unknown): void => {
+        res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(JSON.stringify(body));
+      };
+      if (u.pathname === '/config.json') { sendJson(200, { stores: [] }); return; }
+      if (u.pathname === '/api/events') {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
+        res.write('event: hello\ndata: {"store_id":"default","store_uid":"brief-fix-uid","schema_version":1,"head_seq":1,"events_floor_seq":0}\n\n');
+        sseClients.add(res);
+        req.on('close', () => sseClients.delete(res));
+        return;
+      }
+      if (u.pathname === '/api/read' && method === 'POST') {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+        let parsed: unknown = null;
+        try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch { /* ignore */ }
+        sendJson(200, emptyRead(parsed));
+        return;
+      }
+      if (u.pathname === '/api/settings') {
+        sendJson(200, {
+          file: { path: 'config.toml', exists: true, writable: true, baseHash: 'brief-fix', overrideCount: 0 },
+          pendingRestartKeys: [], allowRestart: false, sections: [], unmodeledSections: [],
+        });
+        return;
+      }
+      if (u.pathname === '/api/hello') {
+        sendJson(200, { ok: true, store_id: 'default', store_uid: 'brief-fix-uid', schema_version: 1, capabilities: [] });
+        return;
+      }
+      if (u.pathname === '/api/boot' || u.pathname === '/api/state' || u.pathname === '/api/stores') {
+        sendJson(200, { ok: true, nodes: [], edges: [], stores: [], mounted_stores: [], head_seq: 1 });
+        return;
+      }
+      if (u.pathname === '/api/channels') { sendJson(200, { ok: true, channels: [] }); return; }
+      if (u.pathname === '/api/waiting' || u.pathname === '/api/inbox') { sendJson(200, { ok: true, items: [] }); return; }
+      if (u.pathname === '/api/agents') { sendJson(200, { ok: true, agents: [], agent_types: [] }); return; }
+      if (u.pathname === '/api/feed') { sendJson(200, { ok: true, items: [], replies: [], has_more: false }); return; }
+      if (u.pathname === '/api/commit' && method === 'POST') { sendJson(200, { ok: true, head_seq: 1 }); return; }
+      const isShellDoc = u.pathname === '/' || u.pathname === '/shell.html' || u.pathname === '/index.html';
+      const fwdHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (k === 'host' || k === 'connection' || k === 'accept-encoding') continue;
+        if (isShellDoc && (k === 'if-none-match' || k === 'if-modified-since')) continue;
+        if (typeof v === 'string') fwdHeaders[k] = v;
+      }
+      const up = await fetch(`${upstreamBase}${u.pathname}${u.search}`, { method, headers: fwdHeaders });
+      let buf = Buffer.from(await up.arrayBuffer());
+      const outHeaders: Record<string, string> = {};
+      up.headers.forEach((v, k) => {
+        if (k === 'content-encoding' || k === 'transfer-encoding' || k === 'content-length' || k === 'connection') return;
+        outHeaders[k] = v;
+      });
+      if (isShellDoc && up.status === 200 && (outHeaders['content-type'] ?? '').includes('text/html')) {
+        const html = buf.toString('utf8')
+          .replace(/<meta\s+name="imp-static-shell"[^>]*>\s*/i, '<meta name="imp-instance-id" content="brief-fixture">\n  <meta name="imp-user-name" content="owner">\n  ');
+        buf = Buffer.from(html, 'utf8');
+        delete outHeaders['etag'];
+        outHeaders['cache-control'] = 'no-store';
+      }
+      outHeaders['content-length'] = String(buf.byteLength);
+      res.writeHead(up.status, outHeaders);
+      res.end(buf);
+    })().catch((err: unknown) => {
+      if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain' });
+      res.end(String(err));
+    });
+  });
+  await new Promise<void>((res, rej) => {
+    server.once('error', rej);
+    server.listen(0, '127.0.0.1', () => res());
+  });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  return {
+    url: `http://127.0.0.1:${addr.port}`,
+    stop: async () => {
+      for (const r of sseClients) { try { r.end(); } catch { /* ignore */ } }
+      sseClients.clear();
+      server.closeAllConnections?.();
+      await new Promise<void>((res) => server.close(() => res()));
     },
   };
 }
 
 describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () => {
   let srv!: Awaited<ReturnType<typeof startServer>>;
+  let fixProxy!: Awaited<ReturnType<typeof startBriefFixtureProxy>>;
   let chr: ChildProcess | null = null;
   let chrTmp = '';
   let cdp!: Cdp;
@@ -340,12 +461,6 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
       body: Buffer.from(JSON.stringify(body)).toString('base64'),
     }).catch(() => {});
   };
-  const postJson = async (base: string, path: string, body: unknown, headers: Record<string, string> = {}): Promise<Record<string, unknown>> => {
-    const r = await fetch(`${base}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
-    const t = await r.text();
-    assert.ok(r.ok, `POST ${path} -> ${r.status}: ${t}`);
-    return JSON.parse(t) as Record<string, unknown>;
-  };
   const readBadge = (): Promise<{ hidden: boolean; text: string }> => ev(`
     const b = document.querySelector('#imp-wb-nav button[data-slot-id="brief"] imp-badge[data-part="count"]');
     return { hidden: !b || b.hidden, text: b && !b.hidden ? (b.textContent || '').trim() : '' };
@@ -354,6 +469,7 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
   before(async () => {
     assert.ok(CHROME && IMP_BIN, 'Chrome and IMP_BIN required');
     srv = await startServer('[plugins.views]\nenabled = true');
+    fixProxy = await startBriefFixtureProxy(srv.baseUrl);
     const cPort = await allocPort();
     chrTmp = mkdtempSync(join(resolveTmpParent(), 'imp-br-c-'));
     chr = spawn(CHROME, ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', `--remote-debugging-port=${cPort}`, `--user-data-dir=${chrTmp}`, 'about:blank'], { stdio: 'ignore' });
@@ -410,17 +526,17 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
   after(async () => {
     browserCdp?.close();
     cdp?.close();
-    await Promise.all([killProc(chr), srv?.stop()]);
-    rmQuiet(chrTmp);
+    await Promise.all([killProc(chr), fixProxy?.stop(), srv?.stop()]);
+    await rmQuiet(chrTmp);
   });
 
   it('1. cold / stays on chat with 0 eager Brief loads, primary nav order, Decide-only SSE badge, and real omnibox reply (view:brief + resolves wait)', async () => {
-    // Seed 1 completed task (Know only) -> badge must stay hidden at 0.
-    await postJson(srv.baseUrl, '/api/tasks', { title: 'Already shipped item', status: 'done', priority: 2 });
+    // Seed 1 completed task (Know only) via Direct-Store -> badge must stay hidden at 0.
+    await dsSeedTask(srv.baseUrl, { title: 'Already shipped item', status: 'done', priority: 2 });
     requested.length = 0;
     await setVp(1440, 900, false);
     await cdp.send('Page.navigate', { url: `${srv.baseUrl}/` });
-    await waitFor(`window.__impWorkbench && !document.getElementById('shell')?.dataset.pluginsPending && window.__impWorkbench.chromeSummary.peek()`, 'cold / ready');
+    await waitFor(`window.__impWorkbench && !document.getElementById('shell')?.dataset.pluginsPending && window.__impWorkbench.state?.sync?.peek()?.phase === 'live'`, 'cold / ready');
     await sleep(150);
 
     const boot = await ev<{ view: string; slots: string[]; shortcut: string | null }>(`
@@ -442,16 +558,26 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
     const eager = requested.filter((u) => u.includes('/brief.js') || u.includes('/brief_detail.js') || u.includes('/api/brief'));
     assert.deepEqual(eager, [], `0 eager Brief loads on cold /: ${eager.join(', ')}`);
 
-    // Seed a real waiting question thread -> SSE chrome_summary bumps Decide-only badge to 1 with 0 /api/brief GETs.
-    const rep = await postJson(srv.baseUrl, '/api/reply', {
+    // Seed a real waiting question thread + canonical Chat task via Direct-Store -> 0 eager /api/brief GETs on cold /.
+    const rep = await dsSeedReply(srv.baseUrl, {
       body: 'Should we ship release 1.2 tonight?',
       channel: 'main',
-      waiting_on: ['human:owner'],
+      author: 'agent:lead',
+      tags: ['waiting:human:owner'],
     });
-    const msgId = String((rep['message'] as Record<string, unknown> | undefined)?.['id'] ?? rep['id'] ?? '');
+    const msgId = rep.id;
     assert.ok(msgId, `expected message id in ${JSON.stringify(rep)}`);
-    await waitFor(`document.querySelector('#imp-wb-nav button[data-slot-id="brief"] imp-badge[data-part="count"]')?.textContent?.trim() === '1' && !document.querySelector('#imp-wb-nav button[data-slot-id="brief"] imp-badge[data-part="count"]')?.hidden`, 'SSE badge -> 1');
-    assert.equal(requested.some((u) => u.includes('/api/brief')), false, 'badge pushed via chrome_summary without /api/brief GET');
+    const waitTask = await dsSeedTask(srv.baseUrl, {
+      title: 'Should we ship release 1.2 tonight?',
+      status: 'in_progress',
+      priority: 1,
+      channel: 'main',
+      created_by: 'human:owner',
+      origin_message_id: msgId,
+      tags: ['waiting:human:owner'],
+      extraBody: { thread_id: msgId },
+    });
+    assert.equal(requested.some((u) => u.includes('/api/brief')), false, 'cold / never triggers eager /api/brief GET');
 
     // Mod+2 opens Brief when views owns slot shortcuts (stays unbound when views is omitted);
     // select real Decide item, reply via docked omnibox -> resolves wait, tags view:brief, unwinds item.
@@ -462,6 +588,7 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
       await clickSel('#imp-wb-nav button[data-slot-id="brief"]');
     }
     await waitFor(`window.__impWorkbench.view.peek() === 'brief' && document.querySelector('[data-widget="swarm.brief"] [data-part="waiting-list"] .sb-row')`, 'brief Waiting on me row');
+    await waitFor(`document.querySelector('#imp-wb-nav button[data-slot-id="brief"] imp-badge[data-part="count"]')?.textContent?.trim() === '1' && !document.querySelector('#imp-wb-nav button[data-slot-id="brief"] imp-badge[data-part="count"]')?.hidden`, 'live Decide badge -> 1');
     await waitFor(`Boolean(document.querySelector('link[data-imp-ui-extra-bundle]')) && getComputedStyle(document.querySelector('[data-widget="swarm.brief"] .imp-decision-card-main')).cursor === 'pointer'`, 'components-extra.css attached on SPA nav to Brief');
     await clickSel('[data-widget="swarm.brief"] [data-part="waiting-list"] .sb-row .imp-decision-card-main');
     await waitFor(`new URLSearchParams(location.search).get('item')?.startsWith('decision:') && document.querySelector('[data-widget="swarm.brief_detail"] [data-part="detail-body"]')?.hidden === false`, 'detail opened');
@@ -471,20 +598,30 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
     await ev(`document.querySelector('#pane-bottombar imp-omnibox [data-part="input"]')?.focus();`);
     await cdp.send('Input.insertText', { text: 'Yes, ship it tonight.' });
     await pressKey('Enter', 'Enter', 13, 0, '\r');
-    await waitFor(`!new URLSearchParams(location.search).get('item') && document.querySelector('[data-widget="swarm.brief"] [data-part="zero-state"]')?.hidden === false`, 'reply resolved & unwound to zero state');
+    await waitFor(`!new URLSearchParams(location.search).get('item') && document.querySelectorAll('[data-widget="swarm.brief"] [data-part="waiting-list"] .sb-row').length === 0`, 'reply resolved & unwound Needs you');
     await waitFor(`Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="brief"] imp-badge[data-part="count"]')?.hidden)`, 'badge hidden at 0');
-    let sent: { tags?: string[]; body?: { body?: string } } | undefined;
+    let sent: { tags?: string[]; body?: { body?: string; thread_id?: string } } | undefined;
     let lastReplies: unknown = [];
     for (let i = 0; i < 50 && !sent; i++) {
-      const feed = await (await fetch(`${srv.baseUrl}/api/feed?thread_root_id=${encodeURIComponent(msgId)}&limit=10`)).json() as { replies?: Array<{ tags?: string[]; body?: { body?: string } }> };
-      lastReplies = feed.replies ?? [];
-      sent = (feed.replies ?? []).find((r) => r.body?.body === 'Yes, ship it tonight.');
+      const feed = await dsRead<{ Nodes?: Array<{ tags?: string[]; body?: { body?: string; thread_id?: string } }> }>(
+        srv.baseUrl,
+        { Nodes: { tags: ['message'], any_tags: [], exclude_tags: [] } },
+      );
+      lastReplies = feed.Nodes ?? [];
+      sent = (feed.Nodes ?? []).find((r) => r.body?.body === 'Yes, ship it tonight.' && r.body?.thread_id === msgId);
       if (!sent) await sleep(100);
     }
     assert.ok(sent, `expected reply in thread: ${JSON.stringify(lastReplies)}`);
-    const afterBrief = await (await fetch(`${srv.baseUrl}/api/brief?summary=1`)).json() as { decide_count?: number };
-    assert.equal(afterBrief.decide_count, 0, 'reply resolved server-side wait');
+    let afterTags: string[] = ['waiting:human:owner'];
+    for (let i = 0; i < 50; i++) {
+      const afterTask = await dsReadNode(srv.baseUrl, waitTask.id);
+      afterTags = Array.isArray(afterTask?.['tags']) ? (afterTask['tags'] as string[]) : [];
+      if (!afterTags.some((t) => t.startsWith('waiting:'))) break;
+      await sleep(100);
+    }
+    assert.equal(afterTags.some((t) => t.startsWith('waiting:')), false, `reply resolved server-side wait, got ${JSON.stringify(afterTags)}`);
     assert.ok(sent.tags?.includes('view:brief'), `expected view:brief tag, got ${JSON.stringify(sent.tags)}`);
+    await waitFor(`document.querySelector('[data-widget="swarm.brief"] [data-part="active-section"]')?.title === 'Active (1)' && document.querySelectorAll('[data-widget="swarm.brief"] [data-part="waiting-list"] .sb-row').length === 0`, 'resolved task stays out of Needs you after refresh');
     assert.deepEqual(errors, []);
   });
 
@@ -540,7 +677,7 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
     try {
       await setVp(1440, 900, false);
       await cdp.send('Page.navigate', { url: 'about:blank' });
-      await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=brief` });
+      await cdp.send('Page.navigate', { url: `${fixProxy.url}/?view=brief` });
       await waitFor(`document.querySelectorAll(${JSON.stringify(ROW_SEL)}).length === 3`, '3 rich brief rows');
       await waitFor(`document.querySelector('#imp-wb-nav button[data-slot-id="brief"] imp-badge[data-part="count"]')?.textContent?.trim() === '3'`, 'nav badge -> 3');
       assert.deepEqual(await readBadge(), { hidden: false, text: '3' });
@@ -671,6 +808,7 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
       await ev(`document.querySelector('#pane-bottombar imp-omnibox [data-part="input"]')?.focus();`);
       await cdp.send('Input.insertText', { text: 'draft-one-jk' });
       await pressKey('j', 'KeyJ', 74, 0, 'j');
+      await waitFor(`window.__impWorkbench.drafts.get('task:approval:inbox:inb-1')?.text === 'draft-one-jkj'`, 'draft-one-jkj persisted for inb-1');
       assert.equal(await ev<string | null>(`return new URLSearchParams(location.search).get('item');`), 'approval:inbox:inb-1', 'j blocked in editable');
       await clickSel('[data-item-id="decision:task:t-10"] .imp-decision-card-main');
       await waitFor(`new URLSearchParams(location.search).get('item') === 'decision:task:t-10'`, 'open t-10');
@@ -1269,7 +1407,7 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
       errors.length = 0;
       await setVp(443, 862, true);
       await cdp.send('Page.navigate', { url: 'about:blank' });
-      await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=brief` });
+      await cdp.send('Page.navigate', { url: `${fixProxy.url}/?view=brief` });
       await waitFor(`document.querySelectorAll('[data-widget="swarm.brief"] .sb-row').length === 5`, '5 unified Brief cards');
 
       // Optional visual screenshot capture at 443x862 dark when IMP_BRIEF_SCREENSHOT_PATH is set.
@@ -1647,7 +1785,7 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
         { w: 375, h: 812, mobile: true, dir: 'rtl', scheme: 'dark', ios: false },
       ] as const) {
         await setVp(vp.w, vp.h, vp.mobile);
-        await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=brief` });
+        await cdp.send('Page.navigate', { url: `${fixProxy.url}/?view=brief` });
         await waitFor(`document.querySelectorAll('[data-widget="swarm.brief"] .sb-row').length >= 16`, `brief sticky rows ${vp.w}`);
         const probe = await ev<{
           wStuck: string; wBg: string; wBorder: string; wOutline: string;
@@ -1716,7 +1854,7 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
         assert.equal(probe.scrOv, 0, `${vp.w}x${vp.h}: 0px scroller overflow`);
 
         // Open detail item and verify Thread context pins on scroll.
-        await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=brief&item=decision:task:st-1` });
+        await cdp.send('Page.navigate', { url: `${fixProxy.url}/?view=brief&item=decision:task:st-1` });
         await waitFor(`document.querySelectorAll('[data-widget="swarm.brief_detail"] .sb-msg').length >= 10`, `brief detail thread ${vp.w}`);
         const detProbe = await ev<{ detailStuck: string; detailBg: string; detailBorder: string; scrOv: number }>(`
           const dRoot = document.querySelector('[data-widget="swarm.brief_detail"]');
@@ -1998,7 +2136,7 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
       errors.length = 0;
       await setVp(443, 862, true);
       await cdp.send('Page.navigate', { url: 'about:blank' });
-      await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=brief` });
+      await cdp.send('Page.navigate', { url: `${fixProxy.url}/?view=brief` });
       await waitFor(`document.querySelectorAll('[data-widget="swarm.brief"] .sb-row').length === 5`, '5 S3 rows mounted');
 
       // 1) <imp-scroll> contract + onRefresh / PTR + vertical scroll does not arm swipe.
@@ -2598,8 +2736,8 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
       errors.length = 0;
       await setVp(443, 862, true);
       await cdp.send('Page.navigate', { url: 'about:blank' });
-      await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=brief` });
-      await waitFor(`document.querySelectorAll('[data-widget="swarm.brief"] .sb-row').length === 3`, '3 blocked rows mounted');
+      await cdp.send('Page.navigate', { url: `${fixProxy.url}/?view=brief` });
+      await waitFor(`document.querySelectorAll('[data-widget="swarm.brief"] .sb-row').length === 3 && Boolean(document.querySelector('[data-item-id="blocked:task:task-owner-1"]')) && Boolean(document.querySelector('[data-item-id="blocked:lane:promote"]'))`, '3 blocked rows mounted');
 
       // Verify icons (send for nudge, refresh-cw for kick_train — never check), action_hint title/aria-description, root-cause WHY, and mobile 443x862 layout.
       const mobileAudit = await ev<{
@@ -2705,7 +2843,7 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
 
       // Reload durability: reloading /?view=brief keeps both Pinged and Check queued disabled from server state.
       await cdp.send('Page.navigate', { url: 'about:blank' });
-      await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=brief` });
+      await cdp.send('Page.navigate', { url: `${fixProxy.url}/?view=brief` });
       await waitFor(`(() => { const kb = document.querySelector('[data-item-id="blocked:lane:promote"] [data-action="primary"]'); return document.querySelectorAll('[data-widget="swarm.brief"] .sb-row').length === 3 && Boolean(kb?.disabled); })()`, '3 rows with server cooldowns after reload');
       const reloaded = await ev<{ nudgeLbl: string; nudgeDis: boolean; kickLbl: string; kickDis: boolean }>(`
         const nb = document.querySelector('[data-item-id="blocked:task:task-owner-1"] [data-action="primary"]');
@@ -2887,7 +3025,7 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
     try {
       await setVp(1440, 900, false);
       await cdp.send('Page.navigate', { url: 'about:blank' });
-      await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=brief` });
+      await cdp.send('Page.navigate', { url: `${fixProxy.url}/?view=brief` });
       await waitFor(`Boolean(document.querySelector('[data-item-id="decision:inbox:inb-s3"] [data-part="canonical-decision"]:not([hidden])'))`, 'canonical decision card mounted');
 
       const audit = await ev<{
@@ -2945,7 +3083,7 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
       assert.equal(posts[0]?.body['action'], 'start_discussion');
       assert.equal(posts[0]?.body['message'], 'Does unsnooze restore Inbox too?');
       assert.equal(posts[0]?.body['expected_version'], 1);
-      await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=brief` });
+      await cdp.send('Page.navigate', { url: `${fixProxy.url}/?view=brief` });
       await waitFor(`Boolean(document.querySelector('[data-item-id="decision:inbox:inb-s3"] [data-part="decision-clarifying-banner"]'))`, 'clarifying banner visible');
       assert.equal(await ev<number>(`return document.querySelectorAll('[data-item-id="decision:inbox:inb-s3"] [data-part="decision-option"]').length;`), 2, 'options preserved while clarifying');
 
@@ -2975,48 +3113,34 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
 
   it('9. S4b: delegates non-decision task items to canonical Tasks WorkDrawer and fails closed when Tasks is disabled', async () => {
     errors.length = 0;
-    let tasksEnabled = false;
-    let seq = 950;
-    const mkSnap = (): Record<string, unknown> => ({
-      ok: true, schema_version: 1, store_id: 'default', viewer_principal: 'human:owner',
-      now_ms: Date.now(), head_seq: seq,
-      plugins: { swarm: true, tasks: tasksEnabled, flywheel: true, diff: true, views: true, models: true },
-      decide_count: 1, decide_truncated: false, snoozed_count: 0, next_expiry_ms: null,
-      decide: [{
-        id: 'blocked:task:t-s4b-9', kind: 'blocked', source: 'tasks', revision: `r1:s4b-${seq}`,
-        priority: 1, blocks_count: 0, since_ms: Date.now() - 60_000, age_ms: 60_000,
-        title: 'Blocked migration task', summary: 'Held on upstream tag.',
-        route: '/?view=tasks&task=t-s4b-9', links: { task_id: 't-s4b-9' }, actions: [],
-        detail: { blocked_reason: 'Held on upstream tag.' },
-      }],
-      answered: [],
+    const tasksOffSrv = await startServer('[plugins.tasks]\nenabled = false');
+    const seedBlocked = (base: string) => dsSeedTask(base, {
+      id: 't-s4b-9',
+      title: 'Blocked migration task',
+      status: 'blocked',
+      priority: 1,
+      channel: 'main',
+      created_by: 'human:owner',
+      blocked_kind: 'owner',
+      blocked_reason: 'Held on upstream tag.',
     });
-    intercept = (rid, req) => {
-      const u = new URL(req.url);
-      if (req.method === 'GET' && u.pathname === '/api/brief') {
-        fulfill(rid, 200, mkSnap(), [{ name: 'etag', value: `W/"s4b-${seq}"` }]);
-        return true;
-      }
-      return false;
-    };
     try {
+      await Promise.all([seedBlocked(tasksOffSrv.baseUrl), seedBlocked(srv.baseUrl)]);
       await setVp(1440, 900, false);
       // Tasks disabled: fail closed with state card, zero duplicate task <dl>, zero redirect.
       await cdp.send('Page.navigate', { url: 'about:blank' });
-      await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=brief&item=blocked:task:t-s4b-9` });
+      await cdp.send('Page.navigate', { url: `${tasksOffSrv.baseUrl}/?view=brief&item=blocked:task:t-s4b-9` });
       await waitFor(`(document.querySelector('[data-widget="swarm.brief_detail"] imp-state-card')?.textContent || '').includes('Tasks unavailable.')`, 'fail-closed state card');
       assert.equal(await ev<number>(`return document.querySelectorAll('[data-widget="swarm.brief_detail"] .sb-dl dt').length;`), 0);
       assert.equal(await ev<string>(`return new URLSearchParams(location.search).get('view') || '';`), 'brief');
 
       // Tasks enabled: delegates directly to /?view=tasks&task=t-s4b-9.
-      tasksEnabled = true;
-      seq += 1;
       await cdp.send('Page.navigate', { url: 'about:blank' });
       await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=brief&item=blocked:task:t-s4b-9` });
       await waitFor(`(() => { const sp = new URLSearchParams(location.search); return sp.get('view') === 'tasks' && sp.get('task') === 't-s4b-9'; })()`, 'delegated to Tasks WorkDrawer');
       assert.deepEqual(errors, []);
     } finally {
-      intercept = null;
+      await tasksOffSrv.stop();
       await setVp(1440, 900, false).catch(() => {});
     }
   });

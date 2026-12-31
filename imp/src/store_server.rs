@@ -4298,7 +4298,10 @@ async fn launch_single_colocated_store(
         }
     }
     http_cfg.cors_origins.extend(ctx.opts.cors_origins.iter().cloned());
-    let http_cfg = http_cfg.validated()?;
+    let mut http_cfg = http_cfg.validated()?;
+    if ctx.device_store.is_some() {
+        apply_supervised_store_http_defaults(&mut http_cfg, ctx.cfg_path)?;
+    }
 
     let proxy_auth_header = http_cfg
         .auth

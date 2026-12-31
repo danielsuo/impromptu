@@ -682,6 +682,100 @@ describe('RC S9b sync_engine', () => {
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(eventsCalls, 2, 'must not infinite-loop after resync completes');
     engB.dispose();
+
+    // Part C: unbound cold cursor seeds `since_seq` from `getInitialSinceSeq` (live SSE watermark)
+    // so historical pre-boot ACL events are not replayed over a fresh same-boot IDB checkpoint,
+    // while a persisted cursor still wins over `getInitialSinceSeq`.
+    const seenSinceC: number[] = [];
+    let clearedC = 0;
+    const storageC = makeStorage();
+    const { l2: l2C, rc: rcC } = makeTestCaches({
+      transport: async (url: string, init?: RequestInit) => {
+        const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        if (url.endsWith('/api/v1/query') && body['op'] === 'events_page') {
+          const since = Number((body['query'] as Record<string, unknown>)?.['since_seq'] ?? -1);
+          seenSinceC.push(since);
+          if (since === 0) {
+            return jsonRes({
+              result: {
+                store_uid: 'u12345678901', schema_version: 9, rev_epoch: 'ep_3', acl_epoch: 4,
+                since_seq: 0, head_seq: 80, events_floor_seq: 0, next_since: 80,
+                has_more: false, truncated: false, resync_required: true, resync_reason: 'acl_changed', events: [],
+              },
+            });
+          }
+          return jsonRes({
+            result: {
+              store_uid: 'u12345678901', schema_version: 9, rev_epoch: 'ep_3', acl_epoch: 4,
+              since_seq: since, head_seq: 80, events_floor_seq: 0, next_since: 80,
+              has_more: false, truncated: false, resync_required: false, events: [],
+            },
+          });
+        }
+        return jsonRes({ result: { items: [], exhausted: true } });
+      },
+      storeBases: binding.config.stores,
+      signal: ac.signal,
+    });
+    const rcCWrapped: ReadCache = {
+      ...rcC,
+      clearStore: (s) => { clearedC++; rcC.clearStore(s); },
+    };
+    const engC = createSyncEngine({
+      instanceId: 'inst2c',
+      principalHash: 'p2',
+      storeId: 'default',
+      client: { fetch: (u, i) => rcCWrapped.request(u, i) },
+      readCache: rcCWrapped,
+      offlineCache: l2C,
+      leaderLock: createLeaderLock({ locks: null, storage: storageC }),
+      storage: storageC,
+      getDirectBinding: () => binding,
+      getInitialSinceSeq: (sid) => (sid === 'default' ? 80 : 0),
+      getActiveView: () => 'chat',
+      getActiveChannel: () => 'main',
+      getChannels: () => [],
+      getEnabledPages: () => [],
+      getPinnedNavPages: () => [],
+      getDisabledPlugins: () => [],
+      isOnline: () => true,
+      isHidden: () => false,
+      tier2StartDelayMs: 5,
+      signal: ac.signal,
+    });
+    engC.start();
+    await waitFor(() => seenSinceC.length >= 1 && engC.stats().cursor.eventsSeq === 80, 'cold cursor seeded at 80');
+    assert.deepEqual(seenSinceC, [80], 'unbound cold cursor must start at live SSE watermark');
+    assert.equal(clearedC, 0, 'cold cursor at live watermark must not wipe readCache/IDB');
+    assert.equal(engC.stats().cursor.aclEpoch, 4);
+    engC.dispose();
+
+    const engC2 = createSyncEngine({
+      instanceId: 'inst2c',
+      principalHash: 'p2',
+      storeId: 'default',
+      client: { fetch: (u, i) => rcCWrapped.request(u, i) },
+      readCache: rcCWrapped,
+      offlineCache: l2C,
+      leaderLock: createLeaderLock({ locks: null, storage: storageC }),
+      storage: storageC,
+      getDirectBinding: () => binding,
+      getInitialSinceSeq: () => 999,
+      getActiveView: () => 'chat',
+      getActiveChannel: () => 'main',
+      getChannels: () => [],
+      getEnabledPages: () => [],
+      getPinnedNavPages: () => [],
+      getDisabledPlugins: () => [],
+      isOnline: () => true,
+      isHidden: () => false,
+      tier2StartDelayMs: 5,
+      signal: ac.signal,
+    });
+    engC2.start();
+    await waitFor(() => seenSinceC.length >= 2, 'persisted cursor polled');
+    assert.equal(seenSinceC[1], 80, 'persisted cursor must take precedence over getInitialSinceSeq');
+    engC2.dispose();
     ac.abort();
   });
 

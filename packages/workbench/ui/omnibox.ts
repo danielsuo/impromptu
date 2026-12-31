@@ -1649,6 +1649,8 @@ export interface WorkbenchOmniboxOptions {
   readonly composerPending?: ReadonlySignal<boolean>;
   /** Single-flight lazy activator for deferred composer candidate plugins (called only on interaction). */
   readonly ensureComposer?: () => Promise<boolean>;
+  /** Single-flight lazy activator for deferred `[ui.omnibox]` plugins on non-empty `/` queries or unknown slash submit. */
+  readonly ensurePlugins?: () => Promise<boolean> | undefined;
   /** Optional bounded one-shot channel hydration wait after lazy composer activation. */
   readonly ensureChannelsReady?: () => Promise<void> | null;
   readonly getPageTitle?: (pageId: string) => string | undefined;
@@ -3201,6 +3203,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     triggers: ['?', '/'],
     query: ({ trigger, query }) => {
       const trimmed = query.trim();
+      if (trigger === '/' && trimmed) void opts.ensurePlugins?.();
       const hasSpace = /\s/.test(query);
       const sp = trimmed.search(/\s/);
       const head = (sp < 0 ? trimmed : trimmed.slice(0, sp)).toLowerCase();
@@ -4166,41 +4169,32 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
         return true;
       }
     }
-    const spec = findSlashAlias(slash.name);
+    let spec = findSlashAlias(slash.name);
+    let direct = !slash.arg && opts.dispatcher.resolveCommand(slash.name, box);
+    if (!spec && !direct && opts.ensurePlugins) {
+      await opts.ensurePlugins();
+      if (opts.signal.aborted) return false;
+      spec = findSlashAlias(slash.name);
+      direct = !slash.arg && opts.dispatcher.resolveCommand(slash.name, box);
+    }
     if (spec?.compose) {
       return runComposeSlash(spec, slash, rawInput, capturedSourceView, capturedChannelOverride, capturedReturnTo);
     }
-    if (spec) {
-      const args = spec.parseArgs ? spec.parseArgs(slash.arg) : (slash.arg ? null : undefined);
-      if (args !== null) {
-        const restore = preSlashText ?? opts.drafts.get(activeKey).text;
-        preSlashText = null;
-        box.dispatchEvent(new CustomEvent('imp-before-submit', { bubbles: false }));
-        box.value = restore;
-        wrap.dataset['commandMode'] = 'false';
-        setHint('');
-        const res = await opts.dispatcher.dispatch(spec.commandId, args, { source: 'omnibox', target: box });
-        return res.ok;
-      }
-    }
-    if (!slash.arg && opts.dispatcher.resolveCommand(slash.name, box)) {
+    const specArgs = spec ? (spec.parseArgs ? spec.parseArgs(slash.arg) : (slash.arg ? null : undefined)) : null;
+    const cmdId = spec && specArgs !== null ? spec.commandId : (direct ? slash.name : '');
+    if (cmdId) {
       const restore = preSlashText ?? opts.drafts.get(activeKey).text;
       preSlashText = null;
-      if (slash.name !== 'speech2text.toggle') {
+      if (specArgs !== null || slash.name !== 'speech2text.toggle') {
         box.dispatchEvent(new CustomEvent('imp-before-submit', { bubbles: false }));
       }
       box.value = restore;
       wrap.dataset['commandMode'] = 'false';
       setHint('');
-      const res = await opts.dispatcher.dispatch(slash.name, undefined, { source: 'omnibox', target: box });
-      return res.ok;
+      return (await opts.dispatcher.dispatch(cmdId, specArgs ?? undefined, { source: 'omnibox', target: box })).ok;
     }
     const nlHint = prefersEnterNewline(doc.defaultView) ? 'Enter' : 'Shift+Enter';
-    setHint(
-      isCommandsOnlyMode()
-        ? `Unknown command ${slash.raw} \u2014 type / to browse commands or ? to jump`
-        : `Unknown command ${slash.raw} \u2014 ${nlHint} for newline or leading space to send literally`,
-    );
+    setHint(`Unknown command ${slash.raw} \u2014 ${isCommandsOnlyMode() ? 'type / to browse commands or ? to jump' : `${nlHint} for newline or leading space to send literally`}`);
     return false;
   };
 
