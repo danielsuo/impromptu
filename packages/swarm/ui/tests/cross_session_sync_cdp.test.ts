@@ -2063,10 +2063,17 @@ describe(
         `document.querySelector('.swarm-feed article[data-message-id="msg-missed-vis"]') && document.querySelector('.swarm-thread')?.textContent.includes('Missed thread reply') && !document.querySelector('.swarm-feed article[data-message-id="msg-op-desk-root-1"]')`,
         'desktop reconciles missed post, thread reply, and delete on visibilitychange resume',
       );
+      // The omnibox store provider serves its cached non-empty query slice immediately while
+      // its post-resync POST /api/read settles independently of GET /api/feed.
       const hasMissedGoal = await desktop.eval<boolean>(`(async () => {
-        const prov = window.__t9.wb.omnibox.element.providers.find((p) => p.id === 'swarm.omnibox.store');
-        const items = prov ? await prov.query({ trigger: '?', query: '', target: null, signal: new AbortController().signal }) : [];
-        return items.some((i) => i.id === 'swarm.store:goal-51' && i.label === 'Missed Goal Beta' && i.badge === 'active');
+        const dl = Date.now() + 8000;
+        while (Date.now() < dl) {
+          const prov = window.__t9.wb.omnibox.element.providers.find((p) => p.id === 'swarm.omnibox.store');
+          const items = prov ? await prov.query({ trigger: '?', query: '', target: null, signal: new AbortController().signal }) : [];
+          if (items.some((i) => i.id === 'swarm.store:goal-51' && i.label === 'Missed Goal Beta' && i.badge === 'active')) return true;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        return false;
       })()`);
       assert.equal(hasMissedGoal, true, 'desktop reconciles missed goal-51 on visibilitychange resume');
 

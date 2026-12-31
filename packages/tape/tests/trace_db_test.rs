@@ -552,19 +552,39 @@ fn open_readonly_handles_uninitialized_and_concurrent_schema_init() {
     );
     drop(wal_conn);
 
-    // 3. Partial schema (agent_traces only, before skill_usage) from an interrupted/older writer.
-    let partial = dir.path().join("partial.db");
-    let part_conn = Connection::open(&partial).unwrap();
-    part_conn
-        .execute_batch("CREATE TABLE agent_traces (seq INTEGER PRIMARY KEY AUTOINCREMENT);")
+    // 3. Legacy/minimal schema (agent_traces only, without skill_usage) stays readable without
+    //    mutating the file, serves empty skill_usage queries, and upgrades cleanly on open().
+    let legacy = dir.path().join("legacy.db");
+    let legacy_conn = Connection::open(&legacy).unwrap();
+    legacy_conn
+        .execute_batch(
+            "CREATE TABLE agent_traces (seq INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL, turn INTEGER NOT NULL, step INTEGER NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL);
+             INSERT INTO agent_traces (agent_id, turn, step, kind, payload, created_at) VALUES ('agent:legacy', 1, 2, 'tool.call', '{\"id\":\"c1\"}', 12345);",
+        )
         .unwrap();
-    assert!(
-        TraceDb::open_readonly(&partial).unwrap().is_none(),
-        "partial schema DB must return Ok(None)"
-    );
-    drop(part_conn);
+    drop(legacy_conn);
+    let legacy_bytes = std::fs::read(&legacy).unwrap();
+    let legacy_ro = TraceDb::open_readonly(&legacy)
+        .unwrap()
+        .expect("legacy agent_traces-only DB must remain readable");
+    assert_eq!(legacy_ro.latest_seq().unwrap(), 1);
+    let legacy_rows = legacy_ro.since_seq(0, None, 10).unwrap();
+    assert_eq!(legacy_rows.len(), 1);
+    assert_eq!(legacy_rows[0].agent_id, "agent:legacy");
+    assert_eq!(legacy_rows[0].kind, "tool.call");
+    assert!(legacy_ro.skill_usage(None, None, None, 10).unwrap().is_empty());
+    assert!(legacy_ro.skill_usage(Some("agent:legacy"), Some("verify"), Some(1), 10).unwrap().is_empty());
+    assert!(legacy_ro.skill_usage_summary(None, None, 10).unwrap().is_empty());
+    assert!(legacy_ro.skill_usage_summary(Some("agent:legacy"), Some("verify"), 10).unwrap().is_empty());
+    drop(legacy_ro);
+    assert_eq!(std::fs::read(&legacy).unwrap(), legacy_bytes, "open_readonly must not mutate legacy DB");
+    assert!(!dir.path().join("legacy.db-wal").exists());
+    let upgraded = TraceDb::open(&legacy).unwrap();
+    assert_eq!(upgraded.since_seq(0, None, 10).unwrap().len(), 1);
+    assert!(upgraded.skill_usage(None, None, None, 10).unwrap().is_empty());
+    drop(upgraded);
 
-    // 4. Unrelated SQLite DB must not be silently masked as an uninitialized traces.db.
+    // 4. Unrelated SQLite DB must not be silently masked as an uninitialized or legacy traces.db.
     let unrelated = dir.path().join("unrelated.db");
     let other_conn = Connection::open(&unrelated).unwrap();
     other_conn.execute_batch("CREATE TABLE other_table (id INTEGER PRIMARY KEY);").unwrap();
@@ -574,6 +594,10 @@ fn open_readonly_handles_uninitialized_and_concurrent_schema_init() {
         .expect("unrelated SQLite DB must not be masked as uninitialized");
     let other_err = other_db.since_seq(0, None, 10).unwrap_err();
     assert!(other_err.contains("no such table: agent_traces"), "{other_err}");
+    let other_su_err = other_db.skill_usage(None, None, None, 10).unwrap_err();
+    assert!(other_su_err.contains("no such table: skill_usage"), "{other_su_err}");
+    let other_sum_err = other_db.skill_usage_summary(None, None, 10).unwrap_err();
+    assert!(other_sum_err.contains("no such table: skill_usage"), "{other_sum_err}");
 
     // 5. Corrupt non-SQLite file must fail closed.
     let corrupt = dir.path().join("corrupt.db");
@@ -614,7 +638,7 @@ fn open_readonly_handles_uninitialized_and_concurrent_schema_init() {
         barrier.wait();
         let mut saw_row = false;
         loop {
-            let writer_done = done.load(Ordering::Acquire);
+            let writer_done = done.load(Ordering::Acquire) || writer.is_finished();
             if let Some(db) = TraceDb::open_readonly(&p).unwrap() {
                 let rows = db.since_seq(0, None, 10).unwrap();
                 let _ = db.skill_usage_summary(None, None, 10).unwrap();

@@ -8,14 +8,15 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { accessSync, chmodSync, constants as fsConstants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, constants as fsConstants, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent, stopChromeAndCleanProfile } from '../../../../clients/web/tests/craft_tier_a.ts';
 import { dsSampleSettingsSections } from '../../../../clients/web/tests/direct_store_seed.ts';
 
 interface CdpSession {
@@ -349,6 +350,8 @@ async function startHarness(): Promise<LiveHarness> {
   const proxy = await startSettingsProxy(upstreamUrl, configPath);
   const baseUrl = proxy.url;
 
+  const chromeProfile = join(tmpDir, 'chrome');
+  mkdirSync(chromeProfile, { recursive: true });
   let chromeErr = '';
   const chrome = spawn(
     CHROME,
@@ -358,12 +361,22 @@ async function startHarness(): Promise<LiveHarness> {
       '--disable-gpu',
       '--disable-dev-shm-usage',
       '--no-first-run',
+      '--no-default-browser-check',
+      '--no-proxy-server',
+      '--disable-background-networking',
+      '--disable-extensions',
+      '--disable-sync',
+      '--disable-dbus',
+      '--password-store=basic',
       '--window-size=443,862',
-      `--user-data-dir=${join(tmpDir, 'chrome')}`,
+      `--user-data-dir=${chromeProfile}`,
       '--remote-debugging-port=0',
       'about:blank',
     ],
-    { stdio: ['ignore', 'ignore', 'pipe'] },
+    {
+      stdio: ['ignore', 'ignore', 'pipe'],
+      env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: 'disabled:', XDG_RUNTIME_DIR: chromeProfile },
+    },
   );
   const wsUrl = await new Promise<string>((res, rej) => {
     const t = setTimeout(() => rej(new Error(`Chrome startup timed out: ${chromeErr}`)), 15_000);
@@ -427,12 +440,11 @@ async function startHarness(): Promise<LiveHarness> {
     waitSettingsReady,
     stop: async () => {
       cdp.close();
-      chrome.kill('SIGKILL');
       proxy.server.closeAllConnections?.();
       proxy.server.close();
-      srv.kill('SIGTERM');
-      await new Promise<void>((r) => setTimeout(r, 150));
-      rmSync(tmpDir, { recursive: true, force: true });
+      await stopChromeAndCleanProfile(chrome, chromeProfile);
+      await stopChromeAndCleanProfile(srv, null);
+      await rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     },
   };
 }
@@ -450,6 +462,22 @@ describe('Instant Theme & Color-Scheme Switching (CDP, task-6242)', () => {
   }
 
   let h: LiveHarness;
+
+  const waitSettingsCacheHash = async (rawToml = readFileSync(h.configPath, 'utf8')): Promise<void> => {
+    const expectedHash = createHash('sha256').update(rawToml).digest('hex').slice(0, 16);
+    const cacheSettled = await h.evalJs<{ ok: boolean; hash: string | null }>(`(async () => {
+      const dl = Date.now() + 6000;
+      let hash = null;
+      while (Date.now() < dl) {
+        const hit = await window.__impWorkbench?.offlineCache?.getPage?.('snap:settings');
+        hash = hit?.payload?.file?.baseHash ?? null;
+        if (hash === ${JSON.stringify(expectedHash)}) return { ok: true, hash };
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return { ok: false, hash };
+    })()`);
+    assert.equal(cacheSettled.ok, true, `expected cached snap:settings baseHash=${expectedHash}, got ${cacheSettled.hash}`);
+  };
 
   before(async () => {
     h = await startHarness();
@@ -714,6 +742,10 @@ describe('Instant Theme & Color-Scheme Switching (CDP, task-6242)', () => {
       }
       assert.match(toml, /theme\s*=\s*"terminal"/, `config.toml must persist terminal: ${toml}`);
       assert.doesNotMatch(toml, /color_scheme\s*=/, `config.toml must sparsely prune default dark color_scheme: ${toml}`);
+      // Also wait for the throttled PATCH response to reach the browser and persist the
+      // updated snapshot into IndexedDB (`snap:settings`) so Page.reload() does not abort
+      // the in-flight ack and re-hydrate the prior cached `color_scheme = "system"` override.
+      await waitSettingsCacheHash(toml);
     } finally {
       await h.cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
       await h.cdp.send('Network.emulateNetworkConditions', {
@@ -910,9 +942,10 @@ describe('Instant Theme & Color-Scheme Switching (CDP, task-6242)', () => {
       });
       await new Promise<void>((r) => setTimeout(r, 60));
       const res = await h.evalJs<{ clickMs: number; syncTheme: string; staleFrames: number }>(`(async () => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         const sel = document.querySelector('[data-setting-input="ui.theme"]');
         sel.querySelector('button').click();
-        await new Promise((r) => requestAnimationFrame(r));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         const opt = [...document.querySelectorAll('[role="option"]')].find((o) => o.dataset.value === ${JSON.stringify(vp.target)});
         const t0 = performance.now();
         opt.click();
@@ -956,12 +989,16 @@ describe('Instant Theme & Color-Scheme Switching (CDP, task-6242)', () => {
           changes: { 'ui.theme': null, 'ui.color_scheme': null, 'ui.contrast': null },
         }),
       });
-      try { localStorage.removeItem('imp-theme'); localStorage.removeItem('imp-color-scheme'); localStorage.removeItem('imp-contrast'); } catch {}
+      try {
+        for (const k of ['imp:theme', 'imp-theme', 'imp-color-scheme', 'imp-contrast']) localStorage.removeItem(k);
+      } catch {}
+      await window.__impWorkbench?.offlineCache?.deletePage?.('snap:settings');
       document.cookie = 'imp_theme=; Max-Age=0; Path=/';
     })()`);
     await h.cdp.send('Network.clearBrowserCookies', {});
     await h.cdp.send('Page.navigate', { url: `${h.baseUrl}/?view=settings` });
     await h.waitSettingsReady();
+    await waitSettingsCacheHash();
 
     // 1. Default paired row + SSR favicon links + WCAG AAA contrast + 0 PWA installability errors.
     const initial = await h.evalJs<{
@@ -1255,6 +1292,7 @@ describe('Instant Theme & Color-Scheme Switching (CDP, task-6242)', () => {
     };
 
     // 6. Reload preserves customized colors in SSR <link rel="icon"> and Settings UI + 0 PWA errors.
+    await waitSettingsCacheHash();
     await reloadAndWait();
     const afterReload = await h.evalJs<{ iconHref: string | null; png192Href: string | null; png512Href: string | null; appleHref: string | null; fg: string | null; bg: string | null; accent: string | null; hasTopbarBrand: boolean }>(`(() => ({
       iconHref: document.querySelector('link[rel="icon"][type="image/svg+xml"]')?.getAttribute('href') ?? null,

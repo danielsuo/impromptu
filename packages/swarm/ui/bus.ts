@@ -1158,6 +1158,8 @@ function entryPutNodeIds(entry: OutboxEntry): string[] {
 /** Retains an acked send in `bus.ackedSends` until confirmed in history or deleted/wiped (zero post-ack gap). */
 export function retainAckedSend(bus: SwarmSharedBus, entry: OutboxEntry): void {
   if (bus.dismissedOpIds.has(entry.clientOpId)) return;
+  const ids = entryPutNodeIds(entry);
+  if (ids.length && bus.liveMessages.peek().items.some((n) => ids.includes(n.id))) return;
   const norm: OutboxEntry = entry.status === 'acked' && typeof entry.ackSeq === 'number'
     ? entry
     : { ...entry, status: 'acked', ackSeq: typeof entry.ackSeq === 'number' ? entry.ackSeq : 0 };
@@ -1178,18 +1180,18 @@ export function pruneAckedSends(
   },
 ): void {
   const cur = bus.ackedSends.peek();
-  if (cur.length === 0) return;
   if (opts.all) {
-    bus.ackedSends.value = [];
+    if (cur.length > 0) bus.ackedSends.value = [];
     return;
   }
   const { ids, opIds } = opts;
-  if ((!ids || ids.size === 0) && (!opIds || opIds.size === 0)) return;
-  const next = cur.filter((e) => {
-    if (opIds?.has(e.clientOpId)) return false;
-    if (ids && ids.size > 0 && entryPutNodeIds(e).some((id) => ids.has(id))) return false;
-    return true;
-  });
+  if (!ids?.size && !opIds?.size) return;
+  const hit = (e: OutboxEntry): boolean =>
+    Boolean(opIds?.has(e.clientOpId) || (ids?.size && entryPutNodeIds(e).some((id) => ids.has(id))));
+  // Prevent a late commit ack from re-retaining a send already confirmed/deleted via SSE or /api/feed.
+  for (const p of bus.pendingSends.peek()) if (p.retainAck && hit(p.entry)) p.retainAck = false;
+  if (cur.length === 0) return;
+  const next = cur.filter((e) => !hit(e));
   if (next.length !== cur.length) bus.ackedSends.value = next;
 }
 
@@ -1204,7 +1206,7 @@ export function clearAckedSends(bus: SwarmSharedBus): void {
 
 /** Prunes `bus.ackedSends` entries that are now confirmed in `nodes` (e.g. settled `/api/feed` history). */
 export function pruneConfirmedAckedSends(bus: SwarmSharedBus, nodes: readonly NodeRecord[]): void {
-  if (nodes.length === 0 || bus.ackedSends.peek().length === 0) return;
+  if (!nodes.length || (!bus.ackedSends.peek().length && !bus.pendingSends.peek().length)) return;
   const ids = new Set<string>();
   const opIds = new Set<string>();
   for (const n of nodes) {
@@ -1424,11 +1426,12 @@ export async function enqueueSwarmMessage(
     onSettled: (entry, removed) => {
       if (bus.dismissedOpIds.has(clientOpId)) return;
       const curPending = bus.pendingSends.peek();
-      if (!curPending.some((p) => p.entry.clientOpId === clientOpId)) return;
+      const curRec = curPending.find((p) => p.entry.clientOpId === clientOpId);
+      if (!curRec) return;
       rec.entry = entry;
       const wasAcked = entry.status === 'acked';
       batch(() => {
-        if (wasAcked) retainAckedSend(bus, entry);
+        if (wasAcked && curRec.retainAck) retainAckedSend(bus, entry);
         bus.pendingSends.value = wasAcked || removed
           ? curPending.filter((p) => p.entry.clientOpId !== clientOpId)
           : curPending.map((p) => (p.entry.clientOpId === clientOpId ? { ...p, input, entry } : p));

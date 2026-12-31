@@ -453,4 +453,124 @@ describe('task-497: Swarm instant 0ms send & zero post-ack disappearance gaps', 
     ac.abort();
     state2.dispose();
   });
+
+  it('does not retain or resurrect an acked send when SSE put_node/delete_node or /api/feed arrives before commit settles', async () => {
+    const ac = new AbortController();
+    const bus = busMod.acquireSwarmBus({ defaultView: null } as unknown as Document, ac.signal);
+    type DeltaListener = Parameters<Parameters<typeof busMod.attachSwarmLiveStream>[1]>[0];
+    let emitDelta: DeltaListener | null = null;
+    busMod.attachSwarmLiveStream(
+      bus,
+      (fn) => {
+        emitDelta = fn;
+        return () => { emitDelta = null; };
+      },
+      ac.signal,
+    );
+
+    const baseTransport = createMemoryTransport({ storeId: 'default' });
+    let stateListener: ((ev: InboundSyncEvent) => void) | null = null;
+    const gates = new Map<string, () => void>();
+    let nextSeq = 10;
+    const state = createState({
+      transport: {
+        ...baseTransport,
+        connect(cursor: Parameters<typeof baseTransport.connect>[0], onEvent: (ev: InboundSyncEvent) => void, sig: AbortSignal) {
+          stateListener = onEvent;
+          queueMicrotask(() => {
+            if (sig.aborted) return;
+            onEvent({ kind: 'hello', storeId: 'default', storeUid: 'uid-race', schemaVersion: 1, headSeq: 10, eventsFloorSeq: 0, uiVersion: 'test-v1' });
+            onEvent({ kind: 'status', state: 'live' });
+          });
+          baseTransport.connect(cursor, () => {}, sig);
+        },
+        async commit(req: Parameters<typeof baseTransport.commit>[0], sig: AbortSignal): Promise<TransportCommitResult> {
+          const res = await baseTransport.commit(req, sig);
+          await new Promise<void>((r) => { gates.set(req.clientOpId, r); });
+          if (!res.ok) return res;
+          return { ...res, ackSeq: nextSeq };
+        },
+      },
+      storeId: 'default',
+      storage: null,
+      channelFactory: null,
+      url: null,
+      retryBaseMs: 5,
+    });
+    await state.ready;
+
+    const projectNow = (pagedNodes: readonly NodeRecord[] = []) => {
+      const merged = historyMod.mergeHistoryNodes(pagedNodes, bus.liveMessages.value.items);
+      const ob = busMod.collectOutboxEntries(state, bus);
+      return graphMod.projectStoreGraph(merged, bus.liveEdges.value, { outbox: ob, selfId: 'alice' });
+    };
+    const mkNode = (id: string, opId: string, text: string, ts: number): NodeRecord => ({
+      id, version: 1, updated_at: ts, owner: 'human:alice', deleted: false,
+      tags: ['message'], body: { body: text, author: 'human:alice', created_at: ts, client_op_id: opId },
+    });
+
+    // 1. SSE put_node lands BEFORE HTTP commit ack settles (e.g. server broadcasts SSE before 200).
+    await busMod.enqueueSwarmMessage(state, bus, {
+      id: 'msg-sse-first', clientOpId: 'op-sse-first', text: 'SSE beat ack', author: 'human:alice', createdAt: 70_000,
+    });
+    for (let i = 0; i < 40 && !gates.has('op-sse-first'); i++) await new Promise((r) => setTimeout(r, 5));
+    assert.ok(gates.has('op-sse-first'), 'commit entered flight');
+    nextSeq = 11;
+    const node1 = mkNode('msg-sse-first', 'op-sse-first', 'SSE beat ack', 70_000);
+    emitDelta!({ kind: 'delta', storeId: 'default', txSeq: 1, lastSeq: 11, ops: [{ kind: 'put_node', node: node1 }] });
+    stateListener!({ kind: 'delta', storeId: 'default', txSeq: 1, lastSeq: 11, ops: [] });
+    gates.get('op-sse-first')!();
+    for (let i = 0; i < 40 && (state.outbox.peek().length > 0 || bus.pendingSends.peek().length > 0); i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(bus.pendingSends.peek().length, 0);
+    assert.equal(bus.ackedSends.peek().length, 0, 'SSE-confirmed send must not be retained in ackedSends when ack settles later');
+    assert.deepEqual(projectNow().omniMessages.map((m) => m.id), ['msg-sse-first']);
+
+    // Direct retainAckedSend (e.g. /btw) after SSE already recorded the node or tombstone is also a no-op.
+    const directEntry: OutboxEntry = {
+      clientOpId: 'op-sse-first', storeId: 'default', door: 'two-way', dependsOn: [], preconditions: [],
+      ops: [{ PutNode: { id: 'msg-sse-first', tags: ['message'], body: node1.body } }],
+      baseSnapshot: {}, status: 'acked', ackSeq: 11, attempts: 1, createdAt: 70_000, mergePolicy: 'additive',
+    };
+    busMod.retainAckedSend(bus, directEntry);
+    assert.equal(bus.ackedSends.peek().length, 0, 'retainAckedSend skips nodes already present in liveMessages');
+
+    // A later gap_exceeded resync after a missed remote delete must NOT resurrect msg-sse-first.
+    emitDelta!({ kind: 'resync', storeId: 'default', storeUid: 'uid-race', reason: 'gap_exceeded', headSeq: 12 });
+    assert.deepEqual(projectNow([]).omniMessages.map((m) => m.id), [], 'deleted message must not resurrect from ackedSends after resync');
+
+    // 2. /api/feed confirms a pending send while ackedSends is empty, before commit ack settles.
+    await busMod.enqueueSwarmMessage(state, bus, {
+      id: 'msg-feed-first', clientOpId: 'op-feed-first', text: 'Feed beat ack', author: 'human:alice', createdAt: 71_000,
+    });
+    for (let i = 0; i < 40 && !gates.has('op-feed-first'); i++) await new Promise((r) => setTimeout(r, 5));
+    nextSeq = 13;
+    busMod.pruneConfirmedAckedSends(bus, [mkNode('msg-feed-first', 'op-feed-first', 'Feed beat ack', 71_000)]);
+    stateListener!({ kind: 'delta', storeId: 'default', txSeq: 2, lastSeq: 13, ops: [] });
+    gates.get('op-feed-first')!();
+    for (let i = 0; i < 40 && (state.outbox.peek().length > 0 || bus.pendingSends.peek().length > 0); i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(bus.ackedSends.peek().length, 0, 'feed-confirmed pending send must not be retained when ack settles later');
+
+    // 3. SSE delete_node + gap_exceeded resync before commit ack settles leaves zero ghost.
+    await busMod.enqueueSwarmMessage(state, bus, {
+      id: 'msg-del-first', clientOpId: 'op-del-first', text: 'Deleted before ack', author: 'human:alice', createdAt: 72_000,
+    });
+    for (let i = 0; i < 40 && !gates.has('op-del-first'); i++) await new Promise((r) => setTimeout(r, 5));
+    nextSeq = 14;
+    emitDelta!({ kind: 'delta', storeId: 'default', txSeq: 3, lastSeq: 14, ops: [{ kind: 'delete_node', id: 'msg-del-first' }] });
+    emitDelta!({ kind: 'resync', storeId: 'default', storeUid: 'uid-race', reason: 'gap_exceeded', headSeq: 15 });
+    stateListener!({ kind: 'delta', storeId: 'default', txSeq: 4, lastSeq: 15, ops: [] });
+    gates.get('op-del-first')!();
+    for (let i = 0; i < 40 && (state.outbox.peek().length > 0 || bus.pendingSends.peek().length > 0); i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(bus.ackedSends.peek().length, 0, 'deleted pending send must not resurrect when ack settles after resync');
+    assert.deepEqual(projectNow([]).omniMessages.map((m) => m.id), []);
+
+    ac.abort();
+    state.dispose();
+  });
 });

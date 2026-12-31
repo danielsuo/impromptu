@@ -14,14 +14,15 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { createServer as createHttpServer, type Server } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { dirname, extname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { findChromeBin, resolveTmpParent } from './craft_tier_a.ts';
+import { findChromeBin, resolveTmpParent, stopChromeAndCleanProfile } from './craft_tier_a.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..', '..', '..');
@@ -65,9 +66,15 @@ async function launchChrome(width = 1440, height = 900): Promise<{ cdp: Cdp; sto
   const prof = mkdtempSync(join(resolveTmpParent(), 'imp-p3-chr-'));
   const proc = spawn(CHROME, [
     '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
+    '--no-first-run', '--no-default-browser-check', '--no-proxy-server',
+    '--disable-background-networking', '--disable-extensions', '--disable-sync',
+    '--disable-dbus', '--password-store=basic',
     `--remote-debugging-port=${port}`, `--user-data-dir=${prof}`,
     `--window-size=${width},${height}`, 'about:blank',
-  ], { stdio: 'ignore' });
+  ], {
+    stdio: 'ignore',
+    env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: 'disabled:', XDG_RUNTIME_DIR: prof },
+  });
   let wsUrl = '';
   for (let i = 0; i < 100 && !wsUrl; i++) {
     try {
@@ -109,9 +116,7 @@ async function launchChrome(width = 1440, height = 900): Promise<{ cdp: Cdp; sto
     cdp,
     stop: async () => {
       try { cdp.close(); } catch { /* ignore */ }
-      try { proc.kill('SIGTERM'); } catch { /* ignore */ }
-      await sleep(150);
-      rmSync(prof, { recursive: true, force: true });
+      await stopChromeAndCleanProfile(proc, prof);
     },
   };
 }
@@ -468,6 +473,7 @@ describe('Pillar 3 FSL, warm channel switch, CLS & memory ceilings (Chrome CDP)'
       }
       const deskLc = await evalJs<{ warmFrozen: string[]; hibernated: string[] }>(cdp, `return window.__impWorkbench.inspect().viewLifecycle;`);
       assert.ok(deskLc.warmFrozen.length <= 6 && deskLc.warmFrozen.includes('chat'), `desktop lc: ${JSON.stringify(deskLc)}`);
+      await evalJs(cdp, `await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
       const syncTimes: number[] = [];
       for (const v of ['tasks', 'flywheel', 'chat', 'tasks', 'flywheel', 'chat']) {
         const ms = await evalJs<number>(cdp, `
@@ -513,9 +519,8 @@ describe('Pillar 3 FSL, warm channel switch, CLS & memory ceilings (Chrome CDP)'
       console.log('[P3_LIVE_RECEIPT]', JSON.stringify({ deskLc, medRevisit, syncTimes, deskPm, mobLc, mobPm, afterWarn }));
     } finally {
       await chr.stop();
-      try { srv.kill('SIGTERM'); } catch { /* ignore */ }
-      await sleep(200);
-      rmSync(tmp, { recursive: true, force: true });
+      await stopChromeAndCleanProfile(srv, null);
+      await rm(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 });

@@ -865,6 +865,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await clickChip(`${PS} [data-shortcut-id="status:in_progress"]`);
     await waitFor(`!document.querySelector('${PS}') && new URLSearchParams(location.search).get('status') === 'in_progress'`, 'tasks in_progress applied');
     await assertNoDockedFilterBox('tasks-after-shortcut');
+    await waitFor(`(() => { const r = document.querySelector(${JSON.stringify(navBtn('agents'))})?.getBoundingClientRect(); return Boolean(r && r.width > 0 && r.height > 0); })()`, 'agents nav button visible');
     await clickSel(navBtn('agents'));
     await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="add-agent"]'))`, 'switched to agents');
     await clickSel(navBtn('tasks'));
@@ -1892,10 +1893,21 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     `);
     assert.notEqual(fc.bg, fc.fg, 'forced-colors pill contrasts');
     await cdp.send('Emulation.setEmulatedMedia', { features: [] });
+    // Wait for Blink to dispatch the forced-colors MediaQueryList change event so
+    // theme.ts commitChange does not overwrite inline --imp-density/--imp-text-scale.
+    await waitFor(`!matchMedia('(forced-colors: active)').matches`, 'forced-colors emulation cleared');
+    await ev(`await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
 
-    await ev(`document.documentElement.style.setProperty('--imp-density', '1.15'); document.documentElement.style.setProperty('--imp-text-scale', '1.15'); await new Promise((r) => requestAnimationFrame(r));`);
-    const scaledH = await ev<number>(`parseFloat(getComputedStyle(document.querySelector('${activePill('chat')}'), '::before').height) || 0`);
-    assert.ok(scaledH > crowded375.pillH, `pill scales with density/text-scale (${crowded375.pillH} -> ${scaledH})`);
+    await ev(`document.documentElement.style.setProperty('--imp-density', '1.15'); document.documentElement.style.setProperty('--imp-text-scale', '1.15'); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
+    const scaled = await ev<{ h: number; density: string; textScale: string }>(`
+      const s = document.documentElement.style;
+      return {
+        h: parseFloat(getComputedStyle(document.querySelector('${activePill('chat')}'), '::before').height) || 0,
+        density: s.getPropertyValue('--imp-density'),
+        textScale: s.getPropertyValue('--imp-text-scale'),
+      };
+    `);
+    assert.ok(scaled.h > crowded375.pillH, `pill scales with density/text-scale (${crowded375.pillH} -> ${scaled.h}, density=${scaled.density}, textScale=${scaled.textScale})`);
     await ev(`document.documentElement.style.removeProperty('--imp-density'); document.documentElement.style.removeProperty('--imp-text-scale');`);
 
     await ev(`document.querySelector('${activeEdit('chat')}').focus()`);

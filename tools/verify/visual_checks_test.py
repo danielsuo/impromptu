@@ -478,9 +478,18 @@ class VisualChecksRunnerTest(unittest.TestCase):
   def test_serial_suites_run_uncontended_after_parallel_pool(self) -> None:
     _write(self.root / "clients/web/tests/a_par_cdp.test.ts", "// ok\n")
     _write(self.root / "clients/web/tests/b_par_cdp.test.ts", "// ok\n")
+    _write(
+        self.root / "clients/web/tests/m3c_tabs_table_cdp.test.ts", "// ok\n"
+    )
     _write(self.root / "clients/web/tests/m3d_plot_cdp.test.ts", "// ok\n")
+    _write(self.root / "clients/web/tests/pillar3_fsl_cdp.test.ts", "// ok\n")
     _write(
         self.root / "packages/workbench/ui/tests/settings_lazy_cdp.test.ts",
+        "// ok\n",
+    )
+    _write(
+        self.root
+        / "packages/workbench/ui/tests/workbench_attachments_cdp.test.ts",
         "// ok\n",
     )
     active_dir = self.tmp / "active"
@@ -523,7 +532,13 @@ class VisualChecksRunnerTest(unittest.TestCase):
         for line in trace_file.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    serial_names = {"m3d_plot_cdp.test.ts", "settings_lazy_cdp.test.ts"}
+    serial_names = {
+        "m3c_tabs_table_cdp.test.ts",
+        "m3d_plot_cdp.test.ts",
+        "pillar3_fsl_cdp.test.ts",
+        "settings_lazy_cdp.test.ts",
+        "workbench_attachments_cdp.test.ts",
+    }
     par_names = {"a_par_cdp.test.ts", "b_par_cdp.test.ts"}
     last_par_end = max(
         i for i, (kind, name, _) in enumerate(events)
@@ -555,6 +570,20 @@ class VisualChecksRunnerTest(unittest.TestCase):
     ])
     self.assertEqual(
         proc_only.returncode, 0, proc_only.stdout + proc_only.stderr
+    )
+    self.assertEqual(
+        VC.SERIAL_SUITES,
+        frozenset({
+            "clients/web/tests/m3c_tabs_table_cdp.test.ts",
+            "clients/web/tests/m3d_plot_cdp.test.ts",
+            "clients/web/tests/pillar3_fsl_cdp.test.ts",
+            "packages/swarm/ui/tests/swarm_ui_cdp.test.ts",
+            "packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts",
+            "packages/workbench/ui/tests/settings_instant_load_cdp.test.ts",
+            "packages/workbench/ui/tests/settings_instant_theme_cdp.test.ts",
+            "packages/workbench/ui/tests/settings_lazy_cdp.test.ts",
+            "packages/workbench/ui/tests/workbench_attachments_cdp.test.ts",
+        }),
     )
 
   def test_preflight_missing_chrome_and_missing_imp_bin_write_report(

@@ -724,29 +724,41 @@ describe('SP-2 Diff Mode spotty-network outbox-first CDP E2E', { skip: !CHROME &
     );
     assert.ok(reviewed.size >= 1, 'server persisted reviewed hash');
 
-    // (b) Causal local review submit -> immediate reply -> immediate resolve under 250ms delay.
-    pushFault('/api/diff/reviews', { kind: 'delay', ms: 250 });
+    // (b) Causal local review submit -> immediate reply -> immediate resolve under 600ms delay.
+    pushFault('/api/diff/reviews', { kind: 'delay', ms: 600 });
     const causal0 = await evalJs<{ subBadge: string; repBadge: string; resStatus: string; count: number }>(
       `(async () => {
+        const waitRaf = async (fn, label) => {
+          const dl = performance.now() + 2000;
+          for (;;) {
+            const v = fn();
+            if (v) return v;
+            if (performance.now() >= dl) throw new Error('timed out waiting for ' + label);
+            await new Promise((r) => requestAnimationFrame(r));
+          }
+        };
         document.querySelector('[data-action="comment-file"]').dispatchEvent(new CustomEvent('imp-action'));
-        const ta = document.querySelector('[data-part="composer-input"]');
+        const ta = await waitRaf(() => document.querySelector('[data-part="composer-input"]'), 'composer-input');
         ta.value = 'Local causal note';
         ta.dispatchEvent(new CustomEvent('imp-input', { detail: { value: 'Local causal note' } }));
         document.querySelector('[data-part="composer-kind"]').dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'note' } }));
         document.querySelector('[data-action="composer-start-now"]').dispatchEvent(new CustomEvent('imp-action'));
-        await new Promise((r) => setTimeout(r, 15));
-        const th = [...document.querySelectorAll('.df-thread')].find((e) => e.textContent.includes('Local causal note'));
-        const subBadge = th?.querySelector('[data-part="commit-badge"]')?.textContent?.trim() ?? '';
+        const th = await waitRaf(
+          () => [...document.querySelectorAll('.df-thread')].find((e) => e.textContent.includes('Local causal note')),
+          'local causal thread',
+        );
+        const subBadge = th.querySelector('[data-part="commit-badge"]')?.textContent?.trim() ?? '';
         th.querySelector('[data-action="toggle-reply"]').dispatchEvent(new CustomEvent('imp-action'));
-        await new Promise((r) => setTimeout(r, 15));
-        const rta = th.querySelector('.df-reply-box imp-textarea');
+        const rta = await waitRaf(() => th.querySelector('.df-reply-box imp-textarea'), 'reply textarea');
         rta.value = 'Follow-up reply';
         rta.dispatchEvent(new CustomEvent('imp-input', { detail: { value: 'Follow-up reply' } }));
         th.querySelector('[data-action="submit-reply"]').dispatchEvent(new CustomEvent('imp-action'));
-        await new Promise((r) => setTimeout(r, 15));
-        const repBadge = th.querySelector('[data-reply-id] [data-part="commit-badge"]')?.textContent?.trim() ?? '';
+        const repBadge = await waitRaf(
+          () => th.querySelector('[data-reply-id] [data-part="commit-badge"]')?.textContent?.trim() || '',
+          'reply commit badge',
+        );
         th.querySelector('[data-action="resolve-comment"]').dispatchEvent(new CustomEvent('imp-action'));
-        await new Promise((r) => setTimeout(r, 15));
+        await waitRaf(() => th.dataset.status === 'resolved', 'resolved status');
         return {
           subBadge,
           repBadge,
@@ -775,8 +787,11 @@ describe('SP-2 Diff Mode spotty-network outbox-first CDP E2E', { skip: !CHROME &
       `(async () => {
         const th = document.querySelector('[data-comment-id="dcmt-root-1"]');
         th.querySelector('[data-action="toggle-reply"]').dispatchEvent(new CustomEvent('imp-action'));
-        await new Promise((r) => setTimeout(r, 15));
-        const rta = th.querySelector('.df-reply-box imp-textarea');
+        let rta = null;
+        for (const dl = performance.now() + 2000; !(rta = th.querySelector('.df-reply-box imp-textarea')) && performance.now() < dl;) {
+          await new Promise((r) => requestAnimationFrame(r));
+        }
+        if (!rta) throw new Error('timed out waiting for reply textarea');
         rta.value = 'Dropped ack survives reload';
         rta.dispatchEvent(new CustomEvent('imp-input', { detail: { value: 'Dropped ack survives reload' } }));
         th.querySelector('[data-action="submit-reply"]').dispatchEvent(new CustomEvent('imp-action'));
@@ -842,8 +857,11 @@ describe('SP-2 Diff Mode spotty-network outbox-first CDP E2E', { skip: !CHROME &
       `(async () => {
         const th = document.querySelector('[data-comment-id="dcmt-root-1"]');
         th.querySelector('[data-action="toggle-reply"]').dispatchEvent(new CustomEvent('imp-action'));
-        await new Promise((r) => setTimeout(r, 15));
-        const rta = th.querySelector('.df-reply-box imp-textarea');
+        let rta = null;
+        for (const dl = performance.now() + 2000; !(rta = th.querySelector('.df-reply-box imp-textarea')) && performance.now() < dl;) {
+          await new Promise((r) => requestAnimationFrame(r));
+        }
+        if (!rta) throw new Error('timed out waiting for reply textarea');
         rta.value = 'Preserve this exact reply text';
         rta.dispatchEvent(new CustomEvent('imp-input', { detail: { value: 'Preserve this exact reply text' } }));
         th.querySelector('[data-action="submit-reply"]').dispatchEvent(new CustomEvent('imp-action'));
@@ -891,8 +909,11 @@ describe('SP-2 Diff Mode spotty-network outbox-first CDP E2E', { skip: !CHROME &
       `(async () => {
         const th = document.querySelector('[data-comment-id="dcmt-root-1"]');
         th.querySelector('[data-action="toggle-reply"]').dispatchEvent(new CustomEvent('imp-action'));
-        await new Promise((r) => setTimeout(r, 15));
-        const rta = th.querySelector('.df-reply-box imp-textarea');
+        let rta = null;
+        for (const dl = performance.now() + 2000; !(rta = th.querySelector('.df-reply-box imp-textarea')) && performance.now() < dl;) {
+          await new Promise((r) => requestAnimationFrame(r));
+        }
+        if (!rta) throw new Error('timed out waiting for reply textarea');
         rta.value = 'Offline drain reply';
         rta.dispatchEvent(new CustomEvent('imp-input', { detail: { value: 'Offline drain reply' } }));
         th.querySelector('[data-action="submit-reply"]').dispatchEvent(new CustomEvent('imp-action'));

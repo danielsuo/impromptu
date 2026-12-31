@@ -97,9 +97,15 @@ PRIORITY_ORDER = (
 # after the parallel pool so sibling headless Chrome instances do not contend
 # for CPU or IndexedDB I/O (keeping every assertion threshold intact).
 SERIAL_SUITES = frozenset({
+    "clients/web/tests/m3c_tabs_table_cdp.test.ts",
     "clients/web/tests/m3d_plot_cdp.test.ts",
+    "clients/web/tests/pillar3_fsl_cdp.test.ts",
+    "packages/swarm/ui/tests/swarm_ui_cdp.test.ts",
+    "packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts",
     "packages/workbench/ui/tests/settings_instant_load_cdp.test.ts",
+    "packages/workbench/ui/tests/settings_instant_theme_cdp.test.ts",
     "packages/workbench/ui/tests/settings_lazy_cdp.test.ts",
+    "packages/workbench/ui/tests/workbench_attachments_cdp.test.ts",
 })
 
 # Audited directory-valued screenshot environment variables in existing suites.

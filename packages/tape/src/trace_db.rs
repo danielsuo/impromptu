@@ -138,8 +138,8 @@ const EVENTS: &str = "turn.start,step.start,model.thought,model.chunk,step.done,
 const SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS agent_traces (seq INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL, turn INTEGER NOT NULL, step INTEGER NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_agent_traces_agent_seq ON agent_traces(agent_id, seq); CREATE TABLE IF NOT EXISTS skill_usage (seq INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL, turn INTEGER NOT NULL, skill_name TEXT NOT NULL, origin TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '', path TEXT, via TEXT, mode TEXT NOT NULL DEFAULT 'injected', trigger TEXT NOT NULL DEFAULT '', matched TEXT, created_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_skill_usage_agent_turn ON skill_usage(agent_id, turn, seq); CREATE INDEX IF NOT EXISTS idx_skill_usage_skill_agent ON skill_usage(skill_name, agent_id, seq);";
 const SCHEMA_OBJECT_COUNT: i64 = 5;
 const SCHEMA_OBJECT_COUNT_SQL: &str = "SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('agent_traces', 'skill_usage')) OR (type = 'index' AND name IN ('idx_agent_traces_agent_seq', 'idx_skill_usage_agent_turn', 'idx_skill_usage_skill_agent'))";
-const SCHEMA_TABLE_COUNT: i64 = 2;
 const SCHEMA_TABLE_COUNTS_SQL: &str = "SELECT COALESCE(SUM(CASE WHEN name IN ('agent_traces', 'skill_usage') THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN name NOT IN ('agent_traces', 'skill_usage') AND name NOT GLOB 'sqlite_*' THEN 1 ELSE 0 END), 0) FROM sqlite_master WHERE type = 'table'";
+const LEGACY_WITHOUT_SKILL_USAGE_SQL: &str = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_traces') AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_usage')";
 
 type Res<T> = Result<T, String>;
 type Entry = (u64, u32, String, Value);
@@ -148,6 +148,10 @@ type Coord = (TraceDb, AsyncMutex<(Option<Buf>, u64, bool, u32)>, CancellationTo
 
 fn req_field<'a>(field: &str, raw: &'a str) -> Res<&'a str> {
     non_empty(raw).ok_or_else(|| format!("{field} must not be empty"))
+}
+
+fn is_legacy_without_skill_usage(conn: &Connection, op: &'static str) -> Res<bool> {
+    conn.query_row(LEGACY_WITHOUT_SKILL_USAGE_SQL, [], |r| r.get(0)).map_err(sq(op))
 }
 
 #[derive(Clone)]
@@ -184,9 +188,10 @@ impl TraceDb {
         Self::init(Some(p.as_ref()))
     }
     /// Opens an existing `traces.db` strictly read-only (`SQLITE_OPEN_READ_ONLY`), returning
-    /// `Ok(None)` if the file does not exist or has not yet committed its trace schema (with no
-    /// unrelated tables) so callers never create/mutate `traces.db` or race a concurrent
-    /// [`TraceDb::open`] between `Connection::open` and schema commit.
+    /// `Ok(None)` if the file does not exist or contains no user tables yet so callers never
+    /// create/mutate `traces.db` or race a concurrent [`TraceDb::open`] between
+    /// `Connection::open` and its atomic schema commit, while keeping legacy `agent_traces`-only
+    /// databases readable.
     pub fn open_readonly(p: impl AsRef<Path>) -> Res<Option<Self>> {
         let path = p.as_ref();
         if is_remote_store_target(&path.to_string_lossy()) || !path.is_file() {
@@ -200,7 +205,7 @@ impl TraceDb {
             conn.query_row(SCHEMA_TABLE_COUNTS_SQL, [], |r| Ok((r.get(0)?, r.get(1)?)))
                 .map_err(sq("open_readonly schema"))
         })?;
-        if trace_tables < SCHEMA_TABLE_COUNT && other_tables == 0 {
+        if trace_tables == 0 && other_tables == 0 {
             return Ok(None);
         }
         Ok(Some(Self { conn: Arc::new(Mutex::new(conn)) }))
@@ -434,7 +439,13 @@ impl TraceDb {
             args.len()
         );
         self.with_conn(|conn| {
-            let mut st = conn.prepare_cached(&sql).map_err(sq("skill_usage query"))?;
+            let mut st = match conn.prepare_cached(&sql) {
+                Ok(st) => st,
+                Err(_) if is_legacy_without_skill_usage(conn, "skill_usage query")? => {
+                    return Ok(vec![]);
+                }
+                Err(_) => conn.prepare_cached(&sql).map_err(sq("skill_usage query"))?,
+            };
             let rows = st
                 .query_map(rusqlite::params_from_iter(args.iter()), |r| {
                     Ok(SkillUsageRecord {
@@ -491,7 +502,13 @@ impl TraceDb {
         }
         let mut by: BTreeMap<String, Acc> = BTreeMap::new();
         self.with_conn(|conn| {
-            let mut st = conn.prepare_cached(&sql).map_err(sq("skill_usage summary"))?;
+            let mut st = match conn.prepare_cached(&sql) {
+                Ok(st) => st,
+                Err(_) if is_legacy_without_skill_usage(conn, "skill_usage summary")? => {
+                    return Ok(());
+                }
+                Err(_) => conn.prepare_cached(&sql).map_err(sq("skill_usage summary"))?,
+            };
             let rows = st
                 .query_map(rusqlite::params_from_iter(args.iter()), |r| {
                     Ok((
