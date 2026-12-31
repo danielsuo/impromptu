@@ -294,7 +294,7 @@ fn t_cloud_16_manifest_metadata_lock_parity_and_freshness() {
     let now_ms = epoch_now_ms();
 
     let mut specs = BTreeMap::new();
-    for plugin in ["claude", "codex", "gemini", "acp"] {
+    for plugin in ["claude", "codex", "gemini", "grok", "acp"] {
         let spec = load_real_spec(&root, plugin);
         let setup = spec.setup.as_ref().expect("setup");
         validate_manifest_setup(&spec.name, setup, &spec.cmd, &spec.env)
@@ -320,6 +320,12 @@ fn t_cloud_16_manifest_metadata_lock_parity_and_freshness() {
     let gem_setup = specs["gemini"].setup.as_ref().unwrap();
     assert!(gem_setup.auth.is_none());
     assert!(gem_setup.secrets.iter().any(|s| s.key == "GEMINI_API_KEY"));
+
+    // `grok` standalone plugin is API-key-only (no CLI binary or CLI auth track).
+    let grok_setup = specs["grok"].setup.as_ref().unwrap();
+    assert!(grok_setup.auth.is_none());
+    assert!(grok_setup.requires_binaries.is_empty());
+    assert!(grok_setup.secrets.iter().any(|s| s.key == "XAI_API_KEY"));
 
     // Verify Path C / OOB / provider_home metadata on claude, codex, and acp presets.
     let claude_auth = specs["claude"].setup.as_ref().unwrap().auth.as_ref().unwrap();
@@ -383,7 +389,7 @@ fn t_cloud_16_manifest_metadata_lock_parity_and_freshness() {
     );
 
     // T-CLOUD-16(b) mutation 3: stale / future / missing last_verified.
-    for plugin in ["claude", "codex", "gemini", "acp"] {
+    for plugin in ["claude", "codex", "gemini", "grok", "acp"] {
         let raw = fs::read_to_string(root.join(format!("packages/{plugin}/plugin.toml"))).unwrap();
         let cur_lv = specs[plugin].setup.as_ref().unwrap().last_verified.as_deref().unwrap();
         let stale_toml = raw.replace(
@@ -950,7 +956,7 @@ impl SetupProbe for StubReadyUnauthedProbe {
 }
 
 fn load_all_seven_provider_entries(root: &Path) -> Vec<(PluginSpec, bool)> {
-    let mut entries: Vec<(PluginSpec, bool)> = ["claude", "codex", "gemini", "acp"]
+    let mut entries: Vec<(PluginSpec, bool)> = ["claude", "codex", "gemini", "grok", "acp"]
         .into_iter()
         .map(|name| (load_real_spec(root, name), true))
         .collect();
@@ -984,10 +990,11 @@ fn all_seven_providers_setup_list_json_is_two_way_with_exact_auth_commands() {
         .collect();
 
     type ExpectedAuth = (&'static [&'static str], &'static [&'static str], &'static [&'static str], bool);
-    let expected: [(&str, Option<ExpectedAuth>); 7] = [
+    let expected: [(&str, Option<ExpectedAuth>); 8] = [
         ("claude", Some((&["claude", "auth", "login"], &[], &["claude", "auth", "logout"], false))),
         ("codex", Some((&["codex", "login"], &["codex", "login", "--device-auth"], &["codex", "logout"], false))),
         ("gemini", None),
+        ("grok", None),
         ("agy", Some((&["agy", "login"], &["agy", "login", "--no-browser"], &["agy", "logout"], false))),
         ("opencode", Some((&["opencode", "auth", "login"], &[], &[], true))),
         ("muse", Some((&["muse", "login"], &[], &["muse", "logout"], false))),
@@ -1340,8 +1347,8 @@ exit 1
         "{oc_failed:?}"
     );
 
-    // 4. `gemini` (API-only) and generic `acp` (no preset) return Unsupported with clear guidance.
-    for (id, want) in [("gemini", "GEMINI_API_KEY"), ("acp", "custom ACP CLI")] {
+    // 4. `gemini` / `grok` (API-only) and generic `acp` (no preset) return Unsupported with clear guidance.
+    for (id, want) in [("gemini", "GEMINI_API_KEY"), ("grok", "XAI_API_KEY"), ("acp", "custom ACP CLI")] {
         let err = api_setup_auth_action(
             &env,
             Arc::clone(&probe),
@@ -1362,4 +1369,257 @@ exit 1
         let g = err.guidance().unwrap_or_default();
         assert!(g.contains(want) && !g.contains("acp --login"), "{id}: {g}");
     }
+}
+
+#[tokio::test]
+async fn grok_verify_probe_and_model_catalog_crud_and_offline_fallback() {
+    use impromptu_core::BoxFut;
+    use impromptu_services::plugin_setup::{
+        api_update_provider_models, canonicalize_provider_model_id, execute_setup_verify,
+        parse_discovered_models_json, HttpSetupModelsBody, SetupModelsAction, SetupVerifyOptions,
+        SetupVerifyRequest, SetupVerifyStatus, VerifyDnsResolver, VerifyHttpError,
+        VerifyHttpRequest, VerifyHttpTransport,
+    };
+    use impromptu_services::secrets::SetSecretOptions;
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+
+    struct StaticDns(Result<Vec<SocketAddr>, String>);
+    impl VerifyDnsResolver for StaticDns {
+        fn resolve(&self, _host: &str, _port: u16) -> BoxFut<Result<Vec<SocketAddr>, String>> {
+            let res = self.0.clone();
+            Box::pin(async move { res })
+        }
+    }
+
+    type SeenReq = (String, Option<String>, Option<String>);
+    struct StubHttp {
+        next: Mutex<Result<u16, VerifyHttpError>>,
+        seen: Mutex<Vec<SeenReq>>,
+    }
+    impl VerifyHttpTransport for StubHttp {
+        fn get_status(&self, req: VerifyHttpRequest) -> BoxFut<Result<u16, VerifyHttpError>> {
+            let auth = req
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let accept = req
+                .headers
+                .get("accept")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            self.seen.lock().unwrap().push((req.url.to_string(), auth, accept));
+            let out = self.next.lock().unwrap().clone();
+            Box::pin(async move { out })
+        }
+    }
+
+    let root = repo_root();
+    let tmp = make_tempdir("imp-7701-grok-");
+    let spec = load_real_spec(&root, "grok");
+    let secrets = SecretStore::vault_only(tmp.path().join("secrets")).with_env_fallback(false);
+    let probe: Arc<dyn SetupProbe> = Arc::new(StubReadyUnauthedProbe);
+    let key = format!("{}{}", "xai-", "verify-secret-7701-abcdef");
+    secrets
+        .set_secret("XAI_API_KEY", key.as_str(), SetSecretOptions::for_plugin("grok"))
+        .unwrap();
+
+    let http = Arc::new(StubHttp {
+        next: Mutex::new(Ok(200)),
+        seen: Mutex::new(Vec::new()),
+    });
+    let mut opts = SetupVerifyOptions::default();
+    opts.dns = Arc::new(StaticDns(Ok(vec!["93.184.216.34:443".parse().unwrap()])));
+    opts.http = Arc::clone(&http) as Arc<dyn VerifyHttpTransport>;
+
+    for (resp, want) in [
+        (Ok(200), SetupVerifyStatus::Verified),
+        (Ok(401), SetupVerifyStatus::KeyRejected),
+        (Ok(403), SetupVerifyStatus::KeyRejected),
+        (Ok(429), SetupVerifyStatus::RateLimited),
+        (Ok(302), SetupVerifyStatus::RedirectBlocked),
+        (Err(VerifyHttpError::Timeout), SetupVerifyStatus::Timeout),
+    ] {
+        *http.next.lock().unwrap() = resp;
+        let out = execute_setup_verify(
+            SetupVerifyRequest {
+                spec: &spec,
+                enabled: true,
+                secret_key: Some("XAI_API_KEY"),
+                secret_store: &secrets,
+                probe: Arc::clone(&probe),
+            },
+            &opts,
+        )
+        .await
+        .expect("verify");
+        assert_eq!(out.status, want, "{out:?}");
+        assert!(!serde_json::to_string(&out).unwrap().contains(&key));
+    }
+    let (url, auth, accept) = http.seen.lock().unwrap()[0].clone();
+    assert_eq!(url, "https://api.x.ai/v1/models");
+    assert_eq!(auth.as_deref(), Some(format!("Bearer {key}").as_str()));
+    assert_eq!(accept.as_deref(), Some("application/json"));
+
+    // OpenAI-compatible `/v1/models` parsing + canonicalization edge cases.
+    let parsed = parse_discovered_models_json(
+        "grok",
+        &json!({
+            "object": "list",
+            "data": [
+                { "id": "grok-4.7" },
+                { "id": "grok-4.7" },
+                { "id": "grok-4.20-multi-agent", "display_name": "Grok 4.20 Multi-Agent" },
+                { "id": "-flag" },
+                { "id": ".." }
+            ]
+        }),
+    );
+    let parsed_ids: Vec<&str> = parsed.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(parsed_ids, vec!["grok/grok-4.7", "grok/grok-4.20-multi-agent"]);
+    for bad in ["-flag", "grok/-flag", ".", "..", "grok/..", "grok/a/../b", "grok/a/./b"] {
+        assert!(canonicalize_provider_model_id("grok", bad).is_err(), "{bad}");
+    }
+    assert_eq!(canonicalize_provider_model_id("grok", "grok:grok-4.7").unwrap(), "grok/grok-4.7");
+
+    // Catalog CRUD: add, reject bad ID, set_default, toggle, offline refresh fallback, remove.
+    let entries = vec![(spec, true)];
+    let exec = HostRecipeExecutor;
+    let env = SetupApiEnv {
+        is_untrusted: false,
+        plugins: &entries,
+        secret_store: &secrets,
+        probe: probe.as_ref(),
+        executor: &exec,
+        store: None,
+    };
+    let mut offline_opts = SetupVerifyOptions::default();
+    offline_opts.dns = Arc::new(StaticDns(Err("offline".into())));
+
+    let added = api_update_provider_models(
+        &env,
+        Arc::clone(&probe),
+        "grok",
+        HttpSetupModelsBody {
+            action: SetupModelsAction::Add,
+            model: Some("grok-4.7-latest".into()),
+            label: Some("Grok 4.7 Latest".into()),
+            enabled: None,
+        },
+        &offline_opts,
+    )
+    .await
+    .expect("add custom");
+    assert_eq!(added.model.as_deref(), Some("grok/grok-4.7-latest"));
+
+    for bad in ["-bad", ".", "..", "grok/../x"] {
+        let err = api_update_provider_models(
+            &env,
+            Arc::clone(&probe),
+            "grok",
+            HttpSetupModelsBody {
+                action: SetupModelsAction::Add,
+                model: Some(bad.into()),
+                label: None,
+                enabled: None,
+            },
+            &offline_opts,
+        )
+        .await
+        .expect_err(bad);
+        assert!(matches!(err, SetupApiError::BadRequest(_)), "{bad}: {err:?}");
+    }
+
+    let mut def = api_update_provider_models(
+        &env,
+        Arc::clone(&probe),
+        "grok",
+        HttpSetupModelsBody {
+            action: SetupModelsAction::SetDefault,
+            model: Some("grok/grok-4.7-latest".into()),
+            label: None,
+            enabled: None,
+        },
+        &offline_opts,
+    )
+    .await
+    .expect("set_default");
+    assert_eq!(def.model.as_deref(), Some("grok/grok-4.7-latest"));
+    assert!(
+        def.setup
+            .models
+            .iter()
+            .any(|m| m.id == "grok/grok-4.7-latest" && m.is_default && m.enabled),
+        "{:?}",
+        def.setup.models
+    );
+    assert!(impromptu_services::plugin_setup::apply_active_default_model(
+        &mut def.setup,
+        Some("grok:grok-4.7-latest"),
+    ));
+    assert!(def.setup.models.iter().any(|m| m.id == "grok/grok-4.7-latest" && m.is_active_default));
+
+    let tog = api_update_provider_models(
+        &env,
+        Arc::clone(&probe),
+        "grok",
+        HttpSetupModelsBody {
+            action: SetupModelsAction::Toggle,
+            model: Some("grok/grok-4.7-latest".into()),
+            label: None,
+            enabled: Some(false),
+        },
+        &offline_opts,
+    )
+    .await
+    .expect("toggle off");
+    assert!(
+        tog.setup.models.iter().any(|m| m.id == "grok/grok-4.7-latest" && !m.enabled),
+        "{:?}",
+        tog.setup.models
+    );
+    assert_eq!(
+        impromptu_services::plugin_setup::pick_report_default_model(&tog.setup).as_deref(),
+        Some("grok/grok-4.7")
+    );
+
+    let ref_res = api_update_provider_models(
+        &env,
+        Arc::clone(&probe),
+        "grok",
+        HttpSetupModelsBody {
+            action: SetupModelsAction::Refresh,
+            model: None,
+            label: None,
+            enabled: None,
+        },
+        &offline_opts,
+    )
+    .await
+    .expect("offline refresh");
+    assert!(
+        ref_res.note.as_deref().is_some_and(|n| n.contains("Keeping cached, built-in, and custom models")),
+        "{:?}",
+        ref_res.note
+    );
+    let ref_json = serde_json::to_string(&ref_res).unwrap();
+    assert!(!ref_json.contains(&key));
+    assert!(ref_json.contains("grok/grok-4.7") && ref_json.contains("grok/grok-4.7-latest"));
+
+    let rm = api_update_provider_models(
+        &env,
+        Arc::clone(&probe),
+        "grok",
+        HttpSetupModelsBody {
+            action: SetupModelsAction::Remove,
+            model: Some("grok/grok-4.7-latest".into()),
+            label: None,
+            enabled: None,
+        },
+        &offline_opts,
+    )
+    .await
+    .expect("remove");
+    assert!(!serde_json::to_string(&rm.setup).unwrap().contains("grok/grok-4.7-latest"));
 }

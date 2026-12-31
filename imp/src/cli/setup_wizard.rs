@@ -212,6 +212,14 @@ const FIRST_RUN_PROVIDERS: &[ProviderCatalogItem] = &[
         is_generic_acp: false,
     },
     ProviderCatalogItem {
+        id: "grok",
+        label: "Grok (xAI)",
+        fallback_plugin: "grok",
+        cli_bin: None,
+        secret_keys: &["XAI_API_KEY"],
+        is_generic_acp: false,
+    },
+    ProviderCatalogItem {
         id: "agy",
         label: "agy",
         fallback_plugin: "acp",
@@ -1993,25 +2001,38 @@ mod tests {
                     .unwrap();
             assert_eq!(picked, None);
             let text = String::from_utf8(out).unwrap();
-            for label in ["Claude", "Codex", "Gemini", "agy", "OpenCode", "Muse", "Generic ACP"] {
+            for label in [
+                "Claude",
+                "Codex",
+                "Gemini",
+                "Grok (xAI)",
+                "agy",
+                "OpenCode",
+                "Muse",
+                "Generic ACP",
+            ] {
                 assert!(text.contains(label), "missing {label} in:\n{text}");
             }
+            let grok_line = text.lines().find(|l| l.contains("Grok (xAI)")).expect("grok line");
+            assert!(!grok_line.contains("CLI"), "grok is API-key-only: {grok_line}");
+            assert!(grok_line.contains("no credentials"), "{grok_line}");
             assert!(text.contains("CLI installed, signed in"), "{text}");
             assert!(text.contains("GEMINI_API_KEY detected"), "{text}");
             assert!(text.contains("[s] Skip for now"), "{text}");
         }
 
-        // Invalid input re-prompts, then selects agy [4].
+        // Invalid input re-prompts, then selects agy [5] (grok is [4]).
+        assert_eq!(entries[3].id, "grok");
         let mut out = Vec::new();
         let picked =
-            prompt_provider_selection(&entries, false, &mut Cursor::new(b"99\n4\n"), &mut out)
+            prompt_provider_selection(&entries, false, &mut Cursor::new(b"99\n5\n"), &mut out)
                 .unwrap();
-        assert_eq!(picked, Some(3));
-        assert_eq!(entries[3].id, "agy");
+        assert_eq!(picked, Some(4));
+        assert_eq!(entries[4].id, "agy");
 
         // Action menu: Enable [1], Skip on 's' and EOF.
         assert_eq!(
-            prompt_provider_action(&entries[3], &mut Cursor::new(b"1\n"), &mut out).unwrap(),
+            prompt_provider_action(&entries[4], &mut Cursor::new(b"1\n"), &mut out).unwrap(),
             ProviderMenuAction::Enable
         );
         assert_eq!(

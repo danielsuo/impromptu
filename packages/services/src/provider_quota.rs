@@ -1,5 +1,5 @@
 //! Live, TTL-cached, provider-native quota collectors for available OSS providers
-//! (`claude`, `codex`, `gemini`, `agy`, `opencode`, `muse`, and custom `acp`).
+//! (`claude`, `codex`, `gemini`, `grok`, `agy`, `opencode`, `muse`, and custom `acp`).
 //!
 //! Each collector emits a canonical [`CatalogDelta`] containing a [`QuotaProfile`] with:
 //! - standard compositional [`QuotaConstraint`]s (for routing, cooldowns, and snapshots), and
@@ -90,9 +90,10 @@ const CODEX_WHAM_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const OPENAI_MODELS_PROBE_URL: &str = "https://api.openai.com/v1/models";
 const GEMINI_MODELS_PROBE_URL: &str =
     "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1";
+const GROK_MODELS_PROBE_URL: &str = "https://api.x.ai/v1/models";
 
 const OSS_PROVIDER_IDS: &[&str] = &[
-    "claude", "codex", "gemini", "agy", "opencode", "muse", "acp",
+    "claude", "codex", "gemini", "grok", "agy", "opencode", "muse", "acp",
 ];
 
 const FORBIDDEN_CHILD_ENV_KEYS: &[&str] = &[
@@ -3717,6 +3718,60 @@ async fn probe_gemini(
     None
 }
 
+async fn probe_grok(io: &dyn QuotaProbeIo, now_ms: i64) -> Option<ProviderProbeResult> {
+    let meta = ProviderMeta {
+        id: "grok",
+        display_name: "Grok (xAI)",
+        sort_order: 35,
+    };
+    let api_key = io.resolve_api_key("grok", "XAI_API_KEY")?;
+    let key = api_key.as_str();
+    let req = QuotaHttpRequest {
+        method: QuotaHttpMethod::Get,
+        url: GROK_MODELS_PROBE_URL.into(),
+        headers: vec![
+            ("authorization".into(), Zeroizing::new(format!("Bearer {key}"))),
+            ("accept".into(), Zeroizing::new("application/json".into())),
+        ],
+        body: None,
+        timeout: HTTP_PROBE_TIMEOUT,
+    };
+    Some(match io.http(req).await {
+        Ok(resp) if (200..300).contains(&resp.status) => {
+            if let Some(parsed) = parse_standard_ratelimit_headers(&resp.headers, now_ms) {
+                build_report(
+                    meta,
+                    Some("API key"),
+                    Some("xAI response headers"),
+                    parsed,
+                    now_ms,
+                )
+            } else {
+                status_only(
+                    meta,
+                    Some("API key"),
+                    Some("xAI API"),
+                    QuotaReportStatus::Unsupported,
+                    "xAI API does not expose a standalone remaining-quota endpoint; rate limits appear when returned in response headers or HTTP 429 responses.",
+                    now_ms,
+                )
+            }
+        }
+        Ok(resp) => {
+            let (st, msg) = classify_http_error("Grok (xAI)", resp.status, &resp.body, &[key]);
+            status_only(meta, Some("API key"), Some("xAI API"), st, msg, now_ms)
+        }
+        Err(err) => status_only(
+            meta,
+            Some("API key"),
+            Some("xAI API"),
+            QuotaReportStatus::Unavailable,
+            format!("xAI API unavailable: {}", scrub_with(&err, &[key])),
+            now_ms,
+        ),
+    })
+}
+
 async fn probe_agy(
     io: &dyn QuotaProbeIo,
     hint: Option<&ProviderSetupHint>,
@@ -4083,6 +4138,7 @@ async fn probe_one_provider(
         "claude" => probe_claude(io, hint, now_ms).await,
         "codex" => probe_codex(io, hint, now_ms).await,
         "gemini" => probe_gemini(io, hint, gemini_quota_endpoint, now_ms).await,
+        "grok" => probe_grok(io, now_ms).await,
         "agy" => probe_agy(io, hint, now_ms).await,
         "opencode" => probe_opencode(io, hint, now_ms).await,
         "muse" => probe_muse(io, hint, now_ms).await,

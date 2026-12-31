@@ -266,6 +266,11 @@ fn is_gemini_model_selector(m: &str) -> bool {
     low == "gemini" || low.starts_with("gemini/") || low.starts_with("gemini:")
 }
 
+fn is_grok_model_selector(m: &str) -> bool {
+    let low = m.trim().to_ascii_lowercase();
+    low == "grok" || low.starts_with("grok/") || low.starts_with("grok:")
+}
+
 /// Resolves the final active OOP [`PluginSpec`] list for a runtime turn, honoring operator
 /// plugin/group enable rules across `active_specs`, the `models` fallback, and `extra_plugins`.
 pub fn resolve_effective_oop_specs(
@@ -310,19 +315,45 @@ pub fn resolve_effective_oop_specs(
             .pointer("/models/gemini")
             .and_then(Value::as_object)
             .is_some_and(|t| !t.is_empty());
-    let cfg_model_is_gemini = services
+    let cfg_model = services
         .config
         .root
         .get("model")
         .or_else(|| services.config.root.pointer("/agent/model"))
-        .and_then(Value::as_str)
-        .is_some_and(is_gemini_model_selector);
+        .and_then(Value::as_str);
+    let cfg_model_is_gemini = cfg_model.is_some_and(is_gemini_model_selector);
     if !has_custom_model_wiring
         && !specs.iter().any(|s| s.name == "gemini")
         && !extra_plugins.iter().any(|s| s.name == "gemini")
         && (has_gemini_cfg || cfg_model_is_gemini)
     {
         if let Some(gspec) = resolve_gemini_plugin_spec() {
+            if !is_effective_spec_disabled(&gspec, services, &disabled_names)
+                && !disabled_names.contains(&gspec.name)
+            {
+                specs.push(gspec);
+            }
+        }
+    }
+    let has_grok_cfg = services
+        .config
+        .root
+        .get("grok")
+        .and_then(Value::as_object)
+        .is_some_and(|t| !t.is_empty())
+        || services
+            .config
+            .root
+            .pointer("/plugins/grok")
+            .and_then(Value::as_object)
+            .is_some_and(|t| !t.is_empty());
+    let cfg_model_is_grok = cfg_model.is_some_and(is_grok_model_selector);
+    if !has_custom_model_wiring
+        && !specs.iter().any(|s| s.name == "grok")
+        && !extra_plugins.iter().any(|s| s.name == "grok")
+        && (has_grok_cfg || cfg_model_is_grok)
+    {
+        if let Some(gspec) = resolve_grok_plugin_spec() {
             if !is_effective_spec_disabled(&gspec, services, &disabled_names)
                 && !disabled_names.contains(&gspec.name)
             {
@@ -382,10 +413,14 @@ pub(crate) async fn prepare_oop_plugins(
     opts: OopPluginWireOpts<'_>,
 ) -> Result<OopWireState, String> {
     let OopPluginWireOpts { bin, plugin_env, extra_plugins, has_custom_model_wiring } = opts;
-    let (has_resolved_model, resolved_is_gemini) = {
+    let (has_resolved_model, resolved_is_gemini, resolved_is_grok) = {
         let trusted = ctx.trusted();
         let m = trusted.get("model").and_then(Value::as_str);
-        (m.is_some_and(|s| !s.trim().is_empty()), m.is_some_and(is_gemini_model_selector))
+        (
+            m.is_some_and(|s| !s.trim().is_empty()),
+            m.is_some_and(is_gemini_model_selector),
+            m.is_some_and(is_grok_model_selector),
+        )
     };
     let mut specs = resolve_effective_oop_specs(
         services,
@@ -400,6 +435,20 @@ pub(crate) async fn prepare_oop_plugins(
     {
         let disabled_names = disabled_oop_plugin_names(services);
         if let Some(gspec) = resolve_gemini_plugin_spec() {
+            if !is_effective_spec_disabled(&gspec, services, &disabled_names)
+                && !disabled_names.contains(&gspec.name)
+            {
+                specs.push(gspec);
+            }
+        }
+    }
+    if !has_custom_model_wiring
+        && resolved_is_grok
+        && !specs.iter().any(|s| s.name == "grok")
+        && !extra_plugins.iter().any(|s| s.name == "grok")
+    {
+        let disabled_names = disabled_oop_plugin_names(services);
+        if let Some(gspec) = resolve_grok_plugin_spec() {
             if !is_effective_spec_disabled(&gspec, services, &disabled_names)
                 && !disabled_names.contains(&gspec.name)
             {
@@ -509,6 +558,14 @@ fn resolve_gemini_plugin_spec() -> Option<PluginSpec> {
         "gemini",
         "impromptu-gemini",
         include_str!("../../../packages/gemini/plugin.toml"),
+    )
+}
+
+fn resolve_grok_plugin_spec() -> Option<PluginSpec> {
+    resolve_bundled_plugin_spec(
+        "grok",
+        "impromptu-grok",
+        include_str!("../../../packages/grok/plugin.toml"),
     )
 }
 

@@ -2641,13 +2641,13 @@ async fn fresh_colocated_imp_ui_projects_opt_in_providers_and_persists_toggle() 
             .filter_map(|n| n["body"]["plugin"].as_str().map(str::to_string))
             .collect();
         found_names.sort();
-        if ["acp", "claude", "codex", "gemini"]
+        if ["acp", "claude", "codex", "gemini", "grok"]
             .iter()
             .all(|p| found_names.iter().any(|f| f == p))
         {
             for n in &nodes {
                 let name = n["body"]["plugin"].as_str().unwrap_or("");
-                if matches!(name, "acp" | "claude" | "codex" | "gemini") {
+                if matches!(name, "acp" | "claude" | "codex" | "gemini" | "grok") {
                     assert_eq!(n["body"]["enabled"], false, "{name} must start disabled");
                     assert_eq!(n["body"]["has_setup"], true, "{name} has_setup");
                     assert_eq!(n["body"]["is_harness_provider"], true, "{name} is_harness_provider");

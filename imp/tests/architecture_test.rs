@@ -643,6 +643,7 @@ fn imp_links_builtin_plugins_only_through_builtins_module() {
         "impromptu_flywheel",
         "impromptu_fs",
         "impromptu_github",
+        "impromptu_grok",
         "impromptu_knowledge",
         "impromptu_mcp",
         "impromptu_net",

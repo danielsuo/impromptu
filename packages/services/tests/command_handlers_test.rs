@@ -3068,6 +3068,7 @@ optional = true
         ("claude", "ANTHROPIC_API_KEY"),
         ("codex", "OPENAI_API_KEY"),
         ("gemini", "GEMINI_API_KEY"),
+        ("grok", "XAI_API_KEY"),
     ] {
         write_manifest(
             name,
@@ -3234,7 +3235,7 @@ label = "Helper Token"
             .is_some_and(|s| s["present"] == true && s["backend"] == "vault")
     };
 
-    // 1. setup.list projects all 7 independent providers with distinct sort_order & display_name.
+    // 1. setup.list projects all 8 independent providers with distinct sort_order & display_name.
     queue(&owner, "cmd:list-1", OP_SETUP_LIST, "read", json!({}), None);
     let out = exec.process_command("cmd:list-1", &stop).await.unwrap();
     assert!(matches!(out, CommandProcessOutcome::Executed { .. }), "{out:?}");
@@ -3242,6 +3243,7 @@ label = "Helper Token"
         ("claude", "Claude", 10),
         ("codex", "Codex", 20),
         ("gemini", "Gemini", 30),
+        ("grok", "Grok (xAI)", 35),
         ("agy", "AGY", 40),
         ("opencode", "OpenCode", 50),
         ("muse", "Muse", 60),
@@ -3279,7 +3281,7 @@ label = "Helper Token"
         CommandProcessOutcome::Executed { .. }
     ));
     assert_eq!(proj("agy")["enabled"], true);
-    for sib in ["opencode", "muse", "acp", "gemini"] {
+    for sib in ["opencode", "muse", "acp", "gemini", "grok"] {
         assert_eq!(proj(sib)["enabled"], false, "sibling {sib} must stay disabled");
     }
 

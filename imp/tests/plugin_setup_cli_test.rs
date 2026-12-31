@@ -87,6 +87,7 @@ fn run_imp(
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .env_remove("META_API_KEY")
+        .env_remove("XAI_API_KEY")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if stdin_data.is_some() {
@@ -509,6 +510,7 @@ fn imp_builtin_provider_setup_secret_and_doctor_work_on_fresh_config() {
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("OPENAI_API_KEY")
             .env_remove("META_API_KEY")
+            .env_remove("XAI_API_KEY")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(if stdin_data.is_some() { Stdio::piped() } else { Stdio::null() });
@@ -519,7 +521,7 @@ fn imp_builtin_provider_setup_secret_and_doctor_work_on_fresh_config() {
         child.wait_with_output().expect("wait imp")
     };
 
-    for id in ["gemini", "claude", "codex", "agy", "opencode", "muse", "acp"] {
+    for id in ["gemini", "grok", "claude", "codex", "agy", "opencode", "muse", "acp"] {
         let out = run_hermetic(&["pkg", "setup", id, "--json"], None);
         assert!(
             out.status.success(),
@@ -551,7 +553,7 @@ fn imp_builtin_provider_setup_secret_and_doctor_work_on_fresh_config() {
         .iter()
         .filter_map(|p| p["plugin"].as_str())
         .collect();
-    for id in ["gemini", "claude", "codex", "agy", "opencode", "muse", "acp"] {
+    for id in ["gemini", "grok", "claude", "codex", "agy", "opencode", "muse", "acp"] {
         assert!(names.contains(&id), "doctor missing builtin {id}: {names:?}");
     }
 
@@ -583,6 +585,59 @@ fn imp_builtin_provider_setup_secret_and_doctor_work_on_fresh_config() {
     // With `GEMINI_API_KEY` stored, `imp doctor --strict --json` succeeds again.
     let doc_ready = run_hermetic(&["status", "--check", "--strict", "--json"], None);
     assert!(doc_ready.status.success(), "stderr={}", String::from_utf8_lossy(&doc_ready.stderr));
+
+    // Builtin `grok` is API-key-only, fails strict doctor & `--verify` when missing `XAI_API_KEY`,
+    // emits a zero-echo `xai-` format warning on a mismatched key, and flips ready once stored.
+    let grok_setup = run_hermetic(&["pkg", "setup", "grok", "--json"], None);
+    assert!(grok_setup.status.success(), "stderr={}", String::from_utf8_lossy(&grok_setup.stderr));
+    let grok_v: Value = serde_json::from_slice(&grok_setup.stdout).unwrap();
+    assert_eq!(grok_v["display_name"], "Grok (xAI)");
+    assert_eq!(grok_v["sort_order"], 35);
+    assert_eq!(grok_v["cli_access"]["declared"], false);
+    assert_eq!(grok_v["api_access"]["declared"], true);
+    assert_eq!(grok_v["models"][0]["id"], "grok/grok-4.7");
+
+    let grok_verify_missing = run_hermetic(&["pkg", "setup", "grok", "--verify", "--json"], None);
+    let grok_vm_s = String::from_utf8_lossy(&grok_verify_missing.stdout);
+    let grok_vm: Value = serde_json::from_str(&grok_vm_s)
+        .unwrap_or_else(|e| panic!("verify json ({e}): stdout={grok_vm_s}"));
+    assert_eq!(grok_vm["status"], "missing_secret", "{grok_vm}");
+
+    fs::write(&cfg_path, "[plugins.grok]\nenabled = true\n").unwrap();
+    let doc_grok_missing = run_hermetic(&["status", "--check", "--strict", "--json"], None);
+    assert!(!doc_grok_missing.status.success(), "expected strict doctor failure for unready grok");
+    let doc_grok_missing_v: Value =
+        serde_json::from_slice::<Value>(&doc_grok_missing.stdout).unwrap()["doctor"].clone();
+    assert_eq!(doc_grok_missing_v["unready_enabled"], serde_json::json!(["grok"]));
+
+    let grok_bad = "not-a-grok-key-secret-7701";
+    let grok_set_bad = run_hermetic(
+        &["secret", "set", "XAI_API_KEY", "--pkg", "grok", "--stdin", "--json"],
+        Some(grok_bad.as_bytes()),
+    );
+    assert!(grok_set_bad.status.success(), "stderr={}", String::from_utf8_lossy(&grok_set_bad.stderr));
+    let grok_bad_s = String::from_utf8_lossy(&grok_set_bad.stdout);
+    let grok_bad_err = String::from_utf8_lossy(&grok_set_bad.stderr);
+    assert!(!grok_bad_s.contains(grok_bad) && !grok_bad_err.contains(grok_bad));
+    let grok_bad_v: Value = serde_json::from_str(&grok_bad_s).unwrap();
+    assert!(
+        grok_bad_v["format_warning"].as_str().is_some_and(|w| w.contains("xai-")),
+        "expected xai- format_warning for grok, got: {grok_bad_v}"
+    );
+
+    let grok_good = format!("{}{}", "xai-", "test-only-key-7701-abcdef");
+    let grok_set_good = run_hermetic(
+        &["secret", "set", "XAI_API_KEY", "--pkg", "grok", "--stdin", "--json"],
+        Some(grok_good.as_bytes()),
+    );
+    assert!(grok_set_good.status.success(), "stderr={}", String::from_utf8_lossy(&grok_set_good.stderr));
+    let grok_good_s = String::from_utf8_lossy(&grok_set_good.stdout);
+    assert!(!grok_good_s.contains(&grok_good));
+    let grok_good_v: Value = serde_json::from_str(&grok_good_s).unwrap();
+    assert!(grok_good_v.get("format_warning").is_none_or(Value::is_null), "{grok_good_v}");
+
+    let doc_grok_ready = run_hermetic(&["status", "--check", "--strict", "--json"], None);
+    assert!(doc_grok_ready.status.success(), "stderr={}", String::from_utf8_lossy(&doc_grok_ready.stderr));
 
     // Enabling derived ACP provider `agy` without its CLI fails strict doctor, and `muse`
     // inherits its `LLM_` advisory format hint on `imp secret set --pkg muse`.

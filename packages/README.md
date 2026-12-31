@@ -189,6 +189,11 @@ Runtimes UI, and built-in role profiles live under top-level `agent/`; see
     landing checks, author trust provenance, and fail-closed `public_safe` leak
     guards (`github_{issue_list,issue_get,issue_comment,issue_update,
     commit_lookup}`).
+-   **`grok`** (`packages/grok/`): Opt-in (`default_enabled = false`) peer Grok
+    (xAI) API model provider plugin (`impromptu-grok`, `plugin.toml`,
+    `[contracts] model_provider = 1`) with `GrokModel`, `GrokRuntime`,
+    `grok_discover`, OpenAI-compatible `/v1/chat/completions` streaming/unary
+    wire codecs, and typed `CatalogDelta` emission.
 -   **`tasks`** (`packages/tasks/`): Standalone Store-backed Task hierarchy &
     DAG plugin (`impromptu-tasks`, `inproc` + `oop`) owning `TaskStatus`,
     `tasks:seq` / `tasks:dag_epoch` CAS counters, fail-closed `task_dag`
@@ -284,7 +289,7 @@ Runtimes UI, and built-in role profiles live under top-level `agent/`; see
 
 ## 5. First-Party v2 Packages (`package.toml`)
 
-Alongside the 34 `plugin.toml` crates in Section 4, `packages/` houses four
+Alongside the 35 `plugin.toml` crates in Section 4, `packages/` houses four
 six-slot v2 `package.toml` packages (`specs/packages.md`):
 
 -   **`cos`** (`packages/cos/`, `impromptu_cos`): Opt-in Chief of Staff

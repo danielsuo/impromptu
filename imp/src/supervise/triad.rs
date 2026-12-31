@@ -2081,6 +2081,21 @@ mod tests {
             other => panic!("expected Ready gemini with explicit model, got {other:?}"),
         }
 
+        // Fresh-install Grok (xAI) with zero [models] resolves its canonical default.
+        secrets
+            .set_secret("XAI_API_KEY", "test-grok-key-1", SetSecretOptions::for_plugin("grok"))
+            .unwrap();
+        std::fs::write(&cfg, "[plugins.grok]\nenabled = true\n").unwrap();
+        match evaluate_lead_readiness_with(Some(&cfg), None, &secrets, &probe) {
+            LeadReadiness::Ready(t) => {
+                assert_eq!(t.kind, LeadTargetKind::ModelProvider);
+                assert_eq!(t.provider, "grok");
+                assert_eq!(t.model.as_deref(), Some("grok/grok-4.7"));
+                assert!(t.pass_model_flag);
+            }
+            other => panic!("expected Ready grok with default model, got {other:?}"),
+        }
+
         // Fresh-install Codex and AGY with zero [models] also resolve canonical defaults.
         let codex_stub = write_script(
             tmp.path(),

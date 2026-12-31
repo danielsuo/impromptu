@@ -4599,4 +4599,444 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
     assert.deepEqual(pageErrors, []);
     assert.deepEqual(consoleErrors, []);
   });
+
+  it('task-7701: Grok (xAI) renders API-key-only in Settings, Onboarding, and Add agent model picker with zero CLI copy or secret echo', async () => {
+    pageErrors.length = 0;
+    consoleErrors.length = 0;
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await cdp.send('Page.navigate', { url: origin });
+    await cdp.evalJs(`new Promise((r, j) => {
+      const t = setTimeout(() => j(new Error('boot timeout')), 15000);
+      const tick = () => window.__ready ? (clearTimeout(t), r(true)) : setTimeout(tick, 20);
+      tick();
+    })`);
+
+    const shootMatrix = async (tag: string, scrollSel?: string): Promise<void> => {
+      for (const [w, h, mobile, theme] of [
+        [1440, 900, false, 'dark'],
+        [1440, 900, false, 'light'],
+        [390, 844, true, 'dark'],
+        [390, 844, true, 'light'],
+      ] as const) {
+        await cdp.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile });
+        await cdp.evalJs(`(async () => {
+          document.documentElement.dataset.theme = '${theme === 'dark' ? 'terminal-one-dark' : 'warm-paper'}';
+          document.documentElement.dataset.scheme = '${theme}';
+          for (const b of document.querySelectorAll('imp-toast button, .imp-toast button, [aria-label="Dismiss notification"]')) b.click();
+          ${scrollSel ? `const el = document.querySelector(${JSON.stringify(scrollSel)}); if (el) el.scrollIntoView({ block: 'start', inline: 'nearest' });` : ''}
+          const openSel = document.querySelector('imp-dialog[open] imp-select[data-field="model"]');
+          if (openSel && openSel.open) {
+            openSel.open = false;
+            await new Promise((r) => requestAnimationFrame(r));
+            openSel.open = true;
+          }
+          await new Promise((r) => setTimeout(r, 200));
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        })()`);
+        const ov = await cdp.evalJs<number>('document.documentElement.scrollWidth - document.documentElement.clientWidth');
+        assert.ok(ov <= 0, `${tag} overflow ${ov}px at ${w}x${h} ${theme}`);
+        if (SHOT_DIR) {
+          const sh = await cdp.send('Page.captureScreenshot', { format: 'png' });
+          writeFileSync(join(SHOT_DIR, `t7701_${tag}_${w}x${h}_${theme}.png`), Buffer.from(String(sh['data']), 'base64'));
+        }
+      }
+    };
+
+    const settingsRes = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+      const { mountProviderOnboarding, mountFirstRunOnboardingSheet } = await import('@plugin/workbench/provider_onboarding.js');
+      const { createAgentCrudController, createHttpAgentsApi, EMPTY_MODEL_CATALOG } = await import('@plugin/swarm/agent_crud.js');
+      const { buildModelCatalogPayload } = await import('@plugin/swarm/brief_sources.js');
+      localStorage.clear();
+      const host = document.getElementById('host');
+      host.replaceChildren();
+      const sec = document.createElement('section');
+      host.append(sec);
+      const ac = new AbortController();
+      const wait = async (fn, lbl) => {
+        const dl = Date.now() + 6000;
+        while (Date.now() < dl) { const v = fn(); if (v) return v; await new Promise((r) => setTimeout(r, 20)); }
+        throw new Error('timeout: ' + lbl);
+      };
+
+      const st = {
+        enabled: false,
+        hasKey: false,
+        fp: 'key_fp8:7701abcd',
+        activeDefault: 'grok/grok-4.7',
+        models: [
+          { id: 'grok/grok-4.7', label: 'Grok 4.7', source: 'builtin', enabled: true, is_default: true, is_active_default: false },
+          { id: 'grok/grok-4.6', label: 'Grok 4.6', source: 'builtin', enabled: true },
+          { id: 'grok/grok-4.5', label: 'Grok 4.5', source: 'builtin', enabled: true },
+          { id: 'grok/grok-4.3', label: 'Grok 4.3', source: 'builtin', enabled: true },
+          { id: 'grok/grok-4.20-reasoning', label: 'Grok 4.20 Reasoning', source: 'builtin', enabled: true },
+          { id: 'grok/grok-4.20-non-reasoning', label: 'Grok 4.20 Non-Reasoning', source: 'builtin', enabled: true },
+        ],
+      };
+      const mkGrok = () => ({
+        plugin: 'grok',
+        display_name: 'Grok (xAI)',
+        sort_order: 35,
+        enabled: st.enabled,
+        default_enabled: false,
+        has_setup: true,
+        is_harness_provider: true,
+        state: st.hasKey ? 'ready' : 'needs_secret',
+        summary: st.hasKey ? 'Ready' : 'Add XAI_API_KEY to use Grok (xAI).',
+        credential_mode: 'auto',
+        effective_access: st.hasKey ? 'api_key' : 'unconfigured',
+        both_configured: false,
+        cli_access: { declared: false, authenticated: false },
+        api_access: {
+          declared: true,
+          configured: st.hasKey,
+          configured_keys: st.hasKey ? ['XAI_API_KEY'] : [],
+          backends: st.hasKey ? ['vault'] : [],
+          has_stored_key: st.hasKey,
+          has_env_key: false,
+        },
+        binaries: [],
+        secrets: [{
+          key: 'XAI_API_KEY',
+          label: 'xAI API Key',
+          env_var: 'XAI_API_KEY',
+          optional: false,
+          present: st.hasKey,
+          ...(st.hasKey ? { backend: 'vault', fingerprint: st.fp } : {}),
+          placeholder: 'xai-...',
+          key_prefix: 'xai-',
+          format_hint: 'Starts with xai- with no spaces or quotes.',
+          help_url: 'https://console.x.ai/team/default/api-keys',
+          find_instructions: 'Sign in to the xAI Console, open API Keys, click Create API key, and copy the generated key.',
+          update_instructions: 'Create a new key in the xAI Console and save it here or via imp secret set XAI_API_KEY --pkg grok.',
+          validate: { kind: 'http_get', url: 'https://api.x.ai/v1/models', header: 'Authorization: Bearer' },
+        }],
+        onboarding: {
+          docs_url: 'https://docs.grok.com/developers/quickstart',
+          last_verified: '2026-12-30',
+          freshness: { status: 'fresh', last_verified: '2026-12-30', age_days: 0, max_age_days: 90 },
+          auto_detected: { already_authenticated: st.hasKey, can_override_key: st.hasKey },
+          steps: [
+            { id: 'detect', kind: 'detect', title: 'Check for an existing xAI API key (API-only)', body: 'API-only provider.', status: st.hasKey ? 'complete' : 'info' },
+            { id: 'secret', kind: 'secret', secret_key: 'XAI_API_KEY', title: 'Get and save your xAI API key', body: 'Create a key in the xAI Console.', url: 'https://console.x.ai/team/default/api-keys', url_label: 'Open xAI Console API keys', status: st.hasKey ? 'complete' : 'action_required' },
+            { id: 'verify', kind: 'verify', title: 'Verify and enable', body: 'Verify XAI_API_KEY and enable Grok (xAI).', status: st.hasKey && st.enabled ? 'complete' : 'pending' },
+          ],
+        },
+        models_exposed: st.enabled && st.hasKey,
+        models: st.models.map((m) => ({
+          ...m,
+          is_default: m.id === st.activeDefault,
+          is_active_default: st.enabled && st.hasKey && m.id === st.activeDefault,
+        })),
+      });
+      const mkStub = (plugin, display_name, sort_order, secretKey) => ({
+        plugin, display_name, sort_order, enabled: false, default_enabled: false,
+        has_setup: true, is_harness_provider: true, state: 'needs_secret', summary: 'Not configured',
+        credential_mode: 'auto', effective_access: 'unconfigured', both_configured: false,
+        cli_access: { declared: plugin !== 'gemini', authenticated: false },
+        api_access: { declared: true, configured: false, has_stored_key: false },
+        binaries: [],
+        secrets: [{ key: secretKey, label: secretKey, present: false }],
+        models_exposed: false,
+        models: [],
+      });
+      const allPlugins = () => [
+        mkStub('acp', 'Generic ACP', 70, 'GEMINI_API_KEY'),
+        mkStub('muse', 'Muse', 60, 'META_API_KEY'),
+        mkStub('opencode', 'OpenCode', 50, 'OPENAI_API_KEY'),
+        mkStub('agy', 'AGY', 40, 'GEMINI_API_KEY'),
+        mkGrok(),
+        mkStub('gemini', 'Gemini', 30, 'GEMINI_API_KEY'),
+        mkStub('codex', 'Codex', 20, 'OPENAI_API_KEY'),
+        mkStub('claude', 'Claude', 10, 'ANTHROPIC_API_KEY'),
+      ];
+
+      const mounted = mountProviderOnboarding(sec, {
+        api: {
+          listSetup: async () => ({ plugins: allPlugins() }),
+          putSecret: async (p, body) => {
+            st.hasKey = true;
+            const warn = !String(body.value).startsWith('xai-') ? 'Starts with xai- with no spaces or quotes.' : undefined;
+            return { ok: true, plugin: p, key: body.key, ...(warn ? { format_warning: warn } : {}), setup: mkGrok() };
+          },
+          deleteSecret: async (p, k) => {
+            st.hasKey = false;
+            return { ok: true, plugin: p, key: k, setup: mkGrok() };
+          },
+          verifySetup: async (p) => ({
+            ok: true, plugin: p, status: 'verified', http_status: 200, latency_ms: 42,
+            message: 'Connection verified for XAI_API_KEY (HTTP 200).',
+            secret_key: 'XAI_API_KEY', setup: mkGrok(),
+          }),
+          updateModels: async (p, body) => {
+            if (body.action === 'refresh') {
+              if (!st.models.some((m) => m.id === 'grok/grok-4.20-multi-agent')) {
+                st.models.push({ id: 'grok/grok-4.20-multi-agent', label: 'Grok 4.20 Multi-Agent', source: 'discovered', enabled: true });
+              }
+              return { ok: true, plugin: p, action: 'refresh', discovered_count: 1, note: 'Discovered 1 models from provider API.', setup: mkGrok() };
+            }
+            if (body.action === 'add') {
+              const id = String(body.model).startsWith('grok/') ? String(body.model) : 'grok/' + body.model;
+              st.models.push({ id, label: String(body.model), source: 'custom', enabled: true });
+              return { ok: true, plugin: p, action: 'add', model: id, setup: mkGrok() };
+            }
+            if (body.action === 'set_default') {
+              st.activeDefault = String(body.model);
+              return { ok: true, plugin: p, action: 'set_default', model: st.activeDefault, active_default_model: st.activeDefault, setup: mkGrok() };
+            }
+            if (body.action === 'toggle') {
+              const item = st.models.find((m) => m.id === body.model);
+              if (item) item.enabled = body.enabled !== false;
+              return { ok: true, plugin: p, action: 'toggle', model: body.model, active_default_model: st.activeDefault, setup: mkGrok() };
+            }
+            return { ok: true, plugin: p, action: body.action, setup: mkGrok() };
+          },
+          togglePlugin: async () => undefined,
+        },
+        getFilter: () => ({ query: '', modifiedOnly: false, section: 'providers' }),
+        isOffline: () => false,
+        setEnabled: async (p, enabled) => {
+          st.enabled = enabled;
+          return { ok: true, plugin: p, enabled, activation: 'hot_reloaded', active_default_model: st.enabled && st.hasKey ? st.activeDefault : undefined, setup: mkGrok() };
+        },
+        signal: ac.signal,
+      });
+      await mounted.refresh();
+      await wait(() => sec.querySelectorAll('article[data-provider]').length === 8, '8 provider cards');
+      const cardOrder = [...sec.querySelectorAll('article[data-provider]')].map((c) => [
+        c.dataset.provider,
+        c.querySelector('h4')?.textContent?.trim() ?? '',
+      ]);
+      const card = () => sec.querySelector('article[data-provider="grok"]');
+      card().querySelector('imp-switch[data-action="toggle-provider"]').click();
+      await wait(() => card().dataset.enabled === 'true' && card().querySelector('[data-part="provider-guide"]'), 'grok enabled + guide');
+
+      // Check xai- format hint on non-matching input, then save valid key & verify.
+      const badKey = 'wrong-prefix-7701-secret';
+      const goodKey = 'xai-' + 'cdp-valid-secret-7701-xyz';
+      const inp = card().querySelector('imp-input[data-secret="1"]');
+      inp.value = badKey;
+      inp.dispatchEvent(new CustomEvent('imp-input', { bubbles: true }));
+      const hintText = card().querySelector('[data-part="format-hint"]')?.textContent?.trim() ?? '';
+      inp.value = goodKey;
+      inp.dispatchEvent(new CustomEvent('imp-input', { bubbles: true }));
+      card().querySelector('[data-action="save-secret"]').click();
+      await wait(() => card().querySelector('[data-action="update-key"]'), 'grok key saved');
+      card().querySelector('[data-action="verify-provider"]').click();
+      await wait(() => card().querySelector('[data-part="verify-receipt"][data-status="verified"]'), 'grok verified');
+
+      // Refresh + add custom model.
+      card().querySelector('[data-action="refresh-provider-models"]').click();
+      await wait(() => card().querySelector('[data-part="provider-model-row"][data-model-id="grok/grok-4.20-multi-agent"]'), 'grok refreshed');
+      const addInp = card().querySelector('imp-input[data-part="add-model-input"]');
+      addInp.value = 'grok-4.7-latest';
+      addInp.dispatchEvent(new CustomEvent('imp-input', { bubbles: true }));
+      card().querySelector('[data-action="add-provider-model"]').click();
+      await wait(() => card().querySelector('[data-part="provider-model-row"][data-model-id="grok/grok-4.7-latest"]'), 'grok custom added');
+
+      const cardText = card().textContent ?? '';
+      const hasCliTrack = Boolean(card().querySelector('[data-part="cli-track"], [data-action="auth-login"]'));
+      const activeBadge = card().querySelector('[data-part="provider-model-default"]')?.textContent?.trim() ?? '';
+      const modelIds = [...card().querySelectorAll('[data-part="provider-model-row"]')].map((r) => r.dataset.modelId);
+
+      // Prepare Add agent modal controller wired through real createHttpAgentsApi + buildModelCatalogPayload.
+      const agentsApi = createHttpAgentsApi({
+        fetch: async (u) => {
+          const path = String(u);
+          if (path.includes('/api/models/catalog')) {
+            const nodes = allPlugins().map((b) => ({
+              id: 'plugin_setup:' + b.plugin,
+              owner: 'agent:lead',
+              body: b.plugin === 'gemini'
+                ? {
+                    ...b,
+                    enabled: true,
+                    state: 'ready',
+                    models_exposed: true,
+                    models: [{ id: 'gemini/gemini-2.5-flash', label: 'Gemini 2.5 Flash', source: 'builtin', enabled: true, is_default: true }],
+                  }
+                : b,
+            }));
+            return new Response(JSON.stringify({ ok: true, ...buildModelCatalogPayload([], [], nodes) }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ ok: true, agents: [], agent_types: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        },
+        cache: null,
+        getStoreId: () => 'default',
+      });
+      let catalog = EMPTY_MODEL_CATALOG;
+      const refreshCatalog = async () => {
+        const res = await agentsApi.getModelCatalog();
+        if (res.ok) catalog = res.data;
+        return catalog;
+      };
+      const crud = createAgentCrudController(document, ac.signal, {
+        api: agentsApi,
+        getCatalog: () => catalog,
+        refreshCatalog,
+        getExistingIds: () => [],
+        getStoreId: () => 'default',
+        onUpserted: () => {},
+        onDeleted: () => {},
+        onInspect: () => {},
+        onMention: () => {},
+        onOpenQuota: () => {},
+        onOpenProviders: () => {},
+      });
+      for (const el of crud.elements) host.appendChild(el);
+
+      window.__t7701 = {
+        ac,
+        wait,
+        goodKey,
+        openAgentPicker: async () => {
+          crud.openCreate();
+          const dlg = await wait(() => {
+            const d = document.querySelector('imp-dialog[data-part="agent-form-dialog"]');
+            return d && d.open ? d : null;
+          }, 'agent dlg open');
+          const sel = dlg.querySelector('imp-select[data-field="model"]');
+          await wait(() => sel.dataset.emptyCatalog === 'false' && sel.options.length >= 1, 'grok models in picker');
+          sel.value = 'grok/grok-4.7';
+          sel.open = true;
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          return {
+            groups: sel.options.filter((e) => Array.isArray(e.options)).map((g) => ({
+              label: g.label,
+              values: g.options.map((o) => o.value),
+            })),
+            hasBadText: /\\b(?:NaN|undefined)\\b/.test(dlg.textContent ?? ''),
+          };
+        },
+        closeAgentPicker: () => {
+          const dlg = document.querySelector('imp-dialog[data-part="agent-form-dialog"]');
+          if (dlg) {
+            const sel = dlg.querySelector('imp-select[data-field="model"]');
+            if (sel) sel.open = false;
+            dlg.open = false;
+          }
+        },
+        openDeleteGate: async () => {
+          card().querySelector('[data-action="delete-secret"]').click();
+          const gate = await wait(() => document.querySelector('imp-confirm-gate[open]'), 'grok delete gate');
+          return gate.textContent?.trim() ?? '';
+        },
+        openOnboarding: async () => {
+          const ob = mountFirstRunOnboardingSheet(document.body, {
+            api: {
+              listSetup: async () => ({ plugins: allPlugins() }),
+              putSecret: async (_p, req) => { throw new Error('xAI rejected ' + req.value); },
+              verifySetup: async () => ({ ok: false, plugin: 'grok', status: 'key_rejected', latency_ms: 1, message: 'rejected' }),
+              togglePlugin: async (p, enabled) => ({ ok: true, plugin: p, enabled }),
+            },
+            signal: ac.signal,
+          });
+          ob.open();
+          const sh = await wait(() => document.querySelector('[data-part="first-run-onboarding-sheet"] [data-provider="grok"]') && document.querySelector('[data-part="first-run-onboarding-sheet"]'), 'grok ob sheet');
+          const rowText = sh.querySelector('[data-provider="grok"]').textContent?.trim() ?? '';
+          const order = [...sh.querySelectorAll('[data-provider]')].map((el) => el.dataset.provider).filter((v, i, a) => a.indexOf(v) === i);
+          return { rowText, order, hasBadText: /\\b(?:NaN|undefined)\\b/.test(sh.textContent ?? '') };
+        },
+        testOnboardingRedact: async () => {
+          const sh = document.querySelector('[data-part="first-run-onboarding-sheet"]');
+          sh.querySelector('[data-action="onboarding-select-provider"][data-provider="grok"]').click();
+          const kInp = await wait(() => sh.querySelector('[data-part="onboarding-key-input"]'), 'ob key inp');
+          const leak = 'xai-' + 'LeakSentinel7701Secret';
+          kInp.value = leak;
+          kInp.dispatchEvent(new CustomEvent('imp-input', { bubbles: true }));
+          sh.querySelector('[data-action="onboarding-save-key"][data-provider="grok"]').click();
+          const errEl = await wait(() => {
+            const c = sh.querySelector('imp-callout');
+            return c && c.textContent.includes('xAI rejected') ? c : null;
+          }, 'ob redact callout');
+          return { text: errEl.textContent.trim(), leaked: (sh.textContent ?? '').includes(leak) };
+        },
+      };
+
+      return {
+        cardOrder,
+        hintText,
+        hasCliTrack,
+        activeBadge,
+        modelIds,
+        leaked: cardText.includes(goodKey) || cardText.includes(badKey),
+        hasBadText: /\\b(?:NaN|undefined)\\b/.test(cardText),
+      };
+    })()`);
+
+    assert.deepEqual(settingsRes['cardOrder'], [
+      ['claude', 'Claude'],
+      ['codex', 'Codex'],
+      ['gemini', 'Gemini'],
+      ['grok', 'Grok (xAI)'],
+      ['agy', 'AGY'],
+      ['opencode', 'OpenCode'],
+      ['muse', 'Muse'],
+      ['acp', 'Generic ACP'],
+    ]);
+    assert.ok(String(settingsRes['hintText']).includes('xai-'), String(settingsRes['hintText']));
+    assert.equal(settingsRes['hasCliTrack'], false, 'Grok must not render a CLI track');
+    assert.equal(settingsRes['activeBadge'], 'Active default');
+    assert.equal(settingsRes['leaked'], false, 'Grok card must never echo XAI_API_KEY');
+    assert.equal(settingsRes['hasBadText'], false, 'Grok card must have zero NaN/undefined');
+    assert.ok((settingsRes['modelIds'] as string[]).includes('grok/grok-4.7'));
+    assert.ok((settingsRes['modelIds'] as string[]).includes('grok/grok-4.20-multi-agent'));
+    assert.ok((settingsRes['modelIds'] as string[]).includes('grok/grok-4.7-latest'));
+
+    await shootMatrix('settings', 'article[data-provider="grok"]');
+
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    const pickerRes = await cdp.evalJs<{ groups: Array<{ label: string; values: string[] }>; hasBadText: boolean }>('window.__t7701.openAgentPicker()');
+    assert.equal(pickerRes.hasBadText, false);
+    const grokGroup = pickerRes.groups.find((g) => g.label.includes('Grok (xAI)'));
+    assert.ok(grokGroup, `expected Grok (xAI) group in ${JSON.stringify(pickerRes.groups)}`);
+    assert.ok(grokGroup.values.includes('grok/grok-4.7'));
+    assert.ok(grokGroup.values.includes('grok/grok-4.7-latest'));
+
+    await shootMatrix('agent_picker');
+    await cdp.evalJs('window.__t7701.closeAgentPicker()');
+
+    // API-key-only secret delete confirm gate & notice omit "CLI sign-in unchanged.".
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    const gateText = await cdp.evalJs<string>('window.__t7701.openDeleteGate()');
+    assert.ok(!gateText.includes('CLI sign-in'), `unexpected CLI copy in Grok confirm gate: ${gateText}`);
+    const confirmPt = await cdp.evalJs<{ x: number; y: number }>(`(async () => {
+      const el = document.querySelector('imp-confirm-gate[open] [data-part="confirm"]');
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: confirmPt.x, y: confirmPt.y });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: confirmPt.x, y: confirmPt.y, button: 'left', clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: confirmPt.x, y: confirmPt.y, button: 'left', clickCount: 1 });
+    const delNotice = await cdp.evalJs<string>(`(async () => {
+      const el = await window.__t7701.wait(() => document.querySelector('[data-provider="grok"] [data-part="secret-notice"]'), 'grok delete notice');
+      return el.textContent.trim();
+    })()`);
+    assert.equal(delNotice, 'Deleted XAI_API_KEY.');
+
+    // First-run onboarding sheet shows Grok (xAI) in sort order and redacts echoed keys.
+    const obRes = await cdp.evalJs<{ rowText: string; order: string[]; hasBadText: boolean }>('window.__t7701.openOnboarding()');
+    assert.ok(obRes.rowText.includes('Grok (xAI)'), obRes.rowText);
+    assert.equal(obRes.hasBadText, false);
+    assert.ok(obRes.order.indexOf('gemini') < obRes.order.indexOf('grok') && obRes.order.indexOf('grok') < obRes.order.indexOf('agy'), JSON.stringify(obRes.order));
+
+    await shootMatrix('onboarding');
+
+    const redRes = await cdp.evalJs<{ text: string; leaked: boolean }>('window.__t7701.testOnboardingRedact()');
+    assert.equal(redRes.leaked, false, 'onboarding must never echo raw XAI_API_KEY');
+    assert.ok(redRes.text.includes('[REDACTED]'), redRes.text);
+
+    await cdp.evalJs('window.__t7701.ac.abort();');
+    assert.deepEqual(await cdp.evalJs<string[]>('window.__cspViolations'), []);
+    assert.deepEqual(pageErrors, []);
+    assert.deepEqual(consoleErrors, []);
+  });
 });

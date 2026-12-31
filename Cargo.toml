@@ -15,7 +15,7 @@ members = [
 exclude = ["packages/imp"]
 
 [workspace.package]
-version = "0.0.2657"
+version = "0.0.2658"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/danielsuo/impromptu"
@@ -56,6 +56,7 @@ impromptu_flywheel = { path = "packages/flywheel" }
 impromptu_fs = { path = "packages/fs" }
 impromptu_gemini = { path = "packages/gemini" }
 impromptu_github = { path = "packages/github" }
+impromptu_grok = { path = "packages/grok" }
 impromptu_insights = { path = "packages/insights" }
 impromptu_knowledge = { path = "packages/knowledge" }
 impromptu_mcp = { path = "packages/mcp" }

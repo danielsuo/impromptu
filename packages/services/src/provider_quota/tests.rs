@@ -1165,3 +1165,70 @@ async fn acp_command_env_guards_keychain_gate_and_gemini_endpoint_allowlist() {
         );
     }
 }
+
+#[tokio::test]
+async fn probe_grok_is_api_key_only_parses_headers_and_scrubs_errors() {
+    let io = FakeQuotaIo::new();
+    assert!(probe_grok(io.as_ref(), NOW_MS).await.is_none());
+    assert!(io.with_state(|s| s.http_calls.is_empty()));
+
+    let key = format!("{}{}", "xai-", "quota-secret-7701-abcdef");
+    io.with_state(|s| {
+        s.api_keys.insert(("grok".into(), "XAI_API_KEY".into()), key.clone());
+    });
+
+    // 200 without rate-limit headers -> clean API-key-only Unsupported status.
+    io.push_http(
+        GROK_MODELS_PROBE_URL,
+        Ok(QuotaHttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: r#"{"object":"list","data":[{"id":"grok-4.7"}]}"#.into(),
+        }),
+    );
+    let unsup = probe_grok(io.as_ref(), NOW_MS).await.expect("grok report");
+    assert_eq!(unsup.report.provider_id, "grok");
+    assert_eq!(unsup.report.display_name, "Grok (xAI)");
+    assert_eq!(unsup.report.sort_order, Some(35));
+    assert_eq!(unsup.report.auth_label.as_deref(), Some("API key"));
+    assert_eq!(unsup.report.status, QuotaReportStatus::Unsupported);
+    let (method, url, hdrs) = io.with_state(|s| s.http_calls[0].clone());
+    assert_eq!(method, QuotaHttpMethod::Get);
+    assert_eq!(url, GROK_MODELS_PROBE_URL);
+    assert!(hdrs.contains(&("authorization".into(), format!("Bearer {key}"))));
+    assert!(hdrs.contains(&("accept".into(), "application/json".into())));
+
+    // 200 with standard x-ratelimit-* headers -> Ok with buckets.
+    io.push_http(
+        GROK_MODELS_PROBE_URL,
+        Ok(QuotaHttpResponse {
+            status: 200,
+            headers: vec![
+                ("x-ratelimit-limit-requests".into(), "100".into()),
+                ("x-ratelimit-remaining-requests".into(), "75".into()),
+            ],
+            body: r#"{"data":[]}"#.into(),
+        }),
+    );
+    let ok = probe_grok(io.as_ref(), NOW_MS).await.expect("grok ok");
+    assert_eq!(ok.report.status, QuotaReportStatus::Ok);
+    assert!(!ok.report.buckets.is_empty());
+
+    // 401 and transport error scrub echoed XAI_API_KEY.
+    io.push_http(
+        GROK_MODELS_PROBE_URL,
+        Ok(QuotaHttpResponse {
+            status: 401,
+            headers: Vec::new(),
+            body: format!(r#"{{"code":"unauthenticated","error":"bad {key}"}}"#),
+        }),
+    );
+    let e401 = probe_grok(io.as_ref(), NOW_MS).await.expect("grok 401");
+    assert_eq!(e401.report.status, QuotaReportStatus::AuthRequired);
+    assert!(!serde_json::to_string(&e401.report).unwrap().contains(&key));
+
+    io.push_http(GROK_MODELS_PROBE_URL, Err(format!("connect failed for {key}")));
+    let off = probe_grok(io.as_ref(), NOW_MS).await.expect("grok offline");
+    assert_eq!(off.report.status, QuotaReportStatus::Unavailable);
+    assert!(!serde_json::to_string(&off.report).unwrap().contains(&key));
+}

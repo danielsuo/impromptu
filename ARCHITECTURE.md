@@ -181,6 +181,9 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
     -   `packages/gemini/` (`impromptu_gemini`): Peer Gemini Developer API model
         provider plugin (`gemini/*` completions, `gemini_discover`, and typed
         `impromptu_models::wire::CatalogDelta` emission).
+    -   `packages/grok/` (`impromptu_grok`): Peer Grok (xAI) API model provider
+        plugin (`grok/*` OpenAI-compatible completions, `grok_discover`, and
+        typed `CatalogDelta` emission).
     -   `packages/knowledge/` (`impromptu_knowledge`): Store-backed versioned
         artifacts, hybrid fuzzy search, and shared-decision memory helpers.
     -   `packages/models/` (`impromptu_models`): L1 substrate (`wire` quota,

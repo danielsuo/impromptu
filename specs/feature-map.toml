@@ -270,6 +270,21 @@ l2_ui = "na"
 l3_e2e = "na"
 
 [[feature]]
+id = "pkg.grok"
+title = "Grok (xAI) model provider adapter"
+surface = "plugin"
+category = "package"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["packages/grok", "packages/grok/plugin.toml"]
+owner_ref = "packages/grok"
+[feature.test_layers]
+l1_unit = ["packages/grok/tests/grok_test.rs", "packages/grok/tests/rpc_contract_test.rs"]
+l2_ui = ["packages/workbench/ui/tests/provider_onboarding.test.ts", "packages/workbench/ui/tests/provider_onboarding_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
 id = "pkg.imp"
 title = "Self-control tools and skill package"
 surface = "plugin"

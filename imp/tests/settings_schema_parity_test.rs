@@ -22,6 +22,7 @@ use impromptu_slack::SlackConfig;
 use impromptu_knowledge::KnowledgeConfig;
 use impromptu_mcp::{McpConfig, McpReconnectConfig};
 use impromptu_gemini::{GeminiConfig, GeminiGroupConfig};
+use impromptu_grok::{GrokConfig, GrokGroupConfig};
 use impromptu_models::QuotaGuard;
 use impromptu_net::{NetPluginConfig, SafeNet};
 use impromptu_services::elevations::ElevationsConfig;
@@ -79,6 +80,7 @@ const ALL_18_BUILTIN_PLUGIN_DIRS: &[&str] = &[
     "gemini",
     "git",
     "github",
+    "grok",
     "knowledge",
     "mcp",
     "models",
@@ -702,6 +704,25 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
     check_default(&mut errs, &catalog, "gemini.google_search", json!(gem_plug_def.google_search));
     check_default(&mut errs, &catalog, "gemini.url_context", json!(gem_plug_def.url_context));
 
+    // ── 6a. `grok` (peer `packages/grok`) ──
+    let grok_def = GrokConfig::default();
+    let grok_plug_def: GrokGroupConfig = serde_json::from_str("{}").unwrap();
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "grok",
+        &grok_plug_def,
+        &["allow_unauthenticated", "api_key"],
+    );
+    check_default(
+        &mut errs,
+        &catalog,
+        "grok.allow_unauthenticated",
+        json!(grok_def.allow_unauthenticated),
+    );
+    check_default(&mut errs, &catalog, "grok.api_key", Value::Null);
+    assert_eq!(catalog.field("grok.api_key").unwrap().control, SettingControlKind::Secret);
+
     // ── 6b. `tasks` + `task_freshness` ──
     let tasks_def = TasksConfig::default();
     check_struct_defaults(
@@ -1252,7 +1273,7 @@ fn all_harness_provider_plugins_are_default_off_with_fresh_complete_onboarding()
     }
     assert_eq!(
         providers,
-        BTreeSet::from(["acp".into(), "claude".into(), "codex".into(), "gemini".into()]),
+        BTreeSet::from(["acp".into(), "claude".into(), "codex".into(), "gemini".into(), "grok".into()]),
         "unexpected OSS harness provider plugin set"
     );
     assert!(audit_errs.is_empty(), "provider onboarding audit failures:\n{}", audit_errs.join("\n"));

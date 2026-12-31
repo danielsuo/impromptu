@@ -486,6 +486,8 @@ pub fn compiled_features(has_ui_backend: bool) -> Vec<String> {
         "pkg-gemini",
         #[cfg(feature = "pkg-github")]
         "pkg-github",
+        #[cfg(feature = "pkg-grok")]
+        "pkg-grok",
         #[cfg(feature = "pkg-insights")]
         "pkg-insights",
         #[cfg(feature = "pkg-knowledge")]

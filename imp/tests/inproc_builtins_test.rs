@@ -83,7 +83,7 @@ done
 #[tokio::test] // allow_core_test
 async fn all_23_oss_builtins_registered_and_spawn_in_process_without_child_pids() {
     register_oss_builtins();
-    assert_eq!(OSS_BUILTIN_PLUGIN_NAMES.len(), 29);
+    assert_eq!(OSS_BUILTIN_PLUGIN_NAMES.len(), 30);
     for &name in OSS_BUILTIN_PLUGIN_NAMES {
         let entry = lookup_builtin_plugin(name)
             .unwrap_or_else(|| panic!("missing registered OSS built-in plugin `{name}`"));

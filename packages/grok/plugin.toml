@@ -1,0 +1,117 @@
+name = "grok"
+version = "0.1.0"
+rpc_version = 1
+default_enabled = false
+cmd = ["impromptu-grok"]
+handshake = true
+handshake_timeout_ms = 15000
+description = "Grok (xAI) API model provider (grok/* OpenAI-compatible completions, SSE streaming, tool calling, and grok_discover catalog discovery)."
+emits = ["catalog.delta", "grok.discovered", "grok.usage"]
+
+[contracts]
+model_provider = 1
+
+[setup]
+docs_url = "https://docs.grok.com/developers/quickstart"
+last_verified = "2026-12-30"
+update_instructions = "This plugin is API-only (no CLI login). To rotate or override XAI_API_KEY, create a new key in the xAI Console, save it here (or run `imp secret set XAI_API_KEY --pkg grok`) to overwrite atomically without restarting, then revoke the old key in the xAI Console. Sharing a global key with `models` requires an explicit share grant. Disabling this plugin keeps your stored key intact."
+
+[[setup.steps]]
+id = "detect"
+kind = "detect"
+title = "Check for an existing xAI API key (API-only)"
+body = "This provider is API-only: no external CLI or CLI account login is used. Impromptu checks for XAI_API_KEY in your OS keychain, encrypted local vault, or environment."
+
+[[setup.steps]]
+id = "secret"
+kind = "secret"
+secret_key = "XAI_API_KEY"
+title = "Get and save your xAI API key"
+body = "Open the xAI Console API Keys page, create an API key, copy it, and paste it here (or run `imp secret set XAI_API_KEY --pkg grok`). Stored keys override environment variables and are never written to config.toml. To reuse one key with `models`, save it globally and approve an explicit share grant."
+url = "https://console.x.ai/team/default/api-keys"
+url_label = "Open xAI Console API keys"
+
+[[setup.steps]]
+id = "verify"
+kind = "verify"
+title = "Verify and enable"
+body = "Confirm the readiness check shows Ready (or re-run `imp pkg setup grok`), then enable the Grok (xAI) plugin to discover and run `grok/*` models."
+
+[[setup.secrets]]
+key = "XAI_API_KEY"
+label = "xAI API Key"
+env_var = "XAI_API_KEY"
+optional = false
+placeholder = "xai-..."
+key_prefix = "xai-"
+format_hint = "Starts with xai- with no spaces or quotes."
+help_url = "https://console.x.ai/team/default/api-keys"
+find_instructions = "Sign in to the xAI Console, open API Keys, click Create API key, and copy the generated key."
+update_instructions = "Create a new key in the xAI Console, save it via the Update key action or `imp secret set XAI_API_KEY --pkg grok` (overwrites atomically with no restart; stored keys override ambient env vars), then revoke the old key in the xAI Console. Run `imp secret delete XAI_API_KEY --pkg grok` to remove the stored key."
+validate = { kind = "http_get", url = "https://api.x.ai/v1/models", header = "Authorization: Bearer" }
+description = "API-only xAI API key for `grok/*` completions and `grok_discover` (stored in OS keychain or 0600 vault, or read from XAI_API_KEY env). Shareable with `models` only via an explicit share grant."
+shared_with = ["models"]
+
+[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "grok"
+"x-category" = "models"
+"x-title" = "Grok (xAI)"
+"x-description" = "Grok (xAI) API credentials, endpoint, and generation defaults."
+"x-order" = 46
+
+[config_schema.properties]
+default_model = { type = ["string", "null"], minLength = 1, title = "Default Grok model", description = "Default Grok model slug used when a bare grok model identifier is requested (falls back to grok-4.7 when unset).", "x-reload" = "restart" }
+model = { type = ["string", "null"], minLength = 1, title = "Model override", description = "Optional Grok model slug alias when default_model is unset.", "x-reload" = "restart", "x-advanced" = true }
+base_url = { type = ["string", "null"], minLength = 1, title = "Base URL", description = "Optional Grok API base URL override (HTTPS required for non-loopback hosts; defaults to https://api.x.ai/v1).", "x-reload" = "restart" }
+api_key = { type = "string", minLength = 1, title = "API key", description = "xAI API key credential (prefer XAI_API_KEY in the secret vault or environment).", "x-secret" = true, "x-reload" = "restart", "x-door" = "two-way", "x-env" = ["XAI_API_KEY"] }
+api_key_env = { type = ["string", "null"], minLength = 1, title = "API key env var", description = "Environment variable name read for the xAI API key (defaults to XAI_API_KEY).", "x-reload" = "restart" }
+allow_unauthenticated = { type = "boolean", default = false, title = "Allow unauthenticated loopback", description = "Allow unauthenticated requests to local loopback Grok proxies.", "x-reload" = "restart", "x-door" = "one-way" }
+headers = { type = "object", additionalProperties = { type = "string", "x-secret" = true }, default = {}, title = "Extra HTTP headers", description = "Additional HTTP headers attached to outgoing Grok API requests.", "x-reload" = "restart", "x-door" = "one-way", "x-advanced" = true }
+timeout_secs = { type = ["integer", "null"], minimum = 1, maximum = 3600, title = "Request timeout (s)", description = "Per-request Grok HTTP timeout in seconds.", "x-reload" = "restart" }
+stream = { type = ["boolean", "null"], title = "Stream responses", description = "Stream Grok responses over SSE when true.", "x-reload" = "restart" }
+max_tokens = { type = ["integer", "null"], minimum = 1, title = "Max output tokens", description = "Maximum completion tokens per Grok request (sent as max_completion_tokens).", "x-reload" = "restart" }
+temperature = { type = ["number", "null"], minimum = 0.0, maximum = 2.0, title = "Temperature", description = "Sampling temperature override (0.0 to 2.0).", "x-reload" = "restart" }
+reasoning_effort = { type = ["string", "null"], minLength = 1, title = "Reasoning effort", description = "Optional Grok reasoning effort override (none, low, medium, high, or xhigh; supported values depend on the model).", "x-reload" = "restart" }
+tier = { type = ["string", "null"], minLength = 1, title = "Billing tier", description = "Optional Grok usage tier label.", "x-reload" = "restart", "x-advanced" = true }
+
+[[groups]]
+name = "grok"
+kind = "capability"
+scope = "agent"
+default_enabled = false
+tools = ["grok_discover"]
+on = ["models.refresh", "store.event"]
+emits = ["catalog.delta", "grok.discovered", "grok.usage"]
+
+[[models]]
+name = "grok"
+schemes = ["grok"]
+
+[[tools]]
+name = "grok_discover"
+description = "List available models on the Grok (xAI) API."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+title = "GrokDiscoverArgs"
+
+[tools.parameters.properties.write_store]
+type = ["boolean", "null"]
+description = "When true (default), emit discovered catalog delta events for Store persistence."
+
+[[callbacks]]
+pattern = "models.refresh"
+mode = "observe"
+
+[[callbacks]]
+pattern = "store.event"
+mode = "observe"
+
+[capabilities]
+allow = ["models", "tools", "events.observe", "events.emit"]
+emit_allow = ["catalog.delta", "grok.discovered", "grok.usage"]
+allow_in_subagent = true

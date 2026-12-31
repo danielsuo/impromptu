@@ -217,6 +217,12 @@ const OSS_PLUGINS: &[DefaultPluginEntry] = &[
         embedded_manifest: include_str!("../../packages/github/plugin.toml"),
         oop_toml: "",
     },
+    #[cfg(feature = "pkg-grok")]
+    DefaultPluginEntry {
+        name: "grok",
+        embedded_manifest: include_str!("../../packages/grok/plugin.toml"),
+        oop_toml: "",
+    },
     #[cfg(feature = "pkg-slack")]
     DefaultPluginEntry {
         name: "slack",

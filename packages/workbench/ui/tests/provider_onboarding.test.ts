@@ -534,7 +534,7 @@ describe('provider_onboarding pure contracts', () => {
   });
 
   it('OSS provider manifests reference `imp pkg setup` with zero stale `imp plugin` copy', () => {
-    for (const name of ['acp', 'claude', 'codex', 'computer', 'gemini']) {
+    for (const name of ['acp', 'claude', 'codex', 'computer', 'gemini', 'grok']) {
       const toml = readFileSync(resolve(REPO_ROOT, 'packages', name, 'plugin.toml'), 'utf8');
       assert.equal(/\bimp plugin\b/.test(toml), false, `${name}/plugin.toml must not reference removed imp plugin`);
       assert.ok(toml.includes(`imp pkg setup ${name}`), `${name}/plugin.toml must reference imp pkg setup ${name}`);

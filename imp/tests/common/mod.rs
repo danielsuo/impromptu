@@ -156,6 +156,7 @@ pub fn oss_plugins_toml(names: &[&str]) -> String {
             "cron" => out.push_str("\n[plugins.cron]\nallow = [\"events.blocking\", \"events.observe\", \"events.emit\"]\nemit_allow = [\"cron._fire\"]\n"),
             "turn" => out.push_str("\n[plugins.turn]\nallow = [\"events.blocking\", \"events.emit\", \"events.observe\"]\nallow_in_subagent = true\n"),
             "gemini" => out.push_str("\n[plugins.gemini]\nenabled = true\nallow = [\"models\", \"tools\", \"events.observe\", \"events.emit\"]\nemit_allow = [\"catalog.delta\", \"gemini.discovered\", \"gemini.usage\"]\nallow_in_subagent = true\n"),
+            "grok" => out.push_str("\n[plugins.grok]\nenabled = true\nallow = [\"models\", \"tools\", \"events.observe\", \"events.emit\"]\nemit_allow = [\"catalog.delta\", \"grok.discovered\", \"grok.usage\"]\nallow_in_subagent = true\n"),
             "models" => out.push_str("\n[plugins.models]\nallow = [\"models\", \"tools\", \"events.blocking\", \"events.observe\", \"events.emit\", \"tables\"]\nemit_allow = [\"catalog.delta\", \"trace.quota_cooldown\", \"trace.quota_warning\", \"quota.cleared\", \"model.swap\", \"model.fork\"]\nread_tables = [\"models\", \"quota_profiles\", \"quota_snapshots\"]\nwrite_tables = [\"models\", \"quota_profiles\", \"quota_snapshots\"]\nallow_in_subagent = true\n"),
             _ => {}
         }

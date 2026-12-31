@@ -1,4 +1,4 @@
-//! In-process registration of all 29 first-party OSS plugins over the `core::rpc` boundary.
+//! In-process registration of all 30 first-party OSS plugins over the `core::rpc` boundary.
 //!
 //! Each entry wraps the plugin's existing `serve_io` / `run_plugin_io` entrypoint over a
 //! `tokio::io::duplex` stream so `imp` (and downstream binaries built atop `impromptu`) host
@@ -24,7 +24,7 @@ use impromptu_store::rpc_server as store_sqlite_rpc;
 #[cfg(all(feature = "pkg-store", split_store_sqlite))]
 use impromptu_store_sqlite::rpc_server as store_sqlite_rpc;
 
-/// Canonical names of all 29 first-party OSS plugins linked in-process into `impromptu`.
+/// Canonical names of all 30 first-party OSS plugins linked in-process into `impromptu`.
 pub const OSS_BUILTIN_PLUGIN_NAMES: &[&str] = &[
     #[cfg(feature = "pkg-acp")]
     "acp",
@@ -50,6 +50,8 @@ pub const OSS_BUILTIN_PLUGIN_NAMES: &[&str] = &[
     "gemini",
     #[cfg(feature = "pkg-github")]
     "github",
+    #[cfg(feature = "pkg-grok")]
+    "grok",
     #[cfg(feature = "pkg-knowledge")]
     "knowledge",
     #[cfg(feature = "pkg-mcp")]
@@ -102,7 +104,7 @@ fn launch_cfg_path(launch: &InprocLaunch) -> Option<PathBuf> {
     launch.config_path().or_else(|| resolve_config_path(None))
 }
 
-/// Builds the [`BuiltinEntry`] list for all 29 first-party OSS plugins.
+/// Builds the [`BuiltinEntry`] list for all 30 first-party OSS plugins.
 pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
     vec![
         #[cfg(feature = "pkg-acp")]
@@ -287,6 +289,20 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
                 {
                     impromptu_github::run_plugin_io_with_env(r, w, &launch.spec.env).await
                 }
+            },
+        ),
+        #[cfg(feature = "pkg-grok")]
+        BuiltinEntry::new(
+            "grok",
+            "impromptu-grok",
+            Some(include_str!("../../packages/grok/plugin.toml")),
+            |launch, r, w| async move {
+                impromptu_grok::run_grok_plugin_io_with_scoped_secrets(
+                    r,
+                    w,
+                    launch.spec.scoped_secrets,
+                )
+                .await
             },
         ),
         #[cfg(feature = "pkg-knowledge")]
@@ -883,7 +899,7 @@ pub(crate) fn register_net_emit_tool(ctx: &mut impromptu_core::Context) {
     let _ = ctx;
 }
 
-/// Idempotently registers all 29 first-party OSS plugins in `impromptu_core`'s process-wide
+/// Idempotently registers all 30 first-party OSS plugins in `impromptu_core`'s process-wide
 /// in-process built-in registry.
 pub fn register_oss_builtins() {
     static INIT: Once = Once::new();

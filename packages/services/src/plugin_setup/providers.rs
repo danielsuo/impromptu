@@ -266,6 +266,23 @@ const PROVIDER_PRESENTATIONS: &[(&str, ProviderPresentation)] = &[
         },
     ),
     (
+        "grok",
+        ProviderPresentation {
+            display_name: "Grok (xAI)",
+            sort_order: 35,
+            transport: None,
+            backing_plugin: None,
+            builtin_models: &[
+                ("grok-4.7", "Grok 4.7"),
+                ("grok-4.6", "Grok 4.6"),
+                ("grok-4.5", "Grok 4.5"),
+                ("grok-4.3", "Grok 4.3"),
+                ("grok-4.20-reasoning", "Grok 4.20 Reasoning"),
+                ("grok-4.20-non-reasoning", "Grok 4.20 Non-Reasoning"),
+            ],
+        },
+    ),
+    (
         "agy",
         ProviderPresentation {
             display_name: "AGY",

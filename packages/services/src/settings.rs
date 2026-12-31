@@ -1012,8 +1012,10 @@ fn default_category_for_section(section_id: &str) -> SettingsCategory {
     } else if section_id == "models"
         || section_id.starts_with("models.")
         || section_id == "gemini"
+        || section_id == "grok"
         || section_id == "plugins.quota_guard"
         || section_id == "plugins.gemini"
+        || section_id == "plugins.grok"
         || section_id == "plugins.models"
     {
         SettingsCategory::Models

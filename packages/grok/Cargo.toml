@@ -1,0 +1,40 @@
+[package]
+name = "impromptu_grok"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[bin]]
+name = "impromptu-grok"
+path = "src/bin/impromptu_grok.rs"
+
+[[test]]
+name = "grok_test"
+path = "tests/grok_test.rs"
+
+[[test]]
+name = "rpc_contract_test"
+path = "tests/rpc_contract_test.rs"
+
+[dependencies]
+dirs.workspace = true
+impromptu_core.workspace = true
+reqwest.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+agent_test_common.workspace = true
+axum.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tokio-stream.workspace = true
+
+[lints]
+workspace = true
