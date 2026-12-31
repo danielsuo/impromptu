@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { type Server, type ServerResponse, createServer as createHttpServer } from 'node:http';
 import { type AddressInfo, createServer as createNetServer } from 'node:net';
 import { dirname, extname, join, resolve } from 'node:path';
@@ -20,6 +20,7 @@ const SHA = '2222222222222222';
 const NONCE = 'omni-kb-nonce-01';
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
 const CHROME = findChromeBin();
+const SHOT_DIR = process.env['IMP_SHOTS_DIR']?.trim() || '';
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -36,6 +37,15 @@ interface CdpClient {
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+async function saveShot(client: CdpClient | null, name: string): Promise<void> {
+  if (!SHOT_DIR || !client) return;
+  mkdirSync(SHOT_DIR, { recursive: true });
+  const res = await client.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+  if (typeof res['data'] === 'string' && res['data']) {
+    writeFileSync(join(SHOT_DIR, name), Buffer.from(res['data'], 'base64'));
+  }
+}
 
 function allocPort(): Promise<number> {
   return new Promise((res, rej) => {
@@ -1633,6 +1643,7 @@ new PerformanceObserver((l) => {
           await raf2();
           await raf2();
           const baseline = await snapIos();
+          await saveShot(c, '390x844-kb-baseline.png');
           assert.equal(baseline.header.y, 0, 'iOS 390x844 baseline header pinned at y=0');
           assert.equal(baseline.bottombar.bottom, 844, 'iOS 390x844 baseline bottombar at 844');
           assert.equal(baseline.docH, 844);
@@ -1672,6 +1683,7 @@ new PerformanceObserver((l) => {
             }
             await raf2();
             const open = await snapIos();
+            if (cycle === 1) await saveShot(c, '390x844-kb-open.png');
             assert.equal(open.header.y, 0, `resizes-content c${cycle}: header stays at y=0`);
             assert.equal(open.rootKb, '', `resizes-content c${cycle}: :root --imp-inset-kb stays unset`);
             assert.equal(open.shellKb, '0px', `resizes-content c${cycle}: zero double-shrink on shell --imp-inset-kb`);
@@ -1688,6 +1700,7 @@ new PerformanceObserver((l) => {
             await setVp(390, 464, true);
             await raf2();
             const emoji = await snapIos();
+            if (cycle === 1) await saveShot(c, '390x844-kb-emoji-resize.png');
             assert.equal(emoji.header.y, 0, `resizes-content c${cycle} emoji: header y=0`);
             assert.equal(emoji.rootKb, '', `resizes-content c${cycle} emoji: :root --imp-inset-kb stays unset`);
             assert.equal(Math.round(emoji.bottombar.bottom), 464, `resizes-content c${cycle} emoji: bottombar at 464`);
@@ -1700,6 +1713,7 @@ new PerformanceObserver((l) => {
             await raf2();
             await raf2();
             const closed = await snapIos();
+            if (cycle === 1) await saveShot(c, '390x844-kb-dismissed.png');
             assert.deepEqual(closed, baseline, `resizes-content c${cycle}: post-dismiss matches baseline bit-for-bit`);
           }
 
@@ -1801,6 +1815,9 @@ new PerformanceObserver((l) => {
 
       assert.deepEqual(errors, [], `unexpected runtime errors: ${errors.join('\n')}`);
       assert.deepEqual(cspErrors, [], `unexpected CSP errors: ${cspErrors.join('\n')}`);
+    } catch (err) {
+      try { await saveShot(cdp, 'FAIL__omnibox-keyboard.png'); } catch { /* preserve original failure */ }
+      throw err;
     } finally {
       cdp?.close();
       while (heldOmniboxJs.length) heldOmniboxJs.shift()!();

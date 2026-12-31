@@ -26,7 +26,7 @@
 import assert from 'node:assert/strict';
 import {type ChildProcess, execFileSync, spawn} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
-import {existsSync, mkdtempSync, readdirSync, readFileSync, rmSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse} from 'node:http';
 import {type AddressInfo, createServer as createNetServer} from 'node:net';
 import {dirname, extname, join, resolve} from 'node:path';
@@ -55,10 +55,46 @@ const SHA = /^[0-9a-f]{16}$/.test(ASSET_MANIFEST.asset_manifest_hash)
   : '0123456789abcdef';
 const NOW = 1_700_000_000_000;
 
-const VIEWPORTS = [
-  { name: '1440x900', width: 1440, height: 900, mobile: false },
-  { name: '390x844', width: 390, height: 844, mobile: true },
-] as const;
+interface ViewportSpec {
+  readonly name: string;
+  readonly width: number;
+  readonly height: number;
+  readonly mobile: boolean;
+}
+
+function parseViewports(raw: string | undefined): readonly ViewportSpec[] {
+  const spec = raw?.trim();
+  if (!spec) {
+    return [
+      { name: '1440x900', width: 1440, height: 900, mobile: false },
+      { name: '390x844', width: 390, height: 844, mobile: true },
+    ];
+  }
+  const tokens = spec.split(',').map((s) => s.trim()).filter(Boolean);
+  if (tokens.length === 0) {
+    throw new Error(`IMP_CRAWLER_VIEWPORTS must not be empty: ${JSON.stringify(raw)}`);
+  }
+  return tokens.map((tok) => {
+    const m = /^(\d{2,5})[xX](\d{2,5})$/.exec(tok);
+    if (!m) {
+      throw new Error(`invalid IMP_CRAWLER_VIEWPORTS entry ${JSON.stringify(tok)} (expected WxH)`);
+    }
+    const width = Number(m[1]!);
+    const height = Number(m[2]!);
+    if (width < 100 || height < 100) {
+      throw new Error(`invalid IMP_CRAWLER_VIEWPORTS dimensions ${tok} (expected >= 100px)`);
+    }
+    return { name: `${width}x${height}`, width, height, mobile: width <= 600 || height <= 500 };
+  });
+}
+
+function slugPart(raw: string): string {
+  return raw.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64) || 'item';
+}
+
+const VIEWPORTS = parseViewports(process.env['IMP_CRAWLER_VIEWPORTS']);
+const VISUAL_OUT_DIR =
+  process.env['IMP_VISUAL_OUT_DIR']?.trim() || process.env['IMP_SHOTS_DIR']?.trim() || '';
 
 const SCHEMES = ['dark', 'light'] as const;
 
@@ -632,6 +668,20 @@ interface CellAudit {
   readonly textLeaks: readonly string[];
 }
 
+interface CellReport {
+  readonly view: string;
+  readonly subtab: string;
+  readonly viewport: string;
+  readonly theme: string;
+  readonly passed: boolean;
+  readonly geometry: CellAudit | null;
+  readonly console_errors: readonly string[];
+  readonly page_errors: readonly string[];
+  readonly http_errors: readonly string[];
+  readonly failures: readonly string[];
+  readonly screenshot: string | null;
+}
+
 describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () => {
   let plugins: DiscoveredPlugin[] = [];
   let pages: DiscoveredPage[] = [];
@@ -930,12 +980,27 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
     }
   });
 
-  it('walks every registered view & subtab across 1440x900 & 390x844 x dark & light with zero defects', async () => {
+  it(`walks every registered view & subtab across ${VIEWPORTS.map((v) => v.name).join(' & ')} x dark & light with zero defects`, async () => {
     const runtimeIds = await ev<string[]>('return window.__impWorkbench.pages.peek().map((p) => p.id).sort();');
     const manifestIds = pages.map((p) => p.id).sort();
     assert.deepEqual(runtimeIds, manifestIds, 'runtime wb.pages must match every discovered plugin.toml [[ui.pages]] entry');
 
+    if (VISUAL_OUT_DIR) mkdirSync(VISUAL_OUT_DIR, { recursive: true });
+    const capturePng = async (filename: string): Promise<string | null> => {
+      if (!VISUAL_OUT_DIR || !cdp) return null;
+      try {
+        const res = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+        const data = typeof res['data'] === 'string' ? res['data'] : '';
+        if (!data) return null;
+        writeFileSync(join(VISUAL_OUT_DIR, filename), Buffer.from(data, 'base64'));
+        return filename;
+      } catch {
+        return null;
+      }
+    };
+
     const failures: string[] = [];
+    const cellReports: CellReport[] = [];
     let cellsChecked = 0;
     let totalScrollersChecked = 0;
     const walkedViews = new Set<string>();
@@ -960,6 +1025,9 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
         `);
 
         for (const pg of pages) {
+          const viewConsoleStart = consoleErrors.length;
+          const viewPageStart = pageErrors.length;
+          const viewHttpStart = httpErrors.length;
           await ev(`
             const wb = window.__impWorkbench;
             wb.closeDetail?.();
@@ -982,7 +1050,22 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
               8_000,
             );
           } catch (err) {
-            failures.push(`[${vp.name}/${scheme}/${pg.id}] mount failed: ${err instanceof Error ? err.message : String(err)}`);
+            const msg = `[${vp.name}/${scheme}/${pg.id}] mount failed: ${err instanceof Error ? err.message : String(err)}`;
+            failures.push(msg);
+            const shot = await capturePng(`FAIL__${vp.name}__${scheme}__${slugPart(pg.id)}__mount.png`);
+            cellReports.push({
+              view: pg.id,
+              subtab: 'mount',
+              viewport: vp.name,
+              theme: scheme,
+              passed: false,
+              geometry: null,
+              console_errors: consoleErrors.slice(viewConsoleStart),
+              page_errors: pageErrors.slice(viewPageStart),
+              http_errors: httpErrors.slice(viewHttpStart),
+              failures: [msg],
+              screenshot: shot,
+            });
             continue;
           }
           await ev(`
@@ -1014,6 +1097,9 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
           ];
 
           for (const step of steps) {
+            const cellConsoleStart = step.index === null ? viewConsoleStart : consoleErrors.length;
+            const cellPageStart = step.index === null ? viewPageStart : pageErrors.length;
+            const cellHttpStart = step.index === null ? viewHttpStart : httpErrors.length;
             if (step.index !== null) {
               const clicked = await ev<boolean>(`
                 const root = document.querySelector('[data-wb-view=' + JSON.stringify(${JSON.stringify(pg.id)}) + ']');
@@ -1169,15 +1255,72 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
 
             totalScrollersChecked += audit.scrollersChecked;
             const tag = `[${vp.name}/${scheme}/${pg.id}#${step.label}]`;
-            if (audit.docOverflowPx > 1) failures.push(`${tag} doc horizontal overflow: ${audit.docOverflowPx}px`);
-            if (audit.viewRightBleedPx > 1) failures.push(`${tag} view right bleed: ${audit.viewRightBleedPx}px`);
-            if (audit.viewOverflowPx > 1) failures.push(`${tag} view horizontal overflow: ${audit.viewOverflowPx}px`);
-            for (const o of audit.occlusions) failures.push(`${tag} occlusion: ${o}`);
-            for (const c of audit.clippedTabs) failures.push(`${tag} tab-clip: ${c}`);
-            for (const l of audit.textLeaks) failures.push(`${tag} text-leak: ${l}`);
+            const cellFailures: string[] = [];
+            if (audit.docOverflowPx > 1) cellFailures.push(`${tag} doc horizontal overflow: ${audit.docOverflowPx}px`);
+            if (audit.viewRightBleedPx > 1) cellFailures.push(`${tag} view right bleed: ${audit.viewRightBleedPx}px`);
+            if (audit.viewOverflowPx > 1) cellFailures.push(`${tag} view horizontal overflow: ${audit.viewOverflowPx}px`);
+            for (const o of audit.occlusions) cellFailures.push(`${tag} occlusion: ${o}`);
+            for (const c of audit.clippedTabs) cellFailures.push(`${tag} tab-clip: ${c}`);
+            for (const l of audit.textLeaks) cellFailures.push(`${tag} text-leak: ${l}`);
+            failures.push(...cellFailures);
+
+            const cellConsole = consoleErrors.slice(cellConsoleStart);
+            const cellPage = pageErrors.slice(cellPageStart);
+            const cellHttp = httpErrors.slice(cellHttpStart);
+            const cellPassed =
+              cellFailures.length === 0 &&
+              cellConsole.length === 0 &&
+              cellPage.length === 0 &&
+              cellHttp.length === 0;
+            let shot: string | null = null;
+            if (!cellPassed) {
+              shot = await capturePng(
+                `FAIL__${vp.name}__${scheme}__${slugPart(pg.id)}__${slugPart(step.label)}.png`,
+              );
+            } else if (step.index === null) {
+              shot = await capturePng(`${vp.name}__${scheme}__${slugPart(pg.id)}.png`);
+            }
+            cellReports.push({
+              view: pg.id,
+              subtab: step.label,
+              viewport: vp.name,
+              theme: scheme,
+              passed: cellPassed,
+              geometry: audit,
+              console_errors: cellConsole,
+              page_errors: cellPage,
+              http_errors: cellHttp,
+              failures: cellFailures,
+              screenshot: shot,
+            });
           }
         }
       }
+    }
+
+    if (VISUAL_OUT_DIR) {
+      writeFileSync(
+        join(VISUAL_OUT_DIR, 'surface-crawler-report.json'),
+        JSON.stringify(
+          {
+            schema_version: 1,
+            viewports: VIEWPORTS,
+            schemes: SCHEMES,
+            views_total: pages.length,
+            views_walked: walkedViews.size,
+            cells_checked: cellsChecked,
+            scrollers_checked: totalScrollersChecked,
+            unmapped_apis: [...unmappedApis].sort(),
+            console_errors: consoleErrors,
+            page_errors: pageErrors,
+            http_errors: httpErrors,
+            failures,
+            cells: cellReports,
+          },
+          null,
+          2,
+        ) + '\n',
+      );
     }
 
     const summary = [

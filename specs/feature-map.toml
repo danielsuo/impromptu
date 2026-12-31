@@ -1507,6 +1507,22 @@ l2_ui = "na"
 l3_e2e = "na"
 
 [[feature]]
+id = "oss.visual_checks"
+title = "Release-decoupled full Web/PWA and iOS Simulator visual checks"
+surface = "web"
+category = "tool"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [".github/workflows/visual-checks.yml", "tools/verify/visual_checks.sh", "tools/verify/_visual_checks.py"]
+owner_ref = "tools/verify"
+notes = "Runs all frontend and server-backed TS CDP/Chrome suites plus real iOS Simulator WKWebView checks on push/schedule/dispatch without blocking releases, emitting visual-report.json and PNG artifacts."
+[feature.test_layers]
+l1_unit = ["tools/verify/visual_checks_test.py"]
+l2_ui = ["clients/web/tests/surface_crawler_cdp.test.ts", "packages/workbench/ui/tests/omnibox_keyboard_cdp.test.ts", "clients/mobile/tests/zone_a_viewport_cdp.test.ts"]
+l3_e2e = [".github/workflows/visual-checks.yml"]
+
+[[feature]]
 id = "oss.agents_skills_specs"
 title = "Core agent roles, OSS skills, and specs"
 surface = "sdk"

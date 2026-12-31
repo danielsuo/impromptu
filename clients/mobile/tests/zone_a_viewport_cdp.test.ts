@@ -39,6 +39,32 @@ interface ViewportSpec {
   readonly shoot?: boolean;
 }
 
+function parseExtraViewports(raw: string | undefined): readonly ViewportSpec[] {
+  const spec = raw?.trim();
+  if (!spec) return [];
+  return spec.split(',').map((s) => s.trim()).filter(Boolean).map((tok) => {
+    const m = /^(\d{2,5})[xX](\d{2,5})$/.exec(tok);
+    if (!m) {
+      throw new Error(`invalid IMP_MOBILE_EXTRA_VIEWPORTS entry ${JSON.stringify(tok)} (expected WxH)`);
+    }
+    const width = Number(m[1]!);
+    const height = Number(m[2]!);
+    if (width < 100 || height < 100) {
+      throw new Error(`invalid IMP_MOBILE_EXTRA_VIEWPORTS dimensions ${tok} (expected >= 100px)`);
+    }
+    const mobile = width <= 600 || height <= 500;
+    const landscape = width > height;
+    return {
+      width,
+      height,
+      mobile,
+      insetTop: mobile && !landscape ? 59 : 0,
+      insetBottom: mobile ? (landscape ? 21 : 34) : 0,
+      shoot: true,
+    };
+  });
+}
+
 const VIEWPORTS: readonly ViewportSpec[] = [
   { width: 375, height: 812, mobile: true, insetTop: 47, insetBottom: 34 },
   { width: 390, height: 844, mobile: true, insetTop: 59, insetBottom: 34, shoot: true },
@@ -47,6 +73,7 @@ const VIEWPORTS: readonly ViewportSpec[] = [
   { width: 443, height: 862, mobile: true, insetTop: 59, insetBottom: 34, shoot: true },
   { width: 768, height: 1024, mobile: true, insetTop: 24, insetBottom: 20, shoot: true },
   { width: 1440, height: 900, mobile: false, insetTop: 0, insetBottom: 0, shoot: true },
+  ...parseExtraViewports(process.env['IMP_MOBILE_EXTRA_VIEWPORTS']),
 ];
 
 const SAMPLE_HANDSHAKE = {
@@ -1027,6 +1054,7 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
       assert.equal(obGeo.overflowPx, 0, `onboarding overflow @ ${vp.width}`);
       assert.ok(Math.max(...obGeo.urlBtnTops) - Math.min(...obGeo.urlBtnTops) <= 1,
         `URL actions must stay on 1 row @ ${vp.width}: ${JSON.stringify(obGeo.urlBtnTops)}`);
+      if (obGeo.ctaBottom > obGeo.dockTop) await shoot('FAIL__onboarding-cta', vp);
       assert.ok(obGeo.ctaBottom <= obGeo.dockTop,
         `primary CTA clipped by main bottom @ ${vp.width}: bottom=${obGeo.ctaBottom} mainBottom=${obGeo.dockTop}`);
       assert.equal(obGeo.ctaHitOk, true, `primary CTA occluded @ ${vp.width}`);
