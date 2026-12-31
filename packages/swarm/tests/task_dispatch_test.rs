@@ -15691,3 +15691,399 @@ async fn dag_reconcile_holds_non_human_waits_and_unblocks_on_clear() {
 
     spawn.handle().shutdown_all().await;
 }
+
+/// Regression tests for `preserve_node_owner` emitting `OMITTED_ACTOR` on foreign/`"store"`-owned
+/// live node updates across `StoreSessionAuth` / RPC store auth + `ProtectedWrites`:
+/// - `store`-owned & `human:*`-owned task claim, failure annotation/parking, `dag_reconcile` unblock,
+///   worker stop/resume, approved-task close (`status:done`), and `task_leases` overlay/claim/release
+///   all succeed for `agent:lead` with zero `ops_claim_reserved_store` or owner-takeover rejections,
+///   preserve persisted `node.owner`, and stamp `node.put` event `actor = "agent:lead"`.
+#[tokio::test]
+async fn store_and_human_owned_tasks_dispatch_park_unblock_stop_resume_and_close_over_rpc_auth() {
+    use impromptu_core::state::{
+        CommitError, Precondition, OMITTED_ACTOR, POLICY_TABLE_RULES, POLICY_TAG_RULES,
+    };
+    use impromptu_store::rpc_server::{
+        build_store_registry_with_auth, OpenedStore, StoreServerAuth, StoreServerOpener,
+        StoreSessionAuth,
+    };
+    use impromptu_store::{
+        mint_store_auth_token, ProtectedWrites, RpcStoreBackend, StoreOpenParams,
+    };
+    use impromptu_swarm::dag_reconcile::{DagReconcileConfig, DagReconcileReason};
+    use impromptu_swarm::host_placement::RunnerExecutionProfile;
+    use impromptu_swarm::task_dispatch::{
+        acquire_task_lease_atomic, install_task_leases_policy_overlay, reap_expired_task_leases,
+        AcquireTaskLeaseReq,
+    };
+    use impromptu_swarm::{swarm_protected_writes_rules, TAG_CIRCUIT_OPEN, TAG_PARKED};
+
+    struct SharedStoreOpener(Store);
+    impl StoreServerOpener for SharedStoreOpener {
+        fn open(
+            &self,
+            _params: &StoreOpenParams,
+        ) -> Result<OpenedStore, impromptu_core::rpc::RpcError> {
+            Ok(OpenedStore {
+                backend: self.0.backend().clone(),
+                backend_name: "memory".into(),
+                path: None,
+                shared_hooks: self.0.hooks().cloned(),
+            })
+        }
+    }
+
+    let root = TempDir::new().unwrap();
+    let base_store = in_memory_store();
+    let mut pw = ProtectedWrites::default().with_rules(swarm_protected_writes_rules());
+    pw.mutable_tag_prefixes.push("status:".into());
+    pw.mutable_tag_prefixes.push("parked".into());
+    pw.mutable_tag_prefixes.push("circuit_open".into());
+    base_store.install_hook_plugin(&pw).expect("install ProtectedWrites");
+    base_store.install_hook_plugin(&Swarm::default()).expect("install Swarm");
+
+    let secret = [0x42u8; 32];
+    // 64-hex admin token matches the real OOP supervisor `StoreSessionAuth::Admin` session
+    // (required for `ActorBridge` worker-actor `delegated_tags`, while still enforcing
+    // `ops_claim_reserved_store` on every external commit); we also open a strict
+    // principal-bound `agent:lead` RPC client below to verify non-admin RPC calls too.
+    let admin_token: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+    let lead_token = mint_store_auth_token(&secret, Some("rpc-owner-preserve"), "agent:lead")
+        .expect("mint agent:lead token");
+    let alice_token = mint_store_auth_token(&secret, Some("rpc-owner-preserve"), "human:alice")
+        .expect("mint human:alice token");
+
+    let connect_rpc = |base: &Store, token: String, caller: &str, multi_user: bool| -> Store {
+        let opener: Arc<dyn StoreServerOpener> = Arc::new(SharedStoreOpener(base.clone()));
+        let mut srv_auth =
+            StoreServerAuth::with_secret(secret, Some("rpc-owner-preserve".into()))
+                .with_primary_target(":inproc:")
+                .with_multi_user(multi_user);
+        if let Some(h) = base.hooks() {
+            srv_auth = srv_auth.with_preinstalled_hooks(Arc::clone(h));
+        }
+        let rpc_be = RpcStoreBackend::connect_in_process_registry_with_token(
+            move |sd| {
+                build_store_registry_with_auth("store-test", Some("0.1.0"), opener, srv_auth, sd)
+            },
+            Some(token),
+            StoreOpenParams { target: ":inproc:".into(), ..Default::default() },
+        )
+        .expect("connect rpc store");
+        Store::from_backend_unhooked(Arc::new(rpc_be)).with_caller(Caller::raw(caller))
+    };
+
+    let seed_task = |id: &str, owner: &Caller, status: &str, extra_tags: &[&str], extra: Value| {
+        let mut tags = vec!["task".to_string(), format!("status:{status}")];
+        tags.extend(extra_tags.iter().map(|t| (*t).to_string()));
+        let mut body = json!({
+            "title": format!("Task {id}"),
+            "description": format!("Execute {id}"),
+            "status": status,
+            "priority": 1,
+            "channel": "impromptu",
+            "file_scopes": [format!("src/{id}.rs")],
+        });
+        if let (Some(dst), Some(src)) = (body.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        base_store
+            .node_put(
+                owner,
+                NodePutReq { id: Some(id.into()), tags, body, expected_version: None },
+            )
+            .expect("seed task");
+    };
+
+    // Edge case 1 & 3: live `status:todo` tasks owned by `"store"` (with `"store"`-sourced
+    // `status:todo` tag) and `"human:alice"`, plus a `"store"`-owned dependency-blocked task and
+    // a `"store"`-owned approved task ready to close.
+    seed_task("t-store-claim", &Caller::store(), "todo", &[], json!({}));
+    seed_task("t-human-claim", &Caller::new("human:alice"), "todo", &[], json!({}));
+    seed_task("t-store-dep-done", &Caller::store(), "done", &[], json!({}));
+    seed_task(
+        "t-store-unblock",
+        &Caller::store(),
+        "blocked",
+        &[],
+        json!({ "blocked_kind": "dependency", "blocked_reason": "waiting on dep" }),
+    );
+    base_store
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[CommitOp::PutEdge {
+                actor: STORE_PRINCIPAL.into(),
+                src: "t-store-unblock".into(),
+                dst: Handle::Node("t-store-dep-done".into()),
+                kind: Some(EDGE_KIND_DEPENDS_ON.into()),
+            }],
+        )
+        .unwrap();
+    seed_task(
+        "t-store-approved",
+        &Caller::store(),
+        "approved",
+        &[],
+        json!({ "required_approvals": 0 }),
+    );
+    // Pre-seed policy nodes as `"store"` so `install_task_leases_policy_overlay` updates live
+    // `"store"`-owned nodes over RPC auth.
+    for pid in [POLICY_TAG_RULES, POLICY_TABLE_RULES] {
+        base_store
+            .node_put(
+                &Caller::store(),
+                NodePutReq {
+                    id: Some(pid.into()),
+                    tags: vec!["kind:policy".into()],
+                    body: json!({}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    }
+
+    let rpc_store = connect_rpc(&base_store, admin_token, "agent:lead", false);
+    let lead_principal_rpc = connect_rpc(&base_store, lead_token, "agent:lead", false);
+    let alice_principal_rpc = connect_rpc(&base_store, alice_token, "human:alice", false);
+    let remote = Arc::new(VetoingRemote {
+        fail_err: Mutex::new(None),
+        spawn_calls: AtomicUsize::new(0),
+    });
+    let sc = SpawnConfig {
+        self_principal: "lead".into(),
+        is_lead: true,
+        persistent: false,
+        default_scheme: "mock".into(),
+        state_dir: Some(root.path().join("spawn_state")),
+        remotes: vec![Arc::clone(&remote) as Arc<dyn RemoteTransport>],
+        ..SpawnConfig::default()
+    };
+    let spawn = Spawn::new(sc);
+    let bridge = ActorBridge::new(
+        ActorBridgeConfig::new(support::wrap_test_store(rpc_store.clone()), spawn.handle())
+            .with_store_host(support::test_swarm_store_host()),
+    );
+    let mut ctx = Context::new();
+    spawn.register(&mut ctx).expect("register Spawn");
+    bridge.register(&mut ctx).expect("register ActorBridge");
+
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 4,
+        max_consecutive_failures: 2,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        dag_reconcile: DagReconcileConfig {
+            enabled: true,
+            interval_secs: 1,
+            ..DagReconcileConfig::default()
+        },
+        ..TaskDispatchConfig::default()
+    };
+    let dispatcher = TaskDispatcher::new(rpc_store.clone(), spawn.handle(), cfg).unwrap();
+
+    // Sweep 1: unblocks `t-store-unblock`, claims `t-store-claim`, `t-human-claim`,
+    // `t-store-unblock`, and closes `t-store-approved` to `status:done`, all over RPC auth.
+    let rep1 = dispatcher.run_once_at(10_000).await.unwrap();
+    assert!(rep1.failed.is_empty(), "unexpected RPC dispatch failures: {:?}", rep1.failed);
+    let sum1 = rep1.dag_reconcile.as_ref().expect("boot dag_reconcile ran");
+    assert_eq!(sum1.trigger, DagReconcileReason::Boot);
+    assert!(
+        sum1.unblocked.contains(&"t-store-unblock".to_string()),
+        "store-owned dependency leaf must unblock via dag_reconcile: {:?}",
+        sum1.unblocked
+    );
+    let disp_ids: HashSet<&str> = rep1.dispatched.iter().map(|d| d.task_id.as_str()).collect();
+    for expected in ["t-store-claim", "t-human-claim", "t-store-unblock"] {
+        assert!(disp_ids.contains(expected), "missing dispatched task {expected}: {disp_ids:?}");
+    }
+    assert!(
+        rep1.promoted.contains(&"t-store-approved".to_string()),
+        "store-owned approved task must close to done: {:?}",
+        rep1.promoted
+    );
+
+    let store_claimed = base_store.node_get("t-store-claim").unwrap().unwrap();
+    assert_eq!(store_claimed.owner, STORE_PRINCIPAL);
+    assert!(store_claimed.has_tag("status:in_progress"));
+    let human_claimed = base_store.node_get("t-human-claim").unwrap().unwrap();
+    assert_eq!(human_claimed.owner, "human:alice");
+    assert!(human_claimed.has_tag("status:in_progress"));
+    let store_unblocked = base_store.node_get("t-store-unblock").unwrap().unwrap();
+    assert_eq!(store_unblocked.owner, STORE_PRINCIPAL);
+    assert!(store_unblocked.has_tag("status:in_progress"));
+    let store_done = base_store.node_get("t-store-approved").unwrap().unwrap();
+    assert_eq!(store_done.owner, STORE_PRINCIPAL);
+    assert!(store_done.has_tag("status:done"));
+
+    // Hooked store stamps `node.put` event `actor = "agent:lead"` for all updated foreign nodes.
+    let evs = base_store.events_since(0, Some(512)).unwrap();
+    for tid in ["t-store-claim", "t-human-claim", "t-store-unblock", "t-store-approved"] {
+        let last_put = evs
+            .iter()
+            .rev()
+            .find(|ev| ev.kind == "node.put" && ev.target == tid)
+            .unwrap_or_else(|| panic!("missing node.put event for {tid}"));
+        assert_eq!(
+            last_put.actor, "agent:lead",
+            "hooked store must stamp agent:lead as node.put actor for {tid}"
+        );
+    }
+
+    // Stop and resume the `store`-owned worker over RPC auth (exercises stop/resume call sites).
+    let store_worker = rep1
+        .dispatched
+        .iter()
+        .find(|d| d.task_id == "t-store-claim")
+        .unwrap()
+        .worker_id
+        .clone();
+    let stopped = dispatcher
+        .stop_worker(&store_worker, "human:alice", Some("pause check"))
+        .await
+        .expect("stop store-owned worker over RPC auth");
+    assert_eq!(stopped.task_id.as_deref(), Some("t-store-claim"));
+    let after_stop = base_store.node_get("t-store-claim").unwrap().unwrap();
+    assert_eq!(after_stop.owner, STORE_PRINCIPAL);
+    assert!(after_stop.has_tag(TAG_PARKED));
+    let resumed = dispatcher
+        .resume_worker(&store_worker)
+        .await
+        .expect("resume store-owned worker over RPC auth");
+    assert_eq!(resumed.task_id.as_deref(), Some("t-store-claim"));
+    let after_resume = base_store.node_get("t-store-claim").unwrap().unwrap();
+    assert_eq!(after_resume.owner, STORE_PRINCIPAL);
+    assert!(!after_resume.has_tag(TAG_PARKED));
+
+    // Edge case 1 (failure annotation + circuit_open): force spawn failure on a `store`-owned task
+    // and prove both failure annotation and `parked` + `circuit_open` tags land on the task node.
+    seed_task("t-store-fail", &Caller::store(), "todo", &[], json!({}));
+    *remote.fail_err.lock().unwrap() = Some("forced spawn failure".into());
+    let f1 = dispatcher.run_once_at(20_000).await.unwrap();
+    assert!(
+        f1.failed.iter().any(|id| id == "t-store-fail"),
+        "expected failure on t-store-fail: {:?}",
+        f1.failed
+    );
+    let after_f1 = base_store.node_get("t-store-fail").unwrap().unwrap();
+    assert_eq!(after_f1.owner, STORE_PRINCIPAL);
+    assert_eq!(after_f1.body["consecutive_failures"], json!(1));
+    assert_eq!(
+        after_f1.body["last_dispatch_error"].as_str(),
+        Some("worker spawn failed: forced spawn failure")
+    );
+
+    let f2 = dispatcher.run_once_at(100_000).await.unwrap();
+    assert!(
+        f2.circuit_opened.contains(&"t-store-fail".to_string()),
+        "expected circuit_open on t-store-fail: {:?}",
+        f2.circuit_opened
+    );
+    let after_f2 = base_store.node_get("t-store-fail").unwrap().unwrap();
+    assert_eq!(after_f2.owner, STORE_PRINCIPAL);
+    assert!(after_f2.has_tag(TAG_PARKED), "parked tag must land on store-owned task: {:?}", after_f2.tags);
+    assert!(
+        after_f2.has_tag(TAG_CIRCUIT_OPEN),
+        "circuit_open tag must land on store-owned task: {:?}",
+        after_f2.tags
+    );
+    assert_eq!(after_f2.body["circuit_open"], json!(true));
+    assert_eq!(after_f2.body["status"], json!("blocked"));
+    *remote.fail_err.lock().unwrap() = None;
+
+    // Edge case 2: `install_task_leases_policy_overlay` (as human admin over strict principal-bound
+    // RPC auth, since `policy:*` is protected against agents), plus `acquire_task_lease_atomic` and
+    // `reap_expired_task_leases` (as `agent:lead` over strict principal-bound RPC auth) on
+    // `"store"`-owned nodes.
+    let alice = Caller::raw("human:alice");
+    install_task_leases_policy_overlay(&alice_principal_rpc, &alice)
+        .expect("install_task_leases_policy_overlay on store-owned policy nodes over RPC auth");
+    for pid in [POLICY_TAG_RULES, POLICY_TABLE_RULES] {
+        let pnode = base_store.node_get(pid).unwrap().unwrap();
+        assert_eq!(pnode.owner, STORE_PRINCIPAL, "policy node {pid} owner must remain store");
+    }
+
+    let lead = Caller::raw("agent:lead");
+    seed_task("t-store-lease", &Caller::store(), "todo", &[], json!({}));
+    let profile = RunnerExecutionProfile::shared("runner-rpc-1").unwrap();
+    let lease = acquire_task_lease_atomic(
+        &lead_principal_rpc,
+        &lead,
+        AcquireTaskLeaseReq {
+            profile: &profile,
+            receipt_verifier: None,
+            is_remote_shared_store: false,
+            task_id: "t-store-lease",
+            worker_principal: "agent:worker-rpc-1",
+            lease_ttl_ms: 5_000,
+            now_ms: 40_000,
+            extra_ops: Vec::new(),
+        },
+    )
+    .expect("acquire_task_lease_atomic on store-owned task over RPC auth");
+    assert_eq!(lease.task_id, "t-store-lease");
+    let leased_node = base_store.node_get("t-store-lease").unwrap().unwrap();
+    assert_eq!(leased_node.owner, STORE_PRINCIPAL);
+    assert!(leased_node.has_tag("status:in_progress"));
+
+    let reaped = reap_expired_task_leases(&lead_principal_rpc, &lead, 50_000)
+        .expect("reap_expired_task_leases on store-owned task over RPC auth");
+    assert_eq!(reaped, vec!["t-store-lease".to_string()]);
+    let reaped_node = base_store.node_get("t-store-lease").unwrap().unwrap();
+    assert_eq!(reaped_node.owner, STORE_PRINCIPAL);
+    assert!(reaped_node.has_tag("status:todo"));
+
+    // Edge case 4: MultiUser `StoreSessionAuth::authorize_commit_with_mode(..., true)` accepts the
+    // `OMITTED_ACTOR` update for explicit `agent:lead` while still rejecting raw `owner: "store"`.
+    let mu_srv = StoreServerAuth::with_secret(secret, Some("mu-owner-preserve".into()))
+        .with_multi_user(true);
+    let mu_sess =
+        StoreSessionAuth::for_principal(mu_srv, "agent:lead").expect("multi-user session");
+    let ok_ops = [CommitOp::PutNode {
+        id: Some("t-store-lease".into()),
+        tags: vec!["task".into(), "status:in_progress".into()],
+        owner: OMITTED_ACTOR.into(),
+        body: json!({ "status": "in_progress" }),
+    }];
+    let (auth_caller, _) = mu_sess
+        .authorize_commit_with_mode(Some("agent:lead"), &ok_ops, &[], true)
+        .expect("multi-user auth must accept OMITTED_ACTOR update for agent:lead");
+    assert_eq!(auth_caller.principal, "agent:lead");
+
+    let bad_ops = [CommitOp::PutNode {
+        id: Some("t-store-lease".into()),
+        tags: vec!["task".into(), "status:in_progress".into()],
+        owner: STORE_PRINCIPAL.into(),
+        body: json!({ "status": "in_progress" }),
+    }];
+    let bad_err = mu_sess
+        .authorize_commit_with_mode(Some("agent:lead"), &bad_ops, &[], true)
+        .expect_err("multi-user auth must still reject raw owner='store'");
+    assert!(
+        matches!(bad_err, CommitError::PermissionDenied(ref m) if m.contains("reserved principal 'store'")),
+        "unexpected error for raw owner='store': {bad_err:?}"
+    );
+
+    // Also verify `scoped_store` with `StoreSessionAuth::for_principal` preserves `owner = "store"`
+    // when committing an `OMITTED_ACTOR` CAS update.
+    let scoped = mu_sess.scoped_store(base_store.clone());
+    let cur = base_store.node_get("t-store-lease").unwrap().unwrap();
+    scoped
+        .commit_as(
+            &lead,
+            &[Precondition::NodeVersion { id: cur.id.clone(), expected: cur.version }],
+            &[CommitOp::PutNode {
+                id: Some(cur.id.clone()),
+                tags: cur.tags.clone(),
+                owner: OMITTED_ACTOR.into(),
+                body: cur.body.clone(),
+            }],
+        )
+        .expect("scoped_store OMITTED_ACTOR update must succeed");
+    assert_eq!(base_store.node_get("t-store-lease").unwrap().unwrap().owner, STORE_PRINCIPAL);
+
+    spawn.handle().shutdown_all().await;
+}

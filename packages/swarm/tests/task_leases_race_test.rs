@@ -1853,10 +1853,11 @@ fn policy_overlay_enforces_integrity_cas_tombstone_preservation_and_idempotency(
         assert_eq!(after.body, bad_body);
     }
 
-    // Preserves existing owner (including in raw emitted PutNode before StoreHooks stamps the
-    // event actor), extra tags, and unrelated rules/tables; second identical call performs 0
-    // commits (no version bump). Run both unhooked (to inspect explicit preconditions and raw
-    // PutNode.owner) and hooked (to exercise ProtectedWrites and declarative policy validation).
+    // Preserves persisted existing owner (`human:alice`), extra tags, and unrelated rules/tables;
+    // `preserve_node_owner` emits `OMITTED_ACTOR` for foreign-owned live updates, which local
+    // `Store::commit_direct` (unhooked) and `StoreHooks` (hooked) finalize to the authenticated
+    // caller (`human:bob`) for the `node.put` event actor while backends preserve `prev.owner`.
+    // Second identical call performs 0 commits (no version bump).
     for hooked in [false, true] {
         let base = in_memory_store();
         base.node_put(
@@ -1895,11 +1896,12 @@ fn policy_overlay_enforces_integrity_cas_tombstone_preservation_and_idempotency(
                 id: POLICY_TABLE_RULES.into(),
                 expected: 1,
             }));
-            if !hooked {
-                for op in ops {
-                    if let CommitOp::PutNode { owner, .. } = op {
-                        assert_eq!(owner, "human:alice", "PutNode must preserve existing owner");
-                    }
+            for op in ops {
+                if let CommitOp::PutNode { owner, .. } = op {
+                    assert_eq!(
+                        owner, "human:bob",
+                        "local Store must finalize OMITTED_ACTOR to caller (hooked={hooked})"
+                    );
                 }
             }
         }

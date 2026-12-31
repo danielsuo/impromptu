@@ -95,11 +95,12 @@ use impromptu_core::tool::{FuncToolExt, ToolInvocation};
 use impromptu_core::state::resolve_store_members_caller_auth;
 use impromptu_core::state::{is_effective_multi_user_backend, owned_agent_namespace_owner};
 use impromptu_core::state::{
-    encode_scope_segment, is_valid_store_uid, next_node_id, normalize_tags, opt_trimmed_str, Caller,
-    ColSpec, ColType, CommitError, CommitOp, CommitProvenance, CommitResult, Edge, Filter, FilterOp,
-    Handle, Node, NodeQuery, OrderBy, Precondition, RowData, SqlVal, StoreEvent, StoreRead,
-    StoreReadResult, StoreRecord, StoreSubscription, TableQuery, TableSpec, MAX_SNAPSHOT_READS,
-    POLICY_TABLE_RULES, POLICY_TAG_RULES, STORE_PRINCIPAL,
+    encode_scope_segment, is_store_principal, is_valid_store_uid, next_node_id, normalize_tags,
+    opt_trimmed_str, Caller, ColSpec, ColType, CommitError, CommitOp, CommitProvenance,
+    CommitResult, Edge, Filter, FilterOp, Handle, Node, NodeQuery, OrderBy, Precondition, RowData,
+    SqlVal, StoreEvent, StoreRead, StoreReadResult, StoreRecord, StoreSubscription, TableQuery,
+    TableSpec, MAX_SNAPSHOT_READS, OMITTED_ACTOR, POLICY_TABLE_RULES, POLICY_TAG_RULES,
+    STORE_PRINCIPAL,
 };
 use impromptu_core::store_table;
 use crate::store_rules::hmac_sha256;
@@ -4129,10 +4130,15 @@ struct TaskFailure<'a> {
     stale_worker_id: Option<&'a str>,
 }
 
+/// Preserves an existing node's `owner` on CAS-guarded `PutNode` updates without sending a foreign
+/// or reserved `"store"` principal over external `store/commit` RPCs (where `OMITTED_ACTOR`
+/// preserves the stored owner on live updates and resolves to `caller` on revive).
 pub(crate) fn preserve_node_owner(node: &Node, fallback: &Caller) -> String {
     let trimmed = node.owner.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || node.deleted {
         fallback.principal.clone()
+    } else if trimmed != fallback.principal.trim() && !is_store_principal(&fallback.principal) {
+        OMITTED_ACTOR.to_string()
     } else {
         trimmed.to_string()
     }
@@ -19923,5 +19929,56 @@ mod prompt_bounds_tests {
                 "packages/swarm/src/task_dispatch.rs".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn preserve_node_owner_emits_omitted_actor_for_foreign_or_store_owners() {
+        use impromptu_core::state::OMITTED_ACTOR;
+
+        let mk = |owner: &str, deleted: bool| Node {
+            id: "task-owner-1".into(),
+            tags: vec![TAG_TASK.into(), "status:todo".into()],
+            owner: owner.into(),
+            body: json!({ "status": "todo" }),
+            version: 1,
+            updated_at: 1_000,
+            deleted,
+        };
+        let lead = Caller::new("agent:lead");
+        let alice = Caller::new("human:alice");
+        let store_caller = Caller::store();
+
+        // Foreign / reserved `"store"` owners on live nodes emit `OMITTED_ACTOR` for non-store callers.
+        for owner in ["store", " store ", "human:owner", "agent:other"] {
+            assert_eq!(
+                preserve_node_owner(&mk(owner, false), &lead),
+                OMITTED_ACTOR,
+                "expected OMITTED_ACTOR for owner={owner:?} with caller=agent:lead"
+            );
+        }
+        assert_eq!(preserve_node_owner(&mk("store", false), &alice), OMITTED_ACTOR);
+
+        // Same owner (with or without surrounding whitespace) or empty/whitespace owner keeps caller.
+        for owner in ["agent:lead", " agent:lead ", "", "   "] {
+            assert_eq!(
+                preserve_node_owner(&mk(owner, false), &lead),
+                "agent:lead",
+                "expected caller principal for owner={owner:?}"
+            );
+        }
+
+        // In-process `Caller::store()` preserves the trimmed owner verbatim.
+        assert_eq!(preserve_node_owner(&mk("human:alice", false), &store_caller), "human:alice");
+        assert_eq!(preserve_node_owner(&mk(" store ", false), &store_caller), "store");
+        assert_eq!(preserve_node_owner(&mk("", false), &store_caller), "store");
+
+        // Deleted/tombstoned nodes never emit a foreign or reserved `"store"` owner for external callers.
+        for owner in ["store", "human:owner", "agent:other"] {
+            let eff = preserve_node_owner(&mk(owner, true), &lead);
+            assert!(
+                eff == OMITTED_ACTOR || eff == lead.principal,
+                "deleted node must not emit foreign owner {owner:?}, got {eff:?}"
+            );
+        }
     }
 }
