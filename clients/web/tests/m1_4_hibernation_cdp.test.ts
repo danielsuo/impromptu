@@ -13,14 +13,14 @@
 
 import assert from 'node:assert/strict';
 import {type ChildProcess, spawn} from 'node:child_process';
-import {existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {createServer as createHttpServer, type Server, type ServerResponse} from 'node:http';
 import {type AddressInfo, createServer as createNetServer} from 'node:net';
 import {dirname, extname, join, resolve} from 'node:path';
 import {describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
 
-import {findChromeBin, resolveTmpParent} from './craft_tier_a.ts';
+import {findChromeBin, resolveTmpParent, stopChromeAndCleanProfile} from './craft_tier_a.ts';
 import {dsCommit} from './direct_store_seed.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -154,20 +154,9 @@ async function openCdp(wsUrl: string): Promise<Cdp> {
   };
 }
 
-async function stopProc(proc: ChildProcess | null): Promise<void> {
-  if (!proc || proc.exitCode !== null) return;
-  proc.kill('SIGTERM');
-  await Promise.race([new Promise((r) => proc.once('exit', r)), new Promise((r) => setTimeout(r, 2000))]);
-  if (proc.exitCode === null) {
-    proc.kill('SIGKILL');
-    await Promise.race([new Promise((r) => proc.once('exit', r)), new Promise((r) => setTimeout(r, 1500))]);
-  }
-}
-
 async function launchChrome(): Promise<{ cdp: Cdp; stop: () => Promise<void> }> {
   assert.ok(CHROME, 'Chrome binary required');
   const tmp = mkdtempSync(join(resolveTmpParent(), 'imp-m14-chr-'));
-  const cPort = await allocPort();
   const proc = spawn(
     CHROME,
     [
@@ -175,40 +164,69 @@ async function launchChrome(): Promise<{ cdp: Cdp; stop: () => Promise<void> }> 
       '--no-sandbox',
       '--disable-gpu',
       '--disable-dev-shm-usage',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--no-proxy-server',
+      '--disable-background-networking',
+      '--disable-extensions',
+      '--disable-sync',
+      '--disable-dbus',
+      '--password-store=basic',
       '--disable-frame-rate-limit',
       '--disable-gpu-vsync',
-      `--remote-debugging-port=${cPort}`,
+      '--remote-debugging-port=0',
       `--user-data-dir=${tmp}`,
       'about:blank',
     ],
-    { stdio: 'ignore' },
+    {
+      stdio: ['ignore', 'ignore', 'pipe'],
+      env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: 'disabled:', XDG_RUNTIME_DIR: tmp },
+    },
   );
-  let wsUrl = '';
-  for (let i = 0; i < 120 && !wsUrl; i++) {
-    try {
-      const list = (await (await fetch(`http://127.0.0.1:${cPort}/json/list`)).json()) as Array<{ type?: string; webSocketDebuggerUrl?: string }>;
-      wsUrl = list.find((t) => t.type === 'page')?.webSocketDebuggerUrl ?? '';
-    } catch { /* retry */ }
-    if (!wsUrl) await new Promise((r) => setTimeout(r, 50));
+  let stderrTail = '';
+  let cPort = 0;
+  proc.stderr?.on('data', (chunk: Buffer) => {
+    const next = stderrTail + chunk.toString('utf8');
+    if (!cPort) {
+      const m = /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//.exec(next);
+      if (m) cPort = Number(m[1]);
+    }
+    stderrTail = next.slice(-2048);
+  });
+  let cdp: Cdp | null = null;
+  try {
+    let wsUrl = '';
+    const deadline = Date.now() + 30_000;
+    while (!wsUrl && Date.now() < deadline && proc.exitCode === null && proc.signalCode === null) {
+      if (cPort) {
+        try {
+          const list = (await (await fetch(`http://127.0.0.1:${cPort}/json/list`)).json()) as Array<{ type?: string; webSocketDebuggerUrl?: string }>;
+          wsUrl = list.find((t) => t.type === 'page')?.webSocketDebuggerUrl ?? '';
+        } catch { /* retry */ }
+      }
+      if (!wsUrl) await new Promise((r) => setTimeout(r, 50));
+    }
+    if (!wsUrl) {
+      throw new Error(`Chrome CDP did not start (exit=${proc.exitCode}, signal=${proc.signalCode}): ${stderrTail.trim()}`);
+    }
+    cdp = await openCdp(wsUrl);
+    await Promise.all([
+      cdp.send('Page.enable'),
+      cdp.send('Runtime.enable'),
+      cdp.send('Network.enable'),
+      cdp.send('Performance.enable'),
+    ]);
+  } catch (err) {
+    try { cdp?.close(); } catch { /* ignore */ }
+    await stopChromeAndCleanProfile(proc, tmp);
+    throw err;
   }
-  if (!wsUrl) {
-    proc.kill('SIGKILL');
-    rmSync(tmp, { recursive: true, force: true });
-    throw new Error('Chrome CDP did not start');
-  }
-  const cdp = await openCdp(wsUrl);
-  await Promise.all([
-    cdp.send('Page.enable'),
-    cdp.send('Runtime.enable'),
-    cdp.send('Network.enable'),
-    cdp.send('Performance.enable'),
-  ]);
+  const activeCdp = cdp;
   return {
-    cdp,
+    cdp: activeCdp,
     stop: async () => {
-      try { cdp.close(); } catch { /* ignore */ }
-      await stopProc(proc);
-      try { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch { /* ignore */ }
+      try { activeCdp.close(); } catch { /* ignore */ }
+      await stopChromeAndCleanProfile(proc, tmp);
     },
   };
 }
@@ -425,9 +443,10 @@ async function startHarnessServer(): Promise<{
 describe('M1.4 global P0/P1/P2 scheduler & 3-state view hibernation (Chrome CDP)', () => {
   it('1. hermetic Workbench CDP: P0/P1/P2 lanes, EC1-EC5, 6-view tour LRU, < 64 KiB snapshots, draft/scroll restore & bounded DOM/listeners', { skip: CHROME_SKIP }, async () => {
     const srv = await startHarnessServer();
-    const chr = await launchChrome();
-    const { cdp } = chr;
+    let chr: Awaited<ReturnType<typeof launchChrome>> | null = null;
     try {
+      chr = await launchChrome();
+      const { cdp } = chr;
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
       await cdp.send('Page.navigate', { url: `${srv.baseUrl}/` });
       const deadline = Date.now() + 15_000;
@@ -933,8 +952,7 @@ describe('M1.4 global P0/P1/P2 scheduler & 3-state view hibernation (Chrome CDP)
       `) as number;
       assert.equal(afterSignOut, 0, 'signOut must wipe hibernated L1 snapshots');
     } finally {
-      await chr.stop();
-      await srv.stop();
+      try { await chr?.stop(); } finally { await srv.stop(); }
     }
   });
 
@@ -1282,9 +1300,7 @@ describe('M1.4 global P0/P1/P2 scheduler & 3-state view hibernation (Chrome CDP)
         assert.equal(c.cls, 0, `expected user-click CLS=0 on warm revisit to ${c.target}: ${JSON.stringify(c)}`);
       }
     } finally {
-      await chr?.stop();
-      await stopProc(srv);
-      try { rmSync(srvTmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch { /* ignore */ }
+      try { await chr?.stop(); } finally { await stopChromeAndCleanProfile(srv, srvTmp); }
     }
   });
 });

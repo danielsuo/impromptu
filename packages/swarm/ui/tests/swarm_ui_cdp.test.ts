@@ -3035,6 +3035,13 @@ describe('W4 packages/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP
       const { h, coldM, mAc, host } = window.__ad6315;
       const wait = (ms) => new Promise((r) => setTimeout(r, ms));
       const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitUntil = async (pred, label, ms = 3000) => {
+        const end = Date.now() + ms;
+        while (!pred()) {
+          if (Date.now() >= end) throw new Error('timed out waiting for ' + label + ' (search=' + window.location.search + ')');
+          await wait(20);
+        }
+      };
       window.history.pushState({}, '', '/?view=agents');
       window.dispatchEvent(new PopStateEvent('popstate'));
       await wait(60);
@@ -3058,15 +3065,18 @@ describe('W4 packages/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP
       await frames();
       const revRow = list.querySelector('.swarm-agent-row[tabindex="0"]') || midRow;
       revRow.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
-      await wait(60);
+      await waitUntil(() => window.location.search.includes('agent='), 'Enter agent navigation');
       const enterUrl = window.location.search;
       window.history.back();
-      await wait(80);
+      await waitUntil(
+        () => window.location.search === '?view=agents' && host.querySelector('.swarm-agents')?.dataset.mode === 'roster',
+        'history.back() to roster',
+      );
       await frames();
       const spaceRow = list.querySelector('.swarm-agent-row[tabindex="0"]') || revRow;
       spaceRow.focus();
       spaceRow.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
-      await wait(60);
+      await waitUntil(() => window.location.search.includes('agent='), 'Space agent navigation');
       const spaceUrl = window.location.search;
       coldM.unmount();
       mAc.abort();
@@ -8685,6 +8695,24 @@ describe('W4 packages/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP
         liveRow.querySelector('[data-part="disclosure-toggle"]').click();
         msgRow.querySelector('[data-part="disclosure-toggle"]').click();
         await settle(120);
+        // Wait for the 150ms disclosure-panel translate3d enter transition to finish so
+        // getBoundingClientRect() is not sampled at a fractional mid-flight offset.
+        const openPanels = [goalRow, liveRow, msgRow].map((r) => r.querySelector('[data-part="disclosure-panel"]'));
+        const panelDeadline = Date.now() + 3000;
+        while (openPanels.some((p) => p.dataset.state !== 'open' || p.getAnimations().length > 0)) {
+          if (Date.now() >= panelDeadline) {
+            throw new Error('disclosure panels did not settle open: ' + JSON.stringify(openPanels.map((p) => [p.dataset.state, p.getAnimations().length])));
+          }
+          const anims = openPanels.flatMap((p) => p.getAnimations());
+          if (anims.length > 0) {
+            await Promise.race([
+              Promise.allSettled(anims.map((a) => a.finished)),
+              new Promise((r) => setTimeout(r, 200)),
+            ]);
+          } else {
+            await new Promise((r) => requestAnimationFrame(r));
+          }
+        }
 
         const interSel = 'a[href],button,[role="button"],[role="link"],input,select,textarea,summary';
         let nestedInteractive = 0;

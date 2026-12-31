@@ -2132,7 +2132,15 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
   });
 
   it('task-449: live streaming skips duplicate/split dispatches, reuses plain-text DOM, debounces drafts, auto-scrolls overflow unfocused, flushes on stop & recovers from transient network errors', async () => {
+    // Clear persisted omnibox drafts from earlier tests after pagehide so async IDB
+    // hydration cannot restore a stale draft once Send clears the unfocused input.
     await h.cdp.send('Page.navigate', { url: 'about:blank' });
+    for (let i = 0; i < 60; i++) {
+      const href = await h.evalJs<string>('location.href').catch(() => '');
+      if (href === 'about:blank') break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    await h.cdp.send('Storage.clearDataForOrigin', { origin: h.baseUrl, storageTypes: 'local_storage,indexeddb' });
     h.pageErrors.length = 0;
     const noSwScript = await h.cdp.send('Page.addScriptToEvaluateOnNewDocument', {
       source: 'try { delete window.SharedWorker; } catch {}',

@@ -312,15 +312,22 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     assert.deepEqual(await getSlots(), FULL_SLOTS, 'Escape cancels drag without reordering');
     assert.equal(await ev<string>(`return window.__impWorkbench.view.peek();`), 'chat', 'cancelled drag does not navigate');
 
-    // Also verify pointercancel restores drag state & order cleanly.
+    // Also verify pointercancel restores drag state & order cleanly without a snap-back transition.
     await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: tasksPt.x, y: tasksPt.y, button: 'left', buttons: 1, clickCount: 1 });
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: chatPt.x, y: chatPt.y - 4, button: 'left', buttons: 1 });
-    await ev(`window.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 1, bubbles: true }));`);
-    const afterCancel = await ev<{ dragging: string | null; tf: string }>(`
+    await ev(`await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
+    const afterCancel = await ev<{ dragging: string | null; tf: string; anims: number; tr: string }>(`
+      window.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 1, bubbles: true }));
       const nav = document.getElementById('imp-wb-nav');
-      return { dragging: nav.getAttribute('data-dragging'), tf: nav.querySelector('button[data-slot-id="tasks"]').style.transform };
+      const tasks = nav.querySelector('button[data-slot-id="tasks"]');
+      const dragging = nav.getAttribute('data-dragging');
+      const tf = tasks.style.transform;
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const slots = [...nav.children].filter((c) => c.matches('.imp-wb-icon-btn, .imp-wb-slot-host'));
+      const anims = slots.reduce((n, c) => n + c.getAnimations().length, 0);
+      return { dragging, tf, anims, tr: tasks.style.transition };
     `);
-    assert.deepEqual(afterCancel, { dragging: null, tf: '' }, 'pointercancel clears drag state');
+    assert.deepEqual(afterCancel, { dragging: null, tf: '', anims: 0, tr: '' }, 'pointercancel clears drag state without snap-back transition');
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: chatPt.x, y: chatPt.y - 4, button: 'left', clickCount: 1 });
     assert.deepEqual(await getSlots(), FULL_SLOTS, 'pointercancel does not reorder');
 

@@ -1057,8 +1057,9 @@ export class DiffPickerDom {
     }
 
     const items = filterPickerItems(state.picker?.page.items ?? [], state.route.q);
+    const hasPicker = Boolean(state.picker);
     const sig = JSON.stringify([
-      Boolean(state.picker), state.pickerLoading, state.pickerLoadingVisible, state.pickerError, state.pickerScope, state.route.q, state.route.store ?? '', state.offline,
+      hasPicker, !hasPicker && state.pickerLoading, !hasPicker && state.pickerLoadingVisible, state.pickerError, state.pickerScope, state.route.q, state.route.store ?? '', state.offline,
       state.picker?.degraded_stores ?? [],
       items.map((i) => `${i.storeId ?? ''}:${i.storeLabel ?? ''}:${+Boolean(i.isShared)}:${+Boolean(i.cached)}:${i.change_ref}:${i.latest_rev ?? ''}:${i.unresolved_count ?? 0}:${i.updated_at_ms ?? 0}`),
     ]);
@@ -1122,6 +1123,12 @@ export class DiffPickerDom {
       a.append(top, sub);
       return a;
     });
+    const ae = doc.activeElement as HTMLElement | null;
+    const focusRef = ae && this._x!.contains(ae) ? ae.dataset['changeRef'] : undefined;
+    const focusStore = focusRef ? (ae!.dataset['storeId'] ?? '') : '';
     syncChildren(this._x!, rows);
+    if (focusRef) {
+      rows.find((r) => r.dataset['changeRef'] === focusRef && (r.dataset['storeId'] ?? '') === focusStore)?.focus({ preventScroll: true });
+    }
   }
 }

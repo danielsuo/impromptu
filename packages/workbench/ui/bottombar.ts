@@ -2318,7 +2318,8 @@ export function mountWorkbenchBottombar(
         }
         const raf = doc.defaultView?.requestAnimationFrame;
         const clear = (): void => { for (const el of toRestore) if (el.style.transition === 'none') el.style.transition = ''; };
-        if (typeof raf === 'function') raf(clear); else clear();
+        // Double rAF holds transition:none across the current frame's style+paint step.
+        if (typeof raf === 'function') raf(() => raf(clear)); else clear();
       };
 
       const measureBoxes = (items: readonly VisibleNavItem[], vertical: boolean): SlotBox[] =>

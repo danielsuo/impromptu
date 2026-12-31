@@ -1081,7 +1081,11 @@ describe('packages/diff/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
       await evalJs(cdp, `document.querySelector('imp-diff-page [data-part="scroll"]')?.focus?.();`);
       await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
       await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
-      await waitFor(cdp, `!new URL(location.href).searchParams.get('change') && document.activeElement?.getAttribute?.('data-change-ref') === 'review:acme:42'`, 'Escape unwinds diff to picker and restores row focus');
+      await waitFor(
+        cdp,
+        `!new URL(location.href).searchParams.get('change') && !document.querySelector('[data-action="picker-refresh"][loading]') && document.activeElement?.getAttribute?.('data-change-ref') === 'review:acme:42'`,
+        'Escape unwinds diff to picker and restores row focus',
+      );
 
       // Orphan generated-only change stays expanded with warning callout.
       await evalJs(cdp, `await window.__cdp.mounted.dispatcher.dispatch('workbench.view.diff', { change: 'git:orphan', tab: 'files' });`);

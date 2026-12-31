@@ -822,6 +822,7 @@ describe(
 
       const mediaSnap = await cdp!.evalJson<{
         hits: number;
+        switchingCleared: boolean;
         scheme: string;
         contrast: string;
         reducedMotion: boolean;
@@ -830,7 +831,12 @@ describe(
         transitionSec: number;
         slowMoEnterMs: number;
       }>(`(async () => {
-      await new Promise((r) => requestAnimationFrame(r));
+      // Wait for matchMedia delivery and theme.ts's double-rAF [data-theme-switching] guard to clear.
+      for (let i = 0; i < 60; i++) {
+        await new Promise((r) => requestAnimationFrame(r));
+        if (window.__mediaHits >= 1 && !document.documentElement.hasAttribute('data-theme-switching')) break;
+      }
+      const switchingCleared = !document.documentElement.hasAttribute('data-theme-switching');
       const T = window.__theme;
       const snap = T.getResolvedTheme();
       const btn = document.getElementById('btn-md');
@@ -852,6 +858,7 @@ describe(
       T.setUserPrefs({ motionScale: 'system' });
       return {
         hits: window.__mediaHits,
+        switchingCleared,
         scheme: snap.scheme,
         contrast: snap.contrast,
         reducedMotion: snap.reducedMotion,
@@ -865,6 +872,11 @@ describe(
       assert.ok(
         mediaSnap.hits >= 1,
         'OS matchMedia change notified onThemeChange',
+      );
+      assert.equal(
+        mediaSnap.switchingCleared,
+        true,
+        '[data-theme-switching] cleared after OS matchMedia change',
       );
       assert.equal(mediaSnap.scheme, 'dark');
       assert.equal(mediaSnap.contrast, 'more');
