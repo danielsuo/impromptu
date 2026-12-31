@@ -614,7 +614,8 @@ export function resolveWaitingEntryKind(entry: TaskWaitingEntry): TaskWaitingEnt
   return inferWaitingKindFromTarget(entry.target) ?? entry.kind;
 }
 
-function parseWaitingEntries(raw: unknown): readonly TaskWaitingEntry[] {
+/** Parses and normalizes typed `waiting_on` entries from a raw task or pipeline payload. */
+export function parseWaitingEntries(raw: unknown): readonly TaskWaitingEntry[] {
   if (!Array.isArray(raw) || raw.length === 0) return EMPTY_FROZEN_LIST;
   const out: TaskWaitingEntry[] = [];
   for (const item of raw) {
@@ -3110,7 +3111,8 @@ export const TASK_SEARCH_TAGS: readonly PageSearchTag[] = frz([
   { tag: 'proposal', description: 'Proposed grouping', icon: 'folder' },
 ]);
 
-function formatTaskWaitingTag(entry: TaskWaitingEntry): string | null {
+/** Formats a typed `TaskWaitingEntry` into a canonical `waiting:<kind>:<id>` search tag. */
+export function formatTaskWaitingTag(entry: TaskWaitingEntry): string | null {
   const kind = resolveWaitingEntryKind(entry);
   const id = stripAt(entry.target).replace(/^(?:human|agent|role|external):/i, '').trim().toLowerCase();
   if (!id) return null;
@@ -9751,6 +9753,7 @@ async function buildTasksPipelineFromStore(
       change_ref: resolveChangeRef(t, false),
       blocker_category: null,
       blocker_summary: t['blocked_reason'] ?? null,
+      ...(Array.isArray(t['waiting_on']) && t['waiting_on'].length > 0 ? { waiting_on: t['waiting_on'] } : {}),
       tags: Array.isArray(t['tags']) ? t['tags'] : [],
     });
   }

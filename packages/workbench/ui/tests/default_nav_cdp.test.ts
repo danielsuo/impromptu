@@ -10,6 +10,7 @@ import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { dsEnabledPlugins } from '../../../../clients/web/tests/direct_store_seed.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -131,7 +132,7 @@ describe('simplified default Workbench nav & ui.nav_rail user config CDP (task-7
       `window.__impWorkbench && document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="chat"]')`,
       'workbench nav ready',
     );
-    await ev('await window.__impWorkbench.state.ready; await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));');
+    await ev('await Promise.race([window.__impWorkbench.state.ready, new Promise((_, rej) => setTimeout(() => rej(new Error("state.ready timeout")), 15000))]); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));');
   };
 
   const getSlots = (): Promise<string[]> =>
@@ -239,6 +240,7 @@ describe('simplified default Workbench nav & ui.nav_rail user config CDP (task-7
     assert.ok(wsUrl, 'Chrome DevTools WS URL missing');
     cdp = await openCdp(wsUrl);
     await Promise.all([cdp.send('Page.enable'), cdp.send('Runtime.enable'), cdp.send('Network.enable')]);
+    await cdp.send('Network.setBypassServiceWorker', { bypass: true });
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: BOOT_PROBE_JS });
     cdp.on('Runtime.exceptionThrown', (p) => errors.push(`pageerror: ${JSON.stringify(p['exceptionDetails'])}`));
     cdp.on('Runtime.consoleAPICalled', (p) => { if (p['type'] === 'error') errors.push(`console.error: ${JSON.stringify(p['args'])}`); });
@@ -328,8 +330,13 @@ describe('simplified default Workbench nav & ui.nav_rail user config CDP (task-7
 
   it('2. direct URL deep links & Omnibox reach non-default views without pinning or trapping navigation', async () => {
     await setVp(1440, 900, false);
-    for (const view of ['tasks', 'flywheel', 'views', 'agents', 'quota'] as const) {
+    const hasViews = (await dsEnabledPlugins(baseUrl)).has('views');
+    const nonDefaultViews = hasViews
+      ? ['tasks', 'flywheel', 'views', 'agents', 'quota']
+      : ['tasks', 'flywheel', 'agents', 'quota'];
+    for (const view of nonDefaultViews) {
       await cdp.send('Page.navigate', { url: `${baseUrl}/?view=${view}` });
+      await waitFor(`new URLSearchParams(location.search).get('view') === ${JSON.stringify(view)}`, `url ${view}`);
       await waitReady();
       await waitFor(`window.__impWorkbench.params.peek().view === ${JSON.stringify(view)}`, `deep link ${view}`);
       assert.deepEqual(await getSlots(), DEFAULT_SLOTS, `deep link ${view} keeps default nav`);
@@ -349,7 +356,7 @@ describe('simplified default Workbench nav & ui.nav_rail user config CDP (task-7
       const sp = providers.find((p) => p.id === 'workbench.omnibox.slash');
       const gp = providers.find((p) => p.id === 'workbench.omnibox.go');
       const out = {};
-      for (const v of ['tasks', 'flywheel', 'views', 'agents', 'quota']) {
+      for (const v of ${JSON.stringify(nonDefaultViews)}) {
         const ac = new AbortController();
         const si = sp ? await sp.query({ trigger: '/', query: v, target: null, signal: ac.signal }) : [];
         const gi = gp ? await gp.query({ trigger: '>', query: v, target: null, signal: ac.signal }) : [];
@@ -360,7 +367,7 @@ describe('simplified default Workbench nav & ui.nav_rail user config CDP (task-7
       }
       return out;
     `);
-    for (const v of ['tasks', 'flywheel', 'views', 'agents', 'quota']) {
+    for (const v of nonDefaultViews) {
       assert.deepEqual(reachable[v], { slash: true, go: true }, `omnibox exposes ${v}`);
     }
     await ev(`await window.__impWorkbench.dispatcher.dispatch('workbench.view.flywheel', {}, { source: 'omnibox' });`);
@@ -452,9 +459,10 @@ describe('simplified default Workbench nav & ui.nav_rail user config CDP (task-7
     );
 
     // Diverged (unsynced/offline) local edit is preserved across reload even if server config changes.
+    const extraPin = (await dsEnabledPlugins(baseUrl)).has('views') ? 'views' : 'agents';
     await cdp.send('Network.setBlockedURLs', { urls: ['*/api/v1/commit'] });
     try {
-      await ev(`window.__impWorkbench.nav.setPinned('views', true, { silent: true });`);
+      await ev(`window.__impWorkbench.nav.setPinned(${JSON.stringify(extraPin)}, true, { silent: true });`);
       await sleep(200);
       await putPrefsNode({ nav_rail: { order: FULL_SLOTS } });
     } finally {
@@ -463,7 +471,7 @@ describe('simplified default Workbench nav & ui.nav_rail user config CDP (task-7
     await cdp.send('Page.reload');
     await waitReady();
     await sleep(600);
-    assert.deepEqual(await getSlots(), ['chat', 'tasks', 'flywheel', 'views', 'settings']);
+    assert.deepEqual(await getSlots(), ['chat', 'tasks', 'flywheel', extraPin, 'settings']);
     assert.deepEqual(errors, []);
   });
 

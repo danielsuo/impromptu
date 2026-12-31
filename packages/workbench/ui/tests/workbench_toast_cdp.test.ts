@@ -6,7 +6,7 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -158,9 +158,11 @@ describe('Canonical Workbench top <imp-toast> placement, safe-area & upward swip
     baseUrl = `http://127.0.0.1:${port}`;
     serverTmp = mkdtempSync(join(resolveTmpParent(), 'imp-wb-toast-srv-'));
     const homeDir = join(serverTmp, 'home');
+    const dataDir = join(serverTmp, 'data');
+    mkdirSync(dataDir, { recursive: true });
     impProc = spawn(
       IMP_BIN,
-      ['serve', 'ui', '--state', join(serverTmp, 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-hot-reload'],
+      ['serve', 'ui', '--state', join(dataDir, 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-hot-reload'],
       {
         cwd: REPO_ROOT,
         env: { ...process.env, HOME: homeDir, XDG_CONFIG_HOME: join(homeDir, '.config'), IMP_STORE_NO_DAEMON: '1' },

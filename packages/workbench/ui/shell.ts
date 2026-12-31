@@ -17642,9 +17642,16 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     prev.abort.abort();
   };
 
+  const lacksDirectFeedbackFields = (snap: SettingsSnapshot | null): boolean =>
+    !snap || (
+      snap.file?.path === 'policy:store.settings'
+      && !hasConfiguredFeedbackDestination(snap)
+      && !findSettingField(snap, 'ui.feedback.channel')
+    );
+
   const computeFeedbackAllowed = (snap: SettingsSnapshot | null, configEnabled?: boolean): boolean => {
     const pluginEnabled = feedbackPluginEnabled && !disabledPlugins.peek().includes('feedback');
-    if (!snap) {
+    if (!snap || lacksDirectFeedbackFields(snap)) {
       return resolveFeedbackEnabled(null, {
         pluginEnabled,
         cachedDestination: resolvePreSettingsFeedbackDestination(),
@@ -21964,7 +21971,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         feedbackPluginEnabled = !manifest.disabled.includes('feedback');
         if (manifest.feedbackDestination !== undefined) {
           manifestFeedbackDestination = manifest.feedbackDestination;
-          if (settingsSnapshot.peek() === null) {
+          if (lacksDirectFeedbackFields(settingsSnapshot.peek())) {
             writeCachedFeedbackDestination(manifest.feedbackDestination);
           }
           feedbackSlotReserved.value = false;

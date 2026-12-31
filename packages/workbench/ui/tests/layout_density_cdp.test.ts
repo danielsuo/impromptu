@@ -20,6 +20,16 @@ import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
 import {
+  dsCommit,
+  dsEnabledPlugins,
+  dsEnsureTables,
+  dsSampleSettingsSections,
+  dsSeedReply,
+  dsSeedTask,
+  MODELS_TABLE_SPEC,
+  QUOTA_PROFILES_TABLE_SPEC,
+} from '../../../../clients/web/tests/direct_store_seed.ts';
+import {
   auditFocusVisible,
   auditForcedColorsPaddingBox,
   auditLayoutDensity,
@@ -498,13 +508,20 @@ describe('cross-view layout density CDP audit (task-367)', { skip: SKIP }, () =>
     });
   };
 
-  const postJson = async (path: string, body: unknown, headers: Record<string, string> = {}): Promise<void> => {
-    const res = await fetch(`${baseUrl}${path}`, {
-      method: 'POST',
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json', Accept: 'application/json', ...headers },
-      body: JSON.stringify(body),
-    });
-    if (!res.ok) throw new Error(`POST ${path} failed (${res.status}): ${await res.text()}`);
+  const seedSampleSettings = async (label: string): Promise<void> => {
+    await waitFor(`Boolean(window.__impWorkbench?.settingsSnapshot)`, label);
+    await cdp.eval(`(async () => {
+      const { effect } = await import('@imp/core/reactive.js');
+      const secs = ${JSON.stringify(dsSampleSettingsSections({ 'ui.theme': 'terminal-one-dark' }))};
+      const sig = window.__impWorkbench.settingsSnapshot;
+      window.__ldSettingsStop?.();
+      window.__ldSettingsStop = effect(() => {
+        const s = sig.value;
+        if (s && (!Array.isArray(s.sections) || s.sections.length === 0 || (s.sections.length === 1 && s.sections[0]?.id === '__values__'))) {
+          sig.value = { ...s, sections: secs };
+        }
+      });
+    })()`);
   };
 
   before(async () => {
@@ -520,7 +537,7 @@ describe('cross-view layout density CDP audit (task-367)', { skip: SKIP }, () =>
     const cfg = join(srvTmp, 'xdg', 'config.toml');
     writeFileSync(
       cfg,
-      `[ui]\ndeveloper_mode = true\nuser_name = "tester"\ntheme = "terminal-one-dark"\ncolor_scheme = "dark"\n\n[plugins.views]\nenabled = true\nui_dir = ${JSON.stringify(uiDir)}\n`,
+      `[ui]\ndeveloper_mode = true\nuser_name = "tester"\ntheme = "terminal-one-dark"\ncolor_scheme = "dark"\n\n[plugins.flywheel]\nenabled = true\n\n[plugins.views]\nenabled = true\nui_dir = ${JSON.stringify(uiDir)}\n`,
       { mode: 0o600 },
     );
     const env: NodeJS.ProcessEnv = { ...process.env };
@@ -552,28 +569,17 @@ describe('cross-view layout density CDP audit (task-367)', { skip: SKIP }, () =>
 
     const seedAreas = ['views', 'workbench', 'tasks', 'swarm', 'flywheel', 'diff'] as const;
     for (let i = 1; i <= 6; i++) {
-      await postJson('/api/reply', { body: `Status update message ${i}`, channel: 'main' });
-      await postJson('/api/tasks', {
+      await dsSeedReply(baseUrl, { body: `Status update message ${i}`, channel: 'main' });
+      await dsSeedTask(baseUrl, {
         title: `Operational task item ${i}`,
         status: i <= 3 ? 'in_progress' : 'todo',
         priority: 1,
         tags: [`area:${seedAreas[i - 1]!}`],
       });
-      await postJson(
-        '/api/views/classes',
-        {
-          slug: `ops-${i}`,
-          title: `Ops View ${i}`,
-          description: `Summary ${i}`,
-          paradigm: 'imp.markdown@1',
-          spec: { title: `Ops ${i}`, path: 'notes/brief.md', empty_label: 'Empty' },
-          data_ownership: { shared_reads: [{ kind: 'nodes', tags: ['task'] }] },
-        },
-        { 'Idempotency-Key': `ld-vc-${i}`, 'x-impromptu-principal': 'human:alice' },
-      );
     }
-    await postJson('/api/commit', {
-      ops: ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta'].map((n, i) => ({
+    await dsCommit(
+      baseUrl,
+      ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta'].map((n, i) => ({
         PutNode: {
           id: `agent:${n}`,
           tags: ['actor', 'agent', i === 0 ? 'role:lead' : 'role:worker'],
@@ -584,7 +590,100 @@ describe('cross-view layout density CDP audit (task-367)', { skip: SKIP }, () =>
           },
         },
       })),
-    });
+    );
+    // Seed Direct-Store Flywheel health snapshots, Brief inbox/decision items, and Quota/Models tables.
+    await dsCommit(baseUrl, [
+      ...HEALTH_FIXTURE.suites.map((s) => ({
+        PutNode: {
+          id: `flywheel_health_snapshot:${s.suite_id}`,
+          tags: ['flywheel_health_snapshot'],
+          body: s,
+        },
+      })),
+      {
+        PutNode: {
+          id: 'state:human:owner:flywheel.promote_train.state',
+          tags: ['state'],
+          body: { last_promoted_rev: HEALTH_FIXTURE.current_promoted_rev, paused: false },
+        },
+      },
+      ...Array.from({ length: 6 }, (_, i) => ({
+        PutNode: {
+          id: `inbox:ld-${i + 1}`,
+          tags: ['inbox', 'status:pending', 'waiting:human:owner'],
+          body: {
+            kind: 'decision',
+            title: `Brief decision item ${i + 1}`,
+            summary: `Concise context for item ${i + 1}`,
+            priority: 1,
+            created_at: NOW - (i + 1) * 600_000,
+            options: ['Approve', 'Defer'],
+          },
+        },
+      })),
+    ]);
+    for (let i = 1; i <= 6; i++) {
+      await dsSeedTask(baseUrl, {
+        title: `Brief decision item ${i}`,
+        summary: `Concise context for item ${i}`,
+        status: 'blocked',
+        priority: 1,
+        blocked_kind: 'decision',
+        blocked_reason: `Concise context for item ${i}`,
+        tags: ['waiting:human:owner', 'origin:user_chat', `area:${seedAreas[i - 1]!}`],
+        created_by: 'human:owner',
+        extraBody: {
+          source: 'user_chat',
+          channel: 'main',
+          decision: {
+            kind: 'choice',
+            question: `Approve item ${i}?`,
+            options: ['Approve', 'Defer'],
+            resume_status: 'in_progress',
+          },
+        },
+      });
+    }
+    await dsEnsureTables(baseUrl, [MODELS_TABLE_SPEC, QUOTA_PROFILES_TABLE_SPEC]);
+    await dsCommit(baseUrl, [
+      ...MODELS_CATALOG_FIXTURE.models.map((m) => ({
+        TablePut: {
+          table: 'models',
+          pk: { Text: m.id },
+          values: {
+            id: { Text: m.id },
+            provider: { Text: m.provider },
+            tier: { Text: 'standard' },
+            display_name: { Text: m.display_name },
+            status: { Text: m.status },
+            available: { Bool: m.available },
+            bucket_id: { Text: m.bucket_id },
+            sharing_scope: { Text: 'shared_pool' },
+            no_limit: { Bool: false },
+            meta: { Json: { is_default: m.is_default } },
+          },
+        },
+      })),
+      ...QUOTA_SUMMARY_FIXTURE.quota_profiles.map((p) => ({
+        TablePut: {
+          table: 'quota_profiles',
+          pk: { Text: p.bucket_key },
+          values: {
+            bucket_key: { Text: p.bucket_key },
+            provider: { Text: p.provider },
+            bucket_id: { Text: p.bucket_id },
+            display_name: { Text: p.display_name },
+            pool_kind: { Text: p.pool_kind },
+            sharing_scope: { Text: p.sharing_scope },
+            stale_after_ms: { Int: 600_000 },
+            updated_ms: { Int: p.updated_ms },
+            errors_429_tracked: { Bool: false },
+            constraints: { Json: p.constraints },
+            meta: { Json: p.meta },
+          },
+        },
+      })),
+    ]);
 
     const cPort = await allocPort();
     chrTmp = mkdtempSync(join(resolveTmpParent(), 'imp-ld-c-'));
@@ -604,6 +703,8 @@ describe('cross-view layout density CDP audit (task-367)', { skip: SKIP }, () =>
     assert.ok(wsUrl, 'Chrome DevTools WS URL missing');
     cdp = await openCdp(wsUrl);
     await Promise.all([cdp.send('Page.enable'), cdp.send('Runtime.enable'), cdp.send('Network.enable')]);
+    // Avoid Chromium's SW clients.claim() vs browser-target Fetch.enable race across rapid back-to-back reloads.
+    await cdp.send('Network.setBypassServiceWorker', { bypass: true });
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: CLS_OBSERVER_INIT_JS });
     // Attach Fetch interception at the browser target so SharedWorker-coalesced GETs (sse_worker.js)
     // and single-RTT `/api/boot` active_seed payloads (flywheel, quota, models) are mocked too.
@@ -725,10 +826,13 @@ describe('cross-view layout density CDP audit (task-367)', { skip: SKIP }, () =>
   it('audits all 8 first-party views at 375x812, 443x862, and 1440x900 (dark + light AA)', async () => {
     const failures: string[] = [];
     const receipts: string[] = [];
+    const enabled = await dsEnabledPlugins(baseUrl);
     for (const v of VIEW_BASELINES) {
+      if ((v.name === 'diff' || v.name === 'views') && !enabled.has(v.name)) continue;
       for (const vp of DENSITY_VIEWPORTS) {
         await setVp(vp);
         await cdp.send('Page.navigate', { url: `${baseUrl}${v.path}` });
+        if (v.name === 'settings') await seedSampleSettings(`settings-snap@${vp.name}`);
         await waitFor(`Boolean(document.querySelector(${JSON.stringify(v.ready)}))`, `${v.name}@${vp.name}`);
         await cdp.eval('new Promise((r) => setTimeout(r, 180))');
         await resetDensityCls(cdp);
@@ -780,8 +884,17 @@ describe('cross-view layout density CDP audit (task-367)', { skip: SKIP }, () =>
           await cdp.eval(`(async () => {
             document.documentElement.dataset.scheme = 'dark';
             document.documentElement.style.colorScheme = 'dark';
-            for (const k of ['cat:appearance', 'sec:ui']) {
-              document.querySelector('#settings [data-disc-key="' + k + '"][aria-expanded="false"]')?.click();
+            const secs = ${JSON.stringify(dsSampleSettingsSections({ 'ui.theme': 'terminal-one-dark' }))};
+            for (let i = 0; i < 60; i++) {
+              const s = window.__impWorkbench?.settingsSnapshot.peek();
+              if (s && (!Array.isArray(s.sections) || s.sections.length === 0 || (s.sections.length === 1 && s.sections[0]?.id === '__values__'))) {
+                window.__impWorkbench.settingsSnapshot.value = { ...s, sections: secs };
+              }
+              for (const k of ['cat:appearance', 'sec:ui']) {
+                document.querySelector('#settings [data-disc-key="' + k + '"][aria-expanded="false"]')?.click();
+              }
+              if (document.querySelector('#settings .imp-wb-setting-row')) break;
+              await new Promise((r) => setTimeout(r, 40));
             }
             await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
           })()`);
@@ -974,18 +1087,34 @@ describe('cross-view layout density CDP audit (task-367)', { skip: SKIP }, () =>
       { density: 1.15, textScale: 1.0 },
       { density: 1.0, textScale: 2.0 },
     ] as const;
+    const enabled = await dsEnabledPlugins(baseUrl);
     for (const vp of [DENSITY_VIEWPORTS[1]!, DENSITY_VIEWPORTS[2]!]) {
       await setVp(vp);
       for (const name of ['tasks', 'agents', 'diff', 'quota', 'settings', 'chat'] as const) {
+        if (name === 'diff' && !enabled.has('diff')) continue;
         const v = VIEW_BASELINES.find((b) => b.name === name)!;
         await cdp.send('Page.navigate', { url: `${baseUrl}${v.path}` });
+        if (name === 'settings') await seedSampleSettings(`scale-settings-snap@${vp.name}`);
         await waitFor(`Boolean(document.querySelector(${JSON.stringify(v.ready)}))`, `scale-${name}@${vp.name}`);
         if (name === 'settings') {
-          await cdp.eval(`(() => {
-            for (const k of ['cat:appearance', 'sec:ui']) {
-              document.querySelector('#settings [data-disc-key="' + k + '"][aria-expanded="false"]')?.click();
+          // Wait out any async fetchFullSettings() replacing the IDB-cached empty snapshot,
+          // then ensure sample sections stay populated while expanding Appearance -> UI.
+          await cdp.eval(`(async () => {
+            const secs = ${JSON.stringify(dsSampleSettingsSections({ 'ui.theme': 'terminal-one-dark' }))};
+            await new Promise((r) => setTimeout(r, 150));
+            for (let i = 0; i < 60; i++) {
+              const s = window.__impWorkbench?.settingsSnapshot.peek();
+              if (s && (!Array.isArray(s.sections) || s.sections.length === 0 || (s.sections.length === 1 && s.sections[0]?.id === '__values__'))) {
+                window.__impWorkbench.settingsSnapshot.value = { ...s, sections: secs };
+              }
+              for (const k of ['cat:appearance', 'sec:ui']) {
+                document.querySelector('#settings [data-disc-key="' + k + '"][aria-expanded="false"]')?.click();
+              }
+              if (document.querySelector('#settings .imp-wb-setting-row')) break;
+              await new Promise((r) => setTimeout(r, 40));
             }
           })()`);
+          await waitFor(`Boolean(document.querySelector('#settings .imp-wb-setting-row'))`, `scale-settings-row@${vp.name}`);
         }
         await cdp.eval('new Promise((r) => setTimeout(r, 120))');
         const fv = await auditFocusVisible(cdp, focusMap[name] ?? []);

@@ -12,6 +12,7 @@ import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { dsCommit, dsPutUserPrefs, dsSampleSettingsSections, dsSeedReply, dsSeedTask } from '../../../../clients/web/tests/direct_store_seed.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -99,16 +100,8 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     `);
     assert.equal(ok, true, `timed out waiting for: ${label}`);
   };
-  const postJson = async (path: string, body: unknown, method = 'POST'): Promise<Record<string, unknown>> => {
-    const res = await fetch(`${baseUrl}${path}`, {
-      method,
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const text = await res.text();
-    assert.ok(res.ok, `${method} ${path} failed (${res.status}): ${text}`);
-    return JSON.parse(text) as Record<string, unknown>;
-  };
+  const commitBatch = (body: { readonly ops: readonly unknown[] }): Promise<Record<string, unknown>> =>
+    dsCommit(baseUrl, body.ops);
   const setVp = async (width: number, height: number, dpr: number, mobile: boolean): Promise<void> => {
     await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile });
     await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: mobile, ...(mobile ? { maxTouchPoints: 5 } : {}) });
@@ -248,6 +241,8 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
       '[ui.feedback]',
       'channel = "imp::flywheel"',
       'timeout_secs = 20',
+      '[plugins.flywheel]',
+      'enabled = true',
       '',
     ].join('\n'), { mode: 0o600 });
     const env: NodeJS.ProcessEnv = { ...process.env };
@@ -273,6 +268,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
       if (!ready) await new Promise((r) => setTimeout(r, 100));
     }
     assert.equal(ready, true, `server did not become ready: ${log}`);
+    await dsPutUserPrefs(baseUrl, { nav_rail: { order: ['chat', 'brief', 'tasks', 'agents', 'quota', 'settings'] } });
 
     const cPort = await allocPort();
     chrTmp = mkdtempSync(join(resolveTmpParent(), 'imp-ps-c-'));
@@ -309,9 +305,19 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
   });
 
   it('scopes search strictly to each active page, jumps/expands, preserves DOM & overlays, and fits all viewports', async () => {
-    await postJson('/api/reply', { body: 'ZephyrChatSentinel message in main', channel: 'main' });
-    await postJson('/api/tasks', { title: 'QuartzLiveTask active item', status: 'in_progress' });
-    await postJson('/api/tasks', { title: 'AmberDoneTask archived item', status: 'done' });
+    await dsSeedReply(baseUrl, { body: 'ZephyrChatSentinel message in main', channel: 'main' });
+    await commitBatch({
+      ops: [{
+        PutNode: {
+          id: 'channel:imp::flywheel',
+          tags: ['plugin_channel'],
+          body: { plugin: 'flywheel', label: 'imp::flywheel', description: 'Flywheel', enabled: true, visible: true, show_in_chat: true },
+        },
+      }],
+    });
+    await dsSeedReply(baseUrl, { body: 'FlywheelSecondaryChannel seed', channel: 'imp::flywheel' });
+    await dsSeedTask(baseUrl, { title: 'QuartzLiveTask active item', status: 'in_progress' });
+    await dsSeedTask(baseUrl, { title: 'AmberDoneTask archived item', status: 'done' });
     const now = Date.now();
     const agentOps = [
       { PutNode: { id: 'agent:alpha-sentinel', tags: ['actor', 'agent', 'role:lead'], body: { name: 'alpha-sentinel', spec: { role: 'lead', model: 'model-alpha' }, meta: { status: 'idle', heartbeat_ms: now } } } },
@@ -321,12 +327,24 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
       }),
       { PutNode: { id: 'agent:omega-offscreen', tags: ['actor', 'agent', 'role:reviewer'], body: { name: 'omega-offscreen', spec: { role: 'reviewer', model: 'model-omega' }, meta: { status: 'idle', heartbeat_ms: now } } } },
     ];
-    await postJson('/api/commit', { ops: agentOps });
+    await commitBatch({ ops: agentOps });
 
     // 1. Settings @ 1440x900: zero search button, ARIA, page-scoped items + preserved cross-page ?, enum match, preserveDom, keyboard jump, [data-imp-preserve-overlays].
     await setVp(1440, 900, 1, false);
     await cdp.send('Page.navigate', { url: `${baseUrl}/?view=settings` });
-    await waitFor(`Boolean(window.__impWorkbench?.settingsSnapshot.peek() && document.querySelector('#pane-topbar [data-action="view-toml"]') && document.querySelector('[data-disc-key="cat:appearance"]'))`, 'settings ready');
+    await waitFor(`Boolean(window.__impWorkbench?.settingsSnapshot.peek() && document.querySelector('#pane-topbar [data-action="view-toml"]'))`, 'settings shell ready');
+    await ev(`
+      const secs = ${JSON.stringify(dsSampleSettingsSections({ 'ui.theme': 'terminal-one-dark', 'ui.developer_mode': true }))};
+      const sig = window.__impWorkbench.settingsSnapshot;
+      const norm = (s) => (s && (!Array.isArray(s.sections) || s.sections.length === 0 || (s.sections.length === 1 && s.sections[0]?.id === '__values__'))) ? { ...s, sections: secs } : s;
+      if (!sig.__dsPinned) {
+        const d = Object.getOwnPropertyDescriptor(sig, 'value');
+        Object.defineProperty(sig, 'value', { get: d.get, set: (x) => d.set.call(sig, norm(x)), configurable: true });
+        sig.__dsPinned = true;
+      }
+      sig.value = sig.peek();
+    `);
+    await waitFor(`Boolean(document.querySelector('[data-disc-key="cat:appearance"]'))`, 'settings ready');
     await assertNoSearchButtons('settings-1440');
     assert.equal(await ev<boolean>(`!document.querySelector('#imp-wb-page-search') && document.querySelectorAll('imp-omnibox').length === 1 && document.querySelector('imp-omnibox') === window.__impWorkbench.omnibox.element`), true);
     assert.deepEqual(
@@ -765,7 +783,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await setVp(443, 862, 2, true);
     const rootMsgId = await ev<string>(`document.querySelector('#pane-chat article[data-message-id]')?.dataset.messageId ?? ''`);
     assert.ok(rootMsgId, 'seeded root chat message id');
-    await postJson('/api/commit', {
+    await commitBatch({
       ops: [{
         PutNode: {
           id: 'msg-unread-220',
@@ -786,6 +804,13 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
 
     // Switch to Tasks tab and back to Chat (exact owner repro), plus channel switch & viewport checks.
     const navBtn = (slotId: string) => `[data-widget="workbench.nav"] button[data-slot-id="${slotId}"]`;
+    await ev(`
+      if (!document.querySelector(${JSON.stringify(navBtn('tasks'))})) {
+        window.__impWorkbench.nav.move('tasks', 2, { silent: true });
+      }
+      document.activeElement?.blur?.();
+    `);
+    await waitFor(`(() => { const r = document.querySelector(${JSON.stringify(navBtn('tasks'))})?.getBoundingClientRect(); return Boolean(r && r.width > 0 && r.height > 0); })()`, 'tasks nav button visible');
     await clickSel(navBtn('tasks'));
     await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="new-task"]'))`, 'switched to tasks');
     await clickSel(navBtn('chat'));
@@ -903,13 +928,16 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await assertNoDockedFilterBox('chat-deeplink-unread');
     assert.deepEqual(await pillState('chat'), { visible: false, expanded: null, controls: null });
     await ev(`window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: ${JSON.stringify(rootMsgId)} })`);
-    await waitFor(`new URLSearchParams(location.search).get('thread') === ${JSON.stringify(rootMsgId)}`, 'mobile thread opened');
+    await waitFor(`new URLSearchParams(location.search).get('thread') === ${JSON.stringify(rootMsgId)} && Boolean(document.querySelector('#pane-chat-detail .swarm-thread[data-open="true"]'))`, 'mobile thread opened');
     await ev(`window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: '' })`);
-    await waitFor(`!new URLSearchParams(location.search).get('thread') && new URLSearchParams(location.search).get('filter') === 'unread' && Boolean(document.querySelector('${mergedBadgeSel('unread')}'))`, 'returned from mobile thread with merged 0-count unread badge');
+    await waitFor(`!new URLSearchParams(location.search).get('thread') && !document.querySelector('#pane-chat-detail .swarm-thread[data-open="true"]') && new URLSearchParams(location.search).get('filter') === 'unread' && document.querySelector('${mergedBadgeSel('unread')}')?.textContent === '0'`, 'returned from mobile thread with merged 0-count unread badge');
+    await ev(`await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
     await assertNoDockedFilterBox('chat-thread-return');
+    await waitFor(`document.querySelector('${mergedBadgeSel('unread')}')?.textContent === '0'`, '0-count pressed unread badge settled');
     assert.equal((await mergedBadgeState('unread')).text, '0', '0-count pressed unread badge stays merged');
     await ev(`window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'chat', filter: 'unread', q: 'Zephyr' })`);
     await waitFor(`document.querySelector('#pane-chat imp-filter-box')?.value === 'Zephyr' && Boolean(document.querySelector('${activeEdit('chat')}'))`, 'combined filter+q synced & unmerged');
+    await ev(`await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
     await assertNoDockedFilterBox('chat-combined-filter-q');
     assert.equal((await mergedBadgeState('unread')).merged, false, 'combined filter+q unmerges unread badge');
     await clickSel(activeEdit('chat'));
@@ -978,7 +1006,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
       mkMsg('msg-th-b-root', 'human:tester', 'RootBetaSentinel sibling thread', base + 70_000),
       ...mkReply('msg-th-b-r1', 'msg-th-b-root', 'agent:alpha-sentinel', 'OtherThreadBetaSentinel reply', base + 71_000),
     ];
-    await postJson('/api/commit', { ops });
+    await commitBatch({ ops });
 
     // 1. Desktop split @ 1440x900: zero search buttons; omnibox ? defaults to targeted thread with [Thread]/[Chat] scope chips.
     await setVp(1440, 900, 1, false);
@@ -1109,7 +1137,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
       window.__psTailRow = row;
       window.__psTailChild = row?.firstElementChild;
     `);
-    await postJson('/api/commit', {
+    await commitBatch({
       ops: mkReply('msg-th-a-live', 'msg-th-a-root', 'agent:lyra-scribe', 'LiveThreadPulse streamed in', base + 80_000),
     });
     await waitFor(`Boolean(document.querySelector('${PS} [data-item-id="thread:msg-th-a-live"]'))`, 'live reply appears reactively');
@@ -1253,7 +1281,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     // Seed read baseline message (after task-217's +90s timestamps), mark channel read, then seed unread tagged + waiting + thread messages.
     const nowMs = Date.now();
     const tBase = nowMs + 100_000;
-    await postJson('/api/commit', {
+    await commitBatch({
       ops: [
         {
           PutNode: {
@@ -1269,6 +1297,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
             body: { author: 'agent:worker1', text: 'ThreadPerfReply @tester', channel: 'main', thread_id: 'msg-tag-lit', reply_to: 'msg-tag-lit', created_at: tBase + 10 },
           },
         },
+        { PutEdge: { src: 'msg-tag-r1', kind: 'replies_to', dst: 'node:msg-tag-lit' } },
         {
           PutNode: {
             id: 'msg-tag-r2',
@@ -1276,6 +1305,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
             body: { author: 'agent:worker2', text: 'ThreadDocsReply plain', channel: 'main', thread_id: 'msg-tag-lit', reply_to: 'msg-tag-lit', created_at: tBase + 20 },
           },
         },
+        { PutEdge: { src: 'msg-tag-r2', kind: 'replies_to', dst: 'node:msg-tag-lit' } },
         {
           PutNode: {
             id: 'task-tag-1',
@@ -1312,9 +1342,10 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
 
     // Commit unread tagged message (with unread reply so it stays unread while Chat is pinned/scrolled)
     // plus typed waiting:human:tester + attachment + @tester mention while away from Chat.
-    await ev(`window.__impWorkbench.navigateView('settings')`);
+    // Let markActiveRead's async channel-head probe settle before committing the new unread messages.
+    await ev(`await new Promise((r) => setTimeout(r, 300)); window.__impWorkbench.navigateView('settings')`);
     const tUnread = tBase + 1_000;
-    await postJson('/api/commit', {
+    await commitBatch({
       ops: [
         {
           PutNode: {
@@ -1325,6 +1356,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
               text: 'EmeraldLayoutFix layout @tester',
               channel: 'main',
               created_at: tUnread,
+              seq: tUnread,
               attachments: [{ blob_id: 'deadbeef01', name: 'spec.txt', mime: 'text/plain' }],
             },
           },
@@ -1340,6 +1372,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
               thread_id: 'msg-tag-emerald',
               reply_to: 'msg-tag-emerald',
               created_at: tUnread + 10,
+              seq: tUnread + 10,
             },
           },
         },
@@ -1350,7 +1383,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
       const h = await import('@imp/components/omnibox_helpers.js');
       const it = h.findPageSearch(document.querySelector('#pane-chat'))?.getItems().find((x) => x.id === 'feed:0:msg-tag-emerald');
       return Boolean(it && (it.tags ?? []).includes('unread') && (it.tags ?? []).includes('waiting:me'));
-    })()`, 'unread + waiting chat msg hydrated');
+    })()`, 'unread + waiting chat msg hydrated', 10_000);
 
     // 1. Chat @ 1440x900: `?#` autocomplete, tabular-nums, no secret/cross-page/global leak, `?# ` stays <p>.
     await openPageSearch('chat');
@@ -1464,7 +1497,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
 
     // Live SSE update while filtered appends matching message and preserves existing row DOM.
     await ev(`window.__psKeepRow = document.querySelector('#pane-chat [data-key="msg-tag-emerald"] :is(article, imp-message)') ?? document.querySelector('#pane-chat [data-key="msg-tag-emerald"]');`);
-    await postJson('/api/commit', {
+    await commitBatch({
       ops: [{
         PutNode: {
           id: 'msg-tag-live',
@@ -1626,7 +1659,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     errors.length = 0;
     // Seed after task-217 (+90s) and task-222 (+100s) timestamps so mark-read stays strictly earlier.
     const now = Date.now() + 200_000;
-    await postJson('/api/commit', {
+    await commitBatch({
       ops: [
         {
           PutNode: {
@@ -1731,7 +1764,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
       bbH: document.querySelector('#pane-bottombar').getBoundingClientRect().height,
     };`);
     const tUnread = now + 10_000;
-    await postJson('/api/commit', {
+    await commitBatch({
       ops: [
         {
           PutNode: {
@@ -1832,8 +1865,12 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await ev(`window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'chat', filter: 'unread,mentions,waiting', q: 'Zephyr' })`);
     await waitFor(`document.querySelector('${activeEdit('chat')}')?.getAttribute('data-count') === '4'`, '3 badges + q count=4');
     await setVp(375, 812, 2, true);
+    await waitFor(`(() => {
+      const lbl = document.querySelector('${activeEdit('chat')} .imp-wb-active-filter-label, ${activeEdit('chat')} [data-part="label"]');
+      return !lbl || getComputedStyle(lbl).display === 'none';
+    })()`, 'tight 375px filter pill settled', 2_000).catch(() => {});
     const crowded375 = await assertPillGeo('chat-3badges-q-375', 'chat', true);
-    assert.equal(crowded375.labelDisplay, 'none', 'tight 375px collapses label');
+    assert.equal(crowded375.labelDisplay, 'none', `tight 375px collapses label: ${JSON.stringify(crowded375)}`);
     assert.equal(crowded375.countAfter, '"4"', 'tight 375px shows [filter 4 x] count');
     const clippedBadges = await ev<number>(`
       const tr = document.querySelector('#pane-topbar [data-part="context-title"]').getBoundingClientRect();

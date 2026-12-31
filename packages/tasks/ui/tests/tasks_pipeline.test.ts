@@ -1042,6 +1042,19 @@ describe('tasks pipeline routing, omnibox, and pure projection', () => {
     });
     assert.deepEqual(waitMeQ.rows.map((r) => r.id), ['task-tag-1']);
 
+    // Direct typed waiting_on on PipelineItemRow matches #waiting:me without Needs You buckets.
+    const directWait = parseTasksPipelineResponse(samplePayload({
+      items: [
+        { id: 'dw-me', title: 'Mine', status: 'in_progress', stage: 'in_flight', priority: 1, waiting_on: [{ kind: 'human', target: 'human:alice', since_ms: 1 }] },
+        { id: 'dw-other', title: 'Other', status: 'in_progress', stage: 'in_flight', priority: 1, waiting_on: [{ kind: 'human', target: 'human:bob', since_ms: 1 }] },
+        { id: 'dw-done', title: 'Done', status: 'done', stage: 'landed', priority: 1, waiting_on: [{ kind: 'human', target: 'human:alice', since_ms: 1 }] },
+      ],
+    }));
+    assert.deepEqual(
+      projectPipelineItems(directWait, { stage: '', q: '#waiting:me #priority:1', viewer: 'alice' }).rows.map((r) => r.id),
+      ['dw-me'],
+    );
+
     const ownerFilt = projectPipelineItems(tagged, { stage: '', q: '', filter: 'owner:worker-b' });
     assert.deepEqual(ownerFilt.rows.map((r) => r.id), ['task-tag-2']);
 

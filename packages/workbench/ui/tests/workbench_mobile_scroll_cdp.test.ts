@@ -26,6 +26,7 @@ import {
   findChromeBin,
   resolveTmpParent,
 } from '../../../../clients/web/tests/craft_tier_a.ts';
+import {dsCommit} from '../../../../clients/web/tests/direct_store_seed.ts';
 
 interface TargetInfo {
   readonly targetId: string;
@@ -685,7 +686,8 @@ describe(
       const home = join(serverTmp, 'home');
       const xdg = join(serverTmp, 'xdg');
       const cwd = join(serverTmp, 'cwd');
-      for (const d of [home, xdg, cwd]) mkdirSync(d, {recursive: true});
+      const dataDir = join(serverTmp, 'data');
+      for (const d of [home, xdg, cwd, dataDir]) mkdirSync(d, {recursive: true});
       const cfg = join(serverTmp, 'config.toml');
       writeFileSync(cfg, '[custom]\nname = "mobile-scroll-test"\n');
 
@@ -698,11 +700,12 @@ describe(
           '--config',
           cfg,
           '--state',
-          join(serverTmp, 'store.db'),
+          join(dataDir, 'store.db'),
           '--bind',
           '127.0.0.1',
           '--port',
           String(port),
+          '--no-auth',
           '--no-hot-reload',
         ],
         {
@@ -825,19 +828,7 @@ describe(
         },
         {PutEdge: {src: 'msg-1-r1', dst: 'node:msg-1', kind: 'replies_to'}},
       ];
-      const cres = await fetch(`${baseUrl}/api/commit`, {
-        method: 'POST',
-        headers: {'content-type': 'application/json'},
-        body: JSON.stringify({
-          client_op_id: 'mobile-scroll-seed-1',
-          preconditions: [],
-          ops,
-        }),
-      });
-      assert.ok(
-        cres.ok,
-        `seed commit failed: ${cres.status} ${await cres.text()}`,
-      );
+      await dsCommit(baseUrl, ops, {clientOpId: 'mobile-scroll-seed-1'});
 
       const cPort = await allocPort();
       chromeTmp = mkdtempSync(join(resolveTmpParent(), 'imp-wb-mscroll-chr-'));
@@ -896,9 +887,9 @@ describe(
         }
       });
       cdp.on('Log.entryAdded', (p) => {
-        const entry = p['entry'] as {level?: string; text?: string} | undefined;
+        const entry = p['entry'] as {level?: string; text?: string; url?: string} | undefined;
         if (entry?.level === 'error') {
-          consoleErrors.push(entry.text ?? 'log error');
+          consoleErrors.push(entry.url ? `${entry.text ?? 'log error'} (${entry.url})` : (entry.text ?? 'log error'));
         }
       });
       cdp.on('Runtime.exceptionThrown', (p) => {
@@ -931,11 +922,31 @@ describe(
       it(`${vp.label}: horizontally touch-scrolls 9-col /api/frame tables, markdown tables & code blocks in Chat and Thread Detail`, async () => {
         await setMobileViewport(vp.width, vp.height);
         await cdp!.send('Page.navigate', {url: `${baseUrl}/`});
+        const revealChatKey = async (key: string, readyExpr: string, label: string): Promise<void> => {
+          await waitFor(
+            () =>
+              evalBool(
+                cdp!,
+                `(() => {
+                  const f = document.querySelector('#pane-chat imp-feed');
+                  if (!f || !(f.items ?? []).some((i) => i.key === ${JSON.stringify(key)})) return false;
+                  if (f.pin !== 'none') f.pin = 'none';
+                  const el = document.querySelector('#pane-chat [data-key=${JSON.stringify(key)}]');
+                  const r = el?.getBoundingClientRect();
+                  if (!r || r.top < 0 || r.top > window.innerHeight * 0.6) {
+                    f.scrollToItem(${JSON.stringify(key)}, { align: 'start', focus: true });
+                  }
+                  return Boolean(${readyExpr});
+                })()`,
+              ),
+            label,
+          );
+        };
         await waitFor(
           () =>
             evalBool(
               cdp!,
-              `document.querySelectorAll('#pane-chat imp-frame[data-state="ready"]').length >= 6
+              `(document.querySelector('#pane-chat imp-feed')?.items?.length ?? 0) >= 4
               && Boolean(document.querySelector('#pane-chat .imp-md-table-wrap'))
               && Boolean(document.querySelector('#pane-chat .imp-cb-scroll'))`,
             ),
@@ -945,6 +956,8 @@ describe(
         await sleep(450);
 
         await assertZeroRootOverflow(`${vp.label} Chat`);
+        await revealChatKey('msg-1', `document.querySelector('#pane-chat [data-key="msg-1"] imp-frame[data-state="ready"]')`, `${vp.label} wrapped-9col ready`);
+        await sleep(250);
         await assertFrameScroller(
           '#pane-chat',
           'wrapped-9col',
@@ -955,6 +968,8 @@ describe(
             checkLastTh: true,
           },
         );
+        await revealChatKey('msg-2', `document.querySelectorAll('#pane-chat [data-key="msg-2"] imp-frame[data-state="ready"]').length >= 4`, `${vp.label} msg-2 frames ready`);
+        await sleep(250);
         await assertFrameScroller(
           '#pane-chat',
           'bare-card-9col',
@@ -994,6 +1009,7 @@ describe(
             minFrameHeight: 55,
           },
         );
+        await revealChatKey('msg-3', `document.querySelector('#pane-chat .imp-md-table-wrap') && document.querySelector('#pane-chat .imp-cb-scroll')`, `${vp.label} msg-3 ready`);
         await assertHostScroller(
           '#pane-chat .imp-md-table-wrap',
           `${vp.label} Chat md-table`,
@@ -1005,6 +1021,8 @@ describe(
         );
 
         // Tall >720px <html-inline> frame remains vertically scrollable.
+        await revealChatKey('msg-4', `document.querySelector('#pane-chat [data-key="msg-4"] imp-frame[data-state="ready"]')`, `${vp.label} tall-card ready`);
+        await sleep(250);
         const tallHandle = await resolveFrameHandle('#pane-chat', 'tall-card');
         const tall = (await evalJs(
           cdp!,
@@ -1027,10 +1045,21 @@ describe(
           () =>
             evalBool(
               cdp!,
-              `document.querySelector('.imp-wb-page-split')?.getAttribute('data-mobile-detail') === 'true'
-              && document.querySelectorAll('#pane-chat-detail imp-frame[data-state="ready"]').length >= 4
-              && Boolean(document.querySelector('#pane-chat-detail .imp-md-table-wrap'))
-              && Boolean(document.querySelector('#pane-chat-detail .imp-cb-scroll'))`,
+              `(() => {
+                const split = document.querySelector('#chat.imp-wb-page-split');
+                if (split?.getAttribute('data-mobile-detail') !== 'true') return false;
+                const f = document.querySelector('#pane-chat-detail imp-feed');
+                if (!f || (f.items?.length ?? 0) < 3) return false;
+                if (f.pin !== 'none') f.pin = 'none';
+                const root = document.querySelector('#pane-chat-detail [data-key="root:msg-1"]');
+                const r = root?.getBoundingClientRect();
+                if (!r || r.top < 0 || r.top > window.innerHeight * 0.6) {
+                  f.scrollToItem('root:msg-1', { align: 'start', focus: true });
+                }
+                return document.querySelectorAll('#pane-chat-detail imp-frame[data-state="ready"]').length >= 4
+                  && Boolean(document.querySelector('#pane-chat-detail .imp-md-table-wrap'))
+                  && Boolean(document.querySelector('#pane-chat-detail .imp-cb-scroll'));
+              })()`,
             ),
           `${vp.label} Thread Detail ready`,
         );
@@ -1095,7 +1124,14 @@ describe(
         () =>
           evalBool(
             cdp!,
-            `Boolean(document.querySelector('#pane-chat [data-aux-id="kn-wide"]'))`,
+            `(() => {
+              const f = document.querySelector('#pane-chat imp-feed');
+              if (f && (f.items?.length ?? 0) >= 4) {
+                if (f.pin !== 'none') f.pin = 'none';
+                if (!document.querySelector('#pane-chat [data-aux-id="kn-wide"]')) f.scrollToItem('msg-1', { align: 'start', focus: true });
+              }
+              return Boolean(document.querySelector('#pane-chat [data-aux-id="kn-wide"]'));
+            })()`,
           ),
         'Aux chips rendered',
       );
@@ -1146,7 +1182,14 @@ describe(
         () =>
           evalBool(
             cdp!,
-            `Boolean(document.querySelector('#pane-chat [data-aux-id="kn-wide"]'))`,
+            `(() => {
+              const f = document.querySelector('#pane-chat imp-feed');
+              if (f && (f.items?.length ?? 0) >= 4) {
+                if (f.pin !== 'none') f.pin = 'none';
+                if (!document.querySelector('#pane-chat [data-aux-id="kn-wide"]')) f.scrollToItem('msg-1', { align: 'start', focus: true });
+              }
+              return Boolean(document.querySelector('#pane-chat [data-aux-id="kn-wide"]'));
+            })()`,
           ),
         'Aux chips rendered',
       );
@@ -1184,6 +1227,21 @@ describe(
 
       // Aux dialog wide raw <pre>: inherits base.css :where(pre) touch-scroll rules and wraps cleanly
       // under white-space: pre-wrap; a bare white-space: pre inside the dialog scrolls horizontally.
+      await waitFor(
+        () =>
+          evalBool(
+            cdp!,
+            `(() => {
+              const f = document.querySelector('#pane-chat imp-feed');
+              if (f && (f.items?.length ?? 0) >= 4) {
+                if (f.pin !== 'none') f.pin = 'none';
+                if (!document.querySelector('#pane-chat [data-aux-id="kn-pre"]')) f.scrollToItem('msg-1', { align: 'start', focus: true });
+              }
+              return Boolean(document.querySelector('#pane-chat [data-aux-id="kn-pre"]'));
+            })()`,
+          ),
+        'Aux kn-pre chip visible',
+      );
       await evalJs(
         cdp!,
         `document.querySelector('#pane-chat [data-aux-id="kn-pre"]').click();`,
@@ -1204,6 +1262,7 @@ describe(
         const cs = getComputedStyle(el);
         const bare = document.createElement('pre');
         bare.id = 'bare-aux-pre';
+        bare.style.whiteSpace = 'pre';
         bare.textContent = ${JSON.stringify(UNBROKEN_PRE)};
         el.parentElement.appendChild(bare);
         return { ox: cs.overflowX, obx: cs.overscrollBehaviorX, ta: cs.touchAction, sw: el.scrollWidth, cw: el.clientWidth };
@@ -1301,7 +1360,10 @@ describe(
           await cdp!.send('Page.navigate', {url: `${baseUrl}${route}`});
           await waitFor(
             () =>
-              evalBool(cdp!, `Boolean(document.querySelector('imp-shell'))`),
+              evalBool(
+                cdp!,
+                `Boolean(document.querySelector('imp-shell')) && document.readyState === 'complete' && window.__impWorkbench?.state?.sync?.peek?.()?.phase === 'live' && [...document.querySelectorAll('link[rel="stylesheet"]')].every((l) => Boolean(l.sheet))`,
+              ),
             `${vp.width} ${route}`,
           );
           await sleep(180);

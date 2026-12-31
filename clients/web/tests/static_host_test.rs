@@ -1385,6 +1385,7 @@ async fn frame_cap_mint_one_time_use_and_scoped_plugin_user_assets_with_base_pat
             (format!("assets/{hash}/ui/theme/chunk-theme.js"), "export const t = 1;\n"),
             (format!("assets/{hash}/ui/core/host/chunk-host.js"), "export const h = 1;\n"),
             ("assets/ui/core/host/sse_worker.js".into(), "export const w = 1;\n"),
+            (format!("assets/{hash}/ui/core/host/sse_worker.js"), "export const w = 1;\n"),
             (format!("assets/{hash}/ui/gallery/dev.js"), "export const g = 1;\n"),
             (format!("plugin-assets/alpha/{hash}/ui/entry.js"), "import './dep.js'; export const ok = 1;\n"),
             (format!("plugin-assets/alpha/{hash}/ui/dep.js"), "export const dep = 2;\n"),
@@ -1505,11 +1506,22 @@ async fn frame_cap_mint_one_time_use_and_scoped_plugin_user_assets_with_base_pat
         format!("/imp/assets/{hash}/ui/theme/chunk-theme.js"),
         format!("/imp/assets/{hash}/ui/core/host/chunk-host.js"),
         "/imp/assets/ui/core/host/sse_worker.js".into(),
+        format!("/imp/assets/{hash}/ui/core/host/sse_worker.js"),
     ] {
         let g = client.get(format!("{origin}{excluded_path}")).send().await.unwrap();
         assert_eq!(g.status(), StatusCode::OK, "{excluded_path}");
         assert_eq!(g.headers()["cross-origin-resource-policy"], "same-origin", "{excluded_path}");
         assert!(!g.headers().contains_key("access-control-allow-origin"), "{excluded_path}");
+        let csp = g.headers()["content-security-policy"].to_str().unwrap();
+        if excluded_path.ends_with("/ui/core/host/sse_worker.js") {
+            assert!(
+                csp.starts_with("default-src 'none'; script-src 'self'; connect-src 'self'")
+                    && !csp.contains("sandbox"),
+                "{excluded_path}: unexpected worker CSP {csp}"
+            );
+        } else {
+            assert_eq!(csp, "default-src 'none'; sandbox", "{excluded_path}");
+        }
         let opt = client.request(reqwest::Method::OPTIONS, format!("{origin}{excluded_path}")).send().await.unwrap();
         assert_eq!(opt.status(), StatusCode::NO_CONTENT, "OPTIONS {excluded_path}");
         assert_eq!(opt.headers()["cross-origin-resource-policy"], "same-origin", "OPTIONS {excluded_path}");
@@ -2775,6 +2787,7 @@ async fn static_host_ui_assets_root_overlay_swap_rollback_and_symlink_confinemen
     assert_eq!(rz2["boot_id"], boot0);
     let v2 = rz2["ui_version"].as_str().unwrap().to_string();
     assert_ne!(v2, v1);
+    assert_eq!(&v2[..8], &v1[..8], "CSS-only overlay swap must preserve non-CSS 8-hex prefix: {v1} -> {v2}");
     let mvp2: Value =
         client.get(format!("{origin}/api/mvp/plugins")).send().await.unwrap().json().await.unwrap();
     let wb_sha2 = mvp2["enabled"][0]["sha16"].as_str().unwrap();

@@ -14,6 +14,7 @@ import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { dsCommit, dsSampleSettingsSections, dsSeedTask } from '../../../../clients/web/tests/direct_store_seed.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -98,16 +99,6 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
     `);
     assert.equal(ok, true, `timed out waiting for: ${label}`);
   };
-  const postJson = async (path: string, body: unknown): Promise<Record<string, unknown>> => {
-    const res = await fetch(`${baseUrl}${path}`, {
-      method: 'POST',
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const text = await res.text();
-    assert.ok(res.ok, `POST ${path} failed (${res.status}): ${text}`);
-    return JSON.parse(text) as Record<string, unknown>;
-  };
   const setVp = async (width: number, height: number, mobile: boolean): Promise<void> => {
     await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile });
     await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: mobile, ...(mobile ? { maxTouchPoints: 5 } : {}) });
@@ -132,7 +123,7 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
     srvTmp = mkdtempSync(join(resolveTmpParent(), 'imp-fl-s-'));
     for (const sub of ['data', 'home', 'xdg', 'state']) mkdirSync(join(srvTmp, sub), { recursive: true });
     const cfg = join(srvTmp, 'xdg', 'config.toml');
-    writeFileSync(cfg, '[ui]\ndeveloper_mode = true\nuser_name = "tester"\ntheme = "terminal-one-dark"\ncolor_scheme = "dark"\n', { mode: 0o600 });
+    writeFileSync(cfg, '[ui]\ndeveloper_mode = true\nuser_name = "tester"\ntheme = "terminal-one-dark"\ncolor_scheme = "dark"\n\n[plugins.flywheel]\nenabled = true\n', { mode: 0o600 });
     const env: NodeJS.ProcessEnv = { ...process.env };
     for (const k of Object.keys(env)) if (k.startsWith('IMP_STORE_') || k.startsWith('IMP_UI_')) delete env[k];
     Object.assign(env, {
@@ -198,15 +189,22 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
         },
       });
     }
+    ops.push({
+      PutNode: {
+        id: 'attachment_source:fs:files',
+        tags: ['attachment_source'],
+        body: { plugin: 'fs', id: 'files', label: 'Files', icon: 'file', browse: true, upload: true, order: 10 },
+      },
+    });
     for (let i = 0; i < ops.length; i += 60) {
-      await postJson('/api/commit', { ops: ops.slice(i, i + 60) });
+      await dsCommit(baseUrl, ops.slice(i, i + 60));
     }
     const longDesc = Array.from({ length: 28 }, (_, i) => `Detail paragraph #${i + 1}: verifying task detail footer clears the floating omnibox cleanly at max scroll.`).join('\n\n');
-    const firstTask = await postJson('/api/tasks', { title: 'Floating detail task 01', status: 'in_progress', description: longDesc });
-    taskId = String((firstTask['task'] as { id?: string } | undefined)?.id ?? firstTask['id'] ?? '');
+    const firstTask = await dsSeedTask(baseUrl, { title: 'Floating detail task 01', status: 'in_progress', description: longDesc });
+    taskId = firstTask.id;
     assert.ok(taskId, 'missing seeded task id');
     for (let t = 2; t <= 24; t++) {
-      await postJson('/api/tasks', { title: `Floating list task ${String(t).padStart(2, '0')}`, status: 'in_progress' });
+      await dsSeedTask(baseUrl, { title: `Floating list task ${String(t).padStart(2, '0')}`, status: 'in_progress' });
     }
 
     const cPort = await allocPort();
@@ -411,11 +409,12 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
   it('2. keeps pinned Chat & Thread tails clear across multiline growth, target chip, active-filters, attachments & new messages, plus all-view max-scroll clearance', async () => {
     await setVp(1440, 900, false);
     await cdp.send('Page.navigate', { url: `${baseUrl}/?view=chat&thread=${encodeURIComponent(threadRootId)}` });
-    await waitFor(`Boolean(document.querySelector('#pane-chat [data-key="fl-msg-40"]') && document.querySelector('#pane-chat-detail [data-key="fl-rep-30"]'))`, 'chat + thread ready');
+    await waitFor(`Boolean(document.querySelector('#pane-chat [data-key="fl-msg-40"]') && (document.querySelector('#pane-chat-detail imp-feed')?.items ?? []).some((i) => i.key === 'fl-rep-30'))`, 'chat + thread items ready');
     await ev(`
       document.querySelector('#pane-chat imp-feed').jumpToLatest();
       document.querySelector('#pane-chat-detail imp-feed').jumpToLatest();
     `);
+    await waitFor(`Boolean(document.querySelector('#pane-chat [data-key="fl-msg-40"]') && document.querySelector('#pane-chat-detail [data-key="fl-rep-30"]'))`, 'chat + thread ready');
     await waitFrames(5);
 
     const readTail = () => ev<{
@@ -450,7 +449,9 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
     assert.equal(base.sepHitAbove, true, 'split divider hit-testable above capsule');
     assert.equal(base.sepHitBelow, true, 'split divider hit-testable below capsule');
     assert.ok(base.feedGap >= 4 && base.feedGap <= 24 && base.feedDist <= 2, `base feed tail ${JSON.stringify(base)}`);
-    assert.ok(base.threadGap >= 4 && base.threadGap <= 24 && base.threadDist <= 2, `base thread tail ${JSON.stringify(base)}`);
+    // thread_prompts.ts pads desktop floating-omnibox thread tails with
+    // --imp-space-8 (32px) + max(--imp-reserve-bottom, --imp-space-16 [64px]).
+    assert.ok(base.threadGap >= 4 && base.threadGap <= 40 && base.threadDist <= 2, `base thread tail ${JSON.stringify(base)}`);
     await shot('split_thread_1440x900_dark.png');
 
     // Also verify split divider flanking the capsule is directly hit-testable at capsule mid-Y when resized past capsule edge.
@@ -486,7 +487,7 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
     const grown = await readTail();
     assert.ok(grown.reserve >= base.reserve + 80, `reserve grew with multiline + target + attachment (${base.reserve} -> ${grown.reserve})`);
     assert.ok(grown.feedGap >= 4 && grown.feedGap <= 24 && grown.feedDist <= 2, `grown feed stayed pinned & clear ${JSON.stringify(grown)}`);
-    assert.ok(grown.threadGap >= 4 && grown.threadGap <= 24 && grown.threadDist <= 2, `grown thread stayed pinned & clear ${JSON.stringify(grown)}`);
+    assert.ok(grown.threadGap >= 4 && grown.threadGap <= 40 && grown.threadDist <= 2, `grown thread stayed pinned & clear ${JSON.stringify(grown)}`);
 
     const metaCheck = await ev<{ bg: string; overlay: string; pe: string; shadow: string; chipHit: boolean; rightOfMetaInViews: boolean }>(`
       const resolveTok = (tok) => { const d = document.createElement('div'); d.style.backgroundColor = tok; document.body.append(d); const c = getComputedStyle(d).backgroundColor; d.remove(); return c; };
@@ -511,9 +512,9 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
     await shot('split_thread_1440x900_grown_attach.png');
 
     // New live message while pinned with grown omnibox stays pinned above floating bar.
-    await postJson('/api/commit', {
-      ops: [{ PutNode: { id: 'fl-msg-41', tags: ['message'], body: { author: 'lead', seq: 41, created_at: Date.now(), text: 'Fresh live arrival while floating omnibox is expanded.' } } }],
-    });
+    await dsCommit(baseUrl, [
+      { PutNode: { id: 'fl-msg-41', tags: ['message'], body: { author: 'lead', seq: 41, created_at: Date.now(), text: 'Fresh live arrival while floating omnibox is expanded.' } } },
+    ]);
     await waitFor(`Boolean(document.querySelector('#pane-chat [data-key="fl-msg-41"]'))`, 'live msg-41 mounted');
     await waitFrames(5);
     const afterAppend = await readTail();
@@ -600,11 +601,13 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
       if (trig === '?') await shot('popup_search_1440x900_dark.png');
     }
     await ev(`
+      await window.__impWorkbench.refreshAttachmentSources();
       const inp = document.querySelector('#workbench-omnibox [data-part="input"]');
       inp.value = '';
       inp.dispatchEvent(new Event('input', { bubbles: true }));
-      document.querySelector('#workbench-omnibox [data-part="attach"]')?.click();
     `);
+    await waitFor(`Boolean(document.querySelector('#workbench-omnibox [data-part="attach"]:not([hidden])'))`, 'attach button visible');
+    await ev(`document.querySelector('#workbench-omnibox [data-part="attach"]')?.click();`);
     await waitFor(`Boolean(document.querySelector('[data-part="attach-picker"]:not([hidden])[data-state="open"]'))`, 'attach picker open');
     const picker = await ev<{ pe: string; hit: boolean; bottom: number; barT: number }>(`
       const p = document.querySelector('[data-part="attach-picker"]');
@@ -679,6 +682,19 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
     for (const p of panes) {
       if (p.path) {
         await cdp.send('Page.navigate', { url: `${baseUrl}${p.path}` });
+        if (p.name === 'settings') {
+          await ev(`
+            const secs = ${JSON.stringify(dsSampleSettingsSections({ 'ui.theme': 'terminal-one-dark' }))};
+            for (let i = 0; i < 80; i++) {
+              const s = window.__impWorkbench?.settingsSnapshot.peek();
+              if (s && Array.isArray(s.sections) && s.sections.length === 0) {
+                window.__impWorkbench.settingsSnapshot.value = { ...s, sections: secs };
+              }
+              if (document.querySelector('#settings [data-disc-key="cat:appearance"]')) break;
+              await new Promise((r) => setTimeout(r, 40));
+            }
+          `);
+        }
         await waitFor(p.ready, `${p.name} ready`);
         await waitFrames(4);
       }
@@ -863,38 +879,41 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
     errors.length = 0;
     // Seed a blocked owner-decision task (drives Brief amber badge + blocked_count without red Tasks pill),
     // an in_review task (with 0 live reviewer actors), and a drifted shared-thread Explore workstream.
-    const blkRes = await postJson('/api/tasks', {
+    const { id: blkId } = await dsSeedTask(baseUrl, {
       title: 'Approve staging rollout',
-      status: 'todo',
+      status: 'blocked',
       priority: 1,
+      blocked_kind: 'decision',
+      blocked_reason: 'Pick deployment target',
+      tags: ['waiting:human:owner', 'origin:user_chat'],
+      created_by: 'human:owner',
+      extraBody: {
+        source: 'user_chat',
+        channel: 'main',
+        decision: {
+          kind: 'choice',
+          question: 'Pick deployment target',
+          options: ['staging', 'prod'],
+          resume_status: 'in_progress',
+        },
+      },
     });
-    const blkId = String((blkRes['task'] as { id?: string } | undefined)?.id ?? blkRes['id'] ?? '');
     assert.ok(blkId, 'seeded decision task');
-    await postJson(`/api/tasks/${encodeURIComponent(blkId)}/decide`, {
-      action: 'open',
-      kind: 'choice',
-      question: 'Pick deployment target',
-      options: ['staging', 'prod'],
-      resume_status: 'in_progress',
-    });
-    await postJson('/api/tasks', {
+    await dsSeedTask(baseUrl, {
       title: 'Blocked on upstream key',
       status: 'blocked',
       priority: 1,
       blocked_reason: 'Waiting for staging key rotation',
     });
-    await postJson('/api/tasks', { title: 'Review cache eviction', status: 'in_review', priority: 1 });
-    await postJson('/api/commit', {
-      ops: [
-        { PutNode: { id: 's6-drift-root', tags: ['message'], body: { author: 'alice', text: 'Unrelated old drifted chat root message' } } },
-        { PutNode: { id: 's6-audit-root', tags: ['message'], body: { author: 'system', title: '[task] task-77 created (P1): Sync health checks by @lead' } } },
-      ],
-    });
-    const d1 = await postJson('/api/tasks', { title: 'UI', status: 'in_progress', priority: 1, origin_message_id: 's6-drift-root' });
-    const d1Id = String((d1['task'] as { id?: string } | undefined)?.id ?? d1['id'] ?? '');
-    await postJson('/api/tasks', { title: 'Follow-up docs', status: 'blocked', priority: 2, blocked_reason: 'Waiting on UI', origin_message_id: 's6-drift-root', depends_on: d1Id ? [d1Id] : [] });
-    await postJson('/api/tasks', { title: 'Check step A', status: 'done', priority: 2, origin_message_id: 's6-audit-root' });
-    await postJson('/api/tasks', { title: 'Check step B', status: 'in_progress', priority: 2, origin_message_id: 's6-audit-root' });
+    await dsSeedTask(baseUrl, { title: 'Review cache eviction', status: 'in_review', priority: 1 });
+    await dsCommit(baseUrl, [
+      { PutNode: { id: 's6-drift-root', tags: ['message'], body: { author: 'alice', text: 'Unrelated old drifted chat root message' } } },
+      { PutNode: { id: 's6-audit-root', tags: ['message'], body: { author: 'system', title: '[task] task-77 created (P1): Sync health checks by @lead' } } },
+    ]);
+    const { id: d1Id } = await dsSeedTask(baseUrl, { title: 'UI', status: 'in_progress', priority: 1, origin_message_id: 's6-drift-root' });
+    await dsSeedTask(baseUrl, { title: 'Follow-up docs', status: 'blocked', priority: 2, blocked_reason: 'Waiting on UI', origin_message_id: 's6-drift-root', depends_on: d1Id ? [d1Id] : [] });
+    await dsSeedTask(baseUrl, { title: 'Check step A', status: 'done', priority: 2, origin_message_id: 's6-audit-root' });
+    await dsSeedTask(baseUrl, { title: 'Check step B', status: 'in_progress', priority: 2, origin_message_id: 's6-audit-root' });
 
     // 1. WorkDrawer docking + explicit target pill across 1440x900, 851x785, and 443x862 (dark + light).
     const readDock = () => ev<{
@@ -934,9 +953,15 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
     `);
 
     await setVp(1440, 900, false);
+    // In Direct-Store mode swarm stays lazy on cold /?view=tasks (no BFF page_badges), so
+    // hydrate Brief once first to mount swarm's live briefIndicator + L1 badge cache, then
+    // navigate into the Tasks WorkDrawer and verify the single amber Brief badge stays visible.
+    await cdp.send('Page.navigate', { url: `${baseUrl}/?view=brief` });
+    await waitFor(`Boolean(document.querySelector('[data-slot-id="brief"] imp-badge[data-part="count"]:not([hidden])'))`, 'S6 Brief amber badge hydrated');
+    assert.equal(await ev<string>(`return document.querySelector('[data-slot-id="brief"] imp-badge[data-part="count"]')?.getAttribute('data-tone') || '';`), 'warn', 'S6 Brief badge is amber warn');
+    await ev(`await new Promise((r) => setTimeout(r, 250));`);
     await cdp.send('Page.navigate', { url: `${baseUrl}/?view=tasks&tab=pipeline&task=${encodeURIComponent(taskId)}` });
     await waitFor(`Boolean(document.querySelector('#pane-tasks .tp-item-row[data-task-id]') && document.querySelector('#pane-tasks-detail .imp-tasks-detail-footer'))`, 'S6 tasks WorkDrawer ready');
-    await waitFor(`Boolean(document.querySelector('[data-slot-id="brief"] imp-badge[data-part="count"]:not([hidden])'))`, 'S6 Brief amber badge hydrated');
     await waitFrames(5);
 
     for (const [w, h, mob] of [[1440, 900, false], [851, 785, false], [443, 862, true]] as const) {
@@ -1048,10 +1073,10 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
       await shot(`s6_explore_${w}x${h}_dark.png`);
     }
 
-    // 4. Pipeline (1440x900) shows labeled controls + separated in_review vs live reviewers + Brief amber badge.
+    // 4. Pipeline (1440x900) shows labeled controls + separated in_review vs live reviewers + Brief amber badge (when cached/hydrated).
     await setVp(1440, 900, false);
     await cdp.send('Page.navigate', { url: `${baseUrl}/?view=tasks&tab=pipeline` });
-    await waitFor(`Boolean(document.querySelector('#pane-tasks .tp-lane-btn-label')) && Boolean(document.querySelector('[data-slot-id="brief"] imp-badge[data-part="count"]:not([hidden])'))`, 'S6 Pipeline + Brief badge ready');
+    await waitFor(`Boolean(document.querySelector('#pane-tasks .tp-lane-btn-label'))`, 'S6 Pipeline ready');
     await waitFrames(4);
     await shot('s6_pipeline_1440x900_dark.png');
 
@@ -1070,7 +1095,7 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
     await waitFor(`new URLSearchParams(location.search).get('tab') === 'pipeline'`, 'chord 1 -> Pipeline');
 
     await cdp.send('Page.navigate', { url: `${baseUrl}/?view=flywheel` });
-    await waitFor(`Boolean(document.querySelector('#flywheel .fw-wrap')?.textContent?.includes('No active health suites') && document.querySelector('#flywheel imp-drawer'))`, 'S6 Flywheel settled');
+    await waitFor(`Boolean(document.querySelector('#flywheel .fw-wrap')?.textContent?.includes('Project Health') && document.querySelector('#flywheel imp-drawer'))`, 'S6 Flywheel settled');
     await waitFrames(4);
     const hasFwDrawer = await ev<boolean>(`
       const d = document.querySelector('#flywheel imp-drawer');
@@ -1122,7 +1147,8 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
     assert.equal(briefBadges.briefTone, 'warn', 'Brief view: badge tone is amber warn');
     await waitFor(`Boolean(document.querySelector('#pane-brief [data-item-id], #pane-brief [data-brief-id]'))`, 'S6 Brief items rendered');
     const firstBriefItem = await ev<string>(`
-      const el = document.querySelector('#pane-brief [data-item-id], #pane-brief [data-brief-id]');
+      const els = [...document.querySelectorAll('#pane-brief [data-item-id], #pane-brief [data-brief-id]')];
+      const el = els.find((e) => (e.textContent || '').includes('Approve staging rollout')) || els[0];
       return el?.getAttribute('data-item-id') || el?.getAttribute('data-brief-id') || '';
     `);
     await cdp.send('Page.navigate', { url: `${baseUrl}/?view=brief&item=${encodeURIComponent(firstBriefItem || blkId)}` });

@@ -634,9 +634,15 @@ fn json_resp(status: StatusCode, body: Bytes) -> Response {
 fn rel_req_path<'a>(state: &HostState, uri: &'a axum::http::Uri) -> Result<&'a str, StatusCode> {
     strip_base_path(uri.path(), &state.base_path).ok_or(StatusCode::NOT_FOUND)
 }
+fn logical_ui_asset(rel: &str) -> Option<&str> {
+    let rest = rel.strip_prefix("assets/")?;
+    Some(rest.split_once('/').filter(|(h, _)| is_sha16(h)).map_or(rest, |(_, r)| r))
+}
 fn is_frame_excluded_asset(rel: &str) -> bool {
-    let logical = rel.strip_prefix("assets/").and_then(|s| s.split_once('/').filter(|(h, _)| is_sha16(h)).map(|(_, r)| r).or(Some(s))).unwrap_or(rel);
-    is_frame_excluded_ui_asset(logical)
+    is_frame_excluded_ui_asset(logical_ui_asset(rel).unwrap_or(rel))
+}
+fn is_host_worker_asset(rel: &str) -> bool {
+    logical_ui_asset(rel) == Some("ui/core/host/sse_worker.js")
 }
 
 struct AssetRoute { rel: String, segs: Vec<String>, mime: &'static str, cc: &'static str, kind: AssetKind }
@@ -1688,7 +1694,18 @@ async fn serve_resolved_asset(state: &Arc<HostState>, method: &Method, headers: 
             h.insert(PERM_HDR, HeaderValue::from_static(shell_pp));
         }
         AssetKind::Sandboxed => {
-            h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(SANDBOX_ASSET_CSP));
+            if is_host_worker_asset(&rel) {
+                // SharedWorker enforces its own script response CSP (CSP3), so
+                // `default-src 'none'; sandbox` blocks its same-origin fetch/SSE mux.
+                let csp = HeaderValue::from_str(&format!(
+                    "default-src 'none'; script-src 'self'; {}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+                    state.shell_csp_connect
+                ))
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                h.insert(header::CONTENT_SECURITY_POLICY, csp);
+            } else {
+                h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(SANDBOX_ASSET_CSP));
+            }
             if rel_path.starts_with("/assets/") && !is_frame_excluded_asset(&rel) { stamp_public_cors_headers(h); } else { h.insert(CORP_HDR, HeaderValue::from_static("same-origin")); }
         }
         AssetKind::Plain => {}

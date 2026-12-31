@@ -9,6 +9,7 @@ import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { dsCommit, dsSeedReply, dsSeedTask } from '../../../../clients/web/tests/direct_store_seed.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -90,16 +91,6 @@ describe('Agents responsive list-detail side pane CDP (task-fw-919267dc11ae0739)
     `);
     assert.equal(ok, true, `timed out waiting for: ${label}`);
   };
-  const postJson = async (path: string, body: unknown): Promise<Record<string, unknown>> => {
-    const res = await fetch(`${baseUrl}${path}`, {
-      method: 'POST',
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const text = await res.text();
-    assert.ok(res.ok, `POST ${path} failed (${res.status}): ${text}`);
-    return JSON.parse(text) as Record<string, unknown>;
-  };
   const setVp = async (width: number, height: number, mobile: boolean): Promise<void> => {
     await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile });
     await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: mobile, ...(mobile ? { maxTouchPoints: 5 } : {}) });
@@ -156,6 +147,7 @@ describe('Agents responsive list-detail side pane CDP (task-fw-919267dc11ae0739)
     assert.ok(wsUrl, 'Chrome DevTools WS URL missing');
     cdp = await openCdp(wsUrl);
     await Promise.all([cdp.send('Page.enable'), cdp.send('Runtime.enable'), cdp.send('Network.enable')]);
+    await cdp.send('Network.setBypassServiceWorker', { bypass: true });
     cdp.on('Runtime.exceptionThrown', (p) => errors.push(`pageerror: ${JSON.stringify(p['exceptionDetails'])}`));
     cdp.on('Runtime.consoleAPICalled', (p) => { if (p['type'] === 'error') errors.push(`console.error: ${JSON.stringify(p['args'])}`); });
     cdp.on('Network.responseReceived', (p) => {
@@ -178,16 +170,14 @@ describe('Agents responsive list-detail side pane CDP (task-fw-919267dc11ae0739)
 
   it('docks agent & human detail across 1680/1440/1024/443/375 with scroll, selection, Escape, resize persistence, mobile dialog, swipe-back & delete', async () => {
     const now = Date.now();
-    const rootMsg = await postJson('/api/reply', { body: 'Keep this chat thread pinned', channel: 'main' });
-    const threadId = String((rootMsg['message'] as { id?: string } | undefined)?.id ?? rootMsg['id'] ?? '');
+    const { id: threadId } = await dsSeedReply(baseUrl, { body: 'Keep this chat thread pinned', channel: 'main' });
     assert.ok(threadId, 'missing thread id');
 
-    const taskRes = await postJson('/api/tasks', {
+    const { id: taskId } = await dsSeedTask(baseUrl, {
       title: 'Verify responsive agent detail side pane',
       status: 'in_progress',
       owner: 'agent:alpha',
     });
-    const taskId = String((taskRes['task'] as { id?: string } | undefined)?.id ?? taskRes['id'] ?? '');
     assert.ok(taskId, 'missing task id');
 
     const ops: Array<Record<string, unknown>> = [
@@ -243,7 +233,7 @@ describe('Agents responsive list-detail side pane CDP (task-fw-919267dc11ae0739)
         },
       });
     }
-    await postJson('/api/commit', { ops });
+    await dsCommit(baseUrl, ops);
 
     // 1. Closed at 1680x1822 with preserved in-session Chat `thread` target (omitted from non-owner URL): detail pane is 0px, hidden & inert.
     await setVp(1680, 1822, false);

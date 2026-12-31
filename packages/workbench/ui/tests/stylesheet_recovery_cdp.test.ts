@@ -69,6 +69,7 @@ async function openCdp(url: string): Promise<Cdp> {
 
 interface LayoutProbe {
   readonly wbLinks: number;
+  readonly wbPending: number;
   readonly wbLoaded: boolean;
   readonly wbHref: string;
   readonly wbFirst: boolean;
@@ -90,6 +91,7 @@ const PROBE_JS = `
   const shell = document.getElementById('shell');
   return {
     wbLinks: wb.length,
+    wbPending: document.querySelectorAll('link[rel="stylesheet"][data-imp-plugin-css="workbench"][data-imp-css-pending="1"]').length,
     wbLoaded: wb.length > 0 && wb.every((l) => {
       if (!l.sheet) return false;
       try { return l.sheet.cssRules.length > 0; } catch { return false; }
@@ -234,7 +236,15 @@ describe('workbench stylesheet recovery & atomic overlay swap (CDP)', { skip: SK
     for (const dir of [chrTmp, srvTmp]) if (dir) rmSync(dir, { recursive: true, force: true });
   });
 
-  it('recovers interrupted workbench/ui/bundle.css at 443x511, boots /shell.html with workbench CSS first, and swaps CSS-only overlay atomically', async () => {
+  it('recovers interrupted workbench stylesheet at 443x511, boots /shell.html with workbench CSS first, and swaps CSS-only overlay atomically', async () => {
+    const initMvp = (await (await fetch(`${baseUrl}/api/mvp/plugins`)).json()) as {
+      enabled?: Array<{ name?: string; styleBundleUrl?: string; styleUrls?: string[] }>;
+    };
+    const wbEntry = initMvp.enabled?.find((e) => e.name === 'workbench');
+    assert.ok(wbEntry, 'workbench entry present in /api/mvp/plugins');
+    const targetCssSuffix = wbEntry.styleBundleUrl ? '/ui/bundle.css' : '/ui/topbar.css';
+    const expectedWbLinks = wbEntry.styleBundleUrl ? 1 : (wbEntry.styleUrls?.length ?? 0);
+    assert.ok(expectedWbLinks >= 1, `expected >= 1 workbench stylesheet, got ${expectedWbLinks}`);
     let failWbCssRemaining = 2;
     let failNextMvp = false;
     let interceptedWbCss = 0;
@@ -242,7 +252,7 @@ describe('workbench stylesheet recovery & atomic overlay swap (CDP)', { skip: SK
       const requestId = String(p['requestId']);
       const req = p['request'] as { url?: string } | undefined;
       const url = req?.url ?? '';
-      if (url.includes('/plugin-assets/workbench/') && url.includes('/ui/bundle.css') && failWbCssRemaining > 0) {
+      if (url.includes('/plugin-assets/workbench/') && url.includes(targetCssSuffix) && failWbCssRemaining > 0) {
         failWbCssRemaining -= 1;
         interceptedWbCss += 1;
         if (failWbCssRemaining === 1) {
@@ -266,16 +276,16 @@ describe('workbench stylesheet recovery & atomic overlay swap (CDP)', { skip: SK
     });
     await cdp.send('Fetch.enable', {
       patterns: [
-        { urlPattern: '*/plugin-assets/workbench/*/ui/bundle.css*' },
+        { urlPattern: `*/plugin-assets/workbench/*${targetCssSuffix}*` },
         { urlPattern: '*/api/mvp/plugins' },
       ],
     });
 
-    // 1. Initial SSR fetch resets (restart) and first retry 404s -> recovers with 0 overflow and 1 active workbench link.
+    // 1. Initial fetch resets (restart) and first retry 404s -> recovers with 0 overflow and expected active workbench links.
     await cdp.send('Page.navigate', { url: `${baseUrl}/` });
     const p1 = await waitStyled('interrupted SSR workbench CSS');
     assert.equal(interceptedWbCss, 2);
-    assert.equal(p1.wbLinks, 1);
+    assert.equal(p1.wbLinks, expectedWbLinks);
     assert.equal(p1.wbFirst, true);
     assert.equal(p1.overflowPx, 0);
 
@@ -291,7 +301,7 @@ describe('workbench stylesheet recovery & atomic overlay swap (CDP)', { skip: SK
     failNextMvp = true;
     await cdp.send('Page.navigate', { url: `${baseUrl}/shell.html` });
     const p2 = await waitStyled('static shell without cached manifest');
-    assert.equal(p2.wbLinks, 1);
+    assert.equal(p2.wbLinks, expectedWbLinks);
     assert.equal(p2.wbFirst, true);
     assert.equal(p2.overflowPx, 0);
     assert.equal(failNextMvp, false, 'shell_boot attempted /api/mvp/plugins fetch when manifest was absent');
@@ -321,8 +331,11 @@ describe('workbench stylesheet recovery & atomic overlay swap (CDP)', { skip: SK
     const verAfter = (await (await fetch(`${baseUrl}/api/version`)).json()) as { ui_build_id: string };
     assert.equal(verAfter.ui_build_id.slice(0, 8), verBefore.ui_build_id.slice(0, 8), 'CSS-only overlay keeps non-CSS prefix');
     assert.notEqual(verAfter.ui_build_id, verBefore.ui_build_id);
+    // StaticUiHost does not run a BFF fs-watcher SSE push (`hot_reload_watching: false`);
+    // trigger the foreground/online resume `/api/version` check so hotReload detects the swap.
+    await ev(`window.dispatchEvent(new Event('online'));`);
 
-    const afterSwap = await waitStyled('post-swap', (p) => p.marker === 'swapped-v2');
+    const afterSwap = await waitStyled('post-swap', (p) => p.marker === 'swapped-v2' && p.wbPending === 0 && p.wbLinks === expectedWbLinks);
     await cdp.send('Network.setBypassServiceWorker', { bypass: false });
     // Also trigger an SW script update check after the CSS-only overlay rotation to ensure
     // `__IMP_UI_VERSION__` rotation inside `/sw.js` stays silent (0 toast, 0 update-ready dot).
@@ -348,7 +361,7 @@ describe('workbench stylesheet recovery & atomic overlay swap (CDP)', { skip: SK
     assert.equal(mon.updateReady, '', 'CSS-only swap must keep update-ready pip off');
     assert.equal(failWbCssRemaining, 0, 'first fetch of rotated workbench CSS actually failed and was retried');
     assert.notEqual(afterSwap.wbHref.split('?')[0], beforeSwap.wbHref.split('?')[0], 'workbench stylesheet rotated to new sha16');
-    assert.equal(afterSwap.wbLinks, 1);
+    assert.equal(afterSwap.wbLinks, expectedWbLinks);
     assert.equal(afterSwap.overflowPx, 0);
     assert.deepEqual(pageErrors, []);
   });

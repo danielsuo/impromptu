@@ -7,13 +7,16 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { accessSync, chmodSync, constants as fsConstants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { dsSampleSettingsSections } from '../../../../clients/web/tests/direct_store_seed.ts';
 
 interface CdpSession {
   send(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -131,16 +134,200 @@ interface LiveHarness {
   readonly stop: () => Promise<void>;
 }
 
+const UI_SETTING_DEFAULTS: Readonly<Record<string, string>> = {
+  'ui.theme': 'terminal-one-dark',
+  'ui.color_scheme': 'dark',
+  'ui.contrast': 'system',
+  'ui.density': 'default',
+  'ui.logo_fg': '#fafaf9',
+  'ui.logo_bg': '#18181b',
+  'ui.logo_accent': '#fafaf9',
+};
+
+function parseUiToml(raw: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  let inUi = false;
+  for (const line of raw.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t || t.startsWith('#')) continue;
+    const sec = /^\[([^\]]+)\]$/.exec(t);
+    if (sec) { inUi = sec[1]!.trim() === 'ui'; continue; }
+    if (!inUi) continue;
+    const kv = /^([a-z0-9_]+)\s*=\s*"([^"]*)"$/.exec(t);
+    if (kv) out[`ui.${kv[1]!}`] = kv[2]!;
+  }
+  return out;
+}
+
+function formatUiToml(vals: Readonly<Record<string, string>>): string {
+  const entries = Object.entries(vals).filter(([k]) => k.startsWith('ui.')).sort(([a], [b]) => a.localeCompare(b));
+  if (entries.length === 0) return '';
+  return `[ui]\n${entries.map(([k, v]) => `${k.slice(3)} = ${JSON.stringify(v)}`).join('\n')}\n`;
+}
+
+function buildSettingsSnapshotFromFile(configPath: string): {
+  readonly baseHash: string;
+  readonly vals: Record<string, string>;
+  readonly writable: boolean;
+  readonly snapshot: Record<string, unknown>;
+} {
+  const raw = existsSync(configPath) ? readFileSync(configPath, 'utf8') : '';
+  const baseHash = createHash('sha256').update(raw).digest('hex').slice(0, 16);
+  let writable = true;
+  try { accessSync(configPath, fsConstants.W_OK); } catch { writable = false; }
+  const vals = parseUiToml(raw);
+  const sections = dsSampleSettingsSections(vals);
+  return {
+    baseHash,
+    vals,
+    writable,
+    snapshot: {
+      file: { path: configPath, exists: true, writable, baseHash, overrideCount: Object.keys(vals).length },
+      pendingRestartKeys: [],
+      allowRestart: false,
+      sections,
+      unmodeledSections: [],
+    },
+  };
+}
+
+/**
+ * Proxies a real `imp serve ui` `StaticUiHost` (real assets, plugins, SW, PWA
+ * manifest, and dynamic `/favicon.svg?v=...`) while supplying the stateful
+ * `config.toml`-backed `GET/PATCH /api/settings` contract (with CAS `baseHash`,
+ * sparse default pruning, `E_CONFIG_CHANGED` 409, and `W_OK` read-only checks)
+ * plus SSR `data-theme`/`data-scheme` stamping on `/` so this suite continues
+ * exercising `workbench.settings` optimistic switching, rollback, and 0-FOUC
+ * reload after W5.3 removed `/api/settings` from `StaticUiHost`.
+ */
+async function startSettingsProxy(upstreamBase: string, configPath: string): Promise<{ server: HttpServer; url: string }> {
+  const server = createHttpServer((req, res) => {
+    void (async () => {
+      const method = (req.method ?? 'GET').toUpperCase();
+      const u = new URL(req.url ?? '/', upstreamBase);
+      const sendJson = (status: number, body: unknown): void => {
+        res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(JSON.stringify(body));
+      };
+      if (u.pathname === '/config.json') {
+        sendJson(404, { ok: false, error: 'direct-store disabled for /api/settings contract harness' });
+        return;
+      }
+      if (u.pathname === '/api/settings') {
+        const cur = buildSettingsSnapshotFromFile(configPath);
+        if (method === 'GET' || method === 'HEAD') {
+          sendJson(200, cur.snapshot);
+          return;
+        }
+        if (method === 'PATCH') {
+          const chunks: Buffer[] = [];
+          for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+            baseHash?: string;
+            ops?: Array<{ op?: string; path?: string; value?: unknown }>;
+            changes?: Record<string, unknown>;
+            validateOnly?: boolean;
+          };
+          if (!cur.writable) {
+            sendJson(403, { ok: false, code: 'E_READ_ONLY', error: 'config.toml is read-only', diagnostics: [] });
+            return;
+          }
+          if (typeof body.baseHash === 'string' && body.baseHash !== cur.baseHash) {
+            sendJson(409, {
+              ok: false,
+              code: 'E_CONFIG_CHANGED',
+              error: 'config.toml changed on disk',
+              currentBaseHash: cur.baseHash,
+              snapshot: cur.snapshot,
+              diagnostics: [],
+            });
+            return;
+          }
+          const next = { ...cur.vals };
+          const changedPaths: string[] = [];
+          const apply = (path: string, val: unknown, unset: boolean): void => {
+            if (!path.startsWith('ui.')) return;
+            changedPaths.push(path);
+            if (unset || val === null || val === undefined || String(val) === UI_SETTING_DEFAULTS[path]) {
+              delete next[path];
+            } else {
+              next[path] = String(val);
+            }
+          };
+          for (const op of body.ops ?? []) {
+            if (typeof op.path === 'string') apply(op.path, op.value, op.op === 'unset');
+          }
+          for (const [k, v] of Object.entries(body.changes ?? {})) apply(k, v, v === null);
+          if (!body.validateOnly) writeFileSync(configPath, formatUiToml(next), { encoding: 'utf8', mode: 0o600 });
+          const after = buildSettingsSnapshotFromFile(configPath);
+          sendJson(200, { ok: true, changedPaths, wrote: !body.validateOnly, snapshot: after.snapshot });
+          return;
+        }
+      }
+      if (u.pathname === '/api/events') {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
+        res.write(': ok\n\n');
+        return;
+      }
+      if (u.pathname === '/api/boot' || u.pathname === '/api/state' || u.pathname === '/api/stores') {
+        sendJson(200, { ok: true, nodes: [], edges: [], stores: [], head_seq: 0 });
+        return;
+      }
+      const isShellDoc = u.pathname === '/' || u.pathname === '/shell.html';
+      const fwdHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (k === 'host' || k === 'connection' || k === 'accept-encoding') continue;
+        if (isShellDoc && (k === 'if-none-match' || k === 'if-modified-since')) continue;
+        if (typeof v === 'string') fwdHeaders[k] = v;
+      }
+      const up = await fetch(`${upstreamBase}${u.pathname}${u.search}`, { method, headers: fwdHeaders });
+      let buf = Buffer.from(await up.arrayBuffer());
+      const outHeaders: Record<string, string> = {};
+      up.headers.forEach((v, k) => {
+        if (k === 'content-encoding' || k === 'transfer-encoding' || k === 'content-length' || k === 'connection') return;
+        outHeaders[k] = v;
+      });
+      if (isShellDoc && up.status === 200 && (outHeaders['content-type'] ?? '').includes('text/html')) {
+        const vals = parseUiToml(existsSync(configPath) ? readFileSync(configPath, 'utf8') : '');
+        let html = buf.toString('utf8')
+          .replace(/<meta\s+name="imp-static-shell"[^>]*>\s*/i, '');
+        if (vals['ui.theme']) html = html.replace(/data-theme="[^"]*"/, `data-theme="${vals['ui.theme']}"`);
+        if (vals['ui.color_scheme'] && vals['ui.color_scheme'] !== 'system') {
+          html = html.replace(/data-scheme="[^"]*"/, `data-scheme="${vals['ui.color_scheme']}"`);
+        }
+        buf = Buffer.from(html, 'utf8');
+        delete outHeaders['etag'];
+        outHeaders['cache-control'] = 'no-store';
+      }
+      outHeaders['content-length'] = String(buf.byteLength);
+      res.writeHead(up.status, outHeaders);
+      res.end(buf);
+    })().catch((err: unknown) => {
+      if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain' });
+      res.end(String(err));
+    });
+  });
+  await new Promise<void>((res, rej) => {
+    server.once('error', rej);
+    server.listen(0, '127.0.0.1', () => res());
+  });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  return { server, url: `http://127.0.0.1:${addr.port}` };
+}
+
 async function startHarness(): Promise<LiveHarness> {
   assert.ok(IMP_BIN, 'IMP_BIN must exist');
   assert.ok(CHROME, 'Chrome binary must exist');
   const tmpDir = mkdtempSync(join(resolveTmpParent(), 'imp-6242-cdp-'));
   const configPath = join(tmpDir, 'config.toml');
-  const storePath = join(tmpDir, 'store.db');
+  const dataDir = join(tmpDir, 'data');
+  mkdirSync(dataDir, { recursive: true });
+  const storePath = join(dataDir, 'store.db');
   writeFileSync(configPath, '', { encoding: 'utf8', mode: 0o600 });
 
   const port = await pickFreePort();
-  const baseUrl = `http://127.0.0.1:${port}`;
+  const upstreamUrl = `http://127.0.0.1:${port}`;
   let srvLog = '';
   const srv = spawn(
     IMP_BIN,
@@ -158,7 +345,9 @@ async function startHarness(): Promise<LiveHarness> {
   );
   srv.stdout.on('data', (c) => { srvLog += String(c); });
   srv.stderr.on('data', (c) => { srvLog += String(c); });
-  await waitForHttpReady(`${baseUrl}/`, srv, () => srvLog);
+  await waitForHttpReady(`${upstreamUrl}/`, srv, () => srvLog);
+  const proxy = await startSettingsProxy(upstreamUrl, configPath);
+  const baseUrl = proxy.url;
 
   let chromeErr = '';
   const chrome = spawn(
@@ -219,7 +408,13 @@ async function startHarness(): Promise<LiveHarness> {
         if (s && s.querySelector('button')) return true;
         await new Promise((r) => setTimeout(r, 40));
       }
-      throw new Error('Timed out waiting for Settings ui.theme select');
+      throw new Error('Timed out waiting for Settings ui.theme select: ' + JSON.stringify({
+        hasWb: Boolean(window.__impWorkbench),
+        view: window.__impWorkbench?.params?.peek?.()?.view,
+        secs: (window.__impWorkbench?.settingsSnapshot?.peek?.()?.sections ?? []).map((x) => x.id),
+        discs: [...document.querySelectorAll('[data-disc-key]')].map((e) => [e.getAttribute('data-disc-key'), e.getAttribute('aria-expanded')]),
+        ds: Boolean(window.__impDirectStoreConfig),
+      }));
     })()`);
   };
 
@@ -233,6 +428,8 @@ async function startHarness(): Promise<LiveHarness> {
     stop: async () => {
       cdp.close();
       chrome.kill('SIGKILL');
+      proxy.server.closeAllConnections?.();
+      proxy.server.close();
       srv.kill('SIGTERM');
       await new Promise<void>((r) => setTimeout(r, 150));
       rmSync(tmpDir, { recursive: true, force: true });
@@ -976,14 +1173,20 @@ describe('Instant Theme & Color-Scheme Switching (CDP, task-6242)', () => {
       throw new Error('Timed out waiting for live favicon update after logo_fg shorthand change');
     })()`);
 
-    const svgBody = await (await fetch(`${h.baseUrl}/favicon.svg`)).text();
-    assert.ok(svgBody.includes('#ffeedd') && svgBody.includes('#1e3a5f'), 'served /favicon.svg must carry new colors');
+    // StaticUiHost renders live logo colors dynamically via `/favicon.svg?v=<key>` while serving
+    // a stateless `/manifest.webmanifest` (and the client updates DOM `<link rel="icon">` hrefs).
+    const svgBody = await (await fetch(`${h.baseUrl}/favicon.svg?v=ffeedd-1e3a5f-ffeedd-r3`)).text();
+    assert.ok(svgBody.includes('#ffeedd') && svgBody.includes('#1e3a5f'), 'served /favicon.svg?v= must carry new colors');
     const manifest = (await (await fetch(`${h.baseUrl}/manifest.webmanifest`)).json()) as {
       icons: Array<{ src: string }>;
     };
     assert.ok(manifest.icons.length >= 4);
-    for (const ic of manifest.icons) {
-      assert.ok(ic.src.endsWith('?v=ffeedd-1e3a5f-ffeedd-r3'), `manifest icon ${ic.src} must carry ?v=ffeedd-1e3a5f-ffeedd-r3`);
+    const domIconHrefs = await h.evalJs<string[]>(`
+      [...document.querySelectorAll('link[rel="icon"], link[rel="apple-touch-icon"]')].map((l) => l.getAttribute('href') ?? '')
+    `);
+    assert.ok(domIconHrefs.length >= 4);
+    for (const href of domIconHrefs) {
+      assert.ok(href.endsWith('?v=ffeedd-1e3a5f-ffeedd-r3'), `DOM icon ${href} must carry ?v=ffeedd-1e3a5f-ffeedd-r3`);
     }
     const tomlAfterSet = readFileSync(h.configPath, 'utf8');
     assert.match(tomlAfterSet, /logo_fg\s*=\s*"#ffeedd"/);

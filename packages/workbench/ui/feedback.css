@@ -1158,7 +1158,17 @@
       align-items: start;
     }
 
-    imp-dialog[data-widget='workbench.feedback'][data-shot-expanded='true'] .imp-wb-fb-hint {
+    imp-dialog[data-widget='workbench.feedback'][data-shot-expanded='true'] .imp-wb-fb-dest {
+      flex-direction: row;
+      align-items: center;
+      gap: var(--imp-space-2);
+    }
+
+    imp-dialog[data-widget='workbench.feedback'][data-shot-expanded='true'] .imp-wb-fb-dest-group {
+      flex: 1 1 auto;
+    }
+
+    imp-dialog[data-widget='workbench.feedback'][data-shot-expanded='true'] :is(.imp-wb-fb-hint, .imp-wb-fb-dest-hint) {
       display: none;
     }
 
@@ -1169,7 +1179,7 @@
     }
 
     .imp-wb-fb-stage {
-      --_fb-stage-min-h: 7.5rem;
+      --_fb-stage-min-h: 6rem;
       --_fb-stage-pad: var(--imp-space-1);
     }
   }

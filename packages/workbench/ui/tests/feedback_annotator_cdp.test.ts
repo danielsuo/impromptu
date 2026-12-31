@@ -11,6 +11,7 @@ import {after, before, describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
 
 import {findChromeBin, resolveTmpParent} from '../../../../clients/web/tests/craft_tier_a.ts';
+import {dsParseFeedbackCommit} from '../../../../clients/web/tests/direct_store_seed.ts';
 import {auditOverlayRoundtrip, formatRoundtripReport} from '../../../../clients/web/tests/interaction_roundtrip.ts';
 
 interface CdpSession {
@@ -368,6 +369,8 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
       baseUrl = `http://127.0.0.1:${port}`;
       serverTmp = mkdtempSync(join(resolveTmpParent(), 'imp-fb-zoom-srv-'));
       const homeDir = join(serverTmp, 'home');
+      const dataDir = join(serverTmp, 'data');
+      mkdirSync(dataDir, {recursive: true});
       const cfgPath = join(serverTmp, 'config.toml');
       const cfgToml = [
         '# Serve workspace clients/web/ and packages/workbench/ via IMP_UI_ASSETS_ROOT while keeping first-party trust.',
@@ -382,7 +385,7 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
       }
       impProc = spawn(
         IMP_BIN,
-        ['serve', 'ui', '--config', cfgPath, '--state', join(serverTmp, 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-hot-reload'],
+        ['serve', 'ui', '--config', cfgPath, '--state', join(dataDir, 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-hot-reload'],
         {
           cwd: REPO_ROOT,
           env: {
@@ -1780,20 +1783,18 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
     consoleErrors.length = 0;
     badHttp.length = 0;
 
-    // Intercept POST /api/feedback via CDP Fetch so we observe shell.ts's bound fetchImpl & exact submit counts.
+    // Intercept direct-store feedback POST /api/v1/commit via CDP Fetch so we observe exact submit counts
+    // without polluting the Chat feed for subsequent capture tests.
     const fbSubmits: Array<{ title?: string; body?: string }> = [];
     let interceptFb = true;
     cdp.on('Fetch.requestPaused', (params) => {
       if (!interceptFb) return;
       const requestId = String(params['requestId'] ?? '');
       const req = (params['request'] ?? {}) as { url?: string; method?: string; postData?: string };
-      if ((req.method ?? '').toUpperCase() === 'POST' && (req.url ?? '').includes('/api/feedback')) {
-        try {
-          fbSubmits.push(JSON.parse(req.postData ?? '{}') as { title?: string; body?: string });
-        } catch {
-          fbSubmits.push({});
-        }
-        const payload = JSON.stringify({ ok: true, id: `fb-test-${fbSubmits.length}` });
+      const fbCommit = (req.method ?? '').toUpperCase() === 'POST' ? dsParseFeedbackCommit(req.postData) : null;
+      if (fbCommit) {
+        fbSubmits.push({ title: fbCommit.title, body: fbCommit.body });
+        const payload = JSON.stringify({ ok: true, head_seq: fbSubmits.length, nodes: [] });
         void cdp.send('Fetch.fulfillRequest', {
           requestId,
           responseCode: 200,
@@ -1802,9 +1803,9 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
         });
         return;
       }
-      void cdp.send('Fetch.continueRequest', { requestId });
+      void cdp.send('Fetch.continueRequest', { requestId }).catch(() => {});
     });
-    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/feedback*', requestStage: 'Request' }] });
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/v1/commit', requestStage: 'Request' }] });
     const waitSubmits = async (expected: number): Promise<void> => {
       for (let i = 0; i < 60; i++) {
         if (fbSubmits.length >= expected) break;

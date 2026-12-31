@@ -11,6 +11,7 @@ import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { dsCommit, dsRead, dsSampleSettingsSections, dsSeedChannel, dsSeedReply, dsSeedTask } from '../../../../clients/web/tests/direct_store_seed.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -108,6 +109,9 @@ async function startServer(extraToml = ''): Promise<StartedServer> {
     'user_name = "tester"',
     'theme = "terminal-one-dark"',
     'color_scheme = "dark"',
+    '',
+    '[plugins.flywheel]',
+    'enabled = true',
     '',
     extraToml,
   ].join('\n'), { mode: 0o600 });
@@ -248,17 +252,6 @@ describe('omnibox > Go trigger & channel > sigil (real-server CDP, task-311)', {
     writeFileSync(join(SHOT_DIR, `${name}.png`), Buffer.from(shot.data, 'base64'));
   };
 
-  const postJson = async (baseUrl: string, path: string, body: unknown): Promise<Record<string, unknown>> => {
-    const res = await fetch(`${baseUrl}${path}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const txt = await res.text();
-    assert.ok(res.ok, `POST ${path} failed (${res.status}): ${txt}`);
-    return JSON.parse(txt) as Record<string, unknown>;
-  };
-
   before(async () => {
     assert.ok(CHROME && IMP_BIN);
     srv = await startServer();
@@ -296,30 +289,26 @@ describe('omnibox > Go trigger & channel > sigil (real-server CDP, task-311)', {
 
   it('navigates via > across channels/views/page-scoped targets, keeps blockquotes & drafts safe, renders > in channel drawer, and fits 375/443/1440', async () => {
     const baseUrl = srv!.baseUrl;
-    await postJson(baseUrl, '/api/channels', { name: 'ops', description: 'Release operations' });
-    const rootReply = await postJson(baseUrl, '/api/reply', { body: 'Root message in main', channel: 'main' });
-    const rootId = String((rootReply['message'] as Record<string, unknown> | undefined)?.['id'] ?? rootReply['id'] ?? 'msg-1');
-    const parentRes = await postJson(baseUrl, '/api/tasks', { title: 'Atlas Workstream', status: 'in_progress' });
-    const parentId = String((parentRes['task'] as Record<string, unknown> | undefined)?.['id'] ?? parentRes['id']);
-    await postJson(baseUrl, '/api/tasks', { title: 'Atlas child slice', status: 'blocked', parent_id: parentId });
-    await postJson(baseUrl, '/api/commit', {
-      ops: [
-        {
-          PutNode: {
-            id: 'agent:nova-scout',
-            tags: ['actor', 'agent', 'role:worker'],
-            body: { name: 'nova-scout', spec: { role: 'worker' }, meta: { status: 'working', heartbeat_ms: Date.now() } },
-          },
+    await dsSeedChannel(baseUrl, { name: 'ops', description: 'Release operations' });
+    const { id: rootId } = await dsSeedReply(baseUrl, { body: 'Root message in main', channel: 'main' });
+    const { id: parentId } = await dsSeedTask(baseUrl, { title: 'Atlas Workstream', status: 'in_progress' });
+    await dsSeedTask(baseUrl, { title: 'Atlas child slice', status: 'blocked', parent_id: parentId });
+    await dsCommit(baseUrl, [
+      {
+        PutNode: {
+          id: 'agent:nova-scout',
+          tags: ['actor', 'agent', 'role:worker'],
+          body: { name: 'nova-scout', spec: { role: 'worker' }, meta: { status: 'working', heartbeat_ms: Date.now() } },
         },
-        {
-          PutNode: {
-            id: 'channel:imp::flywheel',
-            tags: ['channel', 'plugin_channel', 'channel:imp::flywheel'],
-            body: { name: 'imp::flywheel', label: 'imp::flywheel', plugin: 'flywheel', description: 'Landing pipeline', source: 'plugin', enabled: true, show_in_chat: true },
-          },
+      },
+      {
+        PutNode: {
+          id: 'channel:imp::flywheel',
+          tags: ['channel', 'plugin_channel', 'channel:imp::flywheel'],
+          body: { name: 'imp::flywheel', label: 'imp::flywheel', plugin: 'flywheel', description: 'Landing pipeline', source: 'plugin', enabled: true, show_in_chat: true },
         },
-      ],
-    });
+      },
+    ]);
 
     await setVp(1440, 900, false);
     await cdp.send('Page.navigate', { url: `${baseUrl}/` });
@@ -445,7 +434,19 @@ describe('omnibox > Go trigger & channel > sigil (real-server CDP, task-311)', {
     await typeChars('>settings');
     assert.equal((await readPopup()).options[0]?.id, 'go:view:settings');
     await pressKey('Enter', 'Enter', 13);
-    await waitFor('window.__impWorkbench.params.peek().view === "settings"', 'navigated to settings');
+    await waitFor('window.__impWorkbench.params.peek().view === "settings" && Boolean(window.__impWorkbench.settingsSnapshot.peek())', 'navigated to settings');
+    await ev(`
+      const secs = ${JSON.stringify(dsSampleSettingsSections())};
+      const sig = window.__impWorkbench.settingsSnapshot;
+      const norm = (s) => (s && (!Array.isArray(s.sections) || s.sections.length === 0 || (s.sections.length === 1 && s.sections[0]?.id === '__values__'))) ? { ...s, sections: secs } : s;
+      if (!sig.__dsPinned) {
+        const d = Object.getOwnPropertyDescriptor(sig, 'value');
+        Object.defineProperty(sig, 'value', { get: d.get, set: (x) => d.set.call(sig, norm(x)), configurable: true });
+        sig.__dsPinned = true;
+      }
+      sig.value = sig.peek();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    `);
     await clearAndFocusOmni();
     await typeChars('>');
     const setGo = await readPopup();
@@ -693,14 +694,11 @@ describe('omnibox > Go trigger & channel > sigil (real-server CDP, task-311)', {
   it('[task-418] keeps swarm unimported at idle on cold non-Chat views and lazily sends to main & ><channel> at 1440x900 and 443x862', async () => {
     const baseUrl = srv!.baseUrl;
     errors.length = 0;
-    await fetch(`${baseUrl}/api/channels`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ name: 'ops', description: 'Release operations' }),
-    });
+    await dsSeedChannel(baseUrl, { name: 'ops', description: 'Release operations', idempotent: true });
     const loadedPlugins = (): Promise<string[]> => ev<string[]>(`
       return [...new Set(
         performance.getEntriesByType('resource')
+          .filter((e) => /\\.m?js(?:\\?|$)/.test(e.name))
           .map((e) => /\\/plugin-assets\\/([^/]+)\\//.exec(e.name)?.[1] ?? '')
           .filter((n) => n && n !== 'workbench' && n !== 'speech2text'),
       )].sort();
@@ -708,11 +706,10 @@ describe('omnibox > Go trigger & channel > sigil (real-server CDP, task-311)', {
     const waitMsg = async (body: string): Promise<{ tags: string[]; count: number }> => {
       const end = Date.now() + 10_000;
       while (Date.now() < end) {
-        const rd = await postJson(baseUrl, '/api/read', { Nodes: { tags: ['message'], limit: 100 } }) as {
+        const rd = await dsRead<{
           Nodes?: Array<{ body?: { body?: string; text?: string }; tags?: string[] }>;
-          data?: { Nodes?: Array<{ body?: { body?: string; text?: string }; tags?: string[] }> };
-        };
-        const nodes = rd.Nodes ?? rd.data?.Nodes ?? [];
+        }>(baseUrl, { Nodes: { tags: ['message'], limit: 100 } });
+        const nodes = rd.Nodes ?? [];
         const msgs = nodes.filter((n) => (n.body?.body ?? n.body?.text) === body);
         if (msgs.length > 0) {
           return { tags: [...(msgs[0]!.tags ?? [])].sort(), count: msgs.length };

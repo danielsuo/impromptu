@@ -14,6 +14,7 @@ import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { dsCommit, dsSeedChannel, dsSeedReply, dsSeedTask } from '../../../../clients/web/tests/direct_store_seed.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -120,6 +121,9 @@ async function startServer(extraToml = ''): Promise<StartedServer> {
     'user_name = "tester"',
     'theme = "terminal-one-dark"',
     'color_scheme = "dark"',
+    '',
+    '[plugins.flywheel]',
+    'enabled = true',
     '',
     extraToml,
   ].join('\n'), { mode: 0o600 });
@@ -287,17 +291,6 @@ describe('omnibox # view-scoped tag trigger (real-server CDP, task-317)', { skip
     writeFileSync(join(SHOT_DIR, `${name}.png`), Buffer.from(shot.data, 'base64'));
   };
 
-  const postJson = async (baseUrl: string, path: string, body: unknown): Promise<Record<string, unknown>> => {
-    const res = await fetch(`${baseUrl}${path}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const txt = await res.text();
-    assert.ok(res.ok, `POST ${path} failed (${res.status}): ${txt}`);
-    return JSON.parse(txt) as Record<string, unknown>;
-  };
-
   before(async () => {
     assert.ok(CHROME && IMP_BIN);
     srv = await startServer();
@@ -335,34 +328,31 @@ describe('omnibox # view-scoped tag trigger (real-server CDP, task-317)', { skip
 
   it('scopes # tags across all views & thread, toggles/stacks/clears filters, preserves drafts & prose, and fits 375/443/1440', async () => {
     const baseUrl = srv!.baseUrl;
-    await postJson(baseUrl, '/api/channels', { name: 'ops', description: 'Release operations' });
-    const rootReply = await postJson(baseUrl, '/api/reply', { body: 'Root message in main #release', channel: 'main' });
-    const rootId = String((rootReply['message'] as Record<string, unknown> | undefined)?.['id'] ?? rootReply['id'] ?? 'msg-1');
-    await postJson(baseUrl, '/api/reply', { body: 'Thread reply detail', channel: 'main', thread_id: rootId });
-    await postJson(baseUrl, '/api/tasks', {
+    await dsSeedChannel(baseUrl, { name: 'ops', description: 'Release operations' });
+    const { id: rootId } = await dsSeedReply(baseUrl, { body: 'Root message in main #release', channel: 'main' });
+    await dsSeedReply(baseUrl, { body: 'Thread reply detail', channel: 'main', thread_id: rootId });
+    await dsSeedTask(baseUrl, {
       title: 'Polish omnibox tag row',
       status: 'blocked',
       channel: 'imp::flywheel',
       tags: ['area:ui', 'ux'],
     });
-    await postJson(baseUrl, '/api/commit', {
-      ops: [
-        {
-          PutNode: {
-            id: 'agent:nova-scout',
-            tags: ['actor', 'agent', 'role:worker'],
-            body: { name: 'nova-scout', spec: { role: 'worker' }, meta: { status: 'working', heartbeat_ms: Date.now() } },
-          },
+    await dsCommit(baseUrl, [
+      {
+        PutNode: {
+          id: 'agent:nova-scout',
+          tags: ['actor', 'agent', 'role:worker'],
+          body: { name: 'nova-scout', spec: { role: 'worker' }, meta: { status: 'working', heartbeat_ms: Date.now() } },
         },
-        {
-          PutNode: {
-            id: 'channel:imp::flywheel',
-            tags: ['channel', 'plugin_channel', 'channel:imp::flywheel'],
-            body: { name: 'imp::flywheel', label: 'imp::flywheel', plugin: 'flywheel', description: 'Landing pipeline', source: 'plugin', enabled: true, show_in_chat: true },
-          },
+      },
+      {
+        PutNode: {
+          id: 'channel:imp::flywheel',
+          tags: ['channel', 'plugin_channel', 'channel:imp::flywheel'],
+          body: { name: 'imp::flywheel', label: 'imp::flywheel', plugin: 'flywheel', description: 'Landing pipeline', source: 'plugin', enabled: true, show_in_chat: true },
         },
-      ],
-    });
+      },
+    ]);
 
     await setVp(1440, 900, false);
     await cdp.send('Page.navigate', { url: `${baseUrl}/` });
@@ -641,8 +631,27 @@ describe('omnibox # view-scoped tag trigger (real-server CDP, task-317)', { skip
     assert.equal(extOk, true, 'custom triggers: ["#"] OmniboxProvider must combine and execute');
 
     // 9. Flywheel & Quota: view-relevant declared tags + apply/clear.
+    await dsCommit(srv!.baseUrl, [{
+      PutNode: {
+        id: 'flywheel_binding:tag-seed-1',
+        tags: ['flywheel_binding', 'triage:pending'],
+        body: {
+          source_id: 'repo',
+          source_label: 'Repo',
+          source_ref: 'repo#1',
+          item_kind: 'issue',
+          title: 'Seeded flywheel finding',
+          summary: 'Exercises #source: / #executor: tag filtering.',
+          severity: 'medium',
+          priority: 2,
+          executor: 'impromptu',
+          triage_status: 'pending',
+          expected_revision: 'r1',
+        },
+      },
+    }]);
     await ev(`await window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'flywheel' });`);
-    await waitFor(`document.querySelector('#flywheel [data-imp-page-search]')`, 'flywheel loaded');
+    await waitFor(`document.querySelector('#flywheel [data-imp-page-search]') && (document.querySelector('#flywheel')?.textContent || '').includes('1 source')`, 'flywheel loaded');
     await replaceOmniInput('#');
     const fwSnap = await readPopup();
     assert.equal(fwSnap.tagView, 'flywheel');

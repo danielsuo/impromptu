@@ -12,10 +12,15 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { createServer as createHttpServer, type Server } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { dirname, extname, join, normalize, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import {
+  dsCommit,
+  dsEnsureTables,
+  MODELS_TABLE_SPEC,
+  QUOTA_PROFILES_TABLE_SPEC,
+} from '../../../../clients/web/tests/direct_store_seed.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -213,116 +218,87 @@ describe('task-505 live server: cold boot, Chat->Quota nav, and Quota detail acr
     }
     assert.equal(ready, true, `server did not become ready: ${log}`);
 
-    // Touch catalog & summary once so Rust ORM registers `models` on store.db and `quota_profiles` on telemetry.db.
-    assert.equal((await fetch(`${baseUrl}/api/models/catalog`)).status, 200);
-    assert.equal((await fetch(`${baseUrl}/api/quota/summary?window=5m`)).status, 200);
-
-    // Seed models on store.db + shared-slot quota profile on sibling telemetry.db.
+    // Ensure `models` & `quota_profiles` tables on the default store and seed rows via Direct-Store.
+    await dsEnsureTables(baseUrl, [MODELS_TABLE_SPEC, QUOTA_PROFILES_TABLE_SPEC]);
     const now = Date.now();
-    const commitRes = await fetch(`${baseUrl}/api/commit`, {
-      method: 'POST',
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({
-        client_op_id: `t505-seed-${now}`,
-        preconditions: [],
-        ops: [
-          {
-            TablePut: {
-              table: 'models',
-              pk: { Text: 'acme-pro' },
-              values: sqlRow({
-                id: 'acme-pro',
-                provider: 'acme',
-                tier: 'frontier',
-                display_name: 'Acme Pro',
-                status: 'ready',
-                available: true,
-                quota_pct: 72.5,
-                bucket_id: 'acme-pool-1',
-                bucket_display_name: 'Acme Shared Slot 1',
-                surface: 'acme:api',
-                sharing_scope: 'shared_pool',
-                no_limit: false,
-                meta: { bucket_key: 'slot:acme-pool-1' },
-                max_tokens: 128_000,
-              }),
-            },
+    await dsCommit(
+      baseUrl,
+      [
+        {
+          TablePut: {
+            table: 'models',
+            pk: { Text: 'acme-pro' },
+            values: sqlRow({
+              id: 'acme-pro',
+              provider: 'acme',
+              tier: 'frontier',
+              display_name: 'Acme Pro',
+              status: 'ready',
+              available: true,
+              quota_pct: 72.5,
+              bucket_id: 'acme-pool-1',
+              bucket_display_name: 'Acme Shared Slot 1',
+              surface: 'acme:api',
+              sharing_scope: 'shared_pool',
+              no_limit: false,
+              meta: { bucket_key: 'slot:acme-pool-1' },
+              max_tokens: 128_000,
+            }),
           },
-        ],
-      }),
-    });
-    assert.equal(commitRes.status, 200, `commit failed: ${commitRes.status} ${await commitRes.text()}`);
-
-    const telDb = new DatabaseSync(join(srvTmp, 'data', 'telemetry.db'), { timeout: 5_000 });
-    try {
-      telDb.exec(`
-        CREATE TABLE IF NOT EXISTS quota_profiles (
-          bucket_key TEXT PRIMARY KEY,
-          provider TEXT,
-          surface TEXT,
-          bucket_id TEXT,
-          rollup_group TEXT,
-          display_name TEXT NOT NULL,
-          pool_kind TEXT NOT NULL,
-          sharing_scope TEXT NOT NULL,
-          stale_after_ms INTEGER NOT NULL,
-          updated_ms INTEGER NOT NULL,
-          errors_429_tracked INTEGER NOT NULL,
-          circuit_open_until_ms INTEGER,
-          constraints TEXT NOT NULL,
-          health_signals TEXT,
-          meta TEXT,
-          version INTEGER NOT NULL DEFAULT 1,
-          updated_at INTEGER NOT NULL DEFAULT 0
-        );
-      `);
-      telDb.prepare(`
-        INSERT OR REPLACE INTO quota_profiles (
-          bucket_key, provider, surface, bucket_id, display_name, pool_kind, sharing_scope,
-          stale_after_ms, updated_ms, errors_429_tracked, constraints, meta, version, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-      `).run(
-        'slot:acme-pool-1', 'acme', 'acme:api', 'acme-pool-1', 'Acme Shared Slot 1', 'slot', 'shared_pool',
-        900_000, now, 1,
-        JSON.stringify([{
-          kind: 'shared_pool_guardrail', id: 'guardrail', pool_id: 'acme-pool-1',
-          window_ms: 300_000, require_overload: true, endpoint_overloaded: false,
-          volume_floor_met: true, would_trigger: false, sample_ts_ms: now,
-          completeness: 'complete',
-          axes: [{
-            axis: 'input_tps',
-            limit_share: 0.25,
-            local_mine: { origin: 'reported', value: 1200, as_of_ms: now },
-            account_mine: { origin: 'reported', value: 1200, as_of_ms: now },
-            pool_total: { origin: 'reported', value: 24000, as_of_ms: now },
-            share: { origin: 'reported', value: 0.05, as_of_ms: now },
-          }],
-        }]),
-        JSON.stringify({
-          poolKind: 'slot',
-          metrics5m: [
-            { id: 'input_tps', label: 'Input tok/s', usage: 1200, level: 6000, pool: 24000, unit: 'tok/s', shareLimit: 0.25, tsMs: now },
-          ],
-          dial: {
-            source: 'shared-slots',
-            value: 1200,
-            cap: 6000,
-            unit: 'tok/s',
-            label: 'Input tok/s',
-            window: '5m',
-            tsMs: now,
-            targetRoute: '?view=quota',
-            warnPct: 75,
-            dangerPct: 90,
+        },
+        {
+          TablePut: {
+            table: 'quota_profiles',
+            pk: { Text: 'slot:acme-pool-1' },
+            values: sqlRow({
+              bucket_key: 'slot:acme-pool-1',
+              provider: 'acme',
+              surface: 'acme:api',
+              bucket_id: 'acme-pool-1',
+              display_name: 'Acme Shared Slot 1',
+              pool_kind: 'slot',
+              sharing_scope: 'shared_pool',
+              stale_after_ms: 900_000,
+              updated_ms: now,
+              errors_429_tracked: true,
+              constraints: [{
+                kind: 'shared_pool_guardrail', id: 'guardrail', pool_id: 'acme-pool-1',
+                window_ms: 300_000, require_overload: true, endpoint_overloaded: false,
+                volume_floor_met: true, would_trigger: false, sample_ts_ms: now,
+                completeness: 'complete',
+                axes: [{
+                  axis: 'input_tps',
+                  limit_share: 0.25,
+                  local_mine: { origin: 'reported', value: 1200, as_of_ms: now },
+                  account_mine: { origin: 'reported', value: 1200, as_of_ms: now },
+                  pool_total: { origin: 'reported', value: 24000, as_of_ms: now },
+                  share: { origin: 'reported', value: 0.05, as_of_ms: now },
+                }],
+              }],
+              meta: {
+                poolKind: 'slot',
+                metrics5m: [
+                  { id: 'input_tps', label: 'Input tok/s', usage: 1200, level: 6000, pool: 24000, unit: 'tok/s', shareLimit: 0.25, tsMs: now },
+                ],
+                dial: {
+                  source: 'shared-slots',
+                  value: 1200,
+                  cap: 6000,
+                  unit: 'tok/s',
+                  label: 'Input tok/s',
+                  window: '5m',
+                  tsMs: now,
+                  targetRoute: '?view=quota',
+                  warnPct: 75,
+                  dangerPct: 90,
+                },
+              },
+            }),
           },
-        }),
-        now,
-      );
-    } finally {
-      telDb.close();
-    }
-    const sumRes = await fetch(`${baseUrl}/api/quota/summary?window=5m&force=1`);
-    assert.equal(sumRes.status, 200, `quota summary failed: ${sumRes.status} ${await sumRes.text()}`);
+        },
+      ],
+      { clientOpId: `t505-seed-${now}` },
+    );
 
     chrTmp = mkdtempSync(join(resolveTmpParent(), 'imp-t505-c-'));
     const launched = await launchChrome(chrTmp);
@@ -427,16 +403,18 @@ describe('task-505 live server: cold boot, Chat->Quota nav, and Quota detail acr
         await waitFor(`Boolean(document.querySelector('#pane-quota-detail imp-models-quota-drawer[data-pane-docked="true"]')?.open)`, `quota detail open ${w}x${h} ${dir}`);
       }
     }
-    // Verify Views -> Quota navigation and /?view=guardrails alias route cleanly to quota.
+    // Verify Views (when bundled; otherwise Tasks) -> Quota navigation and /?view=guardrails alias route cleanly to quota.
     await setVp(1440, 900, false);
-    await cdp.send('Page.navigate', { url: `${baseUrl}/?view=views` });
-    await waitFor(`window.__impWorkbench?.params?.peek?.()?.view === 'views' && Boolean(document.querySelector('button[data-slot-id="quota"]'))`, 'views boot');
+    const mf = (await (await fetch(`${baseUrl}/api/mvp/plugins`)).json()) as { enabled?: Array<{ name?: string }> };
+    const fromView = mf.enabled?.some((e) => e.name === 'views') ? 'views' : 'tasks';
+    await cdp.send('Page.navigate', { url: `${baseUrl}/?view=${fromView}` });
+    await waitFor(`window.__impWorkbench?.params?.peek?.()?.view === ${JSON.stringify(fromView)} && Boolean(document.querySelector('button[data-slot-id="quota"]'))`, `${fromView} boot`);
     await ev(`
       const btns = [...document.querySelectorAll('button[data-slot-id="quota"]')];
       const vis = btns.find((b) => !b.hidden && b.getBoundingClientRect().width > 0) ?? btns[0];
       vis.click();
     `);
-    await waitFor(`window.__impWorkbench?.params?.peek?.()?.view === 'quota' && Boolean(document.querySelector('#pane-quota imp-models-quota-view [data-part="slot-card"]'))`, 'views->quota nav');
+    await waitFor(`window.__impWorkbench?.params?.peek?.()?.view === 'quota' && Boolean(document.querySelector('#pane-quota imp-models-quota-view [data-part="slot-card"]'))`, `${fromView}->quota nav`);
 
     await cdp.send('Page.navigate', { url: `${baseUrl}/?view=guardrails` });
     await waitFor(`window.__impWorkbench?.params?.peek?.()?.view === 'quota' && Boolean(document.querySelector('#pane-quota imp-models-quota-view [data-part="slot-card"]'))`, 'guardrails alias boot');

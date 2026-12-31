@@ -6,13 +6,14 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { dsParseFeedbackCommit, dsPatchSettings } from '../../../../clients/web/tests/direct_store_seed.ts';
 
 interface CdpSession {
   send(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -202,7 +203,9 @@ async function startHarness(): Promise<LiveHarness> {
   assert.ok(CHROME, 'Chrome binary must exist');
   const tmpDir = mkdtempSync(join(resolveTmpParent(), 'imp-6244-cdp-'));
   const configPath = join(tmpDir, 'config.toml');
-  const storePath = join(tmpDir, 'store.db');
+  const dataDir = join(tmpDir, 'data');
+  mkdirSync(dataDir, { recursive: true });
+  const storePath = join(dataDir, 'store.db');
   writeFileSync(
     configPath,
     `[plugins.speech2text]\nenabled = true\nprovider = "auto"\nlanguage = "en-US"\n`,
@@ -589,17 +592,8 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
     assert.match(errUi.toastText, /allow microphone access/i);
     assert.equal(errUi.statusHidden, true);
 
-    // 5. Real SettingsSnapshot PATCH /api/settings hot-disables and re-enables mic in live UI.
-    const snap = (await (await fetch(`${h.baseUrl}/api/settings`)).json()) as { file: { baseHash: string } };
-    const patchOff = await fetch(`${h.baseUrl}/api/settings`, {
-      method: 'PATCH',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        baseHash: snap.file.baseHash,
-        ops: [{ op: 'set', path: 'plugins.speech2text.enabled', value: false }],
-      }),
-    });
-    assert.equal(patchOff.status, 200);
+    // 5. Real Direct-Store policy:store.settings update hot-disables and re-enables mic in live UI.
+    await dsPatchSettings(h.baseUrl, { 'plugins.speech2text.enabled': false });
     await h.evalJs(`(async () => {
       for (let i = 0; i < 200; i++) {
         const mic = document.querySelector('imp-omnibox [data-part="mic"]');
@@ -610,16 +604,7 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
       throw new Error('mic did not hide / Send fallback did not appear after PATCH plugins.speech2text.enabled = false');
     })()`);
 
-    const snap2 = (await (await fetch(`${h.baseUrl}/api/settings`)).json()) as { file: { baseHash: string } };
-    const patchOn = await fetch(`${h.baseUrl}/api/settings`, {
-      method: 'PATCH',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        baseHash: snap2.file.baseHash,
-        ops: [{ op: 'set', path: 'plugins.speech2text.enabled', value: true }],
-      }),
-    });
-    assert.equal(patchOn.status, 200);
+    await dsPatchSettings(h.baseUrl, { 'plugins.speech2text.enabled': true });
     await h.evalJs(`(async () => {
       for (let i = 0; i < 200; i++) {
         const mic = document.querySelector('imp-omnibox [data-part="mic"]');
@@ -991,19 +976,16 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
       }
     });
 
-    const fbSubmits: Array<{ title?: string; body?: string; images?: unknown[] }> = [];
+    const fbSubmits: Array<{ title?: string; body?: string; images?: readonly unknown[] }> = [];
     let interceptFb = true;
     const offFetch = h.cdp.on('Fetch.requestPaused', (params) => {
       if (!interceptFb) return;
       const requestId = String(params['requestId'] ?? '');
       const req = (params['request'] ?? {}) as { url?: string; method?: string; postData?: string };
-      if ((req.method ?? '').toUpperCase() === 'POST' && (req.url ?? '').includes('/api/feedback')) {
-        try {
-          fbSubmits.push(JSON.parse(req.postData ?? '{}') as { title?: string; body?: string; images?: unknown[] });
-        } catch {
-          fbSubmits.push({});
-        }
-        const payload = JSON.stringify({ ok: true, id: `fb-s2t-${fbSubmits.length}` });
+      const fbCommit = (req.method ?? '').toUpperCase() === 'POST' ? dsParseFeedbackCommit(req.postData) : null;
+      if (fbCommit) {
+        fbSubmits.push({ title: fbCommit.title, body: fbCommit.body, images: fbCommit.attachments });
+        const payload = JSON.stringify({ ok: true, head_seq: fbSubmits.length, nodes: [] });
         void h.cdp.send('Fetch.fulfillRequest', {
           requestId,
           responseCode: 200,
@@ -1012,9 +994,9 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
         });
         return;
       }
-      void h.cdp.send('Fetch.continueRequest', { requestId });
+      void h.cdp.send('Fetch.continueRequest', { requestId }).catch(() => {});
     });
-    await h.cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/feedback*', requestStage: 'Request' }] });
+    await h.cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/v1/commit', requestStage: 'Request' }] });
 
     const shotDir = process.env['S2T_SCREENSHOT_DIR'];
     const saveShot = async (name: string): Promise<void> => {
@@ -1534,18 +1516,9 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
       })()`);
       assert.deepEqual(afterDictEsc, { dlgOpen: true, rec: 'false', sum: 'Mobile voice note', shapes: 1, aborted: true });
 
-      // 4. Hot-disable via PATCH /api/settings while recording aborts & hides mic; reload omits mic cleanly.
+      // 4. Hot-disable via Direct-Store policy:store.settings while recording aborts & hides mic; reload omits mic cleanly.
       await h.evalJs(`document.querySelector('#workbench-feedback-dialog [data-part="mic"]').click()`);
-      const snapOff = (await (await fetch(`${h.baseUrl}/api/settings`)).json()) as { file: { baseHash: string } };
-      const resOff = await fetch(`${h.baseUrl}/api/settings`, {
-        method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          baseHash: snapOff.file.baseHash,
-          ops: [{ op: 'set', path: 'plugins.speech2text.enabled', value: false }],
-        }),
-      });
-      assert.equal(resOff.status, 200);
+      await dsPatchSettings(h.baseUrl, { 'plugins.speech2text.enabled': false });
       const hotOff = await h.evalJs<{ aborted: boolean; cancelLabel: string | null }>(`(async () => {
         for (let i = 0; i < 60; i++) {
           const dlg = document.querySelector('#workbench-feedback-dialog');
@@ -1587,16 +1560,7 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
       await waitFeedbackClosed();
 
       // Restore speech2text.enabled = true.
-      const snapOn = (await (await fetch(`${h.baseUrl}/api/settings`)).json()) as { file: { baseHash: string } };
-      const resOn = await fetch(`${h.baseUrl}/api/settings`, {
-        method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          baseHash: snapOn.file.baseHash,
-          ops: [{ op: 'set', path: 'plugins.speech2text.enabled', value: true }],
-        }),
-      });
-      assert.equal(resOn.status, 200);
+      await dsPatchSettings(h.baseUrl, { 'plugins.speech2text.enabled': true });
 
       assert.deepEqual(h.pageErrors, [], `unexpected page errors: ${h.pageErrors.join('; ')}`);
       assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join('; ')}`);

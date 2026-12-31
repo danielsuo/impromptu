@@ -2908,6 +2908,26 @@ fn compute_pack_digest_sha16(files: &BTreeMap<String, (String, usize)>) -> Strin
     hex::encode(&hasher.finalize()[..8])
 }
 
+fn hash_pack_split(
+    tag: &str,
+    name: &str,
+    files: &BTreeMap<String, (String, usize)>,
+    non_css_h: &mut Sha256,
+    css_h: &mut Sha256,
+) {
+    let hdr = format!("{tag}:{name}\0");
+    non_css_h.update(hdr.as_bytes());
+    css_h.update(hdr.as_bytes());
+    for (rel, (digest, len)) in files {
+        let rec = format!("{rel}\0{digest}\0{len}\n");
+        if rel.ends_with(".css") {
+            css_h.update(rec.as_bytes());
+        } else {
+            non_css_h.update(rec.as_bytes());
+        }
+    }
+}
+
 fn build_overlay_mvp_plugins_json(
     base_path: &str,
     ov_state: &OverlayState,
@@ -3151,6 +3171,12 @@ fn refresh_overlay_sync(state: &HostState, ov: &OverlayState) -> Option<Arc<Over
     ver_h.update(b"imp-static-overlay-v1\0");
     ver_h.update(ov.base_ui_version.as_bytes());
     ver_h.update(b"\0");
+    // Keep CSS entries in a separate 8-hex suffix so CSS-only overlay swaps
+    // preserve the `<non_css_8hex><css_8hex>` prefix read by `isCssOnlyBuildChange`.
+    let mut css_h = Sha256::new();
+    css_h.update(b"imp-static-overlay-css-v1\0");
+    css_h.update(ov.base_ui_version.as_bytes());
+    css_h.update(b"\0");
     let mut content_h = Sha256::new();
     let mut differs = false;
 
@@ -3388,9 +3414,16 @@ fn refresh_overlay_sync(state: &HostState, ov: &OverlayState) -> Option<Arc<Over
     } else {
         ov.base_manifest_hash.clone()
     };
-    ver_h.update(b"mf:");
-    ver_h.update(eff_hash.as_bytes());
-    ver_h.update(b"\n");
+    ver_h.update(b"mf:\0");
+    css_h.update(b"mf:\0");
+    for (key, entry) in &mf_assets {
+        let rec = format!("{key}\0{}\0{}\0{}\n", entry.sha256, entry.bytes, entry.mime);
+        if key.ends_with(".css") {
+            css_h.update(rec.as_bytes());
+        } else {
+            ver_h.update(rec.as_bytes());
+        }
+    }
     content_h.update(eff_hash.as_bytes());
 
     // Scan `<canon>/agent/{ui,assets}/**` (logical plugin `agents`) and
@@ -3616,7 +3649,7 @@ fn refresh_overlay_sync(state: &HostState, ov: &OverlayState) -> Option<Arc<Over
                 if sha16 != *base_sha || overlaid_toml_sha.is_some() {
                     differs = true;
                 }
-                ver_h.update(format!("p:{name}:{sha16}\n").as_bytes());
+                hash_pack_split("p", &name, &merged, &mut ver_h, &mut css_h);
                 if let Some(tsha) = overlaid_toml_sha {
                     ver_h.update(format!("pt:{name}:{tsha}\n").as_bytes());
                 }
@@ -3686,13 +3719,13 @@ fn refresh_overlay_sync(state: &HostState, ov: &OverlayState) -> Option<Arc<Over
                 let sha16 = compute_pack_digest_sha16(&digest_map);
                 differs = true;
                 let tag = format!("p-ext:{name}:{sha16}\n");
-                ver_h.update(tag.as_bytes());
+                hash_pack_split("p-ext", &name, &digest_map, &mut ver_h, &mut css_h);
                 content_h.update(tag.as_bytes());
             }
         } else {
-            for (n, base_sha) in ov.base_packs.keys() {
+            for ((n, _), base_files) in &ov.base_packs {
                 if n == &name {
-                    ver_h.update(format!("p:{name}:{base_sha}\n").as_bytes());
+                    hash_pack_split("p", &name, base_files, &mut ver_h, &mut css_h);
                 }
             }
         }
@@ -3708,12 +3741,15 @@ fn refresh_overlay_sync(state: &HostState, ov: &OverlayState) -> Option<Arc<Over
     }
 
     let eff_ui_version = if differs {
-        let mut v = hex::encode(&ver_h.finalize()[..8]);
+        let prefix = hex::encode(&ver_h.finalize()[..4]);
+        let mut suffix = hex::encode(&css_h.finalize()[..4]);
+        let mut v = format!("{prefix}{suffix}");
         if v == ov.base_ui_version {
             let mut bump = Sha256::new();
             bump.update(v.as_bytes());
             bump.update([1u8]);
-            v = hex::encode(&bump.finalize()[..8]);
+            suffix = hex::encode(&bump.finalize()[..4]);
+            v = format!("{prefix}{suffix}");
         }
         v
     } else {

@@ -21,7 +21,8 @@ use impromptu::widgets::{
 };
 use impromptu_core::tool::TrustedConfig;
 use impromptu_ui::static_host::{
-    ui_assets_root_from_env, StaticUiConfig, StaticUiHost, StaticUiHostBuilder, StoreEndpoint,
+    sanitize_static_user_name, ui_assets_root_from_env, validate_static_feedback_channel,
+    StaticUiConfig, StaticUiHost, StaticUiHostBuilder, StoreEndpoint,
 };
 use std::any::Any;
 use std::io::Write as _;
@@ -373,6 +374,82 @@ fn build_static_shell_html(hash: &str, has_shell_boot: bool, base_path: &str) ->
     )
 }
 
+fn is_config_multi_user(
+    root: Option<&serde_json::Map<String, serde_json::Value>>,
+    imp_multi_user_env: Option<&str>,
+) -> bool {
+    if imp_multi_user_env
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return true;
+    }
+    let Some(root_obj) = root else {
+        return false;
+    };
+    let Ok(entry) = impromptu_core::plugin::resolve_named_plugin_group(
+        Some(root_obj),
+        "store",
+        "rbac",
+        true,
+        None,
+        None,
+    ) else {
+        // Fail closed: if RBAC config cannot be parsed cleanly, never expose a static user_name.
+        return true;
+    };
+    if !entry.config.is_null() && !entry.config.is_object() {
+        return true;
+    }
+    match entry.config.get("tenancy") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(tenancy) => !tenancy
+            .as_object()
+            .and_then(|obj| obj.get("mode"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|m| m.eq_ignore_ascii_case("single_user")),
+    }
+}
+
+fn extract_static_ui_metadata(
+    root: Option<&serde_json::Map<String, serde_json::Value>>,
+    imp_multi_user_env: Option<&str>,
+) -> Result<(Option<String>, Option<String>), String> {
+    let ui_obj = root.and_then(|r| r.get("ui")).and_then(serde_json::Value::as_object);
+    let feedback_channel = match ui_obj
+        .and_then(|u| u.get("feedback"))
+        .and_then(serde_json::Value::as_object)
+        .and_then(|fb| fb.get("channel"))
+        .filter(|v| !v.is_null())
+    {
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| "ui.feedback.channel must be a string".to_string())?;
+            Some(validate_static_feedback_channel(raw)?)
+        }
+        None => None,
+    };
+    let user_name = if is_config_multi_user(root, imp_multi_user_env) {
+        None
+    } else {
+        ui_obj
+            .and_then(|u| u.get("user_name"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(sanitize_static_user_name)
+    };
+    Ok((feedback_channel, user_name))
+}
+
+fn load_static_ui_config_root(
+    cp: &Path,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let val = impromptu_core::config::load_config_json(cp)
+        .map_err(|e| impromptu_core::redact::redact_secrets(&e))?;
+    val.as_object()
+        .cloned()
+        .ok_or_else(|| format!("UI config {} must contain a top-level table", cp.display()))
+}
+
 fn build_static_host(
     plan: &impromptu::StaticUiServePlan,
     explicit_config: Option<&Path>,
@@ -415,7 +492,15 @@ fn build_static_host_builder(
         trusted_proxies.push(cidr);
     }
 
-    let feedback_routing = impromptu_ui::settings::load_ui_feedback_routing(explicit_config)?;
+    let loaded_root = impromptu::runtime::resolve_config_path(explicit_config)
+        .map(|cp| load_static_ui_config_root(&cp))
+        .transpose()?;
+    let imp_mu_env = std::env::var("IMP_MULTI_USER").ok();
+    let (feedback_channel, user_name) =
+        extract_static_ui_metadata(loaded_root.as_ref(), imp_mu_env.as_deref())?;
+    let feedback_routing = impromptu_ui::settings::extract_ui_feedback_routing(
+        loaded_root.as_ref().and_then(|r| r.get("ui")),
+    )?;
     let mut cfg = StaticUiConfig {
         base_path: base_path.to_string(),
         ui_dir: if ui_assets_root.is_some() { None } else { plan.ui_dir.clone() },
@@ -431,8 +516,10 @@ fn build_static_host_builder(
         ui_version,
         asset_manifest_hash: hash.clone(),
         trusted_proxies,
+        feedback_channel,
         feedback_default_destination: feedback_routing.default_destination,
         feedback_github_repo: Some(feedback_routing.github_repo),
+        user_name,
         ..StaticUiConfig::default()
     };
     if let Some(limit) = plan.max_proxy_body_bytes {
@@ -456,8 +543,23 @@ fn build_static_host_builder(
         }
     }
 
-    let (plugin_packs, disabled_plugins) =
+    let (plugin_packs, mut disabled_plugins) =
         impromptu::builtins::resolve_oss_static_plugin_packs(explicit_config)?;
+    // `feedback` has no embedded UI asset pack of its own, but Workbench gates its topbar
+    // feedback button on `disabled[]` containing `"feedback"` when no channel is configured.
+    if let Some(root) = loaded_root.as_ref() {
+        if !impromptu_core::plugin::is_plugin_name_enabled_in_config(
+            Some(root),
+            "agent",
+            "feedback",
+            true,
+            None,
+            None,
+        ) && !disabled_plugins.iter().any(|n| n == "feedback")
+        {
+            disabled_plugins.push("feedback".to_string());
+        }
+    }
     let enabled_plugins: Vec<&str> = plugin_packs.iter().map(|(plugin, _)| *plugin).collect();
     let has_shell_boot = (impromptu_ui_assets::lookup_asset)("ui/shell_boot.js").is_some();
     let shell_html = Bytes::from(build_static_shell_html(&hash, has_shell_boot, base_path));

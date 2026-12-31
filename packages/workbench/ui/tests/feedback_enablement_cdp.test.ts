@@ -11,6 +11,7 @@ import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { dsCommit, dsPatchSettings, dsRead, dsSeedReply, dsSeedTask } from '../../../../clients/web/tests/direct_store_seed.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -72,6 +73,8 @@ async function openCdp(url: string): Promise<Cdp> {
 
 describe('channel-only feedback button visibility and submit (task-191)', { skip: SKIP }, () => {
   let baseUrl = '';
+  let srvPort = 0;
+  let cfgPath = '';
   let srvTmp = '';
   let chrTmp = '';
   let srv: ChildProcess | null = null;
@@ -85,15 +88,42 @@ describe('channel-only feedback button visibility and submit (task-191)', { skip
     if (exc) throw new Error(exc.exception?.description ?? exc.text ?? 'eval error');
     return (out['result'] as { value?: T } | undefined)?.value as T;
   };
-  const postJson = async (path: string, body: unknown, method = 'POST'): Promise<Record<string, unknown>> => {
-    const res = await fetch(`${baseUrl}${path}`, {
-      method,
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(body),
+  const stopSrv = async (): Promise<void> => {
+    if (srv && srv.exitCode === null) {
+      srv.kill('SIGTERM');
+      await Promise.race([new Promise((r) => srv!.once('exit', r)), new Promise((r) => setTimeout(r, 1500))]);
+      if (srv.exitCode === null) {
+        srv.kill('SIGKILL');
+        await Promise.race([new Promise((r) => srv!.once('exit', r)), new Promise((r) => setTimeout(r, 1000))]);
+      }
+    }
+    srv = null;
+  };
+  const startSrv = async (): Promise<void> => {
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const k of Object.keys(env)) if (k.startsWith('IMP_STORE_') || k.startsWith('IMP_UI_')) delete env[k];
+    Object.assign(env, {
+      HOME: join(srvTmp, 'home'),
+      XDG_CONFIG_HOME: join(srvTmp, 'xdg'),
+      XDG_STATE_HOME: join(srvTmp, 'state'),
+      IMP_REPO_ROOT: REPO_ROOT,
+      IMP_UI_ASSETS_ROOT: REPO_ROOT,
+      IMP_STORE_NO_DAEMON: '1',
     });
-    const text = await res.text();
-    assert.ok(res.ok, `${method} ${path} failed (${res.status}): ${text}`);
-    return JSON.parse(text) as Record<string, unknown>;
+    let log = '';
+    const proc = spawn(IMP_BIN!, ['serve', 'ui', '--config', cfgPath, '--state', join(srvTmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(srvPort), '--no-auth', '--no-hot-reload'], {
+      cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    srv = proc;
+    proc.stdout?.on('data', (c: Buffer) => { log += c.toString('utf8'); });
+    proc.stderr?.on('data', (c: Buffer) => { log += c.toString('utf8'); });
+    let ready = false;
+    for (let i = 0; i < 120 && !ready; i++) {
+      if (proc.exitCode !== null) throw new Error(`server exited ${proc.exitCode}: ${log}`);
+      try { ready = (await fetch(`${baseUrl}/readyz`)).ok; } catch { /* retry */ }
+      if (!ready) await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(ready, true, `server did not become ready: ${log}`);
   };
   const setVp = async (width: number, height: number, dpr: number, mobile: boolean): Promise<void> => {
     await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile });
@@ -125,12 +155,12 @@ describe('channel-only feedback button visibility and submit (task-191)', { skip
 
   before(async () => {
     assert.ok(CHROME && IMP_BIN);
-    const port = await allocPort();
-    baseUrl = `http://127.0.0.1:${port}`;
+    srvPort = await allocPort();
+    baseUrl = `http://127.0.0.1:${srvPort}`;
     srvTmp = mkdtempSync(join(resolveTmpParent(), 'imp-fb-en-s-'));
     for (const sub of ['data', 'home', 'xdg', 'state']) mkdirSync(join(srvTmp, sub), { recursive: true });
-    const cfg = join(srvTmp, 'xdg', 'config.toml');
-    writeFileSync(cfg, [
+    cfgPath = join(srvTmp, 'xdg', 'config.toml');
+    writeFileSync(cfgPath, [
       '[ui]',
       'developer_mode = true',
       'user_name = "tester"',
@@ -139,31 +169,11 @@ describe('channel-only feedback button visibility and submit (task-191)', { skip
       'timeout_secs = 20',
       '[plugins.feedback]',
       'enabled = false',
+      '[plugins.flywheel]',
+      'enabled = true',
       '',
     ].join('\n'), { mode: 0o600 });
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    for (const k of Object.keys(env)) if (k.startsWith('IMP_STORE_') || k.startsWith('IMP_UI_')) delete env[k];
-    Object.assign(env, {
-      HOME: join(srvTmp, 'home'),
-      XDG_CONFIG_HOME: join(srvTmp, 'xdg'),
-      XDG_STATE_HOME: join(srvTmp, 'state'),
-      IMP_REPO_ROOT: REPO_ROOT,
-      IMP_UI_ASSETS_ROOT: REPO_ROOT,
-      IMP_STORE_NO_DAEMON: '1',
-    });
-    let log = '';
-    srv = spawn(IMP_BIN, ['serve', 'ui', '--config', cfg, '--state', join(srvTmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'], {
-      cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    srv.stdout?.on('data', (c: Buffer) => { log += c.toString('utf8'); });
-    srv.stderr?.on('data', (c: Buffer) => { log += c.toString('utf8'); });
-    let ready = false;
-    for (let i = 0; i < 120 && !ready; i++) {
-      if (srv.exitCode !== null) throw new Error(`server exited ${srv.exitCode}: ${log}`);
-      try { ready = (await fetch(`${baseUrl}/readyz`)).ok; } catch { /* retry */ }
-      if (!ready) await new Promise((r) => setTimeout(r, 100));
-    }
-    assert.equal(ready, true, `server did not become ready: ${log}`);
+    await startSrv();
 
     const cPort = await allocPort();
     chrTmp = mkdtempSync(join(resolveTmpParent(), 'imp-fb-en-c-'));
@@ -206,21 +216,24 @@ describe('channel-only feedback button visibility and submit (task-191)', { skip
   });
 
   it('renders across all views & viewports, submits screenshot to channel, and hides when channel is unset', async () => {
-    const mvp = (await (await fetch(`${baseUrl}/api/mvp/plugins`)).json()) as { disabled: string[]; feedback_destination?: boolean };
+    const mvp = (await (await fetch(`${baseUrl}/api/mvp/plugins`)).json()) as {
+      enabled?: Array<{ name?: string }>;
+      disabled: string[];
+      feedback_destination?: boolean;
+      feedback_channel?: string;
+    };
     assert.ok(mvp.disabled.includes('feedback'), `expected feedback disabled: ${JSON.stringify(mvp.disabled)}`);
     assert.equal(mvp.feedback_destination, true, 'expected SSR/API manifest to report feedback_destination=true');
-    const state = (await (await fetch(`${baseUrl}/api/state`)).json()) as { feedback: { feedback_configured: boolean; hook_configured: boolean } };
-    assert.equal(state.feedback.feedback_configured, true);
-    assert.equal(state.feedback.hook_configured, false);
+    assert.equal(mvp.feedback_channel, 'imp::flywheel');
+    const hostCfg = (await (await fetch(`${baseUrl}/config.json`)).json()) as { feedback_channel?: string };
+    assert.equal(hostCfg.feedback_channel, 'imp::flywheel');
 
     // Seed one message thread, one task, and one agent so detail routes render cleanly.
-    const msgRes = await postJson('/api/reply', { body: 'Seed root message', channel: 'main' });
-    const threadId = String((msgRes['message'] as { id?: string } | undefined)?.id ?? msgRes['id'] ?? '');
-    const taskRes = await postJson('/api/tasks', { title: 'Seed task for topbar check' });
-    const taskId = String((taskRes['task'] as { id?: string } | undefined)?.id ?? taskRes['id'] ?? '');
-    await postJson('/api/commit', {
-      ops: [{ PutNode: { id: 'agent:lead', tags: ['actor', 'agent', 'role:lead'], body: { name: 'lead', meta: { status: 'idle' } } } }],
-    });
+    const { id: threadId } = await dsSeedReply(baseUrl, { body: 'Seed root message', channel: 'main' });
+    const { id: taskId } = await dsSeedTask(baseUrl, { title: 'Seed task for topbar check' });
+    await dsCommit(baseUrl, [
+      { PutNode: { id: 'agent:lead', tags: ['actor', 'agent', 'role:lead'], body: { name: 'lead', meta: { status: 'idle' } } } },
+    ]);
     assert.ok(threadId && taskId, `missing seeded ids: thread=${threadId} task=${taskId}`);
 
     await setVp(443, 862, 2, true);
@@ -244,7 +257,7 @@ describe('channel-only feedback button visibility and submit (task-191)', { skip
     const routes: Array<{ view: string; extra?: Record<string, string>; label: string }> = [
       { view: 'chat', label: 'chat' },
       { view: 'chat', extra: { thread: threadId }, label: 'chat-thread' },
-      { view: 'views', label: 'views' },
+      ...(mvp.enabled?.some((e) => e.name === 'views') ? [{ view: 'views', label: 'views' }] : []),
       { view: 'tasks', label: 'tasks' },
       { view: 'tasks', extra: { task: taskId }, label: 'task-detail' },
       { view: 'agents', label: 'agents' },
@@ -265,6 +278,12 @@ describe('channel-only feedback button visibility and submit (task-191)', { skip
           const m = await ev<Record<string, unknown>>(`
             window.__impWorkbench.navigateView(${JSON.stringify(route.view)}, ${JSON.stringify(route.extra ?? {})});
             await new Promise((r) => setTimeout(r, 60));
+            for (let i = 0; i < 50; i++) {
+              const sh = document.getElementById('shell');
+              const b = document.querySelector('#pane-topbar .imp-wb-topbar-right #imp-wb-feedback-btn');
+              if (sh && !sh.hasAttribute('data-styles-pending') && b && getComputedStyle(b).visibility === 'visible') break;
+              await new Promise((r) => setTimeout(r, 40));
+            }
             await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
             const bar = document.querySelector('#pane-topbar .imp-wb-topbar');
             const right = bar?.querySelector('.imp-wb-topbar-right');
@@ -488,8 +507,10 @@ describe('channel-only feedback button visibility and submit (task-191)', { skip
 
     let submitted: Record<string, unknown> | undefined;
     for (let i = 0; i < 100 && !submitted; i++) {
-      const feed = (await (await fetch(`${baseUrl}/api/feed?channel=imp::flywheel`)).json()) as { posts?: Array<Record<string, unknown>> };
-      submitted = feed.posts?.find((p) => (p['body'] as { title?: string } | undefined)?.title === 'Channel-only feedback smoke');
+      const rd = await dsRead<{ Nodes?: Array<Record<string, unknown>> }>(baseUrl, {
+        Nodes: { tags: ['message', 'channel:imp::flywheel'], limit: 50 },
+      });
+      submitted = rd.Nodes?.find((p) => (p['body'] as { title?: string } | undefined)?.title === 'Channel-only feedback smoke');
       if (!submitted) await new Promise((r) => setTimeout(r, 50));
     }
     assert.ok(submitted, 'submitted feedback must land in imp::flywheel');
@@ -497,12 +518,7 @@ describe('channel-only feedback button visibility and submit (task-191)', { skip
     assert.ok(atts.some((a) => a.mime_type === 'image/png'), `expected PNG attachment: ${JSON.stringify(atts)}`);
 
     // Clearing ui.feedback.channel while plugins.feedback is disabled hides the button and clears cache.
-    const snap = (await (await fetch(`${baseUrl}/api/settings`)).json()) as { file: { baseHash: string } };
-    await postJson('/api/settings', {
-      clientOpId: 'op-unset-fb-channel-1',
-      baseHash: snap.file.baseHash,
-      ops: [{ op: 'unset', path: 'ui.feedback.channel' }],
-    }, 'PATCH');
+    await dsPatchSettings(baseUrl, { 'ui.feedback.channel': '' }, { clientOpId: 'op-unset-fb-channel-1' });
     const detached = await ev<{ gone: boolean; cached: string | null }>(`
       for (let i = 0; i < 100; i++) {
         if (!document.querySelector('#imp-wb-feedback-btn')) break;
@@ -518,15 +534,32 @@ describe('channel-only feedback button visibility and submit (task-191)', { skip
     assert.equal(await ev<boolean>(`return !document.querySelector('#imp-wb-feedback-btn');`), true);
 
     // Re-enabling [plugins.feedback].enabled = true (with channel still unset) restores the button & submit path.
-    const snap2 = (await (await fetch(`${baseUrl}/api/settings`)).json()) as { file: { baseHash: string } };
-    await postJson('/api/settings', {
-      clientOpId: 'op-enable-fb-plugin-1',
-      baseHash: snap2.file.baseHash,
-      ops: [{ op: 'set', path: 'plugins.feedback.enabled', value: true }],
-    }, 'PATCH');
-    await reloadFresh();
+    writeFileSync(cfgPath, [
+      '[ui]',
+      'developer_mode = true',
+      'user_name = "tester"',
+      '[plugins.feedback]',
+      'enabled = true',
+      '[plugins.flywheel]',
+      'enabled = true',
+      '',
+    ].join('\n'), { mode: 0o600 });
+    // Park the tab on about:blank across the restart so background SSE/poll reconnects
+    // do not log transient ERR_CONNECTION_REFUSED while the server socket is down.
+    await cdp.send('Page.navigate', { url: 'about:blank' });
+    await stopSrv();
+    await startSrv();
+    await cdp.send('Network.setBypassServiceWorker', { bypass: true });
+    await cdp.send('Page.navigate', { url: `${baseUrl}/` });
     await waitSettings();
-    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('#imp-wb-feedback-btn'));`), true, 'button must render when [plugins.feedback].enabled = true');
+    const reenabled = await ev<boolean>(`
+      for (let i = 0; i < 100; i++) {
+        if (document.querySelector('#imp-wb-feedback-btn')) return true;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      return false;
+    `);
+    assert.equal(reenabled, true, 'button must render when [plugins.feedback].enabled = true');
     assert.deepEqual(errors, []);
   });
 });

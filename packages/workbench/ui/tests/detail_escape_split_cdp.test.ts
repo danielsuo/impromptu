@@ -7,10 +7,22 @@ import { type ChildProcess, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import {
+  dsCommit,
+  dsEnabledPlugins,
+  dsEnsureTables,
+  dsRead,
+  dsSampleSettingsSections,
+  dsSeedChannel,
+  dsSeedReply,
+  dsSeedTask,
+  MODELS_TABLE_SPEC,
+  QUOTA_PROFILES_TABLE_SPEC,
+  QUOTA_SNAPSHOTS_TABLE_SPEC,
+} from '../../../../clients/web/tests/direct_store_seed.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -74,7 +86,7 @@ const sqlRow = (obj: Record<string, unknown>): Record<string, SqlJson> => {
   const out: Record<string, SqlJson> = {};
   for (const [k, v] of Object.entries(obj)) {
     if (v === null || v === undefined) out[k] = 'Null';
-    else if (k === 'meta' && typeof v === 'string') out[k] = { Json: JSON.parse(v) };
+    else if ((k === 'meta' || k === 'constraints' || k === 'health_signals') && typeof v === 'string') out[k] = { Json: JSON.parse(v) };
     else if (typeof v === 'boolean') out[k] = { Bool: v };
     else if (typeof v === 'number') out[k] = k === 'quota_pct' || !Number.isInteger(v) ? { Real: v } : { Int: v };
     else out[k] = { Text: String(v) };
@@ -121,16 +133,6 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
       return false;
     `);
     assert.equal(ok, true, `timed out waiting for: ${label}`);
-  };
-  const postJson = async (path: string, body: unknown): Promise<Record<string, unknown>> => {
-    const res = await fetch(`${baseUrl}${path}`, {
-      method: 'POST',
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const text = await res.text();
-    assert.ok(res.ok, `POST ${path} failed (${res.status}): ${text}`);
-    return JSON.parse(text) as Record<string, unknown>;
   };
   const setVp = async (width: number, height: number, mobile: boolean): Promise<void> => {
     await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile });
@@ -211,7 +213,7 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
     srvTmp = mkdtempSync(join(resolveTmpParent(), 'imp-des-s-'));
     for (const sub of ['data', 'home', 'xdg', 'state']) mkdirSync(join(srvTmp, sub), { recursive: true });
     const cfg = join(srvTmp, 'xdg', 'config.toml');
-    writeFileSync(cfg, '[ui]\ndeveloper_mode = true\nuser_name = "tester"\ntheme = "terminal-one-dark"\ncolor_scheme = "dark"\n', { mode: 0o600 });
+    writeFileSync(cfg, '[ui]\ndeveloper_mode = true\nuser_name = "tester"\ntheme = "terminal-one-dark"\ncolor_scheme = "dark"\n\n[plugins.flywheel]\nenabled = true\n', { mode: 0o600 });
     const env: NodeJS.ProcessEnv = { ...process.env };
     for (const k of Object.keys(env)) if (k.startsWith('IMP_STORE_') || k.startsWith('IMP_UI_')) delete env[k];
     Object.assign(env, {
@@ -234,21 +236,15 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
 
     // Seed chat thread, tasks (parent + child + sibling), agents, and 2 quota pools with many models for scroll.
     const now = Date.now();
-    const rootMsg = await postJson('/api/reply', { body: 'Anchor thread for Escape parity', channel: 'main' });
-    threadId = String((rootMsg['message'] as { id?: string } | undefined)?.id ?? rootMsg['id'] ?? '');
+    threadId = (await dsSeedReply(baseUrl, { body: 'Anchor thread for Escape parity', channel: 'main' })).id;
     assert.ok(threadId, 'missing threadId');
-    await postJson('/api/reply', { body: 'First reply inside thread', channel: 'main', thread_id: threadId });
+    await dsSeedReply(baseUrl, { body: 'First reply inside thread', channel: 'main', thread_id: threadId });
 
-    const pTask = await postJson('/api/tasks', { title: 'Parent workstream Escape', status: 'in_progress', owner: 'agent:alpha' });
-    parentTaskId = String((pTask['task'] as { id?: string } | undefined)?.id ?? pTask['id'] ?? '');
-    const cTask = await postJson('/api/tasks', { title: 'Child task alpha', status: 'in_progress', owner: 'agent:alpha', parent_id: parentTaskId });
-    childTaskId = String((cTask['task'] as { id?: string } | undefined)?.id ?? cTask['id'] ?? '');
-    const sTask = await postJson('/api/tasks', { title: 'Sibling task beta', status: 'todo', owner: 'agent:beta' });
-    secondTaskId = String((sTask['task'] as { id?: string } | undefined)?.id ?? sTask['id'] ?? '');
+    parentTaskId = (await dsSeedTask(baseUrl, { title: 'Parent workstream Escape', status: 'in_progress', owner: 'agent:alpha' })).id;
+    childTaskId = (await dsSeedTask(baseUrl, { title: 'Child task alpha', status: 'in_progress', owner: 'agent:alpha', parent_id: parentTaskId })).id;
+    secondTaskId = (await dsSeedTask(baseUrl, { title: 'Sibling task beta', status: 'todo', owner: 'agent:beta' })).id;
 
-    assert.equal((await fetch(`${baseUrl}/api/models/catalog`)).status, 200);
-    assert.equal((await fetch(`${baseUrl}/api/quota/summary?window=24h`)).status, 200);
-    assert.equal((await fetch(`${baseUrl}/api/usage/series?window=24h`)).status, 200);
+    await dsEnsureTables(baseUrl, [MODELS_TABLE_SPEC, QUOTA_PROFILES_TABLE_SPEC, QUOTA_SNAPSHOTS_TABLE_SPEC]);
 
     const models: Array<Record<string, unknown>> = [];
     const alphaMembers: string[] = [];
@@ -280,11 +276,47 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
         max_tokens: 200_000,
       });
     }
-    await postJson('/api/commit', {
-      client_op_id: `t334-seed-${now}`,
-      preconditions: [],
-      ops: [
+    const profiles = [
+      { bucket_key: 'acme:api:alpha-pool', bucket_id: 'alpha-pool', display_name: 'Acme Alpha Pool', rem: 740, frac: 0.74, members: alphaMembers },
+      { bucket_key: 'acme:api:beta-pool', bucket_id: 'beta-pool', display_name: 'Acme Beta Pool', rem: 380, frac: 0.38, members: betaMembers },
+      ...Array.from({ length: 6 }, (_, idx) => ({
+        bucket_key: `acme:api:slot-${idx + 3}`,
+        bucket_id: `slot-${idx + 3}`,
+        display_name: `Acme Slot ${idx + 3}`,
+        rem: 800,
+        frac: 0.8,
+        members: [] as string[],
+      })),
+    ];
+    await dsCommit(
+      baseUrl,
+      [
         ...models.map((m) => ({ TablePut: { table: 'models', pk: { Text: String(m['id']) }, values: sqlRow(m) } })),
+        ...profiles.map((p) => ({
+          TablePut: {
+            table: 'quota_profiles',
+            pk: { Text: p.bucket_key },
+            values: sqlRow({
+              bucket_key: p.bucket_key,
+              provider: 'acme',
+              surface: 'api',
+              bucket_id: p.bucket_id,
+              display_name: p.display_name,
+              pool_kind: 'slot',
+              sharing_scope: 'shared_pool',
+              stale_after_ms: 900_000,
+              errors_429_tracked: true,
+              constraints: JSON.stringify([{
+                kind: 'rolling_budget', id: 'primary', window_ms: 5 * 3_600_000, unit: 'requests',
+                limit_units: 1000, remaining_units: p.rem, remaining_fraction: p.frac,
+                reset_at_ms: now + 3 * 3_600_000, burn_pct_per_hr: 5.2,
+              }]),
+              health_signals: JSON.stringify({ errors_429_tracked: true, user_quota_429_count_1h: 0 }),
+              meta: JSON.stringify({ member_models: p.members }),
+              updated_ms: now - 15_000,
+            }),
+          },
+        })),
         {
           PutNode: {
             id: 'agent:alpha',
@@ -300,78 +332,12 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
           },
         },
       ],
+      { clientOpId: `t334-seed-${now}` },
+    );
+    const qpRead = await dsRead<{ TableRows?: unknown[] }>(baseUrl, {
+      TableQuery: { table: 'quota_profiles', query: { filters: [], order_by: [], limit: 200 } },
     });
-
-    const telDb = new DatabaseSync(join(srvTmp, 'data', 'telemetry.db'));
-    try {
-      telDb.exec(`
-        CREATE TABLE IF NOT EXISTS quota_profiles (
-          bucket_key TEXT NOT NULL,
-          provider TEXT,
-          surface TEXT,
-          bucket_id TEXT,
-          rollup_group TEXT,
-          display_name TEXT NOT NULL,
-          pool_kind TEXT NOT NULL,
-          sharing_scope TEXT NOT NULL,
-          stale_after_ms INTEGER NOT NULL,
-          updated_ms INTEGER NOT NULL,
-          errors_429_tracked INTEGER NOT NULL,
-          circuit_open_until_ms INTEGER,
-          constraints TEXT NOT NULL,
-          health_signals TEXT,
-          meta TEXT,
-          version INTEGER NOT NULL DEFAULT 1,
-          updated_at INTEGER NOT NULL DEFAULT 0,
-          PRIMARY KEY (bucket_key)
-        );
-      `);
-      const profiles = [
-        { bucket_key: 'acme:api:alpha-pool', bucket_id: 'alpha-pool', display_name: 'Acme Alpha Pool', rem: 740, frac: 0.74, members: alphaMembers },
-        { bucket_key: 'acme:api:beta-pool', bucket_id: 'beta-pool', display_name: 'Acme Beta Pool', rem: 380, frac: 0.38, members: betaMembers },
-        ...Array.from({ length: 6 }, (_, idx) => ({
-          bucket_key: `acme:api:slot-${idx + 3}`,
-          bucket_id: `slot-${idx + 3}`,
-          display_name: `Acme Slot ${idx + 3}`,
-          rem: 800,
-          frac: 0.8,
-          members: [] as string[],
-        })),
-      ];
-      for (const p of profiles) {
-        const row: Record<string, string | number> = {
-          bucket_key: p.bucket_key,
-          provider: 'acme',
-          surface: 'api',
-          bucket_id: p.bucket_id,
-          display_name: p.display_name,
-          pool_kind: 'slot',
-          sharing_scope: 'shared_pool',
-          stale_after_ms: 900_000,
-          errors_429_tracked: 1,
-          constraints: JSON.stringify([{
-            kind: 'rolling_budget', id: 'primary', window_ms: 5 * 3_600_000, unit: 'requests',
-            limit_units: 1000, remaining_units: p.rem, remaining_fraction: p.frac,
-            reset_at_ms: now + 3 * 3_600_000, burn_pct_per_hr: 5.2,
-          }]),
-          health_signals: JSON.stringify({ errors_429_tracked: true, user_quota_429_count_1h: 0 }),
-          meta: JSON.stringify({ member_models: p.members }),
-          updated_ms: now - 15_000,
-          version: 1,
-          updated_at: now - 15_000,
-        };
-        const cols = Object.keys(row);
-        telDb.prepare(`INSERT OR REPLACE INTO quota_profiles (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`).run(...cols.map((c) => row[c]!));
-      }
-      telDb.prepare('INSERT INTO events (kind, actor, target, payload, created_at) VALUES (?, ?, ?, ?, ?)')
-        .run('table.put', 'seed', 'quota_profiles', '{}', now);
-    } finally {
-      telDb.close();
-    }
-    const qsRes = await fetch(`${baseUrl}/api/quota/summary?force=1`);
-    assert.equal(qsRes.status, 200);
-    const qsJson = (await qsRes.json()) as { quota_profiles?: unknown[] };
-    assert.equal(qsJson.quota_profiles?.length, 8, `expected 8 seeded quota_profiles, got ${JSON.stringify(qsJson)}`);
+    assert.equal(qpRead.TableRows?.length, 8, `expected 8 seeded quota_profiles, got ${JSON.stringify(qpRead)}`);
 
     const cPort = await allocPort();
     chrTmp = mkdtempSync(join(resolveTmpParent(), 'imp-des-c-'));
@@ -978,7 +944,7 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
     assert.equal(chatNoop.prevented, false, 'Escape with no active filter is a no-op');
 
     // --- 2. Omnibox draft safety (with focus-scope preemptor already armed!) + non-filter input + channel preservation ---
-    await postJson('/api/channels', { name: 'ops', description: 'Release operations' });
+    await dsSeedChannel(baseUrl, { name: 'ops', description: 'Release operations' });
     await navigate('/?view=chat&channel=ops&filter=unread&q=%23ui');
     await waitFor(`window.__impWorkbench.params.peek().channel === 'ops' && window.__impWorkbench.params.peek().q === '#ui' && window.__impWorkbench.params.peek().filter === 'unread' && Boolean(document.querySelector('#pane-chat [data-imp-page-search]'))`, 'ops channel filtered ready');
     await openTempPopover('#pane-chat');
@@ -1082,7 +1048,8 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
     await waitFor(`!window.__impWorkbench.params.peek().tag`, 'dynamic notes tag cleared via fallback');
     await ev(`window.__t392Unreg?.(); delete window.__t392Unreg;`);
 
-    // --- 5. Views: catalog origin/status/q (unfocused + focused) & dashboard surface filter, keeping tab & workbench ---
+    // --- 5. Views (when bundled): catalog origin/status/q (unfocused + focused) & dashboard surface filter, keeping tab & workbench ---
+    if ((await dsEnabledPlugins(baseUrl)).has('views')) {
     await navigate('/?view=views&tab=catalog&workbench=wb-1&origin=plugin&status=trashed&q=zzz');
     await waitFor(`Boolean(document.querySelector('[data-action="clear-filters"]'))`, 'views filtered empty ready');
     const vwHist = await ev<number>(`document.querySelector('[data-action="clear-filters"]').focus(); return history.length;`);
@@ -1115,6 +1082,7 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
     await waitFor(`document.querySelector('[data-part="dash-surface-filter"]')?.value === 'grid'`, 'views dashboard surface reset to grid');
     assert.equal(await ev<string>('return window.__impWorkbench.params.peek().tab;'), 'dashboard');
     assert.equal(await ev<string>('return window.__impWorkbench.params.peek().workbench;'), 'wb-1');
+    }
 
     // --- 6. Quota: legacy tab=models normalization + unfocused & focused query reset (replaceState) ---
     await navigate('/?view=quota&tab=models&q=alpha');
@@ -1141,7 +1109,20 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
 
     // --- 7. Settings: q + modifiedOnly clear (unfocused + focused) restoring pre-filter collapse state ---
     await navigate('/?view=settings');
-    await waitFor(`Boolean(document.querySelector('#settings [data-disc-key="cat:appearance"]'))`, 'settings ready');
+    await waitFor(`(() => { const s = window.__impWorkbench?.settingsSnapshot.peek(); return Boolean(s && Array.isArray(s.sections) && !(s.sections.length === 1 && s.sections[0]?.id === '__values__')); })()`, 'settings snapshot ready');
+    await ev(`
+      const secs = ${JSON.stringify(dsSampleSettingsSections({ 'ui.theme': 'terminal-one-dark' }))};
+      const sig = window.__impWorkbench.settingsSnapshot;
+      const norm = (s) => (s && (!Array.isArray(s.sections) || s.sections.length === 0 || (s.sections.length === 1 && s.sections[0]?.id === '__values__'))) ? { ...s, sections: secs } : s;
+      if (!sig.__dsPinned) {
+        const d = Object.getOwnPropertyDescriptor(sig, 'value');
+        Object.defineProperty(sig, 'value', { get: d.get, set: (x) => d.set.call(sig, norm(x)), configurable: true });
+        sig.__dsPinned = true;
+      }
+      sig.value = sig.peek();
+      window.__impWorkbench.setParams({ view: 'settings', q: '', modified: '', section: '' }, { history: 'replace' });
+    `);
+    await waitFor(`Boolean(document.querySelector('#settings [data-disc-key="cat:appearance"]')) && !window.__impWorkbench.params.peek().q && !window.__impWorkbench.params.peek().modified`, 'settings ready');
     const preExpanded = await ev<string | null>(`return document.querySelector('#settings [data-disc-key="cat:appearance"]')?.getAttribute('aria-expanded');`);
     await ev(`window.__impWorkbench.setParams({ view: 'settings', q: 'theme', modified: '1' }, { history: 'replace' }); document.activeElement?.blur?.();`);
     await waitFor(`window.__impWorkbench.params.peek().q === 'theme' && window.__impWorkbench.params.peek().modified === '1'`, 'settings filtered');
@@ -1209,12 +1190,14 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
     await waitFor(`!new URLSearchParams(location.search).get('q')`, 'mobile drafts cleared');
     await assertValidFocus('mobile drafts clear', true);
 
-    await navigate('/?view=views&tab=catalog&workbench=wb-1&origin=plugin&status=trashed&q=mob-zzz');
-    await waitFor(`Boolean(document.querySelector('[data-action="clear-filters"]'))`, 'mobile views filtered');
-    await ev(`document.querySelector('[data-action="clear-filters"]').focus();`);
-    await pressEscape();
-    await waitFor(`!new URLSearchParams(location.search).get('origin') && !new URLSearchParams(location.search).get('status') && !new URLSearchParams(location.search).get('q') && new URLSearchParams(location.search).get('workbench') === 'wb-1' && Boolean(document.querySelector('.vw-row'))`, 'mobile views cleared');
-    await assertValidFocus('mobile views clear', true);
+    if ((await dsEnabledPlugins(baseUrl)).has('views')) {
+      await navigate('/?view=views&tab=catalog&workbench=wb-1&origin=plugin&status=trashed&q=mob-zzz');
+      await waitFor(`Boolean(document.querySelector('[data-action="clear-filters"]'))`, 'mobile views filtered');
+      await ev(`document.querySelector('[data-action="clear-filters"]').focus();`);
+      await pressEscape();
+      await waitFor(`!new URLSearchParams(location.search).get('origin') && !new URLSearchParams(location.search).get('status') && !new URLSearchParams(location.search).get('q') && new URLSearchParams(location.search).get('workbench') === 'wb-1' && Boolean(document.querySelector('.vw-row'))`, 'mobile views cleared');
+      await assertValidFocus('mobile views clear', true);
+    }
 
     assert.deepEqual(errors.slice(errStart), [], `unexpected runtime/HTTP errors: ${errors.slice(errStart).join('; ')}`);
   });

@@ -21,6 +21,7 @@ import {describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
 
 import {findChromeBin, resolveTmpParent} from './craft_tier_a.ts';
+import {dsCommit} from './direct_store_seed.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..', '..', '..');
@@ -947,7 +948,7 @@ describe('M1.4 global P0/P1/P2 scheduler & 3-state view hibernation (Chrome CDP)
     try {
       for (const d of ['data', 'home', 'xdg', 'state']) mkdirSync(join(srvTmp, d), { recursive: true });
       const cfg = join(srvTmp, 'xdg', 'config.toml');
-      writeFileSync(cfg, '[ui]\ndeveloper_mode = true\nuser_name = "tester"\n', { mode: 0o600 });
+      writeFileSync(cfg, '[ui]\ndeveloper_mode = true\nuser_name = "tester"\n\n[plugins.flywheel]\nenabled = true\n', { mode: 0o600 });
       const env: NodeJS.ProcessEnv = { ...process.env };
       for (const k of Object.keys(env)) if (k.startsWith('IMP_STORE_') || k.startsWith('IMP_UI_')) delete env[k];
       Object.assign(env, {
@@ -976,13 +977,7 @@ describe('M1.4 global P0/P1/P2 scheduler & 3-state view hibernation (Chrome CDP)
       assert.equal(ready, true, `imp ui did not become ready: ${srvLog}`);
 
       const postCommit = async (ops: readonly unknown[]): Promise<void> => {
-        const opId = `m14-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-        const r = await fetch(`${baseUrl}/api/commit`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ client_op_id: opId, preconditions: [], ops }),
-        });
-        assert.equal(r.ok, true, `POST /api/commit failed (${r.status}): ${await r.text()}`);
+        await dsCommit(baseUrl, ops);
       };
       const nowMs = Date.now();
       await postCommit([

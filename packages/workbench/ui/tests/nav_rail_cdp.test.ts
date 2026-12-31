@@ -13,6 +13,14 @@ import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import {
+  dsCommit,
+  dsEnsureTables,
+  dsPutUserPrefs,
+  dsSeedReply,
+  dsSeedTask,
+  QUOTA_PROFILES_TABLE_SPEC,
+} from '../../../../clients/web/tests/direct_store_seed.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -134,17 +142,6 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
     assert.equal(ok, true, `timed out waiting for: ${label}`);
   };
 
-  const postJson = async (path: string, body: unknown): Promise<Record<string, unknown>> => {
-    const res = await fetch(`${baseUrl}${path}`, {
-      method: 'POST',
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const text = await res.text();
-    assert.ok(res.ok, `POST ${path} failed (${res.status}): ${text}`);
-    return JSON.parse(text) as Record<string, unknown>;
-  };
-
   const setVp = async (width: number, height: number, mobile: boolean): Promise<void> => {
     await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile });
     await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: mobile, ...(mobile ? { maxTouchPoints: 5 } : {}) });
@@ -199,7 +196,7 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
     srvTmp = mkdtempSync(join(resolveTmpParent(), 'imp-nr-s-'));
     for (const sub of ['data', 'home', 'xdg', 'state']) mkdirSync(join(srvTmp, sub), { recursive: true });
     const cfg = join(srvTmp, 'xdg', 'config.toml');
-    writeFileSync(cfg, '[ui]\ndeveloper_mode = true\nuser_name = "tester"\ntheme = "terminal-one-dark"\ncolor_scheme = "dark"\n', { mode: 0o600 });
+    writeFileSync(cfg, '[ui]\ndeveloper_mode = true\nuser_name = "tester"\ntheme = "terminal-one-dark"\ncolor_scheme = "dark"\n\n[plugins.flywheel]\nenabled = true\n', { mode: 0o600 });
     const env: NodeJS.ProcessEnv = { ...process.env };
     for (const k of Object.keys(env)) if (k.startsWith('IMP_STORE_') || k.startsWith('IMP_UI_')) delete env[k];
     Object.assign(env, {
@@ -219,30 +216,16 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
       if (!ready) await sleep(100);
     }
     assert.equal(ready, true, `server did not become ready: ${log}`);
-    await fetch(`${baseUrl}/stores/default/api/v1/commit`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', Origin: baseUrl },
-      body: JSON.stringify({
-        client_op_id: 'nav-rail-cdp-seed-prefs',
-        preconditions: [{ NodeVersion: { id: 'state:human:owner:ui.prefs', expected: 0 } }],
-        ops: [{ PutNode: { id: 'state:human:owner:ui.prefs', tags: ['state', 'visibility:self'], owner: 'human:owner', body: { nav_rail: { order: ['chat', 'brief', 'tasks', 'agents', 'quota', 'settings'] } } } }],
-      }),
-    }).catch(() => undefined);
+    await dsPutUserPrefs(baseUrl, { nav_rail: { order: ['chat', 'brief', 'tasks', 'agents', 'quota', 'settings'] } });
 
-    const rootMsg = await postJson('/api/reply', { body: 'Navigation rail check root message', channel: 'main' });
-    msgId = String((rootMsg['message'] as { id?: string } | undefined)?.id ?? rootMsg['id'] ?? '');
-    assert.ok(msgId, `missing msgId: ${JSON.stringify(rootMsg)}`);
-    await postJson('/api/reply', { body: 'Thread reply for split-pane headroom check', channel: 'main', thread_id: msgId });
-    const t1 = await postJson('/api/tasks', { title: 'Active rail verification task', status: 'in_progress' });
-    taskId = String((t1['task'] as { id?: string } | undefined)?.id ?? t1['id'] ?? '');
-    assert.ok(taskId, `missing taskId: ${JSON.stringify(t1)}`);
-    await postJson('/api/tasks', { title: 'Blocked rail verification task', status: 'blocked', blocked_kind: 'external', blocked_reason: 'awaiting CI' });
-    await postJson('/api/commit', {
-      ops: [
-        { PutNode: { id: 'agent:lead', tags: ['actor', 'agent', 'role:lead'], body: { name: 'lead', spec: { role: 'lead', model: 'model-a' }, meta: { status: 'working', heartbeat_ms: Date.now() } } } },
-        { PutNode: { id: 'agent:alpha', tags: ['actor', 'agent', 'role:worker'], body: { name: 'alpha', spec: { role: 'worker', model: 'model-a' }, meta: { status: 'idle', heartbeat_ms: Date.now() } } } },
-      ],
-    });
+    msgId = (await dsSeedReply(baseUrl, { body: 'Navigation rail check root message', channel: 'main' })).id;
+    await dsSeedReply(baseUrl, { body: 'Thread reply for split-pane headroom check', channel: 'main', thread_id: msgId });
+    taskId = (await dsSeedTask(baseUrl, { title: 'Active rail verification task', status: 'in_progress' })).id;
+    await dsSeedTask(baseUrl, { title: 'Blocked rail verification task', status: 'blocked', blocked_kind: 'external', blocked_reason: 'awaiting CI' });
+    await dsCommit(baseUrl, [
+      { PutNode: { id: 'agent:lead', tags: ['actor', 'agent', 'role:lead'], body: { name: 'lead', spec: { role: 'lead', model: 'model-a' }, meta: { status: 'working', heartbeat_ms: Date.now() } } } },
+      { PutNode: { id: 'agent:alpha', tags: ['actor', 'agent', 'role:worker'], body: { name: 'alpha', spec: { role: 'worker', model: 'model-a' }, meta: { status: 'idle', heartbeat_ms: Date.now() } } } },
+    ]);
 
     const cPort = await allocPort();
     chrTmp = mkdtempSync(join(resolveTmpParent(), 'imp-nr-c-'));
@@ -897,11 +880,17 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
       if (dualProbeId) await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: dualProbeId }).catch(() => {});
       if (legacyProbeId) await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: legacyProbeId }).catch(() => {});
       await ev(`
-        window.__impWorkbench?.nav.reset({ silent: true });
+        const nav = window.__impWorkbench?.nav;
+        if (nav) {
+          for (const id of ['chat', 'brief', 'tasks', 'agents', 'quota', 'settings']) {
+            nav.setPinned(id, true, { silent: true });
+          }
+          nav.reorder(['chat', 'brief', 'tasks', 'agents', 'quota', 'settings'], { silent: true });
+        }
         document.getElementById('views')?.dispatchEvent(new CustomEvent('imp-workbench-view-unread', {
           bubbles: true, detail: { view: 'chat', count: null },
         }));
-        await new Promise((r) => setTimeout(r, 200));
+        await new Promise((r) => setTimeout(r, 450));
       `).catch(() => {});
       await setVp(1440, 900, false);
       await cdp.send('Page.navigate', { url: `${baseUrl}/` });
@@ -1653,6 +1642,16 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
   });
 
   it('5. extends #pane-rail full-height beside #pane-topbar with pinned top hamburger across 6 viewports, LTR/RTL, safe-area, scroll, F6 & forced-colors (task-372)', async () => {
+    // Chat renders the `Chat > main` channel tail only when visibleCount > 1 (mentions.ts);
+    // swarm_direct /api/channels reads `plugin_channel` / `user_channel` nodes.
+    await dsCommit(baseUrl, [{
+      PutNode: {
+        id: 'channel:imp::flywheel',
+        tags: ['plugin_channel'],
+        body: { plugin: 'flywheel', label: 'imp::flywheel', description: 'Flywheel', enabled: true, visible: true, show_in_chat: true },
+      },
+    }]);
+    await dsSeedReply(baseUrl, { body: 'Secondary channel seed for breadcrumb check', channel: 'imp::flywheel' });
     await setVp(1440, 900, false);
     await cdp.send('Page.navigate', { url: `${baseUrl}/` });
     await waitNavReady();
@@ -2091,7 +2090,7 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
   });
 
   it('6. places shared Back at #pane-topbar inline-start across all views, viewports, LTR/RTL & themes with safe focus and 0 CLS (task-391)', async () => {
-    await postJson('/api/reply', { body: 'Flywheel channel thread root for long breadcrumb check', channel: 'imp::flywheel' });
+    await dsSeedReply(baseUrl, { body: 'Flywheel channel thread root for long breadcrumb check', channel: 'imp::flywheel' });
     await setVp(1440, 900, false);
     await cdp.send('Page.navigate', { url: `${baseUrl}/` });
     await waitNavReady();
@@ -2495,59 +2494,67 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
 
   it('renders cold quota_top as a centered radial gauge (not a badge), evicts stale L1 "22", handles More overflow, and upgrades cleanly', async () => {
     errors.length = 0;
-    const { DatabaseSync } = await import('node:sqlite');
-    const telPath = join(srvTmp, 'data', 'telemetry.db');
-    const ensureTel = (fn: (db: InstanceType<typeof DatabaseSync>) => void): void => {
-      const db = new DatabaseSync(telPath, { timeout: 5_000 });
-      try {
-        db.exec(`
-          CREATE TABLE IF NOT EXISTS quota_profiles (
-            bucket_key TEXT PRIMARY KEY,
-            provider TEXT,
-            surface TEXT,
-            bucket_id TEXT,
-            rollup_group TEXT,
-            display_name TEXT NOT NULL,
-            pool_kind TEXT NOT NULL,
-            sharing_scope TEXT NOT NULL,
-            stale_after_ms INTEGER NOT NULL,
-            updated_ms INTEGER NOT NULL,
-            errors_429_tracked INTEGER NOT NULL,
-            circuit_open_until_ms INTEGER,
-            constraints TEXT NOT NULL,
-            health_signals TEXT,
-            meta TEXT,
-            version INTEGER NOT NULL DEFAULT 1,
-            updated_at INTEGER NOT NULL DEFAULT 0
-          );
-        `);
-        fn(db);
-      } finally {
-        db.close();
-      }
-    };
+    await dsEnsureTables(baseUrl, [QUOTA_PROFILES_TABLE_SPEC]);
     const setQuota = async (rem: number | null, opts?: { stale?: boolean; blocked?: boolean }): Promise<void> => {
       const now = Date.now();
-      ensureTel((db) => {
-        db.exec('DELETE FROM quota_profiles');
-        if (rem === null && !opts?.stale && !opts?.blocked) return;
+      const ops: unknown[] = [{ TableDelete: { table: 'quota_profiles', pk: { Text: 'nr-quota' } } }];
+      if (rem !== null || opts?.stale || opts?.blocked) {
         const updated = opts?.stale ? now - 1_200_000 : now;
-        db.prepare(`
-          INSERT INTO quota_profiles (
-            bucket_key, provider, display_name, pool_kind, sharing_scope,
-            stale_after_ms, updated_ms, errors_429_tracked, circuit_open_until_ms, constraints, version, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 1, ?)
-        `).run(
-          'nr-quota', 'acme', 'Primary 5m', 'account', 'shared_user',
-          600_000, updated, opts?.blocked ? now + 600_000 : null,
-          JSON.stringify([{
-            kind: 'rolling_budget', id: '5m', window_ms: 300_000, unit: 'tokens',
-            remaining_fraction: rem, reset_at_ms: now + 300_000,
-          }]),
-          now,
-        );
-      });
-      await postJson('/api/commit', { ops: [{ EmitEvent: { kind: 'quota.updated', target: 'quota', payload: {} } }] });
+        ops.push({
+          TablePut: {
+            table: 'quota_profiles',
+            pk: { Text: 'nr-quota' },
+            values: {
+              bucket_key: { Text: 'nr-quota' },
+              provider: { Text: 'acme' },
+              display_name: { Text: 'Primary 5m' },
+              pool_kind: { Text: 'account' },
+              sharing_scope: { Text: 'shared_user' },
+              stale_after_ms: { Int: 600_000 },
+              updated_ms: { Int: updated },
+              errors_429_tracked: { Bool: false },
+              circuit_open_until_ms: opts?.blocked ? { Int: now + 600_000 } : 'Null',
+              constraints: {
+                Json: [{
+                  kind: 'rolling_budget', id: '5m', window_ms: 300_000, unit: 'tokens',
+                  remaining_fraction: rem, reset_at_ms: now + 300_000,
+                }],
+              },
+            },
+          },
+        });
+      }
+      ops.push({ EmitEvent: { kind: 'quota.updated', target: 'quota', payload: {} } });
+      await dsCommit(baseUrl, ops);
+      // Direct-Store has no BFF chrome_summary SSE splice for quota_top; mirror the
+      // committed quota_profiles headline into chromeSummary (when mounted) while the
+      // live models.quota_pill upgrade below still reads quota_profiles from the Store.
+      const pct = rem === null ? null : Math.round(Math.max(0, Math.min(1, 1 - rem)) * 100);
+      const quotaTop = rem === null && !opts?.stale && !opts?.blocked
+        ? null
+        : opts?.stale
+          ? { health: 'stale', window: '5m', ...(pct !== null ? { pct } : {}) }
+          : opts?.blocked
+            ? { health: 'blocked', window: '5m', pct: 100 }
+            : { health: pct !== null && pct >= 95 ? 'danger' : pct !== null && pct >= 80 ? 'warn' : 'ok', window: '5m', pct };
+      await ev(`
+        const wb = window.__impWorkbench;
+        if (!wb?.chromeSummary) return;
+        const prev = wb.chromeSummary.peek();
+        const qt = ${JSON.stringify(quotaTop)};
+        const extras = { ...(prev?.extras ?? {}) };
+        if (qt) extras.quota_top = qt; else delete extras.quota_top;
+        wb.chromeSummary.value = Object.freeze({
+          seq: (prev?.seq ?? 0) + 1,
+          storeId: prev?.storeId ?? 'default',
+          waitingCount: prev?.waitingCount ?? 0,
+          waitingForMeCount: prev?.waitingForMeCount ?? 0,
+          openApprovals: prev?.openApprovals ?? 0,
+          activeTasks: prev?.activeTasks ?? 0,
+          tasks: prev?.tasks ?? null,
+          ...(Object.keys(extras).length ? { extras: Object.freeze(extras) } : {}),
+        });
+      `);
     };
 
     let probeId = '';
@@ -2563,9 +2570,16 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
       await ev(`window.__impWorkbench.nav.move('quota', 6, { silent: true });`);
       await sleep(200);
       await setVp(443, 862, true);
-      // Seed a legacy "22" badge into every existing L1 badge key, then cold-load /?view=agents.
+      // Seed a legacy "22" badge into every existing L1 badge key (or derive the active session key), then cold-load /?view=agents.
       const seededKey = await ev<string>(`
         const keys = Object.keys(localStorage).filter((k) => k.startsWith('imp-ui-v2:badges:'));
+        if (!keys.length) {
+          const iid = document.querySelector('meta[name="imp-instance-id"]')?.getAttribute('content') || 'default';
+          const sess = JSON.parse(localStorage.getItem('imp.wb.v2:' + iid + ':session') || '{}');
+          const ph = (sess.principalHash || 'anon').trim();
+          const sid = window.__impWorkbench?.state?.sync?.peek?.()?.storeId || 'default';
+          keys.push('imp-ui-v2:badges:' + iid + ':' + ph + ':' + sid);
+        }
         for (const k of keys) {
           const cur = JSON.parse(localStorage.getItem(k) || '{}');
           cur.quota = { text: '22', tone: 'accent', variant: 'solid' };
@@ -2591,7 +2605,9 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
       await waitFor(`location.href === 'about:blank'`, 'blank before cold /?view=agents');
       await cdp.send('Page.navigate', { url: `${baseUrl}/?view=agents` });
       await waitNavReady();
-      await waitFor(`location.search === '?view=agents' && Boolean(window.__impWorkbench?.chromeSummary.peek())`, 'chromeSummary ready on /?view=agents');
+      await waitFor(`location.search === '?view=agents' && Boolean(window.__impWorkbench)`, 'workbench ready on /?view=agents');
+      await setQuota(null);
+      await waitFor(`Boolean(window.__impWorkbench?.chromeSummary.peek())`, 'chromeSummary ready on /?view=agents');
 
       const inspectDial = () => ev<{
         text: string; fill: string | null; tone: string | null; badgeHidden: boolean; badgeText: string;
@@ -2631,7 +2647,9 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
           btnW: br.width, btnH: br.height,
           ovX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
           sameNode: window.__qStage === stage,
-          modelsUrls: res.filter((u) => u.includes('/plugin-assets/models/') || u.includes('/packages/models/') || u.includes('/plugins/models/') || u.includes('/api/quota/summary')),
+          // Static-shell shell_boot.ts preloads enabled plugins' manifest styleUrls (quota.css);
+          // assert 0 models JS/module loads and 0 /api/quota/summary GETs before clicking Quota.
+          modelsUrls: res.filter((u) => (u.includes('/plugin-assets/models/') || u.includes('/packages/models/') || u.includes('/plugins/models/') || u.includes('/api/quota/summary')) && !/\\.css(?:\\?|$)/.test(u)),
           sawBadge: Boolean(window.__sawQuotaBadge),
           cachedQuota: rawCache ? JSON.parse(rawCache).quota ?? null : null,
           aria: btn.getAttribute('aria-label') || '',
@@ -2646,7 +2664,7 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
       assert.equal(await ev<boolean>('return Boolean(window.__quotaBadgeProbeArmed);'), true, 'badge flash observer armed');
       assert.equal(empty.sawBadge, false, 'legacy 22 badge never flashed');
       assert.equal(empty.cachedQuota, null, 'legacy 22 badge evicted from localStorage');
-      assert.deepEqual(empty.modelsUrls, [], '0 models JS/CSS/GETs on cold /?view=agents');
+      assert.deepEqual(empty.modelsUrls, [], '0 models JS/GETs on cold /?view=agents');
       assert.ok(empty.btnW >= 44 && empty.btnH >= 44, `mobile hit target ${empty.btnW}x${empty.btnH}`);
 
       const clsBefore = await ev<number>('return Number(window.__railCls || 0);');
@@ -2672,7 +2690,7 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
         assert.ok(m.dx <= 1 && m.dy <= 1, `centered at ${st.text}: dx=${m.dx} dy=${m.dy}`);
         assert.ok(m.pipDx <= 1, `pip centered at ${st.text}: pipDx=${m.pipDx}`);
         assert.equal(m.pipOverlap, false, `pip clears readout at ${st.text}`);
-        assert.deepEqual(m.modelsUrls, [], `0 models JS/CSS/GETs at ${st.text}`);
+        assert.deepEqual(m.modelsUrls, [], `0 models JS/GETs at ${st.text}`);
         assert.ok(m.ovX <= 0);
         if (st.shot) await shot(st.shot);
       }

@@ -48,10 +48,12 @@ import {
   createSkeletonGate,
   ensureTasksComponents,
   fillSkeletonSlot,
+  formatTaskWaitingTag,
   getTasksCacheEpoch,
   getTasksPage,
   isTaskNetworkError,
   isTasksSyncOffline,
+  isViewerHumanTarget,
   mkTaskEl as mkEl,
   normalizeWorkHoldState,
   outboxStatusBadge,
@@ -60,6 +62,7 @@ import {
   parseTaskFilterTokens,
   parseTaskRow,
   parseTasksSummaryPayload,
+  parseWaitingEntries,
   parseWorkHoldCounts,
   peekTasksOutbox,
   peekTasksPage,
@@ -67,6 +70,7 @@ import {
   putTasksPage,
   requestTaskJson,
   resolveTasksDirectStoreActive,
+  resolveWaitingEntryKind,
   setTaskInlineMarkdown,
   singleFlightTasksGet,
   stripAgentPrincipal,
@@ -278,6 +282,7 @@ export interface PipelineItemRow {
   readonly blocker_summary: string | null;
   readonly block_category?: WorkHoldState | null;
   readonly external_hold?: ExternalHold | null;
+  readonly waiting_on?: TaskRow['waiting_on'];
   readonly tags: readonly string[];
   readonly storeId?: string;
   readonly storeLabel?: string;
@@ -760,6 +765,17 @@ function collectPipelineItemSearchTags(
   if (it.stage === 'in_review') out.add('in_review');
   if (resolvePipelineItemPhase(it.stage) === 'landed') out.add('done');
   for (const t of it.tags) out.add(t);
+  if (it.waiting_on && it.waiting_on.length > 0) {
+    out.add('waiting');
+    const terminal = st === 'done' || st === 'archived' || st === 'cancelled';
+    for (const w of it.waiting_on) {
+      const ct = formatTaskWaitingTag(w);
+      if (ct) out.add(ct);
+      if (!terminal && resolveWaitingEntryKind(w) === 'human' && isViewerHumanTarget(w.target, viewer)) {
+        out.add('waiting:me');
+      }
+    }
+  }
   if (nyEntry) {
     for (const t of collectTaskSearchTags(nyEntry.task, viewer)) {
       if (!t.startsWith('channel:')) out.add(t);
@@ -1578,6 +1594,7 @@ export function parseTasksPipelineResponse(raw: unknown): TasksPipelineData | nu
     const phase = resolvePipelineItemPhase(stage);
     const defaultLabel =
       stage === 'in_review' ? 'In Review' : stage === 'working' ? 'Working' : PHASE_LABELS[phase];
+    const waits = parseWaitingEntries(r['waiting_on']);
     items.push(F({
       id,
       title: optStr(r['title']) ?? id,
@@ -1601,6 +1618,7 @@ export function parseTasksPipelineResponse(raw: unknown): TasksPipelineData | nu
       blocker_summary: optStr(bl['summary'] ?? r['blocker_summary'] ?? r['waiting_reason']),
       ...(normalizeWorkHoldState(r['block_category']) ? { block_category: normalizeWorkHoldState(r['block_category']) } : {}),
       ...(parseExternalHold(r['external_hold']) ? { external_hold: parseExternalHold(r['external_hold']) } : {}),
+      ...(waits.length > 0 ? { waiting_on: waits } : {}),
       tags: sanitizePipelineItemTags(r['tags']),
     }));
   }

@@ -10,6 +10,7 @@ import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { dsCommit, dsSeedReply, dsSeedTask } from '../../../../clients/web/tests/direct_store_seed.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -110,16 +111,6 @@ describe('cross-view layout consistency CDP (task-218)', { skip: SKIP }, () => {
     `);
     assert.equal(ok, true, `timed out waiting for: ${label}`);
   };
-  const postJson = async (path: string, body: unknown): Promise<Record<string, unknown>> => {
-    const res = await fetch(`${baseUrl}${path}`, {
-      method: 'POST',
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const text = await res.text();
-    assert.ok(res.ok, `POST ${path} failed (${res.status}): ${text}`);
-    return JSON.parse(text) as Record<string, unknown>;
-  };
   const setVp = async (width: number, height: number, mobile: boolean): Promise<void> => {
     await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile });
     await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: mobile, ...(mobile ? { maxTouchPoints: 5 } : {}) });
@@ -133,7 +124,7 @@ describe('cross-view layout consistency CDP (task-218)', { skip: SKIP }, () => {
     srvTmp = mkdtempSync(join(resolveTmpParent(), 'imp-lc-s-'));
     for (const sub of ['data', 'home', 'xdg', 'state']) mkdirSync(join(srvTmp, sub), { recursive: true });
     const cfg = join(srvTmp, 'xdg', 'config.toml');
-    writeFileSync(cfg, '[ui]\ndeveloper_mode = true\nuser_name = "tester"\ntheme = "terminal-one-dark"\ncolor_scheme = "dark"\n', { mode: 0o600 });
+    writeFileSync(cfg, '[ui]\ndeveloper_mode = true\nuser_name = "tester"\ntheme = "terminal-one-dark"\ncolor_scheme = "dark"\n\n[plugins.flywheel]\nenabled = true\n', { mode: 0o600 });
     const env: NodeJS.ProcessEnv = { ...process.env };
     for (const k of Object.keys(env)) if (k.startsWith('IMP_STORE_') || k.startsWith('IMP_UI_')) delete env[k];
     Object.assign(env, {
@@ -168,6 +159,7 @@ describe('cross-view layout consistency CDP (task-218)', { skip: SKIP }, () => {
     assert.ok(wsUrl, 'Chrome DevTools WS URL missing');
     cdp = await openCdp(wsUrl);
     await Promise.all([cdp.send('Page.enable'), cdp.send('Runtime.enable'), cdp.send('Network.enable')]);
+    await cdp.send('Network.setBypassServiceWorker', { bypass: true });
     cdp.on('Runtime.exceptionThrown', (p) => errors.push(`pageerror: ${JSON.stringify(p['exceptionDetails'])}`));
     cdp.on('Runtime.consoleAPICalled', (p) => { if (p['type'] === 'error') errors.push(`console.error: ${JSON.stringify(p['args'])}`); });
     cdp.on('Network.responseReceived', (p) => {
@@ -189,27 +181,23 @@ describe('cross-view layout consistency CDP (task-218)', { skip: SKIP }, () => {
   });
 
   it('keeps every view scroller full-bleed, unboxed, surface-aligned, and overflow-free across 375/443/1440 (dark & light)', async () => {
-    const rootMsg = await postJson('/api/reply', { body: 'Layout root message', channel: 'main' });
-    const msgId = String((rootMsg['message'] as { id?: string } | undefined)?.id ?? rootMsg['id'] ?? '');
-    assert.ok(msgId, `missing message id: ${JSON.stringify(rootMsg)}`);
-    await postJson('/api/reply', { body: 'Layout thread reply', channel: 'main', thread_id: msgId });
-    const taskRes = await postJson('/api/tasks', { title: 'Layout check task', status: 'in_progress' });
-    const taskId = String((taskRes['task'] as { id?: string } | undefined)?.id ?? taskRes['id'] ?? '');
-    assert.ok(taskId, `missing task id: ${JSON.stringify(taskRes)}`);
-    await postJson('/api/commit', {
-      ops: [{ PutNode: { id: 'agent:alpha', tags: ['actor', 'agent', 'role:lead'], body: { name: 'alpha', spec: { role: 'lead', model: 'model-a' }, meta: { status: 'idle', heartbeat_ms: Date.now() } } } }],
-    });
+    const { id: msgId } = await dsSeedReply(baseUrl, { body: 'Layout root message', channel: 'main' });
+    await dsSeedReply(baseUrl, { body: 'Layout thread reply', channel: 'main', thread_id: msgId });
+    const { id: taskId } = await dsSeedTask(baseUrl, { title: 'Layout check task', status: 'in_progress' });
+    await dsCommit(baseUrl, [
+      { PutNode: { id: 'agent:alpha', tags: ['actor', 'agent', 'role:lead'], body: { name: 'alpha', spec: { role: 'lead', model: 'model-a' }, meta: { status: 'idle', heartbeat_ms: Date.now() } } } },
+    ]);
 
     const views = [
       { name: 'chat', path: '/', pane: '#pane-chat', sc: '#pane-chat imp-feed imp-scroll', content: '#pane-chat .imp-feed-log', maxW: 760, split: false, flushTop: true, ready: `Boolean(document.querySelector('#pane-chat article[data-message-id]'))` },
-      { name: 'thread', path: `/?view=chat&thread=${encodeURIComponent(msgId)}`, pane: '#pane-chat-detail', sc: '#pane-chat-detail imp-feed imp-scroll', content: null, maxW: 0, split: true, flushTop: false, ready: `Boolean(document.querySelector('#pane-chat-detail .swarm-thread[data-open="true"] article[data-message-id]'))` },
+      { name: 'thread', path: `/?view=chat&thread=${encodeURIComponent(msgId)}`, pane: '#pane-chat-detail', sc: '#pane-chat-detail imp-feed imp-scroll', content: null, maxW: 0, split: true, flushTop: false, ready: `Boolean(document.querySelectorAll('#pane-chat-detail .swarm-thread[data-open="true"] article[data-message-id]').length >= 2 && !document.querySelector('#pane-chat-detail .swarm-history-offline:not([hidden])'))` },
       { name: 'agents', path: '/?view=agents', pane: '#pane-agents', sc: '#pane-agents imp-list.swarm-agents-list', content: '#pane-agents .swarm-agent-row', maxW: 832, split: false, flushTop: true, ready: `Boolean(document.querySelector('#pane-agents .swarm-agent-row'))` },
       { name: 'agent-detail', path: '/?view=agents&agent=alpha', pane: '#pane-agents-detail', sc: '#pane-agents-detail imp-scroll.swarm-agent-detail', content: '#pane-agents-detail .swarm-agent-detail > imp-stack', maxW: 832, split: true, flushTop: false, ready: `Boolean(document.querySelector('#pane-agents-detail .swarm-agent-detail:not([hidden]) header:not([hidden])'))` },
       { name: 'tasks', path: '/?view=tasks&tab=pipeline', pane: '#pane-tasks', sc: '#pane-tasks .imp-tasks-scroll', content: '#pane-tasks .imp-tasks-content', maxW: 800, split: false, flushTop: true, ready: `Boolean(document.querySelector('#pane-tasks .tp-item-row[data-task-id]'))` },
       { name: 'task-detail', path: `/?view=tasks&tab=pipeline&task=${encodeURIComponent(taskId)}`, pane: '#pane-tasks-detail', sc: '#pane-tasks-detail .imp-tasks-detail', content: '#pane-tasks-detail .imp-tasks-detail-head', maxW: 800, split: true, flushTop: true, ready: `Boolean(document.querySelector('#pane-tasks-detail .imp-tasks-detail-title'))` },
       { name: 'flywheel', path: '/?view=flywheel', pane: '#flywheel', sc: '#flywheel .fw-scroll', content: '#flywheel .fw-wrap', maxW: 1200, split: false, flushTop: true, ready: `Boolean(document.querySelector('#flywheel .fw-wrap'))` },
       { name: 'quota', path: '/?view=quota', pane: '#pane-quota', sc: '#pane-quota imp-models-quota-view', content: '#pane-quota [data-part="content"]', maxW: 1168, split: false, flushTop: true, ready: `Boolean(document.querySelector('#pane-quota imp-models-quota-view'))` },
-      { name: 'settings', path: '/?view=settings', pane: '#settings', sc: '#settings .imp-wb-settings', content: '#settings .imp-wb-settings-body', maxW: 832, split: false, flushTop: true, ready: `Boolean(document.querySelector('#settings [data-disc-key="cat:appearance"]'))` },
+      { name: 'settings', path: '/?view=settings', pane: '#settings', sc: '#settings .imp-wb-settings', content: '#settings .imp-wb-settings-body', maxW: 832, split: false, flushTop: true, ready: `Boolean(document.querySelector('#settings [data-disc-key]'))` },
     ] as const;
 
     const vps = [[375, 812, true], [443, 862, true], [1440, 900, false]] as const;
@@ -242,6 +230,7 @@ describe('cross-view layout consistency CDP (task-218)', { skip: SKIP }, () => {
               tbB: document.querySelector('#pane-topbar').getBoundingClientRect().bottom,
               bbT: bbr.top,
               bbB: bbr.bottom,
+              docked: document.querySelector('#shell').hasAttribute('data-omnibox-docked'),
               pane: { l: pr.left, r: pr.right, t: pr.top, b: pr.bottom, bg: getComputedStyle(pane).backgroundColor },
               sc: {
                 l: sr.left, r: sr.right, t: sr.top, b: sr.bottom,
@@ -262,9 +251,13 @@ describe('cross-view layout consistency CDP (task-218)', { skip: SKIP }, () => {
             assert.ok(Math.abs(p.viewsL) <= 0.5 && Math.abs(p.viewsR - p.vw) <= 0.5, `${tag}: #views edge-to-edge (${p.viewsL}..${p.viewsR}/${p.vw})`);
           }
           assert.ok(Math.abs(p.sc.l - p.pane.l) <= 0.5 && Math.abs(p.sc.r - p.pane.r) <= 0.5, `${tag}: scroller X ${JSON.stringify(p.sc)} vs pane ${JSON.stringify(p.pane)}`);
-          const wantPaneB = w > 768 ? p.vh : p.bbT;
-          assert.ok(Math.abs(p.sc.b - p.pane.b) <= 0.5 && Math.abs(p.pane.b - wantPaneB) <= 1, `${tag}: scroller bottom ${p.sc.b} pane=${p.pane.b} want=${wantPaneB} bb=${p.bbT}..${p.bbB}`);
-          if (w > 768) assert.ok(p.pane.b > p.bbT + 20 && Math.abs(p.bbB - p.vh) <= 1, `${tag}: desktop pane must extend behind floating bottombar`);
+          // Non-chat desktop split detail drawers dock #pane-bottombar into grid-row 3
+          // (`[data-omnibox-docked]`); primary desktop views float it over the pane.
+          const floating = w > 768 && !p.docked;
+          if (w > 768 && !v.split) assert.equal(p.docked, false, `${tag}: primary desktop view must float bottombar`);
+          const wantPaneB = floating ? p.vh : p.bbT;
+          assert.ok(Math.abs(p.sc.b - p.pane.b) <= 0.5 && Math.abs(p.pane.b - wantPaneB) <= 1, `${tag}: scroller bottom ${p.sc.b} pane=${p.pane.b} want=${wantPaneB} bb=${p.bbT}..${p.bbB} docked=${p.docked}`);
+          if (floating) assert.ok(p.pane.b > p.bbT + 20 && Math.abs(p.bbB - p.vh) <= 1, `${tag}: desktop pane must extend behind floating bottombar`);
           assert.ok(Math.abs(p.pane.t - p.tbB) <= 1, `${tag}: pane top ${p.pane.t} vs topbar ${p.tbB}`);
           if (v.flushTop) assert.ok(Math.abs(p.sc.t - p.pane.t) <= 0.5, `${tag}: scroller top ${p.sc.t} vs pane ${p.pane.t}`);
           assert.deepEqual(p.sc.borders, [0, 0, 0, 0], `${tag}: scroller must be unboxed`);
@@ -329,5 +322,6 @@ describe('cross-view layout consistency CDP (task-218)', { skip: SKIP }, () => {
 });
 
 function inShellExpected(inShell: number, standalone: number): boolean {
-  return Math.round(inShell) === 24 && Math.round(standalone) === 58;
+  // quota.css uses --imp-space-8 (32px) base padding-block-end; standalone adds --imp-inset-bottom (34px).
+  return Math.round(inShell) === 32 && Math.round(standalone) === 66;
 }

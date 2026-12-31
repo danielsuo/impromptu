@@ -4398,6 +4398,18 @@ async fn launch_single_colocated_store(
         ));
     }
 
+    // Colocated UI stores accept direct-store `ui_read_markers` `TablePut` commits from the
+    // browser (matching `imp up`'s supervised store init); keep standalone `imp state --http`
+    // passive and leave rejected/read-only/remote stores untouched.
+    if !http_cfg.read_only && !store.backend().is_remote_rpc() {
+        let store_for_rm = store.clone();
+        tokio::task::spawn_blocking(move || {
+            impromptu_swarm::ensure_read_marker_table(&store_for_rm)
+        })
+        .await
+        .map_err(|e| format!("read marker table init task failed: {e}"))??;
+    }
+
     let persistent_iid = ctx.device_store.map(DeviceAuthStore::instance_id);
     let require_explicit_device_auth = ctx.opts.device_auth
         && (ctx.opts.allow_remote

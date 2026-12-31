@@ -10,6 +10,7 @@ import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { findChromeBin, resolveTmpParent } from '../../../../clients/web/tests/craft_tier_a.ts';
+import { dsParseFeedbackCommit, type ParsedFeedbackAttachment } from '../../../../clients/web/tests/direct_store_seed.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -142,7 +143,9 @@ describe('Feedback tap preserves and captures open overlays (task-187)', { skip:
       const env: NodeJS.ProcessEnv = { ...process.env };
       for (const k of Object.keys(env)) if (k.startsWith('IMP_STORE_') || k.startsWith('IMP_UI_')) delete env[k];
       Object.assign(env, { HOME: join(srvTmp, 'home'), XDG_CONFIG_HOME: join(srvTmp, 'home/.config'), IMP_REPO_ROOT: REPO_ROOT, IMP_UI_ASSETS_ROOT: REPO_ROOT, IMP_STORE_NO_DAEMON: '1' });
-      srv = spawn(IMP_BIN, ['serve', 'ui', '--config', cfg, '--state', join(srvTmp, 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-hot-reload'], { cwd: REPO_ROOT, env, stdio: 'ignore' });
+      const dataDir = join(srvTmp, 'data');
+      mkdirSync(dataDir, { recursive: true });
+      srv = spawn(IMP_BIN, ['serve', 'ui', '--config', cfg, '--state', join(dataDir, 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-hot-reload'], { cwd: REPO_ROOT, env, stdio: 'ignore' });
       for (let i = 0; i < 120; i++) { try { if ((await fetch(`${baseUrl}/`)).ok) break; } catch {} await new Promise((r) => setTimeout(r, 100)); }
     }
     const cPort = await allocPort(); chrTmp = mkdtempSync(join(resolveTmpParent(), 'imp-fb-ov-c-'));
@@ -297,10 +300,11 @@ describe('Feedback tap preserves and captures open overlays (task-187)', { skip:
         {id:'a',label:'Source A',icon:'file',order:1,pick:async()=>[]},
         {id:'b',label:'Source B',icon:'plus',order:2,pick:async()=>[]},
       ]});
-      await new Promise(r=>setTimeout(r,80));
+      for (let i=0;i<60&&!document.querySelector('[data-part="attach"]:not([hidden])');i++) await new Promise(r=>setTimeout(r,40));
       document.querySelector('[data-part="attach"]').click();
-      await new Promise(r=>setTimeout(r,120));
-      const ap=document.querySelector('[data-part="attach-picker"]'); ap.style.backgroundColor='rgb(20,190,170)';
+      let ap=null;
+      for (let i=0;i<60;i++){ap=document.querySelector('[data-part="attach-picker"]');if(ap)break;await new Promise(r=>setTimeout(r,40));}
+      ap.style.backgroundColor='rgb(20,190,170)';
       const bm=document.createElement('div');bm.id='t-blur-mark';bm.style.cssText='position:fixed;left:640px;top:140px;width:60px;height:60px;z-index:15;background:rgb(250,40,180)';
       document.body.append(bm);
       window.__blursBeforeOpen=0;
@@ -377,17 +381,23 @@ describe('Feedback tap preserves and captures open overlays (task-187)', { skip:
       p.append(b);document.body.append(a,p);p.show();await new Promise(r=>setTimeout(r,220));
       const r=b.getBoundingClientRect();return[r.left+r.width/2,r.top+r.height/2];
     `);
-    const posted: Array<{ name?: string; data_url?: string }> = [];
+    const posted: ParsedFeedbackAttachment[] = [];
     let heldFbReqId: unknown = null;
+    let heldFbId = '';
     let intercept = true;
     cdp.on('Fetch.requestPaused', (params) => {
       if (!intercept) return;
-      const req = (params['request'] ?? {}) as { postData?: string };
-      const body = JSON.parse(req.postData ?? '{}') as { images?: Array<{ name?: string; data_url?: string }> };
-      posted.push(...(body.images ?? []));
+      const req = (params['request'] ?? {}) as { method?: string; postData?: string };
+      const fbCommit = (req.method ?? '').toUpperCase() === 'POST' ? dsParseFeedbackCommit(req.postData) : null;
+      if (!fbCommit) {
+        void cdp.send('Fetch.continueRequest', { requestId: params['requestId'] }).catch(() => {});
+        return;
+      }
+      posted.push(...fbCommit.attachments);
+      heldFbId = fbCommit.id;
       heldFbReqId = params['requestId'];
     });
-    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/feedback', requestStage: 'Request' }] });
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/v1/commit', requestStage: 'Request' }] });
     try {
       await click(fb.x, fb.y); await waitFb(true);
       const mpPx = await sampleBoth(...mpPt);
@@ -396,17 +406,21 @@ describe('Feedback tap preserves and captures open overlays (task-187)', { skip:
       const fbToast0 = await ev<{ tone: string; msg: string; dur: number }>(`const d=document.querySelector('#workbench-feedback-dialog'),i=d.querySelector('imp-input input');d.querySelector('[data-destination="impromptu"]')?.click();i.value='overlay check';i.dispatchEvent(new Event('input',{bubbles:true}));d.querySelector('[data-action="submit"]')?.click();const t=[...document.querySelectorAll('imp-toast')].filter(e=>!e.dismissed).at(-1);window.__fbWt=t;return{tone:t?.tone??'',msg:t?.message??'',dur:t?.duration??-1};`);
       assert.deepEqual(fbToast0, { tone: 'info', msg: 'Sending feedback\u2026', dur: 0 });
       await waitFbClosed();
-      for (let i = 0; i < 40 && !heldFbReqId; i++) await new Promise((r) => setTimeout(r, 25));
+      for (let i = 0; i < 80 && !heldFbReqId; i++) await new Promise((r) => setTimeout(r, 25));
       assert.ok(heldFbReqId, 'feedback POST reached Fetch interceptor');
       await cdp.send('Fetch.fulfillRequest', {
         requestId: heldFbReqId, responseCode: 200,
         responseHeaders: [{ name: 'content-type', value: 'application/json' }],
-        body: Buffer.from(JSON.stringify({ id: 'fb-test-1' })).toString('base64'),
+        body: Buffer.from(JSON.stringify({ ok: true, head_seq: 1, nodes: [] })).toString('base64'),
       });
       for (let i = 0; i < 40 && !(await ev<boolean>(`return window.__fbWt?.tone === 'ok';`)); i++) await new Promise((r) => setTimeout(r, 25));
-      assert.equal(await ev<string>(`return window.__fbWt?.message ?? '';`), 'Feedback submitted \u00b7 fb-test-1');
+      assert.equal(await ev<string>(`return window.__fbWt?.message ?? '';`), `Feedback submitted \u00b7 ${heldFbId}`);
       assert.equal(posted[0]?.name, 'viewport.png');
-      assert.equal(posted[0]?.data_url, expectedUrl, 'submitted viewport.png matches captured overlay PNG');
+      assert.ok(posted[0]?.sha256, 'submitted viewport.png uploaded as store blob');
+      const blobRes = await fetch(`${baseUrl}/stores/default/api/v1/blobs/${posted[0]!.sha256}`);
+      assert.equal(blobRes.status, 200, 'uploaded feedback screenshot blob readable');
+      const actualUrl = `data:${posted[0]!.mime_type};base64,${Buffer.from(await blobRes.arrayBuffer()).toString('base64')}`;
+      assert.equal(actualUrl, expectedUrl, 'submitted viewport.png matches captured overlay PNG');
     } finally {
       intercept = false;
       await cdp.send('Fetch.disable').catch(() => {});
@@ -419,19 +433,24 @@ describe('Feedback tap preserves and captures open overlays (task-187)', { skip:
 
   it('opens immediately before async capture completes, skips hidden/offscreen work, and handles in-flight submit/remove/expand/cancel', async () => {
     await load(443, 862, 2.44, true);
-    const posted: Array<{ title?: string; images?: Array<{ name?: string; data_url?: string }> }> = [];
+    const posted: Array<{ title?: string; images?: readonly ParsedFeedbackAttachment[] }> = [];
     let intercept = true;
     cdp.on('Fetch.requestPaused', (params) => {
       if (!intercept) return;
-      const req = (params['request'] ?? {}) as { postData?: string };
-      posted.push(JSON.parse(req.postData ?? '{}') as { title?: string; images?: Array<{ name?: string; data_url?: string }> });
+      const req = (params['request'] ?? {}) as { method?: string; postData?: string };
+      const fbCommit = (req.method ?? '').toUpperCase() === 'POST' ? dsParseFeedbackCommit(req.postData) : null;
+      if (!fbCommit) {
+        void cdp.send('Fetch.continueRequest', { requestId: params['requestId'] }).catch(() => {});
+        return;
+      }
+      posted.push({ title: fbCommit.title, images: fbCommit.attachments });
       void cdp.send('Fetch.fulfillRequest', {
         requestId: params['requestId'], responseCode: 200,
         responseHeaders: [{ name: 'content-type', value: 'application/json' }],
-        body: Buffer.from(JSON.stringify({ id: `fb-fast-${posted.length}` })).toString('base64'),
+        body: Buffer.from(JSON.stringify({ ok: true, head_seq: posted.length, nodes: [] })).toString('base64'),
       });
     });
-    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/feedback', requestStage: 'Request' }] });
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/v1/commit', requestStage: 'Request' }] });
     try {
       const probe = await ev<{
         openSync: boolean;
