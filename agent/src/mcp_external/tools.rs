@@ -1,7 +1,9 @@
 //! Store actor presence, durable inbox/thread cursors, visibility filtering, and
 //! the 11 strictly-scoped external-agent MCP tools (zero host shell/fs/admin access).
 
+use super::auth::{McpSessionMode, SessionUuid, SESSION_UUID_PATTERN};
 use crate::config::normalize_channel_slug;
+use crate::hook_bridge::constant_time_token_eq;
 use crate::mcp_bridge::mcp_tools::mcp_tools_lead::{
     clean_node_id, collect_thread_messages, commit_store_message, exec_task_create, is_chat_msg,
     msg_sort_key, node_channel, query_tasks, task_relations, StoreMessageInput, CHANNEL_TAG_PREFIX,
@@ -13,9 +15,9 @@ use crate::mcp_bridge::{
     EDGE_REPLIES_TO, NODE_KIND_MESSAGE, NODE_KIND_TASK,
 };
 use crate::standing::{
-    clear_active_turn_keys, ensure_actor_body, ensure_obj_field, node_is_manually_stopped,
-    privileged_sourced_tags, resolve_thread_root, try_remove_offline_as_store, EVENT_WAKE_DELIVER,
-    MANAGED_BY_AGENTS,
+    clear_active_turn_keys, ensure_actor_body, ensure_obj_field, mark_standing_actor_offline,
+    node_is_manually_stopped, privileged_sourced_tags, resolve_thread_root,
+    try_remove_offline_as_store, EVENT_WAKE_DELIVER, MANAGED_BY_AGENTS,
 };
 use crate::wire::DoorClass;
 use impromptu_core::state::{
@@ -52,6 +54,7 @@ pub const DEFAULT_AGENT_STALE_SECS: u64 = 90;
 const TAG_ACTOR: &str = "actor";
 const TAG_AGENT: &str = "agent";
 const TAG_MCP: &str = "mcp";
+const TAG_MCP_SESSION_PREFIX: &str = "mcp_session:";
 const TAG_RUNTIME_MCP: &str = "runtime:mcp";
 const TAG_RUNTIME_PREFIX: &str = "runtime:";
 const TAG_ROLE_PREFIX: &str = "role:";
@@ -67,6 +70,15 @@ const TAG_RETIRED: &str = "retired";
 const TAG_PAGED_OUT: &str = "paged_out";
 const TAG_STATUS_STARTING: &str = "status:starting";
 const PLUGIN_CHANNEL_PREFIX: &str = "imp::";
+
+pub(crate) const SESSION_ID_ARG: &str = "session_id";
+const META_MCP_SESSION_ID: &str = "mcp_session_id";
+const META_TOKEN_LABEL: &str = "token_label";
+const META_MCP_TOKEN_FINGERPRINT: &str = "mcp_token_fingerprint";
+const META_CONNECTED_AT: &str = "connected_at";
+const META_LAST_SEEN_AT: &str = "last_seen_at";
+const META_MCP_SESSION_ENDED_AT: &str = "mcp_session_ended_at";
+const META_MCP_SESSION_END_REASON: &str = "mcp_session_end_reason";
 
 const REVOKED_ACTOR_TAGS: &[&str] = &["disabled", "status:suspended", "role:revoked", "rbac:denied"];
 const ALLOWED_EXTERNAL_TASK_STATUSES: &[&str] = &["todo", "blocked"];
@@ -144,6 +156,79 @@ impl Default for McpCursorState {
 /// Returns the canonical Store state-node ID for an external MCP agent's durable cursor.
 pub fn mcp_cursor_state_node_id(principal: &str) -> Result<String, String> {
     format_state_node_id(principal, MCP_CURSOR_STATE_KEY)
+}
+
+/// Returns the canonical per-session Store state-node ID used when multiple MCP
+/// sessions share a single pinned `agent:<name>` principal ([`McpSessionMode::Static`]).
+pub fn mcp_session_cursor_state_node_id(
+    principal: &str,
+    session_id: &SessionUuid,
+) -> Result<String, String> {
+    format_state_node_id(
+        principal,
+        &format!("{MCP_CURSOR_STATE_KEY}.{}", session_id.as_str()),
+    )
+}
+
+pub(crate) fn cursor_state_id_for_mode(
+    mode: McpSessionMode,
+    principal: &str,
+    session_id: &str,
+) -> Result<String, String> {
+    match mode {
+        McpSessionMode::Dynamic => mcp_cursor_state_node_id(principal),
+        McpSessionMode::Static => {
+            format_state_node_id(principal, &format!("{MCP_CURSOR_STATE_KEY}.{session_id}"))
+        }
+    }
+}
+
+/// Reason recorded when a dynamic MCP session actor transitions offline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionEndReason {
+    Deleted,
+    IdleTimeout,
+    Shutdown,
+}
+
+impl SessionEndReason {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deleted => "deleted",
+            Self::IdleTimeout => "idle_timeout",
+            Self::Shutdown => "shutdown",
+        }
+    }
+}
+
+/// Typed failure returned by [`init_mcp_agent_presence`] and [`upsert_mcp_actor`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PresenceError {
+    SessionForbidden,
+    SessionClosed,
+    SessionNotFound,
+    Store(String),
+}
+
+impl From<String> for PresenceError {
+    fn from(err: String) -> Self {
+        Self::Store(err)
+    }
+}
+
+/// Parameters describing the Store actor + cursor to initialize or resume for an MCP session.
+pub(crate) struct SessionPresenceSpec<'a> {
+    pub caller: &'a Caller,
+    pub name: &'a str,
+    pub display_name: &'a str,
+    pub token_label: &'a str,
+    pub base_principal: &'a str,
+    pub token_fingerprint: &'a str,
+    pub session_id: &'a SessionUuid,
+    pub cursor_state_id: &'a str,
+    pub mode: McpSessionMode,
+    pub require_existing: bool,
+    pub client: &'a ClientMeta,
 }
 
 fn load_cursor_state(
@@ -235,24 +320,28 @@ fn prune_thread_cursors(map: &mut BTreeMap<String, u64>) {
     }
 }
 
-/// Initializes the agent's durable cursor (capturing `head_seq` before registration
+/// Initializes the session's durable cursor (capturing `head_seq` before registration
 /// when absent so wakes routed immediately on registration are never missed) and
-/// upserts its `agent:<name>` Store actor node with online presence.
+/// upserts its Store actor node with online presence.
 pub(crate) fn init_mcp_agent_presence(
     store: &dyn StoreBackend,
-    caller: &Caller,
-    name: &str,
-    display_name: &str,
-    client: &ClientMeta,
-) -> Result<u64, String> {
-    let state_id = mcp_cursor_state_node_id(&caller.principal)?;
-    let initial_seq = if load_cursor_state(store, &state_id)?.is_none() {
+    spec: &SessionPresenceSpec<'_>,
+) -> Result<u64, PresenceError> {
+    if spec.base_principal != spec.caller.principal {
+        check_base_mcp_actor_if_present(store, spec.base_principal)?;
+    }
+    check_session_tag_ownership(store, spec)?;
+    let existing_cursor = load_cursor_state(store, spec.cursor_state_id)?;
+    if spec.mode == McpSessionMode::Static && spec.require_existing && existing_cursor.is_none() {
+        return Err(PresenceError::SessionNotFound);
+    }
+    let initial_seq = if existing_cursor.is_none() {
         Some(store.head_seq()?)
     } else {
         None
     };
-    upsert_mcp_actor(store, caller, name, display_name, client)?;
-    let state = save_cursor_state(store, caller, &state_id, |st, existed| {
+    upsert_mcp_actor(store, spec)?;
+    let state = save_cursor_state(store, spec.caller, spec.cursor_state_id, |st, existed| {
         if !existed {
             if let Some(seq) = initial_seq {
                 st.inbox_cursor = seq;
@@ -287,8 +376,43 @@ fn check_existing_mcp_actor_node(node: &Node, actor_id: &str) -> Result<(), Stri
     Ok(())
 }
 
+fn check_base_mcp_actor_if_present(
+    store: &dyn StoreBackend,
+    base_principal: &str,
+) -> Result<(), String> {
+    if let Some(node) = store.node_get(base_principal)?.filter(|n| !n.deleted) {
+        check_existing_mcp_actor_node(&node, base_principal)?;
+    }
+    Ok(())
+}
+
+fn check_session_tag_ownership(
+    store: &dyn StoreBackend,
+    spec: &SessionPresenceSpec<'_>,
+) -> Result<(), PresenceError> {
+    let session_tag = format!("{TAG_MCP_SESSION_PREFIX}{}", spec.session_id.as_str());
+    let matches = store.node_query(NodeQuery {
+        tags: vec![TAG_ACTOR.into(), TAG_MCP.into(), session_tag],
+        limit: Some(4),
+        ..Default::default()
+    })?;
+    for node in matches.iter().filter(|n| !n.deleted) {
+        let fp_ok = node
+            .body
+            .get("meta")
+            .and_then(|m| m.get(META_MCP_TOKEN_FINGERPRINT))
+            .and_then(Value::as_str)
+            .is_some_and(|fp| constant_time_token_eq(fp, spec.token_fingerprint));
+        if !fp_ok || (spec.mode == McpSessionMode::Dynamic && node.id != spec.caller.principal) {
+            return Err(PresenceError::SessionForbidden);
+        }
+    }
+    Ok(())
+}
+
 /// Verifies that an already-registered external MCP actor still exists, remains an
-/// MCP actor, and has not been tagged with any revocation marker mid-session.
+/// MCP actor, and has not been tagged with any revocation marker mid-session (also
+/// checking its parent `agent:<token_label>` node when present for dynamic sessions).
 pub(crate) fn ensure_mcp_actor_active(
     store: &dyn StoreBackend,
     actor_id: &str,
@@ -298,26 +422,64 @@ pub(crate) fn ensure_mcp_actor_active(
             "{PERMISSION_DENIED_PREFIX}actor '{actor_id}' is not active"
         ));
     };
-    check_existing_mcp_actor_node(&node, actor_id)
+    check_existing_mcp_actor_node(&node, actor_id)?;
+    if let Some(label) = node
+        .body
+        .get("meta")
+        .and_then(|m| m.get(META_TOKEN_LABEL))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let base_principal = format!("agent:{label}");
+        if base_principal != actor_id {
+            check_base_mcp_actor_if_present(store, &base_principal)?;
+        }
+    }
+    Ok(())
 }
 
 /// Upserts `agent:<name>` as a first-class MCP actor node (`tags: ["actor", "agent",
 /// "mcp", "runtime:mcp"]`, `spec.runtime = "mcp"`, `spec.display_name`) using `commit_as`
 /// with empty `delegated_tags` so it works identically on direct and HTTP Stores.
 ///
-/// Fails closed if the node is disabled/suspended or already belongs to a non-MCP actor.
+/// Fails closed if the node is disabled/suspended, already belongs to a non-MCP actor,
+/// or (in [`McpSessionMode::Dynamic`]) belongs to a different session/token or was
+/// explicitly closed via `DELETE /mcp`.
 pub(crate) fn upsert_mcp_actor(
     store: &dyn StoreBackend,
-    caller: &Caller,
-    name: &str,
-    display_name: &str,
-    client: &ClientMeta,
-) -> Result<(), String> {
-    let actor_id = caller.principal.clone();
+    spec: &SessionPresenceSpec<'_>,
+) -> Result<(), PresenceError> {
+    let actor_id = spec.caller.principal.clone();
+    let sid = spec.session_id.as_str();
+    let session_tag = format!("{TAG_MCP_SESSION_PREFIX}{sid}");
     for _ in 0..MAX_CAS_RETRIES {
         let existing = store.node_get(&actor_id)?.filter(|n| !n.deleted);
         if let Some(ref node) = existing {
             check_existing_mcp_actor_node(node, &actor_id)?;
+            if spec.mode == McpSessionMode::Dynamic {
+                let meta = node.body.get("meta");
+                let sid_ok = meta
+                    .and_then(|m| m.get(META_MCP_SESSION_ID))
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| constant_time_token_eq(v, sid));
+                let fp_ok = meta
+                    .and_then(|m| m.get(META_MCP_TOKEN_FINGERPRINT))
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| constant_time_token_eq(v, spec.token_fingerprint));
+                if !sid_ok || !fp_ok {
+                    return Err(PresenceError::SessionForbidden);
+                }
+                if meta
+                    .and_then(|m| m.get(META_MCP_SESSION_END_REASON))
+                    .and_then(Value::as_str)
+                    == Some(SessionEndReason::Deleted.as_str())
+                {
+                    return Err(PresenceError::SessionClosed);
+                }
+            }
+        } else if spec.mode == McpSessionMode::Dynamic && spec.require_existing {
+            return Err(PresenceError::SessionNotFound);
         }
         let exp = existing.as_ref().map_or(0, |n| n.version);
         let stopped = existing.as_ref().is_some_and(node_is_manually_stopped);
@@ -338,6 +500,9 @@ pub(crate) fn upsert_mcp_actor(
                 || t == TAG_PAGED_OUT
                 || t == TAG_STATUS_STARTING
                 || (t.starts_with(TAG_RUNTIME_PREFIX) && t != TAG_RUNTIME_MCP)
+                || (spec.mode == McpSessionMode::Dynamic
+                    && t.starts_with(TAG_MCP_SESSION_PREFIX)
+                    && t != &session_tag)
                 || (!stopped && t == TAG_OFFLINE);
             if drop_tag && pinned.contains(t) && !t.starts_with("status:") {
                 if t == TAG_OFFLINE {
@@ -351,11 +516,15 @@ pub(crate) fn upsert_mcp_actor(
         tag_set.insert(TAG_AGENT.into());
         tag_set.insert(TAG_MCP.into());
         tag_set.insert(TAG_RUNTIME_MCP.into());
+        if spec.mode == McpSessionMode::Dynamic {
+            tag_set.insert(session_tag.clone());
+        }
         if stopped {
             tag_set.insert(TAG_OFFLINE.into());
         }
         let tags = normalize_tags(tag_set)?;
 
+        let now_ms = store.now_ms();
         let mut body = ensure_actor_body(
             existing
                 .as_ref()
@@ -363,7 +532,7 @@ pub(crate) fn upsert_mcp_actor(
         );
         body.remove("endpoints");
         if !stopped {
-            body.insert("heartbeat_ms".into(), json!(store.now_ms()));
+            body.insert("heartbeat_ms".into(), json!(now_ms));
         }
         let keep_custom_display_name = body
             .get("meta")
@@ -379,13 +548,13 @@ pub(crate) fn upsert_mcp_actor(
             let sp = ensure_obj_field(&mut body, "spec");
             sp.remove("ephemeral");
             sp.insert("runtime".into(), json!(MCP_RUNTIME_ID));
-            sp.insert("agent_id".into(), json!(name));
+            sp.insert("agent_id".into(), json!(spec.name));
             sp.insert(
                 "capabilities".into(),
                 json!([EXTERNAL_CAP_MESSAGING, EXTERNAL_CAP_TASKS]),
             );
             if !keep_custom_display_name {
-                sp.insert("display_name".into(), json!(display_name));
+                sp.insert("display_name".into(), json!(spec.display_name));
             }
         }
         {
@@ -400,6 +569,8 @@ pub(crate) fn upsert_mcp_actor(
                 "paged_out_at_ms",
                 "paged_out_reason",
                 "offline",
+                META_MCP_SESSION_ENDED_AT,
+                META_MCP_SESSION_END_REASON,
             ] {
                 meta.remove(stale);
             }
@@ -417,11 +588,23 @@ pub(crate) fn upsert_mcp_actor(
             meta.insert("lifecycle".into(), json!(TAG_STANDING));
             meta.insert("managed_by".into(), json!(MANAGED_BY_AGENTS));
             meta.insert("runtime".into(), json!(MCP_RUNTIME_ID));
-            meta.insert("agent_id".into(), json!(name));
-            if let Some(ref cn) = client.name {
+            meta.insert("agent_id".into(), json!(spec.name));
+            meta.insert(META_MCP_SESSION_ID.into(), json!(sid));
+            meta.insert(META_TOKEN_LABEL.into(), json!(spec.token_label));
+            if spec.mode == McpSessionMode::Dynamic {
+                meta.insert(
+                    META_MCP_TOKEN_FINGERPRINT.into(),
+                    json!(spec.token_fingerprint),
+                );
+            }
+            if !meta.get(META_CONNECTED_AT).is_some_and(Value::is_i64) {
+                meta.insert(META_CONNECTED_AT.into(), json!(now_ms));
+            }
+            meta.insert(META_LAST_SEEN_AT.into(), json!(now_ms));
+            if let Some(ref cn) = spec.client.name {
                 meta.insert("mcp_client_name".into(), json!(cn));
             }
-            if let Some(ref cv) = client.version {
+            if let Some(ref cv) = spec.client.version {
                 meta.insert("mcp_client_version".into(), json!(cv));
             }
         }
@@ -429,7 +612,7 @@ pub(crate) fn upsert_mcp_actor(
             .as_ref()
             .map_or_else(|| actor_id.clone(), |n| n.owner.clone());
         match store.commit_as(
-            caller,
+            spec.caller,
             &[Precondition::NodeVersion {
                 id: actor_id.clone(),
                 expected: exp,
@@ -448,10 +631,82 @@ pub(crate) fn upsert_mcp_actor(
                 return Ok(());
             }
             Err(CommitError::PreconditionFailed(_)) => continue,
-            Err(e) => return Err(format!("register MCP actor '{actor_id}': {e}")),
+            Err(e) => {
+                return Err(PresenceError::Store(format!(
+                    "register MCP actor '{actor_id}': {e}"
+                )));
+            }
         }
     }
-    Err(format!("CAS contention registering '{actor_id}'"))
+    Err(PresenceError::Store(format!(
+        "CAS contention registering '{actor_id}'"
+    )))
+}
+
+/// Marks an MCP actor offline in the Store; in [`McpSessionMode::Dynamic`], also
+/// records `meta.mcp_session_ended_at`, `meta.mcp_session_end_reason`, and
+/// `meta.last_seen_at` so explicit `DELETE /mcp` stays closed while idle-expired
+/// or shut-down sessions remain resumable by the owning token.
+pub(crate) fn mark_mcp_session_offline(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    mode: McpSessionMode,
+    reason: SessionEndReason,
+) -> Result<(), String> {
+    if mode == McpSessionMode::Static {
+        return mark_standing_actor_offline(store, caller);
+    }
+    let actor_id = &caller.principal;
+    for _ in 0..MAX_CAS_RETRIES {
+        let Some(cur) = store
+            .node_get(actor_id)?
+            .filter(|n| !n.deleted && n.has_tag(TAG_ACTOR))
+        else {
+            return Ok(());
+        };
+        let now_ms = store.now_ms();
+        let was_offline = cur.has_tag(TAG_OFFLINE);
+        let mut body = ensure_actor_body(cur.body.clone());
+        {
+            let meta = ensure_obj_field(&mut body, "meta");
+            clear_active_turn_keys(meta);
+            let already_deleted = meta
+                .get(META_MCP_SESSION_END_REASON)
+                .and_then(Value::as_str)
+                == Some(SessionEndReason::Deleted.as_str());
+            if !already_deleted {
+                meta.insert(META_MCP_SESSION_END_REASON.into(), json!(reason.as_str()));
+            }
+            meta.insert(META_MCP_SESSION_ENDED_AT.into(), json!(now_ms));
+            meta.insert(META_LAST_SEEN_AT.into(), json!(now_ms));
+        }
+        let mut ops = vec![CommitOp::PutNode {
+            id: Some(actor_id.clone()),
+            tags: cur.tags.clone(),
+            owner: cur.owner,
+            body: Value::Object(body),
+        }];
+        if !was_offline {
+            ops.push(CommitOp::AddTags {
+                id: actor_id.clone(),
+                tags: vec![TAG_OFFLINE.into()],
+                actor: actor_id.clone(),
+            });
+        }
+        match store.commit_as(
+            caller,
+            &[Precondition::NodeVersion {
+                id: actor_id.clone(),
+                expected: cur.version,
+            }],
+            &ops,
+        ) {
+            Ok(_) => return Ok(()),
+            Err(CommitError::PreconditionFailed(_)) => continue,
+            Err(e) => return Err(format!("mark MCP actor '{actor_id}' offline: {e}")),
+        }
+    }
+    Err(format!("CAS contention marking '{actor_id}' offline"))
 }
 
 // ---------------------------------------------------------------------------
@@ -957,6 +1212,7 @@ pub(crate) fn clamp_wait_timeout_secs(raw: Option<&Value>) -> u64 {
 pub(crate) struct ScanRequest<'a> {
     pub caller: &'a Caller,
     pub bare_name: &'a str,
+    pub cursor_state_id: &'a str,
     pub thread_id: Option<&'a str>,
     pub since_seq: Option<u64>,
     pub limit: usize,
@@ -1091,9 +1347,9 @@ pub(crate) fn scan_messages(
 ) -> Result<ScanOutcome, String> {
     let principal = req.caller.principal.as_str();
     ensure_mcp_actor_active(store, principal)?;
-    let state_id = mcp_cursor_state_node_id(principal)?;
+    let state_id = req.cursor_state_id;
     let persisted = if req.since_seq.is_none() {
-        load_cursor_state(store, &state_id)?.unwrap_or_default()
+        load_cursor_state(store, state_id)?.unwrap_or_default()
     } else {
         McpCursorState::default()
     };
@@ -1272,7 +1528,7 @@ pub(crate) fn scan_messages(
 
     if req.mark_read && (persist_cursor > start_cursor || !newly_seen.is_empty()) {
         let root_key = thread_scope.as_ref().map(|(_, r)| r.clone());
-        save_cursor_state(store, req.caller, &state_id, |st, _| match root_key.as_ref() {
+        save_cursor_state(store, req.caller, state_id, |st, _| match root_key.as_ref() {
             Some(root) => {
                 let entry = st.thread_cursors.entry(root.clone()).or_insert(0);
                 *entry = (*entry).max(persist_cursor);
@@ -1300,17 +1556,64 @@ pub(crate) fn scan_messages(
 pub(crate) fn build_external_tool_registry(
     poll_interval: Duration,
     agent_stale_secs: u64,
+    session_mode: McpSessionMode,
 ) -> McpToolRegistry {
     register_bridge_node_kinds();
     let reg = McpToolRegistry::empty();
-    for spec in external_tool_specs(poll_interval, agent_stale_secs) {
+    for mut spec in external_tool_specs(poll_interval, agent_stale_secs, session_mode) {
+        attach_session_id_contract(&mut spec, session_mode);
         reg.register(spec)
             .expect("valid external-agent MCP tool spec");
     }
     reg
 }
 
-fn external_tool_specs(poll_interval: Duration, agent_stale_secs: u64) -> Vec<McpToolSpec> {
+fn attach_session_id_contract(spec: &mut McpToolSpec, session_mode: McpSessionMode) {
+    let (prop_desc, suffix) = match session_mode {
+        McpSessionMode::Dynamic => (
+            "Optional RFC 9562 session UUID (e.g. UUIDv4 or UUIDv7). Reuse your active \
+             session_id UUID (returned by initialize and every tool response) to continue \
+             the same Impromptu agent identity, threads, and inbox cursor. Pass a brand-new \
+             UUID (or open a fresh MCP connection without Mcp-Session-Id) whenever starting \
+             an unrelated conversation or wanting a fresh Impromptu agent session.",
+            " Accepts optional session_id UUID (reuse to continue the same agent identity, \
+             threads, and inbox cursor; pass a new UUID for a fresh agent session); \
+             responses echo active session_id and agent_id.",
+        ),
+        McpSessionMode::Static => (
+            "Optional RFC 9562 session UUID (e.g. UUIDv4 or UUIDv7). Reuse your active \
+             session_id UUID (returned by initialize and every tool response) to continue \
+             the same inbox cursor session, or pass a brand-new UUID (or open a fresh MCP \
+             connection without Mcp-Session-Id) for a fresh inbox cursor session \
+             (static-agent mode keeps the pinned agent_id).",
+            " Accepts optional session_id UUID (reuse to continue the same inbox cursor; \
+             pass a new UUID for a fresh cursor session under the pinned agent_id); \
+             responses echo active session_id and agent_id.",
+        ),
+    };
+    if let Some(props) = spec
+        .input_schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    {
+        props.insert(
+            SESSION_ID_ARG.into(),
+            json!({
+                "type": ["string", "null"],
+                "format": "uuid",
+                "pattern": SESSION_UUID_PATTERN,
+                "description": prop_desc,
+            }),
+        );
+    }
+    spec.description.push_str(suffix);
+}
+
+fn external_tool_specs(
+    poll_interval: Duration,
+    agent_stale_secs: u64,
+    session_mode: McpSessionMode,
+) -> Vec<McpToolSpec> {
     vec![
         list_agents_tool(agent_stale_secs),
         list_channels_tool(),
@@ -1318,8 +1621,8 @@ fn external_tool_specs(poll_interval: Duration, agent_stale_secs: u64) -> Vec<Mc
         read_thread_tool(),
         post_message_tool(),
         reply_thread_tool(),
-        check_messages_tool(),
-        wait_for_reply_tool(poll_interval),
+        check_messages_tool(session_mode),
+        wait_for_reply_tool(poll_interval, session_mode),
         create_task_tool(),
         list_tasks_tool(),
         get_task_tool(),
@@ -1834,7 +2137,7 @@ fn reply_thread_tool() -> McpToolSpec {
     .expect("reply_thread")
 }
 
-fn check_messages_tool() -> McpToolSpec {
+fn check_messages_tool(session_mode: McpSessionMode) -> McpToolSpec {
     McpToolSpec::new_blocking(
         "check_messages",
         EXTERNAL_CAP_MESSAGING,
@@ -1850,18 +2153,21 @@ fn check_messages_tool() -> McpToolSpec {
                 "mark_read": { "type": ["boolean", "null"], "description": "Advance the durable cursor to the returned position (default true)." }
             }
         }),
-        |ctx, args| {
+        move |ctx, args| {
             let thread_id = opt_non_empty_str(args.get("thread_id"))
                 .map(|r| clean_node_id("thread_id", &r))
                 .transpose()?;
             let since_seq = args.get("since_seq").and_then(Value::as_u64);
             let limit = clamp_limit(args.get("limit"));
             let mark_read = args.get("mark_read").and_then(Value::as_bool).unwrap_or(true);
+            let cursor_state_id =
+                cursor_state_id_for_mode(session_mode, &ctx.caller.principal, &ctx.session_id)?;
             let out = scan_messages(
                 ctx.store.as_ref(),
                 &ScanRequest {
                     caller: &ctx.caller,
                     bare_name: &ctx.agent_id,
+                    cursor_state_id: &cursor_state_id,
                     thread_id: thread_id.as_deref(),
                     since_seq,
                     limit,
@@ -1882,7 +2188,7 @@ fn check_messages_tool() -> McpToolSpec {
     .expect("check_messages")
 }
 
-fn wait_for_reply_tool(poll_interval: Duration) -> McpToolSpec {
+fn wait_for_reply_tool(poll_interval: Duration, session_mode: McpSessionMode) -> McpToolSpec {
     McpToolSpec::new(
         "wait_for_reply",
         EXTERNAL_CAP_MESSAGING,
@@ -1908,10 +2214,13 @@ fn wait_for_reply_tool(poll_interval: Duration) -> McpToolSpec {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
             let interval = poll_interval.max(Duration::from_millis(20));
 
+            let cursor_state_id =
+                cursor_state_id_for_mode(session_mode, &ctx.caller.principal, &ctx.session_id)?;
             loop {
                 let st = Arc::clone(&ctx.store);
                 let caller = ctx.caller.clone();
                 let bare = ctx.agent_id.clone();
+                let cid = cursor_state_id.clone();
                 let tid = thread_id.clone();
                 let cur_since = since_seq;
                 let out = crate::run_store_blocking(move || {
@@ -1920,6 +2229,7 @@ fn wait_for_reply_tool(poll_interval: Duration) -> McpToolSpec {
                         &ScanRequest {
                             caller: &caller,
                             bare_name: &bare,
+                            cursor_state_id: &cid,
                             thread_id: tid.as_deref(),
                             since_seq: cur_since,
                             limit,

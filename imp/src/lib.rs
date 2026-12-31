@@ -674,8 +674,10 @@ impl Agent {
         let cli = self.cli.take().unwrap_or_else(AgentCli::parse);
         let bin = self.bin_name.as_deref().unwrap_or("imp");
         let cmd = cli.command.clone().unwrap_or_default().into_canonical_service();
-        let is_serve_subsystem = matches!(cmd, EngineCommand::State(_) | EngineCommand::Agent(_))
-            || matches!(cmd, EngineCommand::Ui(ref u) if u.is_static_mode() || u.service);
+        let is_serve_subsystem = matches!(
+            cmd,
+            EngineCommand::State(_) | EngineCommand::Agent(_) | EngineCommand::Mcp(_)
+        ) || matches!(cmd, EngineCommand::Ui(ref u) if u.is_static_mode() || u.service);
         if !matches!(
             cmd,
             EngineCommand::Down(_)
@@ -993,6 +995,24 @@ pub async fn execute_engine_command(
         EngineCommand::Agent(_) => {
             return Err(cli::emit_missing_provider(
                 "agent",
+                "contract:agent_runtime@1",
+                "pkg-agents, pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm, pkg-turn",
+                opts.output_format,
+            ));
+        }
+        #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+        EngineCommand::Mcp(args) => {
+            let engine = EngineOpts {
+                config: opts.cfg_path.map(Path::to_path_buf),
+                output_format: opts.output_format,
+                ..EngineOpts::default()
+            };
+            return cli::agent::run_agent_mcp(&args, &engine).await;
+        }
+        #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn")))]
+        EngineCommand::Mcp(_) => {
+            return Err(cli::emit_missing_provider(
+                "mcp",
                 "contract:agent_runtime@1",
                 "pkg-agents, pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm, pkg-turn",
                 opts.output_format,

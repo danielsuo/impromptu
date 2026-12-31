@@ -15,7 +15,7 @@ config-loaded `packages/*` (`plugin.toml` and v2 `package.toml`) +
     `AgentCliWith`, `EngineCommand`, `GlobalOpts`, `RunOpts`, `EngineOpts`,
     `PkgCommand`, `InspectArgs`, `OutputFormat`, `is_headless`) exposing four
     visible global flags (`--config`, `--json`, `--agent`, `-v`/`--verbose`)
-    and 11 top-level commands in three `imp --help` groups:
+    and 12 top-level commands in three `imp --help` groups:
     -   **Lifecycle:** `imp up` (clean `(re)start` of the supervised `state`,
         `ui`, and live `lead` agent triad; auto-configures on first run;
         `--detach`, `--service`, `--tailscale`, `--no-tailscale`, `--pair`,
@@ -30,9 +30,13 @@ config-loaded `packages/*` (`plugin.toml` and v2 `package.toml`) +
         `--listen`, or stdio, plus `seed`, `mirror`, `migrate`, `backup`, and
         `scope` subcommands), `imp ui` (run the web UI server with embedded
         `--state` or remote `--endpoint`, plus `state`, `tools`, `call`,
-        `schema`, `check`, and `init-widget` subcommands), and `imp agent` (run
-        an outbound-only agent peer against State servers). Each accepts
-        `--service` to install/start a dedicated OS user background service.
+        `schema`, `check`, and `init-widget` subcommands), `imp agent` (run
+        an outbound-only agent peer against State servers; `state`, `ui`, and
+        `agent` each accept `--service` to install/start a dedicated OS user
+        background service), and `imp mcp` (top-level alias for `imp agent mcp`:
+        serve the external-agent MCP server with dynamic per-session-UUID agent
+        actors, `--static-agent` for principal-bound HTTP State endpoints,
+        `--session-idle-ttl-secs`, `--stdio`, and `config`).
     -   **Configure:** `imp pair` (prints a scannable terminal QR code by
         default; `--no-qr`, `--native-qr`, `--list`, `--revoke`, `--revoke-all`,
         `--read-only`, `--ttl`, `--label`, `--url`, `--open`), `imp secret

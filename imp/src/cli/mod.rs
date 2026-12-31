@@ -633,6 +633,14 @@ pub enum EngineCommand {
     #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn")))]
     #[command(display_order = 22)]
     Agent(DisabledCommandArgs),
+    /// Run the external-agent MCP server (alias for `imp agent mcp`).
+    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+    #[command(display_order = 23)]
+    Mcp(Box<AgentMcpArgs>),
+    /// Run the external-agent MCP server (needs agent_runtime).
+    #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn")))]
+    #[command(display_order = 23)]
+    Mcp(DisabledCommandArgs),
     /// (re)start Impromptu (auto-configures on first run).
     #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
     #[command(display_order = 10)]
@@ -715,6 +723,7 @@ impl std::fmt::Debug for EngineCommand {
             Self::State(args) => f.debug_tuple("State").field(args).finish(),
             Self::Ui(args) => f.debug_tuple("Ui").field(args).finish(),
             Self::Agent(args) => f.debug_tuple("Agent").field(args).finish(),
+            Self::Mcp(args) => f.debug_tuple("Mcp").field(args).finish(),
             Self::Up(args) => f.debug_tuple("Up").field(args).finish(),
             Self::Down(args) => f.debug_tuple("Down").field(args).finish(),
             Self::Pkg { command } => f.debug_struct("Pkg").field("command", command).finish(),
@@ -732,11 +741,15 @@ impl std::fmt::Debug for EngineCommand {
 }
 
 impl EngineCommand {
-    /// Returns `true` for top-level `state`/`ui`/`agent` or the hidden `serve {state,ui,agent}` shim.
+    /// Returns `true` for top-level `state`/`ui`/`agent`/`mcp` or the hidden `serve {state,ui,agent}` shim.
     pub fn is_service_command(&self) -> bool {
         matches!(
             self,
-            Self::State(_) | Self::Ui(_) | Self::Agent(_) | Self::Serve { command: Some(_), .. }
+            Self::State(_)
+                | Self::Ui(_)
+                | Self::Agent(_)
+                | Self::Mcp(_)
+                | Self::Serve { command: Some(_), .. }
         )
     }
 
@@ -804,7 +817,7 @@ const SUBCOMMAND_HELP_TEMPLATE: &str =
 const ROOT_AFTER_HELP: &str = "Run `imp <command> --help` for details.";
 
 const STORE_VISIBLE_SUBCOMMANDS: &[&str] = &[
-    "up", "status", "pair", "run", "state", "inspect", "agent",
+    "up", "status", "pair", "run", "state", "inspect", "agent", "mcp",
 ];
 
 const SCOPE_RUNTIME_ARG_IDS: &[&str] = &["principal", "scope_id", "scope_token_env"];
@@ -922,7 +935,9 @@ fn augment_subcommand_runtime_opts_with(
 ) -> clap::Command {
     cmd.mut_subcommands(|sub| match sub.get_name() {
         "run" => add_run_opt_args(sub, template, None, false, false),
-        "agent" => add_run_opt_args(sub, template, Some(SCOPE_RUNTIME_ARG_IDS), false, false),
+        "agent" | "mcp" => {
+            add_run_opt_args(sub, template, Some(SCOPE_RUNTIME_ARG_IDS), false, false)
+        }
         "state" => add_run_opt_args(sub, template, Some(SCOPE_RUNTIME_ARG_IDS), true, false),
         "ui" => add_run_opt_args(sub, template, Some(UI_RUNTIME_ARG_IDS), false, false),
         "inspect" => add_run_opt_args(sub, template, Some(INSPECT_RUNTIME_ARG_IDS), true, false),
@@ -959,7 +974,7 @@ fn apply_subcommand_runtime_opts<C: Subcommand>(
     let Some((top, _)) = matches.subcommand() else {
         return;
     };
-    if !matches!(top, "run" | "state" | "ui" | "agent" | "inspect" | "serve") {
+    if !matches!(top, "run" | "state" | "ui" | "agent" | "mcp" | "inspect" | "serve") {
         return;
     }
     let mut cur = matches;
@@ -1213,6 +1228,7 @@ pub fn is_headless(cmd: &EngineCommand, fmt: OutputFormat) -> bool {
             | EngineCommand::State(_)
             | EngineCommand::Ui(_)
             | EngineCommand::Agent(_)
+            | EngineCommand::Mcp(_)
             | EngineCommand::Up(_)
             | EngineCommand::Down(_)
             | EngineCommand::Pkg { .. }
@@ -1262,6 +1278,15 @@ pub async fn dispatch_cli_command(
         EngineCommand::State(args) => dispatch_state_command(args, cli).await,
         EngineCommand::Ui(args) => dispatch_ui_command(args, cli, ui).await,
         EngineCommand::Agent(args) => dispatch_agent_command(args, cli).await,
+        #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+        EngineCommand::Mcp(args) => Some(agent::run_agent_mcp(args, &cli.opts).await),
+        #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn")))]
+        EngineCommand::Mcp(_) => Some(Err(emit_missing_provider(
+            "mcp",
+            "contract:agent_runtime@1",
+            "pkg-agents, pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm, pkg-turn",
+            cli.opts.output_format,
+        ))),
         EngineCommand::Serve { command: Some(sub), .. } => match sub.as_ref() {
             ServeSubcommand::State(args) => dispatch_state_command(args, cli).await,
             ServeSubcommand::Ui(args) => dispatch_ui_command(args, cli, ui).await,

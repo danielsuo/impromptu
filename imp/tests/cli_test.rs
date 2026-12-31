@@ -2156,14 +2156,14 @@ fn cli_help_is_commands_first_concise_and_preserves_runtime_flags() {
             section_cmds(&text[cmd_pos..svc_pos]),
             vec!["up", "down", "status", "upgrade", "version"]
         );
-        assert_eq!(section_cmds(&text[svc_pos..cfg_pos]), vec!["state", "ui", "agent"]);
+        assert_eq!(section_cmds(&text[svc_pos..cfg_pos]), vec!["state", "ui", "agent", "mcp"]);
         assert_eq!(section_cmds(&text[cfg_pos..opt_pos]), vec!["pair", "secret", "pkg"]);
         let visible_cmds = section_cmds(&text[cmd_pos..opt_pos]);
         assert_eq!(
             visible_cmds,
             vec![
-                "up", "down", "status", "upgrade", "version", "state", "ui", "agent", "pair",
-                "secret", "pkg",
+                "up", "down", "status", "upgrade", "version", "state", "ui", "agent", "mcp",
+                "pair", "secret", "pkg",
             ],
             "unexpected visible commands in imp --help:\n{text}"
         );
@@ -2561,8 +2561,8 @@ fn cli_cl3_help_has_zero_store_flags_or_deleted_commands_and_redacts_debug() {
     assert_eq!(
         visible,
         [
-            "agent", "down", "pair", "pkg", "secret", "state", "status", "ui", "up", "upgrade",
-            "version",
+            "agent", "down", "mcp", "pair", "pkg", "secret", "state", "status", "ui", "up",
+            "upgrade", "version",
         ]
     );
     let mut hidden: Vec<&str> = root

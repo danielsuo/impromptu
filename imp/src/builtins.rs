@@ -2870,7 +2870,8 @@ pub(crate) mod agent_mcp {
         parse_token_sha256_hex, render_http_client_config, render_stdio_client_config,
         serve_external_mcp_stdio, validate_display_name, validate_external_agent_name,
         ExternalMcpAgent, ExternalMcpConfig, ExternalMcpServer, ExternalMcpStdioConfig,
-        MintAgentEntryRequest, DEFAULT_EXTERNAL_MCP_BIND, DEFAULT_MCP_TOKENS_FILENAME,
+        McpSessionMode, MintAgentEntryRequest, DEFAULT_EXTERNAL_MCP_BIND,
+        DEFAULT_MCP_TOKENS_FILENAME, DEFAULT_SESSION_IDLE_TTL,
     };
     pub(crate) use impromptu_agents::MCP_HTTP_PATH;
 }

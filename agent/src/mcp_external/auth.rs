@@ -3,7 +3,7 @@
 //! client configuration rendering for [`super::ExternalMcpServer`].
 
 use crate::config::normalize_agent_principal;
-use crate::generate_random_uid;
+use crate::{generate_random_secret, generate_random_uid};
 use crate::hook_bridge::{
     generate_session_token, scrub_and_remove_file, set_mode, write_ephemeral_file_0600,
 };
@@ -40,6 +40,199 @@ pub const MAX_MCP_TOKEN_REGISTRY_BYTES: u64 = 256 * 1024;
 pub const MAX_MCP_REGISTERED_AGENTS: usize = 128;
 const MAX_ENV_VAR_NAME_BYTES: usize = 128;
 const SHA256_HEX_LEN: usize = 64;
+const UUID_CANONICAL_LEN: usize = 36;
+const MAX_AGENT_PRINCIPAL_BYTES: usize = 64;
+const SESSION_SUFFIX_BYTES: usize = 6;
+const SESSION_SUFFIX_HEX_LEN: usize = SESSION_SUFFIX_BYTES * 2;
+const SESSION_DISPLAY_SHORT_LEN: usize = 8;
+const TOKEN_FINGERPRINT_BYTES: usize = 16;
+const SESSION_NAME_DOMAIN: &[u8] = b"imp-mcp-session-v1\0";
+const TOKEN_FINGERPRINT_DOMAIN: &[u8] = b"imp-mcp-token-fp-v1\0";
+const STDIO_OWNER_DOMAIN: &[u8] = b"imp-mcp-stdio-v1\0";
+
+/// JSON Schema regex matching canonical RFC 9562 UUIDs (versions 1..=8, variant 1).
+pub(crate) const SESSION_UUID_PATTERN: &str =
+    "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$";
+
+/// Controls whether each MCP session UUID spawns a dedicated Store agent actor
+/// or pins to the authenticated token's single `agent:<name>` principal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpSessionMode {
+    /// Spawn and maintain a dedicated `agent:<prefix>-<12hex>` Store actor and
+    /// `McpCursorState` per session UUID (default; requires a Store backend that
+    /// accepts commits for derived `agent:*` principals, such as direct SQLite,
+    /// PostgreSQL, or memory Stores).
+    #[default]
+    Dynamic,
+    /// Pin all sessions of a bearer token to its single `agent:<name>` Store actor
+    /// while still isolating each session UUID's inbox cursor under
+    /// `state:agent:<name>:agents.mcp.cursor.<uuid>` (required for principal-bound
+    /// upstream `http(s)://` Store peer tokens).
+    Static,
+}
+
+impl McpSessionMode {
+    /// Returns the canonical wire label (`"dynamic"` or `"static"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dynamic => "dynamic",
+            Self::Static => "static",
+        }
+    }
+}
+
+/// Validated, canonical lowercase RFC 9562 UUID (versions 1..=8, variant 1;
+/// rejects nil, max, and malformed identifiers) identifying an external MCP session.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SessionUuid(String);
+
+impl SessionUuid {
+    /// Generates a fresh CSPRNG RFC 9562 UUIDv4 in canonical lowercase `8-4-4-4-12` form.
+    pub fn new_v4() -> Result<Self, String> {
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&generate_random_secret()?[..16]);
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        let h = hex::encode(bytes);
+        Ok(Self(format!(
+            "{}-{}-{}-{}-{}",
+            &h[0..8],
+            &h[8..12],
+            &h[12..16],
+            &h[16..20],
+            &h[20..32],
+        )))
+    }
+
+    /// Parses and normalizes a canonical RFC 9562 UUID string (e.g. UUIDv4 or UUIDv7)
+    /// to lowercase, rejecting nil/max UUIDs and malformed inputs.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        let bytes = trimmed.as_bytes();
+        let valid_layout = bytes.len() == UUID_CANONICAL_LEN
+            && bytes.iter().enumerate().all(|(i, &ch)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    ch == b'-'
+                } else {
+                    ch.is_ascii_hexdigit()
+                }
+            });
+        if !valid_layout
+            || !matches!(bytes[14], b'1'..=b'8')
+            || !matches!(bytes[19], b'8' | b'9' | b'a' | b'b' | b'A' | b'B')
+        {
+            return Err(
+                "session_id must be a valid RFC 9562 UUID (e.g. UUIDv4 or UUIDv7, \
+                 xxxxxxxx-xxxx-[1-8]xxx-[89ab]xxx-xxxxxxxxxxxx; nil/max UUIDs are rejected)"
+                    .into(),
+            );
+        }
+        Ok(Self(trimmed.to_ascii_lowercase()))
+    }
+
+    /// Returns the canonical 36-byte lowercase UUID string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SessionUuid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("SessionUuid").field(&self.0).finish()
+    }
+}
+
+impl fmt::Display for SessionUuid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::str::FromStr for SessionUuid {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// Constant-time equality check over two 32-byte SHA-256 owner digests.
+pub(crate) fn digest_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    bool::from(a.as_slice().ct_eq(b.as_slice()))
+}
+
+/// Computes a domain-separated, double-hashed 32-hex-char fingerprint of a token's
+/// SHA-256 digest so Store actor metadata can verify ownership across restarts
+/// without storing the raw `token_sha256` digest.
+pub(crate) fn token_fingerprint(token_sha256: &[u8; 32]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(TOKEN_FINGERPRINT_DOMAIN);
+    hasher.update(token_sha256);
+    hex::encode(&hasher.finalize()[..TOKEN_FINGERPRINT_BYTES])
+}
+
+/// Computes a domain-separated synthetic owner digest for a local stdio MCP `--name`.
+pub(crate) fn stdio_owner_digest(name: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(STDIO_OWNER_DOMAIN);
+    hasher.update(name.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&hasher.finalize());
+    out
+}
+
+/// Deterministically derives a valid bare session agent slug (`<prefix>-<12hex>`)
+/// scoped to `(token_label, token_sha256, session_id)`.
+///
+/// Hashing the full UUID + token digest avoids collisions on same-millisecond
+/// UUIDv7 prefixes, caller-chosen shared-prefix UUIDs, and truncated 64-byte
+/// token labels; stripping trailing `[-_]` before `-<12hex>` prevents fabricating
+/// an owned-namespace `--` delimiter.
+pub fn derive_session_agent_name(
+    token_label: &str,
+    token_sha256: &[u8; 32],
+    session_id: &SessionUuid,
+) -> Result<String, String> {
+    let bare = validate_external_agent_name(token_label)?;
+    let mut hasher = Sha256::new();
+    hasher.update(SESSION_NAME_DOMAIN);
+    hasher.update(bare.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(token_sha256);
+    hasher.update([0u8]);
+    hasher.update(session_id.as_str().as_bytes());
+    let suffix = hex::encode(&hasher.finalize()[..SESSION_SUFFIX_BYTES]);
+    let max_prefix = MAX_AGENT_PRINCIPAL_BYTES - 1 - SESSION_SUFFIX_HEX_LEN;
+    let prefix = bare[..bare.len().min(max_prefix)].trim_end_matches(['-', '_']);
+    validate_external_agent_name(&format!("{prefix}-{suffix}"))
+}
+
+/// Formats a human-distinguishable display name (`"<base> (<8hex>)"`) clamped
+/// cleanly on a UTF-8 boundary to [`MAX_DISPLAY_NAME_BYTES`].
+pub(crate) fn derive_session_display_name(base_display_name: &str, session_name: &str) -> String {
+    let suffix = session_name
+        .rsplit('-')
+        .next()
+        .unwrap_or(session_name);
+    let short = &suffix[..suffix.len().min(SESSION_DISPLAY_SHORT_LEN)];
+    let tag = format!(" ({short})");
+    let budget = MAX_DISPLAY_NAME_BYTES.saturating_sub(tag.len());
+    let mut end = 0usize;
+    for (idx, ch) in base_display_name.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > budget {
+            break;
+        }
+        end = next;
+    }
+    let head = base_display_name[..end].trim_end();
+    if head.is_empty() {
+        short.to_string()
+    } else {
+        format!("{head}{tag}")
+    }
+}
 
 /// Principals forbidden for external MCP clients in addition to `normalize_agent_principal`'s
 /// reserved set (prevents external assistants from claiming the privileged swarm lead).
@@ -633,6 +826,10 @@ pub fn render_stdio_client_config(
     if let Some(ep) = endpoint.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--endpoint".to_string());
         args.push(ep.to_string());
+        let lower = ep.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            args.push("--static-agent".to_string());
+        }
     }
     if let Some(var) = state_token_env.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--state-token-env".to_string());

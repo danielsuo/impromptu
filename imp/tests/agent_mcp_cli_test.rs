@@ -3,7 +3,8 @@
 
 use agent_test_common as common;
 use clap::Parser;
-use impromptu::AgentCli;
+use impromptu::cli::AgentSubcommand;
+use impromptu::{AgentCli, EngineCommand};
 use impromptu_core::state::StoreBackendExt;
 use impromptu_store_http::{
     digest_bearer_token, BearerToken, HttpStoreBackend, HttpStoreClientConfig, ReconnectBackoff,
@@ -160,6 +161,50 @@ fn cli_parse_redaction_and_fail_closed_flags() {
     assert!(!dbg.contains(secret), "Debug leaked token-env: {dbg}");
     assert!(!dbg.contains("pw_secret_999"), "Debug leaked url pw: {dbg}");
 
+    // Top-level `imp mcp` alias parses identically to `imp agent mcp` and redacts secrets.
+    let alias_cli = AgentCli::try_parse_from([
+        "imp",
+        "mcp",
+        "--name",
+        "muse-a",
+        "--token-env",
+        secret,
+        "--endpoint",
+        pw_url,
+    ])
+    .expect("parse imp mcp alias");
+    let alias_dbg = format!("{alias_cli:?}");
+    assert!(!alias_dbg.contains(secret) && !alias_dbg.contains("pw_secret_999"));
+    let Some(EngineCommand::Agent(agent_cmd)) = cli.command else {
+        panic!("expected EngineCommand::Agent");
+    };
+    let Some(AgentSubcommand::Mcp(agent_mcp_args)) = agent_cmd.agent.command else {
+        panic!("expected AgentSubcommand::Mcp");
+    };
+    let Some(EngineCommand::Mcp(alias_mcp_args)) = alias_cli.command else {
+        panic!("expected EngineCommand::Mcp");
+    };
+    assert_eq!(alias_mcp_args, agent_mcp_args);
+    assert!(AgentCli::try_parse_from([
+        "imp",
+        "mcp",
+        "--static-agent",
+        "--session-idle-ttl-secs",
+        "120",
+    ])
+    .is_ok());
+    assert!(AgentCli::try_parse_from(["imp", "mcp", "--session-idle-ttl-secs", "0"]).is_err());
+    assert!(AgentCli::try_parse_from([
+        "imp",
+        "mcp",
+        "--stdio",
+        "--name",
+        "muse-a",
+        "--session-idle-ttl-secs",
+        "10",
+    ])
+    .is_err());
+
     // --stdio requires --name and conflicts with --bind.
     assert!(AgentCli::try_parse_from(["imp", "agent", "mcp", "--stdio"]).is_err());
     assert!(AgentCli::try_parse_from([
@@ -223,6 +268,27 @@ fn cli_parse_redaction_and_fail_closed_flags() {
     assert_eq!(val["transport"], "stdio");
     assert_eq!(val["agent"], "agent:muse-local");
     assert_eq!(val["client_config"]["mcpServers"]["impromptu"]["command"], "imp");
+    assert!(val["client_config"]["mcpServers"]["impromptu"]["args"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("--static-agent")));
+
+    // Top-level `imp mcp --help` and `imp mcp config --help` work cleanly.
+    let help = isolated_imp_cmd(&home, &state_home)
+        .args(["mcp", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success(), "{}", String::from_utf8_lossy(&help.stderr));
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("--static-agent"), "{help_text}");
+    assert!(help_text.contains("--session-idle-ttl-secs"), "{help_text}");
+    assert!(help_text.contains("config"), "{help_text}");
+
+    let cfg_help = isolated_imp_cmd(&home, &state_home)
+        .args(["mcp", "config", "--help"])
+        .output()
+        .unwrap();
+    assert!(cfg_help.status.success(), "{}", String::from_utf8_lossy(&cfg_help.stderr));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -402,7 +468,30 @@ digest_sha256 = "{}"
         assert!(err.contains(expected), "args={args:?} stderr={err}");
     }
 
-    // 2. Start `imp agent mcp` serving both Muses over Streamable HTTP against real Store HTTP.
+    // Upstream HTTP State peer tokens are bound to a single principal: dynamic mode
+    // fails closed at startup unless --static-agent is passed (no silent downgrade).
+    let no_static = isolated_imp_cmd(&home, &state_home)
+        .args([
+            "agent",
+            "mcp",
+            "--bind",
+            "127.0.0.1:0",
+            "--endpoint",
+            &store_url,
+            "--tokens-file",
+            &tokens_s,
+        ])
+        .env("MUSE_A_STORE_TOK", MUSE_A_STORE_TOK)
+        .output()
+        .unwrap();
+    assert!(!no_static.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_static.stderr).contains("--static-agent"),
+        "{}",
+        String::from_utf8_lossy(&no_static.stderr)
+    );
+
+    // 2. Start `imp agent mcp --static-agent` serving both Muses over Streamable HTTP against real Store HTTP.
     let mut mcp_proc = SpawnedProc::spawn(
         &home,
         &state_home,
@@ -411,6 +500,7 @@ digest_sha256 = "{}"
             "--json",
             "agent",
             "mcp",
+            "--static-agent",
             "--bind",
             "127.0.0.1:0",
             "--endpoint",
@@ -422,6 +512,7 @@ digest_sha256 = "{}"
     );
     let mcp_banner = mcp_proc.next_json_line(Duration::from_secs(20));
     assert_eq!(mcp_banner["event"], "mcp.listening", "{mcp_banner}");
+    assert_eq!(mcp_banner["session_mode"], "static", "{mcp_banner}");
     let banner_str = mcp_banner.to_string();
     assert!(!banner_str.contains(&mcp_tok_a) && !banner_str.contains(MUSE_A_STORE_TOK));
     let mcp_url = mcp_banner["url"].as_str().unwrap().to_string();
@@ -513,6 +604,11 @@ digest_sha256 = "{}"
         post_resp["result"]["structuredContent"]["author"],
         "agent:muse-a"
     );
+    assert_eq!(post_resp["result"]["structuredContent"]["session_id"], sid_a);
+    assert_eq!(
+        post_resp["result"]["structuredContent"]["agent_id"],
+        "agent:muse-a"
+    );
 
     let check_b: Value = client
         .post(&mcp_url)
@@ -602,13 +698,34 @@ digest_sha256 = "{}"
     .await
     .unwrap();
 
-    // 3. Run `imp agent mcp --stdio --name muse-stdio --endpoint <store_url>` with IMP_STORE_TOKEN.
+    // 3. Run `imp agent mcp --stdio --static-agent --name muse-stdio --endpoint <store_url>` with IMP_STORE_TOKEN.
+    let stdio_no_static = isolated_imp_cmd(&home, &state_home)
+        .args([
+            "agent",
+            "mcp",
+            "--stdio",
+            "--name",
+            "muse-stdio",
+            "--endpoint",
+            &store_url,
+        ])
+        .env("IMP_STORE_TOKEN", MUSE_STDIO_STORE_TOK)
+        .output()
+        .unwrap();
+    assert!(!stdio_no_static.status.success());
+    assert!(
+        String::from_utf8_lossy(&stdio_no_static.stderr).contains("--static-agent"),
+        "{}",
+        String::from_utf8_lossy(&stdio_no_static.stderr)
+    );
+
     let stdio_stderr = tmp.path().join("stdio.stderr");
     let mut stdio_child = isolated_imp_cmd(&home, &state_home)
         .args([
             "agent",
             "mcp",
             "--stdio",
+            "--static-agent",
             "--name",
             "muse-stdio",
             "--endpoint",
@@ -675,4 +792,239 @@ digest_sha256 = "{}"
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_top_level_imp_mcp_dynamic_sessions_against_direct_sqlite() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state_home = tmp.path().join("state");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state_home).unwrap();
+
+    let db_path = tmp.path().join("dynamic.db");
+    let tokens_file = tmp.path().join("mcp-agents.toml");
+    let tokens_s = tokens_file.to_string_lossy().into_owned();
+
+    let mint = |name: &str| -> String {
+        let out = isolated_imp_cmd(&home, &state_home)
+            .args([
+                "--json",
+                "mcp",
+                "config",
+                "--name",
+                name,
+                "--tokens-file",
+                &tokens_s,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+        val["bearer_token"].as_str().unwrap().to_string()
+    };
+    let tok_a = mint("muse-a");
+    let tok_b = mint("muse-b");
+
+    let mut mcp_proc = SpawnedProc::spawn(
+        &home,
+        &state_home,
+        tmp.path().join("mcp-dyn.stderr"),
+        &[
+            "--json",
+            "mcp",
+            "--bind",
+            "127.0.0.1:0",
+            "--endpoint",
+            &db_path.to_string_lossy(),
+            "--tokens-file",
+            &tokens_s,
+            "--session-idle-ttl-secs",
+            "60",
+        ],
+        &[],
+    );
+    let banner = mcp_proc.next_json_line(Duration::from_secs(20));
+    assert_eq!(banner["event"], "mcp.listening", "{banner}");
+    assert_eq!(banner["session_mode"], "dynamic", "{banner}");
+    let mcp_url = banner["url"].as_str().unwrap().to_string();
+
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+
+    let init_conn = |tok: &str| {
+        let client = client.clone();
+        let url = mcp_url.clone();
+        let tok = tok.to_string();
+        async move {
+            let resp = client
+                .post(&url)
+                .bearer_auth(&tok)
+                .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let sid = resp
+                .headers()
+                .get("mcp-session-id")
+                .expect("mcp-session-id")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let body: Value = resp.json().await.unwrap();
+            assert!(body.get("error").is_none(), "{body}");
+            let agent_id = body["result"]["_meta"]["agent_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let agent_name = body["result"]["_meta"]["agent_name"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            (sid, agent_id, agent_name, body)
+        }
+    };
+
+    let (sid_a1, agent_a1, _, init_a1) = init_conn(&tok_a).await;
+    let (sid_a2, agent_a2, name_a2, _) = init_conn(&tok_a).await;
+    assert_ne!(sid_a1, sid_a2);
+    assert_ne!(agent_a1, agent_a2);
+    assert!(agent_a1.starts_with("agent:muse-a-"), "{agent_a1}");
+    assert!(agent_a2.starts_with("agent:muse-a-"), "{agent_a2}");
+    let instr = init_a1["result"]["instructions"].as_str().unwrap();
+    assert!(instr.contains(&sid_a1) && instr.contains(&agent_a1), "{instr}");
+    assert!(instr.contains("brand-new UUID"), "{instr}");
+
+    // a1 posts to a2; a2 receives it while a1's inbox stays empty.
+    let post_a1: Value = client
+        .post(&mcp_url)
+        .bearer_auth(&tok_a)
+        .header("mcp-session-id", &sid_a1)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "post_message",
+                "arguments": { "channel": "main", "content": format!("hi @{name_a2}") }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(post_a1["result"]["isError"], false, "{post_a1}");
+    assert_eq!(post_a1["result"]["structuredContent"]["author"], agent_a1);
+
+    let check_a2: Value = client
+        .post(&mcp_url)
+        .bearer_auth(&tok_a)
+        .header("mcp-session-id", &sid_a2)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "check_messages", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(check_a2["result"]["structuredContent"]["count"], 1, "{check_a2}");
+
+    // Fresh session_id tool arg over sid_a1 spawns a3; switching back to sid_a1 resumes a1.
+    let sid_a3 = "550e8400-e29b-41d4-a716-446655440099";
+    let call_a3: Value = client
+        .post(&mcp_url)
+        .bearer_auth(&tok_a)
+        .header("mcp-session-id", &sid_a1)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "check_messages",
+                "arguments": { "session_id": sid_a3 }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(call_a3["result"]["isError"], false, "{call_a3}");
+    let agent_a3 = call_a3["result"]["structuredContent"]["agent_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(call_a3["result"]["structuredContent"]["session_id"], sid_a3);
+    assert_ne!(agent_a3, agent_a1);
+    assert_ne!(agent_a3, agent_a2);
+
+    // Cross-token session_id fails closed with 403.
+    let cross = client
+        .post(&mcp_url)
+        .bearer_auth(&tok_b)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "check_messages",
+                "arguments": { "session_id": sid_a1 }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross.status(), StatusCode::FORBIDDEN);
+
+    // DELETE sid_a1 marks only a1 offline; a2 and a3 remain online.
+    assert_eq!(
+        client
+            .delete(&mcp_url)
+            .bearer_auth(&tok_a)
+            .header("mcp-session-id", &sid_a1)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let online: Value = client
+        .post(&mcp_url)
+        .bearer_auth(&tok_a)
+        .header("mcp-session-id", &sid_a2)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "list_agents", "arguments": { "online_only": true } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let online_ids: Vec<&str> = online["result"]["structuredContent"]["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["actor_id"].as_str().unwrap())
+        .collect();
+    assert!(!online_ids.contains(&agent_a1.as_str()), "{online_ids:?}");
+    assert!(online_ids.contains(&agent_a2.as_str()), "{online_ids:?}");
+    assert!(online_ids.contains(&agent_a3.as_str()), "{online_ids:?}");
+
+    mcp_proc.terminate_gracefully(Duration::from_secs(10));
 }

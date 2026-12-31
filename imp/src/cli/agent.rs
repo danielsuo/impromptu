@@ -23,7 +23,8 @@ use crate::builtins::agent_mcp::{
     parse_token_sha256_hex, render_http_client_config, render_stdio_client_config,
     serve_external_mcp_stdio, validate_display_name, validate_external_agent_name,
     ExternalMcpAgent, ExternalMcpConfig, ExternalMcpServer, ExternalMcpStdioConfig,
-    MintAgentEntryRequest, DEFAULT_EXTERNAL_MCP_BIND, DEFAULT_MCP_TOKENS_FILENAME, MCP_HTTP_PATH,
+    McpSessionMode, MintAgentEntryRequest, DEFAULT_EXTERNAL_MCP_BIND, DEFAULT_MCP_TOKENS_FILENAME,
+    DEFAULT_SESSION_IDLE_TTL, MCP_HTTP_PATH,
 };
 use impromptu_postgres_store::validate_argv_url_no_password;
 use impromptu_store::{
@@ -38,6 +39,7 @@ use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 const MCP_URL_SECRET_HINT: &str =
@@ -64,7 +66,7 @@ pub struct AgentMcpArgs {
     #[arg(
         long,
         requires = "name",
-        conflicts_with_all = ["bind", "allow_origins", "tokens_file", "token_env"]
+        conflicts_with_all = ["bind", "allow_origins", "tokens_file", "token_env", "session_idle_ttl_secs"]
     )]
     pub stdio: bool,
     /// Streamable HTTP listen address (defaults to `127.0.0.1:7720`).
@@ -107,6 +109,19 @@ pub struct AgentMcpArgs {
     /// Repeatable exact `Origin` allowlist entry (`http(s)://host[:port]`; wildcards rejected).
     #[arg(long = "allow-origin", value_name = "ORIGIN")]
     pub allow_origins: Vec<String>,
+    /// Pin sessions to each token's single `agent:<name>` actor (with isolated per-session
+    /// inbox cursors) instead of spawning a dedicated actor per session UUID. Required for
+    /// principal-bound upstream `http(s)://` State endpoints.
+    #[arg(long = "static-agent")]
+    pub static_agent: bool,
+    /// Idle timeout in seconds before an inactive HTTP MCP session is reaped and marked
+    /// offline (defaults to `1800`, i.e. 30 minutes).
+    #[arg(
+        long = "session-idle-ttl-secs",
+        value_name = "SECS",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub session_idle_ttl_secs: Option<u64>,
     /// Opt-in flag allowing plaintext `http://` to non-loopback upstream HTTP Store hosts.
     #[arg(long = "allow-insecure-http")]
     pub allow_insecure_http: bool,
@@ -142,6 +157,8 @@ impl fmt::Debug for AgentMcpArgs {
                 &self.token_env.as_deref().map(debug_env_var_name),
             )
             .field("allow_origins", &self.allow_origins)
+            .field("static_agent", &self.static_agent)
+            .field("session_idle_ttl_secs", &self.session_idle_ttl_secs)
             .field("allow_insecure_http", &self.allow_insecure_http)
             .field("allow_insecure_tls", &self.allow_insecure_tls)
             .field("command", &self.command)
@@ -163,6 +180,8 @@ impl AgentMcpArgs {
             || self.tokens_file.is_some()
             || self.token_env.is_some()
             || !self.allow_origins.is_empty()
+            || self.static_agent
+            || self.session_idle_ttl_secs.is_some()
             || self.allow_insecure_http
             || self.allow_insecure_tls
     }
@@ -622,7 +641,24 @@ fn load_pending_http_agents(
     Ok(out)
 }
 
-async fn run_agent_mcp(args: &AgentMcpArgs, engine: &EngineOpts) -> Result<(), String> {
+fn require_static_agent_for_http(
+    is_http: bool,
+    session_mode: McpSessionMode,
+    agent_name: &str,
+) -> Result<(), String> {
+    if is_http && session_mode == McpSessionMode::Dynamic {
+        return Err(format!(
+            "upstream HTTP State token for 'agent:{agent_name}' is bound to a single principal \
+             and cannot spawn dynamic per-session agent actors; pass --static-agent to pin \
+             sessions to 'agent:{agent_name}' (with isolated per-session inbox cursors), or \
+             connect to a direct State target (sqlite://, postgres://, or local path)"
+        ));
+    }
+    Ok(())
+}
+
+/// Dispatches `imp mcp` and `imp agent mcp`.
+pub async fn run_agent_mcp(args: &AgentMcpArgs, engine: &EngineOpts) -> Result<(), String> {
     if let Some(ref sub) = args.command {
         if args.has_serve_flags() {
             return Err(
@@ -638,6 +674,11 @@ async fn run_agent_mcp(args: &AgentMcpArgs, engine: &EngineOpts) -> Result<(), S
     if let Some(ref raw_var) = args.store_token_env {
         let _ = validate_env_var_name("--state-token-env", raw_var)?;
     }
+    let session_mode = if args.static_agent {
+        McpSessionMode::Static
+    } else {
+        McpSessionMode::Dynamic
+    };
     let env = SetupEnv::from_process()?;
     let target = resolve_store_target(args, engine, &env)?;
 
@@ -659,9 +700,11 @@ async fn run_agent_mcp(args: &AgentMcpArgs, engine: &EngineOpts) -> Result<(), S
                 ambient_creds: AmbientCreds::All,
             },
         )?;
+        require_static_agent_for_http(pool_cfg.primary.target.is_http(), session_mode, &name)?;
         let (backend, _) = connect_store_backend(pool_cfg).await?;
         let mut stdio_cfg = ExternalMcpStdioConfig::new(name, backend);
         stdio_cfg.display_name = Some(display_name);
+        stdio_cfg.session_mode = session_mode;
         let shutdown = CancellationToken::new();
         let sig_task = spawn_signal_shutdown(&shutdown);
         let res = serve_external_mcp_stdio(stdio_cfg, shutdown.clone()).await;
@@ -729,6 +772,7 @@ async fn run_agent_mcp(args: &AgentMcpArgs, engine: &EngineOpts) -> Result<(), S
                 }
             })?;
             let is_http = pool_cfg.primary.target.is_http();
+            require_static_agent_for_http(is_http, session_mode, &spec.name)?;
             let connected = connect_store_backend(pool_cfg)
                 .await
                 .map_err(|e| format!("agent '{}': {e}", spec.name))?;
@@ -754,10 +798,15 @@ async fn run_agent_mcp(args: &AgentMcpArgs, engine: &EngineOpts) -> Result<(), S
         agents.push(agent);
     }
 
+    let session_idle_ttl = args
+        .session_idle_ttl_secs
+        .map_or(DEFAULT_SESSION_IDLE_TTL, Duration::from_secs);
     let server = ExternalMcpServer::bind(ExternalMcpConfig {
         bind_addr,
         agents,
         allowed_origins: args.allow_origins.clone(),
+        session_mode,
+        session_idle_ttl,
         ..Default::default()
     })
     .await?;
@@ -770,11 +819,13 @@ async fn run_agent_mcp(args: &AgentMcpArgs, engine: &EngineOpts) -> Result<(), S
             "listen_addr": desc.listen_addr.to_string(),
             "url": desc.endpoint_url,
             "store": store_label,
+            "session_mode": desc.session_mode.as_str(),
             "agents": desc.agents,
         }),
         &format!(
-            "imp agent mcp listening on {} (store: {store_label}, agents: {})",
+            "imp mcp listening on {} (store: {store_label}, session_mode: {}, agents: {})",
             desc.endpoint_url,
+            desc.session_mode.as_str(),
             desc.agents.join(", ")
         ),
     );

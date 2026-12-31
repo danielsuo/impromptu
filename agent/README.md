@@ -29,9 +29,14 @@ to match `imp agent` 1-to-1 while keeping the Rust crate name
   attenuated MCP bridge and per-session bearer-authenticated tool surface for
   supervised peer-agent runtimes.
 - `src/mcp_external/` (`mod.rs`, `auth.rs`, `tools.rs`): External-agent MCP
-  server (`imp agent mcp`) over Streamable HTTP MCP (`/mcp`) and bounded NDJSON
-  stdio MCP, letting external assistants connect as `agent:<name>` peer actors
-  with constant-time SHA-256 bearer-token auth and strict `Origin` checks.
+  server (`imp mcp` / `imp agent mcp`) over Streamable HTTP MCP (`/mcp`) and
+  bounded NDJSON stdio MCP. Dynamically spawns and maintains a dedicated,
+  token-scoped `agent:<prefix>-<12hex>` Store actor and isolated inbox cursor
+  per session UUID (via `Mcp-Session-Id` or the optional `session_id` tool
+  argument, with `DELETE /mcp` and configurable idle-TTL cleanup; pass
+  `--static-agent` to pin to `agent:<name>` with per-session cursors on
+  principal-bound upstream HTTP State servers), enforcing constant-time SHA-256
+  bearer-token auth and strict `Origin` checks.
 - `ui/` (`index.ts`, `agents_model.ts`, `agents_panel.ts`, `agents.css`,
   `dist/`, `tests/`): Agent Runtimes Workbench panel (`agents.runtimes`,
   `?view=runtimes`) for session launch, setup/Secret Vault, inline approvals,

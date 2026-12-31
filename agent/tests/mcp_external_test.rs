@@ -2,10 +2,12 @@
 //! (Streamable HTTP MCP + SSE + stdio NDJSON + `WakeRouter` + multi-agent isolation).
 
 use impromptu_agents::mcp_external::{
-    hash_bearer_token, is_origin_allowed, load_token_registry, mcp_cursor_state_node_id,
-    mint_and_save_agent_entry, normalize_origin, serve_external_mcp_io,
+    derive_session_agent_name, hash_bearer_token, is_origin_allowed, load_token_registry,
+    mcp_cursor_state_node_id, mcp_session_cursor_state_node_id, mint_and_save_agent_entry,
+    normalize_origin, render_stdio_client_config, serve_external_mcp_io,
     validate_external_agent_name, ExternalMcpAgent, ExternalMcpConfig, ExternalMcpServer,
-    ExternalMcpStdioConfig, MintAgentEntryRequest, DEFAULT_AGENT_STALE_SECS,
+    ExternalMcpStdioConfig, McpSessionMode, MintAgentEntryRequest, SessionUuid,
+    DEFAULT_AGENT_STALE_SECS, JSONRPC_SESSION_FORBIDDEN, JSONRPC_SESSION_LIMIT,
     MCP_AGENT_TOKEN_PREFIX,
 };
 use impromptu_agents::{
@@ -14,8 +16,9 @@ use impromptu_agents::{
     MCP_PROTOCOL_VERSION_2025, MCP_SESSION_ID_HEADER,
 };
 use impromptu_core::state::{
-    Caller, CommitError, CommitMeta, CommitOp, CommitResult, Handle, NodePutReq, Precondition,
-    StoreBackend, StoreBackendExt, StoreRead, StoreReadResult, StoreSubscription, TableSchema,
+    Caller, CommitError, CommitMeta, CommitOp, CommitResult, Handle, NodePutReq, NodeQuery,
+    Precondition, StoreBackend, StoreBackendExt, StoreRead, StoreReadResult, StoreSubscription,
+    TableSchema,
 };
 use impromptu_store::{in_memory_store, Store};
 use impromptu_swarm::{
@@ -116,7 +119,36 @@ async fn mcp_init(client: &Client, url: &str, token: &str, client_name: &str) ->
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.get("error").is_none(), "initialize error: {body}");
     let sid = sid.expect("Mcp-Session-Id header on initialize");
+    assert_eq!(
+        SessionUuid::parse(&sid).expect("valid UUID session header").as_str(),
+        sid
+    );
+    assert_eq!(body["result"]["_meta"]["session_id"], sid, "{body}");
     (sid, body)
+}
+
+fn init_agent(init: &Value) -> (String, String) {
+    let meta = &init["result"]["_meta"];
+    let agent_id = meta["agent_id"].as_str().expect("meta.agent_id").to_string();
+    let agent_name = meta["agent_name"]
+        .as_str()
+        .expect("meta.agent_name")
+        .to_string();
+    assert_eq!(agent_id, format!("agent:{agent_name}"));
+    (agent_id, agent_name)
+}
+
+fn count_mcp_actors(backend: &dyn StoreBackend) -> usize {
+    backend
+        .node_query(NodeQuery {
+            tags: vec!["actor".into(), "mcp".into()],
+            limit: Some(200),
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .filter(|n| !n.deleted)
+        .count()
 }
 
 async fn mcp_call_tool(
@@ -431,17 +463,30 @@ async fn multi_muse_auth_isolation_presence_and_lifecycle() {
         "{body_native}"
     );
 
-    // Connect muse-a (with 2 sessions) and muse-b concurrently.
-    let (sid_a1, init_a) = mcp_init(&client, &url, TOK_A, "meta-muse").await;
-    assert_eq!(init_a["result"]["protocolVersion"], MCP_PROTOCOL_VERSION_2025);
-    assert!(init_a["result"]["instructions"]
-        .as_str()
-        .unwrap()
-        .contains("agent:muse-a"));
-    let (sid_a2, _) = mcp_init(&client, &url, TOK_A, "meta-muse").await;
-    let (sid_b, _) = mcp_init(&client, &url, TOK_B, "meta-muse").await;
+    // Connect muse-a (with 2 sessions -> 2 distinct dynamic actors) and muse-b concurrently.
+    let (sid_a1, init_a1) = mcp_init(&client, &url, TOK_A, "meta-muse").await;
+    let (agent_a1, name_a1) = init_agent(&init_a1);
+    assert_eq!(init_a1["result"]["protocolVersion"], MCP_PROTOCOL_VERSION_2025);
+    assert_eq!(init_a1["result"]["_meta"]["session_mode"], "dynamic");
+    assert!(agent_a1.starts_with("agent:muse-a-"), "{agent_a1}");
+    let instr = init_a1["result"]["instructions"].as_str().unwrap();
+    assert!(instr.contains(&agent_a1) && instr.contains(&format!("@{name_a1}")), "{instr}");
+    assert!(instr.contains(&sid_a1), "{instr}");
+    assert!(instr.contains("Reuse this session_id UUID"), "{instr}");
+    assert!(instr.contains("brand-new UUID"), "{instr}");
+    assert!(instr.contains("Mcp-Session-Id"), "{instr}");
+
+    let (sid_a2, init_a2) = mcp_init(&client, &url, TOK_A, "meta-muse").await;
+    let (agent_a2, _) = init_agent(&init_a2);
+    let (sid_b, init_b) = mcp_init(&client, &url, TOK_B, "meta-muse").await;
+    let (agent_b, _) = init_agent(&init_b);
     assert_ne!(sid_a1, sid_a2);
     assert_ne!(sid_a1, sid_b);
+    assert_ne!(agent_a1, agent_a2);
+    assert!(agent_a2.starts_with("agent:muse-a-"), "{agent_a2}");
+    assert!(agent_b.starts_with("agent:muse-b-"), "{agent_b}");
+    // No phantom base actor node is created in dynamic mode.
+    assert!(actor_get(backend.as_ref(), "agent:muse-a").unwrap().is_none());
 
     // Allowlisted Origin passes on initialized session.
     assert_eq!(
@@ -458,25 +503,45 @@ async fn multi_muse_auth_isolation_presence_and_lifecycle() {
         StatusCode::OK
     );
 
-    // Verify first-class Store actor nodes & online presence.
+    // Verify first-class Store actor nodes, session metadata, & online presence.
     let now = backend.now_ms();
-    let actor_a = actor_get(backend.as_ref(), "agent:muse-a")
+    let actor_a1 = actor_get(backend.as_ref(), &agent_a1)
         .unwrap()
-        .expect("muse-a actor");
+        .expect("muse-a1 actor");
     for tag in ["actor", "agent", "mcp", "runtime:mcp"] {
-        assert!(actor_a.tags.iter().any(|t| t == tag), "missing {tag}");
+        assert!(actor_a1.tags.iter().any(|t| t == tag), "missing {tag}");
     }
-    assert_eq!(actor_a.spec["runtime"], "mcp");
-    assert_eq!(actor_a.spec["display_name"], "Muse Personal");
-    assert_eq!(actor_a.meta["mcp_client_name"], "meta-muse");
-    assert!(eval_actor_liveness(&actor_a, DEFAULT_AGENT_STALE_SECS, now).0);
-    assert!(is_roster_visible_actor(&actor_a, DEFAULT_AGENT_STALE_SECS, now));
-    let hb_before = actor_a.heartbeat_ms.expect("initial heartbeat_ms");
+    assert!(actor_a1
+        .tags
+        .iter()
+        .any(|t| t == &format!("mcp_session:{sid_a1}")));
+    assert_eq!(actor_a1.spec["runtime"], "mcp");
+    assert!(actor_a1.spec["display_name"]
+        .as_str()
+        .unwrap()
+        .starts_with("Muse Personal ("));
+    assert_eq!(actor_a1.meta["mcp_client_name"], "meta-muse");
+    assert_eq!(actor_a1.meta["mcp_session_id"], sid_a1);
+    assert_eq!(actor_a1.meta["token_label"], "muse-a");
+    assert!(actor_a1.meta["connected_at"].as_i64().is_some_and(|t| t > 0));
+    assert!(actor_a1.meta["last_seen_at"].as_i64().is_some_and(|t| t > 0));
+    let fp = actor_a1.meta["mcp_token_fingerprint"].as_str().unwrap();
+    assert_eq!(fp.len(), 32);
+    let raw_digest_hex: String = hash_bearer_token(TOK_A)
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let meta_str = actor_a1.meta.to_string();
+    assert!(!meta_str.contains(&raw_digest_hex) && !meta_str.contains(TOK_A));
+    assert!(eval_actor_liveness(&actor_a1, DEFAULT_AGENT_STALE_SECS, now).0);
+    assert!(is_roster_visible_actor(&actor_a1, DEFAULT_AGENT_STALE_SECS, now));
+    let hb_before = actor_a1.heartbeat_ms.expect("initial heartbeat_ms");
 
     // Periodic heartbeat advances heartbeat_ms.
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        let cur = actor_get(backend.as_ref(), "agent:muse-a")
+        let cur = actor_get(backend.as_ref(), &agent_a1)
             .unwrap()
             .unwrap()
             .heartbeat_ms
@@ -488,19 +553,36 @@ async fn multi_muse_auth_isolation_presence_and_lifecycle() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
-    // list_agents shows muse-a, muse-b, native-w1 and never leaks spec.cwd.
+    // list_agents shows a1, a2, b, native-w1, echoes active session, and never leaks
+    // spec.cwd, other sessions' UUIDs, or token fingerprints.
     let listed = unwrap_tool_ok(
         &mcp_call_tool(&client, &url, TOK_A, Some(&sid_a1), 2, "list_agents", json!({})).await,
     );
+    assert_eq!(listed["session_id"], sid_a1);
+    assert_eq!(listed["agent_id"], agent_a1);
     let listed_str = listed.to_string();
     assert!(!listed_str.contains("/secret/host/path"), "{listed_str}");
-    assert_eq!(listed["count"], 3);
+    assert!(!listed_str.contains(&sid_b), "{listed_str}");
+    assert!(!listed_str.contains(fp), "{listed_str}");
+    assert_eq!(listed["count"], 4);
 
-    // Cross-agent session isolation: muse-b cannot POST, GET, or DELETE muse-a's session.
+    // Cross-agent session isolation: muse-b cannot POST, initialize, GET, or DELETE muse-a's session.
     assert_eq!(
         mcp_post(&client, &url, TOK_B, Some(&sid_a1), ping.clone())
             .await
             .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        mcp_post(
+            &client,
+            &url,
+            TOK_B,
+            Some(&sid_a1),
+            json!({ "jsonrpc": "2.0", "id": 9, "method": "initialize", "params": {} }),
+        )
+        .await
+        .0,
         StatusCode::NOT_FOUND
     );
     assert_eq!(
@@ -537,7 +619,7 @@ async fn multi_muse_auth_isolation_presence_and_lifecycle() {
         StatusCode::BAD_REQUEST
     );
 
-    // Deleting sid_a1 keeps muse-a online (sid_a2 still active); reusing sid_a1 -> 404.
+    // Deleting sid_a1 marks agent_a1 offline/ended while agent_a2 stays online; reusing sid_a1 -> 404.
     assert_eq!(
         client
             .delete(&url)
@@ -553,14 +635,25 @@ async fn multi_muse_auth_isolation_presence_and_lifecycle() {
         mcp_post(&client, &url, TOK_A, Some(&sid_a1), ping).await.0,
         StatusCode::NOT_FOUND
     );
-    assert!(
-        !actor_get(backend.as_ref(), "agent:muse-a")
-            .unwrap()
-            .unwrap()
-            .offline
+    assert_eq!(
+        mcp_post(
+            &client,
+            &url,
+            TOK_A,
+            Some(&sid_a1),
+            json!({ "jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {} }),
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
     );
+    let ended_a1 = actor_get(backend.as_ref(), &agent_a1).unwrap().unwrap();
+    assert!(ended_a1.offline);
+    assert_eq!(ended_a1.meta["mcp_session_end_reason"], "deleted");
+    assert!(ended_a1.meta["mcp_session_ended_at"].as_i64().is_some());
+    assert!(!actor_get(backend.as_ref(), &agent_a2).unwrap().unwrap().offline);
 
-    // Deleting sid_a2 marks muse-a offline while muse-b stays online.
+    // Deleting sid_a2 marks agent_a2 offline while agent_b stays online.
     assert_eq!(
         client
             .delete(&url)
@@ -572,27 +665,14 @@ async fn multi_muse_auth_isolation_presence_and_lifecycle() {
             .status(),
         StatusCode::NO_CONTENT
     );
-    assert!(
-        actor_get(backend.as_ref(), "agent:muse-a")
-            .unwrap()
-            .unwrap()
-            .offline
-    );
-    assert!(
-        !actor_get(backend.as_ref(), "agent:muse-b")
-            .unwrap()
-            .unwrap()
-            .offline
-    );
+    assert!(actor_get(backend.as_ref(), &agent_a2).unwrap().unwrap().offline);
+    assert!(!actor_get(backend.as_ref(), &agent_b).unwrap().unwrap().offline);
 
-    // Graceful shutdown marks muse-b offline.
+    // Graceful shutdown marks agent_b offline with end reason "shutdown".
     server.shutdown().await;
-    assert!(
-        actor_get(backend.as_ref(), "agent:muse-b")
-            .unwrap()
-            .unwrap()
-            .offline
-    );
+    let ended_b = actor_get(backend.as_ref(), &agent_b).unwrap().unwrap();
+    assert!(ended_b.offline);
+    assert_eq!(ended_b.meta["mcp_session_end_reason"], "shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -658,8 +738,10 @@ async fn bidirectional_round_trip_with_real_wake_router_and_sse() {
     let url = server.descriptor().endpoint_url.clone();
     let client = http_client();
 
-    let (sid_a, _) = mcp_init(&client, &url, TOK_A, "meta-muse").await;
-    let (sid_b, _) = mcp_init(&client, &url, TOK_B, "meta-muse").await;
+    let (sid_a, init_a) = mcp_init(&client, &url, TOK_A, "meta-muse").await;
+    let (agent_a, name_a) = init_agent(&init_a);
+    let (sid_b, init_b) = mcp_init(&client, &url, TOK_B, "meta-muse").await;
+    let (_, name_b) = init_agent(&init_b);
 
     // Notification -> 202 Accepted.
     let (notif_status, _, _) = mcp_post(
@@ -704,6 +786,22 @@ async fn bidirectional_round_trip_with_real_wake_router_and_sse() {
     .map(str::to_string)
     .collect();
     assert_eq!(names, expected);
+    for tool in list_resp["result"]["tools"].as_array().unwrap() {
+        let tname = tool["name"].as_str().unwrap();
+        let desc = tool["description"].as_str().unwrap();
+        assert!(
+            desc.contains("session_id") && desc.contains("fresh agent session"),
+            "tool {tname} missing session_id guidance: {desc}"
+        );
+        let prop = &tool["inputSchema"]["properties"]["session_id"];
+        assert_eq!(prop["format"], "uuid", "tool {tname}: {prop}");
+        assert_eq!(prop["type"], json!(["string", "null"]), "tool {tname}: {prop}");
+        let pdesc = prop["description"].as_str().unwrap();
+        assert!(
+            pdesc.contains("Reuse") && pdesc.contains("brand-new UUID"),
+            "tool {tname}: {pdesc}"
+        );
+    }
 
     // Forbidden fs/shell and non-external tools fail closed with -32601.
     for forbidden in [
@@ -752,12 +850,14 @@ async fn bidirectional_round_trip_with_real_wake_router_and_sse() {
     let thread_id = posted["thread_id"].as_str().unwrap().to_string();
     let msg_id = posted["message_id"].as_str().unwrap().to_string();
     let post_seq = posted["seq"].as_u64().unwrap();
-    assert_eq!(posted["author"], "agent:muse-a");
+    assert_eq!(posted["author"], agent_a);
     assert_eq!(posted["channel"], "main");
+    assert_eq!(posted["session_id"], sid_a);
+    assert_eq!(posted["agent_id"], agent_a);
 
     let node = backend.node_get(&msg_id).unwrap().expect("message in store");
-    assert_eq!(node.owner, "agent:muse-a");
-    assert_eq!(node.body["author"], "agent:muse-a");
+    assert_eq!(node.owner, agent_a);
+    assert_eq!(node.body["author"], agent_a);
     assert!(node.has_tag("message"));
     assert!(node.has_tag("channel:main"));
     assert!(node.has_tag(&format!("thread:{thread_id}")));
@@ -842,13 +942,14 @@ async fn bidirectional_round_trip_with_real_wake_router_and_sse() {
     let alice_c = alice.clone();
     let lead_c = lead.clone();
     let tid_c = thread_id.clone();
+    let name_a_c = name_a.clone();
     tokio::task::spawn_blocking(move || {
         // Separate thread mention from human:alice (must NOT be swallowed by thread-scoped wait).
         reply_in_store(
             st_c.as_ref(),
             &alice_c,
             ReplyReq {
-                body: "@muse-a also check #research later".into(),
+                body: format!("@{name_a_c} also check #research later"),
                 channel: Some("research".into()),
                 ..Default::default()
             },
@@ -859,7 +960,7 @@ async fn bidirectional_round_trip_with_real_wake_router_and_sse() {
             st_c.as_ref(),
             &lead_c,
             ReplyReq {
-                body: format!("@muse-a analysis of X complete (echo {TOK_A})"),
+                body: format!("@{name_a_c} analysis of X complete (echo {TOK_A})"),
                 thread_id: Some(tid_c),
                 ..Default::default()
             },
@@ -898,7 +999,7 @@ async fn bidirectional_round_trip_with_real_wake_router_and_sse() {
         &mcp_call_tool(&client, &url, TOK_A, Some(&sid_a), 7, "check_messages", json!({})).await,
     );
     assert_eq!(inbox_a["count"], 2, "{inbox_a}");
-    let cursor_id = mcp_cursor_state_node_id("agent:muse-a").unwrap();
+    let cursor_id = mcp_cursor_state_node_id(&agent_a).unwrap();
     let cursor_ver = backend.node_get(&cursor_id).unwrap().unwrap().version;
 
     // Second check_messages returns 0 and does NOT self-amplify cursor writes.
@@ -911,17 +1012,19 @@ async fn bidirectional_round_trip_with_real_wake_router_and_sse() {
         cursor_ver
     );
 
-    // Seed private, owner_only, and people-only messages (even mentioning @muse-b).
+    // Seed private, owner_only, and people-only messages (even mentioning muse-b's session).
     let st_vis = Arc::clone(&backend);
     let alice_vis = alice.clone();
+    let agent_a_vis = agent_a.clone();
+    let name_b_vis = name_b.clone();
     tokio::task::spawn_blocking(move || {
         st_vis
             .node_put(
-                &Caller::new("agent:muse-a"),
+                &Caller::new(&agent_a_vis),
                 NodePutReq {
                     id: Some("msg-priv-a".into()),
                     tags: vec!["message".into(), "channel:main".into(), "visibility:private".into()],
-                    body: json!({ "text": "secret @muse-b", "author": "agent:muse-a", "channel": "main" }),
+                    body: json!({ "text": format!("secret @{name_b_vis}"), "author": agent_a_vis, "channel": "main" }),
                     expected_version: None,
                 },
             )
@@ -932,7 +1035,7 @@ async fn bidirectional_round_trip_with_real_wake_router_and_sse() {
                 NodePutReq {
                     id: Some("msg-owner-only".into()),
                     tags: vec!["message".into(), "channel:main".into(), "visibility:owner_only".into()],
-                    body: json!({ "text": "owner secret @muse-b", "author": "human:alice", "channel": "main" }),
+                    body: json!({ "text": format!("owner secret @{name_b_vis}"), "author": "human:alice", "channel": "main" }),
                     expected_version: None,
                 },
             )
@@ -943,7 +1046,7 @@ async fn bidirectional_round_trip_with_real_wake_router_and_sse() {
                 NodePutReq {
                     id: Some("msg-people-only".into()),
                     tags: vec!["message".into(), "channel:main".into(), "audience:people".into()],
-                    body: json!({ "text": "humans only @muse-b", "author": "human:alice", "channel": "main" }),
+                    body: json!({ "text": format!("humans only @{name_b_vis}"), "author": "human:alice", "channel": "main" }),
                     expected_version: None,
                 },
             )
@@ -1009,7 +1112,7 @@ async fn bidirectional_round_trip_with_real_wake_router_and_sse() {
         )
         .await,
     );
-    assert_eq!(replied["author"], "agent:muse-a");
+    assert_eq!(replied["author"], agent_a);
     let thread = unwrap_tool_ok(
         &mcp_call_tool(
             &client,
@@ -1082,7 +1185,8 @@ async fn task_delegation_and_privilege_guards() {
     .unwrap();
     let url = server.descriptor().endpoint_url.clone();
     let client = http_client();
-    let (sid_a, _) = mcp_init(&client, &url, TOK_A, "meta-muse").await;
+    let (sid_a, init_a) = mcp_init(&client, &url, TOK_A, "meta-muse").await;
+    let (agent_a, _) = init_agent(&init_a);
     let (sid_b, _) = mcp_init(&client, &url, TOK_B, "meta-muse").await;
 
     let created = unwrap_tool_ok(
@@ -1119,7 +1223,7 @@ async fn task_delegation_and_privilege_guards() {
         .await,
     );
     assert_eq!(fetched["found"], true);
-    assert_eq!(fetched["task"]["owner"], "agent:muse-a");
+    assert_eq!(fetched["task"]["owner"], agent_a);
     assert_eq!(fetched["task"]["body"]["status"], "todo");
     assert_eq!(fetched["task"]["body"]["owner"], "agent:lead");
     let edges = backend
@@ -1244,12 +1348,24 @@ async fn stdio_ndjson_transport_e2e() {
     )
     .await;
     assert_eq!(init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION_2025);
-    let actor = actor_get(backend.as_ref(), "agent:muse-stdio")
+    let stdio_sid = init["result"]["_meta"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(SessionUuid::parse(&stdio_sid).is_ok(), "{stdio_sid}");
+    let (stdio_agent, _) = init_agent(&init);
+    assert!(stdio_agent.starts_with("agent:muse-stdio-"), "{stdio_agent}");
+    let actor = actor_get(backend.as_ref(), &stdio_agent)
         .unwrap()
         .expect("stdio actor");
     assert!(!actor.offline);
-    assert_eq!(actor.spec["display_name"], "Local Muse");
+    assert!(actor.spec["display_name"]
+        .as_str()
+        .unwrap()
+        .starts_with("Local Muse ("));
     assert_eq!(actor.meta["mcp_client_name"], "cli-muse");
+    assert_eq!(actor.meta["mcp_session_id"], stdio_sid);
+    assert_eq!(actor.meta["token_label"], "muse-stdio");
 
     // Notification emits no response; next line is the tools/list response (id=2).
     client_tx
@@ -1276,7 +1392,32 @@ async fn stdio_ndjson_transport_e2e() {
         }),
     )
     .await;
-    assert_eq!(unwrap_tool_ok(&post)["author"], "agent:muse-stdio");
+    let post_ok = unwrap_tool_ok(&post);
+    assert_eq!(post_ok["author"], stdio_agent);
+    assert_eq!(post_ok["session_id"], stdio_sid);
+    assert_eq!(post_ok["agent_id"], stdio_agent);
+
+    // Passing a fresh session_id UUID over stdio spawns a second distinct actor.
+    let stdio_sid2 = SessionUuid::new_v4().unwrap();
+    let post2 = send_recv(
+        &mut client_tx,
+        &mut lines,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": {
+                "name": "post_message",
+                "arguments": { "content": "hello from stdio session 2", "session_id": stdio_sid2.as_str() }
+            }
+        }),
+    )
+    .await;
+    let post2_ok = unwrap_tool_ok(&post2);
+    let stdio_agent2 = post2_ok["agent_id"].as_str().unwrap().to_string();
+    assert_eq!(post2_ok["session_id"], stdio_sid2.as_str());
+    assert_eq!(post2_ok["author"], stdio_agent2);
+    assert_ne!(stdio_agent2, stdio_agent);
 
     // Oversized line (> 1 MiB) returns -32600 and server stays healthy for next ping.
     let mut huge = vec![b'x'; MAX_MCP_BODY_BYTES + 16];
@@ -1299,7 +1440,7 @@ async fn stdio_ndjson_transport_e2e() {
         .commit(
             &[],
             &[CommitOp::AddTags {
-                id: "agent:muse-stdio".into(),
+                id: stdio_agent.clone(),
                 tags: vec!["disabled".into()],
                 actor: "human:alice".into(),
             }],
@@ -1342,22 +1483,18 @@ async fn stdio_ndjson_transport_e2e() {
         .commit(
             &[],
             &[CommitOp::RemoveTags {
-                id: "agent:muse-stdio".into(),
+                id: stdio_agent.clone(),
                 tags: vec!["disabled".into()],
                 actor: "human:alice".into(),
             }],
         )
         .unwrap();
 
-    // Closing stdin cleanly exits and marks agent:muse-stdio offline.
+    // Closing stdin cleanly exits and marks every spawned stdio session actor offline.
     drop(client_tx);
     task.await.unwrap().expect("stdio exit ok");
-    assert!(
-        actor_get(backend.as_ref(), "agent:muse-stdio")
-            .unwrap()
-            .unwrap()
-            .offline
-    );
+    assert!(actor_get(backend.as_ref(), &stdio_agent).unwrap().unwrap().offline);
+    assert!(actor_get(backend.as_ref(), &stdio_agent2).unwrap().unwrap().offline);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1369,7 +1506,8 @@ async fn cursor_pagination_stops_at_limit_and_idle_session_reaps() {
             ExternalMcpAgent::from_plaintext_token("muse-a", None, TOK_A, Arc::clone(&backend))
                 .unwrap(),
         ],
-        heartbeat_interval: Duration::from_millis(40),
+        // Long heartbeat_interval proves the idle reaper ticks at min(heartbeat, ttl / 2).
+        heartbeat_interval: Duration::from_secs(60),
         session_idle_ttl: Duration::from_millis(250),
         ..Default::default()
     })
@@ -1377,9 +1515,12 @@ async fn cursor_pagination_stops_at_limit_and_idle_session_reaps() {
     .unwrap();
     let url = server.descriptor().endpoint_url.clone();
     let client = http_client();
-    let (sid, _) = mcp_init(&client, &url, TOK_A, "meta-muse").await;
+    let (sid, init) = mcp_init(&client, &url, TOK_A, "meta-muse").await;
+    let (agent_a, name_a) = init_agent(&init);
 
     let st = Arc::clone(&backend);
+    let agent_a_c = agent_a.clone();
+    let name_a_c = name_a.clone();
     tokio::task::spawn_blocking(move || {
         let alice = Caller::human("alice").unwrap();
         for i in 1..=3 {
@@ -1396,7 +1537,7 @@ async fn cursor_pagination_stops_at_limit_and_idle_session_reaps() {
                         tags: vec!["message".into(), "channel:main".into(), format!("thread:{id}")],
                         owner: "human:alice".into(),
                         body: json!({
-                            "text": format!("@muse-a item {i}"),
+                            "text": format!("@{name_a_c} item {i}"),
                             "author": "human:alice",
                             "channel": "main",
                         }),
@@ -1404,8 +1545,8 @@ async fn cursor_pagination_stops_at_limit_and_idle_session_reaps() {
                     CommitOp::EmitEvent {
                         kind: "message".into(),
                         actor: "human:alice".into(),
-                        target: "agent:muse-a".into(),
-                        payload: json!({ "message_id": id, "body": format!("@muse-a item {i}") }),
+                        target: agent_a_c.clone(),
+                        payload: json!({ "message_id": id, "body": format!("@{name_a_c} item {i}") }),
                     },
                 ],
             )
@@ -1435,14 +1576,13 @@ async fn cursor_pagination_stops_at_limit_and_idle_session_reaps() {
     }
     assert_eq!(seen, vec!["msg-page-1", "msg-page-2", "msg-page-3"]);
 
-    // Idle session is reaped and agent:muse-a transitions to offline.
+    // Idle session is reaped and its spawned actor transitions to offline ("idle_timeout").
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        if actor_get(backend.as_ref(), "agent:muse-a")
-            .unwrap()
-            .unwrap()
-            .offline
-        {
+        let cur = actor_get(backend.as_ref(), &agent_a).unwrap().unwrap();
+        if cur.offline {
+            assert_eq!(cur.meta["mcp_session_end_reason"], "idle_timeout");
+            assert!(cur.meta["mcp_session_ended_at"].as_i64().is_some());
             break;
         }
         assert!(Instant::now() < deadline, "idle session was not reaped");
@@ -1460,6 +1600,26 @@ async fn cursor_pagination_stops_at_limit_and_idle_session_reaps() {
         .0,
         StatusCode::NOT_FOUND
     );
+
+    // Reconnecting via initialize with the same Mcp-Session-Id resumes the exact actor & cursor.
+    let (res_st, res_sid, res_body) = mcp_post(
+        &client,
+        &url,
+        TOK_A,
+        Some(&sid),
+        json!({ "jsonrpc": "2.0", "id": 100, "method": "initialize", "params": {} }),
+    )
+    .await;
+    assert_eq!(res_st, StatusCode::OK, "{res_body}");
+    assert_eq!(res_sid.as_deref(), Some(sid.as_str()));
+    assert_eq!(init_agent(&res_body).0, agent_a);
+    let resumed_actor = actor_get(backend.as_ref(), &agent_a).unwrap().unwrap();
+    assert!(!resumed_actor.offline);
+    assert!(resumed_actor.meta.get("mcp_session_end_reason").is_none());
+    let after_resume = unwrap_tool_ok(
+        &mcp_call_tool(&client, &url, TOK_A, Some(&sid), 101, "check_messages", json!({})).await,
+    );
+    assert_eq!(after_resume["count"], 0, "{after_resume}");
 
     server.shutdown().await;
 }
@@ -1484,10 +1644,12 @@ async fn housekeeping_wall_advances_cursor_and_does_not_stall_wait() {
     .unwrap();
     let url = server.descriptor().endpoint_url.clone();
     let client = http_client();
-    let (sid_a, _) = mcp_init(&client, &url, TOK_A, "MuseA").await;
-    let (sid_b, _) = mcp_init(&client, &url, TOK_B, "MuseB").await;
+    let (sid_a, init_a) = mcp_init(&client, &url, TOK_A, "MuseA").await;
+    let (agent_a, name_a) = init_agent(&init_a);
+    let (sid_b, init_b) = mcp_init(&client, &url, TOK_B, "MuseB").await;
+    let (_, name_b) = init_agent(&init_b);
 
-    let cursor_id_a = mcp_cursor_state_node_id("agent:muse-a").unwrap();
+    let cursor_id_a = mcp_cursor_state_node_id(&agent_a).unwrap();
     let before_cursor = backend
         .node_get(&cursor_id_a)
         .unwrap()
@@ -1516,7 +1678,7 @@ async fn housekeeping_wall_advances_cursor_and_does_not_stall_wait() {
         store.as_ref(),
         &alice,
         ReplyReq {
-            body: "@muse-a @muse-b after the wall".into(),
+            body: format!("@{name_a} @{name_b} after the wall"),
             channel: Some("main".into()),
             ..Default::default()
         },
@@ -1690,18 +1852,19 @@ async fn http_403_poison_pill_and_inbox_nodes_do_not_wedge_scan() {
     .unwrap();
     let url = server.descriptor().endpoint_url.clone();
     let client = http_client();
-    let (sid, _) = mcp_init(&client, &url, TOK_A, "MuseA").await;
+    let (sid, init) = mcp_init(&client, &url, TOK_A, "MuseA").await;
+    let (_, name_a) = init_agent(&init);
 
     for (id, tags, text) in [
-        ("msg-forbidden", vec!["message", "channel:main"], "@muse-a blocked 1"),
-        ("msg-scoped", vec!["message", "channel:main"], "@muse-a blocked 2"),
-        ("inbox:ns:other", vec!["inbox"], "@muse-a inbox"),
+        ("msg-forbidden", vec!["message", "channel:main"], format!("@{name_a} blocked 1")),
+        ("msg-scoped", vec!["message", "channel:main"], format!("@{name_a} blocked 2")),
+        ("inbox:ns:other", vec!["inbox"], format!("@{name_a} inbox")),
         (
             "msg-in-http-hidden",
             vec!["message", "channel:http-hidden"],
-            "@muse-a hidden ch",
+            format!("@{name_a} hidden ch"),
         ),
-        ("msg-ok", vec!["message", "channel:main"], "@muse-a visible"),
+        ("msg-ok", vec!["message", "channel:main"], format!("@{name_a} visible")),
     ] {
         backend
             .node_put(
@@ -1813,7 +1976,8 @@ async fn hidden_channel_visibility_markers_and_revocation_guards() {
     assert!(b_sid.is_none(), "{b_body}");
     assert_eq!(b_body["error"]["code"], JSONRPC_INTERNAL_ERROR, "{b_body}");
 
-    let (sid_a, _) = mcp_init(&client, &url, TOK_A, "MuseA").await;
+    let (sid_a, init_a) = mcp_init(&client, &url, TOK_A, "MuseA").await;
+    let (agent_a, name_a) = init_agent(&init_a);
 
     // Seed hidden-channel messages (including a child tagged channel:main whose root is
     // in channel:secret), body-level visibility markers, and a hidden-channel task.
@@ -1823,7 +1987,7 @@ async fn hidden_channel_visibility_markers_and_revocation_guards() {
             NodePutReq {
                 id: Some("msg-secret".into()),
                 tags: vec!["message".into(), "channel:secret".into()],
-                body: json!({ "body": "@muse-a top secret", "channel": "secret" }),
+                body: json!({ "body": format!("@{name_a} top secret"), "channel": "secret" }),
                 expected_version: None,
             },
         )
@@ -1834,7 +1998,7 @@ async fn hidden_channel_visibility_markers_and_revocation_guards() {
             NodePutReq {
                 id: Some("msg-secret-child".into()),
                 tags: vec!["message".into(), "channel:main".into()],
-                body: json!({ "body": "@muse-a child", "thread_id": "msg-secret" }),
+                body: json!({ "body": format!("@{name_a} child"), "thread_id": "msg-secret" }),
                 expected_version: None,
             },
         )
@@ -1853,7 +2017,7 @@ async fn hidden_channel_visibility_markers_and_revocation_guards() {
             NodePutReq {
                 id: Some("msg-body-tags-priv".into()),
                 tags: vec!["message".into(), "channel:main".into()],
-                body: json!({ "body": "@muse-a hidden1", "tags": ["visibility:private"] }),
+                body: json!({ "body": format!("@{name_a} hidden1"), "tags": ["visibility:private"] }),
                 expected_version: None,
             },
         )
@@ -1864,7 +2028,7 @@ async fn hidden_channel_visibility_markers_and_revocation_guards() {
             NodePutReq {
                 id: Some("msg-body-vis-prefixed".into()),
                 tags: vec!["message".into(), "channel:main".into()],
-                body: json!({ "body": "@muse-a hidden2", "visibility": "visibility:owner_only" }),
+                body: json!({ "body": format!("@{name_a} hidden2"), "visibility": "visibility:owner_only" }),
                 expected_version: None,
             },
         )
@@ -1996,7 +2160,7 @@ async fn hidden_channel_visibility_markers_and_revocation_guards() {
         .commit(
             &[],
             &[CommitOp::AddTags {
-                id: "agent:muse-a".into(),
+                id: agent_a.clone(),
                 tags: vec!["status:suspended".into()],
                 actor: "human:alice".into(),
             }],
@@ -2008,7 +2172,7 @@ async fn hidden_channel_visibility_markers_and_revocation_guards() {
             NodePutReq {
                 id: Some("msg-after-revoke".into()),
                 tags: vec!["message".into(), "channel:main".into()],
-                body: json!({ "body": "@muse-a should not arrive" }),
+                body: json!({ "body": format!("@{name_a} should not arrive") }),
                 expected_version: None,
             },
         )
@@ -2025,6 +2189,8 @@ async fn hidden_channel_visibility_markers_and_revocation_guards() {
     )
     .await;
     assert_eq!(denied_read["result"]["isError"], true, "{denied_read}");
+    assert_eq!(denied_read["result"]["_meta"]["session_id"], sid_a);
+    assert_eq!(denied_read["result"]["_meta"]["agent_id"], agent_a);
     let denied_check =
         mcp_call_tool(&client, &url, TOK_A, Some(&sid_a), 11, "check_messages", json!({})).await;
     assert_eq!(denied_check["result"]["isError"], true, "{denied_check}");
@@ -2034,6 +2200,638 @@ async fn hidden_channel_visibility_markers_and_revocation_guards() {
         .expect("SSE closes after revocation")
         .unwrap();
     assert!(eof.is_none(), "expected SSE EOF, got {eof:?}");
+
+    server.shutdown().await;
+}
+
+#[test]
+fn session_uuid_validation_and_derivation_guards() {
+    let v4 = SessionUuid::new_v4().unwrap();
+    let s = v4.as_str();
+    assert_eq!(s.len(), 36);
+    assert_eq!(s.as_bytes()[14], b'4', "{s}");
+    assert!(matches!(s.as_bytes()[19], b'8' | b'9' | b'a' | b'b'), "{s}");
+    assert_eq!(SessionUuid::parse(&s.to_ascii_uppercase()).unwrap(), v4);
+
+    // Same-millisecond UUIDv7s share the first 12 hex chars yet derive distinct agent slugs.
+    let v7_a = SessionUuid::parse("0195a8f0-7c12-7abc-8def-000000000001").unwrap();
+    let v7_b = SessionUuid::parse("0195a8f0-7c12-7abc-8def-000000000002").unwrap();
+    let digest_a = hash_bearer_token(TOK_A).unwrap();
+    let digest_b = hash_bearer_token(TOK_B).unwrap();
+    let name_a = derive_session_agent_name("muse", &digest_a, &v7_a).unwrap();
+    let name_b = derive_session_agent_name("muse", &digest_a, &v7_b).unwrap();
+    assert_ne!(name_a, name_b);
+    assert_eq!(
+        name_a,
+        derive_session_agent_name("muse", &digest_a, &v7_a).unwrap()
+    );
+    assert_ne!(
+        name_a,
+        derive_session_agent_name("muse", &digest_b, &v7_a).unwrap()
+    );
+
+    // 64-byte token labels truncate cleanly to <= 64 bytes and strip trailing '-' so
+    // they never fabricate an owned-namespace `--` delimiter.
+    let long_with_dash = format!("{}-{}z", "a".repeat(50), "b".repeat(12));
+    assert_eq!(long_with_dash.len(), 64);
+    let derived_long = derive_session_agent_name(&long_with_dash, &digest_a, &v4).unwrap();
+    assert!(derived_long.len() <= 64, "{derived_long}");
+    assert!(!derived_long.contains("--"), "{derived_long}");
+
+    // Owned-namespace prefix stays preserved.
+    let owned = derive_session_agent_name("alice--muse", &digest_a, &v4).unwrap();
+    assert!(owned.starts_with("alice--muse-"), "{owned}");
+
+    for bad in [
+        "",
+        "   ",
+        "not-a-uuid",
+        "mcp-1234567890abcdef",
+        "00000000-0000-0000-0000-000000000000", // nil
+        "ffffffff-ffff-ffff-ffff-ffffffffffff", // max
+        "550e8400-e29b-01d4-a716-446655440000", // version 0
+        "550e8400-e29b-91d4-a716-446655440000", // version 9
+        "550e8400-e29b-41d4-c716-446655440000", // variant c
+        "550e8400-e29b-41d4-0716-446655440000", // variant 0
+        "550e8400e29b41d4a716446655440000",     // missing hyphens
+        "550e8400-e29b-41d4-a716-44665544000g", // non-hex
+        "550e8400-e29b-41d4-a716-4466554400001",
+    ] {
+        assert!(SessionUuid::parse(bad).is_err(), "expected rejection: {bad:?}");
+    }
+
+    // Stdio client config appends --static-agent for http(s):// endpoints only.
+    let http_cfg = render_stdio_client_config("muse", Some("https://state.example"), None);
+    let http_args = http_cfg["mcpServers"]["impromptu"]["args"].as_array().unwrap();
+    assert!(http_args.contains(&json!("--static-agent")), "{http_cfg}");
+    let sqlite_cfg = render_stdio_client_config("muse", Some("sqlite:///tmp/s.db"), None);
+    let sqlite_args = sqlite_cfg["mcpServers"]["impromptu"]["args"].as_array().unwrap();
+    assert!(!sqlite_args.contains(&json!("--static-agent")), "{sqlite_cfg}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dynamic_sessions_independent_cursors_tool_arg_switching_and_cross_token_fail_closed() {
+    let (store, backend) = hooked_store();
+    let alice = Caller::human("alice").unwrap();
+    let make_cfg = |max_per_agent: usize| ExternalMcpConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        agents: vec![
+            ExternalMcpAgent::from_plaintext_token("muse-a", None, TOK_A, Arc::clone(&backend))
+                .unwrap(),
+            ExternalMcpAgent::from_plaintext_token("muse-b", None, TOK_B, Arc::clone(&backend))
+                .unwrap(),
+        ],
+        max_sessions_per_agent: max_per_agent,
+        poll_interval: Duration::from_millis(25),
+        heartbeat_interval: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let server = ExternalMcpServer::bind(make_cfg(8)).await.unwrap();
+    let url = server.descriptor().endpoint_url.clone();
+    let client = http_client();
+
+    // 1. Stateless probes, notifications, unknown tools, and malformed session_id
+    //    spawn ZERO orphan Store actors.
+    for (payload, want_status) in [
+        (json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }), StatusCode::OK),
+        (json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }), StatusCode::OK),
+        (
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "logging/setLevel", "params": { "level": "info" } }),
+            StatusCode::OK,
+        ),
+        (
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            StatusCode::ACCEPTED,
+        ),
+    ] {
+        let (st, sid, _) = mcp_post(&client, &url, TOK_A, None, payload).await;
+        assert_eq!(st, want_status);
+        assert!(sid.is_none());
+    }
+    let fresh_unused = SessionUuid::new_v4().unwrap();
+    let unknown_tool = mcp_call_tool(
+        &client,
+        &url,
+        TOK_A,
+        None,
+        4,
+        "no_such_tool",
+        json!({ "session_id": fresh_unused.as_str() }),
+    )
+    .await;
+    assert_eq!(unknown_tool["error"]["code"], JSONRPC_METHOD_NOT_FOUND);
+    for bad_sid in [
+        json!(""),
+        json!("not-a-uuid"),
+        json!(12345),
+        json!("00000000-0000-0000-0000-000000000000"),
+        json!("550e8400-e29b-41d4-c716-446655440000"),
+    ] {
+        let bad = mcp_call_tool(
+            &client,
+            &url,
+            TOK_A,
+            None,
+            5,
+            "list_channels",
+            json!({ "session_id": bad_sid }),
+        )
+        .await;
+        assert_eq!(bad["error"]["code"], JSONRPC_INVALID_PARAMS, "bad={bad_sid}: {bad}");
+    }
+    assert_eq!(count_mcp_actors(backend.as_ref()), 0);
+
+    // 2. Two connections with the SAME bearer token without Mcp-Session-Id spawn 2
+    //    distinct actors with completely independent inbox cursors.
+    let (sid_a1, init_a1) = mcp_init(&client, &url, TOK_A, "meta-muse").await;
+    let (agent_a1, name_a1) = init_agent(&init_a1);
+    let (sid_a2, init_a2) = mcp_init(&client, &url, TOK_A, "meta-muse").await;
+    let (agent_a2, name_a2) = init_agent(&init_a2);
+    let (sid_b, init_b) = mcp_init(&client, &url, TOK_B, "meta-muse").await;
+    let (agent_b, _) = init_agent(&init_b);
+    assert_ne!(agent_a1, agent_a2);
+    let connected_at_a1 = actor_get(backend.as_ref(), &agent_a1)
+        .unwrap()
+        .unwrap()
+        .meta["connected_at"]
+        .as_i64()
+        .unwrap();
+
+    let st_c = Arc::clone(&store);
+    let alice_c = alice.clone();
+    let (n1, n2) = (name_a1.clone(), name_a2.clone());
+    tokio::task::spawn_blocking(move || {
+        reply_in_store(
+            st_c.as_ref(),
+            &alice_c,
+            ReplyReq {
+                body: format!("@{n1} @{n2} shared ping"),
+                channel: Some("main".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        reply_in_store(
+            st_c.as_ref(),
+            &alice_c,
+            ReplyReq {
+                body: format!("@{n1} only for session 1"),
+                channel: Some("main".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    })
+    .await
+    .unwrap();
+
+    let inbox_a1 = unwrap_tool_ok(
+        &mcp_call_tool(&client, &url, TOK_A, Some(&sid_a1), 10, "check_messages", json!({})).await,
+    );
+    assert_eq!(inbox_a1["count"], 2, "{inbox_a1}");
+    assert_eq!(inbox_a1["agent_id"], agent_a1);
+    assert_eq!(inbox_a1["session_id"], sid_a1);
+    // Reusing Mcp-Session-Id resumes a1 with its advanced cursor.
+    let inbox_a1_again = unwrap_tool_ok(
+        &mcp_call_tool(&client, &url, TOK_A, Some(&sid_a1), 11, "check_messages", json!({})).await,
+    );
+    assert_eq!(inbox_a1_again["count"], 0, "{inbox_a1_again}");
+    // a2's cursor is untouched and sees only the message addressing a2.
+    let inbox_a2 = unwrap_tool_ok(
+        &mcp_call_tool(&client, &url, TOK_A, Some(&sid_a2), 12, "check_messages", json!({})).await,
+    );
+    assert_eq!(inbox_a2["count"], 1, "{inbox_a2}");
+    assert_eq!(inbox_a2["agent_id"], agent_a2);
+    assert_ne!(
+        mcp_cursor_state_node_id(&agent_a1).unwrap(),
+        mcp_cursor_state_node_id(&agent_a2).unwrap()
+    );
+
+    // 3. Over the SAME HTTP connection (Mcp-Session-Id: sid_a1), passing a fresh
+    //    session_id UUID (uppercase -> normalized lowercase) spawns a3, preserves the
+    //    transport header, and echoes a3 in both structuredContent and content[0].text.
+    let sid_a3 = SessionUuid::new_v4().unwrap();
+    let (st3, hdr3, resp3) = mcp_post(
+        &client,
+        &url,
+        TOK_A,
+        Some(&sid_a1),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "post_message",
+                "arguments": {
+                    "channel": "main",
+                    "content": "hello from fresh tool-arg session",
+                    "session_id": sid_a3.as_str().to_ascii_uppercase(),
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st3, StatusCode::OK, "{resp3}");
+    assert_eq!(hdr3.as_deref(), Some(sid_a1.as_str()));
+    let out3 = unwrap_tool_ok(&resp3);
+    let agent_a3 = out3["agent_id"].as_str().unwrap().to_string();
+    assert_eq!(out3["session_id"], sid_a3.as_str());
+    assert_eq!(out3["author"], agent_a3);
+    assert_ne!(agent_a3, agent_a1);
+    assert_ne!(agent_a3, agent_a2);
+    let text3: Value =
+        serde_json::from_str(resp3["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text3["session_id"], sid_a3.as_str());
+    assert_eq!(text3["agent_id"], agent_a3);
+    assert!(actor_get(backend.as_ref(), &agent_a3).unwrap().is_some());
+
+    // Passing sid_a1 switches cleanly back to a1; passing sid_a3 resumes a3.
+    let back_a1 = unwrap_tool_ok(
+        &mcp_call_tool(
+            &client,
+            &url,
+            TOK_A,
+            Some(&sid_a1),
+            14,
+            "post_message",
+            json!({ "channel": "main", "content": "back on a1", "session_id": sid_a1 }),
+        )
+        .await,
+    );
+    assert_eq!(back_a1["agent_id"], agent_a1);
+    assert_eq!(back_a1["author"], agent_a1);
+    let resume_a3 = unwrap_tool_ok(
+        &mcp_call_tool(
+            &client,
+            &url,
+            TOK_A,
+            Some(&sid_a1),
+            15,
+            "check_messages",
+            json!({ "session_id": sid_a3.as_str() }),
+        )
+        .await,
+    );
+    assert_eq!(resume_a3["agent_id"], agent_a3);
+    assert_eq!(resume_a3["session_id"], sid_a3.as_str());
+
+    // Stateless tools/call (no header, no session_id) spawns a fresh session and returns header.
+    let (st_sl, hdr_sl, resp_sl) = mcp_post(
+        &client,
+        &url,
+        TOK_A,
+        None,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": { "name": "list_channels", "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(st_sl, StatusCode::OK, "{resp_sl}");
+    let sl_sid = hdr_sl.expect("stateless tools/call returns Mcp-Session-Id");
+    assert_eq!(unwrap_tool_ok(&resp_sl)["session_id"], sl_sid);
+
+    // 4. Cross-token session_id tool-arg access FAILS CLOSED (403 + -32003), without
+    //    leaking owner info, spawning an actor, or advancing a1's cursor.
+    let actors_before = count_mcp_actors(backend.as_ref());
+    let cursor_a1_id = mcp_cursor_state_node_id(&agent_a1).unwrap();
+    let cursor_a1_ver = backend.node_get(&cursor_a1_id).unwrap().unwrap().version;
+    for target_sid in [sid_a1.as_str(), sid_a3.as_str()] {
+        let (st_x, _, body_x) = mcp_post(
+            &client,
+            &url,
+            TOK_B,
+            Some(&sid_b),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": { "name": "check_messages", "arguments": { "session_id": target_sid } }
+            }),
+        )
+        .await;
+        assert_eq!(st_x, StatusCode::FORBIDDEN, "{body_x}");
+        assert_eq!(body_x["error"]["code"], JSONRPC_SESSION_FORBIDDEN, "{body_x}");
+        let msg = body_x["error"]["message"].as_str().unwrap();
+        assert!(!msg.contains("muse-a") && !msg.contains(&agent_a1), "{msg}");
+    }
+    assert_eq!(count_mcp_actors(backend.as_ref()), actors_before);
+    assert_eq!(
+        backend.node_get(&cursor_a1_id).unwrap().unwrap().version,
+        cursor_a1_ver
+    );
+
+    // Foreign Mcp-Session-Id header cannot be bypassed with a valid own session_id arg.
+    let (st_hdr, _, _) = mcp_post(
+        &client,
+        &url,
+        TOK_A,
+        Some(&sid_b),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": { "name": "list_channels", "arguments": { "session_id": sid_a1 } }
+        }),
+    )
+    .await;
+    assert_eq!(st_hdr, StatusCode::NOT_FOUND);
+
+    // DELETE sid_a3 keeps it closed for TOK_A (404) and still forbidden for TOK_B (403).
+    assert_eq!(
+        client
+            .delete(&url)
+            .bearer_auth(TOK_A)
+            .header(MCP_SESSION_ID_HEADER, sid_a3.as_str())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let (st_del_a, _, body_del_a) = mcp_post(
+        &client,
+        &url,
+        TOK_A,
+        Some(&sid_a1),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": { "name": "list_channels", "arguments": { "session_id": sid_a3.as_str() } }
+        }),
+    )
+    .await;
+    assert_eq!(st_del_a, StatusCode::NOT_FOUND, "{body_del_a}");
+    assert_eq!(body_del_a["error"]["code"], JSONRPC_INVALID_PARAMS);
+    let (st_del_b, _, body_del_b) = mcp_post(
+        &client,
+        &url,
+        TOK_B,
+        Some(&sid_b),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "tools/call",
+            "params": { "name": "list_channels", "arguments": { "session_id": sid_a3.as_str() } }
+        }),
+    )
+    .await;
+    assert_eq!(st_del_b, StatusCode::FORBIDDEN, "{body_del_b}");
+
+    // 5. Concurrent cross-token spawn race on the same UUID: exactly one wins, one gets 403.
+    let race_sid = SessionUuid::new_v4().unwrap();
+    let race_payload = json!({
+        "jsonrpc": "2.0",
+        "id": 24,
+        "method": "tools/call",
+        "params": { "name": "list_channels", "arguments": { "session_id": race_sid.as_str() } }
+    });
+    let (ra, rb) = tokio::join!(
+        mcp_post(&client, &url, TOK_A, Some(&sid_a1), race_payload.clone()),
+        mcp_post(&client, &url, TOK_B, Some(&sid_b), race_payload),
+    );
+    let mut statuses = [ra.0, rb.0];
+    statuses.sort_by_key(|s| s.as_u16());
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::FORBIDDEN]);
+
+    // 6. Restart persistence + max_sessions_per_agent cap (2).
+    server.shutdown().await;
+    assert!(actor_get(backend.as_ref(), &agent_b).unwrap().unwrap().offline);
+    let server2 = ExternalMcpServer::bind(make_cfg(2)).await.unwrap();
+    let url2 = server2.descriptor().endpoint_url.clone();
+
+    // After restart, TOK_B still cannot hijack sid_a1 (enforced via Store mcp_session tag).
+    let (st_rx, _, body_rx) = mcp_post(
+        &client,
+        &url2,
+        TOK_B,
+        None,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "tools/call",
+            "params": { "name": "check_messages", "arguments": { "session_id": sid_a1 } }
+        }),
+    )
+    .await;
+    assert_eq!(st_rx, StatusCode::FORBIDDEN, "{body_rx}");
+    assert_eq!(body_rx["error"]["code"], JSONRPC_SESSION_FORBIDDEN);
+
+    // TOK_A resumes sid_a1 (slot 1/2) with exact actor, cursor, and original connected_at.
+    let resumed = unwrap_tool_ok(
+        &mcp_call_tool(
+            &client,
+            &url2,
+            TOK_A,
+            None,
+            31,
+            "check_messages",
+            json!({ "session_id": sid_a1 }),
+        )
+        .await,
+    );
+    assert_eq!(resumed["agent_id"], agent_a1);
+    assert_eq!(resumed["count"], 0, "{resumed}");
+    assert_eq!(
+        actor_get(backend.as_ref(), &agent_a1).unwrap().unwrap().meta["connected_at"],
+        connected_at_a1
+    );
+    // Deleted sid_a3 stays closed across restart too.
+    let (st_rdel, _, _) = mcp_post(
+        &client,
+        &url2,
+        TOK_A,
+        None,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 32,
+            "method": "tools/call",
+            "params": { "name": "list_channels", "arguments": { "session_id": sid_a3.as_str() } }
+        }),
+    )
+    .await;
+    assert_eq!(st_rdel, StatusCode::NOT_FOUND);
+
+    // Slot 2/2 for TOK_A succeeds; 3rd initialize and 3rd tool-arg session_id -> 429.
+    let (cap_sid2, _) = mcp_init(&client, &url2, TOK_A, "meta-muse").await;
+    let (st_cap_init, _, _) = mcp_post(
+        &client,
+        &url2,
+        TOK_A,
+        None,
+        json!({ "jsonrpc": "2.0", "id": 33, "method": "initialize", "params": {} }),
+    )
+    .await;
+    assert_eq!(st_cap_init, StatusCode::TOO_MANY_REQUESTS);
+    let overflow_sid = SessionUuid::new_v4().unwrap();
+    let (st_cap_tool, _, body_cap_tool) = mcp_post(
+        &client,
+        &url2,
+        TOK_A,
+        Some(&cap_sid2),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 34,
+            "method": "tools/call",
+            "params": { "name": "list_channels", "arguments": { "session_id": overflow_sid.as_str() } }
+        }),
+    )
+    .await;
+    assert_eq!(st_cap_tool, StatusCode::TOO_MANY_REQUESTS, "{body_cap_tool}");
+    assert_eq!(body_cap_tool["error"]["code"], JSONRPC_SESSION_LIMIT);
+    // Reusing an existing active session succeeds at cap, and TOK_B is unaffected.
+    let reuse_ok = unwrap_tool_ok(
+        &mcp_call_tool(
+            &client,
+            &url2,
+            TOK_A,
+            Some(&cap_sid2),
+            35,
+            "list_channels",
+            json!({ "session_id": sid_a1 }),
+        )
+        .await,
+    );
+    assert_eq!(reuse_ok["agent_id"], agent_a1);
+    let _ = mcp_init(&client, &url2, TOK_B, "meta-muse").await;
+    // DELETE frees TOK_A's slot.
+    assert_eq!(
+        client
+            .delete(&url2)
+            .bearer_auth(TOK_A)
+            .header(MCP_SESSION_ID_HEADER, &cap_sid2)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let _ = mcp_init(&client, &url2, TOK_A, "meta-muse").await;
+
+    server2.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn static_agent_mode_pins_actor_and_isolates_per_session_cursors() {
+    let (store, backend) = hooked_store();
+    let alice = Caller::human("alice").unwrap();
+    let server = ExternalMcpServer::bind(ExternalMcpConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        agents: vec![
+            ExternalMcpAgent::from_plaintext_token(
+                "muse-a",
+                Some("Muse Personal"),
+                TOK_A,
+                Arc::clone(&backend),
+            )
+            .unwrap(),
+            ExternalMcpAgent::from_plaintext_token("muse-b", None, TOK_B, Arc::clone(&backend))
+                .unwrap(),
+        ],
+        session_mode: McpSessionMode::Static,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let url = server.descriptor().endpoint_url.clone();
+    let client = http_client();
+
+    let (sid_1, init_1) = mcp_init(&client, &url, TOK_A, "meta-muse").await;
+    let (sid_2, init_2) = mcp_init(&client, &url, TOK_A, "meta-muse").await;
+    let (sid_b, _) = mcp_init(&client, &url, TOK_B, "meta-muse").await;
+    assert_ne!(sid_1, sid_2);
+    assert_eq!(init_agent(&init_1).0, "agent:muse-a");
+    assert_eq!(init_agent(&init_2).0, "agent:muse-a");
+    assert_eq!(init_1["result"]["_meta"]["session_mode"], "static");
+    assert!(init_1["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("static-agent mode"));
+
+    let st_c = Arc::clone(&store);
+    tokio::task::spawn_blocking(move || {
+        reply_in_store(
+            st_c.as_ref(),
+            &alice,
+            ReplyReq {
+                body: "@muse-a hello pinned".into(),
+                channel: Some("main".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    })
+    .await
+    .unwrap();
+
+    // Both sessions share agent:muse-a yet read from isolated per-session cursors.
+    let c1 = unwrap_tool_ok(
+        &mcp_call_tool(&client, &url, TOK_A, Some(&sid_1), 1, "check_messages", json!({})).await,
+    );
+    assert_eq!(c1["count"], 1, "{c1}");
+    let c1_again = unwrap_tool_ok(
+        &mcp_call_tool(&client, &url, TOK_A, Some(&sid_1), 2, "check_messages", json!({})).await,
+    );
+    assert_eq!(c1_again["count"], 0, "{c1_again}");
+    let c2 = unwrap_tool_ok(
+        &mcp_call_tool(&client, &url, TOK_A, Some(&sid_2), 3, "check_messages", json!({})).await,
+    );
+    assert_eq!(c2["count"], 1, "{c2}");
+    let u1 = SessionUuid::parse(&sid_1).unwrap();
+    let u2 = SessionUuid::parse(&sid_2).unwrap();
+    assert!(backend
+        .node_get(&mcp_session_cursor_state_node_id("agent:muse-a", &u1).unwrap())
+        .unwrap()
+        .is_some());
+    assert!(backend
+        .node_get(&mcp_session_cursor_state_node_id("agent:muse-a", &u2).unwrap())
+        .unwrap()
+        .is_some());
+
+    // Cross-token session_id still fails closed in static mode.
+    let (st_x, _, body_x) = mcp_post(
+        &client,
+        &url,
+        TOK_B,
+        Some(&sid_b),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "check_messages", "arguments": { "session_id": sid_1 } }
+        }),
+    )
+    .await;
+    assert_eq!(st_x, StatusCode::FORBIDDEN, "{body_x}");
+
+    // Deleting sid_1 keeps shared agent:muse-a online until sid_2 closes.
+    assert_eq!(
+        client
+            .delete(&url)
+            .bearer_auth(TOK_A)
+            .header(MCP_SESSION_ID_HEADER, &sid_1)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(!actor_get(backend.as_ref(), "agent:muse-a").unwrap().unwrap().offline);
+    assert_eq!(
+        client
+            .delete(&url)
+            .bearer_auth(TOK_A)
+            .header(MCP_SESSION_ID_HEADER, &sid_2)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(actor_get(backend.as_ref(), "agent:muse-a").unwrap().unwrap().offline);
 
     server.shutdown().await;
 }
