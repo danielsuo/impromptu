@@ -734,25 +734,101 @@ function stripDisallowedAttrs(el: HTMLElement): void {
 }
 
 function sanitizeDomInPlace(doc: Document, root: HTMLElement): void {
-  // Convert stray browser-inserted <div> into <p>, strip disallowed elements & attributes.
+  // Fast path for clean single-paragraph plain text: zero mutations and zero getSelection() work.
+  if (root.childNodes.length === 0 || getSinglePlainTextNode(root)) return;
+
+  // Lazily capture the live Selection before the first structural DOM mutation.
+  // Moving/replacing a node strips it from its parent first; per the DOM live-range removal spec,
+  // WebKit/Blink eject a caret inside a bare Text("H") out to (root, 1) when wrapping it in <p>,
+  // causing every subsequent keystroke to create a new <p> (one newline per character).
+  let captured = false;
+  let sel: Selection | null = null;
+  let sc: Node | null = null;
+  let so = 0;
+  let ec: Node | null = null;
+  let eo = 0;
+  const canRange = typeof doc.createRange === 'function';
+  const captureSel = (): void => {
+    if (captured) return;
+    captured = true;
+    if (!canRange) return;
+    const s = doc.defaultView?.getSelection?.() ?? null;
+    if (!s || s.rangeCount === 0) return;
+    const r = s.getRangeAt(0);
+    if (!root.contains(r.startContainer) || !root.contains(r.endContainer)) return;
+    sel = s;
+    sc = r.startContainer;
+    so = r.startOffset;
+    ec = r.endContainer;
+    eo = r.endOffset;
+  };
+  const remap = (from: Node, to: Node): void => {
+    if (sc === from) sc = to;
+    if (ec === from) ec = to;
+  };
+  const textOffsetIn = (container: Node, node: Node, off: number): number => {
+    const pre = doc.createRange();
+    pre.selectNodeContents(container);
+    pre.setEnd(node, off);
+    return cleanText(pre.toString()).length;
+  };
+  const replaceWithText = (el: Node, makeTarget: () => Node): void => {
+    captureSel();
+    const sOff = sc && el.contains(sc) ? textOffsetIn(el, sc, so) : -1;
+    const eOff = ec && el.contains(ec) ? textOffsetIn(el, ec, eo) : -1;
+    const target = makeTarget();
+    const tn = target.nodeType === 3 ? target : (target.firstChild?.nodeType === 3 ? target.firstChild : target);
+    if (sOff >= 0) { sc = tn; so = tn.nodeType === 3 ? sOff : 0; }
+    if (eOff >= 0) { ec = tn; eo = tn.nodeType === 3 ? eOff : 0; }
+  };
+  const replaceTagPreserving = (el: HTMLElement, nextTag: string): HTMLElement => {
+    captureSel();
+    const next = replaceTag(doc, el, nextTag);
+    remap(el, next);
+    return next;
+  };
+
+  // Convert stray browser-inserted <div> into <p>, group consecutive bare inline/text children
+  // into a single <p>, and strip disallowed elements & attributes.
+  let bareP: HTMLParagraphElement | null = null;
+  const wrapBare = (child: Node): void => {
+    captureSel();
+    const sBefore = sc === root && root.childNodes[so] === child;
+    const sAfter = sc === root && so > 0 && root.childNodes[so - 1] === child;
+    const eBefore = ec === root && root.childNodes[eo] === child;
+    const eAfter = ec === root && eo > 0 && root.childNodes[eo - 1] === child;
+    const reused = bareP !== null;
+    const rootIdx = reused && (sc === root || ec === root) ? Array.prototype.indexOf.call(root.childNodes, child) : -1;
+    if (!bareP) {
+      bareP = doc.createElement('p');
+      root.insertBefore(bareP, child);
+    }
+    const idx = bareP.childNodes.length;
+    bareP.appendChild(child);
+    if (sBefore) { sc = child.nodeType === 3 ? child : bareP; so = child.nodeType === 3 ? 0 : idx; }
+    else if (sAfter) { sc = child.nodeType === 3 ? child : bareP; so = child.nodeType === 3 ? (child as Text).data.length : idx + 1; }
+    else if (rootIdx >= 0 && sc === root && so > rootIdx) { so -= 1; }
+    if (eBefore) { ec = child.nodeType === 3 ? child : bareP; eo = child.nodeType === 3 ? 0 : idx; }
+    else if (eAfter) { ec = child.nodeType === 3 ? child : bareP; eo = child.nodeType === 3 ? (child as Text).data.length : idx + 1; }
+    else if (rootIdx >= 0 && ec === root && eo > rootIdx) { eo -= 1; }
+  };
+
   for (const child of Array.from(root.childNodes)) {
     if (child.nodeType === 1) {
       const el = child as HTMLElement;
       if (el.tagName === 'DIV') {
-        const p = doc.createElement('p');
-        while (el.firstChild) p.appendChild(el.firstChild);
-        root.replaceChild(p, el);
+        bareP = null;
+        replaceTagPreserving(el, 'p');
       } else if (el.tagName === 'BR' && root.childNodes.length === 1) {
+        bareP = null;
         el.remove();
       } else if (!BLOCK_TAGS.has(el.tagName)) {
-        const p = doc.createElement('p');
-        root.insertBefore(p, el);
-        p.appendChild(el);
+        wrapBare(el);
+      } else {
+        bareP = null;
       }
     } else if (child.nodeType === 3 && cleanText((child as Text).data).length > 0) {
-      const p = doc.createElement('p');
-      root.insertBefore(p, child);
-      p.appendChild(child);
+      wrapBare(child);
     }
   }
   const cleanInline = (parent: HTMLElement): void => {
@@ -761,22 +837,27 @@ function sanitizeDomInPlace(doc: Document, root: HTMLElement): void {
       const el = child as HTMLElement;
       stripDisallowedAttrs(el);
       if (el.tagName === 'BR') continue;
-      if (el.tagName === 'B') { cleanInline(replaceTag(doc, el, 'strong')); continue; }
-      if (el.tagName === 'I') { cleanInline(replaceTag(doc, el, 'em')); continue; }
-      if (el.tagName === 'DEL' || el.tagName === 'STRIKE') { cleanInline(replaceTag(doc, el, 's')); continue; }
+      if (el.tagName === 'B') { cleanInline(replaceTagPreserving(el, 'strong')); continue; }
+      if (el.tagName === 'I') { cleanInline(replaceTagPreserving(el, 'em')); continue; }
+      if (el.tagName === 'DEL' || el.tagName === 'STRIKE') { cleanInline(replaceTagPreserving(el, 's')); continue; }
       if (INLINE_TAGS.has(el.tagName)) {
         if (el.tagName === 'A' && !isSafeMarkdownUrl(el.getAttribute('data-href') ?? '')) {
-          unwrapElement(doc, el);
+          replaceWithText(el, () => unwrapElement(doc, el));
           continue;
         }
         if (el.tagName === 'CODE') {
-          if (el.firstElementChild) el.textContent = cleanText(el.textContent ?? '');
+          if (el.firstElementChild) {
+            replaceWithText(el, () => {
+              el.textContent = cleanText(el.textContent ?? '');
+              return el;
+            });
+          }
         } else {
           cleanInline(el);
         }
         continue;
       }
-      unwrapElement(doc, el);
+      replaceWithText(el, () => unwrapElement(doc, el));
     }
   };
   for (const el of Array.from(root.children) as HTMLElement[]) {
@@ -789,9 +870,12 @@ function sanitizeDomInPlace(doc: Document, root: HTMLElement): void {
         } else {
           const text = cleanText(child.textContent ?? '');
           if (text) {
-            const li = doc.createElement('li');
-            li.textContent = text;
-            el.replaceChild(li, child);
+            replaceWithText(child, () => {
+              const li = doc.createElement('li');
+              li.textContent = text;
+              el.replaceChild(li, child);
+              return li;
+            });
           } else {
             child.remove();
           }
@@ -800,9 +884,12 @@ function sanitizeDomInPlace(doc: Document, root: HTMLElement): void {
     } else if (el.tagName === 'PRE') {
       const code = el.querySelector('code');
       if (!code || el.childNodes.length !== 1 || code.firstElementChild) {
-        const cleanCode = doc.createElement('code');
-        cleanCode.textContent = (code ?? el).textContent ?? '';
-        el.replaceChildren(cleanCode);
+        replaceWithText(code ?? el, () => {
+          const cleanCode = doc.createElement('code');
+          cleanCode.textContent = (code ?? el).textContent ?? '';
+          el.replaceChildren(cleanCode);
+          return cleanCode;
+        });
       } else {
         stripDisallowedAttrs(code);
       }
@@ -810,6 +897,22 @@ function sanitizeDomInPlace(doc: Document, root: HTMLElement): void {
       cleanInline(el);
     }
   }
+
+  const restoreSel = (): void => {
+    if (!sel || !sc || !ec || !root.contains(sc) || !root.contains(ec)) return;
+    const nodeLen = (n: Node): number => (n.nodeType === 3 ? (n as Text).data.length : n.childNodes.length);
+    const cso = Math.max(0, Math.min(so, nodeLen(sc)));
+    const ceo = Math.max(0, Math.min(eo, nodeLen(ec)));
+    const cur = sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+    if (!cur || cur.startContainer !== sc || cur.startOffset !== cso || cur.endContainer !== ec || cur.endOffset !== ceo) {
+      const nr = doc.createRange();
+      nr.setStart(sc, cso);
+      nr.setEnd(ec, ceo);
+      sel.removeAllRanges();
+      sel.addRange(nr);
+    }
+  };
+  restoreSel();
 }
 
 function replaceTag(doc: Document, el: HTMLElement, nextTag: string): HTMLElement {
@@ -1084,6 +1187,7 @@ export function attachOmniboxMarkdownEditor(
   inp.addEventListener('compositionstart', () => { composing = true; lastAuto = null; syncEmptyAttr(); });
   inp.addEventListener('compositionend', () => {
     composing = false;
+    sanitizeDomInPlace(doc, inp);
     syncEmptyAttr();
     opts.onChange(currentMd());
   });

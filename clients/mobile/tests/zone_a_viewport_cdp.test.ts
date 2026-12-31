@@ -456,13 +456,13 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
     ]).then(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))`);
   }
 
-  async function applyInsets(top: number, bottom: number, kb = 0): Promise<void> {
+  async function applyInsets(top: number, bottom: number, kb = 0, right = 0, left = 0): Promise<void> {
     await cdp!.eval(`(() => {
       const r = document.documentElement;
       r.style.setProperty('--imp-inset-top', '${top}px');
-      r.style.setProperty('--imp-inset-right', '0px');
+      r.style.setProperty('--imp-inset-right', '${right}px');
       r.style.setProperty('--imp-inset-bottom', '${bottom}px');
-      r.style.setProperty('--imp-inset-left', '0px');
+      r.style.setProperty('--imp-inset-left', '${left}px');
       r.style.setProperty('--imp-inset-kb', '${kb}px');
       window.dispatchEvent(new Event('resize'));
     })()`);
@@ -1474,20 +1474,10 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
       return;
     }
     const bridgeSwift = readFileSync(resolve(HERE, '../ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift'), 'utf8');
-    const scriptStartMarker = 'public static let zoneASafeAreaSyncScript: String = """\n';
-    const scriptEndMarker = '\n    """';
-    const scriptStart = bridgeSwift.indexOf(scriptStartMarker);
-    const scriptEnd = bridgeSwift.indexOf(scriptEndMarker, scriptStart);
-    assert.ok(scriptStart >= 0 && scriptEnd > scriptStart, 'expected zoneASafeAreaSyncScript in BridgeEnvelope.swift');
-    const zoneAInsetScript = bridgeSwift
-      .slice(scriptStart + scriptStartMarker.length, scriptEnd)
-      .split('\n')
-      .map((line) => (line.startsWith('    ') ? line.slice(4) : line))
-      .join('\n');
+    assert.equal(bridgeSwift.includes('zoneASafeAreaSyncScript'), false, 'thin-PWA BridgeEnvelope must not inject Zone A safe-area JS');
+    assert.equal(bridgeSwift.includes('--imp-inset-'), false, 'thin-PWA BridgeEnvelope must not inject --imp-inset-* overrides');
 
     const settle = () => cdp!.eval(`new Promise((r) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 80))`);
-    const runNativeInsets = (args: { top: number; bottom: number; keyboard: number; hostHeight: number }) =>
-      cdp!.eval(`((top, right, bottom, left, keyboard, hostHeight) => {\n${zoneAInsetScript}\n})(${args.top}, 0, ${args.bottom}, 0, ${args.keyboard}, ${args.hostHeight})`);
     const readFormState = () =>
       cdp!.eval<{
         view: string;
@@ -1580,24 +1570,22 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
       assert.equal(legacyDismiss.shPb, 0, `legacy dismiss resurrected padding @ ${vp.width}: ${JSON.stringify(legacyDismiss)}`);
       assert.equal(legacyDismiss.kbOpen, false);
 
-      // 2. Native zoneASafeAreaSyncScript: syncs safe-area insets only (never stamps data-imp-host
-      // or overrides --imp-inset-kb; <imp-shell> owns keyboard sizing via visualViewport + 100dvh).
-      await runNativeInsets({ top: vp.insetTop, bottom: vp.insetBottom, keyboard: 0, hostHeight: vp.height });
+      // 2. Thin-PWA path: zero native inset JS injection; CSS safe-area insets stay constant
+      // and <imp-shell> owns keyboard sizing via visualViewport + 100dvh.
+      await applyInsets(vp.insetTop, vp.insetBottom, 0);
       await settle();
       await cdp.eval(`document.querySelector('[data-testid="pair-code-input"] input').focus()`);
-      await runNativeInsets({ top: vp.insetTop, bottom: vp.insetBottom, keyboard: kb, hostHeight: vp.height });
       await settle();
       const unshrunk = await readFormState();
-      assert.equal(unshrunk.shPb, 0, `native safe-area sync must not inject --imp-inset-kb @ ${vp.width}`);
+      assert.equal(unshrunk.shPb, 0, `thin-PWA Zone A must not inject --imp-inset-kb @ ${vp.width}`);
       assert.equal(
         await cdp.eval<string | null>(`document.documentElement.getAttribute('data-imp-host')`),
         null,
-        `native safe-area sync must not stamp data-imp-host @ ${vp.width}`,
+        `thin-PWA Zone A must not stamp data-imp-host @ ${vp.width}`,
       );
 
       // Partial shrink (236px of 336px) -> zero synthetic --imp-inset-kb override.
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: vp.width, height: vp.height - 236, deviceScaleFactor: 2, mobile: true });
-      await runNativeInsets({ top: vp.insetTop, bottom: vp.insetBottom, keyboard: kb, hostHeight: vp.height });
       await settle();
       const partial = await readFormState();
       assert.equal(partial.shPb, 0, `partial shrink must not inject --imp-inset-kb @ ${vp.width}: ${JSON.stringify(partial)}`);
@@ -1645,7 +1633,6 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
       await waitFor(`!document.querySelector('imp-dialog[open]')`, `fb-closed@${vp.width}`);
 
       // Restore full viewport & dismiss keyboard.
-      await runNativeInsets({ top: vp.insetTop, bottom: vp.insetBottom, keyboard: 0, hostHeight: vp.height });
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: vp.width, height: vp.height, deviceScaleFactor: 2, mobile: true });
       await settle();
 
@@ -1658,7 +1645,6 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
         document.body.style.boxSizing = 'content-box';
         window.scrollTo(0, ${kb});
       })()`);
-      await runNativeInsets({ top: vp.insetTop, bottom: vp.insetBottom, keyboard: kb, hostHeight: vp.height });
       await settle();
       const panned = await readFormState();
       assert.equal(panned.scrollY, 0, `outer scrollY stayed panned @ ${vp.width}: ${JSON.stringify(panned)}`);
@@ -1673,7 +1659,6 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
         document.body.style.paddingBottom = '';
         document.body.style.boxSizing = '';
       })()`);
-      await runNativeInsets({ top: vp.insetTop, bottom: vp.insetBottom, keyboard: 0, hostHeight: vp.height });
       await settle();
 
       assert.deepEqual(await cdp.eval<string[]>(`window.__zaErrs || []`), [], `runtime/CSP errors @ ${vp.width}`);
@@ -2031,6 +2016,9 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
           `(() => document.readyState === 'complete' && /9x9 Sudoku|unique-solution/i.test(document.body?.innerText || ''))()`,
           'iOS full-bleed #sudoku feed hydrated @ 393x852',
         );
+        // Emulate OS env(safe-area-inset-*) after verifying ImpHost itself injects zero inline insets.
+        assert.equal(await cdp.eval<string>(`document.documentElement.style.getPropertyValue('--imp-inset-top')`), '');
+        await applyInsets(59, 34, 0);
         await new Promise((r) => setTimeout(r, 350));
 
         const iosAudit = await cdp.eval<{
@@ -2145,12 +2133,31 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
         })()`);
         assert.deepEqual(attrContrastBf, ['none', 'none']);
 
-        // Soft keyboard open (336pt): collapse bottom icon dock and zero safe-bottom chin flush at y=516.
+        // Soft keyboard open (336pt): ImpHost.insets stays passive (keyboard: 0, zero :root writes);
+        // visualViewport shrink collapses the bottom icon dock and zeros safe-bottom chin flush at y=516.
         const emitIosInsets = (payload: { top: number; right: number; bottom: number; left: number; keyboard: number }) =>
           cdp!.eval(
             `window.dispatchEvent(new CustomEvent(${JSON.stringify(iosCh)}, { detail: { token: ${JSON.stringify(iosTok)}, kind: 'insets', payload: ${JSON.stringify(payload)} } }))`,
           );
+        const setVvKeyboard = (kb: number) =>
+          cdp!.eval(`(() => {
+            const vv = window.visualViewport;
+            if (${kb} > 0) {
+              Object.defineProperty(vv, 'height', { configurable: true, get: () => Math.max(100, window.innerHeight - ${kb}) });
+            } else {
+              delete vv.height;
+            }
+            vv.dispatchEvent(new Event('resize'));
+            window.dispatchEvent(new Event('resize'));
+          })()`);
         await emitIosInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336 });
+        const passiveKb = await cdp.eval<{ hostKb: number; rootKb: string; rootB: string }>(`(() => ({
+          hostKb: window.ImpHost.insets.get().keyboard,
+          rootKb: document.documentElement.style.getPropertyValue('--imp-inset-kb'),
+          rootB: document.documentElement.style.getPropertyValue('--imp-inset-bottom'),
+        }))()`);
+        assert.deepEqual(passiveKb, { hostKb: 0, rootKb: '0px', rootB: '34px' });
+        await setVvKeyboard(336);
         await new Promise((r) => setTimeout(r, 250));
         const kbAudit = await cdp.eval<{ bbB: number; bbPadB: string; navDisplay: string; mainB: number }>(`(() => {
           const bb = document.getElementById('pane-bottombar');
@@ -2169,10 +2176,14 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
         assert.equal(kbAudit.navDisplay, 'none');
 
         await emitIosInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0 });
+        await setVvKeyboard(0);
 
-        // Rotation to landscape (852x393, 0/59/21/59) and iPhone SE (375x667, 20/0/0/0) updates insets cleanly.
+        // Rotation to landscape (852x393, 0/59/21/59) and iPhone SE (375x667, 20/0/0/0):
+        // ImpHost.insets remains passive; emulate OS env(safe-area-inset-*) edges via applyInsets.
         await cdp.send('Emulation.setDeviceMetricsOverride', { width: 852, height: 393, deviceScaleFactor: 2, mobile: true });
         await emitIosInsets({ top: 0, right: 59, bottom: 21, left: 59, keyboard: 0 });
+        assert.equal(await cdp.eval<string>(`document.documentElement.style.getPropertyValue('--imp-inset-top')`), '59px');
+        await applyInsets(0, 21, 0, 59, 59);
         await new Promise((r) => setTimeout(r, 200));
         const landAudit = await cdp.eval<{ tbPadT: string; tbPadR: string; bbPadB: string; overflow: number }>(`(() => ({
           tbPadT: getComputedStyle(document.getElementById('pane-topbar')).paddingBlockStart,
@@ -2184,6 +2195,8 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
 
         await cdp.send('Emulation.setDeviceMetricsOverride', { width: 375, height: 667, deviceScaleFactor: 2, mobile: true });
         await emitIosInsets({ top: 20, right: 0, bottom: 0, left: 0, keyboard: 0 });
+        assert.equal(await cdp.eval<string>(`document.documentElement.style.getPropertyValue('--imp-inset-top')`), '0px');
+        await applyInsets(20, 0, 0);
         await new Promise((r) => setTimeout(r, 200));
         const seAudit = await cdp.eval<{ tbPadT: string; bbPadB: string; mainH: number; overflow: number }>(`(() => ({
           tbPadT: getComputedStyle(document.getElementById('pane-topbar')).paddingBlockStart,
@@ -2295,6 +2308,8 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
         for (const rt of wbRoutes) {
           await cdp.send('Page.navigate', { url: `${started.base_url}${rt.path}` });
           await waitFor(`Boolean(document.querySelector('#imp-wb-feedback-btn svg.imp-wb-fb-bug-svg'))`, `wb-${rt.label}-ready`);
+          assert.equal(await cdp.eval<string>(`document.documentElement.style.getPropertyValue('--imp-inset-top')`), '');
+          await applyInsets(59, 34, 0);
           await new Promise((r) => setTimeout(r, 250));
           const check = await cdp.eval<{ overflow: number; tabOv: number; smallInputs: string[]; fbTop: number; tbH: number; bbH: number; view: string | null; errs: string[] }>(`(() => {
             const tabs = document.querySelector('.imp-wb-topbar-tabs');

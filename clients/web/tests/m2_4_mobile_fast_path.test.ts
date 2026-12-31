@@ -875,7 +875,6 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
     const bridge = warmMod.attachNativePlatformBridge({
       platform,
       warmer: makeNoopWarmer(events),
-      rootStyle: vm1.root.style,
       rootElement: vm1.root,
       hostWindow: vm1.win,
       globalScope: vm1.win,

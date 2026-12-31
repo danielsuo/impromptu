@@ -17452,7 +17452,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     effect(() => {
       void shell.keyboardOpen.value;
       untrack(refreshViewport);
-    }, { signal: ac.signal });
+    }, { signal: ac.signal, lane: 'P0' });
   }
   attachKeyboardScrollDismiss(shell, { signal: ac.signal });
 
@@ -19069,12 +19069,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     nativeBridge = m.attachNativePlatformBridge({
       platform: platformAdapter,
       warmer: iosWarmer,
-      rootStyle: doc.documentElement?.style ?? null,
       rootElement: doc.documentElement ?? null,
-      onInsetsApplied: () => {
-        shell.measure?.();
-        refreshViewport();
-      },
       prefetch,
       touchTarget: doc,
       resolveTouchIntent: (ev) => {

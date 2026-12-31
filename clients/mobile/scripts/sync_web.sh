@@ -325,7 +325,7 @@ try:
         f'<html lang="en" data-theme="{default_theme_id}"{scheme_attr}>\n'
         "<head>\n"
         '  <meta charset="utf-8">\n'
-        '  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">\n'
+        '  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">\n'
         f'  <meta http-equiv="Content-Security-Policy" content="{csp}">\n'
         f'  <meta name="color-scheme" content="{color_scheme_meta}">\n'
         f'  <meta name="theme-color" content="{default_theme_color}">\n'

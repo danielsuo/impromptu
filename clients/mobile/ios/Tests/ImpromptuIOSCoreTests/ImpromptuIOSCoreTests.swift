@@ -4602,65 +4602,7 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         XCTAssertEqual(multiHS.storeMountPrefix, "/stores/team-b")
     }
 
-    func testDockedKeyboardOverlapAndBootstrapInsetDeduplication() throws {
-        // Docked iPhone keyboard (including 0.5pt bottom rounding) and partially slid-out frame.
-        XCTAssertEqual(
-            SafeInsets.dockedKeyboardOverlap(
-                viewMaxY: 874, keyboardMinY: 538, keyboardMaxY: 874, keyboardWidth: 402, keyboardHeight: 336
-            ),
-            336
-        )
-        XCTAssertEqual(
-            SafeInsets.dockedKeyboardOverlap(
-                viewMaxY: 874, keyboardMinY: 538, keyboardMaxY: 873.5, keyboardWidth: 402, keyboardHeight: 335.5
-            ),
-            336
-        )
-        XCTAssertEqual(
-            SafeInsets.dockedKeyboardOverlap(
-                viewMaxY: 874, keyboardMinY: 700, keyboardMaxY: 1036, keyboardWidth: 402, keyboardHeight: 336
-            ),
-            174
-        )
-        // Clamped to view height when keyboard extends above viewMinY.
-        XCTAssertEqual(
-            SafeInsets.dockedKeyboardOverlap(
-                viewMinY: 20, viewMaxY: 500, keyboardMinY: -10, keyboardMaxY: 500, keyboardWidth: 402, keyboardHeight: 510
-            ),
-            480
-        )
-        // Empty/CGRect.zero, off-screen, undocked/floating iPad keyboard, and non-finite frames return 0.
-        XCTAssertEqual(
-            SafeInsets.dockedKeyboardOverlap(
-                viewMaxY: 874, keyboardMinY: 0, keyboardMaxY: 0, keyboardWidth: 0, keyboardHeight: 0
-            ),
-            0
-        )
-        XCTAssertEqual(
-            SafeInsets.dockedKeyboardOverlap(
-                viewMaxY: 874, keyboardMinY: 874, keyboardMaxY: 1210, keyboardWidth: 402, keyboardHeight: 336
-            ),
-            0
-        )
-        XCTAssertEqual(
-            SafeInsets.dockedKeyboardOverlap(
-                viewMaxY: 1024, keyboardMinY: 200, keyboardMaxY: 460, keyboardWidth: 320, keyboardHeight: 260
-            ),
-            0
-        )
-        XCTAssertEqual(
-            SafeInsets.dockedKeyboardOverlap(
-                viewMaxY: 874, keyboardMinY: .infinity, keyboardMaxY: .infinity, keyboardWidth: 0, keyboardHeight: 0
-            ),
-            0
-        )
-        XCTAssertEqual(
-            SafeInsets.dockedKeyboardOverlap(
-                viewMaxY: 874, keyboardMinY: .nan, keyboardMaxY: 874, keyboardWidth: 402, keyboardHeight: 336
-            ),
-            0
-        )
-
+    func testOuterScrollPinningAndPassiveBootstrapInsets() throws {
         let paired = try NormalizedServerURL.parse("https://box.tail1234.ts.net", requireExplicitScheme: true)
         let script = ImpHostScripts.makeBootstrapScript(
             pairedServer: paired,
@@ -4669,40 +4611,43 @@ final class ImpromptuIOSCoreTests: XCTestCase {
             initialInsets: SafeInsets(top: 59, right: 0, bottom: 34, left: 0, keyboard: 0),
             enableOfflineBootGuard: false
         )
-        XCTAssertTrue(script.contains("function computeEffectiveKb(rawKb)"))
-        XCTAssertTrue(script.contains("function makeEffectiveInsets(ins, effKb)"))
-        XCTAssertTrue(script.contains("function resetOuterScroll("))
-        XCTAssertTrue(script.contains("function dispatchInsetResize()"))
-        XCTAssertTrue(script.contains("data-imp-host-kb"))
-        XCTAssertTrue(script.contains("data-imp-host-height"))
-        XCTAssertFalse(script.contains("setAttribute('data-imp-host'"))
-        XCTAssertFalse(script.contains("--imp-inset-kb"))
-        XCTAssertFalse(ImpHostScripts.zoneASafeAreaSyncScript.contains("data-imp-host"))
-        XCTAssertFalse(ImpHostScripts.zoneASafeAreaSyncScript.contains("--imp-inset-kb"))
-        XCTAssertTrue(ImpHostScripts.zoneASafeAreaSyncScript.contains("--imp-inset-top"))
-        XCTAssertTrue(script.contains("addListener.call(window, 'resize'"))
-        XCTAssertTrue(script.contains("addListener.call(window, 'scroll'"))
+        // Thin-PWA contract: ImpHost.insets is strictly passive (keyboard: 0) and never injects
+        // CSS inset variables, host-layout attributes, scroll resets, or synthetic resize events.
+        XCTAssertTrue(script.contains("keyboard: 0,"))
+        for forbidden in [
+            "setAttribute('data-imp-host",
+            "data-imp-host-kb",
+            "data-imp-host-height",
+            "--imp-inset-",
+            "applyInsetVars",
+            "computeEffectiveKb",
+            "makeEffectiveInsets",
+            "resetOuterScroll",
+            "dispatchInsetResize",
+            "syncViewportInsets",
+            "window.scrollTo(",
+            "new Event('resize')",
+            "window.visualViewport",
+        ] {
+            XCTAssertFalse(script.contains(forbidden), "Bootstrap script must stay thin-PWA (found \(forbidden))")
+        }
 
-        // Event payload carries authoritative hostHeight only when finite and positive;
-        // public toJSONValue() stays strictly 5-key.
-        let sample = SafeInsets(top: 59, right: 0, bottom: 34, left: 0, keyboard: 336)
-        XCTAssertEqual(sample.toEventJSONValue(hostHeight: nil), sample.toJSONValue())
-        XCTAssertEqual(sample.toEventJSONValue(hostHeight: 0), sample.toJSONValue())
-        XCTAssertEqual(sample.toEventJSONValue(hostHeight: .nan), sample.toJSONValue())
-        XCTAssertEqual(sample.toEventJSONValue(hostHeight: .infinity), sample.toJSONValue())
+        // Public toJSONValue() stays strictly 5-key and clamps non-finite/negative edges to 0.
+        let sample = SafeInsets(top: 59, right: -4, bottom: 34, left: .nan, keyboard: 0)
         XCTAssertEqual(
-            sample.toEventJSONValue(hostHeight: 844),
+            sample.toJSONValue(),
             .object([
                 "top": .double(59),
                 "right": .double(0),
                 "bottom": .double(34),
                 "left": .double(0),
-                "keyboard": .double(336),
-                "hostHeight": .double(844),
+                "keyboard": .double(0),
             ])
         )
 
         // Outer WKScrollView pinning resets drifted unzoomed offsets while preserving pinch-zoom.
+        XCTAssertTrue(SafeInsets.isOuterScrollUnzoomed(isZooming: false, isZoomBouncing: false, zoomScale: 1.0))
+        XCTAssertFalse(SafeInsets.isOuterScrollUnzoomed(isZooming: false, isZoomBouncing: false, zoomScale: 1.25))
         XCTAssertTrue(SafeInsets.shouldPinOuterScrollOffset(isZooming: false, isZoomBouncing: false, zoomScale: 1.0, offsetX: 0, offsetY: 240))
         XCTAssertTrue(SafeInsets.shouldPinOuterScrollOffset(isZooming: false, isZoomBouncing: false, zoomScale: 1.01, offsetX: 12, offsetY: 0))
         XCTAssertFalse(SafeInsets.shouldPinOuterScrollOffset(isZooming: false, isZoomBouncing: false, zoomScale: 1.0, offsetX: 0, offsetY: 0))
@@ -4710,74 +4655,6 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         XCTAssertFalse(SafeInsets.shouldPinOuterScrollOffset(isZooming: false, isZoomBouncing: true, zoomScale: 1.0, offsetX: 0, offsetY: 240))
         XCTAssertFalse(SafeInsets.shouldPinOuterScrollOffset(isZooming: false, isZoomBouncing: false, zoomScale: 1.25, offsetX: 0, offsetY: 240))
         XCTAssertFalse(SafeInsets.shouldPinOuterScrollOffset(isZooming: false, isZoomBouncing: false, zoomScale: .nan, offsetX: 0, offsetY: 240))
-
-        // Full show -> didShow -> resize -> willChangeFrame(0) -> willHide -> didHide -> re-show cycle.
-        var h = 0.0
-        for _ in 0..<3 {
-            let willShow = SafeInsets.keyboardTransition(previousHeight: h, event: .willChangeFrame(overlap: 336))
-            XCTAssertEqual(willShow, KeyboardViewportTransition(keyboardHeight: 336, shouldSyncAllInsets: true, shouldResetScrollOffsets: true))
-            h = willShow.keyboardHeight
-
-            let dupWillShow = SafeInsets.keyboardTransition(previousHeight: h, event: .willChangeFrame(overlap: 336))
-            XCTAssertEqual(dupWillShow, KeyboardViewportTransition(keyboardHeight: 336, shouldSyncAllInsets: false, shouldResetScrollOffsets: true))
-
-            let didShow = SafeInsets.keyboardTransition(previousHeight: h, event: .didChangeFrame(overlap: 336))
-            XCTAssertEqual(didShow, KeyboardViewportTransition(keyboardHeight: 336, shouldSyncAllInsets: true, shouldResetScrollOffsets: true))
-            h = didShow.keyboardHeight
-
-            let emojiResize = SafeInsets.keyboardTransition(previousHeight: h, event: .willChangeFrame(overlap: 380))
-            XCTAssertEqual(emojiResize, KeyboardViewportTransition(keyboardHeight: 380, shouldSyncAllInsets: true, shouldResetScrollOffsets: true))
-            h = emojiResize.keyboardHeight
-
-            let willDrop = SafeInsets.keyboardTransition(previousHeight: h, event: .willChangeFrame(overlap: 0))
-            XCTAssertEqual(willDrop, KeyboardViewportTransition(keyboardHeight: 0, shouldSyncAllInsets: true, shouldResetScrollOffsets: true))
-            h = willDrop.keyboardHeight
-
-            let willHide = SafeInsets.keyboardTransition(previousHeight: h, event: .willHide)
-            XCTAssertEqual(willHide, KeyboardViewportTransition(keyboardHeight: 0, shouldSyncAllInsets: false, shouldResetScrollOffsets: true))
-
-            // didHide MUST always resync all surfaces even when willChangeFrame already zeroed height.
-            let didHide = SafeInsets.keyboardTransition(previousHeight: h, event: .didHide)
-            XCTAssertEqual(didHide, KeyboardViewportTransition(keyboardHeight: 0, shouldSyncAllInsets: true, shouldResetScrollOffsets: true))
-            h = didHide.keyboardHeight
-        }
-        // Direct willHide without preceding willChangeFrame(0) and non-finite overlap clamping.
-        XCTAssertEqual(
-            SafeInsets.keyboardTransition(previousHeight: 336, event: .willHide),
-            KeyboardViewportTransition(keyboardHeight: 0, shouldSyncAllInsets: true, shouldResetScrollOffsets: true)
-        )
-        XCTAssertEqual(
-            SafeInsets.keyboardTransition(previousHeight: 336, event: .willChangeFrame(overlap: .nan)),
-            KeyboardViewportTransition(keyboardHeight: 0, shouldSyncAllInsets: true, shouldResetScrollOffsets: true)
-        )
-
-        // Native keyboard viewport shrinking reports keyboard=0 and subtracts the covered
-        // portion of bottom safe area so older/cached server shells never double-shrink.
-        XCTAssertEqual(
-            SafeInsets(top: 62, right: 0, bottom: 34, left: 0, keyboard: 396).forNativelyResizedViewport(),
-            SafeInsets(top: 62, right: 0, bottom: 0, left: 0, keyboard: 0)
-        )
-        XCTAssertEqual(
-            SafeInsets(top: 62, right: 0, bottom: 34, left: 0, keyboard: 44).forNativelyResizedViewport(),
-            SafeInsets(top: 62, right: 0, bottom: 0, left: 0, keyboard: 0)
-        )
-        XCTAssertEqual(
-            SafeInsets(top: 62, right: 0, bottom: 34, left: 0, keyboard: 20).forNativelyResizedViewport(),
-            SafeInsets(top: 62, right: 0, bottom: 14, left: 0, keyboard: 0)
-        )
-        XCTAssertEqual(
-            SafeInsets(top: 62, right: 12, bottom: 34, left: 12, keyboard: 0).forNativelyResizedViewport(),
-            SafeInsets(top: 62, right: 12, bottom: 34, left: 12, keyboard: 0)
-        )
-        XCTAssertEqual(SafeInsets.clampedKeyboardOverlap(396, hostHeight: 874), 396)
-        XCTAssertEqual(SafeInsets.clampedKeyboardOverlap(9999, hostHeight: 874), 873)
-        XCTAssertEqual(SafeInsets.clampedKeyboardOverlap(396, hostHeight: 0), 396)
-        XCTAssertEqual(SafeInsets.clampedKeyboardOverlap(-10, hostHeight: 874), 0)
-        XCTAssertEqual(SafeInsets.clampedKeyboardOverlap(.nan, hostHeight: 874), 0)
-        XCTAssertEqual(SafeInsets.clampedKeyboardOverlap(.infinity, hostHeight: 874), 0)
-        XCTAssertEqual(SafeInsets.clampedKeyboardOverlap(5, hostHeight: 0.5), 0)
-        XCTAssertTrue(script.contains("function syncViewportInsets()"))
-        XCTAssertTrue(script.contains("window.visualViewport"))
     }
 
     func testWebDownloadPolicyAndFilenameSanitization() throws {

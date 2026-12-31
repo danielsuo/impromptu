@@ -3527,10 +3527,6 @@ for needle in (
     "isResettingScrollOffset",
     "SafeInsets.isOuterScrollUnzoomed(",
     "SafeInsets.shouldPinOuterScrollOffset(",
-    "SafeInsets.clampedKeyboardOverlap(",
-    "static func applyKeyboardOverlap(",
-    "obscuredContentInsets",
-    "responds(to: #selector(setter: WKWebView.obscuredContentInsets))",
     "UIView.performWithoutAnimation",
     "bounds.origin",
     "allowsInlineMediaPlayback = true",
@@ -3541,6 +3537,8 @@ for needle in (
     "webView.endEditing(true)",
 ):
     assert needle in shell, f"WebViewShell.swift missing shared shell guard: {needle}"
+for forbidden in ("applyKeyboardOverlap", "obscuredContentInsets", "clampedKeyboardOverlap", "bottomConstraint"):
+    assert forbidden not in shell, f"WebViewShell.swift must stay a thin full-bleed PWA view (found {forbidden})"
 
 info_plist = plistlib.loads((root / "clients/mobile/ios/Info.plist").read_bytes())
 assert isinstance(info_plist.get("NSPhotoLibraryAddUsageDescription"), str) and info_plist["NSPhotoLibraryAddUsageDescription"].strip(), (
@@ -3556,82 +3554,96 @@ rvc = (ios_app / "RootViewController.swift").read_text(encoding="utf-8")
 for needle in (
     "WebViewShell.makeConfiguration(",
     "WebViewShell.makeWebView(",
-    "WebViewShell.applyKeyboardOverlap(",
-    "forNativelyResizedViewport()",
     "zoneAScrollPinner",
     "WebViewDownloadCoordinator",
     "WebDownloadPolicy.allowsZoneADownload(",
-    "ImpHostScripts.zoneASafeAreaSyncScript",
     "HostAppearancePolicy.windowThemeOverride",
     "zoneAWebView?.overrideUserInterfaceStyle = theme.uiUserInterfaceStyle",
     "ImpromptuURI.classifyExternalURL(",
     "case let .openStore(route):",
     "override func pressesBegan(",
-    "SafeInsets.dockedKeyboardOverlap(",
-    "SafeInsets.keyboardTransition(",
-    "UIResponder.keyboardWillShowNotification",
-    "UIResponder.keyboardDidChangeFrameNotification",
-    "UIResponder.keyboardDidShowNotification",
-    "UIResponder.keyboardDidHideNotification",
-    "handleKeyboardDidHide",
-    "windowScene?.screen",
+    "shouldReloadOnlineForOptimisticPromotion(",
+    "forceReload: true",
     "zoneAWebView?.endEditing(true)",
     "zoneBContainer.endEditing(true)",
 ):
-    assert needle in rvc, f"RootViewController.swift missing inline-keyboard/shell guard: {needle}"
-assert "forceZoneAResync" not in rvc, "RootViewController must resync Zone A and Zone B together (not Zone A only)"
-assert "data-imp-host" not in rvc and "--imp-inset-kb" not in rvc, "RootViewController must not inject host-layout CSS overrides"
-assert not re.search(r"if insets\.keyboard == 0\s*\{\s*zoneAWebView\.resetKeyboardScrollOffsetIfUnzoomed\(\)", rvc), (
-    "RootViewController.updateZoneAInsets must pin unzoomed Zone A scrollView while keyboard is open too"
-)
-assert "if (keyboard === 0 &&" not in rvc, "Zone A inset script must reset unzoomed window scroll while keyboard is open too"
+    assert needle in rvc, f"RootViewController.swift missing thin-PWA shell guard: {needle}"
+for forbidden in (
+    "applyKeyboardOverlap",
+    "obscuredContentInsets",
+    "zoneASafeAreaSyncScript",
+    "zoneABottomConstraint",
+    "forNativelyResizedViewport",
+    "dockedKeyboardOverlap",
+    "keyboardTransition",
+    "UIResponder.keyboardWillChangeFrameNotification",
+    "UIResponder.keyboardWillShowNotification",
+    "UIResponder.keyboardDidChangeFrameNotification",
+    "UIResponder.keyboardDidShowNotification",
+    "UIResponder.keyboardWillHideNotification",
+    "UIResponder.keyboardDidHideNotification",
+    "data-imp-host",
+    "--imp-inset-",
+):
+    assert forbidden not in rvc, f"RootViewController must not couple native keyboard/insets to PWA layout (found {forbidden})"
 
 qr_fn = rvc[rvc.index("private func presentQRScanner()"):rvc.index("private func presentExternalURL(")]
 assert "view.endEditing(true)" in qr_fn, "presentQRScanner must dismiss active keyboard before presenting"
 
 bridge = (root / "clients/mobile/ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift").read_text(encoding="utf-8")
 for needle in (
-    "public static func dockedKeyboardOverlap(",
-    "public static func keyboardTransition(",
     "public static func isOuterScrollUnzoomed(",
     "public static func shouldPinOuterScrollOffset(",
-    "public static func clampedKeyboardOverlap(",
-    "public func forNativelyResizedViewport()",
-    "public func toEventJSONValue(hostHeight:",
     "public enum WebDownloadPolicy",
     "public enum ExternalLinkActivationPolicy",
     "public enum HostAppearancePolicy",
-    "public static let zoneASafeAreaSyncScript",
-    "function computeEffectiveKb(rawKb)",
-    "function makeEffectiveInsets(ins, effKb)",
-    "function resetOuterScroll(",
-    "function dispatchInsetResize()",
+    "keyboard: 0,",
+):
+    assert needle in bridge, f"BridgeEnvelope.swift missing thin-PWA shell guard: {needle}"
+for forbidden in (
+    "setAttribute('data-imp-host",
     "data-imp-host-kb",
     "data-imp-host-height",
-    "window.scrollTo(0, 0)",
-    "addListener.call(window, 'resize'",
-    "function syncViewportInsets()",
-    "addListener.call(window, 'scroll'",
+    "--imp-inset-",
+    "zoneASafeAreaSyncScript",
+    "applyInsetVars",
+    "computeEffectiveKb",
+    "resetOuterScroll",
+    "dispatchInsetResize",
+    "syncViewportInsets",
+    "window.scrollTo(",
+    "new Event('resize')",
+    "dockedKeyboardOverlap",
+    "keyboardTransition",
+    "clampedKeyboardOverlap",
+    "forNativelyResizedViewport",
+    "toEventJSONValue",
 ):
-    assert needle in bridge, f"BridgeEnvelope.swift missing keyboard-viewport/shell guard: {needle}"
-assert "setAttribute('data-imp-host'" not in bridge, "BridgeEnvelope must not stamp data-imp-host='ios'"
-assert "setProperty('--imp-inset-kb'" not in bridge, "BridgeEnvelope must not inject --imp-inset-kb"
+    assert forbidden not in bridge, f"BridgeEnvelope must not inject layout/keyboard DOM overrides (found {forbidden})"
 assert "share.out" not in bridge and "onIncoming" not in bridge, "BridgeEnvelope must drop dead share bridge ops"
 
 ivm = (ios_app / "InstanceViewManager.swift").read_text(encoding="utf-8")
 for needle in (
     "WebViewShell.makeConfiguration(",
     "WebViewShell.makeWebView(",
-    "WebViewShell.applyKeyboardOverlap(",
-    "forNativelyResizedViewport()",
-    "clearKeyboardOverlap()",
     "WebViewShell.teardown(",
     "WebDownloadPolicy.allowsZoneBDownload(",
     "ExternalLinkActivationPolicy.isAllowed(",
     "override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent)",
-    "toEventJSONValue(hostHeight:",
+    "static func onlineLoadPolicy(",
+    "reloadIgnoringLocalCacheData",
 ):
     assert needle in ivm, f"InstanceViewManager.swift missing Zone B shell guard: {needle}"
+for forbidden in (
+    "applyKeyboardOverlap",
+    "applyNativeKeyboardOverlap",
+    "clearKeyboardOverlap",
+    "webViewBottomConstraint",
+    "obscuredContentInsets",
+    "forNativelyResizedViewport",
+    "toEventJSONValue",
+):
+    assert forbidden not in ivm, f"InstanceViewManager must stay a thin full-bleed PWA view (found {forbidden})"
 assert not re.search(r"if insets\.keyboard == 0\s*\{\s*resetKeyboardScrollOffsetIfUnzoomed\(\)", ivm), (
     "InstanceViewManager.updateInsets must pin unzoomed Zone B scrollView while keyboard is open too"
 )

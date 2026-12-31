@@ -5369,7 +5369,8 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
     assert.equal(mf.theme_color, '#282c34');
 
     const mvpHtml = await (await fetch(`${srv.baseUrl}/`)).text();
-    assert.match(mvpHtml, /viewport-fit=cover,\s*interactive-widget=resizes-content/);
+    assert.match(mvpHtml, /<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">/);
+    assert.ok(!mvpHtml.includes('interactive-widget=resizes-content'), 'viewport must leave keyboard sizing to visualViewport');
     assert.ok(mvpHtml.includes('data-theme="terminal-one-dark" data-scheme="dark"'));
     assert.ok(mvpHtml.includes('<meta name="color-scheme" content="dark">'));
     assert.ok(mvpHtml.includes('<meta name="theme-color" content="#282c34">'));

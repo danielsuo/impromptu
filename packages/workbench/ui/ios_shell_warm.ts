@@ -4,7 +4,6 @@
 import {
   type DeepLinkRoute,
   type PlatformAdapter,
-  type SafeInsets,
   type ShellStateReason,
   type WarmPolicy,
   isValidSpaceId,
@@ -33,7 +32,6 @@ export const AUTH_SESSION_CAPABILITY = 'auth.session_v1';
 export const SWITCHER_CAPABILITY = 'switcher.v1';
 /** Native host capability enabling live Low Data and Low Power Mode constraint hints. */
 export const CONSTRAINTS_CAPABILITY = 'constraints.v1';
-const INSETS_CAPABILITY = 'insets.v1';
 
 /** Shared cross-module symbol hosting the Workbench `PrefetchScheduler` instance. */
 export const PREFETCH_SCHEDULER_SYMBOL = Symbol.for('imp.prefetch.v1');
@@ -1070,97 +1068,6 @@ export function createSingleFlightRefresh(fn: () => Promise<boolean>): () => Pro
   };
 }
 
-const KB_LAYOUT_SHRINK_TOLERANCE_PX = 2;
-const KB_DISMISS_SETTLE_MS = 350;
-
-interface InsetViewportWindowLike {
-  readonly innerWidth?: number;
-  readonly innerHeight?: number;
-  readonly scrollX?: number;
-  readonly scrollY?: number;
-  readonly visualViewport?: {
-    readonly height?: number;
-    readonly offsetTop?: number;
-    readonly offsetLeft?: number;
-    readonly scale?: number;
-  } | null;
-  readonly document?: {
-    readonly activeElement?: { readonly tagName?: string; readonly isContentEditable?: boolean } | null;
-    readonly documentElement?: { readonly clientHeight?: number } | null;
-  } | null;
-  scrollTo?: (x: number, y: number) => void;
-  addEventListener?: (type: string, fn: () => void, o?: { passive?: boolean; capture?: boolean }) => void;
-  removeEventListener?: (type: string, fn: () => void, o?: { capture?: boolean }) => void;
-}
-
-function readLayoutHeight(win: InsetViewportWindowLike | null): number {
-  if (!win) return 0;
-  if (typeof win.innerHeight === 'number' && win.innerHeight > 0) return win.innerHeight;
-  const ch = win.document?.documentElement?.clientHeight;
-  return typeof ch === 'number' && ch > 0 ? ch : 0;
-}
-
-function resetUnzoomedOuterScroll(win: InsetViewportWindowLike | null, includeVvPan: boolean): boolean {
-  if (!win || typeof win.scrollTo !== 'function') return false;
-  const vv = win.visualViewport;
-  if (vv && typeof vv.scale === 'number' && vv.scale > 1.01) return false;
-  const sx = typeof win.scrollX === 'number' ? win.scrollX : 0;
-  const sy = typeof win.scrollY === 'number' ? win.scrollY : 0;
-  const vvPan = Boolean(
-    includeVvPan
-    && vv
-    && ((typeof vv.offsetTop === 'number' && vv.offsetTop > 0)
-      || (typeof vv.offsetLeft === 'number' && vv.offsetLeft > 0)),
-  );
-  if (sx !== 0 || sy !== 0 || vvPan) {
-    win.scrollTo(0, 0);
-    return true;
-  }
-  return false;
-}
-
-function isViewportUnsettled(win: InsetViewportWindowLike | null): boolean {
-  if (!win) return false;
-  const vv = win.visualViewport;
-  if (vv && typeof vv.scale === 'number' && vv.scale > 1.01) return false;
-  if ((typeof win.scrollX === 'number' && win.scrollX !== 0) || (typeof win.scrollY === 'number' && win.scrollY !== 0)) {
-    return true;
-  }
-  if (!vv) return false;
-  if ((typeof vv.offsetTop === 'number' && vv.offsetTop > 0) || (typeof vv.offsetLeft === 'number' && vv.offsetLeft > 0)) {
-    return true;
-  }
-  const vh = readLayoutHeight(win);
-  return vh > 0 && typeof vv.height === 'number' && vv.height > 0 && vh - vv.height > KB_LAYOUT_SHRINK_TOLERANCE_PX;
-}
-
-/**
- * Applies static `SafeInsets` edges to `--imp-inset-{top,right,bottom,left}` only when changed.
- * Keyboard inset (`--imp-inset-kb`) is intentionally left untouched so `<imp-shell>` owns
- * `visualViewport` sizing and existing TestFlight hosts' deduplicated values are never clobbered.
- */
-function applySafeInsets(
-  style: { getPropertyValue(k: string): string; setProperty(k: string, v: string): void } | null | undefined,
-  insets: SafeInsets,
-): boolean {
-  if (!style) return false;
-  const pairs: ReadonlyArray<readonly [string, number]> = [
-    ['--imp-inset-top', insets.top],
-    ['--imp-inset-right', insets.right],
-    ['--imp-inset-bottom', insets.bottom],
-    ['--imp-inset-left', insets.left],
-  ];
-  let changed = false;
-  for (const [prop, raw] of pairs) {
-    const px = `${Number.isFinite(raw) && raw > 0 ? raw : 0}px`;
-    if (style.getPropertyValue(prop).trim() !== px) {
-      style.setProperty(prop, px);
-      changed = true;
-    }
-  }
-  return changed;
-}
-
 export interface DeepLinkPatch {
   readonly view: string;
   readonly store?: string;
@@ -1956,9 +1863,7 @@ export function enforceMobileHeapBudget(opts: {
 export interface NativePlatformBridgeOptions {
   readonly platform: PlatformAdapter;
   readonly warmer: Pick<IosShellWarmer, 'pause' | 'resume' | 'cancel' | 'reportQueuedCount'>;
-  readonly rootStyle?: { getPropertyValue(k: string): string; setProperty(k: string, v: string): void } | null;
   readonly rootElement?: RootAttributeTarget | null;
-  readonly onInsetsApplied?: (insets: SafeInsets) => void;
   readonly getQueuedCount: () => number;
   readonly isOnline: () => boolean;
   readonly refreshSession?: () => Promise<boolean>;
@@ -2035,61 +1940,6 @@ export function attachNativePlatformBridge(opts: NativePlatformBridgeOptions): N
 
   const scope = opts.globalScope === undefined ? defaultGlobalScope() : opts.globalScope;
   const rootElement = opts.rootElement === undefined ? defaultRootElement() : opts.rootElement;
-  const insetWin = (opts.hostWindow === undefined
-    ? (typeof globalThis.window !== 'undefined' ? globalThis.window : null)
-    : opts.hostWindow) as InsetViewportWindowLike | null;
-  let kbSettleTimer: TimerHandle | null = null;
-  const clearKbSettleTimer = (): void => {
-    if (kbSettleTimer !== null) {
-      clearTimer(kbSettleTimer);
-      kbSettleTimer = null;
-    }
-  };
-
-  if (platform.capabilities.has(INSETS_CAPABILITY) && opts.rootStyle) {
-    // Sync only static safe-area edges and re-measure `<imp-shell>` on native inset events;
-    // never write `--imp-inset-kb` so `<imp-shell>` (`100dvh` + `visualViewport`) stays the sole
-    // keyboard owner on unified hosts and existing TestFlight hosts are never double-shrunk.
-    let lastKey = '';
-    let lastKb = 0;
-    let lastInsets: SafeInsets | null = null;
-    const syncInsets = (ins: SafeInsets, fromEvent: boolean): void => {
-      if (disposed) return;
-      clearKbSettleTimer();
-      lastInsets = ins;
-      lastKb = Number.isFinite(ins.keyboard) && ins.keyboard > 0 ? ins.keyboard : 0;
-      const styleChanged = applySafeInsets(opts.rootStyle, ins);
-      const scrolled = fromEvent ? resetUnzoomedOuterScroll(insetWin, true) : false;
-      const key = `${ins.top},${ins.right},${ins.bottom},${ins.left},${lastKb}`;
-      const valueChanged = lastKey !== '' ? key !== lastKey : key !== '0,0,0,0,0';
-      lastKey = key;
-      // Always notify on live `insets.onChange` events so a duplicate `keyboardDidHide` (0)
-      // resync clears stale `<imp-shell>` visualViewport padding after silent WebKit restore.
-      if (styleChanged || valueChanged || scrolled || fromEvent) opts.onInsetsApplied?.(ins);
-      if (fromEvent && lastKb === 0 && isViewportUnsettled(insetWin)) {
-        kbSettleTimer = setTimer(() => {
-          kbSettleTimer = null;
-          if (disposed || lastKb !== 0 || !lastInsets) return;
-          resetUnzoomedOuterScroll(insetWin, true);
-          opts.onInsetsApplied?.(lastInsets);
-        }, KB_DISMISS_SETTLE_MS);
-      }
-    };
-    syncInsets(platform.insets.get(), false);
-    unsubs.push(platform.insets.onChange((ins) => syncInsets(ins, true)));
-    if (insetWin && typeof insetWin.addEventListener === 'function' && typeof insetWin.removeEventListener === 'function') {
-      const onScroll = (): void => {
-        if (disposed) return;
-        if (resetUnzoomedOuterScroll(insetWin, false) && lastInsets) {
-          opts.onInsetsApplied?.(lastInsets);
-        }
-      };
-      insetWin.addEventListener('scroll', onScroll, { passive: true });
-      unsubs.push(() => {
-        insetWin.removeEventListener?.('scroll', onScroll);
-      });
-    }
-  }
   const constraintsSource = opts.constraintsSource === undefined
     ? (platform.capabilities.has(CONSTRAINTS_CAPABILITY) ? (platform.constraints ?? null) : null)
     : opts.constraintsSource;
@@ -2303,7 +2153,6 @@ export function attachNativePlatformBridge(opts: NativePlatformBridgeOptions): N
     disposed = true;
     resumeGen += 1;
     clearPauseTimer();
-    clearKbSettleTimer();
     bufferedLinks.length = 0;
     for (const u of unsubs) {
       try { u(); } catch { /* ignore */ }

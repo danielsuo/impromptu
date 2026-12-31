@@ -2637,12 +2637,9 @@ describe('sync_web.sh determinism & clients/mobile/src token/primitive purity', 
 
     const rootVc = readFileSync(resolve(MOBILE_DIR, 'ios/App/RootViewController.swift'), 'utf8');
     const bridgeSwift = readFileSync(resolve(MOBILE_DIR, 'ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift'), 'utf8');
-    assert.match(rootVc, /ImpHostScripts\.zoneASafeAreaSyncScript/, 'RootViewController must sync Zone A safe-area insets via shared script');
-    const zaSyncBlock = bridgeSwift.slice(bridgeSwift.indexOf('public static let zoneASafeAreaSyncScript'));
-    for (const key of ['top', 'right', 'bottom', 'left']) {
-      assert.match(zaSyncBlock, new RegExp(`--imp-inset-${key}`), `zoneASafeAreaSyncScript must sync --imp-inset-${key} to Zone A`);
-    }
-    assert.equal(zaSyncBlock.includes('--imp-inset-kb'), false, 'zoneASafeAreaSyncScript must not inject --imp-inset-kb');
+    assert.equal(rootVc.includes('zoneASafeAreaSyncScript'), false, 'RootViewController must let CSS env(safe-area-inset-*) own Zone A insets');
+    assert.equal(bridgeSwift.includes('zoneASafeAreaSyncScript'), false, 'BridgeEnvelope must not ship a Zone A safe-area injection script');
+    assert.equal(bridgeSwift.includes('--imp-inset-'), false, 'BridgeEnvelope must not inject --imp-inset-* CSS overrides');
     assert.equal(
       /\bescapeButton\b/.test(rootVc),
       false,
@@ -4032,119 +4029,25 @@ describe('instance.wipeSpacePartition and isValidWorkbenchSpaceId', () => {
       inlineInsetKb: '336px', hostKbAttr: '0', hostHeightAttr: '874',
     }), '0px');
 
-    // Execute the actual Swift-embedded ImpHostScripts.zoneASafeAreaSyncScript JS snippet.
-    const vm = await import('node:vm');
-    const runSwiftInset = (
-      script: string,
-      env: { innerHeight: number; scale: number; scrollY: number; keyboard: number; hostHeight: number; offsetTop?: number },
-    ) => {
-      const attrs = new Map<string, string>();
-      const styles = new Map<string, string>();
-      const scrolls: Array<[number, number]> = [];
-      let resizes = 0;
-      const ctx = {
-        top: 59,
-        right: 0,
-        bottom: 34,
-        left: 0,
-        keyboard: env.keyboard,
-        hostHeight: env.hostHeight,
-        Event: class {
-          readonly type: string;
-          constructor(type: string) { this.type = type; }
-        },
-        document: {
-          documentElement: {
-            clientHeight: env.innerHeight,
-            setAttribute: (k: string, v: string) => { attrs.set(k, v); },
-            style: { setProperty: (k: string, v: string) => { styles.set(k, v); } },
-          },
-        },
-        window: {
-          innerHeight: env.innerHeight,
-          scrollX: 0,
-          scrollY: env.scrollY,
-          visualViewport: { scale: env.scale, offsetTop: env.offsetTop ?? 0, offsetLeft: 0 },
-          scrollTo: (x: number, y: number) => { scrolls.push([x, y]); },
-          dispatchEvent: () => { resizes += 1; },
-        },
-      };
-      vm.runInNewContext(script, ctx);
-      return { attrs, styles, scrolls, resizes };
-    };
-
-    const bridgeForZa = readFileSync(resolve(MOBILE_DIR, 'ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift'), 'utf8');
-    const zaMarker = 'public static let zoneASafeAreaSyncScript: String = """\n';
-    const zaStart = bridgeForZa.indexOf(zaMarker);
-    const zaEnd = bridgeForZa.indexOf('\n    """', zaStart);
-    assert.ok(zaStart >= 0 && zaEnd > zaStart, 'expected zoneASafeAreaSyncScript in BridgeEnvelope.swift');
-    const rvcScript = bridgeForZa.slice(zaStart + zaMarker.length, zaEnd);
-    const rvcShrunk = runSwiftInset(rvcScript, { innerHeight: 538, scale: 1, scrollY: 120, keyboard: 336, hostHeight: 874 });
-    assert.equal(rvcShrunk.styles.get('--imp-inset-top'), '59px');
-    assert.equal(rvcShrunk.styles.get('--imp-inset-bottom'), '34px');
-    assert.equal(rvcShrunk.styles.get('--imp-inset-kb'), undefined, 'Zone A must not inject --imp-inset-kb');
-    assert.equal(rvcShrunk.attrs.get('data-imp-host'), undefined, 'Zone A must not stamp data-imp-host');
-    assert.equal(rvcShrunk.attrs.get('data-imp-host-kb'), undefined);
-    assert.equal(rvcShrunk.attrs.get('data-imp-host-height'), undefined);
-    assert.deepEqual(rvcShrunk.scrolls, [[0, 0]]);
-    assert.equal(rvcShrunk.resizes, 1);
-
-    const rvcZoomed = runSwiftInset(rvcScript, { innerHeight: 538, scale: 1.5, scrollY: 200, keyboard: 336, hostHeight: 874 });
-    assert.deepEqual(rvcZoomed.scrolls, [], 'pinch-zoomed scroll offset must not be reset');
-
-    const rvcVvPan = runSwiftInset(rvcScript, { innerHeight: 874, scale: 1, scrollY: 0, keyboard: 0, hostHeight: 874, offsetTop: 180 });
-    assert.deepEqual(rvcVvPan.scrolls, [[0, 0]], 'Zone A resets visualViewport.offsetTop pan even when scrollY is 0');
-
-    // Execute the actual BridgeEnvelope.swift computeEffectiveKb + applyInsetVars snippet (Zone B).
-    const bridgeSrc = bridgeForZa;
-    const bStart = bridgeSrc.indexOf('let insetBaseW = 0;');
-    const bEnd = bridgeSrc.indexOf('const HEX6 =');
-    assert.ok(bStart >= 0 && bEnd > bStart, 'expected insetBaseW..HEX6 in BridgeEnvelope.swift');
-    const bStyles = new Map<string, string>();
-    const bAttrs = new Map<string, string>();
-    const bState = { innerWidth: 402, innerHeight: 874, scale: 1, activeTag: '' };
-    const bCtx: Record<string, unknown> = {
-      document: {
-        get activeElement() { return bState.activeTag ? { tagName: bState.activeTag, isContentEditable: false } : null; },
-        documentElement: {
-          getAttribute: (k: string) => bAttrs.get(k) ?? null,
-          setAttribute: (k: string, v: string) => { bAttrs.set(k, v); },
-          style: { setProperty: (k: string, v: string) => { bStyles.set(k, v); } },
-        },
-      },
-      window: {
-        get innerWidth() { return bState.innerWidth; },
-        get innerHeight() { return bState.innerHeight; },
-        get visualViewport() { return { scale: bState.scale }; },
-      },
-    };
-    vm.runInNewContext(`${bridgeSrc.slice(bStart, bEnd)}\nthis.apply = applyInsetVars; this.eff = computeEffectiveKb;`, bCtx);
-    const bApply = bCtx['apply'] as (ins: { top: number; right: number; bottom: number; left: number; keyboard: number }) => number;
-    const bEff = bCtx['eff'] as (kb: number) => number;
-    assert.equal(bApply({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0 }), 0);
-    assert.equal(bStyles.get('--imp-inset-kb'), undefined, 'BridgeEnvelope must not inject --imp-inset-kb');
-    assert.equal(bAttrs.get('data-imp-host'), undefined, 'BridgeEnvelope must not stamp data-imp-host');
-    assert.equal(bAttrs.get('data-imp-host-kb'), '0');
-    bState.activeTag = 'INPUT';
-    bState.innerHeight = 538;
-    assert.equal(bEff(0), 0);
-    assert.equal(bApply({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336 }), 0);
-    assert.equal(bAttrs.get('data-imp-host-kb'), '336');
-    // Blur-before-expand dismiss + rapid re-focus must not poison insetBaseH down to 538.
-    bState.activeTag = '';
-    assert.equal(bApply({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0 }), 0);
-    bState.activeTag = 'INPUT';
-    assert.equal(bApply({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336 }), 0);
-    bState.innerHeight = 874;
-    assert.equal(bApply({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336 }), 336);
-    assert.equal(bStyles.get('--imp-inset-kb'), undefined);
-    // Verify resize handler does not clobber manual --imp-inset-kb when currentInsets.keyboard === 0,
-    // and keeps effective insets synced on both window.resize and visualViewport.resize.
-    assert.match(
-      bridgeSrc,
-      /if \(currentInsets\.keyboard > 0\) \{\s*const effKb = applyInsetVars\(currentInsets\);[\s\S]*?\} else \{\s*computeEffectiveKb\(0\);\s*\}/,
-    );
-    assert.match(bridgeSrc, /addListener\.call\(window, 'resize', syncViewportInsets, true\);/);
+    // Verify the thin-PWA BridgeEnvelope.swift never injects inset CSS, host keyboard attributes,
+    // outer window.scrollTo, or synthetic resize events into Zone A or Zone B.
+    const bridgeSrc = readFileSync(resolve(MOBILE_DIR, 'ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift'), 'utf8');
+    for (const forbidden of [
+      'zoneASafeAreaSyncScript',
+      'applyInsetVars',
+      'computeEffectiveKb',
+      'resetOuterScroll',
+      'dispatchInsetResize',
+      'syncViewportInsets',
+      '--imp-inset-',
+      'data-imp-host-kb',
+      'data-imp-host-height',
+      'window.scrollTo(',
+      "new Event('resize')",
+    ]) {
+      assert.equal(bridgeSrc.includes(forbidden), false, `BridgeEnvelope must stay thin-PWA (found ${forbidden})`);
+    }
+    assert.match(bridgeSrc, /keyboard:\s*0,/, 'ImpHost.insets must report passive keyboard: 0');
 
     // Hyphenated short-code /pair#code= QR scan populates both server URL and pairing code and pauses on confirm_origin.
     const qrParsed = parsePairingUri('https://box.tail1234.ts.net/pair#code=K7M4-P9Q2');

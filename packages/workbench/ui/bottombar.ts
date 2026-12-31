@@ -2762,7 +2762,7 @@ export function mountWorkbenchBottombar(
 
     syncLayoutAndKb(kbOpen, desktopCollapsed, compactExpanded);
     syncNavChordHint(settings.button, settings.tooltip, settingsHint, settingsLabel, modeNow() === 'rail' && expandedNow());
-  });
+  }, { lane: 'P0' });
 
   opts.signal.addEventListener('abort', () => {
     clearRailSlide();

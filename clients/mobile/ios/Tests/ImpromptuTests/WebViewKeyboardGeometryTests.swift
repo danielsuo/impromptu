@@ -183,9 +183,39 @@ private final class BundledUISchemeHandler: NSObject, WKURLSchemeHandler {
 }
 
 private struct BoxRect: Decodable, Equatable {
+    let left: Double
     let top: Double
+    let width: Double
     let height: Double
     let bottom: Double
+}
+
+private struct TypingReport: Decodable {
+    let baseHeight: Double
+    let execValue: String
+    let execHtml: String
+    let execPCount: Int
+    let execLineCount: Int
+    let execHeight: Double
+    let execWidth: Double
+    let execOmniTops: [Double]
+    let execOmniLefts: [Double]
+    let execOmniWidths: [Double]
+    let execOmniBottoms: [Double]
+    let bareValue: String
+    let bareHtml: String
+    let barePCount: Int
+    let bareHeight: Double
+    let bareCaretNode: String
+    let bareCaretParent: String
+    let bareCaretOffset: Int
+    let divHtml: String
+    let divCaretNode: String
+    let spanHtml: String
+    let spanCaretOffset: Int
+    let imeHtml: String
+    let imeCaretParent: String
+    let imeCaretOffset: Int
 }
 
 private struct ProbeFallback: Decodable {
@@ -209,13 +239,16 @@ private struct GeometrySnapshot: Decodable {
     let rootInsetBottom: String
     let rootInsetKb: String
     let hostKbAttr: String?
+    let hostHeightAttr: String?
     let shellInsetKb: String
     let kbOpen: Bool
+    let navHeight: Double
     let inputFontSize: Double
     let topbar: BoxRect
     let topbarInner: BoxRect
     let main: BoxRect
     let bottombar: BoxRect
+    let omnibox: BoxRect
     let input: BoxRect
 }
 
@@ -317,7 +350,7 @@ private final class WorkbenchHarness {
             bottom: Double(sa.bottom),
             left: Double(sa.left),
             keyboard: 0
-        ).forNativelyResizedViewport()
+        )
         let bootstrap = ImpHostScripts.makeBootstrapScript(
             pairedServer: pairedServer,
             eventChannel: eventChannel,
@@ -403,12 +436,10 @@ private final class WorkbenchHarness {
     /// Hides the shared window without deinitializing it so iOS 26/27 does not tear down
     /// idle window state machines or churn WebContentExtension processes between tests.
     func hide() {
-        WebViewShell.applyKeyboardOverlap(
-            0,
-            to: webView,
-            bottomConstraint: bottomConstraint,
-            layoutHost: viewController.view
-        )
+        if bottomConstraint.constant != 0 {
+            bottomConstraint.constant = 0
+            viewController.view.layoutIfNeeded()
+        }
         webView.resetKeyboardScrollOffsetIfUnzoomed()
         window.isHidden = true
         previousKeyWindow?.makeKeyAndVisible()
@@ -420,13 +451,10 @@ private final class WorkbenchHarness {
     func load(legacyServerListener: Bool) async throws {
         window.isHidden = false
         window.makeKeyAndVisible()
+        if bottomConstraint.constant != 0 {
+            bottomConstraint.constant = 0
+        }
         viewController.view.layoutIfNeeded()
-        WebViewShell.applyKeyboardOverlap(
-            0,
-            to: webView,
-            bottomConstraint: bottomConstraint,
-            layoutHost: viewController.view
-        )
         webView.resetKeyboardScrollOffsetIfUnzoomed()
 
         // Cold-booted iOS 27.2 Simulators can take >20s just to launch/init WebContent and
@@ -548,9 +576,8 @@ private final class WorkbenchHarness {
         )
     }
 
-    func emitNativelyResizedInsets(keyboard: Double) async throws {
-        let webInsets = rawInsets(keyboard: keyboard).forNativelyResizedViewport()
-        let payload = webInsets.toEventJSONValue(hostHeight: hostHeight).toFoundation()
+    func emitInsets(keyboard: Double = 0) async throws {
+        let payload = rawInsets(keyboard: keyboard).toJSONValue().toFoundation()
         let script = """
         window.dispatchEvent(new CustomEvent(channel, { detail: { token: token, kind: 'insets', payload: payload } }));
         """
@@ -564,25 +591,54 @@ private final class WorkbenchHarness {
         )
     }
 
+    /// Drives the canonical PWA `visualViewport.resize` keyboard path while leaving `WKWebView`
+    /// pinned full-bleed (zero `obscuredContentInsets`, zero `bottomConstraint` resize), returning
+    /// the deduplicated `omnibox.top` sequence sampled before, synchronously on `resize`, and
+    /// across 3 subsequent `requestAnimationFrame` ticks.
     @discardableResult
-    func applyKeyboard(
-        _ overlap: Double,
-        allowObscuredContentInsets: Bool = true,
-        emitBeforeResize: Bool = false
-    ) async throws -> CGFloat {
-        if emitBeforeResize {
-            try await emitNativelyResizedInsets(keyboard: overlap)
+    func setVisualViewportKeyboard(_ overlap: Double) async throws -> [Double] {
+        let script = """
+        if (!window.__vvTarget) {
+          const st = { width: window.innerWidth, height: window.innerHeight, offsetTop: 0, offsetLeft: 0, scale: 1 };
+          const et = new EventTarget();
+          Object.defineProperties(et, {
+            width: { get: () => st.width },
+            height: { get: () => st.height },
+            offsetTop: { get: () => st.offsetTop },
+            offsetLeft: { get: () => st.offsetLeft },
+            pageTop: { get: () => st.offsetTop + window.scrollY },
+            pageLeft: { get: () => st.offsetLeft + window.scrollX },
+            scale: { get: () => st.scale },
+          });
+          window.__vvState = st;
+          window.__vvTarget = et;
+          Object.defineProperty(window, 'visualViewport', { configurable: true, get: () => et });
+          document.getElementById('shell').measure();
         }
-        let clamped = WebViewShell.applyKeyboardOverlap(
-            CGFloat(overlap),
-            to: webView,
-            bottomConstraint: bottomConstraint,
-            layoutHost: viewController.view,
-            allowObscuredContentInsets: allowObscuredContentInsets
-        )
-        webView.resetKeyboardScrollOffsetIfUnzoomed()
-        try await emitNativelyResizedInsets(keyboard: overlap)
-        return clamped
+        const omni = document.getElementById('omnibox');
+        const tops = [Math.round(omni.getBoundingClientRect().top)];
+        const rec = () => {
+          const t = Math.round(omni.getBoundingClientRect().top);
+          if (tops[tops.length - 1] !== t) tops.push(t);
+        };
+        window.__vvState.width = window.innerWidth;
+        window.__vvState.height = Math.max(0, window.innerHeight - overlap);
+        window.__vvState.offsetTop = 0;
+        window.__vvTarget.dispatchEvent(new Event('resize'));
+        rec();
+        for (let i = 0; i < 3; i += 1) {
+          await new Promise((r) => requestAnimationFrame(() => { rec(); r(); }));
+        }
+        window.__lastOmniTops = JSON.stringify(tops);
+        """
+        try await callAsyncJavaScript(script, arguments: ["overlap": overlap])
+        let raw = try (await evaluateJavaScriptString("window.__lastOmniTops")).get()
+        return try JSONDecoder().decode([Double].self, from: Data(raw.utf8))
+    }
+
+    func decodeJS<T: Decodable>(_ type: T.Type, expression: String) async throws -> T {
+        let raw = try (await evaluateJavaScriptString(expression)).get()
+        return try JSONDecoder().decode(type, from: Data(raw.utf8))
     }
 
     private func evaluateJavaScriptResult(
@@ -723,7 +779,7 @@ private final class WorkbenchHarness {
         <html lang="en" dir="ltr" data-theme="terminal-one-dark" data-scheme="dark">
         <head>
           <meta charset="utf-8">
-          <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+          <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
           <meta name="color-scheme" content="dark">
           <link rel="stylesheet" href="\(base)/ui/dist/theme.css">
           <link rel="stylesheet" href="\(base)/ui/dist/boot.css">
@@ -739,7 +795,7 @@ private final class WorkbenchHarness {
               #feed { block-size: 100%; overflow-y: auto; overscroll-behavior: contain; padding: 12px 16px; box-sizing: border-box; }
               .msg { padding: 10px 12px; margin-block-end: 8px; }
               #topbar-inner { min-block-size: 44px; padding: 4px 12px; }
-              #nav-row { display: flex; justify-content: space-around; align-items: center; min-block-size: 44px; }
+              #nav-row:not([data-kb-hidden='true']) { display: flex; justify-content: space-around; align-items: center; min-block-size: 44px; }
               #env-probe { position: fixed; top: 0; left: 0; width: 0; height: 0; padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); visibility: hidden; pointer-events: none; }
               #dvh-probe { position: fixed; top: 0; left: 0; width: 0; height: 100dvh; visibility: hidden; pointer-events: none; }
             }
@@ -782,6 +838,7 @@ private final class WorkbenchHarness {
             </imp-shell>
           </div>
           <script type="module">
+            import { effect } from '\(base)/ui/core/reactive.js';
             import '\(base)/ui/components/shell.js';
             import '\(base)/ui/components/pane.js';
             import '\(base)/ui/components/omnibox.js';
@@ -812,11 +869,19 @@ private final class WorkbenchHarness {
               applyLegacy(window.ImpHost.insets.get());
               window.ImpHost.insets.onChange(applyLegacy);
             }
+            const bbInner = document.querySelector('.imp-wb-bottombar');
+            const navRow = document.getElementById('nav-row');
+            effect(() => {
+              const open = Boolean(shell.keyboardOpen.value);
+              bbInner.dataset.kbOpen = open ? 'true' : 'false';
+              if (open) navRow.dataset.kbHidden = 'true';
+              else delete navRow.dataset.kbHidden;
+            });
             if (typeof shell.measure === 'function') shell.measure();
             feed.scrollTop = feed.scrollHeight;
             const rect = (el) => {
               const r = el.getBoundingClientRect();
-              return { top: r.top, height: r.height, bottom: r.bottom };
+              return { left: r.left, top: r.top, width: r.width, height: r.height, bottom: r.bottom };
             };
             window.__snap = () => {
               const root = document.documentElement;
@@ -838,14 +903,17 @@ private final class WorkbenchHarness {
                 rootInsetBottom: root.style.getPropertyValue('--imp-inset-bottom'),
                 rootInsetKb: root.style.getPropertyValue('--imp-inset-kb'),
                 hostKbAttr: root.getAttribute('data-imp-host-kb'),
+                hostHeightAttr: root.getAttribute('data-imp-host-height'),
                 shellInsetKb: shell.style.getPropertyValue('--imp-inset-kb'),
                 kbOpen: shell.hasAttribute('data-kb-open'),
+                navHeight: navRow.getBoundingClientRect().height,
                 inputFontSize: input ? (parseFloat(getComputedStyle(input).fontSize) || 0) : 0,
                 topbar: rect(document.getElementById('pane-topbar')),
                 topbarInner: rect(document.getElementById('topbar-inner')),
                 main: rect(document.getElementById('pane-main')),
                 bottombar: rect(document.getElementById('pane-bottombar')),
-                input: input ? rect(input) : { top: 0, height: 0, bottom: 0 },
+                omnibox: rect(omni),
+                input: input ? rect(input) : { left: 0, top: 0, width: 0, height: 0, bottom: 0 },
               };
             };
           </script>
@@ -918,24 +986,33 @@ final class WebViewKeyboardGeometryTests: XCTestCase {
     private func assertGeometry(
         _ snap: GeometrySnapshot,
         baselineTopbarHeight: Double,
+        hostHeight: Double,
         safeTop: Double,
-        expectedVisibleHeight: Double,
-        expectedBottomInset: Double,
+        safeBottom: Double,
+        expectedOverlap: Double,
         webView: WKWebView,
         label: String
     ) {
+        let expectedVisibleHeight = hostHeight - expectedOverlap
         XCTAssertEqual(snap.errors, [], "\(label): unexpected JS/resource errors")
         XCTAssertTrue(snap.hasImpHost, "\(label): ImpHost bootstrap must attach")
-        XCTAssertEqual(snap.innerHeight, expectedVisibleHeight, accuracy: 1, "\(label): innerHeight")
-        XCTAssertEqual(snap.dvh, expectedVisibleHeight, accuracy: 1, "\(label): 100dvh")
+        XCTAssertEqual(snap.innerHeight, hostHeight, accuracy: 1, "\(label): full-bleed innerHeight")
+        XCTAssertEqual(snap.dvh, hostHeight, accuracy: 1, "\(label): full-bleed 100dvh")
         XCTAssertEqual(snap.vvHeight, expectedVisibleHeight, accuracy: 1, "\(label): visualViewport.height")
         XCTAssertEqual(snap.vvOffsetTop, 0, accuracy: 1, "\(label): visualViewport.offsetTop")
         XCTAssertEqual(snap.scrollY, 0, accuracy: 0.5, "\(label): window.scrollY")
         XCTAssertEqual(webView.scrollView.contentOffset, .zero, "\(label): WKScrollView.contentOffset")
-        XCTAssertEqual(snap.shellInsetKb, "0px", "\(label): shell --imp-inset-kb")
-        XCTAssertEqual(snap.hostKbAttr, "0", "\(label): data-imp-host-kb")
-        XCTAssertEqual(snap.rootInsetBottom, "\(Int(expectedBottomInset.rounded()))px", "\(label): --imp-inset-bottom")
-        XCTAssertEqual(snap.envBottom, expectedBottomInset, accuracy: 1, "\(label): env(safe-area-inset-bottom)")
+        if #available(iOS 26.0, *),
+           webView.responds(to: #selector(setter: WKWebView.obscuredContentInsets)) {
+            XCTAssertEqual(webView.obscuredContentInsets, .zero, "\(label): obscuredContentInsets stays zero")
+        }
+        XCTAssertEqual(snap.shellInsetKb, "\(Int(expectedOverlap.rounded()))px", "\(label): shell --imp-inset-kb")
+        XCTAssertNil(snap.hostKbAttr, "\(label): data-imp-host-kb must never be stamped")
+        XCTAssertNil(snap.hostHeightAttr, "\(label): data-imp-host-height must never be stamped")
+        XCTAssertEqual(snap.rootInsetTop, "", "\(label): :root --imp-inset-top must stay unset")
+        XCTAssertEqual(snap.rootInsetBottom, "", "\(label): :root --imp-inset-bottom must stay unset")
+        XCTAssertEqual(snap.envTop, safeTop, accuracy: 1, "\(label): env(safe-area-inset-top)")
+        XCTAssertEqual(snap.envBottom, safeBottom, accuracy: 1, "\(label): env(safe-area-inset-bottom)")
         XCTAssertEqual(snap.topbar.top, 0, accuracy: 1, "\(label): #pane-topbar.top")
         XCTAssertGreaterThanOrEqual(snap.topbarInner.top, safeTop - 1, "\(label): topbar content below safeAreaInsets.top")
         XCTAssertEqual(snap.topbar.height, baselineTopbarHeight, accuracy: 1, "\(label): #pane-topbar must not crush")
@@ -946,6 +1023,7 @@ final class WebViewKeyboardGeometryTests: XCTestCase {
         XCTAssertEqual(snap.bottombar.bottom, expectedVisibleHeight, accuracy: 1, "\(label): #pane-bottombar flush above keyboard")
         XCTAssertGreaterThanOrEqual(snap.input.top, snap.bottombar.top - 1, "\(label): omnibox input not clipped at top")
         XCTAssertLessThanOrEqual(snap.input.bottom, expectedVisibleHeight + 1, "\(label): omnibox input above keyboard")
+        XCTAssertGreaterThanOrEqual(snap.input.width, 200, "\(label): omnibox input stays full-width")
         XCTAssertGreaterThanOrEqual(snap.inputFontSize, 16, "\(label): omnibox font-size >= 16px avoids iOS auto-zoom")
     }
 
@@ -957,69 +1035,277 @@ final class WebViewKeyboardGeometryTests: XCTestCase {
         let safeTop = Double(harness.safeArea.top)
         let safeBottom = Double(harness.safeArea.bottom)
         let baseline = try await harness.waitForSnapshot(description: "canonical baseline") {
-            abs($0.innerHeight - hostH) <= 1 && $0.topbar.height >= safeTop + 40
+            abs($0.innerHeight - hostH) <= 1 && $0.topbar.height >= safeTop + 40 && abs($0.envBottom - safeBottom) <= 1
         }
-        try await harness.emitNativelyResizedInsets(keyboard: 0)
+        try await harness.emitInsets(keyboard: 0)
         try await harness.waitFrames()
         let settledBase = try await harness.waitForSnapshot(description: "settled baseline") {
-            abs($0.innerHeight - hostH) <= 1 && $0.hostKbAttr == "0" && abs($0.envBottom - safeBottom) <= 1
+            abs($0.innerHeight - hostH) <= 1 && abs($0.envBottom - safeBottom) <= 1
         }
         XCTAssertEqual(settledBase.rootInsetKb, "")
+        XCTAssertGreaterThanOrEqual(settledBase.navHeight, 40, "nav row visible while keyboard closed")
         assertGeometry(
             settledBase,
             baselineTopbarHeight: baseline.topbar.height,
+            hostHeight: hostH,
             safeTop: safeTop,
-            expectedVisibleHeight: hostH,
-            expectedBottomInset: safeBottom,
+            safeBottom: safeBottom,
+            expectedOverlap: 0,
             webView: harness.webView,
             label: "base"
         )
 
         for cycle in 1...2 {
-            for overlap in [396.0, 440.0, 44.0, 0.0] {
+            for overlap in [396.0, 448.0, 44.0, 0.0] {
                 let expectedH = hostH - overlap
-                let expectedBottom = max(0, safeBottom - overlap)
-                try await harness.applyKeyboard(overlap)
+                let tops = try await harness.setVisualViewportKeyboard(overlap)
+                // At 44 -> 0, bottombar.css intentionally tucks the nav row + safe-area chin beneath
+                // 0 < overlap <= 82px so omnibox.top stays parked at baseline (tops.count == 1).
+                // Every other transition moves straight from start to target (tops.count == 2).
+                if overlap == 0 {
+                    XCTAssertLessThanOrEqual(
+                        tops.count,
+                        2,
+                        "c\(cycle) overlap=\(overlap): omnibox must settle with zero bounce, got \(tops)"
+                    )
+                } else {
+                    XCTAssertEqual(
+                        tops.count,
+                        2,
+                        "c\(cycle) overlap=\(overlap): omnibox must move in 1 atomic frame with zero bounce, got \(tops)"
+                    )
+                }
                 // Verify PinnedWebViewScrollDelegate snaps unzoomed outer drift back to (0, 0).
                 harness.webView.scrollView.setContentOffset(CGPoint(x: 0, y: 240), animated: false)
                 XCTAssertEqual(harness.webView.scrollView.contentOffset, .zero)
                 let snap = try await harness.waitForSnapshot(description: "c\(cycle) overlap=\(overlap)") {
-                    abs($0.innerHeight - expectedH) <= 1
-                        && abs($0.bottombar.bottom - expectedH) <= 1
-                        && abs($0.envBottom - expectedBottom) <= 1
+                    abs($0.vvHeight - expectedH) <= 1 && abs($0.bottombar.bottom - expectedH) <= 1
                 }
                 XCTAssertEqual(snap.rootInsetKb, "")
+                XCTAssertEqual(snap.omnibox.left, settledBase.omnibox.left, accuracy: 0.5)
+                XCTAssertEqual(snap.omnibox.width, settledBase.omnibox.width, accuracy: 0.5)
+                if overlap >= 150 {
+                    XCTAssertTrue(snap.kbOpen, "c\(cycle) overlap=\(overlap): data-kb-open active")
+                    XCTAssertEqual(snap.navHeight, 0, accuracy: 0.5, "c\(cycle) overlap=\(overlap): nav hidden")
+                }
                 assertGeometry(
                     snap,
                     baselineTopbarHeight: settledBase.topbar.height,
+                    hostHeight: hostH,
                     safeTop: safeTop,
-                    expectedVisibleHeight: expectedH,
-                    expectedBottomInset: expectedBottom,
+                    safeBottom: safeBottom,
+                    expectedOverlap: overlap,
                     webView: harness.webView,
                     label: "c\(cycle) overlap=\(overlap)"
                 )
                 if overlap == 0 {
+                    XCTAssertFalse(snap.kbOpen)
                     XCTAssertEqual(snap.bottombar.height, settledBase.bottombar.height, accuracy: 1)
                     XCTAssertEqual(snap.main.height, settledBase.main.height, accuracy: 1)
+                    XCTAssertEqual(snap.omnibox.top, settledBase.omnibox.top, accuracy: 1)
+                    XCTAssertEqual(snap.omnibox.bottom, settledBase.omnibox.bottom, accuracy: 1)
                 }
             }
         }
+    }
 
-        // Oversized and non-finite overlaps clamp safely without crashing or drifting.
-        let clampedHuge = WebViewShell.applyKeyboardOverlap(
-            9999,
-            to: harness.webView,
-            bottomConstraint: harness.bottomConstraint,
-            layoutHost: harness.viewController.view
-        )
-        XCTAssertEqual(Double(clampedHuge), hostH - 1, accuracy: 0.5)
-        let clampedNaN = WebViewShell.applyKeyboardOverlap(
-            .nan,
-            to: harness.webView,
-            bottomConstraint: harness.bottomConstraint,
-            layoutHost: harness.viewController.view
-        )
-        XCTAssertEqual(clampedNaN, 0)
+    func testOmniboxTypingStaysOnSingleLineAndPreservesCaret() async throws {
+        let harness = try await loadedHarness(legacyServerListener: false)
+        defer { harness.hide() }
+
+        let hostH = harness.hostHeight
+        let safeTop = Double(harness.safeArea.top)
+        let safeBottom = Double(harness.safeArea.bottom)
+        let base = try await harness.waitForSnapshot(description: "typing baseline") {
+            abs($0.innerHeight - hostH) <= 1 && $0.topbar.height >= safeTop + 40 && abs($0.envBottom - safeBottom) <= 1
+        }
+
+        let openTops = try await harness.setVisualViewportKeyboard(396)
+        XCTAssertEqual(openTops.count, 2, "keyboard open must be 1 atomic transition, got \(openTops)")
+        let openSnap = try await harness.waitForSnapshot(description: "typing kb open") {
+            abs($0.bottombar.bottom - (hostH - 396)) <= 1 && $0.kbOpen
+        }
+
+        let report = try await harness.decodeJS(TypingReport.self, expression: """
+        JSON.stringify((() => {
+          const omni = document.getElementById('omnibox');
+          const inp = omni.inputElement || omni.querySelector('[contenteditable], textarea, input');
+          const sel = window.getSelection();
+          const setCaret = (node, off) => {
+            const r = document.createRange();
+            r.setStart(node, off);
+            r.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(r);
+          };
+          const pushUniq = (arr, v) => {
+            const rv = Math.round(v);
+            if (arr[arr.length - 1] !== rv) arr.push(rv);
+          };
+
+          // 1. Real WebKit execCommand('insertText') one character at a time.
+          omni.value = '';
+          inp.focus();
+          setCaret(inp, 0);
+          const baseHeight = inp.getBoundingClientRect().height;
+          const execOmniTops = [];
+          const execOmniLefts = [];
+          const execOmniWidths = [];
+          const execOmniBottoms = [];
+          const recOmni = () => {
+            const r = omni.getBoundingClientRect();
+            pushUniq(execOmniTops, r.top);
+            pushUniq(execOmniLefts, r.left);
+            pushUniq(execOmniWidths, r.width);
+            pushUniq(execOmniBottoms, r.bottom);
+          };
+          recOmni();
+          for (const ch of 'hello world') {
+            document.execCommand('insertText', false, ch);
+            recOmni();
+          }
+          const execRect = inp.getBoundingClientRect();
+          const execRange = document.createRange();
+          execRange.selectNodeContents(inp.firstChild || inp);
+          const execLineTops = new Set(Array.from(execRange.getClientRects()).filter((r) => r.width > 0).map((r) => Math.round(r.top)));
+          const execValue = inp.value;
+          const execHtml = inp.innerHTML;
+          const execPCount = inp.querySelectorAll('p').length;
+
+          // 2. Direct bare-text insertion matching iOS WKContentView software-keyboard live-range behavior.
+          omni.value = '';
+          setCaret(inp, 0);
+          for (const ch of 'hello world') {
+            const r = sel.getRangeAt(0);
+            if (r.startContainer.nodeType === 3) {
+              const tn = r.startContainer;
+              const o = r.startOffset;
+              tn.insertData(o, ch);
+              setCaret(tn, o + ch.length);
+            } else {
+              const tn = document.createTextNode(ch);
+              r.startContainer.insertBefore(tn, r.startContainer.childNodes[r.startOffset] || null);
+              setCaret(tn, ch.length);
+            }
+            inp.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: ch }));
+          }
+          const bareR = sel.getRangeAt(0);
+          const bareValue = inp.value;
+          const bareHtml = inp.innerHTML;
+          const barePCount = inp.querySelectorAll('p').length;
+          const bareHeight = inp.getBoundingClientRect().height;
+          const bareCaretNode = bareR.startContainer.nodeName;
+          const bareCaretParent = bareR.startContainer.parentNode ? bareR.startContainer.parentNode.nodeName : 'none';
+          const bareCaretOffset = bareR.startOffset;
+
+          // 3. <div><br></div> -> <p><br></p> after an existing paragraph keeps caret inside <p>.
+          omni.value = '';
+          const p1 = document.createElement('p');
+          p1.textContent = 'line 1';
+          const d2 = document.createElement('div');
+          d2.appendChild(document.createElement('br'));
+          inp.replaceChildren(p1, d2);
+          setCaret(d2, 0);
+          inp.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertParagraph' }));
+          const divHtml = inp.innerHTML;
+          const divCaretNode = sel.getRangeAt(0).startContainer.nodeName;
+
+          // 4. Autocorrect <span> unwrap preserves mid-word caret offset.
+          omni.value = '';
+          const spP = document.createElement('p');
+          const sp = document.createElement('span');
+          sp.setAttribute('style', 'color:red');
+          const spT = document.createTextNode('hello');
+          sp.appendChild(spT);
+          spP.appendChild(sp);
+          inp.replaceChildren(spP);
+          setCaret(spT, 3);
+          inp.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertReplacementText', data: 'hello' }));
+          const spanHtml = inp.innerHTML;
+          const spanCaretOffset = sel.getRangeAt(0).startOffset;
+
+          // 5. IME compositionend wraps bare text into <p> and preserves caret inside <p>.
+          omni.value = '';
+          inp.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+          const imeT = document.createTextNode('日本語');
+          inp.replaceChildren(imeT);
+          setCaret(imeT, 3);
+          inp.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '日本語' }));
+          const imeR = sel.getRangeAt(0);
+          const imeHtml = inp.innerHTML;
+          const imeCaretParent = imeR.startContainer.parentNode ? imeR.startContainer.parentNode.nodeName : 'none';
+          const imeCaretOffset = imeR.startOffset;
+
+          omni.value = 'hello world';
+          return {
+            baseHeight,
+            execValue,
+            execHtml,
+            execPCount,
+            execLineCount: execLineTops.size,
+            execHeight: execRect.height,
+            execWidth: execRect.width,
+            execOmniTops,
+            execOmniLefts,
+            execOmniWidths,
+            execOmniBottoms,
+            bareValue,
+            bareHtml,
+            barePCount,
+            bareHeight,
+            bareCaretNode,
+            bareCaretParent,
+            bareCaretOffset,
+            divHtml,
+            divCaretNode,
+            spanHtml,
+            spanCaretOffset,
+            imeHtml,
+            imeCaretParent,
+            imeCaretOffset,
+          };
+        })())
+        """)
+
+        XCTAssertEqual(report.execValue, "hello world", "execCommand typing must not insert newlines (html=\(report.execHtml))")
+        XCTAssertFalse(report.execValue.contains("\n"))
+        XCTAssertEqual(report.execPCount, 1, "execCommand typing must stay in 1 <p> (html=\(report.execHtml))")
+        XCTAssertEqual(report.execLineCount, 1, "typed text must stay on 1 visual line")
+        XCTAssertEqual(report.execHeight, report.baseHeight, accuracy: 2, "omnibox height must not grow per character")
+        XCTAssertGreaterThanOrEqual(report.execWidth, 200, "omnibox input must stay full-width")
+        XCTAssertEqual(report.execOmniTops.count, 1, "omnibox.top jumped during typing: \(report.execOmniTops)")
+        XCTAssertEqual(report.execOmniBottoms.count, 1, "omnibox.bottom jumped during typing: \(report.execOmniBottoms)")
+        XCTAssertEqual(report.execOmniLefts.count, 1, "omnibox.left jumped during typing: \(report.execOmniLefts)")
+        XCTAssertEqual(report.execOmniWidths.count, 1, "omnibox.width jumped during typing: \(report.execOmniWidths)")
+        XCTAssertEqual(report.execOmniTops.first ?? -1, openSnap.omnibox.top, accuracy: 1)
+
+        XCTAssertEqual(report.bareValue, "hello world", "bare-text typing must not insert newlines (html=\(report.bareHtml))")
+        XCTAssertEqual(report.bareHtml, "<p>hello world</p>")
+        XCTAssertEqual(report.barePCount, 1)
+        XCTAssertEqual(report.bareHeight, report.baseHeight, accuracy: 2)
+        XCTAssertEqual(report.bareCaretNode, "#text")
+        XCTAssertEqual(report.bareCaretParent, "P")
+        XCTAssertEqual(report.bareCaretOffset, 11)
+
+        XCTAssertEqual(report.divHtml, "<p>line 1</p><p><br></p>")
+        XCTAssertEqual(report.divCaretNode, "P")
+        XCTAssertEqual(report.spanHtml, "<p>hello</p>")
+        XCTAssertEqual(report.spanCaretOffset, 3)
+        XCTAssertEqual(report.imeHtml, "<p>日本語</p>")
+        XCTAssertEqual(report.imeCaretParent, "P")
+        XCTAssertEqual(report.imeCaretOffset, 3)
+
+        let emojiTops = try await harness.setVisualViewportKeyboard(448)
+        XCTAssertEqual(emojiTops.count, 2, "emoji height change must be 1 atomic transition, got \(emojiTops)")
+        let closeTops = try await harness.setVisualViewportKeyboard(0)
+        XCTAssertEqual(closeTops.count, 2, "keyboard hide must be 1 atomic transition, got \(closeTops)")
+        let closed = try await harness.waitForSnapshot(description: "typing kb closed") {
+            abs($0.bottombar.bottom - hostH) <= 1 && !$0.kbOpen
+        }
+        XCTAssertEqual(closed.omnibox.top, base.omnibox.top, accuracy: 1)
+        XCTAssertEqual(closed.omnibox.bottom, base.omnibox.bottom, accuracy: 1)
+        XCTAssertEqual(closed.omnibox.left, base.omnibox.left, accuracy: 0.5)
+        XCTAssertEqual(closed.omnibox.width, base.omnibox.width, accuracy: 0.5)
     }
 
     func testLegacyServerShellListenerNeverDoubleShrinksOrCrushesChrome() async throws {
@@ -1030,42 +1316,51 @@ final class WebViewKeyboardGeometryTests: XCTestCase {
         let safeTop = Double(harness.safeArea.top)
         let safeBottom = Double(harness.safeArea.bottom)
         let base = try await harness.waitForSnapshot(description: "legacy baseline") {
-            abs($0.innerHeight - hostH) <= 1 && $0.topbar.height >= safeTop + 40
+            abs($0.innerHeight - hostH) <= 1 && $0.topbar.height >= safeTop + 40 && abs($0.envBottom - safeBottom) <= 1
         }
-        try await harness.emitNativelyResizedInsets(keyboard: 0)
+        try await harness.evaluateJavaScript("""
+        window.__resizeCount = 0;
+        window.addEventListener('resize', () => { window.__resizeCount += 1; });
+        """)
+        try await harness.emitInsets(keyboard: 0)
+        try await harness.emitInsets(keyboard: 396)
         try await harness.waitFrames()
+        let resizeCount = try await harness.decodeJS(Int.self, expression: "String(window.__resizeCount)")
+        XCTAssertEqual(resizeCount, 0, "passive ImpHost.insets must never dispatch synthetic window resize events")
 
         for cycle in 1...2 {
-            try await harness.applyKeyboard(396, emitBeforeResize: true)
+            try await harness.emitInsets(keyboard: 396)
+            let openTops = try await harness.setVisualViewportKeyboard(396)
+            XCTAssertEqual(openTops.count, 2, "legacy c\(cycle) open must be atomic, got \(openTops)")
             let open = try await harness.waitForSnapshot(description: "legacy c\(cycle) open") {
-                abs($0.innerHeight - (hostH - 396)) <= 1
-                    && abs($0.bottombar.bottom - (hostH - 396)) <= 1
-                    && abs($0.envBottom) <= 1
+                abs($0.bottombar.bottom - (hostH - 396)) <= 1
             }
-            XCTAssertEqual(open.rootInsetKb, "0px", "legacy listener must receive keyboard=0")
+            XCTAssertEqual(open.rootInsetKb, "0px", "legacy listener must always receive passive keyboard=0")
             assertGeometry(
                 open,
                 baselineTopbarHeight: base.topbar.height,
+                hostHeight: hostH,
                 safeTop: safeTop,
-                expectedVisibleHeight: hostH - 396,
-                expectedBottomInset: 0,
+                safeBottom: safeBottom,
+                expectedOverlap: 396,
                 webView: harness.webView,
                 label: "legacy c\(cycle) open"
             )
 
-            try await harness.applyKeyboard(0, emitBeforeResize: true)
+            try await harness.emitInsets(keyboard: 0)
+            let closeTops = try await harness.setVisualViewportKeyboard(0)
+            XCTAssertEqual(closeTops.count, 2, "legacy c\(cycle) close must be atomic, got \(closeTops)")
             let closed = try await harness.waitForSnapshot(description: "legacy c\(cycle) closed") {
-                abs($0.innerHeight - hostH) <= 1
-                    && abs($0.bottombar.bottom - hostH) <= 1
-                    && abs($0.envBottom - safeBottom) <= 1
+                abs($0.bottombar.bottom - hostH) <= 1
             }
             XCTAssertEqual(closed.rootInsetKb, "0px")
             assertGeometry(
                 closed,
                 baselineTopbarHeight: base.topbar.height,
+                hostHeight: hostH,
                 safeTop: safeTop,
-                expectedVisibleHeight: hostH,
-                expectedBottomInset: safeBottom,
+                safeBottom: safeBottom,
+                expectedOverlap: 0,
                 webView: harness.webView,
                 label: "legacy c\(cycle) closed"
             )
@@ -1082,12 +1377,13 @@ final class WebViewKeyboardGeometryTests: XCTestCase {
         let safeTop = Double(harness.safeArea.top)
         let safeBottom = Double(harness.safeArea.bottom)
         let base = try await harness.waitForSnapshot(description: "crush baseline") {
-            abs($0.innerHeight - hostH) <= 1 && $0.topbar.height >= safeTop + 40
+            abs($0.innerHeight - hostH) <= 1 && $0.topbar.height >= safeTop + 40 && abs($0.envBottom - safeBottom) <= 1
         }
 
-        // Simulate an older iOS build transiently writing --imp-inset-kb: 396px while the
-        // layout viewport is already shrunk by 396px (leaving ~82px of grid content height).
-        try await harness.applyKeyboard(396)
+        // Simulate an older iOS build transiently shrinking the layout viewport by 396px AND
+        // writing --imp-inset-kb: 396px (leaving ~82px of grid content height).
+        harness.bottomConstraint.constant = -396
+        harness.viewController.view.layoutIfNeeded()
         _ = try await harness.waitForSnapshot(description: "crush shrunk") {
             abs($0.innerHeight - (hostH - 396)) <= 1
         }
@@ -1107,10 +1403,11 @@ final class WebViewKeyboardGeometryTests: XCTestCase {
         )
 
         try await harness.evaluateJavaScript("""
-        document.documentElement.style.setProperty('--imp-inset-kb', '0px');
+        document.documentElement.style.removeProperty('--imp-inset-kb');
         document.getElementById('shell').measure();
         """)
-        try await harness.applyKeyboard(0)
+        harness.bottomConstraint.constant = 0
+        harness.viewController.view.layoutIfNeeded()
         try await harness.waitFrames(3)
         let recovered = try await harness.waitForSnapshot(description: "crush recovered") {
             abs($0.innerHeight - hostH) <= 1 && $0.shellInsetKb == "0px" && abs($0.envBottom - safeBottom) <= 1
@@ -1118,9 +1415,10 @@ final class WebViewKeyboardGeometryTests: XCTestCase {
         assertGeometry(
             recovered,
             baselineTopbarHeight: base.topbar.height,
+            hostHeight: hostH,
             safeTop: safeTop,
-            expectedVisibleHeight: hostH,
-            expectedBottomInset: safeBottom,
+            safeBottom: safeBottom,
+            expectedOverlap: 0,
             webView: harness.webView,
             label: "crush recovered"
         )
@@ -1128,56 +1426,8 @@ final class WebViewKeyboardGeometryTests: XCTestCase {
         XCTAssertEqual(recovered.main.height, base.main.height, accuracy: 1)
     }
 
-    func testBottomConstraintFallbackAndRootViewControllerKeyboardNotifications() async throws {
+    func testRootViewControllerStaysFullBleedAndReloadsStaleOptimisticShell() async throws {
         let scene = try await activeWindowScene()
-        let harness = try await loadedHarness(scene: scene, legacyServerListener: false)
-        let hostH = harness.hostHeight
-        let safeTop = Double(harness.safeArea.top)
-        let safeBottom = Double(harness.safeArea.bottom)
-        do {
-            let base = try await harness.waitForSnapshot(description: "fallback baseline") {
-                abs($0.innerHeight - hostH) <= 1 && $0.topbar.height >= safeTop + 40
-            }
-            try await harness.applyKeyboard(396, allowObscuredContentInsets: false)
-            XCTAssertEqual(harness.bottomConstraint.constant, -396, accuracy: 0.5)
-            let open = try await harness.waitForSnapshot(description: "fallback open") {
-                abs($0.innerHeight - (hostH - 396)) <= 1
-                    && abs($0.bottombar.bottom - (hostH - 396)) <= 1
-                    && abs($0.envBottom) <= 1
-            }
-            assertGeometry(
-                open,
-                baselineTopbarHeight: base.topbar.height,
-                safeTop: safeTop,
-                expectedVisibleHeight: hostH - 396,
-                expectedBottomInset: 0,
-                webView: harness.webView,
-                label: "fallback open"
-            )
-            try await harness.applyKeyboard(0, allowObscuredContentInsets: false)
-            XCTAssertEqual(harness.bottomConstraint.constant, 0, accuracy: 0.5)
-            let closed = try await harness.waitForSnapshot(description: "fallback closed") {
-                abs($0.innerHeight - hostH) <= 1
-                    && abs($0.bottombar.bottom - hostH) <= 1
-                    && abs($0.envBottom - safeBottom) <= 1
-            }
-            assertGeometry(
-                closed,
-                baselineTopbarHeight: base.topbar.height,
-                safeTop: safeTop,
-                expectedVisibleHeight: hostH,
-                expectedBottomInset: safeBottom,
-                webView: harness.webView,
-                label: "fallback closed"
-            )
-            harness.hide()
-        } catch {
-            harness.hide()
-            throw error
-        }
-
-        // Verify the live RootViewController reacts to real UIKit keyboard notifications
-        // by shrinking Zone A's WKWebView natively and restoring it cleanly on dismiss.
         let appWindow = try XCTUnwrap(scene.windows.first(where: { $0.rootViewController is RootViewController }))
         let root = try XCTUnwrap(appWindow.rootViewController as? RootViewController)
         let zoneAWebView = try XCTUnwrap(root.view.subviews.compactMap { $0 as? WKWebView }.first)
@@ -1191,45 +1441,41 @@ final class WebViewKeyboardGeometryTests: XCTestCase {
         )
         let closedFrame = CGRect(x: 0, y: screenBounds.maxY, width: screenBounds.width, height: kbHeight)
         let nc = NotificationCenter.default
-        nc.post(
-            name: UIResponder.keyboardWillChangeFrameNotification,
-            object: nil,
-            userInfo: [UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: openFrame)]
-        )
-        nc.post(
-            name: UIResponder.keyboardWillShowNotification,
-            object: nil,
-            userInfo: [UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: openFrame)]
-        )
-        nc.post(
-            name: UIResponder.keyboardDidChangeFrameNotification,
-            object: nil,
-            userInfo: [UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: openFrame)]
-        )
-        if #available(iOS 26.0, *),
-           zoneAWebView.responds(to: #selector(setter: WKWebView.obscuredContentInsets)) {
-            XCTAssertEqual(zoneAWebView.obscuredContentInsets.bottom, kbHeight, accuracy: 0.5)
-            XCTAssertEqual(zoneAWebView.frame.height, root.view.bounds.height, accuracy: 0.5)
-        } else {
-            XCTAssertEqual(zoneAWebView.frame.height, root.view.bounds.height - kbHeight, accuracy: 0.5)
+        for (name, frame) in [
+            (UIResponder.keyboardWillChangeFrameNotification, openFrame),
+            (UIResponder.keyboardWillShowNotification, openFrame),
+            (UIResponder.keyboardDidChangeFrameNotification, openFrame),
+            (UIResponder.keyboardDidShowNotification, openFrame),
+            (UIResponder.keyboardWillHideNotification, closedFrame),
+            (UIResponder.keyboardDidHideNotification, closedFrame),
+        ] {
+            nc.post(
+                name: name,
+                object: nil,
+                userInfo: [UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: frame)]
+            )
+            if #available(iOS 26.0, *),
+               zoneAWebView.responds(to: #selector(setter: WKWebView.obscuredContentInsets)) {
+                XCTAssertEqual(zoneAWebView.obscuredContentInsets, .zero, "\(name.rawValue): must not set obscuredContentInsets")
+            }
+            XCTAssertEqual(zoneAWebView.frame.height, root.view.bounds.height, accuracy: 0.5, "\(name.rawValue): must stay full-bleed")
+            XCTAssertEqual(zoneAWebView.scrollView.contentOffset, .zero)
         }
-        XCTAssertEqual(zoneAWebView.scrollView.contentOffset, .zero)
 
-        nc.post(
-            name: UIResponder.keyboardWillHideNotification,
-            object: nil,
-            userInfo: [UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: closedFrame)]
-        )
-        nc.post(
-            name: UIResponder.keyboardDidHideNotification,
-            object: nil,
-            userInfo: [UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: closedFrame)]
-        )
-        if #available(iOS 26.0, *),
-           zoneAWebView.responds(to: #selector(setter: WKWebView.obscuredContentInsets)) {
-            XCTAssertEqual(zoneAWebView.obscuredContentInsets.bottom, 0, accuracy: 0.5)
-        }
-        XCTAssertEqual(zoneAWebView.frame.height, root.view.bounds.height, accuracy: 0.5)
-        XCTAssertEqual(zoneAWebView.scrollView.contentOffset, .zero)
+        // Stale cached/warm Zone B shells (needsRewarm == true) must reload the live server PWA
+        // instead of being promoted in place; matching versions and stale generations must not.
+        XCTAssertTrue(RootViewController.shouldReloadOnlineForOptimisticPromotion(.promoted(bufferedRoutes: []), needsRewarm: true))
+        XCTAssertTrue(RootViewController.shouldReloadOnlineForOptimisticPromotion(.awaitingShellReady, needsRewarm: true))
+        XCTAssertTrue(RootViewController.shouldReloadOnlineForOptimisticPromotion(.loadOnlineFallback, needsRewarm: true))
+        XCTAssertFalse(RootViewController.shouldReloadOnlineForOptimisticPromotion(.stale, needsRewarm: true))
+        XCTAssertFalse(RootViewController.shouldReloadOnlineForOptimisticPromotion(.promoted(bufferedRoutes: []), needsRewarm: false))
+        XCTAssertFalse(RootViewController.shouldReloadOnlineForOptimisticPromotion(.awaitingShellReady, needsRewarm: false))
+
+        let forced = InstanceViewManager.onlineLoadPolicy(forceReload: true)
+        XCTAssertFalse(forced.reuseIfWarm)
+        XCTAssertEqual(forced.cachePolicy, .reloadIgnoringLocalCacheData)
+        let normal = InstanceViewManager.onlineLoadPolicy(forceReload: false)
+        XCTAssertTrue(normal.reuseIfWarm)
+        XCTAssertEqual(normal.cachePolicy, .useProtocolCachePolicy)
     }
 }

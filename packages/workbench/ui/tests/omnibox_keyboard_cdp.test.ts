@@ -267,7 +267,7 @@ describe('Omnibox desktop focus retention & mobile post-send / scroll keyboard d
     };
 
     const html = `<!doctype html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="imp-ui-build-id" content="omni-kb-v1">
 <meta name="imp-asset-manifest" content="${SHA}">
 <meta name="imp-instance-id" content="omni-kb-inst">
@@ -1722,6 +1722,24 @@ new PerformanceObserver((l) => {
 
           await emitIos(0, 844);
           await raf2();
+          // Thin-PWA contract: ImpHost + ios_shell_warm never inject inline :root --imp-inset-* or
+          // host keyboard attributes; safe-area edges come purely from CSS env(safe-area-inset-*).
+          const injectedRoot = await evalJs<Record<string, string | null>>(c, `(() => {
+            const r = document.documentElement;
+            return {
+              top: r.style.getPropertyValue('--imp-inset-top'),
+              bottom: r.style.getPropertyValue('--imp-inset-bottom'),
+              kb: r.style.getPropertyValue('--imp-inset-kb'),
+              host: r.getAttribute('data-imp-host'),
+              hostKb: r.getAttribute('data-imp-host-kb'),
+              hostH: r.getAttribute('data-imp-host-height'),
+            };
+          })()`);
+          assert.deepEqual(injectedRoot, { top: '', bottom: '', kb: '', host: null, hostKb: null, hostH: null });
+          // Emulate OS safe-area insets (59/34pt) via CDP (headless Chrome defaults env() to 0px).
+          await c.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 59, right: 0, bottom: 34, left: 0 } });
+          await evalJs(c, `document.getElementById('shell').measure()`);
+          await raf2();
           await raf2();
           const baseline = await snapIos();
           await saveShot(c, '390x844-kb-baseline.png');
@@ -1756,8 +1774,8 @@ new PerformanceObserver((l) => {
               assert.equal(partial.rootKb, '', `resizes-content c${cycle} partial: :root --imp-inset-kb stays unset`);
               assert.equal(
                 await evalJs<number>(c, `window.ImpHost.insets.get().keyboard`),
-                100,
-                `resizes-content c${cycle} partial: ImpHost.insets reports effective 100`,
+                0,
+                `resizes-content c${cycle} partial: passive ImpHost.insets reports keyboard=0`,
               );
               assert.equal(Math.round(partial.bottombar.bottom), 608, `resizes-content c${cycle} partial bottombar tracks 100dvh (608)`);
               await setVp(390, 508, true);
@@ -1774,10 +1792,10 @@ new PerformanceObserver((l) => {
             assert.equal(open.kbOpen, true, `resizes-content c${cycle}: data-kb-open active`);
             assert.equal(open.bbPadBottom, '0px', `resizes-content c${cycle}: 0px bottom chin while keyboard open`);
 
-            // Emoji keyboard resize (336 -> 380): ImpHost reports effective 44 before resize,
-            // then resizes-content shrinks layout viewport to 464 with bottombar flush at 464.
+            // Emoji keyboard resize (336 -> 380): passive ImpHost stays keyboard=0,
+            // and layout viewport shrink to 464 keeps bottombar flush at 464 (legacy-host compat).
             await emitIos(380, 844);
-            assert.equal(await evalJs<number>(c, `window.ImpHost.insets.get().keyboard`), 44);
+            assert.equal(await evalJs<number>(c, `window.ImpHost.insets.get().keyboard`), 0);
             await setVp(390, 464, true);
             await raf2();
             const emoji = await snapIos();
@@ -1822,24 +1840,42 @@ new PerformanceObserver((l) => {
 
           for (let cycle = 1; cycle <= 3; cycle++) {
             await evalJs(c, `window.__impWorkbench.omnibox.element.inputElement.focus()`);
-            // Simulate outer WKWebView scroll drift (temporarily allowing document overflow like WKScrollView pan).
-            await evalJs(c, `(() => {
-              document.documentElement.style.overflow = 'auto';
-              document.body.style.overflow = 'auto';
-              document.body.style.minBlockSize = '1200px';
-              window.scrollTo(0, 240);
+            // Full-bleed thin-PWA visualViewport shrink (outer WKScrollView is pinned natively by
+            // PinnedWebViewScrollDelegate; <imp-shell> must move in 1 atomic transition with 0 bounce).
+            const openTrace = await evalJs<number[]>(c, `(async () => {
+              const om = document.getElementById('workbench-omnibox');
+              const tops = [Math.round(om.getBoundingClientRect().top)];
+              const rec = () => { const t = Math.round(om.getBoundingClientRect().top); if (tops[tops.length - 1] !== t) tops.push(t); };
               window.__vvState.height = 508;
               window.__vvState.offsetTop = 0;
               window.__vvTarget.dispatchEvent(new Event('resize'));
+              rec();
+              await new Promise((r) => requestAnimationFrame(() => { rec(); requestAnimationFrame(() => { rec(); r(true); }); }));
+              return tops;
             })()`);
+            assert.equal(openTrace.length, 2, `vv c${cycle}: open must be 1 atomic transition, got ${JSON.stringify(openTrace)}`);
             await emitIos(336, 844);
             await raf2();
             const open = await snapIos();
-            assert.equal(open.scrollY, 0, `vv c${cycle}: outer scrollY snapped back to 0 while keyboard open`);
+            assert.equal(open.scrollY, 0, `vv c${cycle}: outer scrollY stays 0 while keyboard open`);
             assert.equal(open.header.y, 0, `vv c${cycle}: header pinned at y=0 while keyboard open`);
             assert.equal(Math.round(open.bottombar.bottom), 508, `vv c${cycle}: bottombar flush at 508`);
             assert.ok(open.omnibox.top >= open.header.bottom && open.omnibox.bottom <= 508, `vv c${cycle}: omnibox visible above keyboard`);
             assert.equal(open.kbOpen, true, `vv c${cycle}: data-kb-open active`);
+
+            // Emoji keyboard height change (508 -> 464): 1 atomic transition, nav stays hidden.
+            const emojiTrace = await evalJs<number[]>(c, `(async () => {
+              const om = document.getElementById('workbench-omnibox');
+              const tops = [Math.round(om.getBoundingClientRect().top)];
+              const rec = () => { const t = Math.round(om.getBoundingClientRect().top); if (tops[tops.length - 1] !== t) tops.push(t); };
+              window.__vvState.height = 464;
+              window.__vvTarget.dispatchEvent(new Event('resize'));
+              rec();
+              await new Promise((r) => requestAnimationFrame(() => { rec(); requestAnimationFrame(() => { rec(); r(true); }); }));
+              return tops;
+            })()`);
+            assert.equal(emojiTrace.length, 2, `vv c${cycle}: emoji must be 1 atomic transition, got ${JSON.stringify(emojiTrace)}`);
+            assert.equal(Math.round((await snapIos()).bottombar.bottom), 464, `vv c${cycle}: emoji bottombar flush at 464`);
 
             // Simulate transient visualViewport.offsetTop = 200 pan: main must NOT double-count vvTop in padding-block-start.
             await evalJs(c, `(() => {
@@ -1854,39 +1890,44 @@ new PerformanceObserver((l) => {
             assert.equal(panned.mainPadTop, 0, `vv c${cycle} pan: main padding-block-start stays 0 (canonical grid-row 2)`);
             assert.equal(panned.mainTop, panned.header.bottom, `vv c${cycle} pan: main stays flush below header without double-counting vvTop`);
 
-            // Dismiss: keyboardWillChangeFrame(0) fires while vv is STILL shrunk/panned (508, offsetTop=200).
+            // Dismiss: cycle 3 types char-by-char and sends a message (asserting 0 newlines & 1 line).
             if (cycle === 3) {
-              // Cycle 3 dismisses by sending a message.
-              await c.send('Input.insertText', { text: 'ios-kb-send' });
+              for (const ch of 'hello world') {
+                await c.send('Input.insertText', { text: ch });
+              }
+              const typed = await evalJs<{ val: string; pCount: number; h: number; w: number }>(c, `(() => {
+                const inp = window.__impWorkbench.omnibox.element.inputElement;
+                const r = inp.getBoundingClientRect();
+                return { val: inp.value, pCount: inp.querySelectorAll('p').length, h: r.height, w: r.width };
+              })()`);
+              assert.equal(typed.val, 'hello world', 'iOS char-by-char typing must produce zero newlines');
+              assert.equal(typed.pCount, 1, 'iOS char-by-char typing must stay in a single <p>');
+              assert.ok(typed.w >= 200, `iOS omnibox input must stay full-width, got ${typed.w}`);
               await waitUntil(() => evalJs<boolean>(c, `!document.querySelector('#workbench-omnibox [data-part="send"]').disabled`), 'iOS send enabled');
               await touchTap('#workbench-omnibox [data-part="send"]');
               await waitUntil(() => evalJs<boolean>(c, `document.activeElement !== window.__impWorkbench.omnibox.element.inputElement`), 'iOS send blurred input');
             } else {
               await evalJs(c, `document.activeElement?.blur()`);
             }
-            await emitIos(0, 844);
-            await raf2();
-            // Now WKWebView silently restores visualViewport WITHOUT firing vv.resize/vv.scroll, plus late scrollY drift.
-            await evalJs(c, `(() => {
+            const closeTrace = await evalJs<number[]>(c, `(async () => {
+              const om = document.getElementById('workbench-omnibox');
+              const tops = [Math.round(om.getBoundingClientRect().top)];
+              const rec = () => { const t = Math.round(om.getBoundingClientRect().top); if (tops[tops.length - 1] !== t) tops.push(t); };
               window.__vvState.height = 844;
               window.__vvState.offsetTop = 0;
-              window.scrollTo(0, 160);
+              window.__vvTarget.dispatchEvent(new Event('resize'));
+              rec();
+              await new Promise((r) => requestAnimationFrame(() => { rec(); requestAnimationFrame(() => { rec(); r(true); }); }));
+              return tops;
             })()`);
-            // keyboardDidHide re-emits insets(0) (same key as keyboardWillChangeFrame(0)).
+            assert.equal(closeTrace.length, 2, `vv c${cycle}: dismiss must be 1 atomic transition, got ${JSON.stringify(closeTrace)}`);
             await emitIos(0, 844);
-            await raf2();
-            assert.equal(await evalJs<number>(c, 'window.scrollY'), 0, `vv c${cycle}: keyboardDidHide clears late scrollY drift`);
-            await evalJs(c, `(() => {
-              document.documentElement.style.overflow = '';
-              document.body.style.overflow = '';
-              document.body.style.minBlockSize = '';
-            })()`);
-            await raf2();
             await raf2();
             const closed = await snapIos();
             assert.deepEqual(closed, baseline, `vv c${cycle}: post-dismiss matches baseline bit-for-bit`);
           }
           await evalJs(c, `(() => { if (window.__realVv) Object.defineProperty(window, 'visualViewport', { configurable: true, get: () => window.__realVv }); })()`);
+          await c.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, right: 0, bottom: 0, left: 0 } });
         } finally {
           if (typeof injected['identifier'] === 'string') {
             await c.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: injected['identifier'] });

@@ -33,7 +33,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         .standardizedFileURL
     private var zoneASchemeHandler: ZoneASchemeHandler!
     private var zoneAWebView: WKWebView!
-    private var zoneABottomConstraint: NSLayoutConstraint!
     private var zoneAReady = false
     private var zoneANativeIntakeReady = false
     private var zoneAResolveGeneration: UInt64 = 0
@@ -58,7 +57,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     private var zoneATheme: ThemePreference
     private var activeZoneBStatusBar: StatusBarAppearance?
-    private var keyboardHeight: CGFloat = 0
     private var backgroundedAtMs: Int64?
     private var lastMemoryWarningUptime: TimeInterval?
     private var currentOpenToken: UInt64 = 0
@@ -157,7 +155,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             (self: RootViewController, _: UITraitCollection) in
             self.syncHostSurfaceAppearance()
         }
-        observeKeyboard()
+        observeMemoryWarnings()
 
         networkMonitor.onConnectivityChanged = { [weak self] online in
             guard let self else { return }
@@ -309,13 +307,11 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         self.zoneAWebView = wv
 
         view.addSubview(wv)
-        let bottomConstraint = wv.bottomAnchor.constraint(equalTo: view.bottomAnchor)
-        self.zoneABottomConstraint = bottomConstraint
         NSLayoutConstraint.activate([
             wv.topAnchor.constraint(equalTo: view.topAnchor),
             wv.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             wv.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            bottomConstraint,
+            wv.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
     }
 
@@ -622,43 +618,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         }
     }
 
-    private func observeKeyboard() {
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleKeyboardFrameChange(_:)),
-            name: UIResponder.keyboardWillChangeFrameNotification,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleKeyboardFrameChange(_:)),
-            name: UIResponder.keyboardWillShowNotification,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleKeyboardDidChangeFrame(_:)),
-            name: UIResponder.keyboardDidChangeFrameNotification,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleKeyboardDidChangeFrame(_:)),
-            name: UIResponder.keyboardDidShowNotification,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleKeyboardWillHide(_:)),
-            name: UIResponder.keyboardWillHideNotification,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleKeyboardDidHide(_:)),
-            name: UIResponder.keyboardDidHideNotification,
-            object: nil
-        )
+    private func observeMemoryWarnings() {
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleMemoryWarningNotification(_:)),
@@ -667,91 +627,27 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         )
     }
 
-    @objc private func handleKeyboardFrameChange(_ notification: Notification) {
-        guard let overlap = keyboardOverlap(from: notification) else { return }
-        applyKeyboardEvent(.willChangeFrame(overlap: overlap))
-    }
-
-    @objc private func handleKeyboardDidChangeFrame(_ notification: Notification) {
-        // Re-sync all pinned surfaces (Zone A and Zone B) after WebKit finishes any
-        // `interactive-widget=resizes-content` layout shrink or focus-reveal scroll.
-        guard let overlap = keyboardOverlap(from: notification) else { return }
-        applyKeyboardEvent(.didChangeFrame(overlap: overlap))
-    }
-
-    @objc private func handleKeyboardWillHide(_ notification: Notification) {
-        applyKeyboardEvent(.willHide)
-    }
-
-    @objc private func handleKeyboardDidHide(_ notification: Notification) {
-        // Always re-sync all surfaces on keyboardDidHide even when keyboardWillChangeFrame
-        // already reported overlap == 0, because WKWebView can finish restoring visualViewport
-        // or its outer scroll offset silently after the dismiss animation starts.
-        applyKeyboardEvent(.didHide)
-        Task { @MainActor [weak self] in
-            guard let self, self.keyboardHeight == 0 else { return }
-            self.resetActiveWebViewKeyboardScrollOffsets()
-        }
-    }
-
-    private func keyboardOverlap(from notification: Notification) -> Double? {
-        guard let frameValue = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue else {
-            return nil
-        }
-        let rawEndFrame = frameValue.cgRectValue
-        let endFrame: CGRect
-        if let window = view.window, let screen = window.windowScene?.screen {
-            let inWindow = window.convert(rawEndFrame, from: screen.coordinateSpace)
-            endFrame = view.convert(inWindow, from: window as UIView?)
-        } else {
-            endFrame = view.convert(rawEndFrame, from: nil)
-        }
-        guard !endFrame.isNull, endFrame.intersects(view.bounds) else {
-            return 0
-        }
-        return SafeInsets.dockedKeyboardOverlap(
-            viewMinY: Double(view.bounds.minY),
-            viewMaxY: Double(view.bounds.maxY),
-            keyboardMinY: Double(endFrame.minY),
-            keyboardMaxY: Double(endFrame.maxY),
-            keyboardWidth: Double(endFrame.width),
-            keyboardHeight: Double(endFrame.height)
-        )
-    }
-
-    private func applyKeyboardEvent(_ event: KeyboardViewportEvent) {
-        let transition = SafeInsets.keyboardTransition(
-            previousHeight: Double(keyboardHeight),
-            event: event
-        )
-        keyboardHeight = CGFloat(transition.keyboardHeight)
-        if transition.shouldSyncAllInsets {
-            syncInsets()
-        } else if transition.shouldResetScrollOffsets {
-            resetActiveWebViewKeyboardScrollOffsets()
-        }
-    }
-
     private func resetActiveWebViewKeyboardScrollOffsets() {
         zoneAWebView?.resetKeyboardScrollOffsetIfUnzoomed()
         instanceManager.resetKeyboardScrollOffsetIfUnzoomed()
     }
 
-    private func currentSafeInsets(includeKeyboard: Bool = true) -> SafeInsets {
+    /// Passive safe-area edges exposed via `ImpHost.insets` for wire compatibility only.
+    /// Both Zone A and Zone B stay pinned full-bleed and let the PWA own 100% of safe-area
+    /// (`env(safe-area-inset-*)`) and keyboard (`visualViewport`) layout.
+    private func currentSafeInsets() -> SafeInsets {
         let sa = view.safeAreaInsets
         return SafeInsets(
             top: Double(sa.top),
             right: Double(sa.right),
             bottom: Double(sa.bottom),
             left: Double(sa.left),
-            keyboard: includeKeyboard ? Double(keyboardHeight) : 0
+            keyboard: 0
         )
     }
 
     private func syncInsets() {
-        let zoneBVisible = !zoneBContainer.isHidden
-        instanceManager.updateInsets(currentSafeInsets(includeKeyboard: zoneBVisible))
-        updateZoneAInsets(currentSafeInsets(includeKeyboard: !zoneBVisible))
+        instanceManager.updateInsets(currentSafeInsets())
     }
 
     private func syncHostConstraints(_ constraints: HostConstraints) {
@@ -778,32 +674,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             arguments: [
                 "lowData": constraints.lowData,
                 "lowPower": constraints.lowPower,
-            ],
-            in: nil,
-            in: .page
-        ) { _ in }
-    }
-
-    private func updateZoneAInsets(_ insets: SafeInsets) {
-        guard let zoneAWebView else { return }
-        if let zoneABottomConstraint {
-            WebViewShell.applyKeyboardOverlap(
-                CGFloat(insets.keyboard),
-                to: zoneAWebView,
-                bottomConstraint: zoneABottomConstraint,
-                layoutHost: view
-            )
-        }
-        zoneAWebView.resetKeyboardScrollOffsetIfUnzoomed()
-        guard zoneAWebView.url != nil else { return }
-        let webInsets = insets.forNativelyResizedViewport()
-        zoneAWebView.callAsyncJavaScript(
-            ImpHostScripts.zoneASafeAreaSyncScript,
-            arguments: [
-                "top": webInsets.top,
-                "right": webInsets.right,
-                "bottom": webInsets.bottom,
-                "left": webInsets.left,
             ],
             in: nil,
             in: .page
@@ -838,7 +708,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         syncHostSurfaceAppearance()
         syncUIBundleBanner()
         zoneAWebView.accessibilityElementsHidden = false
-        updateZoneAInsets(currentSafeInsets())
+        zoneAWebView?.resetKeyboardScrollOffsetIfUnzoomed()
         if zoneAReloadPendingOnShow {
             scheduleZoneAReloadForActiveBundle(force: false)
         } else {
@@ -1878,13 +1748,34 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         }
 
         switch probeOutcome {
-        case let .promoteOnline(updatedInstance, srv, entryURL, session, promotion, _, updatedRegistry):
+        case let .promoteOnline(updatedInstance, srv, entryURL, session, promotion, needsRewarm, updatedRegistry):
             if case .stale = promotion {
                 return await cancelledOpenReply()
             }
             await recordDefaultUIBundleManifest(for: srv)
             guard openToken == currentOpenToken else {
                 return await cancelledOpenReply()
+            }
+            if Self.shouldReloadOnlineForOptimisticPromotion(promotion, needsRewarm: needsRewarm) {
+                // Server reported a newer ui_version or assetManifestHash: drop the stale
+                // cached/warm shell and load the live PWA immediately to prevent version skew.
+                instanceManager.cancelOptimisticBoot(pairingId: updatedInstance.pairingId, generation: generation)
+                await coordinator.cancelOptimisticOpen(pairingId: updatedInstance.pairingId, generation: generation)
+                await instanceManager.openOnline(
+                    instance: updatedInstance,
+                    serverURL: srv,
+                    entryURL: entryURL,
+                    session: session,
+                    route: route,
+                    forceReload: true,
+                    isCurrent: { [weak self] in self?.currentOpenToken == openToken }
+                )
+                guard openToken == currentOpenToken else {
+                    return await cancelledOpenReply()
+                }
+                clearActiveOpen(token: openToken)
+                showZoneB()
+                return (openedReply(state: "opened_online", registry: updatedRegistry), false)
             }
             switch promotion {
             case .stale:
@@ -1967,6 +1858,13 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         case .cancelled:
             return await cancelledOpenReply()
         }
+    }
+
+    static func shouldReloadOnlineForOptimisticPromotion(
+        _ promotion: OptimisticPromotionTransition,
+        needsRewarm: Bool
+    ) -> Bool {
+        promotion != .stale && needsRewarm
     }
 
     private func finishOptimisticPromotion(
@@ -2281,7 +2179,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         if let current = zoneACurrentNavigation, navigation == current {
             zoneACurrentLoadCommitted = true
         }
-        updateZoneAInsets(currentSafeInsets(includeKeyboard: zoneBContainer.isHidden))
+        zoneAWebView?.resetKeyboardScrollOffsetIfUnzoomed()
         updateZoneAConstraints(networkMonitor.currentConstraints())
     }
 
@@ -2292,7 +2190,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         zoneACurrentLoadCommitted = true
         zoneAReady = true
         zoneANativeIntakeReady = true
-        updateZoneAInsets(currentSafeInsets(includeKeyboard: zoneBContainer.isHidden))
+        zoneAWebView?.resetKeyboardScrollOffsetIfUnzoomed()
         let constraints = networkMonitor.currentConstraints()
         updateZoneAConstraints(constraints)
         emitZoneAEvent(.hostConstraints(constraints))
@@ -2521,7 +2419,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     func instanceViewManagerCurrentInsets(_ manager: InstanceViewManager) -> SafeInsets {
-        currentSafeInsets(includeKeyboard: !zoneBContainer.isHidden)
+        currentSafeInsets()
     }
 
     // MARK: - BackgroundEngineHostDelegate

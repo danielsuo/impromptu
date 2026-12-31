@@ -2506,6 +2506,161 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
     assert.equal(securityAndShortcuts['imeVal'], 'plain only');
   });
 
+  it('task-7772: omnibox sanitizeDomInPlace preserves caret across bare-text wrap, div/span/b normalization, and IME compositionend (no newline per char)', async (t) => {
+    if (!cdp) return t.skip('Chrome unavailable');
+    const res = await cdp.eval<Record<string, unknown>>(`(async () => {
+      await customElements.whenDefined('imp-omnibox');
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      const omni = document.createElement('imp-omnibox');
+      omni.style.inlineSize = '360px';
+      omni.setAttribute('placeholder', 'Message #general');
+      stage.appendChild(omni);
+      const inp = omni.inputElement;
+      inp.focus();
+      const baseH = inp.getBoundingClientRect().height;
+      const sel = window.getSelection();
+      const setCaret = (node, off) => {
+        const r = document.createRange();
+        r.setStart(node, off);
+        r.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(r);
+      };
+      const caretInfo = () => {
+        if (!sel || !sel.rangeCount) return { node: 'none', parent: 'none', off: -1 };
+        const r = sel.getRangeAt(0);
+        return {
+          node: r.startContainer.nodeName,
+          parent: r.startContainer.parentNode?.nodeName ?? 'none',
+          off: r.startOffset,
+          collapsed: r.collapsed,
+        };
+      };
+
+      // 1. WebKit-style char-by-char bare-text insertion at the live selection:
+      //    when caret sits in a Text node, insertData; when caret sits in root DIV, insert a bare Text child.
+      omni.value = '';
+      setCaret(inp, 0);
+      for (const ch of 'hello world') {
+        const r = sel.getRangeAt(0);
+        if (r.startContainer.nodeType === 3) {
+          const tn = r.startContainer;
+          const o = r.startOffset;
+          tn.insertData(o, ch);
+          setCaret(tn, o + ch.length);
+        } else {
+          const tn = document.createTextNode(ch);
+          r.startContainer.insertBefore(tn, r.startContainer.childNodes[r.startOffset] ?? null);
+          setCaret(tn, ch.length);
+        }
+        inp.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: ch }));
+      }
+      const typedVal = inp.value;
+      const typedHtml = inp.innerHTML;
+      const typedPCount = inp.querySelectorAll('p').length;
+      const typedCaret = caretInfo();
+      const typedRect = inp.getBoundingClientRect();
+
+      // 2. Also verify caret at (root, 1) right after a bare Text node moves inside <p>.
+      omni.value = '';
+      const bareAfter = document.createTextNode('Hi');
+      inp.replaceChildren(bareAfter);
+      setCaret(inp, 1);
+      inp.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: 'i' }));
+      const rootAfterCaret = caretInfo();
+      const rootAfterHtml = inp.innerHTML;
+
+      // 3. Consecutive bare inline/text nodes group into ONE <p>, and <b> -> <strong> keeps caret.
+      omni.value = '';
+      const b = document.createElement('b');
+      const bt = document.createTextNode('bold');
+      b.appendChild(bt);
+      inp.replaceChildren(document.createTextNode('a '), b, document.createTextNode(' c'));
+      setCaret(bt, 2);
+      inp.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: 'o' }));
+      const groupHtml = inp.innerHTML;
+      const groupCaret = caretInfo();
+
+      // 4. <p>line 1</p><div><br></div> -> <p>line 1</p><p><br></p> keeps caret inside the second <p>.
+      omni.value = '';
+      const firstP = document.createElement('p');
+      firstP.textContent = 'line 1';
+      const divEmpty = document.createElement('div');
+      divEmpty.appendChild(document.createElement('br'));
+      inp.replaceChildren(firstP, divEmpty);
+      setCaret(divEmpty, 0);
+      inp.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertParagraph' }));
+      const divEmptyHtml = inp.innerHTML;
+      const divEmptyCaret = caretInfo();
+
+      // 5. Autocorrect/dictation <span> unwrap preserves exact mid-word caret offset and strips attrs.
+      omni.value = '';
+      const spP = document.createElement('p');
+      const sp = document.createElement('span');
+      sp.setAttribute('style', 'color:red');
+      const spT = document.createTextNode('hello');
+      sp.appendChild(spT);
+      spP.appendChild(sp);
+      inp.replaceChildren(spP);
+      setCaret(spT, 3);
+      inp.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertReplacementText', data: 'hello' }));
+      const spanHtml = inp.innerHTML;
+      const spanCaret = caretInfo();
+
+      // 6. IME compositionend wraps bare text into <p> and preserves caret inside <p>.
+      omni.value = '';
+      inp.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      const imeT = document.createTextNode('日本語');
+      inp.replaceChildren(imeT);
+      setCaret(imeT, 3);
+      inp.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true, inputType: 'insertCompositionText', data: '日本語' }));
+      const duringImeHtml = inp.innerHTML;
+      inp.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '日本語' }));
+      const afterImeHtml = inp.innerHTML;
+      const afterImeCaret = caretInfo();
+
+      stage.replaceChildren();
+      return {
+        baseH,
+        typedVal,
+        typedHtml,
+        typedPCount,
+        typedCaret,
+        typedH: typedRect.height,
+        typedW: typedRect.width,
+        rootAfterCaret,
+        rootAfterHtml,
+        groupHtml,
+        groupCaret,
+        divEmptyHtml,
+        divEmptyCaret,
+        spanHtml,
+        spanCaret,
+        duringImeHtml,
+        afterImeHtml,
+        afterImeCaret,
+      };
+    })()`);
+    assert.equal(res['typedVal'], 'hello world');
+    assert.equal(res['typedHtml'], '<p>hello world</p>');
+    assert.equal(res['typedPCount'], 1);
+    assert.deepEqual(res['typedCaret'], { node: '#text', parent: 'P', off: 11, collapsed: true });
+    assert.ok(Number(res['typedW']) >= 200, `expected full-width omnibox input, got ${res['typedW']}`);
+    assert.ok(Math.abs(Number(res['typedH']) - Number(res['baseH'])) <= 2, `expected 1 visual line (base=${res['baseH']}, typed=${res['typedH']})`);
+    assert.equal(res['rootAfterHtml'], '<p>Hi</p>');
+    assert.deepEqual(res['rootAfterCaret'], { node: '#text', parent: 'P', off: 2, collapsed: true });
+    assert.equal(res['groupHtml'], '<p>a <strong>bold</strong> c</p>');
+    assert.deepEqual(res['groupCaret'], { node: '#text', parent: 'STRONG', off: 2, collapsed: true });
+    assert.equal(res['divEmptyHtml'], '<p>line 1</p><p><br></p>');
+    assert.deepEqual(res['divEmptyCaret'], { node: 'P', parent: 'DIV', off: 0, collapsed: true });
+    assert.equal(res['spanHtml'], '<p>hello</p>');
+    assert.deepEqual(res['spanCaret'], { node: '#text', parent: 'P', off: 3, collapsed: true });
+    assert.equal(res['duringImeHtml'], '日本語');
+    assert.equal(res['afterImeHtml'], '<p>日本語</p>');
+    assert.deepEqual(res['afterImeCaret'], { node: '#text', parent: 'P', off: 3, collapsed: true });
+  });
+
   it('task-6336: native OS overscroll across <imp-scroll>, <imp-feed>, overlays & Workbench scrollers (0 preventDefault, 0 synthetic transform, overscrollBehaviorY=contain, opt-in onRefresh)', async (t) => {
     if (!cdp) return t.skip('Chrome unavailable');
     const extraCss = [

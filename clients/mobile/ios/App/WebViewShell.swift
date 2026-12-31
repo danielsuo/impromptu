@@ -61,54 +61,6 @@ enum WebViewShell {
         webView.underPageBackgroundColor = color
     }
 
-    /// Shrinks the `WKWebView` layout viewport natively for a docked keyboard so `100dvh`,
-    /// `window.innerHeight`, `visualViewport.height`, and `env(safe-area-inset-bottom)` all
-    /// reflect the exact unobscured region without JS keyboard-inset races or
-    /// `keyboardLayoutGuide` post-dismiss drift.
-    ///
-    /// Uses `WKWebView.obscuredContentInsets` on iOS 26+ (keeping the web view full-bleed
-    /// behind the translucent keyboard with zero outer-scroll jumps), guarded by `responds(to:)`
-    /// for pre-GA iOS 26.0 builds, and falls back to `bottomConstraint.constant = -overlap` on
-    /// iOS 17.5–25.
-    @discardableResult
-    static func applyKeyboardOverlap(
-        _ overlap: CGFloat,
-        to webView: WKWebView,
-        bottomConstraint: NSLayoutConstraint,
-        layoutHost: UIView,
-        allowObscuredContentInsets: Bool = true
-    ) -> CGFloat {
-        let clamped = CGFloat(
-            SafeInsets.clampedKeyboardOverlap(
-                Double(overlap),
-                hostHeight: Double(layoutHost.bounds.height)
-            )
-        )
-        if #available(iOS 26.0, *),
-           webView.responds(to: #selector(setter: WKWebView.obscuredContentInsets)) {
-            if allowObscuredContentInsets {
-                if bottomConstraint.constant != 0 {
-                    bottomConstraint.constant = 0
-                    layoutHost.layoutIfNeeded()
-                }
-                let target = UIEdgeInsets(top: 0, left: 0, bottom: clamped, right: 0)
-                if webView.obscuredContentInsets != target {
-                    webView.obscuredContentInsets = target
-                }
-                return clamped
-            }
-            if webView.obscuredContentInsets != .zero {
-                webView.obscuredContentInsets = .zero
-            }
-        }
-        let targetConstant = -clamped
-        if bottomConstraint.constant != targetConstant {
-            bottomConstraint.constant = targetConstant
-            layoutHost.layoutIfNeeded()
-        }
-        return clamped
-    }
-
     static func teardown(
         _ webView: WKWebView,
         handlerNames: [String],

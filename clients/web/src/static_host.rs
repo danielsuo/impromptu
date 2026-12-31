@@ -100,7 +100,7 @@ fn render_canonical_static_shell(
 <html lang=\"en\" dir=\"ltr\" data-theme=\"terminal-one-dark\" data-scheme=\"dark\">\n\
 <head>\n\
   <meta charset=\"utf-8\">\n\
-  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content\">\n\
+  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n\
   <meta name=\"color-scheme\" content=\"dark\">\n\
   <meta name=\"theme-color\" content=\"#282c34\">\n\
   <meta name=\"imp-asset-manifest\" content=\"{esc_hash}\">\n\

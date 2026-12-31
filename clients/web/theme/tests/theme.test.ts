@@ -2051,7 +2051,9 @@ describe('@imp/theme — (e) ThemeManifest strict validator, runtime API & zero-
     }
 
     // Verify gallery HTML and active shell HTML sources (static_host.rs and dist/shell.html)
-    // ship viewport-fit=cover + interactive-widget + single authoritative theme-color.
+    // ship viewport-fit=cover, omit interactive-widget=resizes-content (so WebKit keeps 100dvh
+    // and innerHeight pinned while visualViewport sizes the keyboard atomically), and emit a
+    // single authoritative theme-color.
     for (const rel of [
       path.join('..', 'gallery', 'index.html'),
       path.join('..', 'src', 'static_host.rs'),
@@ -2059,10 +2061,10 @@ describe('@imp/theme — (e) ThemeManifest strict validator, runtime API & zero-
     ]) {
       const src = fs.readFileSync(path.join(THEME_DIR, rel), 'utf8').replace(/\\"/g, '"');
       assert.match(src, /viewport-fit=cover/, `${rel} missing viewport-fit=cover`);
-      assert.match(
+      assert.doesNotMatch(
         src,
         /interactive-widget=resizes-content/,
-        `${rel} missing interactive-widget=resizes-content`,
+        `${rel} must omit interactive-widget=resizes-content (keyboard sizing uses visualViewport)`,
       );
       assert.ok(
         !src.includes('name="theme-color" media='),

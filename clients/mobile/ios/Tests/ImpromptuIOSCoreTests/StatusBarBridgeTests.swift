@@ -95,8 +95,9 @@ final class StatusBarBridgeTests: XCTestCase {
         )
         XCTAssertTrue(script.contains("\"status_bar.v1\""))
         XCTAssertFalse(script.contains("setAttribute('data-imp-host'"))
-        XCTAssertFalse(script.contains("--imp-inset-kb"))
-        XCTAssertTrue(script.contains("data-imp-host-kb"))
+        XCTAssertFalse(script.contains("--imp-inset-"))
+        XCTAssertFalse(script.contains("data-imp-host-kb"))
+        XCTAssertFalse(script.contains("data-imp-host-height"))
         XCTAssertTrue(script.contains("statusBar.setStyle"))
         XCTAssertTrue(script.contains("meta[name=\"theme-color\"]"))
     }
