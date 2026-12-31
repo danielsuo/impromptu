@@ -522,6 +522,7 @@ jobs:
             -sdk iphonesimulator \
             -destination "platform=iOS Simulator,id=${SIM_UDID}" \
             -only-testing:ImpromptuTests \
+            -collect-test-diagnostics never \
             -derivedDataPath "${RUNNER_TEMP}/DerivedData" \
             MODULE_CACHE_DIR="${HOME}/Library/Developer/Xcode/DerivedData/ModuleCache.noindex" \
             ARCHS=arm64 \
@@ -786,6 +787,7 @@ jobs:
             -sdk iphonesimulator \
             -destination "platform=iOS Simulator,id=${SIM_UDID}" \
             -only-testing:ImpromptuTests \
+            -collect-test-diagnostics never \
             -derivedDataPath "${RUNNER_TEMP}/DerivedData" \
             MODULE_CACHE_DIR="${HOME}/Library/Developer/Xcode/DerivedData/ModuleCache.noindex" \
             ARCHS=arm64 \
