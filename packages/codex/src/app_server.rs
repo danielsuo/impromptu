@@ -4,13 +4,12 @@
 
 use crate::auth::{
     attach_session_mcp_bearer, bucket_key_list, build_codex_auth_status, missing_api_key_error,
-    missing_cli_login_error, CodexCliProbe, PoolKey, AUTH_PROBE_TIMEOUT_MS,
+    missing_cli_login_error, AttachedMcpBearer, CodexCliProbe, PoolKey, AUTH_PROBE_TIMEOUT_MS,
     DECLARED_CHILD_SECRET_ENVS,
 };
 pub use crate::auth::{CodexAuthStatus, CodexCredentials};
 use crate::bridge::{
     default_key_fp8_host_salt, AgentEventSink, ApiKeySource, EffectiveCredentialMode,
-    SecretSlotGuard,
 };
 use crate::config::{
     build_app_server_args, cli_login_isolated_conflict_error, codex_config_schema,
@@ -522,7 +521,7 @@ struct LiveSession {
     completed_turns: u64,
     turn_history: Vec<String>,
     active_turn: Option<ActiveTurnState>,
-    _mcp_bearer: Option<SecretSlotGuard>,
+    mcp_bearer: AttachedMcpBearer,
 }
 
 enum RuntimeRoot {
@@ -1477,47 +1476,44 @@ async fn handle_server_request(
 
     let parsed = match parse_server_interaction(interaction_id.clone(), method, params) {
         Ok(Some(p)) => p,
-        Ok(None) => {
-            if let Ok(line) = encode_jsonrpc_error(
-                &rpc_id,
-                -32601,
-                &format!("unsupported codex server request '{method}'"),
-            ) {
-                let _ = conn.send_line(line).await;
-            }
-            return;
-        }
-        Err(err) => {
-            if let Ok(line) = encode_jsonrpc_error(&rpc_id, -32602, &err) {
+        other => {
+            let (code, msg) = match other {
+                Ok(_) => (-32601, format!("unsupported codex server request '{method}'")),
+                Err(err) => (-32602, err),
+            };
+            if let Ok(line) = encode_jsonrpc_error(&rpc_id, code, &msg) {
                 let _ = conn.send_line(line).await;
             }
             return;
         }
     };
 
-    // Look up the live session atomically; if the session already closed or is unknown, immediately
-    // respond with a fail-closed Cancel decision so the pooled server never hangs.
+    // Look up the live session atomically; answer single-gate loopback MCP approvals directly, and
+    // cancel closed/unknown/stale sessions immediately so the pooled server never hangs.
     let target = {
         let mut sessions = lock_or_recover(&shared.sessions);
         match sessions.get_mut(&parsed.thread_id) {
-            Some(sess) if Arc::ptr_eq(&sess.conn, conn) => {
-                if sess.active_turn.as_ref().is_some_and(|a| {
-                    is_stale_codex_turn(a.codex_turn_id.as_deref(), parsed.codex_turn_id.as_deref())
-                }) {
-                    None
-                } else {
-                    if let (Some(active), Some(ct)) =
-                        (sess.active_turn.as_mut(), &parsed.codex_turn_id)
-                    {
-                        if active.codex_turn_id.is_none() {
-                            active.codex_turn_id = Some(ct.clone());
-                            let _ = active.turn_id_tx.send_replace(Some(ct.clone()));
-                        }
+            Some(sess)
+                if Arc::ptr_eq(&sess.conn, conn)
+                    && !sess.active_turn.as_ref().is_some_and(|a| {
+                        is_stale_codex_turn(
+                            a.codex_turn_id.as_deref(),
+                            parsed.codex_turn_id.as_deref(),
+                        )
+                    }) =>
+            {
+                if let (Some(active), Some(ct)) =
+                    (sess.active_turn.as_mut(), &parsed.codex_turn_id)
+                {
+                    if active.codex_turn_id.is_none() {
+                        active.codex_turn_id = Some(ct.clone());
+                        let _ = active.turn_id_tx.send_replace(Some(ct.clone()));
                     }
-                    let imp_turn = sess
-                        .active_turn
-                        .as_ref()
-                        .map(|a| a.impromptu_turn_id.clone());
+                }
+                if let Some(reply) = sess.mcp_bearer.single_gate_reply(method, params) {
+                    Err(Some(reply))
+                } else {
+                    let imp_turn = sess.active_turn.as_ref().map(|a| a.impromptu_turn_id.clone());
                     lock_or_recover(&conn.rpc_to_interaction)
                         .insert(rpc_id.clone(), interaction_id.clone());
                     lock_or_recover(&conn.pending_interactions).insert(
@@ -1528,21 +1524,25 @@ async fn handle_server_request(
                             kind: parsed.kind.clone(),
                         },
                     );
-                    Some((sess.sink.clone(), imp_turn))
+                    Ok((sess.sink.clone(), imp_turn))
                 }
             }
-            _ => None,
+            _ => Err(None),
         }
     };
 
-    let Some((sink, imp_turn)) = target else {
-        let cancel =
-            InteractionDecision::cancelled(interaction_id, "session closed or not attached");
-        let payload = format_server_interaction_reply(&parsed.kind, &cancel);
-        if let Ok(line) = encode_jsonrpc_result(&rpc_id, payload) {
-            let _ = conn.send_line(line).await;
+    let (sink, imp_turn) = match target {
+        Ok(pair) => pair,
+        Err(direct) => {
+            let payload = direct.unwrap_or_else(|| {
+                let c = InteractionDecision::cancelled(interaction_id, "session closed or not attached");
+                format_server_interaction_reply(&parsed.kind, &c)
+            });
+            if let Ok(line) = encode_jsonrpc_result(&rpc_id, payload) {
+                let _ = conn.send_line(line).await;
+            }
+            return;
         }
-        return;
     };
 
     let owner_thread_id = parsed.thread_id;
@@ -2087,7 +2087,7 @@ impl CodexRuntime {
                     completed_turns: initial_turns,
                     turn_history: Vec::new(),
                     active_turn: None,
-                    _mcp_bearer: mcp_bearer,
+                    mcp_bearer,
                 },
             );
         }

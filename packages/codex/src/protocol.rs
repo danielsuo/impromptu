@@ -802,6 +802,184 @@ pub fn format_server_interaction_reply(
     }
 }
 
+/// Codex `mcpServer/elicitation/request` `_meta` keys identifying a synthetic MCP tool-call
+/// approval prompt (distinct from server-initiated interactive form/URL elicitations).
+const CODEX_APPROVAL_KIND_KEY: &str = "codex_approval_kind";
+const CODEX_APPROVAL_KIND_MCP_TOOL_CALL: &str = "mcp_tool_call";
+const CODEX_APPROVAL_TOOL_NAME_KEY: &str = "tool_name";
+const MCP_QUALIFIED_TOOL_PREFIX: &str = "mcp__";
+
+/// Decision produced by [`SingleGateMcpPolicy`] for an inbound Codex server request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SingleGateMcpDecision {
+    /// One-shot accept (no `_meta.persist`); the loopback Impromptu MCP bridge authorizes the call.
+    AllowOnce,
+    /// Immediately decline because `denied_tools` matches the bare or qualified tool name.
+    Decline,
+    /// Forward to the normal Inbox interaction flow.
+    Forward,
+}
+
+/// Anti-recursion single-gate guard for Codex `mcpServer/elicitation/request` tool-call approvals
+/// targeting a session's coordinator-bound loopback Impromptu MCP mount.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SingleGateMcpPolicy {
+    pub servers: BTreeSet<String>,
+    pub denied_tools: BTreeSet<String>,
+    pub always_ask_tools: BTreeSet<String>,
+}
+
+fn is_exact_mcp_ident(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.contains("__")
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn is_empty_object_schema(val: &Value) -> bool {
+    let Some(schema) = val.as_object() else {
+        return false;
+    };
+    if schema.get("type").and_then(Value::as_str) != Some("object") {
+        return false;
+    }
+    if !schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(serde_json::Map::is_empty)
+    {
+        return false;
+    }
+    match schema.get("required") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(arr)) => arr.is_empty(),
+        Some(_) => false,
+    }
+}
+
+/// Parses `(server, tool)` from Codex's exact synthetic custom-server MCP approval message:
+/// `Allow the {server} MCP server to run tool "{tool}"?`.
+fn parse_fallback_approval_message(message: &str) -> Option<(&str, &str)> {
+    let rest = message.strip_prefix("Allow the ")?;
+    let (msg_server, after) = rest.split_once(" MCP server to run tool \"")?;
+    let msg_tool = after.strip_suffix("\"?")?;
+    Some((msg_server, msg_tool))
+}
+
+/// Extracts `(server, tool)` from a Codex `mcpServer/elicitation/request` synthetic `mcp_tool_call`
+/// approval prompt (`mode == "form"`).
+///
+/// Upstream `codex-rs` omits `_meta.tool_name` for custom MCP servers and carries the tool name
+/// only in `message` (`Allow the {server} MCP server to run tool "{tool}"?`) alongside an empty
+/// `requestedSchema` (`{"type":"object","properties":{}}`). When `_meta.tool_name` is present, it
+/// is validated and must agree with any matching fallback `message`. Fails closed (`None`) on URL
+/// elicitations, non-approval or interactive (non-empty/missing schema) forms, missing/invalid/
+/// conflicting fields, non-identifier characters, or `__` in either identifier.
+pub fn extract_mcp_tool_approval_target<'a>(
+    method: &str,
+    params: &'a Value,
+) -> Option<(&'a str, &'a str)> {
+    if method != REQ_MCP_ELICITATION {
+        return None;
+    }
+    let obj = params.as_object()?;
+    if obj.get("mode").and_then(Value::as_str) != Some("form") {
+        return None;
+    }
+    let mut server: Option<&str> = None;
+    for key in ["serverName", "server_name"] {
+        let Some(val) = obj.get(key) else { continue };
+        let s = val.as_str()?;
+        if !is_exact_mcp_ident(s) {
+            return None;
+        }
+        if let Some(prev) = server {
+            if prev != s {
+                return None;
+            }
+        } else {
+            server = Some(s);
+        }
+    }
+    let server = server?;
+    let mut saw_schema = false;
+    for key in ["requestedSchema", "requested_schema"] {
+        let Some(val) = obj.get(key) else { continue };
+        if !is_empty_object_schema(val) {
+            return None;
+        }
+        saw_schema = true;
+    }
+    if !saw_schema {
+        return None;
+    }
+    let meta = obj.get("_meta")?.as_object()?;
+    if meta.get(CODEX_APPROVAL_KIND_KEY).and_then(Value::as_str)
+        != Some(CODEX_APPROVAL_KIND_MCP_TOOL_CALL)
+    {
+        return None;
+    }
+    let meta_tool = match meta.get(CODEX_APPROVAL_TOOL_NAME_KEY) {
+        None => None,
+        Some(val) => {
+            let t = val.as_str()?;
+            if !is_exact_mcp_ident(t) {
+                return None;
+            }
+            Some(t)
+        }
+    };
+    let msg_target = match obj.get("message") {
+        None => None,
+        Some(val) => parse_fallback_approval_message(val.as_str()?),
+    };
+    let tool = match (meta_tool, msg_target) {
+        (Some(m), Some((ms, mt))) if ms == server && mt == m => m,
+        (Some(_), Some(_)) => return None,
+        (Some(m), None) => m,
+        (None, Some((ms, mt))) if ms == server && is_exact_mcp_ident(mt) => mt,
+        _ => return None,
+    };
+    Some((server, tool))
+}
+
+impl SingleGateMcpPolicy {
+    /// Evaluates whether an inbound Codex request is a synthetic approval for a bound loopback MCP
+    /// tool call.
+    pub fn evaluate(&self, method: &str, params: &Value) -> SingleGateMcpDecision {
+        if self.servers.is_empty() {
+            return SingleGateMcpDecision::Forward;
+        }
+        let Some((server, tool)) = extract_mcp_tool_approval_target(method, params) else {
+            return SingleGateMcpDecision::Forward;
+        };
+        if !self.servers.contains(server) {
+            return SingleGateMcpDecision::Forward;
+        }
+        let qualified = format!("{MCP_QUALIFIED_TOOL_PREFIX}{server}__{tool}");
+        if self.denied_tools.contains(tool) || self.denied_tools.contains(&qualified) {
+            return SingleGateMcpDecision::Decline;
+        }
+        if self.always_ask_tools.contains(tool) || self.always_ask_tools.contains(&qualified) {
+            return SingleGateMcpDecision::Forward;
+        }
+        SingleGateMcpDecision::AllowOnce
+    }
+
+    /// Returns the immediate JSON-RPC `result` payload when the request is handled without opening
+    /// an Inbox elicitation, or `None` when it must be forwarded.
+    pub fn immediate_reply(&self, method: &str, params: &Value) -> Option<Value> {
+        match self.evaluate(method, params) {
+            SingleGateMcpDecision::AllowOnce => Some(json!({ "action": "accept", "content": {} })),
+            SingleGateMcpDecision::Decline => {
+                Some(json!({ "action": "decline", "content": Value::Null }))
+            }
+            SingleGateMcpDecision::Forward => None,
+        }
+    }
+}
+
 /// Classifies a shell command string conservatively into [`DoorClass`] so obviously destructive or
 /// irreversible commands always escalate to [`DoorClass::OneWay`].
 pub fn classify_command_door(command: &str) -> DoorClass {

@@ -32,6 +32,7 @@ struct OpenRecord {
     runtime_session_id: String,
     open_mode: SessionOpenMode,
     cwd: String,
+    model: Option<String>,
     at: Instant,
     mcp: Option<McpBridgeDescriptor>,
     sink: AgentEventSink,
@@ -149,6 +150,7 @@ impl AgentRuntime for FakeStandingRuntime {
             runtime_session_id: rsid.clone(),
             open_mode: spec.open_mode,
             cwd: spec.cwd,
+            model: spec.model.clone(),
             at: Instant::now(),
             mcp,
             sink: events,
@@ -1294,4 +1296,79 @@ restart = {{ policy = "on_failure", min_backoff_ms = 5000, max_backoff_ms = 5000
     start_once("rt4").await;
     let cleared = store.node_get("agent:peer-lead").unwrap().unwrap();
     assert_eq!(cleared.body["spec"]["display_name"], json!("Alpha Lead"));
+}
+
+#[tokio::test]
+async fn standing_lead_restart_applies_updated_model_on_resume_and_resets_when_cleared() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let store = make_store();
+
+    let run_with_model = |rt_dir: &str, model: Option<&str>| {
+        let store = store.clone();
+        let root = tmp.path().to_path_buf();
+        let rt_path = root.join(rt_dir);
+        let model_line = model.map_or_else(String::new, |m| format!("model = \"{m}\"\n"));
+        let toml_cfg = format!(
+            r#"
+[plugins.agents]
+file_checkpoints_enabled = false
+
+[agents.lead-profile]
+runtime = "alpha"
+{model_line}mcp_capabilities = ["store", "swarm", "tasks"]
+
+[deploy.alpha-lead]
+type = "lead-profile"
+principal = "peer-lead"
+handles = ["role:lead"]
+cwd = "{}"
+lifecycle = "standing"
+restart = {{ policy = "on_failure", min_backoff_ms = 5000, max_backoff_ms = 5000 }}
+"#,
+            work.display()
+        );
+        async move {
+            let cfg = AgentsConfigSet::from_toml_str(&toml_cfg).unwrap();
+            let rt = FakeStandingRuntime::new("alpha", true);
+            let coord = make_coord(store, &rt_path);
+            coord.register_runtime(rt.clone()).unwrap();
+            coord.apply_config(cfg.clone()).unwrap();
+            let sup = StandingSupervisor::new(coord.clone(), fast_sup_cfg(&root));
+            assert!(sup.reconcile(&cfg.deployments).await.is_empty());
+            wait_until("session opened", || !rt.opens().is_empty()).await;
+            let open = rt.opens()[0].clone();
+            wait_until("session ready", || {
+                coord
+                    .get_session(&open.session_id)
+                    .unwrap()
+                    .is_some_and(|r| r.status == SessionStatus::Ready)
+            })
+            .await;
+            let persisted_model = coord.get_session(&open.session_id).unwrap().unwrap().model;
+            sup.shutdown().await;
+            (open, persisted_model)
+        }
+    };
+
+    let (o1, m1) = run_with_model("rt1", Some("sonnet")).await;
+    assert_eq!(o1.model.as_deref(), Some("sonnet"));
+    assert_eq!(m1.as_deref(), Some("sonnet"));
+
+    // Switching to another explicit model within the same provider resumes the session with the
+    // new model and persists it on the `agent_session` record.
+    let (o2, m2) = run_with_model("rt2", Some("opus")).await;
+    assert_eq!(o2.session_id, o1.session_id);
+    assert!(matches!(o2.open_mode, SessionOpenMode::Resume { .. }));
+    assert_eq!(o2.model.as_deref(), Some("opus"));
+    assert_eq!(m2.as_deref(), Some("opus"));
+
+    // Clearing the explicit model back to provider default opens a fresh session so ACP servers
+    // cannot retain the prior session's model option.
+    let (o3, m3) = run_with_model("rt3", None).await;
+    assert_ne!(o3.session_id, o1.session_id);
+    assert!(matches!(o3.open_mode, SessionOpenMode::Create));
+    assert_eq!(o3.model, None);
+    assert_eq!(m3, None);
 }

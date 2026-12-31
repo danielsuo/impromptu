@@ -524,6 +524,7 @@ export interface ProviderToggleResponse {
   readonly enabled?: boolean;
   readonly hot_reloaded?: boolean;
   readonly activation?: 'hot_reloaded' | 'saved_for_next_run';
+  readonly active_default_model?: string | null;
   readonly setup?: ProviderSetupReport;
 }
 
@@ -2080,7 +2081,7 @@ const stripLit = (msg: string, sec?: string): string => {
 const errMsg = (e: unknown, sec?: string): string =>
   stripLit(e instanceof Error && e.message.trim() ? e.message : 'Request failed.', sec);
 const trackLabel = (a: ProviderEffectiveAccess): string =>
-  a === CLI_LOGIN ? 'CLI login (subscription)' : a === API_KEY ? 'API key (metered)' : 'none active';
+  a === CLI_LOGIN ? 'CLI login (subscription)' : a === API_KEY ? 'API key (metered)' : 'none';
 const sortProviders = (rows: readonly ProviderSetupReport[]): ProviderSetupReport[] =>
   rows.filter((r) => isObj(r) && isProviderReport(r)).sort((a, b) => {
     const oa = isNum(a.sort_order) ? a.sort_order : Number.MAX_SAFE_INTEGER;
@@ -2425,7 +2426,7 @@ export function mountProviderOnboarding(
     refreshBtn.disabled = isOffline();
     try {
       const fresh = await api.listSetup(sig, { refresh: true });
-      if (!sig.aborted && rg === resetGen && gen === reqGen) { setOverview(fresh); loadError = null; loadErrorForced = false; }
+      if (!sig.aborted && rg === resetGen && gen === reqGen) { setOverview(fresh); loadError = null; loadErrorForced = false; notifyModelsChanged(); }
     } catch (err) {
       if (!sig.aborted && rg === resetGen && gen === reqGen) {
         loadError = errMsg(err); loadErrorForced = true;
@@ -2559,12 +2560,17 @@ export function mountProviderOnboarding(
       }
       const gen = cancelFetch(), cur = findRep(p);
       refreshBtn.disabled = isOffline();
-      if (resObj?.setup) { upsert(resObj.setup); persist(); notifyModelsChanged(); }
+      if (resObj?.setup) {
+        upsert(resObj.setup);
+        if ('active_default_model' in resObj) syncSiblingActiveDefault(p, resObj.active_default_model ?? undefined);
+        persist();
+        notifyModelsChanged();
+      }
       else if (cur) { upsert({ ...cur, enabled: next }); persist(); }
       if (next) expanded.add(p); else { expanded.delete(p); clearPlugin(p); }
       const act = resObj?.activation;
       const actMsg = act === 'hot_reloaded'
-        ? `${verb} ${title} \u00b7 active now.`
+        ? `${verb} ${title} \u00b7 ${next ? 'active' : 'applied'} now.`
         : act === 'saved_for_next_run'
           ? `${verb} ${title} \u00b7 saved to config.toml (active for new runs; restart running agents to apply).`
           : `${verb} ${title}.`;
@@ -2636,7 +2642,9 @@ export function mountProviderOnboarding(
   const handleDeleteSecret = async (p: string, k: string): Promise<void> => {
     const id = sk(p, k), bk = `d:${id}`, rg = resetGen;
     if (busy.has(bk) || busy.has(`s:${id}`) || sig.aborted || !api.deleteSecret) return;
-    if (!(await askConfirm(`Delete ${k} for ${p}?`, `Removes stored ${k}. Active CLI sign-in stays intact.`, 'Delete key', 'danger')) || sig.aborted || rg !== resetGen) return;
+    const curRep = findRep(p);
+    const hasCli = Boolean(curRep && resolveDualTrack(curRep).cli_access.declared);
+    if (!(await askConfirm(`Delete ${k} for ${p}?`, `Removes stored ${k}.${hasCli ? ' Active CLI sign-in stays intact.' : ''}`, 'Delete key', 'danger')) || sig.aborted || rg !== resetGen) return;
     secNotices.delete(id);
     await runOp(p, bk, '1', `Deleting ${k}\u2026`, async (dead) => {
       const res = await api.deleteSecret!(p, k, sig);
@@ -2644,7 +2652,7 @@ export function mountProviderOnboarding(
       await applyOrReload(res.setup);
       if (dead()) return null;
       scrubDraft(p, k); openEditors.delete(id); receipts.delete(p);
-      secNotices.set(id, { tone: 'info', text: `Deleted ${k}. CLI sign-in unchanged.` });
+      secNotices.set(id, { tone: 'info', text: `Deleted ${k}.${hasCli ? ' CLI sign-in unchanged.' : ''}` });
       return [`Deleted ${k}`, 'ok'];
     }, (err) => {
       const msg = errMsg(err); secNotices.set(id, { tone: 'danger', text: msg }); return [msg, 'danger'];
@@ -2906,13 +2914,15 @@ export function mountProviderOnboarding(
   };
 
   const syncSiblingActiveDefault = (skipPlugin: string, activeId: string | undefined): void => {
+    const normActive = activeId?.trim().replace(/^([^/:]+):/, '$1/');
     let dirty = false;
     for (let i = 0; i < providers.length; i++) {
       const sib = providers[i]!;
       if (sib.plugin === skipPlugin || !sib.models?.length) continue;
+      const sibReady = sib.enabled && sib.state === 'ready';
       let changed = false;
       const nextModels = sib.models.map((m) => {
-        const want = Boolean(activeId) && m.id === activeId;
+        const want = sibReady && m.enabled !== false && Boolean(normActive) && m.id === normActive;
         if (Boolean(m.is_active_default) === want) return m;
         changed = true;
         if (want) return { ...m, is_active_default: true };
@@ -3366,8 +3376,15 @@ export function mountProviderOnboarding(
       }
       const cmdBin = (r.binaries ?? [])[0];
       const cmdBadge = cmdBin
-        ? badge(cmdBin.state === 'ready' ? 'Binary found' : 'Binary missing', cmdBin.state === 'ready' ? 'ok' : 'warn', 'acp-command-status')
+        ? cmdBin.state === 'ready'
+          ? badge('Binary found', 'ok', 'acp-command-status')
+          : cmdBin.state === 'error'
+            ? badge('Invalid binary', 'danger', 'acp-command-status')
+            : badge('Binary missing', 'warn', 'acp-command-status')
         : badge('Not configured', 'warn', 'acp-command-status');
+      const cmdDiag = cmdBin && cmdBin.state !== 'ready' && cmdBin.diagnostic
+        ? h('p', P + 'hint', cmdBin.diagnostic, { part: 'acp-command-diagnostic', tone: 'warn' })
+        : null;
       const cn = cmdNotices.get(p);
       const cnCo = cn ? callout(cn.tone, { part: 'acp-command-notice' }, [inlineSpan(cn.text)]) : null;
       if (cnCo) cnCo.setAttribute('role', 'status');
@@ -3375,6 +3392,7 @@ export function mountProviderOnboarding(
         'box', { part: 'custom-command-section' },
         div(P + 'sb', div(P + 'tr', h('h5', P + 'step-title', 'Custom ACP command'), cmdBadge)),
         copy('Run any ACP v1 stdio executable. Save API keys in the API Key section below, never in environment overrides.'),
+        cmdDiag,
         div(P + 'fields', cmdFld, argsFld, envFld),
         div(P + 'row', btn(cBusy ? 'Saving\u2026' : 'Save command', 'secondary', 'save-acp-command', submitCmd, cDis)),
         cnCo,
@@ -3499,9 +3517,12 @@ export function mountProviderOnboarding(
         'box', { part: 'install-section', stepKind: 'install' },
         h('h5', P + 'step-title', inst.title),
         inst.body && copy(inst.body),
-        ...badBins.map((b) => {
+        ...badBins.flatMap((b) => {
           const rc = b.install_recipes?.find((x) => x.prerequisite_present) ?? b.install_recipes?.[0];
-          return rc?.command && cmdRow(rc.command, `${b.name} install command`);
+          const diag = b.diagnostic && (b.state === 'error' || b.state === 'outdated')
+            ? h('p', P + 'hint', b.diagnostic, { part: 'binary-diagnostic', tone: 'warn' })
+            : null;
+          return [diag, rc?.command && cmdRow(rc.command, `${b.name} install command`)];
         }),
         link(inst.url ?? docs, inst.url_label || 'Open documentation'),
       ),
@@ -3723,8 +3744,10 @@ function hasDetectedCredentials(r: ProviderSetupReport): boolean {
 }
 
 function isProviderConnected(r: ProviderSetupReport): boolean {
-  if (!r.enabled) return false;
-  return resolveDualTrack(r).effective_access !== UNCONF || (r.state === 'ready' && hasDetectedCredentials(r));
+  if (!r.enabled || r.state !== 'ready') return false;
+  return resolveDualTrack(r).effective_access !== UNCONF
+    || hasDetectedCredentials(r)
+    || Boolean(r.custom_command?.command?.trim());
 }
 
 function detectedSourceLabel(r: ProviderSetupReport): string | null {
@@ -3897,13 +3920,15 @@ export function mountFirstRunOnboardingSheet(
     selectedPlugin = (connected ?? detected ?? providers[0])?.plugin ?? null;
   };
 
-  const enableProvider = async (plugin: string): Promise<boolean> => {
-    if (opts.setEnabled) {
-      const res = await opts.setEnabled(plugin, true);
-      return isObj(res) ? res['ok'] !== false : Boolean(res);
+  const enableProvider = async (plugin: string): Promise<{ ok: boolean; setup?: ProviderSetupReport }> => {
+    const res = opts.setEnabled
+      ? await opts.setEnabled(plugin, true)
+      : await opts.api.togglePlugin(plugin, true, sig);
+    if (isObj(res)) {
+      const setup = isObj(res['setup']) ? (res['setup'] as unknown as ProviderSetupReport) : undefined;
+      return { ok: res['ok'] !== false, ...(setup ? { setup } : {}) };
     }
-    const res = await opts.api.togglePlugin(plugin, true, sig);
-    return isObj(res) ? res['ok'] !== false : true;
+    return { ok: opts.setEnabled ? Boolean(res) : true };
   };
 
   const upsertProvider = (next: ProviderSetupReport): void => {
@@ -3946,14 +3971,20 @@ export function mountFirstRunOnboardingSheet(
     statusNotice = null;
     render();
     try {
+      let updated: ProviderSetupReport = { ...rep, enabled: true };
       if (!rep.enabled) {
-        const ok = await enableProvider(rep.plugin);
-        if (!ok || sig.aborted) return;
+        const en = await enableProvider(rep.plugin);
+        if (sig.aborted) return;
+        if (!en.ok) { statusNotice = { tone: 'danger', text: 'Could not enable provider.' }; return; }
+        if (en.setup) updated = en.setup;
       }
-      const updated: ProviderSetupReport = { ...rep, enabled: true };
       upsertProvider(updated);
       selectedPlugin = rep.plugin;
-      statusNotice = { tone: 'success', text: `${providerTitle(rep, opts.getMeta?.(rep.plugin))} is ready to use.` };
+      const name = providerTitle(updated, opts.getMeta?.(rep.plugin));
+      const st = computeProviderStatus(updated);
+      statusNotice = isProviderConnected(updated)
+        ? { tone: 'success', text: `${name} is ready to use.` }
+        : { tone: 'warning', text: `${name} enabled \u2014 finish setup in Settings \u2192 Model Providers (${st.label}).` };
     } catch (err) {
       if (!sig.aborted) statusNotice = { tone: 'danger', text: errMsg(err) || 'Could not enable provider.' };
     } finally {
@@ -3984,19 +4015,23 @@ export function mountFirstRunOnboardingSheet(
       wipeSecret();
       let nextRep = saved.setup ?? rep;
       if (!nextRep.enabled) {
-        const ok = await enableProvider(rep.plugin);
-        if (ok) nextRep = { ...nextRep, enabled: true };
+        const en = await enableProvider(rep.plugin);
+        if (sig.aborted) return;
+        if (en.ok) nextRep = en.setup ?? { ...nextRep, enabled: true };
       }
       const ver = await opts.api.verifySetup(rep.plugin, { secretKey: secret.key, target: 'secret' }, sig);
       if (sig.aborted) return;
       if (ver.setup) nextRep = { ...ver.setup, enabled: nextRep.enabled || ver.setup.enabled };
       upsertProvider(nextRep);
-      const name = providerTitle(rep, opts.getMeta?.(rep.plugin));
+      const name = providerTitle(nextRep, opts.getMeta?.(rep.plugin));
+      const st = computeProviderStatus(nextRep);
       statusNotice = ver.ok
-        ? { tone: 'success', text: `${name} connected and verified.` }
-        : { tone: 'warning', text: ver.message || 'Key saved, but verification did not succeed yet.' };
+        ? (isProviderConnected(nextRep)
+          ? { tone: 'success', text: `${name} connected and verified.` }
+          : { tone: 'warning', text: `Key saved and verified for ${name}. Finish setup in Settings \u2192 Model Providers (${st.label}).` })
+        : { tone: 'warning', text: stripLit(ver.message || 'Key saved, but verification did not succeed yet.', raw) };
     } catch (err) {
-      if (!sig.aborted) statusNotice = { tone: 'danger', text: errMsg(err) || 'Could not save API key.' };
+      if (!sig.aborted) statusNotice = { tone: 'danger', text: errMsg(err, raw) || 'Could not save API key.' };
     } finally {
       busy = false;
       if (!sig.aborted) render();
@@ -4085,16 +4120,21 @@ export function mountFirstRunOnboardingSheet(
       const left = mkEl('div', 'imp-wb-ob-row');
       left.append(mkEl('strong', undefined, title));
       if (connected) left.append(mkBadge('Connected', 'ok'));
-      else if (det) left.append(mkBadge('Detected', 'info'));
+      else {
+        if (det) left.append(mkBadge('Detected', 'info'));
+        if (rep.state === 'needs_binary') left.append(mkBadge(rep.custom_command ? 'Needs command' : 'Needs CLI', 'warn'));
+        else if (rep.state === 'outdated') left.append(mkBadge('Update CLI', 'warn'));
+        else if (rep.state === 'error') left.append(mkBadge('Error', 'danger'));
+      }
       const right = mkEl('div', 'imp-wb-ob-row');
       const secrets = rep.secrets ?? [];
-      if (det && !connected) {
+      if (det && !connected && !rep.enabled) {
         const usePrimary = !primaryUsed && !hasOpenKeyEditor;
         if (usePrimary) primaryUsed = true;
         const useBtn = mkBtn('Use detected', usePrimary ? 'primary' : 'secondary', 'onboarding-use-detected', () => { void handleUseDetected(rep); }, busy);
         useBtn.dataset['provider'] = rep.plugin;
         right.append(useBtn);
-      } else if (!connected && secrets.length > 0 && selectedPlugin !== rep.plugin) {
+      } else if (!connected && !det && secrets.length > 0 && selectedPlugin !== rep.plugin) {
         const selBtn = mkBtn('Add key', 'secondary', 'onboarding-select-provider', () => {
           wipeSecret();
           selectedPlugin = rep.plugin;

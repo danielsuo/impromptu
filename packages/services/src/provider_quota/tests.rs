@@ -1118,4 +1118,50 @@ async fn acp_command_env_guards_keychain_gate_and_gemini_endpoint_allowlist() {
     assert_eq!(kc_io.with_state(|s| s.keychain_calls), 0);
     let _ = probe_claude(kc_io.as_ref(), None, NOW_MS).await;
     assert_eq!(kc_io.with_state(|s| s.keychain_calls), 1);
+
+    // OpenCode falls back to resolved API keys only when `opencode` is installed (matching
+    // `probe_agy`), so ambient Claude/Codex keys never surface an unsolicited OpenCode card.
+    let oc_io = FakeQuotaIo::new();
+    assert!(probe_opencode(oc_io.as_ref(), None, NOW_MS).await.is_none());
+    oc_io.with_state(|s| {
+        s.api_keys.insert(
+            ("opencode".into(), "ANTHROPIC_API_KEY".into()),
+            "sk-ant-test-opencode-7688".into(),
+        );
+    });
+    assert!(
+        probe_opencode(oc_io.as_ref(), None, NOW_MS).await.is_none(),
+        "uninstalled opencode must stay hidden on ambient/resolved API key alone"
+    );
+    let oc_bin = PathBuf::from("/fake/bin/opencode");
+    oc_io.with_state(|s| {
+        s.bins.insert("opencode".into(), oc_bin.clone());
+        s.acp_results.insert(oc_bin, Ok(AcpProbeOutput::Unsupported));
+    });
+    let oc_res = probe_opencode(oc_io.as_ref(), None, NOW_MS)
+        .await
+        .expect("installed opencode with resolved API key should report");
+    assert_eq!(oc_res.report.status, QuotaReportStatus::Unsupported);
+    assert_eq!(oc_res.report.auth_label.as_deref(), Some("API key"));
+
+    // AGY reuses the shared CLI status parser and rejects exit-0 expired/false status lines.
+    let agy_bin = PathBuf::from("/fake/bin/agy");
+    for neg in ["Signed in (token expired)\n", "Authenticated: false\n"] {
+        let agy_io = FakeQuotaIo::new();
+        agy_io.with_state(|s| {
+            s.bins.insert("agy".into(), agy_bin.clone());
+            s.cmd_results.insert(
+                (agy_bin.clone(), vec!["login".into(), "--status".into()]),
+                Ok(QuotaCmdOutput {
+                    exit_code: 0,
+                    stdout: neg.into(),
+                    stderr: String::new(),
+                }),
+            );
+        });
+        assert!(
+            probe_agy(agy_io.as_ref(), None, NOW_MS).await.is_none(),
+            "probe_agy must not treat {neg:?} as authenticated"
+        );
+    }
 }

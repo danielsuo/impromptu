@@ -3815,7 +3815,7 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
               enabled[p] = Boolean(params['enabled']);
               if (enabled[p] && !activeDefault) activeDefault = pickFirstEnabled(p);
               if (!enabled[p] && activeDefault?.startsWith(`${p}/`)) activeDefault = pickAnyEnabled();
-              finish({ ok: true, plugin: p, enabled: enabled[p], activation: 'hot_reloaded', setup: buildReports().find((r) => r['plugin'] === p) });
+              finish({ ok: true, plugin: p, enabled: enabled[p], activation: 'hot_reloaded', active_default_model: activeDefault ?? null, setup: buildReports().find((r) => r['plugin'] === p) });
             } else if (op === 'setup.models') {
               const p = String(params['plugin']) as Pid;
               const action = String(params['action']);
@@ -4281,6 +4281,320 @@ describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKI
       writeFileSync(join(SHOT_DIR, 'after_agy_oob_and_opencode.png'), Buffer.from(String(sh['data']), 'base64'));
     }
     await cdp.evalJs(`window.__t7620Ac.abort();`);
+    assert.deepEqual(await cdp.evalJs<string[]>('window.__cspViolations'), []);
+    assert.deepEqual(pageErrors, []);
+    assert.deepEqual(consoleErrors, []);
+  });
+
+  it('task-7688: sibling Active default sync on disable, binary error diagnostics, API-only delete copy, and honest first-run onboarding', async () => {
+    pageErrors.length = 0;
+    consoleErrors.length = 0;
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await cdp.send('Page.navigate', { url: origin });
+    await cdp.evalJs(`new Promise((r, j) => {
+      const t = setTimeout(() => j(new Error('boot timeout')), 15000);
+      const tick = () => window.__ready ? (clearTimeout(t), r(true)) : setTimeout(tick, 20);
+      tick();
+    })`);
+
+    const res = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+      const { mountProviderOnboarding, mountFirstRunOnboardingSheet } = await import('@plugin/workbench/provider_onboarding.js');
+      localStorage.clear();
+      const host = document.getElementById('host');
+      host.replaceChildren();
+      const sec = document.createElement('section');
+      host.append(sec);
+      const ac = new AbortController();
+      window.__t7688Ac = ac;
+      const wait = async (fn, lbl) => {
+        const dl = Date.now() + 5000;
+        while (Date.now() < dl) { const v = fn(); if (v) return v; await new Promise((r) => setTimeout(r, 20)); }
+        throw new Error('timeout: ' + lbl);
+      };
+
+      const plugins = [
+        {
+          plugin: 'claude', display_name: 'Claude', sort_order: 10, enabled: true, has_setup: true,
+          is_harness_provider: true, state: 'ready', summary: 'Ready', credential_mode: 'auto',
+          effective_access: 'cli_login', both_configured: false,
+          cli_access: { declared: true, authenticated: true, has_login: true, login_cmd: ['claude', 'auth', 'login'] },
+          api_access: { declared: true, configured: false, has_stored_key: false },
+          binaries: [{ name: 'Claude CLI', binary: 'claude', state: 'ready', detected_version: '2.1.12' }],
+          secrets: [{ key: 'ANTHROPIC_API_KEY', label: 'Anthropic API key', present: false, optional: true }],
+          models_exposed: true,
+          models: [{ id: 'claude/sonnet', label: 'Claude Sonnet', source: 'builtin', is_default: true, is_active_default: true }],
+        },
+        {
+          plugin: 'codex', display_name: 'Codex', sort_order: 20, enabled: true, has_setup: true,
+          is_harness_provider: true, state: 'error', summary: 'Unexpected codex binary',
+          credential_mode: 'auto', effective_access: 'unconfigured', both_configured: false,
+          cli_access: { declared: true, authenticated: false, has_login: true, login_cmd: ['codex', 'login'] },
+          api_access: { declared: true, configured: false, has_stored_key: false },
+          binaries: [{
+            name: 'Codex CLI', binary: 'codex', state: 'error',
+            diagnostic: 'Found /usr/bin/codex, but --version did not match OpenAI Codex CLI.',
+            install_recipes: [{ id: 'npm', label: 'npm', manager: 'npm', command: 'npm i -g @openai/codex', prerequisite_present: true }],
+          }],
+          secrets: [{ key: 'OPENAI_API_KEY', label: 'OpenAI API key', present: false, optional: true }],
+        },
+        {
+          plugin: 'gemini', display_name: 'Gemini', sort_order: 30, enabled: true, has_setup: true,
+          is_harness_provider: true, state: 'ready', summary: 'Ready',
+          credential_mode: 'auto', effective_access: 'api_key', both_configured: false,
+          cli_access: { declared: false, authenticated: false },
+          api_access: { declared: true, configured: true, has_stored_key: true },
+          binaries: [],
+          secrets: [{ key: 'GEMINI_API_KEY', label: 'Gemini API key', present: true, backend: 'vault', fingerprint: 'sha256:abcd' }],
+          models_exposed: true,
+          models: [{ id: 'gemini/gemini-2.5-flash', label: 'Gemini 2.5 Flash', source: 'builtin', is_default: true }],
+        },
+        {
+          plugin: 'acp', display_name: 'Generic ACP', sort_order: 70, enabled: true, has_setup: true,
+          is_harness_provider: true, state: 'error', summary: 'Invalid ACP command',
+          credential_mode: 'auto', effective_access: 'unconfigured', both_configured: false,
+          cli_access: { declared: false, authenticated: false },
+          api_access: { declared: false, configured: false, has_stored_key: false },
+          custom_command: { command: '/tmp/not-exec-acp' },
+          binaries: [{ name: 'Custom ACP', binary: '/tmp/not-exec-acp', state: 'error', diagnostic: '/tmp/not-exec-acp is not executable.' }],
+          secrets: [],
+        },
+      ];
+      let listCalls = 0;
+      const mounted = mountProviderOnboarding(sec, {
+        api: {
+          listSetup: async () => { listCalls += 1; return { plugins: structuredClone(plugins) }; },
+          putSecret: async () => ({ ok: true }),
+          deleteSecret: async (p, k) => {
+            const g = plugins.find((x) => x.plugin === p);
+            const next = {
+              ...g, state: 'needs_secret', summary: 'Add GEMINI_API_KEY to enable Gemini.', effective_access: 'unconfigured',
+              api_access: { declared: true, configured: false, has_stored_key: false },
+              secrets: [{ key: k, label: 'Gemini API key', present: false }],
+              models_exposed: false,
+              models: [{ id: 'gemini/gemini-2.5-flash', label: 'Gemini 2.5 Flash', source: 'builtin', is_default: true }],
+            };
+            return { ok: true, plugin: p, key: k, setup: next };
+          },
+          verifySetup: async () => ({ ok: true, plugin: 'gemini', status: 'verified', latency_ms: 1, message: 'ok' }),
+          togglePlugin: async () => undefined,
+        },
+        getFilter: () => ({ query: '', modifiedOnly: false, section: 'providers' }),
+        isOffline: () => false,
+        setEnabled: async (p, enabled) => {
+          const cur = plugins.find((x) => x.plugin === p);
+          const next = { ...cur, enabled, models: (cur.models ?? []).map(({ is_active_default, ...m }) => m) };
+          // Use colon form to also verify plugin:slug normalization on sibling sync.
+          return { ok: true, plugin: p, enabled, activation: 'hot_reloaded', active_default_model: 'gemini:gemini-2.5-flash', setup: next };
+        },
+        signal: ac.signal,
+      });
+      await mounted.refresh();
+      await wait(() => sec.querySelector('[data-provider="acp"]'), 'cards mounted');
+
+      for (const p of ['codex', 'gemini', 'acp']) {
+        const card = sec.querySelector('[data-provider="' + p + '"]');
+        if (!card.querySelector('[data-part="provider-guide"]')) {
+          card.querySelector('[data-action="toggle-provider-guide"]').click();
+        }
+      }
+      await wait(() => sec.querySelector('[data-provider="acp"] [data-part="acp-command-status"]'), 'acp open');
+      const acpBadge = sec.querySelector('[data-provider="acp"] [data-part="acp-command-status"]').textContent.trim();
+      const acpDiag = sec.querySelector('[data-provider="acp"] [data-part="acp-command-diagnostic"]')?.textContent?.trim() ?? '';
+      const codexDiag = sec.querySelector('[data-provider="codex"] [data-part="binary-diagnostic"]')?.textContent?.trim() ?? '';
+
+      // Disable claude -> gemini receives Active default badge live without re-calling listSetup.
+      const callsBefore = listCalls;
+      const clSw = sec.querySelector('[data-provider="claude"] imp-switch[data-action="toggle-provider"]');
+      clSw.checked = false;
+      clSw.dispatchEvent(new CustomEvent('imp-change', { bubbles: true }));
+      const gemBadgeEl = await wait(() => {
+        const el = sec.querySelector('[data-provider="gemini"] [data-part="provider-model-default"]');
+        return el && el.textContent.includes('Active default') ? el : null;
+      }, 'gemini active default');
+      const gemActiveBadge = gemBadgeEl.textContent.trim();
+      const callsAfter = listCalls;
+
+      // Open Gemini delete-key confirm gate (confirmed via trusted CDP mouse click below).
+      sec.querySelector('[data-provider="gemini"] [data-action="delete-secret"]').click();
+      const gateEl = await wait(() => document.querySelector('imp-confirm-gate[open]'), 'gemini delete gate');
+      const gateText = gateEl.textContent.trim();
+
+      let failEnableOnce = false;
+      window.__t7688OpenOnboarding = async () => {
+        const obPlugins = [
+          {
+            plugin: 'claude', display_name: 'Claude', sort_order: 10, enabled: false, has_setup: true, is_harness_provider: true,
+            state: 'needs_binary', summary: 'Install claude CLI',
+            cli_access: { declared: true, authenticated: false },
+            api_access: { declared: true, configured: true, has_env_key: true, has_stored_key: false },
+            effective_access: 'api_key',
+            binaries: [{ name: 'Claude CLI', binary: 'claude', state: 'needs_binary' }],
+            secrets: [{ key: 'ANTHROPIC_API_KEY', present: true, backend: 'environment' }],
+          },
+          {
+            plugin: 'gemini', display_name: 'Gemini', sort_order: 30, enabled: false, has_setup: true, is_harness_provider: true,
+            state: 'needs_secret', summary: 'Add key',
+            cli_access: { declared: false, authenticated: false },
+            api_access: { declared: true, configured: false, has_stored_key: false },
+            effective_access: 'unconfigured',
+            binaries: [],
+            secrets: [{ key: 'GEMINI_API_KEY', present: false }],
+          },
+          {
+            plugin: 'acp', display_name: 'Generic ACP', sort_order: 70, enabled: false, has_setup: true, is_harness_provider: true,
+            state: 'needs_binary', summary: 'Configure command',
+            custom_command: {},
+            binaries: [],
+            secrets: [],
+          },
+        ];
+        const ob = mountFirstRunOnboardingSheet(document.body, {
+          api: {
+            listSetup: async () => ({ plugins: structuredClone(obPlugins) }),
+            putSecret: async (p, req) => {
+              if (!failEnableOnce) throw new Error('upstream echoed ' + req.value);
+              return { ok: true, plugin: p, key: req.key, setup: { ...obPlugins[1], enabled: false, state: 'ready', effective_access: 'api_key', api_access: { declared: true, configured: true, has_stored_key: true }, secrets: [{ key: 'GEMINI_API_KEY', present: true }] } };
+            },
+            verifySetup: async () => failEnableOnce
+              ? { ok: true, plugin: 'gemini', status: 'verified', latency_ms: 1, message: 'ok' }
+              : { ok: false, plugin: 'gemini', status: 'key_rejected', latency_ms: 1, message: 'bad' },
+            togglePlugin: async (p, enabled) => (failEnableOnce && p === 'gemini')
+              ? { ok: false, plugin: p, enabled: false }
+              : { ok: true, plugin: p, enabled },
+          },
+          signal: ac.signal,
+        });
+        ob.open();
+        const sh = await wait(() => document.querySelector('[data-part="first-run-onboarding-sheet"] [data-provider="claude"]') && document.querySelector('[data-part="first-run-onboarding-sheet"]'), 'ob sheet');
+        const clBefore = sh.querySelector('[data-provider="claude"]').textContent;
+        const acpBefore = sh.querySelector('[data-provider="acp"]').textContent;
+        sh.querySelector('[data-action="onboarding-use-detected"][data-provider="claude"]').click();
+        const noticeEl = await wait(() => sh.querySelector('imp-callout'), 'ob notice');
+        const useNotice = noticeEl.textContent.trim();
+        const clAfter = sh.querySelector('[data-provider="claude"]').textContent;
+        const clHasUseBtn = Boolean(sh.querySelector('[data-action="onboarding-use-detected"][data-provider="claude"]'));
+        const clHasAddBtn = Boolean(sh.querySelector('[data-action="onboarding-select-provider"][data-provider="claude"]'));
+        return { clBefore, acpBefore, useNotice, clAfter, clHasUseBtn, clHasAddBtn };
+      };
+
+      window.__t7688TestSecretRedact = async () => {
+        const sh = document.querySelector('[data-part="first-run-onboarding-sheet"]');
+        sh.querySelector('[data-action="onboarding-select-provider"][data-provider="gemini"]').click();
+        const inp = await wait(() => sh.querySelector('[data-part="onboarding-key-input"]'), 'key inp');
+        const secret = 'AIzaLeakSentinel7688XYZ';
+        inp.value = secret;
+        inp.dispatchEvent(new CustomEvent('imp-input', { bubbles: true }));
+        sh.querySelector('[data-action="onboarding-save-key"][data-provider="gemini"]').click();
+        const errEl = await wait(() => {
+          const c = sh.querySelector('imp-callout');
+          return c && c.textContent.includes('upstream echoed') ? c : null;
+        }, 'redact notice');
+        const redactText = errEl.textContent.trim();
+        const leaked = sh.textContent.includes(secret);
+        failEnableOnce = true;
+        const inp2 = await wait(() => sh.querySelector('[data-part="onboarding-key-input"]'), 'key inp 2');
+        inp2.value = 'AIzaValidTestKey7688';
+        inp2.dispatchEvent(new CustomEvent('imp-input', { bubbles: true }));
+        sh.querySelector('[data-action="onboarding-save-key"][data-provider="gemini"]').click();
+        const warnEl = await wait(() => {
+          const c = sh.querySelector('imp-callout');
+          return c && !c.textContent.includes('upstream echoed') ? c : null;
+        }, 'enable-failed notice');
+        return { text: redactText, leaked, enableFailText: warnEl.textContent.trim() };
+      };
+
+      return { acpBadge, acpDiag, codexDiag, gemActiveBadge, callsBefore, callsAfter, gateText };
+    })()`);
+
+    assert.equal(res['acpBadge'], 'Invalid binary');
+    assert.equal(res['acpDiag'], '/tmp/not-exec-acp is not executable.');
+    assert.ok(String(res['codexDiag']).includes('did not match OpenAI Codex CLI'));
+    assert.equal(res['gemActiveBadge'], 'Active default');
+    assert.equal(res['callsAfter'], res['callsBefore'], 'sibling Active default must sync without extra listSetup');
+    assert.ok(!String(res['gateText']).includes('CLI sign-in'), `unexpected CLI copy in Gemini confirm gate: ${res['gateText']}`);
+
+    const confirmPt = await cdp.evalJs<{ x: number; y: number }>(`(async () => {
+      const el = document.querySelector('imp-confirm-gate[open] [data-part="confirm"]');
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: confirmPt.x, y: confirmPt.y });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: confirmPt.x, y: confirmPt.y, button: 'left', clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: confirmPt.x, y: confirmPt.y, button: 'left', clickCount: 1 });
+    const gemDeleteNotice = await cdp.evalJs<string>(`(async () => {
+      const dl = Date.now() + 5000;
+      while (Date.now() < dl) {
+        const el = document.querySelector('[data-provider="gemini"] [data-part="secret-notice"]');
+        if (el) return el.textContent.trim();
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      throw new Error('timeout: gemini delete notice');
+    })()`);
+    assert.equal(gemDeleteNotice, 'Deleted GEMINI_API_KEY.');
+
+    for (const [w, h, mobile, theme] of [
+      [1440, 900, false, 'dark'],
+      [1440, 900, false, 'light'],
+      [390, 844, true, 'dark'],
+      [390, 844, true, 'light'],
+    ] as const) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile });
+      await cdp.evalJs(`(async () => {
+        document.documentElement.dataset.theme = '${theme === 'dark' ? 'terminal-one-dark' : 'warm-paper'}';
+        document.documentElement.dataset.scheme = '${theme}';
+        for (const b of document.querySelectorAll('imp-toast button, .imp-toast button, [aria-label="Dismiss notification"]')) b.click();
+        await new Promise((r) => setTimeout(r, 240));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      })()`);
+      const ov = await cdp.evalJs<number>('document.documentElement.scrollWidth - document.documentElement.clientWidth');
+      assert.ok(ov <= 0, `providers overflow ${ov}px at ${w}x${h} ${theme}`);
+      if (SHOT_DIR) {
+        const sh = await cdp.send('Page.captureScreenshot', { format: 'png' });
+        writeFileSync(join(SHOT_DIR, `t7688_providers_${w}x${h}_${theme}.png`), Buffer.from(String(sh['data']), 'base64'));
+      }
+    }
+
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    const obRes = await cdp.evalJs<Record<string, unknown>>('window.__t7688OpenOnboarding()');
+    assert.ok(String(obRes['clBefore']).includes('Detected') && String(obRes['clBefore']).includes('Needs CLI'));
+    assert.ok(String(obRes['acpBefore']).includes('Needs command'));
+    assert.ok(String(obRes['useNotice']).includes('finish setup in Settings') && String(obRes['useNotice']).includes('Needs CLI'));
+    assert.ok(!String(obRes['clAfter']).includes('Connected'), 'needs_binary must never show Connected');
+    assert.equal(obRes['clHasUseBtn'], false);
+    assert.equal(obRes['clHasAddBtn'], false);
+
+    for (const [w, h, mobile, theme] of [
+      [1440, 900, false, 'dark'],
+      [1440, 900, false, 'light'],
+      [390, 844, true, 'dark'],
+      [390, 844, true, 'light'],
+    ] as const) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile });
+      await cdp.evalJs(`(async () => {
+        document.documentElement.dataset.theme = '${theme === 'dark' ? 'terminal-one-dark' : 'warm-paper'}';
+        document.documentElement.dataset.scheme = '${theme}';
+        for (const b of document.querySelectorAll('imp-toast button, .imp-toast button, [aria-label="Dismiss notification"]')) b.click();
+        await new Promise((r) => setTimeout(r, 240));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      })()`);
+      const ov = await cdp.evalJs<number>('document.documentElement.scrollWidth - document.documentElement.clientWidth');
+      assert.ok(ov <= 0, `onboarding overflow ${ov}px at ${w}x${h} ${theme}`);
+      if (SHOT_DIR) {
+        const sh = await cdp.send('Page.captureScreenshot', { format: 'png' });
+        writeFileSync(join(SHOT_DIR, `t7688_onboarding_${w}x${h}_${theme}.png`), Buffer.from(String(sh['data']), 'base64'));
+      }
+    }
+
+    const redRes = await cdp.evalJs<{ text: string; leaked: boolean; enableFailText: string }>('window.__t7688TestSecretRedact()');
+    assert.equal(redRes.leaked, false, 'onboarding error must never echo raw API key');
+    assert.ok(redRes.text.includes('[REDACTED]'));
+    assert.ok(redRes.enableFailText.includes('Finish setup in Settings'), redRes.enableFailText);
+    assert.equal(redRes.enableFailText.includes('connected and verified'), false);
+
+    await cdp.evalJs(`window.__t7688Ac.abort();`);
     assert.deepEqual(await cdp.evalJs<string[]>('window.__cspViolations'), []);
     assert.deepEqual(pageErrors, []);
     assert.deepEqual(consoleErrors, []);

@@ -3893,11 +3893,12 @@ pub(crate) fn probe_builtin_agent_runtime_auth(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if let Some(ps) = report
-                .presets
-                .iter()
-                .find(|p| p.preset == preset && p.installed && p.mode != "none")
-            {
+            if let Some(ps) = report.presets.iter().find(|p| {
+                p.preset == preset
+                    && p.installed
+                    && p.mode != "none"
+                    && (p.cli_authenticated || p.mode == "enterprise")
+            }) {
                 return Some(AuthProbeOutcome::Authenticated {
                     detail: Some(format!("{preset} ({})", ps.mode)),
                 });
@@ -5202,6 +5203,54 @@ mod standing_lead_config_tests {
         assert_eq!(exp.two_way, PolicyAction::Ask);
         assert_eq!(exp.one_way, PolicyAction::Deny);
         assert!(exp.always_ask_tools.is_empty());
+    }
+
+    #[cfg(all(unix, feature = "pkg-acp"))]
+    #[test]
+    fn probe_builtin_agent_runtime_auth_does_not_treat_api_key_only_as_cli_login() {
+        use super::{discover_provider_specs, probe_builtin_agent_runtime_auth};
+        use impromptu_services::plugin_setup::AuthProbeOutcome;
+        use impromptu_services::secrets::{SecretStore, SetSecretOptions};
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let agy_stub = tmp.path().join("agy");
+        std::fs::write(&agy_stub, "#!/bin/sh\necho 'Not logged in'\nexit 1\n").unwrap();
+        std::fs::set_permissions(&agy_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = SecretStore::vault_only(tmp.path().join("state"));
+        store
+            .set_secret(
+                "GEMINI_API_KEY",
+                "AIzaTestOnlyKey7688",
+                SetSecretOptions::for_plugin("agy"),
+            )
+            .unwrap();
+
+        let cfg_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!("[plugins.agy]\nenabled = true\nbinary_path = \"{}\"\n", agy_stub.display()),
+        )
+        .unwrap();
+        let specs = discover_provider_specs(Some(&cfg_path), None);
+        let (agy_spec, _) = specs.get("agy").expect("derived agy spec");
+        assert!(
+            matches!(
+                probe_builtin_agent_runtime_auth(agy_spec, &store),
+                Some(AuthProbeOutcome::Unauthenticated { .. })
+            ),
+            "API-key-only agy must not report CLI Authenticated"
+        );
+
+        std::fs::write(&agy_stub, "#!/bin/sh\necho 'Signed in as dev'\nexit 0\n").unwrap();
+        assert!(
+            matches!(
+                probe_builtin_agent_runtime_auth(agy_spec, &store),
+                Some(AuthProbeOutcome::Authenticated { .. })
+            ),
+            "signed-in agy CLI with stored API key should still report Authenticated"
+        );
     }
 }
 

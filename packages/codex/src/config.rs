@@ -492,11 +492,14 @@ pub fn validate_mcp_server_name(raw: &str) -> Result<String, String> {
     let s = raw.trim();
     let ok = !s.is_empty()
         && s.len() <= 64
+        && !s.contains("__")
         && s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
     ok.then(|| s.to_string()).ok_or_else(|| {
-        format!("invalid MCP mount name '{raw}' (must match ^[A-Za-z0-9][A-Za-z0-9_-]{{0,63}}$)")
+        format!(
+            "invalid MCP mount name '{raw}' (must match ^[A-Za-z0-9][A-Za-z0-9_-]{{0,63}}$ without '__')"
+        )
     })
 }
 

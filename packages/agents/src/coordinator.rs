@@ -995,13 +995,14 @@ impl AgentCoordinator {
         &self,
         req: ResumeSessionRequest,
     ) -> Result<AgentSessionRecord, String> {
-        self.resume_session_inner(req, false).await
+        self.resume_session_inner(req, false, false).await
     }
 
     pub(super) async fn resume_session_inner(
         &self,
         req: ResumeSessionRequest,
         from_quota_wake: bool,
+        sync_profile_model: bool,
     ) -> Result<AgentSessionRecord, String> {
         let sid = req_str("session_id", &req.session_id)?;
         let mut rec = self.require_session_async(&sid).await?;
@@ -1027,6 +1028,9 @@ impl AgentCoordinator {
         let mounts = attenuate_mounts(&p, &req.mcp_mounts)?;
         if let Some(c) = clean(req.cwd_override) {
             rec.cwd = c;
+        }
+        if sync_profile_model {
+            rec.model.clone_from(&p.model);
         }
         let prev = lock_or_recover(&self.inner.live).remove(&sid);
         if let Some(mut old) = prev {
@@ -1812,6 +1816,7 @@ impl AgentCoordinator {
                     c
                 });
                 let ready_cwd = rec.cwd.clone();
+                let ready_model = rec.model.clone();
                 let ready_ck = ck.clone();
                 let ready_rsid = rsid.clone();
                 let ready_hooks = persisted_hooks.clone();
@@ -1819,6 +1824,7 @@ impl AgentCoordinator {
                     .update_session_async(&sid, move |r| {
                         r.runtime_session_id = Some(ready_rsid.clone());
                         r.cwd.clone_from(&ready_cwd);
+                        r.model.clone_from(&ready_model);
                         r.status = SessionStatus::Ready;
                         r.mcp_bridge_enabled = start_mcp;
                         r.hook_bridge_enabled = start_hook;
@@ -2601,6 +2607,11 @@ fn attenuate_mounts(
         .iter()
         .map(|m| {
             let name = req_str("mcp_mount.name", &m.name)?;
+            if name.contains("__") {
+                return Err(format!(
+                    "invalid mcp mount name '{name}': must not contain '__'"
+                ));
+            }
             if !seen_names.insert(name.to_ascii_lowercase()) {
                 return Err(format!(
                     "duplicate mcp mount name '{name}' (case-insensitive)"

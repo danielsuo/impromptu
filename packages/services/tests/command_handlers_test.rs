@@ -3896,6 +3896,12 @@ label = "{key}"{opt}
             exec.process_command(&cid, &stop).await.unwrap(),
             CommandProcessOutcome::Executed { .. }
         ));
+        let res = store.node_get(&cid).unwrap().unwrap().body["result"].clone();
+        assert_eq!(
+            res["active_default_model"],
+            read_cfg_default().map_or(Value::Null, Value::String),
+            "toggle response for disabling {p} must echo reconciled active_default_model: {res}"
+        );
     }
     assert_eq!(read_cfg_default(), None);
     let final_toml = fs::read_to_string(&cfg_path).unwrap();

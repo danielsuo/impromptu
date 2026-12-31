@@ -3853,3 +3853,261 @@ async fn concurrent_shutdown_waits_for_pgid_reap_and_keeps_bearer_guard_until_do
     assert!(!t2_present, "second concurrent shutdown returned before pid {pid} was reaped");
     assert_eq!(t2_after, tok, "bearer guard must be unregistered once shutdown completes");
 }
+
+#[test]
+fn single_gate_mcp_elicitation_policy_and_mount_name_guard_fail_closed() {
+    use impromptu_codex::config::validate_mcp_server_name;
+    use impromptu_codex::protocol::{
+        SingleGateMcpDecision, SingleGateMcpPolicy, REQ_MCP_ELICITATION,
+    };
+    use std::collections::BTreeSet;
+
+    assert_eq!(validate_mcp_server_name("impromptu").unwrap(), "impromptu");
+    assert_eq!(validate_mcp_server_name("docs_v2").unwrap(), "docs_v2");
+    assert!(validate_mcp_server_name("impromptu__evil").is_err());
+    assert!(validate_mcp_server_name("docs__v2").is_err());
+
+    let policy = SingleGateMcpPolicy {
+        servers: BTreeSet::from(["impromptu".to_string()]),
+        denied_tools: BTreeSet::from([
+            "node_delete".to_string(),
+            "mcp__impromptu__workspace_gc".to_string(),
+        ]),
+        always_ask_tools: BTreeSet::from([
+            "cron_trigger_delete".to_string(),
+            "mcp__impromptu__swarm_spawn_session".to_string(),
+        ]),
+    };
+    let empty_schema = || json!({ "type": "object", "properties": {} });
+    let real_meta = || {
+        json!({
+            "codex_approval_kind": "mcp_tool_call",
+            "persist": ["session", "always"],
+            "tool_description": "Run loopback Store tool.",
+            "tool_params": { "thread_id": "t-1" },
+        })
+    };
+    let mk_real = |server: &str, tool: &str| {
+        json!({
+            "threadId": "th-1",
+            "serverName": server,
+            "mode": "form",
+            "message": format!("Allow the {server} MCP server to run tool \"{tool}\"?"),
+            "requestedSchema": empty_schema(),
+            "_meta": real_meta(),
+        })
+    };
+    let mk = |server: &str, mode: &str, message: &str, schema: Value, meta: Value| {
+        json!({
+            "threadId": "th-1",
+            "serverName": server,
+            "mode": mode,
+            "message": message,
+            "requestedSchema": schema,
+            "_meta": meta,
+        })
+    };
+    // Real codex-rs payload (no `_meta.tool_name`, exact fallback message, empty schema).
+    let allow = mk_real("impromptu", "store_reply");
+    assert_eq!(
+        policy.evaluate(REQ_MCP_ELICITATION, &allow),
+        SingleGateMcpDecision::AllowOnce
+    );
+    assert_eq!(
+        policy.immediate_reply(REQ_MCP_ELICITATION, &allow),
+        Some(json!({ "action": "accept", "content": {} }))
+    );
+    // Optional empty `required: []` and matching `_meta.tool_name` (or standalone with custom msg).
+    let allow_req_empty = mk(
+        "impromptu",
+        "form",
+        "Allow the impromptu MCP server to run tool \"store_reply\"?",
+        json!({ "type": "object", "properties": {}, "required": [] }),
+        json!({ "codex_approval_kind": "mcp_tool_call", "tool_name": "store_reply" }),
+    );
+    assert_eq!(
+        policy.evaluate(REQ_MCP_ELICITATION, &allow_req_empty),
+        SingleGateMcpDecision::AllowOnce
+    );
+    let allow_meta_only = mk(
+        "impromptu",
+        "form",
+        "Approve tool call?",
+        empty_schema(),
+        json!({ "codex_approval_kind": "mcp_tool_call", "tool_name": "store_reply" }),
+    );
+    assert_eq!(
+        policy.evaluate(REQ_MCP_ELICITATION, &allow_meta_only),
+        SingleGateMcpDecision::AllowOnce
+    );
+
+    for denied in ["node_delete", "workspace_gc"] {
+        let p = mk_real("impromptu", denied);
+        assert_eq!(
+            policy.immediate_reply(REQ_MCP_ELICITATION, &p),
+            Some(json!({ "action": "decline", "content": null })),
+            "denied tool '{denied}' must decline"
+        );
+    }
+    for ask in [
+        "cron_trigger_delete",
+        "swarm_spawn_session",
+        "evil__pwn",
+        " store_reply",
+        "store reply",
+        "store\"reply",
+        "store\nreply",
+        "store/reply",
+        "",
+    ] {
+        let p = mk_real("impromptu", ask);
+        assert_eq!(
+            policy.evaluate(REQ_MCP_ELICITATION, &p),
+            SingleGateMcpDecision::Forward,
+            "tool '{ask}' must forward"
+        );
+    }
+    for bad in [
+        mk_real("other", "store_reply"),
+        mk_real(" impromptu ", "store_reply"),
+        mk_real("impromptu__evil", "store_reply"),
+        mk("impromptu", "url", "Allow the impromptu MCP server to run tool \"store_reply\"?", empty_schema(), real_meta()),
+        mk("impromptu", "form", "Allow the impromptu MCP server to run tool \"store_reply\"?", empty_schema(), json!({ "codex_approval_kind": "tool_suggestion" })),
+        mk("impromptu", "form", "Allow the impromptu MCP server to run tool \"store_reply\"?", empty_schema(), json!({})),
+        // Malformed / wrong-server fallback messages without `_meta.tool_name`.
+        mk("impromptu", "form", "Allow impromptu/store_reply?", empty_schema(), real_meta()),
+        mk("impromptu", "form", "Allow the other MCP server to run tool \"store_reply\"?", empty_schema(), real_meta()),
+        mk("impromptu", "form", "Allow the impromptu MCP server to run tool \"store_reply\"? extra", empty_schema(), real_meta()),
+        // Conflicting or invalid `_meta.tool_name`.
+        mk("impromptu", "form", "Allow the impromptu MCP server to run tool \"node_delete\"?", empty_schema(), json!({ "codex_approval_kind": "mcp_tool_call", "tool_name": "store_reply" })),
+        mk("impromptu", "form", "Allow the other MCP server to run tool \"store_reply\"?", empty_schema(), json!({ "codex_approval_kind": "mcp_tool_call", "tool_name": "store_reply" })),
+        mk("impromptu", "form", "Allow the impromptu MCP server to run tool \"store_reply\"?", empty_schema(), json!({ "codex_approval_kind": "mcp_tool_call", "tool_name": 42 })),
+        mk("impromptu", "form", "Allow the impromptu MCP server to run tool \"store_reply\"?", empty_schema(), json!({ "codex_approval_kind": "mcp_tool_call", "tool_name": "evil__pwn" })),
+        // Interactive (non-empty) or malformed/missing `requestedSchema`.
+        mk("impromptu", "form", "Allow the impromptu MCP server to run tool \"store_reply\"?", json!({ "type": "object", "properties": { "confirm": { "type": "boolean" } } }), real_meta()),
+        mk("impromptu", "form", "Allow the impromptu MCP server to run tool \"store_reply\"?", json!({ "type": "object", "properties": {}, "required": ["confirm"] }), real_meta()),
+        mk("impromptu", "form", "Allow the impromptu MCP server to run tool \"store_reply\"?", json!({ "type": "string" }), real_meta()),
+        json!({
+            "threadId": "th-1",
+            "serverName": "impromptu",
+            "mode": "form",
+            "message": "Allow the impromptu MCP server to run tool \"store_reply\"?",
+            "_meta": real_meta(),
+        }),
+        json!({
+            "threadId": "th-1",
+            "serverName": "impromptu",
+            "mode": "form",
+            "message": "Allow the impromptu MCP server to run tool \"store_reply\"?",
+            "requestedSchema": empty_schema(),
+            "requested_schema": { "type": "object", "properties": { "x": { "type": "string" } } },
+            "_meta": real_meta(),
+        }),
+        json!({
+            "threadId": "th-1",
+            "serverName": "impromptu",
+            "server_name": "other",
+            "mode": "form",
+            "message": "Allow the impromptu MCP server to run tool \"store_reply\"?",
+            "requestedSchema": empty_schema(),
+            "_meta": real_meta(),
+        }),
+    ] {
+        assert_eq!(
+            policy.evaluate(REQ_MCP_ELICITATION, &bad),
+            SingleGateMcpDecision::Forward,
+            "must fail closed for {bad}"
+        );
+    }
+    assert_eq!(
+        SingleGateMcpPolicy::default().evaluate(REQ_MCP_ELICITATION, &allow),
+        SingleGateMcpDecision::Forward
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_app_server_single_gate_handles_bound_loopback_mcp_tool_approval() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let rt_root = tmp.path().join("rt");
+    let tok_path = tmp.path().join("mcp.tok");
+    fs::write(&tok_path, "imp_mcp_single_gate_tok_7688").unwrap();
+    fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mock = MockCodexHarness::new(
+        tmp.path(),
+        json!({
+            "account": { "account": { "type": "chatgpt", "email": "dev@example.com", "planType": "plus" } },
+        }),
+    );
+    let cfg = mock_runtime_config(&mock);
+    let (_coord, runtime) =
+        new_rpc_harness_with_codex(cfg, CodexCredentials::default(), &rt_root).await;
+
+    let mut spec = bare_session_spec("sess-sg", "codex", tmp.path().to_string_lossy().into_owned());
+    spec.mcp_mounts = vec![McpMountSpec {
+        name: "impromptu".into(),
+        transport: McpMountTransport::StreamableHttp {
+            url: "http://127.0.0.1:18765/mcp".into(),
+        },
+        capabilities: vec!["store".into(), "swarm".into()],
+        has_bearer_auth: true,
+    }];
+    spec.bridges = Some(SessionBridgeRefs {
+        mcp_mount_name: Some("impromptu".into()),
+        mcp_token_file: Some(tok_path.to_string_lossy().into_owned()),
+        ..Default::default()
+    });
+    spec.tool_policy.denied_tools = vec!["node_delete".into()];
+
+    let (ix_tx, mut ix_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let sink = CodexEventSink::new(
+        Arc::new(move |_, ev| {
+            match ev {
+                AgentEvent::InteractionRequested { request } => {
+                    let _ = ix_tx.send(request.interaction_id);
+                }
+                AgentEvent::TurnCompleted { .. } => {
+                    let _ = done_tx.send(());
+                }
+                _ => {}
+            }
+            Box::pin(async { Ok(()) })
+        }),
+        Arc::new(|_| Box::pin(async {})),
+    );
+    let h = runtime.open_session(spec, sink).await.expect("open sess-sg");
+
+    // 1. Bound loopback `store_reply` approval auto-accepts once without opening an interaction.
+    runtime
+        .start_turn(&h.runtime_session_id, turn_input("t-1", "APPROVE_MCP_TOOL:impromptu:store_reply"))
+        .await
+        .unwrap();
+    tokio::time::timeout(TEST_TIMEOUT, done_rx.recv()).await.unwrap().unwrap();
+    assert!(ix_rx.try_recv().is_err(), "single-gate loopback call must not emit interaction");
+
+    // 2. Denied bare tool name immediately declines without opening an interaction.
+    runtime
+        .start_turn(&h.runtime_session_id, turn_input("t-2", "APPROVE_MCP_TOOL:impromptu:node_delete"))
+        .await
+        .unwrap();
+    tokio::time::timeout(TEST_TIMEOUT, done_rx.recv()).await.unwrap().unwrap();
+    assert!(ix_rx.try_recv().is_err(), "denied loopback call must not emit interaction");
+
+    let replies = mock.wait_for_server_replies(2, TEST_TIMEOUT).await;
+    assert_eq!(replies[0]["result"], json!({ "action": "accept", "content": {} }));
+    assert_eq!(replies[1]["result"], json!({ "action": "decline", "content": null }));
+
+    // 3. Unbound external server approval still forwards to Inbox.
+    runtime
+        .start_turn(&h.runtime_session_id, turn_input("t-3", "APPROVE_MCP_TOOL:external:store_reply"))
+        .await
+        .unwrap();
+    let ix_id = tokio::time::timeout(TEST_TIMEOUT, ix_rx.recv()).await.unwrap().unwrap();
+    assert!(!ix_id.is_empty());
+
+    runtime.shutdown().await;
+}

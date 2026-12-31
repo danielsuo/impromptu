@@ -17,7 +17,8 @@ use impromptu_core::redact::redact_secrets;
 use impromptu_services::plugin_setup::{
     DoctorSetupReport, HostRecipeExecutor, HostSetupProbe, PluginSetupReport, PluginSetupState,
     SetupInstallRequest, SetupProbe, SetupRecipeView, SetupUninstallRequest, SetupVerifyOptions,
-    SetupVerifyRequest, SetupVerifyResponse, check_secret_format_hint, evaluate_plugin_setup,
+    SetupVerifyRequest, SetupVerifyResponse, append_builtin_setup_entries,
+    check_secret_format_hint, evaluate_plugin_setup,
     execute_setup_install, execute_setup_uninstall, execute_setup_verify, run_doctor_setup_checks,
 };
 use impromptu_services::secrets::{
@@ -467,7 +468,10 @@ pub fn discover_plugins_for_setup(cfg: Option<&Path>) -> Result<Vec<(PluginSpec,
         let spec = plugin_spec_from_manifest_toml(&entry.name, toml, PathBuf::new(), &default_policy)?;
         insert_spec(spec);
     }
-    Ok(by_name.into_values().collect())
+    let mut entries: Vec<(PluginSpec, bool)> = by_name.into_values().collect();
+    append_builtin_setup_entries(&mut entries, &[], existing_cfg, None, &BTreeSet::new());
+    entries.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    Ok(entries)
 }
 
 fn resolve_target_plugin(target: &str, cfg: Option<&Path>) -> Result<(PluginSpec, bool), String> {

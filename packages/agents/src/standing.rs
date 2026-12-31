@@ -958,6 +958,15 @@ impl WorkerLoop {
                     .set_standing_guard(&sid, &self.ctx.spec.name);
                 return Ok(rec);
             }
+            if let (Some(prev_model), None) =
+                (rec.model.as_deref(), self.ctx.profile.model.as_deref())
+            {
+                let diag = format!(
+                    "standing deployment '{}' cleared explicit model override (was '{prev_model}'); opened fresh session replacing '{sid}'",
+                    self.ctx.spec.name
+                );
+                return self.open_fresh_session(Some(diag), Some(&sid)).await;
+            }
             if !rt.descriptor().capabilities.resume {
                 let diag = format!(
                     "runtime '{}' lacks resume capability; opened fresh standing session replacing '{sid}'",

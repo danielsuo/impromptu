@@ -536,7 +536,11 @@ fn collect_provider_walkthrough_entries(
                 let _ = &secret_store;
                 if let (Some(bin), Some(r)) = (item.cli_bin, rep) {
                     if let Some(bs) = r.binaries.iter().find(|b| b.binary == bin) {
-                        cli_installed |= bs.resolved_path.is_some();
+                        if bs.state == impromptu_services::plugin_setup::PluginSetupState::Error {
+                            cli_installed = false;
+                        } else {
+                            cli_installed |= bs.resolved_path.is_some();
+                        }
                         has_install_recipe = !bs.install_recipes.is_empty();
                     }
                 }

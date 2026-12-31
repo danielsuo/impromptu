@@ -1087,8 +1087,14 @@ pub fn canonicalize_provider_model_id(plugin: &str, raw: &str) -> Result<String,
         rest = &rest[p_len + 1..];
     }
     rest = rest.strip_prefix("models/").unwrap_or(rest);
-    if rest.is_empty() || rest.starts_with('/') || rest.ends_with('/') || rest.contains("//") {
-        return Err(format!("invalid model ID '{trimmed}'"));
+    if rest.is_empty()
+        || rest.starts_with('/')
+        || rest.ends_with('/')
+        || rest.contains("//")
+        || rest.starts_with('-')
+        || rest.split('/').any(|seg| matches!(seg, "." | ".."))
+    {
+        return Err(format!("invalid model ID '{}'", redact_secrets(trimmed)));
     }
     let canonical = format!("{plugin}/{rest}");
     if canonical.len() > MAX_MODEL_ID_LEN {
@@ -1648,15 +1654,22 @@ async fn discover_provider_models(
             Some(format!("{msg} Keeping cached, built-in, and custom models.")),
         );
     }
-    (
-        Vec::new(),
-        false,
-        false,
-        Some(
-            "Refreshed readiness and built-in models. Save an API key for live API discovery, or add a custom model ID."
-                .to_string(),
-        ),
-    )
+    let has_discoverable_endpoint = setup.secrets.iter().any(|decl| {
+        decl.validate.as_ref().is_some_and(|v| {
+            v.kind == SetupValidateKind::HttpGet
+                && v.url
+                    .as_deref()
+                    .and_then(|u| parse_and_validate_probe_url(u).ok())
+                    .and_then(|(parsed, _, _)| expand_models_list_url(&parsed))
+                    .is_some()
+        })
+    });
+    let note = if has_discoverable_endpoint {
+        "Refreshed readiness and built-in models. Save an API key for live API discovery, or add a custom model ID."
+    } else {
+        "Refreshed readiness and built-in models. This provider has no live model catalog endpoint; add a custom model ID if needed."
+    };
+    (Vec::new(), false, false, Some(note.to_string()))
 }
 
 /// Executes `setup.models` (`add`, `remove`, or `refresh`) for a configured provider package and
@@ -1832,7 +1845,7 @@ pub async fn api_update_provider_models(
 
 /// Parses read-only CLI login status output (`agy login --status`, `muse auth status`) without
 /// retaining or echoing account/token details, matching `packages/acp/src/auth.rs`.
-pub(super) fn parse_cli_status_stdout(stdout: &str) -> Option<bool> {
+pub(crate) fn parse_cli_status_stdout(stdout: &str) -> Option<bool> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return None;
@@ -1856,6 +1869,13 @@ pub(super) fn parse_cli_status_stdout(stdout: &str) -> Option<bool> {
         "signed out",
         "logged out",
         "no active",
+        "token expired",
+        "session expired",
+        "credentials expired",
+        "login expired",
+        "authenticated: false",
+        "logged in: false",
+        "signed in: false",
     ]
     .iter()
     .any(|neg| lower.contains(neg))
@@ -1948,7 +1968,10 @@ pub(super) fn parse_opencode_auth_list_json(stdout: &str) -> Option<bool> {
             .is_some_and(|conns| {
                 conns.iter().any(|c| {
                     c.get("type").and_then(Value::as_str) == Some("credential")
-                        && c.pointer("/status/status").and_then(Value::as_str) != Some("needs_auth")
+                        && !matches!(
+                            c.pointer("/status/status").and_then(Value::as_str),
+                            Some("needs_auth" | "expired" | "error" | "invalid")
+                        )
                 })
             })
     });
@@ -2154,5 +2177,73 @@ mod tests {
         assert_eq!(parse_opencode_auth_list_json("not json"), None);
         assert!(looks_like_unknown_subcommand("", "Error: unknown command \"auth\" for \"muse\""));
         assert!(!looks_like_unknown_subcommand("", "Not logged in"));
+        for bad_status in ["expired", "error", "invalid"] {
+            let payload = format!(
+                r#"[{{"id":"openai","connections":[{{"type":"credential","status":{{"status":"{bad_status}"}}}}]}}]"#
+            );
+            assert_eq!(parse_opencode_auth_list_json(&payload), Some(false), "{bad_status}");
+        }
+        for neg in [
+            "Signed in (token expired)",
+            "Session expired",
+            "Credentials expired",
+            "Login expired",
+            "Authenticated: false",
+            "Logged in: false",
+            "Signed in: false",
+        ] {
+            assert_eq!(parse_cli_status_stdout(neg), Some(false), "{neg}");
+        }
+        assert_eq!(parse_cli_status_stdout("Signed in as dev"), Some(true));
+    }
+
+    #[tokio::test]
+    async fn canonicalize_rejects_flags_and_traversal_and_discovery_notes_missing_endpoint() {
+        for bad in [
+            "--dangerously-skip-permissions",
+            "-m",
+            "claude/--help",
+            "..",
+            ".",
+            "../secret",
+            "gemini/../../v1/other",
+            "a/./b",
+            "   ",
+        ] {
+            assert!(
+                canonicalize_provider_model_id("claude", bad).is_err(),
+                "expected rejection for '{bad}'"
+            );
+        }
+        assert_eq!(
+            canonicalize_provider_model_id("opencode", "anthropic/claude-sonnet-4-6").unwrap(),
+            "opencode/anthropic/claude-sonnet-4-6"
+        );
+        assert_eq!(
+            canonicalize_provider_model_id("gemini", "gemini:gemini-2.5-pro").unwrap(),
+            "gemini/gemini-2.5-pro"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SecretStore::vault_only(tmp.path().to_path_buf());
+        let spec = PluginSpec {
+            name: "muse".into(),
+            setup: Some(ManifestSetup {
+                secrets: vec![SetupSecretDecl {
+                    key: "META_API_KEY".into(),
+                    optional: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..PluginSpec::default()
+        };
+        let (items, ok, partial, note) =
+            discover_provider_models(&spec, &store, &SetupVerifyOptions::default()).await;
+        assert!(items.is_empty() && !ok && !partial);
+        assert!(
+            note.as_deref().is_some_and(|n| n.contains("no live model catalog endpoint")),
+            "unexpected note: {note:?}"
+        );
     }
 }

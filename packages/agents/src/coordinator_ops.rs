@@ -379,7 +379,8 @@ impl AgentCoordinator {
         req: ResumeSessionRequest,
         preserve_quota_wakes: bool,
     ) -> Result<AgentSessionRecord, String> {
-        self.resume_session_inner(req, preserve_quota_wakes).await
+        self.resume_session_inner(req, preserve_quota_wakes, true)
+            .await
     }
 
     pub(crate) fn is_session_live(&self, session_id: &str) -> bool {
@@ -936,7 +937,7 @@ impl AgentCoordinator {
         };
         let resumed = if needs_resume {
             if let Err(err) = self
-                .resume_session_inner(ResumeSessionRequest::new(&sid), quota_wake)
+                .resume_session_inner(ResumeSessionRequest::new(&sid), quota_wake, false)
                 .await
             {
                 self.record_cron_wake_error(

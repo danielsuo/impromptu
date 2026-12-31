@@ -1387,6 +1387,7 @@ async fn dispatch_jsonrpc(
                         "annotations": {
                             "readOnlyHint": t.door == DoorClass::Read,
                             "destructiveHint": t.door == DoorClass::OneWay,
+                            "openWorldHint": false,
                         }
                     })
                 })

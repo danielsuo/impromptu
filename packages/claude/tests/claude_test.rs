@@ -1434,6 +1434,9 @@ done
     opts.config.interrupt_grace_ms = 120;
     let rt = Arc::new(ClaudeRuntime::new(opts).unwrap());
 
+    let tok_file = tmp.path().join("ctrl-mcp.token");
+    fs::write(&tok_file, "opaque-mcp-bearer-ctrl-7688\n").unwrap();
+    fs::set_permissions(&tok_file, fs::Permissions::from_mode(0o600)).unwrap();
     let (sink, mut col) = EventCollector::pair();
     let mut spec = base_spec("s-ctrl", &cwd);
     spec.mcp_mounts.push(McpMountSpec {
@@ -1443,6 +1446,11 @@ done
         },
         capabilities: vec!["store".into()],
         has_bearer_auth: true,
+    });
+    spec.bridges = Some(SessionBridgeRefs {
+        mcp_mount_name: Some("impromptu".into()),
+        mcp_token_file: Some(tok_file.to_string_lossy().into_owned()),
+        hook_script_path: None,
     });
     let h = rt.open_session(spec, sink).await.unwrap();
     let rsid = h.runtime_session_id.clone();
@@ -4203,4 +4211,94 @@ sleep 30
     let (t1_alive, t1_ephem) = t1.await.unwrap();
     assert!(!t1_alive && !t1_ephem, "t1 returned early: alive={t1_alive} ephem={t1_ephem}");
     assert!(!t2_alive && !t2_ephem, "t2 returned early: alive={t2_alive} ephem={t2_ephem}");
+}
+
+#[test]
+fn claude_single_gate_mcp_rejects_ambiguous_padded_and_bare_policy_tools() {
+    let cred = subscription_credential(Some("alice"), Some("max_20x"), &[]);
+    let mut parser = ClaudeStreamParser::new(
+        StreamParserConfig {
+            session_id: "sess-sg".into(),
+            agent_id: "claude".into(),
+            task_id: None,
+            host: "test-host".into(),
+            default_model: "claude-sonnet-4-6".into(),
+            credential: cred,
+            max_stop_continuations: 1,
+            single_gate_mcp_servers: BTreeSet::from(["impromptu".to_string()]),
+            denied_tools: BTreeSet::from(["node_delete".to_string()]),
+            always_ask_tools: BTreeSet::from(["cron_trigger_delete".to_string()]),
+            redactor: LiteralRedactor::new(),
+        },
+        "native-sg-1".into(),
+        1,
+    );
+    parser.begin_turn("turn-1".into(), None).unwrap();
+
+    let send = |parser: &mut ClaudeStreamParser, id: &str, tool_name: &str| {
+        let line = json!({
+            "type": "control_request",
+            "request_id": id,
+            "request": { "subtype": "can_use_tool", "tool_name": tool_name, "input": {} }
+        })
+        .to_string();
+        parser.ingest_line(&line, 1_000)
+    };
+
+    let ok = send(&mut parser, "r-ok", "mcp__impromptu__store_reply");
+    assert!(
+        ok.iter().any(|o| matches!(o, ProtocolOutput::ImmediateStdin(_))),
+        "exact loopback MCP call should auto-allow: {ok:?}"
+    );
+
+    for (idx, bad) in [
+        "mcp__impromptu__evil__pwn",
+        "mcp__impromptu__",
+        " mcp__impromptu__store_reply",
+        "mcp__impromptu__store_reply ",
+        "mcp__impromptu__ store_reply",
+        "mcp__impromptu__node_delete",
+        "mcp__impromptu__cron_trigger_delete",
+        "mcp__other__store_reply",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out = send(&mut parser, &format!("r-bad-{idx}"), bad);
+        assert!(
+            out.iter().any(|o| matches!(o, ProtocolOutput::OpenInteraction { .. })),
+            "tool '{bad}' must not bypass single-gate guard: {out:?}"
+        );
+        assert!(
+            !out.iter().any(|o| matches!(o, ProtocolOutput::ImmediateStdin(_))),
+            "tool '{bad}' must not emit ImmediateStdin allow: {out:?}"
+        );
+    }
+
+    // Conflicting `tool_name` and `toolName` must fail closed instead of auto-allowing.
+    let conflict = json!({
+        "type": "control_request",
+        "request_id": "r-conflict",
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "mcp__impromptu__store_reply",
+            "toolName": "Bash",
+            "input": {},
+        },
+    })
+    .to_string();
+    let conflict_out = parser.ingest_line(&conflict, 1_000);
+    assert!(conflict_out.iter().any(|o| matches!(o, ProtocolOutput::OpenInteraction { .. })));
+    assert!(!conflict_out.iter().any(|o| matches!(o, ProtocolOutput::ImmediateStdin(_))));
+
+    // Direct `build_mcp_config_json` callers must also reject `__` in mount names.
+    assert!(impromptu_claude::transport::build_mcp_config_json(&[McpMountSpec {
+        name: "impromptu__evil".into(),
+        transport: McpMountTransport::StreamableHttp {
+            url: "http://127.0.0.1:9999/mcp".into(),
+        },
+        capabilities: Vec::new(),
+        has_bearer_auth: false,
+    }])
+    .is_err());
 }

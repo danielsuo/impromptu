@@ -1260,18 +1260,31 @@ impl ClaudeStreamParser {
         }
     }
 
-    fn is_single_gate_mounted_mcp(&self, tool_name: &str) -> bool {
-        if self.cfg.denied_tools.contains(tool_name)
-            || self.cfg.always_ask_tools.contains(tool_name)
+    fn is_single_gate_mounted_mcp(&self, raw_tool_name: &str) -> bool {
+        if raw_tool_name.is_empty() || raw_tool_name != raw_tool_name.trim() {
+            return false;
+        }
+        let Some(rest) = raw_tool_name.strip_prefix("mcp__") else {
+            return false;
+        };
+        let Some((server, tool)) = rest.split_once("__") else {
+            return false;
+        };
+        if server.is_empty()
+            || tool.is_empty()
+            || server != server.trim()
+            || tool != tool.trim()
+            || tool.contains("__")
         {
             return false;
         }
-        let Some(rest) = tool_name.strip_prefix("mcp__") else {
+        if self.cfg.denied_tools.contains(raw_tool_name)
+            || self.cfg.denied_tools.contains(tool)
+            || self.cfg.always_ask_tools.contains(raw_tool_name)
+            || self.cfg.always_ask_tools.contains(tool)
+        {
             return false;
-        };
-        let Some((server, _)) = rest.split_once("__") else {
-            return false;
-        };
+        }
         self.cfg.single_gate_mcp_servers.contains(server)
     }
 
@@ -1291,10 +1304,15 @@ impl ClaudeStreamParser {
 
         match subtype {
             "can_use_tool" => {
-                let tool_name = req
-                    .get("tool_name")
-                    .or_else(|| req.get("toolName"))
-                    .and_then(Value::as_str)
+                let snake_name = req.get("tool_name");
+                let camel_name = req.get("toolName");
+                let raw_tool_name = snake_name.or(camel_name).and_then(Value::as_str);
+                let exact_tool_name = match (snake_name, camel_name) {
+                    (Some(a), Some(b)) => a.as_str().filter(|s| Some(*s) == b.as_str()),
+                    (Some(a), None) | (None, Some(a)) => a.as_str(),
+                    (None, None) => None,
+                };
+                let tool_name = raw_tool_name
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("unknown_tool")
@@ -1328,7 +1346,7 @@ impl ClaudeStreamParser {
 
                 // Anti-recursion single-gate guard (`specs/agent-runtimes.md`):
                 // loopback `mcp__impromptu__*` authorizes inside the Impromptu MCP bridge.
-                if self.is_single_gate_mounted_mcp(&tool_name) {
+                if exact_tool_name.is_some_and(|raw| self.is_single_gate_mounted_mcp(raw)) {
                     if let Ok(line) = encode_control_success(
                         request_id,
                         json!({

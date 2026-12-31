@@ -2457,7 +2457,7 @@ impl CommandHandler for SetupTogglePluginHandler {
             let caller = Caller::new(&ctx.agent_principal);
             let boot_id = ctx.boot_id.clone();
             let now_ms = ctx.now_ms;
-            let (target_groups, hot_reloaded, rep) = tokio::task::spawn_blocking(move || {
+            let (target_groups, hot_reloaded, rep, active_default) = tokio::task::spawn_blocking(move || {
                 let entries = rt.collect_setup_entries(ctx_store.as_ref())?;
                 let (spec, _) = entries
                     .into_iter()
@@ -2544,7 +2544,8 @@ impl CommandHandler for SetupTogglePluginHandler {
                     }
                 }
                 emit_setup_updated(ctx_store.as_ref(), &caller, &name, "toggle");
-                Ok::<_, AgentCommandError>((target_groups, hot_reloaded, rep))
+                let active_default = rt.read_active_default_model();
+                Ok::<_, AgentCommandError>((target_groups, hot_reloaded, rep, active_default))
             })
             .await
             .map_err(|e| err_failed(format!("setup.toggle_plugin task panicked: {e}")))??;
@@ -2561,6 +2562,7 @@ impl CommandHandler for SetupTogglePluginHandler {
                 "toggled_groups": target_groups,
                 "hot_reloaded": hot_reloaded,
                 "activation": activation,
+                "active_default_model": active_default,
                 "setup": rep,
             })))
         })

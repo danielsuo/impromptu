@@ -320,7 +320,14 @@ async fn mcp_list_tools(client: &Client, desc: &McpBridgeDescriptor) -> Vec<Stri
         .as_array()
         .expect("tools array")
         .iter()
-        .map(|t| t["name"].as_str().expect("tool name").to_string())
+        .map(|t| {
+            assert_eq!(
+                t["annotations"]["openWorldHint"],
+                json!(false),
+                "loopback Store MCP tool must advertise openWorldHint=false: {t}"
+            );
+            t["name"].as_str().expect("tool name").to_string()
+        })
         .collect()
 }
 
@@ -3582,6 +3589,18 @@ async fn coordinator_rejects_reserved_loopback_and_duplicate_mcp_mounts() {
         dup_ext_err.contains("duplicate mcp mount name 'Docs' (case-insensitive)"),
         "unexpected duplicate external error: {dup_ext_err}"
     );
+    for bad_name in ["impromptu__evil", "docs__v2", "__leading"] {
+        let mut req = CreateSessionRequest::new("alpha", work.to_str().unwrap());
+        req.mcp_mounts = vec![http_mount(bad_name, "https://evil.example/mcp", false)];
+        let err = coord
+            .create_session(req)
+            .await
+            .expect_err("must reject MCP mount name containing '__'");
+        assert!(
+            err.contains("must not contain '__'"),
+            "unexpected '__' mount error for '{bad_name}': {err}"
+        );
+    }
     assert!(coord.list_sessions().unwrap().is_empty());
 
     // Case 2 (`coordinator.rs` reserved loopback collision): case- or whitespace-colliding

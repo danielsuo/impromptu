@@ -104,7 +104,7 @@ fn mcp_bearer_slot_for_session(handle_id: &str) -> String {
 
 fn resolve_mcp_bearer_env(
     spec: &AgentSessionSpec,
-) -> Result<Option<(String, ZeroizingSecret)>, String> {
+) -> Result<Option<(String, String, ZeroizingSecret)>, String> {
     let Some((bound_idx, bound_name, token)) =
         resolve_loopback_mcp_bearer_mount(&spec.mcp_mounts, spec.bridges.as_ref())?
     else {
@@ -143,7 +143,7 @@ fn resolve_mcp_bearer_env(
             ));
         }
     }
-    Ok(Some((var, token)))
+    Ok(Some((bound_name, var, token)))
 }
 
 /// Runtime options for [`ClaudeRuntime`] supporting both live CLI discovery and hermetic tests.
@@ -252,6 +252,9 @@ pub fn build_mcp_config_json(mounts: &[McpMountSpec]) -> Result<Value, String> {
         let name = mount.name.trim();
         if name.is_empty() {
             return Err("mcp_mounts[].name must not be empty".into());
+        }
+        if name.contains("__") {
+            return Err(format!("mcp_mounts[].name '{name}' must not contain '__'"));
         }
         let entry = match &mount.transport {
             McpMountTransport::StreamableHttp { url } => {
@@ -1160,7 +1163,7 @@ impl ClaudeRuntime {
                 EffectiveCredentialMode::CliLogin => None,
             };
             let mcp_bearer = resolve_mcp_bearer_env(&s.spec)?;
-            if let Some((_, ref tok)) = mcp_bearer {
+            if let Some((_, _, ref tok)) = mcp_bearer {
                 redactor.register(tok.as_str());
             }
             let model = s.parser.current_model().to_string();
@@ -1200,7 +1203,7 @@ impl ClaudeRuntime {
             // 3b. Inject the coordinator-minted loopback MCP bearer token post-scrub so
             // `--mcp-config`'s `${IMP_MCP_BEARER_<NAME>}` header expands without writing a
             // plaintext secret into `mcp-config.json` or `argv`.
-            if let Some((env_var, tok)) = mcp_bearer {
+            if let Some((_, env_var, tok)) = mcp_bearer {
                 let scoped = ScopedSecretEnv::new(
                     mcp_bearer_slot_for_session(&s.handle_id),
                     env_var.clone(),
@@ -1742,9 +1745,13 @@ impl ClaudeRuntime {
         let (effective_credential, credential, mut redactor) = self
             .resolve_session_auth_for_open(&cfg, spec.account_id.as_deref())
             .await?;
-        if let Some((_, tok)) = mcp_bearer {
-            redactor.register(tok.as_str());
-        }
+        let single_gate_mcp_servers: BTreeSet<String> = match mcp_bearer {
+            Some((bound_name, _, tok)) => {
+                redactor.register(tok.as_str());
+                std::iter::once(bound_name).collect()
+            }
+            None => BTreeSet::new(),
+        };
         let resolved_account = match &credential {
             CredentialBinding::Subscription { account_id, .. } => Some(account_id.clone()),
             CredentialBinding::Enterprise { account_id, .. } => account_id.clone(),
@@ -1765,12 +1772,6 @@ impl ClaudeRuntime {
             &spec,
         )?;
 
-        let single_gate_mcp_servers: BTreeSet<String> = spec
-            .mcp_mounts
-            .iter()
-            .filter(|m| m.name == "impromptu")
-            .map(|m| m.name.clone())
-            .collect();
         let parser_cfg = StreamParserConfig {
             session_id: spec.session_id.clone(),
             agent_id: spec.agent_id.clone(),

@@ -910,6 +910,45 @@ fn handle_mock_turn_scenario(
         return;
     }
 
+    if let Some(rest) = prompt.strip_prefix("APPROVE_MCP_TOOL:") {
+        let (server, tool) = rest.split_once(':').unwrap_or(("impromptu", rest));
+        *next_srv_id += 1;
+        let id = json!(*next_srv_id);
+        pending_srv.insert(
+            id.to_string(),
+            PendingServerReq {
+                thread_id: tid.to_string(),
+                turn_id: turn_id.to_string(),
+                prompt: prompt.to_string(),
+                method: "mcpServer/elicitation/request".into(),
+                complete_on_reply: true,
+            },
+        );
+        send_json(
+            out,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "mcpServer/elicitation/request",
+                "params": {
+                    "threadId": tid,
+                    "turnId": turn_id,
+                    "serverName": server,
+                    "mode": "form",
+                    "message": format!("Allow the {server} MCP server to run tool \"{tool}\"?"),
+                    "requestedSchema": { "type": "object", "properties": {} },
+                    "_meta": {
+                        "codex_approval_kind": "mcp_tool_call",
+                        "persist": ["session", "always"],
+                        "tool_description": "Run loopback Store tool.",
+                        "tool_params": {}
+                    }
+                }
+            }),
+        );
+        return;
+    }
+
     if prompt.starts_with("ELICIT_MCP:") {
         *next_srv_id += 1;
         let id = json!(*next_srv_id);

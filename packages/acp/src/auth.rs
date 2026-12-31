@@ -479,9 +479,11 @@ fn parse_opencode_auth_list_json(stdout: &[u8]) -> Option<bool> {
             .is_some_and(|conns| {
                 conns.iter().any(|c| {
                     c.get("type").and_then(serde_json::Value::as_str) == Some("credential")
-                        && c.pointer("/status/status")
-                            .and_then(serde_json::Value::as_str)
-                            != Some("needs_auth")
+                        && !matches!(
+                            c.pointer("/status/status")
+                                .and_then(serde_json::Value::as_str),
+                            Some("needs_auth" | "expired" | "error" | "invalid")
+                        )
                 })
             })
     });
@@ -506,6 +508,13 @@ fn parse_status_stdout(stdout: &[u8]) -> Option<bool> {
         "signed out",
         "logged out",
         "no active",
+        "token expired",
+        "session expired",
+        "credentials expired",
+        "login expired",
+        "authenticated: false",
+        "logged in: false",
+        "signed in: false",
     ]
     .iter()
     .any(|neg| lower.contains(neg))
@@ -788,4 +797,41 @@ fn json_file_has_non_empty_object_entry(path: &Path) -> bool {
             }
         })
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_and_opencode_parsers_reject_expired_and_false_credentials() {
+        for neg in [
+            "Signed in (token expired)",
+            "Session expired; please log in",
+            "Credentials expired",
+            "Login expired",
+            "Authenticated: false",
+            "Logged in: false",
+            "Signed in: false",
+        ] {
+            assert_eq!(parse_status_stdout(neg.as_bytes()), Some(false), "{neg}");
+        }
+        assert_eq!(parse_status_stdout(b"Signed in as user"), Some(true));
+        for bad_status in ["needs_auth", "expired", "error", "invalid"] {
+            let payload = format!(
+                r#"[{{"id":"openai","connections":[{{"type":"credential","status":{{"status":"{bad_status}"}}}}]}}]"#
+            );
+            assert_eq!(
+                parse_opencode_auth_list_json(payload.as_bytes()),
+                Some(false),
+                "{bad_status}"
+            );
+        }
+        assert_eq!(
+            parse_opencode_auth_list_json(
+                br#"[{"id":"openai","connections":[{"type":"credential","status":{"status":"connected"}}]}]"#
+            ),
+            Some(true)
+        );
+    }
 }

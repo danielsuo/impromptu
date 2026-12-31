@@ -9,6 +9,7 @@ mod onboarding;
 mod providers;
 mod sealed;
 mod verify;
+pub(crate) use providers::parse_cli_status_stdout;
 pub use auth::{
     api_cancel_setup_auth, api_get_setup_auth_status, api_setup_auth_action,
     api_setup_auth_callback, AuthCompleteHook, HttpSetupAuthBody, HttpSetupAuthCallbackBody,
@@ -624,6 +625,11 @@ fn evaluate_json_auth_probe(
     let val: Value = match serde_json::from_str(trimmed) {
         Ok(v) => v,
         Err(e) => {
+            if code != 0 && providers::parse_cli_status_stdout(trimmed) == Some(false) {
+                return AuthProbeOutcome::Unauthenticated {
+                    detail: Some(redact_secrets(trimmed)),
+                };
+            }
             return AuthProbeOutcome::Error(format!(
                 "auth probe returned invalid JSON: {}",
                 redact_secrets(&e.to_string())
@@ -3311,5 +3317,21 @@ mod cancel_tests {
         assert_eq!(report.state, PluginSetupState::Error);
         assert!(report.summary.contains("cancelled"), "unexpected summary: {}", report.summary);
         assert!(!pid_alive(pid), "cancelled auth probe child {pid} was not reaped");
+    }
+
+    #[test]
+    fn json_auth_probe_treats_nonzero_plaintext_logout_as_unauthenticated() {
+        assert!(matches!(
+            evaluate_json_auth_probe(1, "Not logged in\n", "", Some("loggedIn")),
+            AuthProbeOutcome::Unauthenticated { .. }
+        ));
+        assert!(matches!(
+            evaluate_json_auth_probe(0, "Not logged in\n", "", Some("loggedIn")),
+            AuthProbeOutcome::Error(_)
+        ));
+        assert!(matches!(
+            evaluate_json_auth_probe(1, "corrupt output", "", Some("loggedIn")),
+            AuthProbeOutcome::Error(_)
+        ));
     }
 }

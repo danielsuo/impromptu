@@ -3743,15 +3743,8 @@ async fn probe_agy(
                 )
                 .await
             {
-                let lower = out.stdout.to_ascii_lowercase();
                 authed = out.exit_code == 0
-                    && (lower.contains("logged in")
-                        || lower.contains("signed in")
-                        || lower.contains("authenticated"))
-                    && !lower.contains("not logged in")
-                    && !lower.contains("not signed in")
-                    && !lower.contains("not authenticated")
-                    && !lower.contains("unauthenticated");
+                    && crate::plugin_setup::parse_cli_status_stdout(&out.stdout) == Some(true);
             }
         }
     }
@@ -3925,7 +3918,11 @@ async fn probe_opencode(
         .and_then(|d| io.read_file_bounded(&d.join("opencode/auth.json"), MAX_CRED_FILE_BYTES))
         .is_some_and(|raw| json_has_non_empty_entry(&raw, false));
     let cli_authed = file_authed || hint.is_some_and(|h| h.cli_authenticated);
-    let api_authed = hint.is_some_and(|h| h.api_configured);
+    let api_authed = hint.is_some_and(|h| h.api_configured)
+        || (resolve_hint_binary(io, hint, "opencode").is_some()
+            && ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"]
+                .iter()
+                .any(|k| io.resolve_api_key("opencode", k).is_some()));
     let auth_label = if cli_authed { "CLI login" } else { "API key" };
     probe_acp_preset(
         io,

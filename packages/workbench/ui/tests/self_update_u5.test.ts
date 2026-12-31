@@ -596,6 +596,32 @@ describe('Self-Update U5 behavioral contracts', () => {
     assert.equal(ob.shouldShowFirstRunOnboarding({ providers: [unconfigured], storage: store }), true);
     assert.equal(ob.shouldShowFirstRunOnboarding({ providers: [unconfigured], storage: store, readOnly: true }), false);
     assert.equal(ob.shouldShowFirstRunOnboarding({ providers: [{ ...unconfigured, enabled: true }], storage: store }), false);
+    // API key present with missing/outdated/errored CLI must NOT count as connected.
+    for (const badState of ['needs_binary', 'outdated', 'error'] as const) {
+      assert.equal(
+        ob.shouldShowFirstRunOnboarding({ providers: [{ ...unconfigured, enabled: true, state: badState }], storage: store }),
+        true,
+        `state=${badState} must keep first-run onboarding open`,
+      );
+    }
+    // Ready self-authenticated Generic ACP with a configured custom command counts as connected.
+    assert.equal(
+      ob.shouldShowFirstRunOnboarding({
+        providers: [{
+          plugin: 'acp',
+          enabled: true,
+          has_setup: true,
+          is_harness_provider: true,
+          state: 'ready' as const,
+          summary: 'Custom ACP ready',
+          binaries: [{ name: 'acp', binary: 'my-acp', state: 'ready' as const }],
+          secrets: [],
+          custom_command: { command: 'my-acp' },
+        }],
+        storage: store,
+      }),
+      false,
+    );
     store.setItem(ob.FIRST_RUN_ONBOARDING_KEY, 'dismissed');
     assert.equal(ob.shouldShowFirstRunOnboarding({ providers: [unconfigured], storage: store }), false);
   });

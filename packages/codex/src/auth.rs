@@ -35,6 +35,18 @@ fn secret_slot(prefix: &str, value: &str) -> String {
     format!("{prefix}.{}", hex::encode(&digest[..4]))
 }
 
+/// Per-session loopback MCP bearer redaction guard paired with its single-gate approval policy.
+pub(crate) struct AttachedMcpBearer {
+    _guard: Option<SecretSlotGuard>,
+    single_gate: crate::protocol::SingleGateMcpPolicy,
+}
+
+impl AttachedMcpBearer {
+    pub(crate) fn single_gate_reply(&self, method: &str, params: &Value) -> Option<Value> {
+        self.single_gate.immediate_reply(method, params)
+    }
+}
+
 /// Reads and validates a coordinator-minted `0600` loopback MCP bearer token for `spec` and
 /// attaches it exclusively to the bound mount's in-memory `thread/{start,resume,fork}`
 /// `config.mcp_servers.<name>.http_headers.Authorization` (dropping `bearer_token_env_var` on
@@ -46,11 +58,14 @@ fn secret_slot(prefix: &str, value: &str) -> String {
 pub(crate) fn attach_session_mcp_bearer(
     spec: &AgentSessionSpec,
     thread_params: &mut Value,
-) -> Result<Option<SecretSlotGuard>, String> {
+) -> Result<AttachedMcpBearer, String> {
     let Some((_, bound_name, token)) =
         resolve_loopback_mcp_bearer_mount(&spec.mcp_mounts, spec.bridges.as_ref())?
     else {
-        return Ok(None);
+        return Ok(AttachedMcpBearer {
+            _guard: None,
+            single_gate: crate::protocol::SingleGateMcpPolicy::default(),
+        });
     };
     let server = thread_params
         .get_mut("config")
@@ -65,7 +80,14 @@ pub(crate) fn attach_session_mcp_bearer(
         "http_headers".into(),
         json!({ "Authorization": format!("Bearer {}", token.as_str()) }),
     );
-    Ok(Some(guard))
+    Ok(AttachedMcpBearer {
+        _guard: Some(guard),
+        single_gate: crate::protocol::SingleGateMcpPolicy {
+            servers: std::iter::once(bound_name).collect(),
+            denied_tools: spec.tool_policy.denied_tools.iter().cloned().collect(),
+            always_ask_tools: spec.tool_policy.always_ask_tools.iter().cloned().collect(),
+        },
+    })
 }
 
 pub(crate) fn missing_api_key_error() -> String {

@@ -519,7 +519,7 @@ fn imp_builtin_provider_setup_secret_and_doctor_work_on_fresh_config() {
         child.wait_with_output().expect("wait imp")
     };
 
-    for id in ["gemini", "claude", "codex", "acp"] {
+    for id in ["gemini", "claude", "codex", "agy", "opencode", "muse", "acp"] {
         let out = run_hermetic(&["pkg", "setup", id, "--json"], None);
         assert!(
             out.status.success(),
@@ -551,7 +551,7 @@ fn imp_builtin_provider_setup_secret_and_doctor_work_on_fresh_config() {
         .iter()
         .filter_map(|p| p["plugin"].as_str())
         .collect();
-    for id in ["gemini", "claude", "codex", "acp"] {
+    for id in ["gemini", "claude", "codex", "agy", "opencode", "muse", "acp"] {
         assert!(names.contains(&id), "doctor missing builtin {id}: {names:?}");
     }
 
@@ -583,6 +583,28 @@ fn imp_builtin_provider_setup_secret_and_doctor_work_on_fresh_config() {
     // With `GEMINI_API_KEY` stored, `imp doctor --strict --json` succeeds again.
     let doc_ready = run_hermetic(&["status", "--check", "--strict", "--json"], None);
     assert!(doc_ready.status.success(), "stderr={}", String::from_utf8_lossy(&doc_ready.stderr));
+
+    // Enabling derived ACP provider `agy` without its CLI fails strict doctor, and `muse`
+    // inherits its `LLM_` advisory format hint on `imp secret set --pkg muse`.
+    fs::write(&cfg_path, "[plugins.agy]\nenabled = true\n").unwrap();
+    let doc_agy = run_hermetic(&["status", "--check", "--strict", "--json"], None);
+    assert!(!doc_agy.status.success(), "expected strict doctor failure for unready agy");
+    let doc_agy_v: Value = serde_json::from_slice::<Value>(&doc_agy.stdout).unwrap()["doctor"].clone();
+    assert_eq!(doc_agy_v["unready_enabled"], serde_json::json!(["agy"]));
+
+    let muse_raw = "not-a-muse-key-secret-7688";
+    let muse_set = run_hermetic(
+        &["secret", "set", "META_API_KEY", "--pkg", "muse", "--stdin", "--json"],
+        Some(muse_raw.as_bytes()),
+    );
+    assert!(muse_set.status.success(), "stderr={}", String::from_utf8_lossy(&muse_set.stderr));
+    let muse_s = String::from_utf8_lossy(&muse_set.stdout);
+    assert!(!muse_s.contains(muse_raw));
+    let muse_v: Value = serde_json::from_str(&muse_s).unwrap();
+    assert!(
+        muse_v["format_warning"].as_str().is_some_and(|w| w.contains("LLM_")),
+        "expected LLM_ format_warning for muse, got: {muse_v}"
+    );
 }
 
 #[test]
