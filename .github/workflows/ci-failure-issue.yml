@@ -1,0 +1,47 @@
+name: CI Failure Issue Filer
+
+on:
+  workflow_run:
+    workflows: ["CI", "Coverage & Assurance", "iOS", "Visual Checks"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+  issues: write
+
+# Keep top-level concurrency per run so skipped, cancelled, or fork events
+# cannot evict a pending real main failure or recovery; the job itself
+# serializes per upstream workflow_id to prevent duplicate-issue races.
+concurrency:
+  group: ci-failure-issue-dispatch-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  file-issue:
+    name: File, Update, or Close CI Failure Issues
+    if: >-
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.event != 'pull_request' &&
+      github.event.workflow_run.event != 'pull_request_target' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (github.event.workflow_run.conclusion == 'failure' ||
+       github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: ci-failure-issue-${{ github.event.workflow_run.workflow_id }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Reconcile CI failure issues
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python3 ./tools/ci/file_failure_issue.py

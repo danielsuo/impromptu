@@ -1429,6 +1429,21 @@ l2_ui = "na"
 l3_e2e = [".github/workflows/cloud-canary.yml"]
 
 [[feature]]
+id = "oss.ci_failure_issue"
+title = "Release-decoupled CI and visual failure auto-issue filer"
+surface = "sdk"
+category = "tool"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["tools/ci", ".github/workflows/ci-failure-issue.yml"]
+owner_ref = "tools/ci"
+[feature.test_layers]
+l1_unit = ["tools/ci/file_failure_issue_test.py"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
 id = "oss.install_sh"
 title = "Canonical POSIX installer script"
 surface = "cli"
