@@ -856,10 +856,12 @@ describe('Settings -> Cloud & Migration & Launcher Drawer CDP (EC1-EC5)', { skip
     await loadPageAndMountSettings('populated');
     await setViewport(443, 862, true, 2, 'terminal-one-dark', 'dark', 'ltr');
 
-    // Expand launcher cards so both .imp-wb-cloud-cta and .imp-wb-cloud-link are visible.
+    // Expand launcher cards and select AWS so both .imp-wb-cloud-cta and .imp-wb-cloud-link are visible.
     await cdp.evalJs(`(async () => {
       const btn = document.querySelector('[data-action="toggle-launcher-cards"]');
       btn.click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      document.querySelector('[data-part="cloud-provider-option"][data-provider="aws"]').click();
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     })()`);
 
@@ -917,9 +919,11 @@ describe('Settings -> Cloud & Migration & Launcher Drawer CDP (EC1-EC5)', { skip
   it('EC3: 375/443/767/768/1024c/1024f/1440 + 600px container + RTL, coarse hits, placeholders & density audit', async () => {
     await loadPageAndMountSettings('populated');
 
-    // Expand free-tier cards so links, selects, seg-btns, CTAs & details>summary are all exercised.
+    // Expand free-tier cards and select AWS so links, selects, seg-btns, CTAs & details>summary are all exercised.
     await cdp.evalJs(`(async () => {
       document.querySelector('[data-action="toggle-launcher-cards"]').click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      document.querySelector('[data-part="cloud-provider-option"][data-provider="aws"]').click();
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     })()`);
 
@@ -1109,6 +1113,8 @@ describe('Settings -> Cloud & Migration & Launcher Drawer CDP (EC1-EC5)', { skip
       const root = document.querySelector('[data-part="cloud-settings"]');
       root.querySelector('[data-action="toggle-launcher-cards"]').click();
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      root.querySelector('[data-part="cloud-provider-option"][data-provider="aws"]').click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       const card = root.querySelector('[data-part="cloud-provider-card"][data-provider="aws"]');
       const ts = card.querySelector('[data-part="tailscale-hint"]');
       const pair = card.querySelector('[data-part="pairing-hint"]');
@@ -1142,8 +1148,50 @@ describe('Settings -> Cloud & Migration & Launcher Drawer CDP (EC1-EC5)', { skip
     })()`);
     await waitDrawerSettled();
 
-    // Drawer Step 1 at 1440x900 fine & 1024x768 coarse.
+    // Drawer Step 1 (2-stage Choose Cloud -> Configure) at 1440x900 fine & 1024x768 coarse.
     await setViewport(1440, 900, false, 1, 'terminal-one-dark', 'dark', 'ltr');
+    const ds1Choose = await cdp.evalJs<{ opts: string[]; cards: string[]; selects: number; top: number }>(`(() => {
+      const drw = document.querySelector('[data-part="cloud-launcher-drawer"]');
+      return {
+        opts: [...drw.querySelectorAll('[data-part="cloud-provider-option"]')].map((e) => e.dataset.provider),
+        cards: [...drw.querySelectorAll('[data-part="cloud-provider-card"]')].map((e) => e.dataset.provider),
+        selects: drw.querySelectorAll('imp-select').length,
+        top: Math.round(drw.getBoundingClientRect().top),
+      };
+    })()`);
+    assert.deepEqual(ds1Choose, { opts: ['aws', 'gcp', 'azure'], cards: [], selects: 0, top: 0 },
+      'EC4 drawer Step 1 starts with compact selector cards only (0 forms) and top=0 without topbar');
+    const ds1Pick = await measureCloud('[data-part="cloud-launcher-drawer"]');
+    assert.equal(ds1Pick.stepCols, 4, 'EC3/EC4 drawer Step 1 1440: 4-col stepper');
+    assert.ok(ds1Pick.primaryCount <= 1, `EC4 drawer Step 1 choose: <= 1 primary CTA, got ${ds1Pick.primaryCount}`);
+    await saveShot('cloud_drawer_step1_choose_1440_tod_dark');
+
+    // Select GCP -> only GCP form + Change cloud + script-first deploy (0 console links); switch back -> focus restored -> select AWS.
+    const ds1Switch = await cdp.evalJs<{ gcpCards: string[]; hasBack: boolean; hasScriptUx: boolean; badHrefs: string[]; restoredProvider: string | null; awsCards: string[] }>(`(async () => {
+      const drw = document.querySelector('[data-part="cloud-launcher-drawer"]');
+      drw.querySelector('[data-part="cloud-provider-option"][data-provider="gcp"]').click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const gcpCards = [...drw.querySelectorAll('[data-part="cloud-provider-card"]')].map((e) => e.dataset.provider);
+      const back = drw.querySelector('[data-action="change-cloud-provider"]');
+      const hasBack = Boolean(back && back.textContent.includes('Change cloud'));
+      const cmdTxt = drw.querySelector('[data-part="cloud-deploy-command"]')?.textContent || '';
+      const hasScriptUx = cmdTxt.includes('launch.sh')
+        && cmdTxt.includes('--provider gcp')
+        && Boolean(drw.querySelector('[data-action="deploy-with-lead"]'))
+        && Boolean(drw.querySelector('[data-action="copy-deploy-script"]'))
+        && !drw.querySelector('[data-part="cloud-launch-link"]');
+      const badHrefs = [...drw.querySelectorAll('a[href]')].map((a) => a.href)
+        .filter((h) => /cloudshell|s3\\.amazonaws\\.com|portal\\.azure\\.com|console\\.aws\\.amazon\\.com/i.test(h));
+      back.click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const restoredProvider = document.activeElement?.dataset?.provider ?? null;
+      drw.querySelector('[data-part="cloud-provider-option"][data-provider="aws"]').click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const awsCards = [...drw.querySelectorAll('[data-part="cloud-provider-card"]')].map((e) => e.dataset.provider);
+      return { gcpCards, hasBack, hasScriptUx, badHrefs, restoredProvider, awsCards };
+    })()`);
+    assert.deepEqual(ds1Switch, { gcpCards: ['gcp'], hasBack: true, hasScriptUx: true, badHrefs: [], restoredProvider: 'gcp', awsCards: ['aws'] });
+
     const ds1 = await measureCloud('[data-part="cloud-launcher-drawer"]');
     assert.equal(ds1.stepCols, 4, 'EC3/EC4 drawer Step 1 1440: 4-col stepper');
     assert.equal(ds1.segCols, 2, 'EC3/EC4 drawer Step 1 1440: 2-col seg');
@@ -1418,6 +1466,8 @@ describe('Settings -> Cloud & Migration & Launcher Drawer CDP (EC1-EC5)', { skip
         }>(`(async () => {
           const drw = document.querySelector('[data-part="cloud-launcher-drawer"]');
           const stepHeights = [...drw.querySelectorAll('.imp-wb-cloud-step-btn')].map((b) => Math.round(b.getBoundingClientRect().height));
+          drw.querySelector('[data-part="cloud-provider-option"][data-provider="aws"]')?.click();
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
           const sel = drw.querySelector('imp-select');
           sel.querySelector('.imp-select-trigger').click();
           await new Promise((r) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 220));
@@ -1481,6 +1531,88 @@ describe('Settings -> Cloud & Migration & Launcher Drawer CDP (EC1-EC5)', { skip
     })()`);
     assert.deepEqual(handoff, { sheetOpen: false, drawerOpen: true, stored: null },
       'EC6: launching Cloud Setup from Welcome sheet closes sheet without marking onboarding dismissed');
+
+    // Verify open Cloud Setup drawer stays strictly below #pane-topbar and never occludes
+    // Refresh or Debug/Feedback (#imp-wb-feedback-btn), including after dynamic topbar resize.
+    for (const c of [
+      { w: 1440, h: 900, coarse: false },
+      { w: 390, h: 844, coarse: true },
+    ]) {
+      await setViewport(c.w, c.h, c.coarse, 1, 'terminal-one-dark', 'dark', 'ltr');
+      const occ = await cdp.evalJs<{
+        tbBottom: number;
+        drwTop: number;
+        resizedTbBottom: number;
+        resizedDrwTop: number;
+        occluded: string[];
+        feedbackFound: boolean;
+        reloadFound: boolean;
+        feedbackClicks: number;
+      }>(`(async () => {
+        const { signal, cloudMod, topbarMod } = window.__mod;
+        const ac = new AbortController();
+        const host = document.getElementById('host');
+        host.replaceChildren();
+        const tb = document.createElement('div');
+        tb.id = 'pane-topbar';
+        host.append(tb);
+        let feedbackClicks = 0;
+        topbarMod.mountWorkbenchTopbar(tb, {
+          view: signal('settings'),
+          breadcrumbs: signal([{ label: 'Settings', viewId: 'settings' }, { label: 'Cloud' }]),
+          slots: signal([]),
+          canGoBack: signal(true),
+          dispatcher: { dispatch: async () => {} },
+          feedback: {
+            enabled: signal(true),
+            open: signal(false),
+            onOpen: () => { feedbackClicks += 1; },
+          },
+          signal: ac.signal,
+        });
+        const drw = cloudMod.mountCloudLauncherDrawer(document.body, { demoMode: true, signal: ac.signal });
+        drw.open(1);
+        await new Promise((r) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 120));
+        const reload = tb.querySelector('[data-action="reload-ui"]');
+        const fb = tb.querySelector('#imp-wb-feedback-btn');
+        const occluded = [];
+        for (const [name, btn] of [['reload-ui', reload], ['imp-wb-feedback-btn', fb]]) {
+          if (!btn) continue;
+          const r = btn.getBoundingClientRect();
+          const stack = document.elementsFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          const top = stack[0];
+          if (!top || !(btn.contains(top) || top.contains(btn)) || stack.includes(drw.element)) {
+            occluded.push(name + ':' + (top?.tagName || 'none'));
+          }
+        }
+        fb?.click();
+        const tbBottom = Math.ceil(tb.getBoundingClientRect().bottom);
+        const drwTop = Math.round(drw.element.getBoundingClientRect().top);
+        tb.style.minBlockSize = '88px';
+        await new Promise((r) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 80));
+        const resizedTbBottom = Math.ceil(tb.getBoundingClientRect().bottom);
+        const resizedDrwTop = Math.round(drw.element.getBoundingClientRect().top);
+        drw.dispose();
+        ac.abort();
+        return {
+          tbBottom,
+          drwTop,
+          resizedTbBottom,
+          resizedDrwTop,
+          occluded,
+          feedbackFound: Boolean(fb),
+          reloadFound: Boolean(reload),
+          feedbackClicks,
+        };
+      })()`);
+      assert.equal(occ.reloadFound, true, `EC6 ${c.w}: reload-ui present`);
+      assert.equal(occ.feedbackFound, true, `EC6 ${c.w}: #imp-wb-feedback-btn present`);
+      assert.deepEqual(occ.occluded, [], `EC6 ${c.w}: topbar refresh & debug/feedback unoccluded`);
+      assert.ok(occ.drwTop >= occ.tbBottom, `EC6 ${c.w}: drwTop ${occ.drwTop} >= tbBottom ${occ.tbBottom}`);
+      assert.ok(occ.resizedDrwTop >= occ.resizedTbBottom && occ.resizedTbBottom >= 88,
+        `EC6 ${c.w}: drawer tracks resized topbar (${occ.resizedDrwTop} >= ${occ.resizedTbBottom})`);
+      assert.equal(occ.feedbackClicks, 1, `EC6 ${c.w}: feedback button clickable while drawer open`);
+    }
 
     const csp = await cdp.evalJs<string[]>(`window.__cspViolations`);
     assert.deepEqual(csp, [], '0 CSP violations');

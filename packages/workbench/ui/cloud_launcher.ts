@@ -94,8 +94,12 @@ export interface CloudProviderSpec {
   readonly template_url?: string;
   readonly source_template_path?: string;
   readonly ui_definition_path?: string;
-  readonly launch_url_template: string;
-  readonly default_launch_url: string;
+  readonly launch_url_template?: string;
+  readonly default_launch_url?: string;
+  readonly script_path?: string;
+  readonly script_url?: string;
+  readonly script_command_template?: string;
+  readonly script_command?: string;
   readonly default_region: string;
   readonly regions: readonly string[];
   readonly compute: CloudComputeSpec;
@@ -184,6 +188,7 @@ export interface CloudLauncherApi {
   getCatalog?(signal?: AbortSignal): Promise<CloudManifest>;
   probeTarget(targetUrl: string, signal?: AbortSignal): Promise<CloudTargetProbeReport>;
   connectTarget(req: CloudTargetConnectRequest, signal?: AbortSignal): Promise<PinnedCloudTarget>;
+  askLeadToDeploy?(prompt: string, signal?: AbortSignal): Promise<{ readonly messageId?: string }>;
   listProviderStatuses?(signal?: AbortSignal): Promise<readonly CloudProviderTileStatus[]>;
   startInlineMirror?(
     req: { readonly targetUrl: string; readonly transferSecrets: boolean },
@@ -212,6 +217,8 @@ export interface CloudLauncherOptions {
   readonly onOpenProviders?: (providerId: string) => void;
   readonly onOpenMigration?: (ctx: { readonly targetUrl: string; readonly transferSecrets: boolean }) => void;
   readonly onOpenExternal?: (url: string) => void;
+  readonly onDeployWithLead?: (providerId: CloudProviderId, prompt: string, command: string) => void | Promise<void>;
+  readonly copyText?: (text: string) => Promise<void>;
   readonly onClose?: () => void;
   readonly signal?: AbortSignal;
 }
@@ -224,6 +231,7 @@ export interface MountedCloudLauncher {
   getStep(): CloudLauncherStep;
   isOpen(): boolean;
   getLaunchUrl(providerId: CloudProviderId): string;
+  getDeployCommand(providerId: CloudProviderId): string;
   getSelection(providerId: CloudProviderId): Required<Omit<CloudLaunchSelection, 'extraParams'>>;
   getConnectedTarget(): PinnedCloudTarget | null;
   isTransferSecretsSelected(): boolean;
@@ -247,11 +255,16 @@ export interface DemoCloudPillOptions {
 export interface CloudProviderCardsOptions {
   readonly manifest: CloudManifest;
   readonly selections?: Partial<Record<CloudProviderId, CloudLaunchSelection>>;
+  readonly selectedProvider?: CloudProviderId | null;
+  readonly onSelectProvider?: (providerId: CloudProviderId | null) => void;
   readonly onSelectionChange?: (
     providerId: CloudProviderId,
     next: Required<Omit<CloudLaunchSelection, 'extraParams'>>,
   ) => void;
-  readonly onLaunch?: (providerId: CloudProviderId, url: string) => void;
+  readonly onLaunch?: (providerId: CloudProviderId, command: string) => void;
+  readonly onDeployWithLead?: (providerId: CloudProviderId, prompt: string, command: string) => void | Promise<void>;
+  readonly copyText?: (text: string) => Promise<void>;
+  readonly demoMode?: boolean;
   readonly signal?: AbortSignal;
 }
 
@@ -284,6 +297,23 @@ const ALLOWED_PLACEHOLDERS: ReadonlySet<string> = new Set([
   'postgres_mode',
   'instance_type',
 ]);
+
+const CLOUD_LAUNCH_SCRIPT_URL = 'https://raw.githubusercontent.com/danielsuo/impromptu/main/tools/deploy/cloud/launch.sh';
+const ALLOWED_SCRIPT_PLACEHOLDERS: ReadonlySet<string> = new Set([
+  'region',
+  'postgres_mode',
+  'instance_type',
+  'connect_mode',
+]);
+const ALLOWED_SCRIPT_PREFIX_RE = /^(?:curl -fsSL https:\/\/(?:raw\.githubusercontent\.com|github\.com)\/danielsuo\/impromptu\/[A-Za-z0-9._/-]+\/launch\.sh \| bash -s --|\.\/tools\/deploy\/cloud\/(?:(?:aws|gcp|azure)\/)?launch\.sh)(?: |$)/;
+const SAFE_SCRIPT_ARG_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const SAFE_SCRIPT_TAIL_RE = /^[A-Za-z0-9._/= -]*$/;
+const FORBIDDEN_CONSOLE_URL_RE = /(?:cloudshell|s3\.amazonaws\.com|portal\.azure\.com|console\.aws\.amazon\.com)/i;
+const DEFAULT_SCRIPT_COMMAND_TEMPLATES: Readonly<Record<CloudProviderId, string>> = {
+  aws: `curl -fsSL ${CLOUD_LAUNCH_SCRIPT_URL} | bash -s -- --provider aws --region {region} --postgres-mode {postgres_mode} --instance-type {instance_type} --connect-mode {connect_mode}`,
+  gcp: `curl -fsSL ${CLOUD_LAUNCH_SCRIPT_URL} | bash -s -- --provider gcp --region {region} --postgres-mode {postgres_mode} --connect-mode {connect_mode}`,
+  azure: `curl -fsSL ${CLOUD_LAUNCH_SCRIPT_URL} | bash -s -- --provider azure --region {region} --postgres-mode {postgres_mode} --instance-type {instance_type} --connect-mode {connect_mode}`,
+};
 
 const SECRET_KEY_RE = /(?:auth[_-]?key|api[_-]?key|secret|password|passwd|pwd|token|pair(?:ing)?|database[_-]?url|db[_-]?url|dsn|private[_-]?key|credential|bearer|access[_-]?key|session[_-]?key|master[_-]?password|admin[_-]?password)/i;
 const SECRET_VALUE_RE = /(?:tskey-|postgres(?:ql)?:\/\/|mysql:\/\/|redis:\/\/|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|AIza[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{12,}|\bbearer\s+)/i;
@@ -499,6 +529,8 @@ const isStr = (v: unknown): v is string => typeof v === 'string';
 const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 
 const CLOUD_STYLES = `@layer widgets{
+imp-drawer.imp-wb-cloud-drawer{--_cloud-offset:max(var(--_drw-vv-top,0px),var(--_cloud-top,0px));inset-block-start:var(--_cloud-offset);max-block-size:calc(var(--_drw-vv-h,calc(100dvb - var(--imp-inset-kb,0px))) - max(0px,var(--_cloud-offset) - var(--_drw-vv-top,0px)))}
+imp-drawer.imp-wb-cloud-drawer[data-below-topbar='1']{padding-block-start:var(--imp-space-4)}
 .imp-wb-cloud,.imp-wb-cloud-wrap,.imp-wb-cloud-col,.imp-wb-cloud-card,.imp-wb-cloud-field{display:flex;flex-direction:column;min-inline-size:0;box-sizing:border-box}
 .imp-wb-cloud,.imp-wb-cloud-wrap{gap:var(--imp-space-3);inline-size:100%;max-inline-size:100%}
 .imp-wb-cloud{padding-block-start:var(--imp-space-2);container-type:inline-size;container-name:imp-wb-cloud}
@@ -512,6 +544,8 @@ const CLOUD_STYLES = `@layer widgets{
 .imp-wb-cloud-switch-row>imp-switch{flex:0 0 auto}
 .imp-wb-cloud-row>imp-input{flex:1 1 14rem;min-inline-size:0}
 .imp-wb-cloud-card{gap:var(--imp-space-2);padding:var(--imp-space-3);border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-md);background:var(--imp-surface-1)}
+.imp-wb-cloud-pick{appearance:none;inline-size:100%;align-items:stretch;font-family:inherit;color:inherit;text-align:start;cursor:pointer;touch-action:manipulation;justify-content:space-between}
+.imp-wb-cloud-pick-cta{font-size:var(--imp-fs-xs);font-weight:var(--imp-fw-medium);color:var(--imp-accent-text);white-space:nowrap}
 .imp-wb-cloud-card-sub{gap:var(--imp-space-1);background:var(--imp-surface-2);padding:var(--imp-space-2);border-radius:var(--imp-radius-sm)}
 .imp-wb-cloud-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(15rem,100%),1fr));gap:var(--imp-space-2);min-inline-size:0}
 .imp-wb-cloud-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(10.5rem,100%),1fr));gap:var(--imp-space-2);min-inline-size:0}
@@ -521,7 +555,7 @@ const CLOUD_STYLES = `@layer widgets{
 .imp-wb-cloud-step-btn{inline-size:100%;block-size:100%}
 .imp-wb-cloud-step-btn[data-state='active'],.imp-wb-cloud-seg-btn[aria-pressed='true']{border-color:var(--imp-accent);background:var(--imp-accent-soft);color:var(--imp-on-accent-soft);font-weight:var(--imp-fw-semibold)}
 .imp-wb-cloud-step-btn[data-state='done']{border-color:var(--imp-ok);background:var(--imp-ok-soft);color:var(--imp-on-ok-soft)}
-.imp-wb-cloud-seg{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(9.5rem,100%),1fr));gap:var(--imp-space-1);min-inline-size:0}
+.imp-wb-cloud-seg{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--imp-space-1);min-inline-size:0}
 .imp-wb-cloud-title{margin:0;font-size:var(--imp-fs-sm);font-weight:var(--imp-fw-semibold);color:var(--imp-fg)}
 .imp-wb-cloud-label{font-size:var(--imp-fs-2xs);font-weight:var(--imp-fw-medium);color:var(--imp-fg-muted)}
 .imp-wb-cloud-copy{margin:0;font-size:var(--imp-fs-xs);color:var(--imp-fg-muted);overflow-wrap:anywhere}
@@ -530,8 +564,11 @@ const CLOUD_STYLES = `@layer widgets{
 .imp-wb-cloud-ltr{direction:ltr;unicode-bidi:isolate}
 .imp-wb-cloud-link{display:inline-flex;align-items:center;gap:var(--imp-space-1);font-size:var(--imp-fs-xs);font-weight:var(--imp-fw-medium);color:var(--imp-accent-text);text-decoration:none;border-radius:var(--imp-radius-xs);overflow-wrap:anywhere}
 .imp-wb-cloud-link:hover,.imp-wb-cloud-link:focus-visible{text-decoration:underline}
-.imp-wb-cloud-cta{display:inline-flex;align-items:center;justify-content:center;gap:var(--imp-space-1);min-block-size:var(--imp-control-sm);padding:var(--imp-space-1) var(--imp-space-3);border:var(--imp-border-width) solid var(--imp-accent);border-radius:var(--imp-radius-sm);background:var(--imp-accent);color:var(--imp-accent-fg);font-size:var(--imp-fs-xs);font-weight:var(--imp-fw-semibold);text-decoration:none;box-sizing:border-box;touch-action:manipulation}
-.imp-wb-cloud-step-btn:focus-visible,.imp-wb-cloud-seg-btn:focus-visible,.imp-wb-cloud-cta:focus-visible,.imp-wb-cloud-link:focus-visible,.imp-wb-cloud-details>summary:focus-visible{outline:2px solid var(--imp-focus-ring);outline-offset:2px}
+.imp-wb-cloud-cta{appearance:none;display:inline-flex;align-items:center;justify-content:center;gap:var(--imp-space-1);min-block-size:var(--imp-control-sm);padding:var(--imp-space-1) var(--imp-space-3);border:var(--imp-border-width) solid var(--imp-accent);border-radius:var(--imp-radius-sm);background:var(--imp-accent);color:var(--imp-accent-fg);font-family:inherit;font-size:var(--imp-fs-xs);font-weight:var(--imp-fw-semibold);text-decoration:none;cursor:pointer;box-sizing:border-box;touch-action:manipulation}
+.imp-wb-cloud-cta:disabled{opacity:.6;cursor:not-allowed}
+.imp-wb-cloud-cmd{margin:0;padding:var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-sm);background:var(--imp-surface-2);color:var(--imp-fg);font-family:var(--imp-font-mono);font-size:var(--imp-fs-2xs);line-height:var(--imp-lh-code);white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;user-select:all;direction:ltr;unicode-bidi:isolate;box-sizing:border-box;min-inline-size:0}
+.imp-wb-cloud-cmd>code{font:inherit;color:inherit}
+.imp-wb-cloud-step-btn:focus-visible,.imp-wb-cloud-seg-btn:focus-visible,.imp-wb-cloud-cta:focus-visible,.imp-wb-cloud-link:focus-visible,.imp-wb-cloud-pick:focus-visible,.imp-wb-cloud-details>summary:focus-visible{outline:2px solid var(--imp-focus-ring);outline-offset:2px}
 .imp-wb-cloud-details{font-size:var(--imp-fs-2xs);color:var(--imp-fg-muted);min-inline-size:0}
 .imp-wb-cloud-details>summary{cursor:pointer;font-weight:var(--imp-fw-medium);color:var(--imp-fg);border-radius:var(--imp-radius-xs)}
 .imp-wb-cloud-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--imp-space-1);min-inline-size:0}
@@ -542,6 +579,7 @@ const CLOUD_STYLES = `@layer widgets{
 .imp-wb-cloud-pill-arrow{flex:0 0 auto;hanging-punctuation:none}
 @media (hover:hover) and (pointer:fine){
 .imp-wb-cloud-cta:hover{background:var(--imp-accent-hover);border-color:var(--imp-accent-hover)}
+.imp-wb-cloud-pick:hover{background:var(--imp-surface-2);border-color:var(--imp-accent)}
 }
 @container imp-wb-cloud (max-inline-size:40rem){
 .imp-wb-cloud-steps{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -564,10 +602,11 @@ const CLOUD_STYLES = `@layer widgets{
 }
 @media (forced-colors:active){
 .imp-wb-cloud-card,.imp-wb-cloud-step-btn,.imp-wb-cloud-seg-btn,.imp-wb-cloud-cta,.imp-wb-cloud-welcome{border-color:CanvasText}
+.imp-wb-cloud-pick{border-color:ButtonText}
 .imp-wb-cloud-cta,.imp-wb-cloud-step-btn[data-state='active'],.imp-wb-cloud-seg-btn[aria-pressed='true']{forced-color-adjust:none;background:Highlight;color:HighlightText;border-color:Highlight}
 .imp-wb-cloud-step-btn[data-state='done']{border-color:Highlight}
-.imp-wb-cloud-link{color:LinkText}
-.imp-wb-cloud-step-btn:focus-visible,.imp-wb-cloud-seg-btn:focus-visible,.imp-wb-cloud-cta:focus-visible,.imp-wb-cloud-link:focus-visible,.imp-wb-cloud-details>summary:focus-visible{outline:2px solid Highlight;outline-offset:2px}
+.imp-wb-cloud-link,.imp-wb-cloud-pick-cta{color:LinkText}
+.imp-wb-cloud-step-btn:focus-visible,.imp-wb-cloud-seg-btn:focus-visible,.imp-wb-cloud-cta:focus-visible,.imp-wb-cloud-link:focus-visible,.imp-wb-cloud-pick:focus-visible,.imp-wb-cloud-details>summary:focus-visible{outline:2px solid Highlight;outline-offset:2px}
 }}`;
 
 const styledDocs = new WeakSet<Document>();
@@ -586,11 +625,20 @@ export function ensureCloudStyles(doc: Document): void {
   }
 }
 
+/** Canonical host command executor principal (`imp agent --name lead` and colocated `imp ui`). */
+const CLOUD_COMMAND_TARGET = 'agent:lead';
+
+const hasCloudDirectStoreHint = (): boolean =>
+  Boolean((globalThis as Record<string, unknown>)['__impDirectStoreConfig'])
+  || (typeof document !== 'undefined' && Boolean(document.querySelector?.('meta[name="imp-static-shell"][content="1"]')));
+
+const unwrapEnvelope = <T>(raw: unknown, key: string): T =>
+  (isObj(raw) && key in raw ? raw[key] : raw) as T;
+
 /** Resolves an active Direct-Store binding lazily when running in static/Direct-Store mode. */
 export async function resolveCloudDirectStore(client: ImpClient, signal?: AbortSignal) {
-  const g = (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
   const isStatic = typeof document !== 'undefined' && Boolean(document.querySelector?.('meta[name="imp-static-shell"][content="1"]'));
-  if (!g && !isStatic) return null;
+  if (!hasCloudDirectStoreHint()) return null;
   const ds = await import('./direct_store.js');
   const b = ds.getDirectStoreBinding(client)
     ?? (isStatic ? await ds.resolveDirectStoreBinding(client, { probe: true, basePath: client.baseUrl }, signal) : null);
@@ -740,7 +788,7 @@ export function parseCloudManifest(raw: unknown): CloudManifest {
   const out = {} as Record<CloudProviderId, CloudProviderSpec>;
   for (const id of CLOUD_PROVIDER_ORDER) {
     const p = provs[id];
-    if (!isObj(p) || p['id'] !== id || !isStr(p['name']) || !isStr(p['launch_url_template']) || !isStr(p['default_region'])) {
+    if (!isObj(p) || p['id'] !== id || !isStr(p['name']) || (!isStr(p['script_command_template']) && !isStr(p['launch_url_template'])) || !isStr(p['default_region'])) {
       throw Object.assign(new Error(`Cloud manifest missing valid provider '${id}'.`), { code: 'E_CLOUD_MANIFEST_INVALID' });
     }
     const regions = Array.isArray(p['regions']) ? p['regions'].filter((r): r is string => isStr(r) && r.length > 0) : [];
@@ -786,8 +834,14 @@ export function parseCloudManifest(raw: unknown): CloudManifest {
       ...(isStr(p['template_url']) ? { template_url: p['template_url'] } : {}),
       ...(isStr(p['source_template_path']) ? { source_template_path: p['source_template_path'] } : {}),
       ...(isStr(p['ui_definition_path']) ? { ui_definition_path: p['ui_definition_path'] } : {}),
-      launch_url_template: p['launch_url_template'],
-      default_launch_url: isStr(p['default_launch_url']) ? p['default_launch_url'] : p['launch_url_template'],
+      ...(isStr(p['launch_url_template']) ? {
+        launch_url_template: p['launch_url_template'],
+        default_launch_url: isStr(p['default_launch_url']) ? p['default_launch_url'] : p['launch_url_template'],
+      } : {}),
+      ...(isStr(p['script_path']) ? { script_path: p['script_path'] } : {}),
+      ...(isStr(p['script_url']) ? { script_url: p['script_url'] } : {}),
+      ...(isStr(p['script_command_template']) ? { script_command_template: p['script_command_template'] } : {}),
+      ...(isStr(p['script_command']) ? { script_command: p['script_command'] } : {}),
       default_region: p['default_region'],
       regions,
       compute: {
@@ -817,7 +871,10 @@ export function parseCloudManifest(raw: unknown): CloudManifest {
     connect_modes: modes.length > 0 ? modes : DEFAULT_CLOUD_MANIFEST.connect_modes,
     providers: out,
   };
-  for (const id of CLOUD_PROVIDER_ORDER) buildCloudLaunchUrl(manifest, id);
+  for (const id of CLOUD_PROVIDER_ORDER) {
+    buildCloudDeployCommand(manifest, id);
+    if (manifest.providers[id].launch_url_template) buildCloudLaunchUrl(manifest, id);
+  }
   return manifest;
 }
 
@@ -870,6 +927,9 @@ export function buildCloudLaunchUrl(
   if (!provider) {
     throw Object.assign(new Error(`Unknown cloud provider '${providerId}'.`), { code: 'E_LAUNCH_URL_INVALID' });
   }
+  if (!provider.launch_url_template) {
+    throw Object.assign(new Error(`Provider '${providerId}' uses script-only deployment (no launch_url_template).`), { code: 'E_LAUNCH_URL_INVALID' });
+  }
   const norm = normalizeLaunchSelection(provider, selection);
   let templateUrlEncoded = '';
   if (provider.launch_url_template.includes('{template_url_encoded}')) {
@@ -910,6 +970,64 @@ export function buildCloudLaunchUrl(
   return assertSecretFreeLaunchUrl(url, providerId);
 }
 
+/** Builds a validated, secret-free `launch.sh` deploy command (zero console/S3 URLs, zero secrets in argv). */
+export function buildCloudDeployCommand(
+  manifest: CloudManifest,
+  providerId: CloudProviderId,
+  selection?: CloudLaunchSelection,
+): string {
+  const provider = manifest.providers[providerId];
+  if (!provider) {
+    throw Object.assign(new Error(`Unknown cloud provider '${providerId}'.`), { code: 'E_LAUNCH_SCRIPT_INVALID' });
+  }
+  const norm = normalizeLaunchSelection(provider, selection);
+  const values: Readonly<Record<string, string>> = {
+    region: norm.region,
+    postgres_mode: norm.postgresMode,
+    instance_type: norm.instanceType,
+    connect_mode: norm.connectMode,
+  };
+  for (const [k, v] of Object.entries(values)) {
+    if (!SAFE_SCRIPT_ARG_RE.test(v) || SECRET_VALUE_RE.test(v)) {
+      throw Object.assign(new Error(`Invalid cloud deploy script argument '${k}'.`), { code: 'E_LAUNCH_SCRIPT_INVALID' });
+    }
+  }
+  const tpl = (provider.script_command_template ?? DEFAULT_SCRIPT_COMMAND_TEMPLATES[providerId]).trim();
+  const cmd = tpl.replace(PLACEHOLDER_RE, (_m, name: string) => {
+    if (!ALLOWED_SCRIPT_PLACEHOLDERS.has(name)) {
+      throw Object.assign(new Error(`Disallowed placeholder '{${name}}' in cloud deploy script template.`), { code: 'E_LAUNCH_SCRIPT_INVALID' });
+    }
+    return values[name] ?? '';
+  });
+  if (SECRET_VALUE_RE.test(cmd)) {
+    throw Object.assign(new Error('Cloud deploy script command contains a forbidden secret pattern.'), { code: 'E_LAUNCH_SCRIPT_SECRET' });
+  }
+  if (FORBIDDEN_CONSOLE_URL_RE.test(cmd) || cmd.includes('..')) {
+    throw Object.assign(new Error('Cloud deploy script command contains a forbidden URL or path traversal.'), { code: 'E_LAUNCH_SCRIPT_INVALID' });
+  }
+  const pfx = ALLOWED_SCRIPT_PREFIX_RE.exec(cmd);
+  if (!pfx || !SAFE_SCRIPT_TAIL_RE.test(cmd.slice(pfx[0].length))) {
+    throw Object.assign(new Error(`Cloud deploy script command is not an allowlisted launch.sh invocation for '${providerId}'.`), { code: 'E_LAUNCH_SCRIPT_INVALID' });
+  }
+  return cmd;
+}
+
+/** Builds the crisp `@lead` chat prompt requesting a script-based cloud deploy with zero secrets in argv. */
+export function buildCloudDeployPrompt(
+  manifest: CloudManifest,
+  providerId: CloudProviderId,
+  selection?: CloudLaunchSelection,
+): string {
+  const provider = manifest.providers[providerId];
+  if (!provider) {
+    throw Object.assign(new Error(`Unknown cloud provider '${providerId}'.`), { code: 'E_LAUNCH_SCRIPT_INVALID' });
+  }
+  const norm = normalizeLaunchSelection(provider, selection);
+  const cmd = buildCloudDeployCommand(manifest, providerId, norm);
+  const access = norm.connectMode === 'tailscale' ? 'Tailscale (0 public ports)' : 'one-time pairing link (ports 80/443 Auto-TLS)';
+  return `@lead Deploy Impromptu on ${provider.name} via script (region: ${norm.region}, PostgreSQL: ${norm.postgresMode}, access mode: ${access}). Start with --dry-run, then run:\n\`\`\`bash\n${cmd}\n\`\`\`\nRead any secrets strictly from a 0600 file, environment variable, or silent prompt (never pass secrets in argv).`;
+}
+
 /** Creates the default HTTP / Direct-Store API adapter for the 4-step Cloud Setup Drawer. */
 export function createHttpCloudLauncherApi(client: ImpClient = getDefaultImpClient()): CloudLauncherApi {
   const send = <T>(path: string, method: string, body?: unknown, signal?: AbortSignal): Promise<T> =>
@@ -923,20 +1041,21 @@ export function createHttpCloudLauncherApi(client: ImpClient = getDefaultImpClie
     async getCatalog(signal) {
       const ctx = await resolveCloudDirectStore(client, signal);
       const raw = ctx
-        ? (await ctx.ds.dispatchAgentCommand(client, ctx.b, { op: 'cloud.launch_catalog', door: 'read', params: {}, ...(signal ? { signal } : {}) })).result
+        ? unwrapEnvelope((await ctx.ds.dispatchAgentCommand(client, ctx.b, { op: 'cloud.launch_catalog', door: 'read', params: {}, targetActor: CLOUD_COMMAND_TARGET, ...(signal ? { signal } : {}) })).result, 'catalog')
         : await send<unknown>('/api/cloud/catalog', 'GET', undefined, signal);
       return parseCloudManifest(raw);
     },
     async probeTarget(targetUrl, signal) {
       const ctx = await resolveCloudDirectStore(client, signal);
       if (ctx) {
-        const out = await ctx.ds.dispatchAgentCommand<CloudTargetProbeReport>(client, ctx.b, {
+        const out = await ctx.ds.dispatchAgentCommand<unknown>(client, ctx.b, {
           op: 'cloud.target_probe',
           door: 'read',
           params: { target_url: targetUrl },
+          targetActor: CLOUD_COMMAND_TARGET,
           ...(signal ? { signal } : {}),
         });
-        return out.result;
+        return unwrapEnvelope<CloudTargetProbeReport>(out.result, 'probe');
       }
       return send<CloudTargetProbeReport>('/api/cloud/targets/probe', 'POST', { target_url: targetUrl }, signal);
     },
@@ -958,11 +1077,41 @@ export function createHttpCloudLauncherApi(client: ImpClient = getDefaultImpClie
             ...(req.expected_store_uid ? { expected_store_uid: req.expected_store_uid } : {}),
             ...(req.label ? { label: req.label } : {}),
           },
+          targetActor: CLOUD_COMMAND_TARGET,
           ...(signal ? { signal } : {}),
         });
         return out.result;
       }
       return send<PinnedCloudTarget>('/api/cloud/targets/connect', 'POST', req, signal);
+    },
+    async askLeadToDeploy(prompt, signal) {
+      const clientOpId = globalThis.crypto?.randomUUID?.() ?? `cloud-deploy-${Date.now()}`;
+      const ctx = await resolveCloudDirectStore(client, signal);
+      if (ctx) {
+        const res = await ctx.ds.commitReplyDirect(client, ctx.b, {
+          clientOpId,
+          target: { kind: 'omni' },
+          body: prompt,
+          mentions: ['lead'],
+          attachments: [],
+          channel: 'main',
+          sourceView: 'settings',
+        }, signal);
+        if (!res.ok) {
+          throw Object.assign(new Error(res.message || 'Could not send deploy prompt to @lead.'), {
+            status: res.status,
+            ...(res.code ? { code: res.code } : {}),
+          });
+        }
+        return { messageId: res.messageId };
+      }
+      return send<{ readonly messageId?: string }>('/api/reply', 'POST', {
+        body: prompt,
+        to: ['lead'],
+        client_op_id: clientOpId,
+        channel: 'main',
+        source_view: 'settings',
+      }, signal);
     },
   };
 }
@@ -1011,12 +1160,43 @@ const mkBtn = (
   return b;
 };
 
+const scrubToken = (msg: string, token?: string): string => {
+  let out = msg;
+  if (token && token.length >= 2) out = out.split(token).join('[REDACTED]');
+  return out.replace(/([?&]pair=)[^&\s#]+/gi, '$1[REDACTED]');
+};
+
+const CMD_NODE_ID_RE = /['"`]?\bcmd:[0-9a-zA-Z._:-]+['"`]?/g;
+
+/** Scrubs pairing tokens and raw Direct-Store `cmd:<id>` node IDs from user-facing error text. */
+const sanitizeCloudErrorText = (raw: string, fallback: string, secret?: string): string => {
+  const cleaned = scrubToken(raw, secret).trim();
+  if (!cleaned) return fallback;
+  const withoutCmd = cleaned.replace(CMD_NODE_ID_RE, '').replace(/\s{2,}/g, ' ').trim();
+  return withoutCmd || fallback;
+};
+
+const errStatus = (e: unknown): number => {
+  const s = (e as { status?: unknown } | null)?.status;
+  return typeof s === 'number' ? s : 0;
+};
+
+const errMessage = (e: unknown, fallback: string, secret?: string): string => {
+  if ((e as { code?: unknown } | null)?.code === 'E_COMMAND_TIMEOUT') {
+    return `${fallback.replace(/\.$/, '')} (timed out waiting for the host agent).`;
+  }
+  return sanitizeCloudErrorText(e instanceof Error ? e.message : '', fallback, secret);
+};
+
 const mkCallout = (doc: Document, tone: CalloutTone, text: string, part: string, title?: string): ImpCallout => {
   const c = doc.createElement('imp-callout') as ImpCallout;
   c.tone = tone;
   if (title) c.title = title;
   c.dataset['part'] = part;
-  c.append(mkEl(doc, 'span', undefined, text));
+  const safeText = tone === 'danger' || tone === 'warning'
+    ? sanitizeCloudErrorText(text, 'Cloud request failed. Please try again.')
+    : text;
+  c.append(mkEl(doc, 'span', undefined, safeText));
   return c;
 };
 
@@ -1028,15 +1208,6 @@ const mkExtLink = (doc: Document, href: string, label: string, cls: string, part
   if (part) a.dataset['part'] = part;
   return a;
 };
-
-const scrubToken = (msg: string, token?: string): string => {
-  let out = msg;
-  if (token && token.length >= 2) out = out.split(token).join('[REDACTED]');
-  return out.replace(/([?&]pair=)[^&\s#]+/gi, '$1[REDACTED]');
-};
-
-const shortProviderName = (id: CloudProviderId): string =>
-  id === 'aws' ? 'AWS' : id === 'gcp' ? 'GCP' : 'Azure';
 
 /** Renders the calm two-action Welcome header card (`Try Demo` + `Set up on Cloud (Free Tier)`). */
 export function mountCloudWelcomeCard(host: HTMLElement, opts: CloudWelcomeCardOptions): HTMLElement {
@@ -1130,23 +1301,32 @@ export function mountCloudWelcomeChrome(opts: CloudWelcomeChromeOptions): void {
   }
 }
 
+const formatProviderSummary = (prov: CloudProviderSpec): string => {
+  const c = prov.compute;
+  const ram = c.ram_mib >= 1024 ? `${formatNumber(c.ram_mib / 1024)} GiB` : `${formatNumber(c.ram_mib)} MiB`;
+  return `${c.default_sku} \u00b7 ${ram} RAM \u00b7 ${c.disk_size_gb} GB ${c.disk_type}`;
+};
+
 /**
- * Renders the reusable three-cloud free-tier launcher cards (AWS, GCP, Azure) strictly from
- * `manifest` using `<imp-select>` and `<imp-badge>` (zero raw `<select>`/`<dialog>`).
+ * Renders the reusable two-stage three-cloud free-tier picker (Choose Cloud -> Configure) strictly
+ * from `manifest` using `<imp-select>`, `<imp-button>`, and `<imp-badge>` (zero raw native select or dialog elements).
  */
 export function renderCloudProviderCards(doc: Document, opts: CloudProviderCardsOptions): HTMLElement {
   defineBadge();
+  defineButton();
   defineSelect();
   ensureCloudStyles(doc);
   const { manifest, signal } = opts;
   const tsMode = manifest.connect_modes.find((m) => m.id === 'tailscale');
   const tsAuthKeyUrl = sanitizeStrictHttpsUrl(tsMode?.auth_key_url);
-  const grid = mkEl(doc, 'div', 'imp-wb-cloud-grid');
-  grid.dataset['part'] = 'cloud-provider-cards';
+  const localSels: Partial<Record<CloudProviderId, Required<Omit<CloudLaunchSelection, 'extraParams'>>>> = {};
+  let active: CloudProviderId | null = opts.selectedProvider ?? null;
+  const root = mkEl(doc, 'div', 'imp-wb-cloud-grid');
+  root.dataset['part'] = 'cloud-provider-cards';
 
-  for (const id of CLOUD_PROVIDER_ORDER) {
+  const buildConfigCard = (id: CloudProviderId): HTMLElement => {
     const prov = manifest.providers[id];
-    let sel = normalizeLaunchSelection(prov, opts.selections?.[id]);
+    let sel = normalizeLaunchSelection(prov, localSels[id] ?? opts.selections?.[id]);
     const card = mkEl(doc, 'article', 'imp-wb-cloud-card');
     card.dataset['part'] = 'cloud-provider-card';
     card.dataset['provider'] = id;
@@ -1188,8 +1368,8 @@ export function renderCloudProviderCards(doc: Document, opts: CloudProviderCards
     if (tsAuthKeyUrl) {
       tsHint.append(mkExtLink(doc, tsAuthKeyUrl, 'Generate Tailscale auth key ->', 'imp-wb-cloud-link', 'tailscale-auth-key-link'));
     }
-    tsHint.append(mkEl(doc, 'p', 'imp-wb-cloud-copy', 'Recommended. Copy your single-use key and paste it directly into the cloud console\u2019s masked secret field (never sent in the launch URL).'));
-    const pairHint = mkEl(doc, 'p', 'imp-wb-cloud-copy', 'No extra account. Opens ports 80/443 for Auto-TLS and prints a 15-minute single-use pairing link in cloud Outputs.');
+    tsHint.append(mkEl(doc, 'p', 'imp-wb-cloud-copy', 'Recommended. Copy your single-use key and supply it via the script\u2019s silent prompt, env var, or a 0600 file (never passed in command arguments).'));
+    const pairHint = mkEl(doc, 'p', 'imp-wb-cloud-copy', 'No extra account. Opens ports 80/443 for Auto-TLS and prints a 15-minute single-use pairing link in script output.');
     pairHint.dataset['part'] = 'pairing-hint';
     connField.append(seg, tsHint, pairHint);
 
@@ -1214,22 +1394,73 @@ export function renderCloudProviderCards(doc: Document, opts: CloudProviderCards
       mkEl(doc, 'p', 'imp-wb-cloud-copy', `Optional $${budgetAmt}/mo budget alert${thresh ? ` (${thresh})` : ''}. Teardown: ${prov.teardown_hint}`),
     );
 
-    const launchLink = mkExtLink(
-      doc,
-      buildCloudLaunchUrl(manifest, id, sel),
-      `Launch on ${shortProviderName(id)} ->`,
-      'imp-wb-cloud-cta',
-      'cloud-launch-link',
-    );
-    launchLink.dataset['provider'] = id;
+    let currentCmd = buildCloudDeployCommand(manifest, id, sel);
+    const scriptField = mkEl(doc, 'div', 'imp-wb-cloud-field');
+    scriptField.append(mkEl(doc, 'span', 'imp-wb-cloud-label', 'Deploy script'));
+    const cmdPre = mkEl(doc, 'pre', 'imp-wb-cloud-cmd');
+    cmdPre.dataset['part'] = 'cloud-deploy-command';
+    cmdPre.dataset['provider'] = id;
+    const cmdCode = mkEl(doc, 'code', undefined, currentCmd);
+    cmdPre.append(cmdCode);
+    scriptField.append(cmdPre);
+
+    const statusEl = mkEl(doc, 'p', 'imp-wb-cloud-copy');
+    statusEl.dataset['part'] = 'cloud-deploy-status';
+    statusEl.setAttribute('role', 'status');
+    statusEl.setAttribute('aria-live', 'polite');
+    statusEl.hidden = true;
+    const setStatus = (msg: string, state: 'ok' | 'info' | 'error'): void => {
+      statusEl.textContent = state === 'error' ? sanitizeCloudErrorText(msg, 'Could not send deploy prompt to @lead.') : msg;
+      statusEl.dataset['state'] = state;
+      statusEl.hidden = !msg;
+    };
+
+    const deployBtn = mkEl(doc, 'button', 'imp-wb-cloud-cta', 'Deploy via script with @lead');
+    deployBtn.type = 'button';
+    deployBtn.dataset['part'] = 'cloud-deploy-lead';
+    deployBtn.dataset['action'] = 'deploy-with-lead';
+    deployBtn.dataset['provider'] = id;
+
+    let copyTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearCopyTimer = (): void => { if (copyTimer !== null) { clearTimeout(copyTimer); copyTimer = null; } };
+    signal?.addEventListener('abort', clearCopyTimer, { once: true });
+    const copyBtn = mkBtn(doc, 'Copy deploy script', 'secondary', 'copy-deploy-script', () => {
+      const write = opts.copyText
+        ?? (doc.defaultView?.navigator?.clipboard?.writeText
+          ? (t: string) => doc.defaultView!.navigator.clipboard.writeText(t)
+          : null);
+      if (!write) {
+        setStatus('Clipboard unavailable \u2014 select and copy the command above.', 'info');
+        return;
+      }
+      void Promise.resolve().then(() => write(currentCmd)).then(() => {
+        if (signal?.aborted) return;
+        clearCopyTimer();
+        copyBtn.textContent = 'Copied!';
+        setStatus('Deploy script copied to clipboard.', 'ok');
+        copyTimer = setTimeout(() => {
+          copyTimer = null;
+          if (!signal?.aborted) copyBtn.textContent = 'Copy deploy script';
+        }, 2000);
+      }).catch(() => {
+        if (!signal?.aborted) setStatus('Clipboard unavailable \u2014 select and copy the command above.', 'info');
+      });
+    }, signal);
+    copyBtn.dataset['part'] = 'cloud-copy-script';
+    copyBtn.dataset['provider'] = id;
+
+    const deployActions = mkEl(doc, 'div', 'imp-wb-cloud-actions');
+    deployActions.append(deployBtn, copyBtn);
 
     const applySel = (patch: Partial<CloudLaunchSelection>, notify: boolean): void => {
       sel = normalizeLaunchSelection(prov, { ...sel, ...patch });
+      localSels[id] = sel;
       tsBtn.setAttribute('aria-pressed', String(sel.connectMode === 'tailscale'));
       pairBtn.setAttribute('aria-pressed', String(sel.connectMode === 'pairing'));
       tsHint.hidden = sel.connectMode !== 'tailscale';
       pairHint.hidden = sel.connectMode !== 'pairing';
-      launchLink.href = buildCloudLaunchUrl(manifest, id, sel);
+      currentCmd = buildCloudDeployCommand(manifest, id, sel);
+      cmdCode.textContent = currentCmd;
       if (notify) opts.onSelectionChange?.(id, sel);
     };
     applySel({}, false);
@@ -1238,12 +1469,91 @@ export function renderCloudProviderCards(doc: Document, opts: CloudProviderCards
     regSel.addEventListener('imp-change', () => applySel({ region: regSel.value }, true), signal ? { signal } : undefined);
     tsBtn.addEventListener('click', () => applySel({ connectMode: 'tailscale' }, true), signal ? { signal } : undefined);
     pairBtn.addEventListener('click', () => applySel({ connectMode: 'pairing' }, true), signal ? { signal } : undefined);
-    launchLink.addEventListener('click', () => opts.onLaunch?.(id, launchLink.href), signal ? { signal } : undefined);
+    deployBtn.addEventListener('click', () => {
+      if (deployBtn.disabled) return;
+      opts.onLaunch?.(id, currentCmd);
+      if (!opts.onDeployWithLead) {
+        setStatus(
+          opts.demoMode
+            ? 'Demo mode has no live @lead \u2014 copy the deploy script above to run locally.'
+            : 'Copy the deploy script above to run locally in your terminal.',
+          'info',
+        );
+        return;
+      }
+      const prompt = buildCloudDeployPrompt(manifest, id, sel);
+      deployBtn.disabled = true;
+      deployBtn.setAttribute('aria-disabled', 'true');
+      deployBtn.textContent = 'Sending to @lead\u2026';
+      void Promise.resolve().then(() => opts.onDeployWithLead!(id, prompt, currentCmd)).then(() => {
+        if (signal?.aborted) return;
+        setStatus('Sent deploy prompt to @lead in Chat.', 'ok');
+      }).catch((err: unknown) => {
+        if (signal?.aborted) return;
+        setStatus(errMessage(err, 'Could not send deploy prompt to @lead.'), 'error');
+      }).finally(() => {
+        if (signal?.aborted) return;
+        deployBtn.disabled = false;
+        deployBtn.setAttribute('aria-disabled', 'false');
+        deployBtn.textContent = 'Deploy via script with @lead';
+      });
+    }, signal ? { signal } : undefined);
 
-    card.append(head, pgField, connField, regField, details, launchLink);
-    grid.append(card);
-  }
-  return grid;
+    card.append(head, pgField, connField, regField, scriptField, details, deployActions, statusEl);
+    return card;
+  };
+
+  const renderStage = (focusTarget?: CloudProviderId | 'back'): void => {
+    root.replaceChildren();
+    if (active === null) {
+      root.className = 'imp-wb-cloud-grid';
+      root.dataset['stage'] = 'choose';
+      let toFocus: HTMLElement | null = null;
+      for (const id of CLOUD_PROVIDER_ORDER) {
+        const prov = manifest.providers[id];
+        const btn = mkEl(doc, 'button', 'imp-wb-cloud-card imp-wb-cloud-pick');
+        btn.type = 'button';
+        btn.dataset['part'] = 'cloud-provider-option';
+        btn.dataset['action'] = 'select-cloud-provider';
+        btn.dataset['provider'] = id;
+        const head = mkEl(doc, 'span', 'imp-wb-cloud-sb');
+        head.append(
+          mkEl(doc, 'span', 'imp-wb-cloud-title', prov.name),
+          mkBadge(doc, prov.badge, id === 'gcp' ? 'ok' : 'info', 'cloud-tier-badge'),
+        );
+        const meta = mkEl(doc, 'span', 'imp-wb-cloud-sb');
+        meta.append(
+          mkEl(doc, 'span', 'imp-wb-cloud-copy', formatProviderSummary(prov)),
+          mkEl(doc, 'span', 'imp-wb-cloud-pick-cta', 'Configure \u2192'),
+        );
+        btn.append(head, meta);
+        btn.addEventListener('click', () => {
+          active = id;
+          opts.onSelectProvider?.(id);
+          renderStage('back');
+        }, signal ? { signal } : undefined);
+        if (focusTarget === id) toFocus = btn;
+        root.append(btn);
+      }
+      toFocus?.focus?.();
+      return;
+    }
+    const chosen = active;
+    root.className = 'imp-wb-cloud-col';
+    root.dataset['stage'] = 'configure';
+    const backRow = mkEl(doc, 'div', 'imp-wb-cloud-row');
+    const backBtn = mkBtn(doc, '\u2190 Change cloud', 'ghost', 'change-cloud-provider', () => {
+      active = null;
+      opts.onSelectProvider?.(null);
+      renderStage(chosen);
+    }, signal);
+    backRow.append(backBtn);
+    root.append(backRow, buildConfigCard(chosen));
+    if (focusTarget === 'back') backBtn.focus?.();
+  };
+
+  renderStage();
+  return root;
 }
 
 /** Mounts the lazy 4-step Cloud Setup `<imp-drawer>` (`specs/cloud.md` §6.1). */
@@ -1276,6 +1586,7 @@ export function mountCloudLauncherDrawer(host: HTMLElement, opts: CloudLauncherO
   let manifest: CloudManifest = opts.manifest ? parseCloudManifest(opts.manifest) : DEFAULT_CLOUD_MANIFEST;
   let catalogLoaded = Boolean(opts.manifest) || demoMode;
   let step: CloudLauncherStep = opts.initialStep ?? 1;
+  let selectedProvider: CloudProviderId | null = null;
   const selections: Record<CloudProviderId, Required<Omit<CloudLaunchSelection, 'extraParams'>>> = {
     aws: normalizeLaunchSelection(manifest.providers.aws),
     gcp: normalizeLaunchSelection(manifest.providers.gcp),
@@ -1318,7 +1629,10 @@ export function mountCloudLauncherDrawer(host: HTMLElement, opts: CloudLauncherO
     const b = mkEl(doc, 'button', 'imp-wb-cloud-step-btn', `${s.step}. ${s.label}`);
     b.type = 'button';
     b.dataset['step'] = String(s.step);
-    b.addEventListener('click', () => setStep(s.step), { signal: sig });
+    b.addEventListener('click', () => {
+      if (s.step === 1 && step === 1 && selectedProvider !== null) selectedProvider = null;
+      setStep(s.step);
+    }, { signal: sig });
     li.append(b);
     stepper.append(li);
     return b;
@@ -1330,6 +1644,32 @@ export function mountCloudLauncherDrawer(host: HTMLElement, opts: CloudLauncherO
   wrap.append(stepper, body, foot);
   drawer.append(wrap);
   host.append(drawer);
+
+  // Keep the non-modal drawer flush below the workbench topbar so refresh and debug/feedback stay clickable.
+  const findTopbar = (): HTMLElement | null =>
+    (typeof doc.getElementById === 'function' ? doc.getElementById('pane-topbar') : null)
+    ?? (typeof doc.querySelector === 'function' ? doc.querySelector<HTMLElement>('.imp-wb-topbar') : null);
+  let observedTopbar: HTMLElement | null = null;
+  const RoCtor = doc.defaultView?.ResizeObserver;
+  const topbarRo = typeof RoCtor === 'function' ? new RoCtor(() => syncTopbarOffset()) : null;
+  const syncTopbarOffset = (): void => {
+    const tb = findTopbar();
+    if (topbarRo && tb !== observedTopbar) {
+      if (observedTopbar) topbarRo.unobserve(observedTopbar);
+      observedTopbar = tb;
+      if (tb) topbarRo.observe(tb);
+    }
+    const rect = tb && typeof tb.getBoundingClientRect === 'function' ? tb.getBoundingClientRect() : null;
+    const bottom = rect && rect.height > 0 ? Math.max(0, Math.ceil(rect.bottom)) : 0;
+    if (bottom > 0) {
+      drawer.style?.setProperty?.('--_cloud-top', `${bottom}px`);
+      drawer.dataset['belowTopbar'] = '1';
+    } else {
+      drawer.style?.removeProperty?.('--_cloud-top');
+      delete drawer.dataset['belowTopbar'];
+    }
+  };
+  doc.defaultView?.addEventListener?.('resize', syncTopbarOffset, { passive: true, signal: sig });
 
   const stopPolling = (): void => {
     if (pollTimer !== null) { clearTimeout(pollTimer); pollTimer = null; }
@@ -1454,9 +1794,8 @@ export function mountCloudLauncherDrawer(host: HTMLElement, opts: CloudLauncherO
           render();
           return;
         }
-        const rawMsg = err instanceof Error && err.message.trim() ? err.message : 'Could not connect to cloud instance.';
         connectPhase = 'error';
-        connectMsg = scrubToken(rawMsg, pairingToken);
+        connectMsg = errMessage(err, 'Could not connect to cloud instance.', pairingToken);
         pairingToken = undefined;
         render();
       }
@@ -1488,12 +1827,27 @@ export function mountCloudLauncherDrawer(host: HTMLElement, opts: CloudLauncherO
   };
 
   const renderStep1 = (): void => {
+    const step1Title = (id: CloudProviderId | null): string =>
+      id ? `Configure ${manifest.providers[id].name}` : 'Choose a free-tier cloud';
+    const heading = mkEl(doc, 'h3', 'imp-wb-cloud-title', step1Title(selectedProvider));
+    const deployWithLead = opts.onDeployWithLead
+      ?? (!demoMode && api?.askLeadToDeploy
+        ? async (_id: CloudProviderId, prompt: string) => { await api.askLeadToDeploy!(prompt, sig); }
+        : undefined);
     body.append(
-      mkEl(doc, 'h3', 'imp-wb-cloud-title', 'Choose a free-tier cloud & launch'),
+      heading,
       mkEl(doc, 'p', 'imp-wb-cloud-copy', manifest.eligibility_disclaimer),
       renderCloudProviderCards(doc, {
         manifest,
         selections,
+        selectedProvider,
+        demoMode,
+        ...(deployWithLead ? { onDeployWithLead: deployWithLead } : {}),
+        ...(opts.copyText ? { copyText: opts.copyText } : {}),
+        onSelectProvider: (next) => {
+          selectedProvider = next;
+          heading.textContent = step1Title(next);
+        },
         onSelectionChange: (id, next) => { selections[id] = next; },
         signal: sig,
       }),
@@ -1506,7 +1860,7 @@ export function mountCloudLauncherDrawer(host: HTMLElement, opts: CloudLauncherO
   const renderStep2 = (): void => {
     body.append(
       mkEl(doc, 'h3', 'imp-wb-cloud-title', 'Connect your instance (zero SSH)'),
-      mkEl(doc, 'p', 'imp-wb-cloud-copy', 'Paste your Tailscale URL (https://imp.<tailnet>.ts.net) or the one-time pairing link from your cloud Outputs tab.'),
+      mkEl(doc, 'p', 'imp-wb-cloud-copy', 'Paste your Tailscale URL (https://imp.<tailnet>.ts.net) or the one-time pairing link printed by launch.sh.'),
     );
     const field = mkEl(doc, 'div', 'imp-wb-cloud-field');
     const lbl = mkEl(doc, 'label', 'imp-wb-cloud-label', 'Instance URL or pairing link');
@@ -1661,7 +2015,7 @@ export function mountCloudLauncherDrawer(host: HTMLElement, opts: CloudLauncherO
                 migrationBusy = false;
                 migrationSnap = {
                   phase: 'error', snapshotProgressPct: 0, lagEvents: 0, parityMatch: false, cutoverEligible: false,
-                  error: err instanceof Error ? err.message : 'Could not start mirror.',
+                  error: errMessage(err, 'Could not start mirror.'),
                 };
                 render();
               });
@@ -1707,7 +2061,7 @@ export function mountCloudLauncherDrawer(host: HTMLElement, opts: CloudLauncherO
             .catch((err: unknown) => {
               if (sig.aborted) return;
               migrationBusy = false;
-              migrationSnap = { ...migrationSnap!, error: err instanceof Error ? err.message : 'Cutover failed.' };
+              migrationSnap = { ...migrationSnap!, error: errMessage(err, 'Cutover failed.') };
               render();
             });
         }, sig);
@@ -1754,6 +2108,7 @@ export function mountCloudLauncherDrawer(host: HTMLElement, opts: CloudLauncherO
   const open = (nextStep?: CloudLauncherStep): void => {
     if (sig.aborted) return;
     if (nextStep) step = nextStep;
+    syncTopbarOffset();
     loadCatalogIfNeeded();
     render();
     if (typeof drawer.show === 'function') drawer.show();
@@ -1768,6 +2123,8 @@ export function mountCloudLauncherDrawer(host: HTMLElement, opts: CloudLauncherO
 
   const dispose = (): void => {
     stopPolling();
+    topbarRo?.disconnect();
+    observedTopbar = null;
     pendingHandoffUrl = '';
     if (!ac.signal.aborted) ac.abort();
     drawer.remove();
@@ -1778,6 +2135,7 @@ export function mountCloudLauncherDrawer(host: HTMLElement, opts: CloudLauncherO
     opts.onClose?.();
   }, { signal: sig });
 
+  syncTopbarOffset();
   render();
 
   return {
@@ -1788,6 +2146,7 @@ export function mountCloudLauncherDrawer(host: HTMLElement, opts: CloudLauncherO
     getStep: () => step,
     isOpen: () => Boolean(drawer.open),
     getLaunchUrl: (id) => buildCloudLaunchUrl(manifest, id, selections[id]),
+    getDeployCommand: (id) => buildCloudDeployCommand(manifest, id, selections[id]),
     getSelection: (id) => ({ ...selections[id] }),
     getConnectedTarget: () => connectedTarget,
     isTransferSecretsSelected: () => transferSecrets,
@@ -2026,6 +2385,7 @@ export interface CloudSettingsApi {
   patchHealth?(req: PatchCloudHealthRequest, signal?: AbortSignal): Promise<CloudHealthSnapshot>;
   probeTarget(targetUrl: string, signal?: AbortSignal): Promise<CloudTargetProbeReport>;
   connectTarget(req: CloudTargetConnectRequest, signal?: AbortSignal): Promise<PinnedCloudTarget>;
+  askLeadToDeploy?(prompt: string, signal?: AbortSignal): Promise<{ readonly messageId?: string }>;
   getMirrorStatus(opts?: { readonly verifyDigest?: boolean; readonly mirrorId?: string }, signal?: AbortSignal): Promise<MirrorStatus | null>;
   startMirror(params: StateMirrorStartParams, approval: OneWayApprovalMeta, signal?: AbortSignal): Promise<MirrorStatus>;
   stopMirror(mirrorId?: string, signal?: AbortSignal): Promise<MirrorStatus | null>;
@@ -2091,14 +2451,6 @@ const CUTOVER_STEP_LABELS: readonly string[] = [
   '7. Promote target & switch config',
   '8. Resume parked turns on target',
 ];
-
-const errStatus = (e: unknown): number => {
-  const s = (e as { status?: unknown } | null)?.status;
-  return typeof s === 'number' ? s : 0;
-};
-
-const errMessage = (e: unknown, fallback: string, secret?: string): string =>
-  scrubToken(e instanceof Error && e.message.trim() ? e.message : fallback, secret);
 
 /** Formats a SHA-256 digest as `sha256:6b86b273…` for compact display. */
 export function formatShortDigest(digest: string | null | undefined): string {
@@ -2294,6 +2646,7 @@ export function createHttpCloudSettingsApi(
         op,
         door: 'one_way',
         params: cleanParams,
+        targetActor: CLOUD_COMMAND_TARGET,
         clientOpId: approval.client_op_id,
         approval: { approvedBy, ...(isStoreRef ? { approvalRef: approval.approval_ref } : {}) },
         ...(signal ? { signal } : {}),
@@ -2307,54 +2660,74 @@ export function createHttpCloudSettingsApi(
       confirmed: true,
     }, signal);
   };
+  const unwrapHealth = (raw: unknown): CloudHealthSnapshot => {
+    const h = unwrapEnvelope<unknown>(raw, 'health');
+    if (!isObj(h) || !isStr(h['backend'])) {
+      throw new Error('Invalid cloud health response.');
+    }
+    return h as unknown as CloudHealthSnapshot;
+  };
+  const unwrapMirror = (raw: unknown): MirrorStatus | null => {
+    const m = unwrapEnvelope<unknown>(raw, 'status');
+    return isObj(m) && isStr(m['phase']) ? (m as unknown as MirrorStatus) : null;
+  };
 
   return {
     ...(launcher.getCatalog ? { getCatalog: launcher.getCatalog } : {}),
+    ...(launcher.askLeadToDeploy ? { askLeadToDeploy: launcher.askLeadToDeploy } : {}),
     probeTarget: launcher.probeTarget,
     connectTarget: launcher.connectTarget,
     async getHealth(signal) {
       const ctx = await resolveCloudDirectStore(client, signal);
       if (ctx) {
-        const out = await ctx.ds.dispatchAgentCommand<CloudHealthSnapshot>(client, ctx.b, {
-          op: 'cloud.health', door: 'read', params: {}, ...(signal ? { signal } : {}),
+        const out = await ctx.ds.dispatchAgentCommand<unknown>(client, ctx.b, {
+          op: 'cloud.health', door: 'read', params: {}, targetActor: CLOUD_COMMAND_TARGET, ...(signal ? { signal } : {}),
         });
-        return out.result;
+        return unwrapHealth(out.result);
       }
       return send<CloudHealthSnapshot>('/api/cloud/health', 'GET', undefined, signal);
     },
     async patchHealth(req, signal) {
+      const ctx = await resolveCloudDirectStore(client, signal);
+      if (ctx) {
+        const out = await ctx.ds.dispatchAgentCommand<unknown>(client, ctx.b, {
+          op: 'cloud.health', door: 'two_way', params: { ...req }, targetActor: CLOUD_COMMAND_TARGET, ...(signal ? { signal } : {}),
+        });
+        return unwrapHealth(out.result);
+      }
       return send<CloudHealthSnapshot>('/api/cloud/health', 'PATCH', req, signal);
     },
     async getMirrorStatus(mOpts, signal) {
       const ctx = await resolveCloudDirectStore(client, signal);
       if (ctx) {
-        const out = await ctx.ds.dispatchAgentCommand<MirrorStatus | null>(client, ctx.b, {
+        const out = await ctx.ds.dispatchAgentCommand<unknown>(client, ctx.b, {
           op: 'state.mirror_status',
           door: 'read',
           params: {
             ...(mOpts?.verifyDigest ? { verify_digest: true } : {}),
             ...(mOpts?.mirrorId ? { mirror_id: mOpts.mirrorId } : {}),
           },
+          targetActor: CLOUD_COMMAND_TARGET,
           ...(signal ? { signal } : {}),
         });
-        return out.result && isStr(out.result.phase) ? out.result : null;
+        return unwrapMirror(out.result);
       }
       const qs = new URLSearchParams();
       if (mOpts?.verifyDigest) qs.set('verify_digest', 'true');
       if (mOpts?.mirrorId) qs.set('mirror_id', mOpts.mirrorId);
       const suffix = qs.toString() ? `?${qs.toString()}` : '';
       const raw = await send<MirrorStatus | null>(`/api/state/mirror${suffix}`, 'GET', undefined, signal);
-      return raw && isObj(raw) && isStr(raw['phase']) ? raw : null;
+      return unwrapMirror(raw);
     },
     startMirror: (params, approval, signal) => sendOneWay<MirrorStatus>('state.mirror_start', '/api/state/mirror', params, approval, signal),
     async stopMirror(mirrorId, signal) {
       const params = mirrorId ? { mirror_id: mirrorId } : {};
       const ctx = await resolveCloudDirectStore(client, signal);
       if (ctx) {
-        const out = await ctx.ds.dispatchAgentCommand<MirrorStatus | null>(client, ctx.b, {
-          op: 'state.mirror_stop', door: 'two_way', params, ...(signal ? { signal } : {}),
+        const out = await ctx.ds.dispatchAgentCommand<unknown>(client, ctx.b, {
+          op: 'state.mirror_stop', door: 'two_way', params, targetActor: CLOUD_COMMAND_TARGET, ...(signal ? { signal } : {}),
         });
-        return out.result;
+        return unwrapMirror(out.result);
       }
       return send<MirrorStatus | null>('/api/state/mirror/stop', 'POST', params, signal);
     },
@@ -2370,7 +2743,7 @@ export function createHttpCloudSettingsApi(
       const ctx = await resolveCloudDirectStore(client, signal);
       if (ctx) {
         const out = await ctx.ds.dispatchAgentCommand<MigratePlanSummary>(client, ctx.b, {
-          op: 'state.migrate_plan', door: 'read', params: { ...params }, ...(signal ? { signal } : {}),
+          op: 'state.migrate_plan', door: 'read', params: { ...params }, targetActor: CLOUD_COMMAND_TARGET, ...(signal ? { signal } : {}),
         });
         return out.result;
       }
@@ -2380,19 +2753,38 @@ export function createHttpCloudSettingsApi(
     rollbackMigration: (params, approval, signal) => sendOneWay<MigrationStatus>('state.migrate_rollback', '/api/state/migrate/rollback', params, approval, signal),
     subscribeEvents(onEvent, signal) {
       if (signal.aborted || typeof client.openSse !== 'function') return () => {};
-      const es = client.openSse(ssePath, { signal });
-      const bind = (name: 'state_mirror_progress' | 'state_migration_progress' | 'store_migrated'): void => {
-        es.addEventListener(name, (ev: Event) => {
-          if (signal.aborted) return;
-          const frame = parseCloudSseFrame(name, (ev as MessageEvent<unknown>).data);
-          if (frame) onEvent(frame);
-        });
+      let closed = false;
+      let es: ReturnType<ImpClient['openSse']> | null = null;
+      const close = (): void => {
+        closed = true;
+        try { es?.close(); } catch { /* ignore */ }
+        es = null;
       };
-      bind('state_mirror_progress');
-      bind('state_migration_progress');
-      bind('store_migrated');
-      const close = (): void => { try { es.close(); } catch { /* ignore */ } };
+      const attach = (path: string): void => {
+        if (closed || signal.aborted) return;
+        const next = client.openSse(path, { signal });
+        es = next;
+        const bind = (name: 'state_mirror_progress' | 'state_migration_progress' | 'store_migrated'): void => {
+          next.addEventListener(name, (ev: Event) => {
+            if (closed || signal.aborted) return;
+            const frame = parseCloudSseFrame(name, (ev as MessageEvent<unknown>).data);
+            if (frame) onEvent(frame);
+          });
+        };
+        bind('state_mirror_progress');
+        bind('state_migration_progress');
+        bind('store_migrated');
+      };
       signal.addEventListener('abort', close, { once: true });
+      if (opts?.ssePath || !hasCloudDirectStoreHint()) {
+        attach(ssePath);
+      } else {
+        void resolveCloudDirectStore(client, signal)
+          .then((ctx) => {
+            attach(ctx ? `${ctx.ds.resolveStoreEntry(ctx.b).storeBase}${'/api' + '/v1/events'}` : ssePath);
+          })
+          .catch(() => { /* skip retired /api/events when Direct-Store probe fails */ });
+      }
       return close;
     },
   };
@@ -2402,16 +2794,16 @@ const formatMib = (bytes: number): string =>
   formatNumber(Math.round(bytes / MIB));
 
 const formatBackendLabel = (h: CloudHealthSnapshot): string => {
-  const b = h.backend.toLowerCase();
+  const b = (h.backend || '').toLowerCase();
   if (b.includes('postgres') || b === 'pg') return `PostgreSQL 16 \u00b7 ${h.postgres_mode || 'local'}`;
   return 'SQLite';
 };
 
 const formatIngressLabel = (h: CloudHealthSnapshot): string => {
-  const m = (h.ingress_mode || h.connect_mode).toLowerCase();
+  const m = (h.ingress_mode || h.connect_mode || '').toLowerCase();
   if (m.includes('tailscale')) return 'Tailscale \u00b7 0 open ports';
   if (m.includes('pair') || m.includes('tls') || m.includes('caddy')) return 'Auto-TLS \u00b7 Paired';
-  return h.ingress_mode || 'Local';
+  return h.ingress_mode && m !== 'unknown' ? h.ingress_mode : 'Local';
 };
 
 const phaseBadge = (phase: string): { readonly label: string; readonly tone: BadgeTone } => {
@@ -2421,7 +2813,8 @@ const phaseBadge = (phase: string): { readonly label: string; readonly tone: Bad
   if (p === 'snapshotting' || p === 'snapshot' || p === 'running' || p === 'starting') return { label: 'Snapshotting', tone: 'accent' };
   if (p === 'error' || p === 'failed') return { label: 'Error', tone: 'danger' };
   if (p === 'stopped' || p === 'paused') return { label: 'Paused', tone: 'neutral' };
-  return { label: phase || 'Idle', tone: 'neutral' };
+  if (!p || p === 'idle') return { label: 'Idle', tone: 'neutral' };
+  return { label: phase, tone: 'neutral' };
 };
 
 const isCutoverComplete = (mig: MigrationStatus | null): boolean => {
@@ -2468,6 +2861,7 @@ export function mountCloudSettings(host: HTMLElement, opts: CloudSettingsOptions
   let targetNotice: { readonly tone: CalloutTone; readonly text: string } | null = null;
   let mirrorNotice: { readonly tone: CalloutTone; readonly text: string } | null = null;
   let showLauncherCards = false;
+  let selectedLauncherProvider: CloudProviderId | null = null;
   let transferSecrets = opts.initialTransferSecrets === true;
   const selectedSecretKeys = new Set<string>();
   const selectedProviderLogins = new Set<string>();
@@ -2574,7 +2968,10 @@ export function mountCloudSettings(host: HTMLElement, opts: CloudSettingsOptions
           },
           sig,
         );
-        if (!sig.aborted) mirror = nextMirror;
+        if (!sig.aborted) {
+          mirror = nextMirror;
+          if (mirrorNotice?.tone === 'danger' || mirrorNotice?.tone === 'warning') mirrorNotice = null;
+        }
       } catch (err) {
         if (!sig.aborted && errStatus(err) !== 404) {
           mirrorNotice = { tone: errStatus(err) === 403 ? 'warning' : 'danger', text: errMessage(err, 'Could not load mirror status.') };
@@ -2988,7 +3385,7 @@ export function mountCloudSettings(host: HTMLElement, opts: CloudSettingsOptions
     badges.append(
       mkBadge(doc, formatBackendLabel(health), 'info', 'cloud-backend-badge'),
       mkBadge(doc, health.cloud_provider && health.cloud_provider !== 'unknown' ? health.cloud_provider.toUpperCase() : 'Local host', 'neutral', 'cloud-provider-badge'),
-      mkBadge(doc, formatIngressLabel(health), health.ingress_mode.toLowerCase().includes('tailscale') ? 'ok' : 'info', 'cloud-ingress-badge'),
+      mkBadge(doc, formatIngressLabel(health), (health.ingress_mode || '').toLowerCase().includes('tailscale') ? 'ok' : 'info', 'cloud-ingress-badge'),
     );
     if (health.egress_state === 'conserve' || health.egress_conserve_active) {
       badges.append(mkBadge(doc, 'Egress conserve', 'danger', 'cloud-egress-badge'));
@@ -3155,7 +3552,17 @@ export function mountCloudSettings(host: HTMLElement, opts: CloudSettingsOptions
       card.append(pr);
     }
     if (targetNotice) card.append(mkCallout(doc, targetNotice.tone, targetNotice.text, 'cloud-target-notice'));
-    if (showLauncherCards) card.append(renderCloudProviderCards(doc, { manifest, signal: sig }));
+    if (showLauncherCards) {
+      card.append(renderCloudProviderCards(doc, {
+        manifest,
+        selectedProvider: selectedLauncherProvider,
+        onSelectProvider: (next) => { selectedLauncherProvider = next; },
+        ...(api.askLeadToDeploy
+          ? { onDeployWithLead: async (_id, prompt) => { await api.askLeadToDeploy!(prompt, sig); } }
+          : {}),
+        signal: sig,
+      }));
+    }
     return card;
   };
 

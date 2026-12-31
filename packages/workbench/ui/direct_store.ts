@@ -822,7 +822,18 @@ export async function dispatchAgentCommand<T = Record<string, unknown>>(
   }
 
   const waitTimeoutMs = Math.max(500, opts.waitTimeoutMs ?? 15_000);
-  const outcome = await awaitCommandResult(transport, storeId, dispatched.commandId, sig, { timeoutMs: waitTimeoutMs });
+  let outcome;
+  try {
+    outcome = await awaitCommandResult(transport, storeId, dispatched.commandId, sig, { timeoutMs: waitTimeoutMs });
+  } catch (err) {
+    if ((err as { code?: unknown } | null)?.code === 'E_COMMAND_TIMEOUT') {
+      throw Object.assign(
+        new Error(`Command ${opts.op} timed out waiting for the host agent.`),
+        { status: 504, code: 'E_COMMAND_TIMEOUT', commandId: dispatched.commandId },
+      );
+    }
+    throw err;
+  }
   const lastBody = isObj(lastNode['body']) ? lastNode['body'] : null;
   const bodyTruncated = lastBodyTruncated || lastBody?.['body_truncated'] === true;
   if (outcome.status !== 'succeeded') {

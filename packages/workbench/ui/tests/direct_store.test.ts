@@ -211,6 +211,37 @@ describe('workbench Direct-Store adapter (Option B)', () => {
     assert.equal(cmd.headSeq, 25);
     const commitCall = seen.find((s) => s.url.endsWith('/api/v1/commit'))!;
     assert.deepEqual((commitCall.body as { preconditions: unknown[] }).preconditions, [{ NodeVersion: { id: 'cmd:cmd-test-1', expected: 0 } }]);
+
+    // Timed-out dispatchAgentCommand surfaces a human-readable message, never raw `cmd:<id>`.
+    const stallClient = createImpClient({
+      fetch: async (input) => {
+        const u = String(input);
+        if (u.endsWith('/api/v1/commit')) return jsonRes({ ok: true, head_seq: 30 });
+        return jsonRes({
+          result: { Node: { id: 'cmd:stall-1', tags: ['agent_command', 'status:queued'], owner: 'human:owner', body: { op: 'cloud.health' }, version: 1, updated_at: 1 } },
+        });
+      },
+    });
+    const stallBinding = bindDirectStoreConfig(stallClient, { stores: [{ id: 'default', url: 'http://127.0.0.1:7710' }] });
+    await assert.rejects(
+      () => dispatchAgentCommand(stallClient, stallBinding, {
+        op: 'cloud.health',
+        door: 'read',
+        params: {},
+        targetActor: 'agent:lead',
+        clientOpId: 'stall-1',
+        waitTimeoutMs: 500,
+      }),
+      (e: unknown) => {
+        const err = e as Error & { code?: string; status?: number; commandId?: string };
+        return err.code === 'E_COMMAND_TIMEOUT'
+          && err.status === 504
+          && err.commandId === 'cmd:stall-1'
+          && err.message.includes('cloud.health')
+          && err.message.includes('timed out')
+          && !err.message.includes('cmd:');
+      },
+    );
   });
 
   it('routes createHttpWorkbenchBackend, provider setup (fail-closed secrets), versions, computer, and sync transport', async () => {

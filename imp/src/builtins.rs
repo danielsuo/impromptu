@@ -3175,8 +3175,8 @@ fn spawn_provider_quota_sync_loop(spec: QuotaSyncLoopSpec) -> tokio::task::JoinH
 
 /// Spawns a lightweight, op-filtered background worker for standalone colocated `imp ui` that
 /// publishes `system:host_seal_key` and `plugin_setup:<name>` nodes and executes only
-/// `packages/services` `plugin.*` / `setup.*` and `models.*` `agent_command`s (never claiming
-/// unrelated ops).
+/// `packages/services` `plugin.*` / `setup.*`, `models.*`, and host `cloud.*` / `state.*`
+/// `agent_command`s (never claiming unrelated ops).
 ///
 /// Yields cleanly whenever an external `imp agent --name lead` holds an unexpired
 /// `lease:actor:lead` lease, and leaves `imp store --http` and static-only `imp ui --store`
@@ -3214,6 +3214,21 @@ pub fn spawn_colocated_setup_worker(
         ) {
             eprintln!("[imp ui] failed to register models command handlers: {err}");
             return;
+        }
+        #[cfg(all(
+            feature = "pkg-store-http",
+            feature = "pkg-postgres-store",
+            feature = "pkg-swarm",
+            feature = "pkg-agents",
+            feature = "pkg-turn"
+        ))]
+        for &op in crate::host_commands::HOST_COMMAND_OPS {
+            if op.starts_with("cloud.") || op.starts_with("state.") {
+                if let Err(err) = reg.register(Arc::new(BuiltinHostCommandHandler(op))) {
+                    eprintln!("[imp ui] failed to register cloud/state command handler '{op}': {err}");
+                    return;
+                }
+            }
         }
         let registry: Arc<dyn CommandHandlerRegistry> = Arc::new(reg);
         let principal = impromptu_services::secrets::HOST_SEAL_KEY_WRITER_PRINCIPAL;

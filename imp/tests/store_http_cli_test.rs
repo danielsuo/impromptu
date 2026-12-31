@@ -2721,6 +2721,44 @@ async fn fresh_colocated_imp_ui_projects_opt_in_providers_and_persists_toggle() 
                         "dst": "agent:lead",
                         "kind": "assigned_to"
                     }
+                },
+                {
+                    "PutNode": {
+                        "id": "cmd:ui-cloud-health",
+                        "tags": ["agent_command", "status:queued", "op:cloud.health"],
+                        "body": {
+                            "op": "cloud.health",
+                            "door": "read",
+                            "params": {},
+                            "client_op_id": "ui-cloud-health"
+                        }
+                    }
+                },
+                {
+                    "PutEdge": {
+                        "src": "cmd:ui-cloud-health",
+                        "dst": "agent:lead",
+                        "kind": "assigned_to"
+                    }
+                },
+                {
+                    "PutNode": {
+                        "id": "cmd:ui-mirror-status",
+                        "tags": ["agent_command", "status:queued", "op:state.mirror_status"],
+                        "body": {
+                            "op": "state.mirror_status",
+                            "door": "read",
+                            "params": {},
+                            "client_op_id": "ui-mirror-status"
+                        }
+                    }
+                },
+                {
+                    "PutEdge": {
+                        "src": "cmd:ui-mirror-status",
+                        "dst": "agent:lead",
+                        "kind": "assigned_to"
+                    }
                 }
             ]
         }),
@@ -2756,6 +2794,39 @@ async fn fresh_colocated_imp_ui_projects_opt_in_providers_and_persists_toggle() 
         );
         assert!(std::time::Instant::now() < deadline, "timed out waiting for toggle: {v}");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Host cloud.health and state.mirror_status are also executed by the colocated worker.
+    for cmd_id in ["cmd:ui-cloud-health", "cmd:ui-mirror-status"] {
+        loop {
+            let v: Value = post_json(
+                &url1,
+                "/stores/default/api/v1/read",
+                json!({ "op": "read", "read": { "Node": { "id": cmd_id } } }),
+            )
+            .await
+            .expect("read cloud cmd")
+            .json()
+            .await
+            .expect("cloud cmd json");
+            let tags = v["result"]["Node"]["tags"].as_array().cloned().unwrap_or_default();
+            if tags.iter().any(|t| t == "status:succeeded") {
+                let res = &v["result"]["Node"]["body"]["result"];
+                assert_eq!(res["ok"], true, "{cmd_id} result: {res}");
+                if cmd_id == "cmd:ui-cloud-health" {
+                    assert_eq!(res["health"]["backend"], "sqlite", "{res}");
+                } else {
+                    assert!(res["status"].is_null(), "fresh mirror status should be null: {res}");
+                }
+                break;
+            }
+            assert!(
+                !tags.iter().any(|t| t == "status:failed"),
+                "{cmd_id} failed: {v}"
+            );
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for {cmd_id}: {v}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
 
     // Unrelated op stays queued (never claimed or marked E_UNKNOWN_OP).
