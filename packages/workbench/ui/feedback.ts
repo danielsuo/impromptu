@@ -141,9 +141,33 @@ interface SwatchDef {
   readonly label: string;
 }
 
+export type FeedbackDestination = 'github' | 'impromptu';
+
+export interface FeedbackRoutingConfig {
+  readonly defaultDestination: FeedbackDestination;
+  readonly githubRepo: string;
+}
+
+export interface GitHubFeedbackIssueInput {
+  readonly repo?: string | undefined;
+  readonly title: string;
+  readonly body: string;
+  readonly context: FeedbackContextPayload | null;
+  readonly imageCount?: number | undefined;
+}
+
+export interface GitHubFeedbackIssue {
+  readonly repo: string;
+  readonly title: string;
+  readonly body: string;
+  readonly url: string;
+  readonly truncated: boolean;
+}
+
 interface FeedbackTransientDraft {
   readonly summary: string;
   readonly details: string;
+  readonly destination?: FeedbackDestination | undefined;
   readonly includeCapture: boolean;
   readonly includeContext: boolean;
   readonly shotExpanded: boolean;
@@ -153,6 +177,13 @@ interface FeedbackTransientDraft {
   readonly savedAtMs: number;
 }
 
+export const DEFAULT_FEEDBACK_DESTINATION: FeedbackDestination = 'github';
+export const DEFAULT_FEEDBACK_GITHUB_REPO = 'danielsuo/impromptu';
+export const GITHUB_FEEDBACK_LABEL = 'feedback';
+export const MAX_GITHUB_ISSUE_TITLE_CHARS = 240;
+export const MAX_GITHUB_ISSUE_URL_LEN = 7_500;
+export const GITHUB_SCREENSHOT_COPIED_MSG =
+  'Screenshot copied \u2014 press Cmd/Ctrl+V in the GitHub issue body';
 export const MAX_FEEDBACK_BODY = 16_000;
 export const MAX_FEEDBACK_IMAGES = 4;
 export const MAX_CAPTURE_EDGE_PX = 2560;
@@ -428,6 +459,321 @@ export function sanitizeFeedbackUrl(rawUrl: string): string {
   } catch {
     return scrubSecrets(rawUrl);
   }
+}
+
+const GH_OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+const GH_REPO_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const GH_COOKIE_LINE_RE = /\b((?:cookie|set-cookie)\s*:\s*)[^\r\n]+/gi;
+const GH_EXTRA_QUERY_SECRET_RE =
+  /([?&](?:session|session_id|sid|cookie|code|state|jwt|bearer|ticket|nonce|cred|credential|credentials)=)[^&#\s]*/gi;
+const GH_SECRET_QUERY_KEY_RE =
+  /(?:token|auth|key|secret|password|passwd|sig|session|cookie|cap|code|state|cred|jwt|bearer|ticket|nonce)|^sid$|^thread(?:_id)?$/i;
+const GH_JWT_RE = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
+const GH_FILE_URI_RE = /\bfile:\/\/[^\s)\x27\x22<>\x60,;]+/gi;
+const GH_WIN_PATH_RE = /(^|[\s(\x27\x22\x60=[:])([A-Za-z]:\\[^\s)\x27\x22<>\x60,;:*?|]+)/g;
+const GH_POSIX_PATH_RE =
+  /(^|[\s(\x27\x22\x60=[:])((?:\/(?:usr\/local\/[^/\s]+\/)?home|\/Users|\/root|\/tmp|\/var\/folders|\/private\/(?:var|tmp)|\/run\/user)\/[^\s)\x27\x22<>\x60,;]+|~\/[^\s)\x27\x22<>\x60,;]+)/g;
+const GH_LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+const GH_TRUNC_NOTE = '_[Truncated to fit GitHub URL limit \u2014 paste remaining details if needed.]_';
+const MAX_GH_ENV_URL_CHARS = 512;
+let destLabelSeq = 0;
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+/** Validates and normalizes a feedback destination token (`'github'` or `'impromptu'`). */
+export function normalizeFeedbackDestination(raw: unknown): FeedbackDestination | undefined {
+  if (typeof raw !== 'string' || /[\x00-\x1f\x7f]/.test(raw)) return undefined;
+  const clean = raw.trim().toLowerCase();
+  return clean === 'github' || clean === 'impromptu' ? clean : undefined;
+}
+
+/** Validates and normalizes a strict GitHub `owner/repo` slug (matching Rust `[ui.feedback].github_repo`). */
+export function normalizeFeedbackGitHubRepo(raw: unknown): string | undefined {
+  if (typeof raw !== 'string' || /[\x00-\x1f\x7f]/.test(raw)) return undefined;
+  const clean = raw.trim();
+  const slash = clean.indexOf('/');
+  if (slash <= 0 || clean.indexOf('/', slash + 1) !== -1) return undefined;
+  const owner = clean.slice(0, slash);
+  const repo = clean.slice(slash + 1);
+  if (!GH_OWNER_RE.test(owner) || owner.includes('--')) return undefined;
+  if (!GH_REPO_RE.test(repo) || repo.includes('..') || repo.toLowerCase().endsWith('.git')) return undefined;
+  return `${owner}/${repo}`;
+}
+
+function readInlineManifestRecord(doc?: Document | null): Record<string, unknown> | null {
+  const el = doc?.getElementById?.('imp-mvp-plugins');
+  if (!el || el.tagName !== 'SCRIPT') return null;
+  const raw = el.textContent?.trim() ?? '';
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isPlainRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves effective feedback routing defaults from explicit overrides, `__impDirectStoreConfig`,
+ * `__impBootPlugins`, inline `#imp-mvp-plugins`, then OSS defaults (`github` + `danielsuo/impromptu`).
+ */
+export function resolveFeedbackRoutingConfig(
+  doc?: Document | null,
+  overrides?: { readonly defaultDestination?: string | undefined; readonly githubRepo?: string | undefined },
+): FeedbackRoutingConfig {
+  const g = globalThis as Record<string, unknown>;
+  const w = (doc?.defaultView ?? null) as unknown as Record<string, unknown> | null;
+  const sources: Array<Record<string, unknown> | null> = [
+    isPlainRecord(w?.['__impDirectStoreConfig']) ? w['__impDirectStoreConfig'] : null,
+    isPlainRecord(g['__impDirectStoreConfig']) ? g['__impDirectStoreConfig'] : null,
+    isPlainRecord(w?.['__impBootPlugins']) ? w['__impBootPlugins'] : null,
+    isPlainRecord(g['__impBootPlugins']) ? g['__impBootPlugins'] : null,
+    readInlineManifestRecord(doc),
+  ];
+  let defaultDestination = normalizeFeedbackDestination(overrides?.defaultDestination);
+  let githubRepo = normalizeFeedbackGitHubRepo(overrides?.githubRepo);
+  for (const src of sources) {
+    if (!src) continue;
+    defaultDestination ??= normalizeFeedbackDestination(
+      src['feedbackDefaultDestination'] ?? src['feedback_default_destination'],
+    );
+    githubRepo ??= normalizeFeedbackGitHubRepo(src['feedbackGitHubRepo'] ?? src['feedback_github_repo']);
+    if (defaultDestination && githubRepo) break;
+  }
+  return Object.freeze({
+    defaultDestination: defaultDestination ?? DEFAULT_FEEDBACK_DESTINATION,
+    githubRepo: githubRepo ?? DEFAULT_FEEDBACK_GITHUB_REPO,
+  });
+}
+
+function toWellFormedUtf16(raw: string): string {
+  return raw.replace(GH_LONE_SURROGATE_RE, '\uFFFD');
+}
+
+/** Redacts secrets, full cookie headers, JWTs, and local filesystem paths for public GitHub issues. */
+export function redactForGitHubIssue(raw: string): string {
+  if (!raw) return '';
+  const pre = toWellFormedUtf16(raw)
+    .replace(GH_COOKIE_LINE_RE, '$1[REDACTED]')
+    .replace(GH_EXTRA_QUERY_SECRET_RE, '$1[REDACTED]');
+  return scrubSecrets(pre)
+    .replace(GH_JWT_RE, '[REDACTED]')
+    .replace(GH_FILE_URI_RE, '[REDACTED_PATH]')
+    .replace(GH_WIN_PATH_RE, '$1[REDACTED_PATH]')
+    .replace(GH_POSIX_PATH_RE, '$1[REDACTED_PATH]');
+}
+
+/** Strips origin, credentials, hash, and secret query params from a URL for a public GitHub issue. */
+export function sanitizeGitHubFeedbackUrl(rawUrl: string): string {
+  const trimmed = toWellFormedUtf16(rawUrl).trim();
+  if (!trimmed) return '/';
+  if (/^file:/i.test(trimmed)) return '[REDACTED_PATH]';
+  try {
+    const u = new URL(trimmed, 'http://localhost');
+    if (u.protocol === 'file:') return '[REDACTED_PATH]';
+    let cleanPath = redactForGitHubIssue(u.pathname);
+    try {
+      const decoded = decodeURIComponent(u.pathname);
+      if (decoded !== u.pathname) {
+        const redactedDecoded = redactForGitHubIssue(decoded);
+        if (redactedDecoded !== decoded) cleanPath = redactedDecoded;
+      }
+    } catch { /* keep raw redacted pathname on malformed percent-escape */ }
+    const cleanParams = new URLSearchParams();
+    for (const [k, v] of u.searchParams.entries()) {
+      if (GH_SECRET_QUERY_KEY_RE.test(k)) continue;
+      cleanParams.append(k, redactForGitHubIssue(v));
+    }
+    const qs = cleanParams.toString();
+    return qs ? `${cleanPath}?${qs}` : cleanPath;
+  } catch {
+    return redactForGitHubIssue(trimmed);
+  }
+}
+
+function truncateCodePoints(raw: string, maxChars: number): { readonly text: string; readonly truncated: boolean } {
+  const cps = Array.from(toWellFormedUtf16(raw));
+  if (cps.length <= maxChars) return { text: cps.join(''), truncated: false };
+  if (maxChars <= 1) return { text: maxChars === 1 ? '\u2026' : '', truncated: true };
+  return { text: `${cps.slice(0, maxChars - 1).join('').trimEnd()}\u2026`, truncated: true };
+}
+
+function fitCodePointPrefix(raw: string, fits: (prefix: string) => boolean): string {
+  const cps = Array.from(toWellFormedUtf16(raw));
+  let lo = 0;
+  let hi = cps.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (fits(cps.slice(0, mid).join(''))) lo = mid;
+    else hi = mid - 1;
+  }
+  return cps.slice(0, lo).join('').trimEnd();
+}
+
+function formatInlineCode(raw: string, maxChars = 128): string {
+  const clean = redactForGitHubIssue(raw).replace(/[\x60\r\n]+/g, ' ').trim();
+  if (!clean) return '';
+  return truncateCodePoints(clean, maxChars).text;
+}
+
+function encodeGitHubIssueUrl(repo: string, title: string, body: string): string {
+  return (
+    `https://github.com/${repo}/issues/new` +
+    `?title=${encodeURIComponent(title)}` +
+    `&body=${encodeURIComponent(body)}` +
+    `&labels=${encodeURIComponent(GITHUB_FEEDBACK_LABEL)}`
+  );
+}
+
+/**
+ * Builds a structured, secret-redacted, length-bounded (`<= MAX_GITHUB_ISSUE_URL_LEN`) pre-filled
+ * GitHub `issues/new` URL without splitting UTF-16 surrogate pairs or percent-escapes.
+ */
+export function buildGitHubFeedbackIssue(input: GitHubFeedbackIssueInput): GitHubFeedbackIssue {
+  const repo = normalizeFeedbackGitHubRepo(input.repo) ?? DEFAULT_FEEDBACK_GITHUB_REPO;
+  const rawTitle = redactForGitHubIssue(input.title).replace(/\s+/g, ' ').trim();
+  const titleRes = truncateCodePoints(rawTitle, MAX_GITHUB_ISSUE_TITLE_CHARS);
+  let title = titleRes.text;
+  let truncated = titleRes.truncated;
+
+  const details = redactForGitHubIssue(input.body).trim();
+  const footerParts: string[] = [];
+  const imageCount = Math.max(0, Math.floor(input.imageCount ?? 0));
+  if (imageCount > 0) {
+    const extra = imageCount > 1
+      ? ` _(${imageCount} images attached; attach any additional images manually.)_`
+      : '';
+    footerParts.push(
+      `### Screenshot\n_Paste the copied screenshot here (Cmd/Ctrl+V), or attach the downloaded PNG._${extra}`,
+    );
+  }
+  if (input.context !== null) {
+    const ctx = input.context;
+    const envLines: string[] = [];
+    const ver = formatInlineCode(ctx.ui_version, 96);
+    if (ver) envLines.push(`- **Impromptu version:** \`${ver}\``);
+    const view = formatInlineCode(ctx.view, 64);
+    if (view) envLines.push(`- **View:** \`${view}\``);
+    const urlPath = formatInlineCode(sanitizeGitHubFeedbackUrl(ctx.url), MAX_GH_ENV_URL_CHARS);
+    if (urlPath) envLines.push(`- **URL path:** \`${urlPath}\``);
+    const vpW = Number.isFinite(ctx.viewport.width) ? Math.max(0, Math.round(ctx.viewport.width)) : 0;
+    const vpH = Number.isFinite(ctx.viewport.height) ? Math.max(0, Math.round(ctx.viewport.height)) : 0;
+    const vpMode = formatInlineCode(ctx.viewport.mode, 24);
+    const vpDpr = Number.isFinite(ctx.viewport.dpr) && ctx.viewport.dpr > 0 ? `${ctx.viewport.dpr}x` : '';
+    const vpMeta = [vpMode, vpDpr].filter(Boolean).join(', ');
+    const vpSuffix = vpMeta ? ` (${vpMeta})` : '';
+    envLines.push(`- **Viewport:** \`${vpW}x${vpH}\`${vpSuffix}`);
+    const themeId = formatInlineCode(ctx.theme.id, 48);
+    const themeScheme = formatInlineCode(ctx.theme.scheme, 16);
+    if (themeId) {
+      const schemeSuffix = themeScheme ? ` (\`${themeScheme}\`)` : '';
+      envLines.push(`- **Theme:** \`${themeId}\`${schemeSuffix}`);
+    }
+    footerParts.push(`### Environment\n${envLines.join('\n')}`);
+  }
+
+  const footer = footerParts.join('\n\n');
+  const joinBody = (head: string): string => [head, footer].filter(Boolean).join('\n\n');
+  let body = joinBody(details);
+  let url = encodeGitHubIssueUrl(repo, title, body);
+
+  if (url.length > MAX_GITHUB_ISSUE_URL_LEN) {
+    truncated = true;
+    const withNote = (prefix: string): string =>
+      joinBody(prefix ? `${prefix}\u2026\n\n${GH_TRUNC_NOTE}` : GH_TRUNC_NOTE);
+    if (encodeGitHubIssueUrl(repo, title, withNote('')).length <= MAX_GITHUB_ISSUE_URL_LEN) {
+      const fitted = fitCodePointPrefix(
+        details,
+        (prefix) => encodeGitHubIssueUrl(repo, title, withNote(prefix.trimEnd())).length <= MAX_GITHUB_ISSUE_URL_LEN,
+      );
+      body = withNote(fitted);
+    } else {
+      const baseBody = withNote('');
+      if (encodeGitHubIssueUrl(repo, title, '\u2026').length <= MAX_GITHUB_ISSUE_URL_LEN) {
+        const fittedBody = fitCodePointPrefix(
+          baseBody,
+          (prefix) => encodeGitHubIssueUrl(repo, title, `${prefix.trimEnd()}\u2026`).length <= MAX_GITHUB_ISSUE_URL_LEN,
+        );
+        body = `${fittedBody}\u2026`;
+      } else {
+        body = '';
+        const fittedTitle = fitCodePointPrefix(
+          title,
+          (prefix) => encodeGitHubIssueUrl(repo, `${prefix.trimEnd()}\u2026`, '').length <= MAX_GITHUB_ISSUE_URL_LEN,
+        );
+        title = `${fittedTitle}\u2026`;
+      }
+    }
+    url = encodeGitHubIssueUrl(repo, title, body);
+  }
+
+  return Object.freeze({ repo, title, body, url, truncated });
+}
+
+export interface PngClipboardDeps {
+  readonly clipboard?: { readonly write?: (items: ClipboardItem[]) => Promise<void> } | null | undefined;
+  readonly ClipboardItemCtor?: (new (items: Record<string, Blob | PromiseLike<Blob>>) => ClipboardItem) | undefined;
+}
+
+/**
+ * Attempts to write a PNG `Blob` (or deferred `Promise<Blob>` to preserve transient user
+ * activation while flattening annotations) to the clipboard. Never throws or resolves `true`
+ * for non-PNG blobs or rejected promises.
+ */
+export async function copyPngToClipboard(
+  source: Blob | Promise<Blob>,
+  deps?: PngClipboardDeps,
+): Promise<boolean> {
+  const isBlob = source instanceof Blob;
+  if (!isBlob) source.catch(() => undefined);
+  const clip = deps && 'clipboard' in deps ? deps.clipboard : globalThis.navigator?.clipboard;
+  const ItemCtor = deps && 'ClipboardItemCtor' in deps
+    ? deps.ClipboardItemCtor
+    : (globalThis as { ClipboardItem?: PngClipboardDeps['ClipboardItemCtor'] }).ClipboardItem;
+  if (typeof clip?.write !== 'function' || typeof ItemCtor !== 'function') return false;
+  if (isBlob) {
+    if (source.type !== 'image/png') return false;
+    try {
+      await clip.write([new ItemCtor({ 'image/png': source })]);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  const pngPromise = source.then((blob) => {
+    if (blob.type !== 'image/png') throw new Error('Clipboard copy requires image/png');
+    return blob;
+  });
+  pngPromise.catch(() => undefined);
+  let item: ClipboardItem | null = null;
+  try {
+    item = new ItemCtor({ 'image/png': pngPromise });
+  } catch {
+    item = null;
+  }
+  try {
+    if (item !== null) {
+      await Promise.all([clip.write([item]), pngPromise]);
+      return true;
+    }
+    const blob = await pngPromise;
+    await clip.write([new ItemCtor({ 'image/png': blob })]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeDownloadFilename(raw: string, mime: string): string {
+  const ext = mime === 'image/jpeg' ? 'jpg' : mime === 'image/webp' ? 'webp' : mime === 'image/gif' ? 'gif' : 'png';
+  const base = (raw.split(/[/\\]/).pop() ?? '')
+    .replace(/\.[^.]+$/, '')
+    .replace(/[^A-Za-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return `${base || 'impromptu-feedback'}.${ext}`;
 }
 
 function isPasswordImpInput(el: Element): boolean {
@@ -2531,6 +2877,8 @@ export interface WorkbenchFeedbackOptions {
   readonly getUiVersion: () => string;
   readonly enabled: ReadonlySignal<boolean>;
   readonly defaultIncludeScreenshot: ReadonlySignal<boolean>;
+  readonly defaultDestination?: FeedbackDestination | undefined;
+  readonly githubRepo?: string | undefined;
   readonly getSnapshotMeta: () => {
     readonly url: string;
     readonly view: string;
@@ -2613,7 +2961,7 @@ function isEditableTextTarget(target: EventTarget | null): boolean {
 function isSpaceActivatableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
   return Boolean(
-    target.closest('button, a[href], input, select, textarea, summary, imp-button, imp-checkbox, [role="button"], [role="checkbox"]'),
+    target.closest('button, a[href], input, select, textarea, summary, imp-button, imp-checkbox, [role="button"], [role="checkbox"], [role="radio"]'),
   );
 }
 
@@ -3053,6 +3401,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         await opts.offlineCache.putDraft(FEEDBACK_DRAFT_KEY, {
           summary: next.summary,
           details: next.details,
+          ...(next.destination ? { destination: next.destination } : {}),
           includeCapture: next.includeCapture,
           includeContext: next.includeContext,
           shotExpanded: next.shotExpanded,
@@ -3125,9 +3474,11 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       return;
     }
     persistedDraftBlobIds = [...new Set(blobIds)];
+    const savedDest = normalizeFeedbackDestination(raw['destination']) ?? (savedFailedOpId ? 'impromptu' : undefined);
     draft = Object.freeze({
       summary: typeof raw['summary'] === 'string' ? raw['summary'] : '',
       details: typeof raw['details'] === 'string' ? raw['details'] : '',
+      ...(savedDest ? { destination: savedDest } : {}),
       includeCapture: raw['includeCapture'] === true && capture !== null,
       includeContext: raw['includeContext'] !== false,
       shotExpanded: raw['shotExpanded'] === true,
@@ -3144,6 +3495,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     return Object.freeze({
       summary: req.title,
       details: req.body,
+      destination: 'impromptu',
       includeCapture: Boolean(first),
       includeContext: req.context !== null,
       shotExpanded: false,
@@ -3462,6 +3814,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       rec = Object.freeze({
         summary: title,
         details: body,
+        destination: 'impromptu',
         includeCapture: Boolean(first),
         includeContext: p['context'] !== null && p['context'] !== undefined,
         shotExpanded: false,
@@ -3658,6 +4011,188 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     let holdDialogForExport = false;
     let closeExitPromise: Promise<void> | null = null;
     let mountSeq = 0;
+
+    // Dual-destination picker: GitHub Issue (default) vs local Impromptu Store (self-solve).
+    const routing = resolveFeedbackRoutingConfig(doc, {
+      defaultDestination: opts.defaultDestination,
+      githubRepo: opts.githubRepo,
+    });
+    let destination: FeedbackDestination =
+      useSaved && chosenDraft.destination ? chosenDraft.destination : routing.defaultDestination;
+
+    const destWrap = doc.createElement('div');
+    destWrap.className = 'imp-wb-fb-dest';
+    destWrap.dataset['part'] = 'destination';
+    const destHdr = doc.createElement('div');
+    destHdr.className = 'imp-wb-fb-dest-hdr';
+    const destLabel = doc.createElement('span');
+    destLabel.className = 'imp-wb-fb-dest-label';
+    destLabel.id = `workbench-feedback-dest-label-${++destLabelSeq}`;
+    destLabel.textContent = 'Send to';
+    const destHint = doc.createElement('span');
+    destHint.className = 'imp-wb-fb-dest-hint';
+    destHint.dataset['part'] = 'destination-hint';
+    destHdr.append(destLabel, destHint);
+
+    const destGroup = doc.createElement('div');
+    destGroup.className = 'imp-wb-fb-dest-group';
+    destGroup.setAttribute('role', 'radiogroup');
+    destGroup.setAttribute('aria-labelledby', destLabel.id);
+    const makeDestBtn = (value: FeedbackDestination, label: string): HTMLButtonElement => {
+      const btn = doc.createElement('button');
+      btn.type = 'button';
+      btn.className = 'imp-wb-fb-dest-btn';
+      btn.setAttribute('role', 'radio');
+      btn.dataset['action'] = 'select-destination';
+      btn.dataset['destination'] = value;
+      btn.textContent = label;
+      return btn;
+    };
+    const ghDestBtn = makeDestBtn('github', 'GitHub Issue');
+    const impDestBtn = makeDestBtn('impromptu', 'Impromptu (self-solve)');
+    destGroup.append(ghDestBtn, impDestBtn);
+    destWrap.append(destHdr, destGroup);
+
+    // Post-submit confirmation card for GitHub Issues (always keeps fallback link + screenshot actions).
+    const ghReadyEl = doc.createElement('div');
+    ghReadyEl.className = 'imp-wb-fb-gh-ready';
+    ghReadyEl.dataset['part'] = 'github-ready';
+    ghReadyEl.setAttribute('role', 'status');
+    ghReadyEl.setAttribute('aria-live', 'polite');
+    ghReadyEl.hidden = true;
+    const ghReadyTitle = doc.createElement('div');
+    ghReadyTitle.className = 'imp-wb-fb-gh-title';
+    ghReadyTitle.dataset['part'] = 'github-ready-title';
+    const ghReadyNote = doc.createElement('div');
+    ghReadyNote.className = 'imp-wb-fb-gh-note';
+    ghReadyNote.dataset['part'] = 'github-ready-note';
+    const ghReadyShot = doc.createElement('div');
+    ghReadyShot.className = 'imp-wb-fb-gh-shot';
+    ghReadyShot.dataset['part'] = 'github-screenshot-status';
+    ghReadyShot.hidden = true;
+    const ghReadyActions = doc.createElement('div');
+    ghReadyActions.className = 'imp-wb-fb-gh-actions';
+    const ghOpenLink = doc.createElement('a');
+    ghOpenLink.className = 'imp-wb-fb-gh-link';
+    ghOpenLink.target = '_blank';
+    ghOpenLink.rel = 'noopener noreferrer';
+    ghOpenLink.dataset['action'] = 'open-github-issue';
+    ghOpenLink.textContent = 'Open GitHub issue';
+    const ghCopyBtn = doc.createElement('imp-button') as ImpButton;
+    ghCopyBtn.size = 'sm';
+    ghCopyBtn.variant = 'secondary';
+    ghCopyBtn.dataset['action'] = 'copy-screenshot';
+    ghCopyBtn.textContent = 'Copy image';
+    ghCopyBtn.hidden = true;
+    const ghDownloadLink = doc.createElement('a');
+    ghDownloadLink.className = 'imp-wb-fb-gh-link imp-wb-fb-gh-link-secondary';
+    ghDownloadLink.dataset['action'] = 'download-screenshot';
+    ghDownloadLink.textContent = 'Download PNG';
+    ghDownloadLink.hidden = true;
+    const ghDoneBtn = doc.createElement('imp-button') as ImpButton;
+    ghDoneBtn.size = 'sm';
+    ghDoneBtn.variant = 'ghost';
+    ghDoneBtn.dataset['action'] = 'done-github-issue';
+    ghDoneBtn.textContent = 'Done';
+    ghReadyActions.append(ghOpenLink, ghCopyBtn, ghDownloadLink, ghDoneBtn);
+    ghReadyEl.append(ghReadyTitle, ghReadyNote, ghReadyShot, ghReadyActions);
+
+    let ghSubmitSeq = 0;
+    let ghLastUrl = '';
+    let ghLastSummary = '';
+    let ghLastDetails = '';
+    let ghShotBlob: Blob | null = null;
+    let ghDownloadUrl: string | null = null;
+    const revokeGhDownloadUrl = (): void => {
+      if (!ghDownloadUrl) return;
+      URL.revokeObjectURL(ghDownloadUrl);
+      ghDownloadUrl = null;
+    };
+    dialogAc.signal.addEventListener('abort', revokeGhDownloadUrl, { once: true });
+
+    const clearGhReady = (resetSubmitted = true): void => {
+      if (ghReadyEl.hidden && !ghDownloadUrl && !ghShotBlob) return;
+      ghSubmitSeq += 1;
+      ghLastUrl = '';
+      ghShotBlob = null;
+      revokeGhDownloadUrl();
+      ghReadyEl.hidden = true;
+      delete ghReadyEl.dataset['tone'];
+      ghReadyShot.hidden = true;
+      ghReadyShot.textContent = '';
+      delete ghReadyShot.dataset['state'];
+      ghCopyBtn.hidden = true;
+      ghDownloadLink.hidden = true;
+      ghDownloadLink.removeAttribute('href');
+      ghOpenLink.removeAttribute('href');
+      if (resetSubmitted && !submitting) submitted = false;
+    };
+
+    const getClipboardDeps = (): PngClipboardDeps => {
+      const win = doc.defaultView;
+      return {
+        clipboard: win?.navigator?.clipboard ?? null,
+        ClipboardItemCtor: (win as (Window & { ClipboardItem?: PngClipboardDeps['ClipboardItemCtor'] }) | null)?.ClipboardItem,
+      };
+    };
+
+    ghCopyBtn.addEventListener('imp-action', () => {
+      const blob = ghShotBlob;
+      if (!blob) return;
+      const seq = ghSubmitSeq;
+      void copyPngToClipboard(blob, getClipboardDeps()).then((ok) => {
+        if (seq !== ghSubmitSeq || dialogAc.signal.aborted) return;
+        ghReadyShot.hidden = false;
+        ghReadyShot.dataset['state'] = ok ? 'copied' : 'fallback';
+        ghReadyShot.textContent = ok
+          ? GITHUB_SCREENSHOT_COPIED_MSG
+          : 'Clipboard blocked \u2014 use Download PNG to attach the screenshot.';
+      });
+    }, { signal: dialogAc.signal });
+
+    ghDoneBtn.addEventListener('imp-action', () => {
+      if (!dlg.open) return;
+      submitted = true;
+      dlg.close('close-button');
+    }, { signal: dialogAc.signal });
+
+    const syncDestUi = (): void => {
+      const isGh = destination === 'github';
+      const hasAnyImage =
+        (includeCapture && (activeCapture !== null || capturePending)) || extraImages.length > 0;
+      dlg.dataset['destination'] = destination;
+      ghDestBtn.setAttribute('aria-checked', isGh ? 'true' : 'false');
+      ghDestBtn.tabIndex = isGh ? 0 : -1;
+      impDestBtn.setAttribute('aria-checked', isGh ? 'false' : 'true');
+      impDestBtn.tabIndex = isGh ? -1 : 0;
+      if (isGh) {
+        destHint.textContent = hasAnyImage
+          ? `${routing.githubRepo} \u00b7 copies screenshot`
+          : routing.githubRepo;
+        destHint.title = `Opens a pre-filled issue on github.com/${routing.githubRepo}`;
+      } else {
+        destHint.textContent = 'This instance';
+        destHint.title = 'Submits to your local Impromptu Store for agents to solve';
+      }
+    };
+
+    const setDestination = (next: FeedbackDestination, focusBtn = false): void => {
+      if (submitting) return;
+      if (destination !== next) {
+        destination = next;
+        clearGhReady(true);
+        syncDestUi();
+      }
+      if (focusBtn) (next === 'github' ? ghDestBtn : impDestBtn).focus();
+    };
+    ghDestBtn.addEventListener('click', () => setDestination('github'), { signal: dialogAc.signal });
+    impDestBtn.addEventListener('click', () => setDestination('impromptu'), { signal: dialogAc.signal });
+    destGroup.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight' || ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
+        ev.preventDefault();
+        setDestination(destination === 'github' ? 'impromptu' : 'github', true);
+      }
+    }, { signal: dialogAc.signal });
 
     // Unified screenshot & annotation card: disclosure header, compact icon toolbar, spacious stage.
     const shotCard = doc.createElement('div');
@@ -4279,6 +4814,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       undoBtn.disabled = !hasShot || !(annotator?.canUndo ?? false);
       clearBtn.disabled = !hasShot || count === 0;
       syncZoomUi();
+      syncDestUi();
     };
 
     const setErr = (msg: string, invalidSummary = false): void => {
@@ -4291,11 +4827,21 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       if (summaryInput.invalid && summaryInput.value.trim().length > 0) {
         setErr('');
       }
+      if (!ghReadyEl.hidden && summaryInput.value !== ghLastSummary) {
+        clearGhReady(true);
+      }
       syncSendState();
+    };
+    const onDetailsInput = (): void => {
+      if (!ghReadyEl.hidden && detailsInput.value !== ghLastDetails) {
+        clearGhReady(true);
+      }
     };
     summaryInput.addEventListener('input', onSummaryInput, { signal: dialogAc.signal });
     summaryInput.addEventListener('imp-input', onSummaryInput, { signal: dialogAc.signal });
     summaryInput.addEventListener('change', onSummaryInput, { signal: dialogAc.signal });
+    detailsInput.addEventListener('input', onDetailsInput, { signal: dialogAc.signal });
+    detailsInput.addEventListener('imp-input', onDetailsInput, { signal: dialogAc.signal });
 
     const renderAnnotatorFallback = (
       dataUrl: string,
@@ -4367,6 +4913,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       );
     };
 
+    let replayingInitialShapes = false;
     const mountAnnotator = async (
       src: string,
       initialShapes: readonly AnnotatorShape[] = [],
@@ -4383,7 +4930,10 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         el.tool = activeTool;
         el.color = resolveActiveColor();
         el.setAttribute('aria-label', 'Annotate feedback screenshot');
-        el.addEventListener('imp-change', () => syncShotUi());
+        el.addEventListener('imp-change', () => {
+          if (!replayingInitialShapes) clearGhReady(true);
+          syncShotUi();
+        });
         el.addEventListener('imp-load', () => {
           resetViewport();
           syncShotUi();
@@ -4404,7 +4954,12 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       annotator.color = resolveActiveColor();
       annotator.src = src;
       if (!annotator) return;
-      for (const s of initialShapes) annotator.addShape(s);
+      replayingInitialShapes = true;
+      try {
+        for (const s of initialShapes) annotator.addShape(s);
+      } finally {
+        replayingInitialShapes = false;
+      }
       pendingSavedShapes = [];
       syncShotUi();
     };
@@ -4453,6 +5008,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       setPanMode(false);
       shotExpanded = false;
       if (wasFailed) setErr('');
+      clearGhReady(true);
       syncShotUi();
       shotToggle.focus({ preventScroll: true });
     });
@@ -4495,6 +5051,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         pendingSavedShapes = [];
         resetViewport();
         shotExpanded = true;
+        clearGhReady(true);
         syncShotUi();
         mountAnnotatorSafe(fresh.dataUrl, [], true);
         retakeBtn.focus({ preventScroll: true });
@@ -4526,12 +5083,14 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         rm.textContent = '\u00d7';
         rm.addEventListener('click', () => {
           extraImages = extraImages.filter((_, j) => j !== idx);
+          clearGhReady(true);
           renderExtras();
         });
         b.append(nameSpan, rm);
         extrasEl.append(b);
       });
       extrasEl.hidden = extraImages.length === 0;
+      syncDestUi();
     };
     renderExtras();
 
@@ -4548,6 +5107,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     contextCheck.dataset['action'] = 'toggle-context';
     contextCheck.checked = useSaved ? chosenDraft.includeContext : opts.defaultIncludeScreenshot.peek();
     contextCheck.textContent = 'Include UI context';
+    contextCheck.addEventListener('imp-change', () => clearGhReady(true), { signal: dialogAc.signal });
 
     const footerMeta = doc.createElement('div');
     footerMeta.className = 'imp-wb-fb-meta';
@@ -4629,7 +5189,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     syncSwatchUi();
     syncShotUi();
     fieldsWrap.append(summaryField, detailsField);
-    form.append(errEl, fieldsWrap, shotCard, extrasEl);
+    form.append(errEl, ghReadyEl, destWrap, fieldsWrap, shotCard, extrasEl);
     dlg.append(form, footer);
     doc.body.append(dlg);
 
@@ -4757,6 +5317,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         setErr('');
         const dataUrl = await blobToDataUrl(f);
         if (!dlg.isConnected) return;
+        clearGhReady(true);
         if (!includeCapture || (!activeCapture && !capturePending)) {
           activeCapture = Object.freeze({ dataUrl, width: 0, height: 0, scale: 1, maskedRects: Object.freeze([]) });
           includeCapture = true;
@@ -4799,6 +5360,180 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       }
     });
 
+    type GitHubShotResult =
+      | { readonly kind: 'none' }
+      | { readonly kind: 'ready'; readonly blob: Blob; readonly filename: string }
+      | { readonly kind: 'withheld' }
+      | { readonly kind: 'error' };
+
+    const submitToGitHub = (
+      title: string,
+      body: string,
+      captureSnap: CapturedViewport | null,
+      capturePromiseSnap: Promise<CapturedViewport | null> | null,
+      shapesSnap: readonly AnnotatorShape[],
+      annotatorSnap: ImpCanvasAnnotator | null,
+      extrasSnap: readonly FeedbackImagePayload[],
+      contextSnap: FeedbackContextPayload | null,
+    ): void => {
+      const imageCount = (captureSnap || capturePromiseSnap ? 1 : 0) + extrasSnap.length;
+      const issue = buildGitHubFeedbackIssue({
+        repo: routing.githubRepo,
+        title,
+        body,
+        context: contextSnap,
+        imageCount,
+      });
+      if (!ghReadyEl.hidden && ghLastUrl === issue.url) return;
+
+      clearGhReady(false);
+      const seq = ++ghSubmitSeq;
+      ghLastUrl = issue.url;
+      ghLastSummary = summaryInput.value;
+      ghLastDetails = detailsInput.value;
+
+      const decodePayload = (dataUrl: string, name: string): GitHubShotResult => {
+        try {
+          const blob = dataUrlToBlob(dataUrl);
+          return { kind: 'ready', blob, filename: sanitizeDownloadFilename(name, blob.type) };
+        } catch {
+          return { kind: 'error' };
+        }
+      };
+
+      let syncShot: GitHubShotResult | null = null;
+      let shotPromise: Promise<GitHubShotResult>;
+      if (captureSnap && shapesSnap.length === 0) {
+        syncShot = decodePayload(captureSnap.dataUrl, 'impromptu-feedback.png');
+        shotPromise = Promise.resolve(syncShot);
+      } else if (captureSnap && shapesSnap.length > 0) {
+        shotPromise = flattenAnnotatedCapture(
+          doc,
+          opts.annotatorCssUrl,
+          captureSnap,
+          shapesSnap,
+          annotatorSnap,
+          annotatorLoadOpts,
+        ).then(
+          // Fail closed when annotations (especially `redact`) cannot be flattened.
+          (flat) => (flat.ok ? decodePayload(flat.dataUrl, 'impromptu-feedback.png') : { kind: 'withheld' as const }),
+          () => ({ kind: 'withheld' as const }),
+        );
+      } else if (capturePromiseSnap) {
+        shotPromise = capturePromiseSnap.then(
+          (resolved) => {
+            if (resolved) return decodePayload(resolved.dataUrl, 'impromptu-feedback.png');
+            const firstExtra = extrasSnap[0];
+            return firstExtra ? decodePayload(firstExtra.data_url, firstExtra.name) : { kind: 'none' as const };
+          },
+          () => {
+            const firstExtra = extrasSnap[0];
+            return firstExtra ? decodePayload(firstExtra.data_url, firstExtra.name) : { kind: 'none' as const };
+          },
+        );
+      } else if (extrasSnap[0]) {
+        syncShot = decodePayload(extrasSnap[0].data_url, extrasSnap[0].name);
+        shotPromise = Promise.resolve(syncShot);
+      } else {
+        syncShot = { kind: 'none' };
+        shotPromise = Promise.resolve(syncShot);
+      }
+
+      // Start clipboard.write synchronously BEFORE window.open so document focus and transient
+      // user activation stay valid for both calls.
+      let copyPromise: Promise<boolean>;
+      if (syncShot) {
+        copyPromise = syncShot.kind === 'ready'
+          ? copyPngToClipboard(syncShot.blob, getClipboardDeps())
+          : Promise.resolve(false);
+      } else {
+        const blobPromise = shotPromise.then((res) => {
+          if (res.kind !== 'ready') throw new Error('Screenshot unavailable');
+          return res.blob;
+        });
+        copyPromise = copyPngToClipboard(blobPromise, getClipboardDeps());
+      }
+
+      let openAttempted = false;
+      try {
+        const win = doc.defaultView;
+        if (typeof win?.open === 'function') {
+          win.open(issue.url, '_blank', 'noopener,noreferrer');
+          openAttempted = true;
+        }
+      } catch {
+        openAttempted = false;
+      }
+
+      if (failedDraftOpId === null && draft !== null) {
+        persistActiveDraft(null, null);
+      }
+      submitted = true;
+
+      ghOpenLink.href = issue.url;
+      ghReadyTitle.textContent = openAttempted
+        ? `GitHub issue opened (${issue.repo})`
+        : `GitHub issue ready (${issue.repo})`;
+      const noteParts = [
+        openAttempted
+          ? 'If your browser blocked the new tab, use Open GitHub issue below.'
+          : 'Use Open GitHub issue below to continue in a new tab.',
+      ];
+      if (issue.truncated) noteParts.push('Long text was truncated to fit the URL limit.');
+      ghReadyNote.textContent = noteParts.join(' ');
+      if (imageCount > 0) {
+        ghReadyShot.hidden = false;
+        ghReadyShot.dataset['state'] = 'pending';
+        ghReadyShot.textContent = 'Preparing screenshot\u2026';
+      }
+      ghReadyEl.hidden = false;
+      form.scrollTop = 0;
+
+      void Promise.all([shotPromise, copyPromise]).then(([shot, copied]) => {
+        if (seq !== ghSubmitSeq || dialogAc.signal.aborted) return;
+        if (shot.kind === 'none') {
+          ghReadyShot.hidden = true;
+          delete ghReadyShot.dataset['state'];
+          return;
+        }
+        ghReadyShot.hidden = false;
+        if (shot.kind === 'withheld') {
+          ghReadyEl.dataset['tone'] = 'warn';
+          ghReadyShot.dataset['state'] = 'withheld';
+          ghReadyShot.textContent =
+            'Could not export annotated screenshot \u2014 unannotated image was withheld.';
+          return;
+        }
+        if (shot.kind === 'error') {
+          ghReadyEl.dataset['tone'] = 'warn';
+          ghReadyShot.dataset['state'] = 'error';
+          ghReadyShot.textContent = 'Could not prepare screenshot for copy or download.';
+          return;
+        }
+        const isPng = shot.blob.type === 'image/png';
+        ghShotBlob = shot.blob;
+        revokeGhDownloadUrl();
+        ghDownloadUrl = URL.createObjectURL(shot.blob);
+        ghDownloadLink.href = ghDownloadUrl;
+        ghDownloadLink.download = shot.filename;
+        ghDownloadLink.textContent = isPng ? 'Download PNG' : 'Download image';
+        ghDownloadLink.hidden = false;
+        ghCopyBtn.hidden = !isPng;
+        const extraSuffix = imageCount > 1
+          ? ` (${imageCount - 1} more ${imageCount === 2 ? 'image' : 'images'}: attach manually.)`
+          : '';
+        if (copied) {
+          ghReadyShot.dataset['state'] = 'copied';
+          ghReadyShot.textContent = `${GITHUB_SCREENSHOT_COPIED_MSG}${extraSuffix}`;
+        } else {
+          ghReadyShot.dataset['state'] = 'fallback';
+          ghReadyShot.textContent = isPng
+            ? `Could not copy screenshot automatically \u2014 use Copy image or Download PNG below.${extraSuffix}`
+            : `Download the attached image below to add it to the GitHub issue.${extraSuffix}`;
+        }
+      });
+    };
+
     const doSubmit = (): void => {
       if (submitting || retaking || !dlg.open || sendBtn.loading) return;
       const rawSummary = summaryInput.value;
@@ -4811,16 +5546,11 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       if (sendBtn.disabled) return;
       dlg.dispatchEvent(new CustomEvent('imp-before-submit', { bubbles: false }));
       setErr('');
-      submitting = true;
-      submitted = true;
-      sendBtn.loading = true;
-      cancelBtn.disabled = true;
 
       const rawDetails = detailsInput.value;
       const body = rawDetails.trim().slice(0, MAX_FEEDBACK_BODY);
       const captureSnap = includeCapture ? activeCapture : null;
       const capturePromiseSnap = includeCapture && !captureSnap ? capturePromise : null;
-      if (capturePromiseSnap) captureKeptForSubmit = true;
       const shapesSnap: readonly AnnotatorShape[] = captureSnap
         ? Object.freeze(annotator ? [...annotator.annotations] : [...pendingSavedShapes])
         : Object.freeze([]);
@@ -4828,12 +5558,33 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
       const extrasSnap: readonly FeedbackImagePayload[] = Object.freeze([...extraImages]);
       const includeContextSnap = contextCheck.checked;
       const contextSnap = includeContextSnap ? context : null;
+
+      if (destination === 'github') {
+        submitToGitHub(
+          title,
+          body,
+          captureSnap,
+          capturePromiseSnap,
+          shapesSnap,
+          annotatorSnap,
+          extrasSnap,
+          contextSnap,
+        );
+        return;
+      }
+
+      submitting = true;
+      submitted = true;
+      sendBtn.loading = true;
+      cancelBtn.disabled = true;
+      if (capturePromiseSnap) captureKeptForSubmit = true;
       const shotExpandedSnap = shotExpanded;
       const clientOpId = mintClientOpId();
 
       const recoveryDraft: FeedbackTransientDraft = Object.freeze({
         summary: rawSummary,
         details: rawDetails,
+        destination: 'impromptu',
         includeCapture: captureSnap !== null,
         includeContext: includeContextSnap,
         shotExpanded: shotExpandedSnap,
@@ -4986,6 +5737,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         const savedDraft: FeedbackTransientDraft = Object.freeze({
           summary: summaryInput.value,
           details: detailsInput.value,
+          destination,
           includeCapture: includeCapture && activeCapture !== null,
           includeContext: contextCheck.checked,
           shotExpanded,

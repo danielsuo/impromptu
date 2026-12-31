@@ -1201,6 +1201,7 @@ describe('SP-1 spotty-network outbox-first & immediate (0 ms) Pending CDP', { sk
         // Open real Feedback dialog before timing submit.
         await h.fb.openDialog();
         const fbDlg = document.querySelector('imp-dialog[data-widget="workbench.feedback"]');
+        fbDlg.querySelector('[data-destination="impromptu"]')?.click();
         const sumHost = fbDlg.querySelector('imp-input[aria-label="Summary"]');
         const sumInp = sumHost.querySelector('input');
         sumHost.value = 'Spotty feedback ${width}';

@@ -1345,6 +1345,7 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
       // Send while listening: 0ms dismiss, stops synchronously, submits once, ignores late ghost.
       const sendMid = await h.evalJs<{ stopped: boolean; openRightAfter: boolean; dismissKind: string }>(`(() => {
         const dlg = document.querySelector('#workbench-feedback-dialog');
+        dlg.querySelector('[data-destination="impromptu"]')?.click();
         const idx = window.__fakeSpeechInstances.length;
         dlg.querySelector('[data-part="mic"]').click();
         dlg.querySelector('[data-part="send"]').click();

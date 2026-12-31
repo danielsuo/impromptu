@@ -1,7 +1,7 @@
 use super::{
     build_probe_json, build_version_json, has_bad_percent_escape, if_none_match_weak,
     lookup_embedded, lookup_pair, proxy, serve_bytes_cached, weak_etag, HostState, Lookup,
-    StaticUiHostError, JSON_MIME, MAX_DOC_BYTES, MAX_DISK_ETAG_CACHE,
+    StaticFeedbackMeta, StaticUiHostError, JSON_MIME, MAX_DOC_BYTES, MAX_DISK_ETAG_CACHE,
 };
 use crate::asset_pack::{
     compute_asset_manifest_hash, is_racy_mtime, is_sha16, map_logical_ui_path_to_disk,
@@ -1856,7 +1856,7 @@ struct RenderMvpPluginsCtx<'a> {
     extra_attachment_sources: &'a BTreeMap<String, Vec<AttachmentSourceDescriptor>>,
     disabled_set: &'a BTreeSet<String>,
     rejected_set: &'a BTreeSet<String>,
-    feedback_channel: Option<&'a str>,
+    feedback: &'a StaticFeedbackMeta,
     user_name: Option<&'a str>,
 }
 
@@ -1872,7 +1872,7 @@ fn render_mvp_plugins_json(
         extra_attachment_sources,
         disabled_set,
         rejected_set,
-        feedback_channel,
+        feedback,
         user_name,
     } = ctx;
     let is_inactive = |plugin: &str| disabled_set.contains(plugin) || rejected_set.contains(plugin);
@@ -2102,12 +2102,10 @@ fn render_mvp_plugins_json(
         "shell_url": prefix_base_path(base_path, "/shell.html"),
         "ui_assets": ui_assets,
         "auth_required": false,
-        "feedback_destination": feedback_channel.is_some()
+        "feedback_destination": feedback.channel.is_some()
     });
     if let Some(obj) = payload.as_object_mut() {
-        if let Some(ch) = feedback_channel {
-            obj.insert("feedback_channel".into(), serde_json::json!(ch));
-        }
+        feedback.insert_into(obj);
         if let Some(un) = user_name {
             obj.insert("user_name".into(), serde_json::json!(un));
         }
@@ -2121,7 +2119,7 @@ pub(super) fn build_mvp_plugins_json(
     base_path: &str,
     embedded: &HashMap<String, (Bytes, HeaderValue)>,
     pack_state: &EmbeddedPackState,
-    feedback_channel: Option<&str>,
+    feedback: &StaticFeedbackMeta,
     user_name: Option<&str>,
 ) -> Bytes {
     let (mut plugins, mut ui_assets, apfx) = (
@@ -2170,7 +2168,7 @@ pub(super) fn build_mvp_plugins_json(
             extra_attachment_sources: &pack_state.manifest_only_attachment_sources,
             disabled_set: &pack_state.disabled,
             rejected_set: &no_rejected,
-            feedback_channel,
+            feedback,
             user_name,
         },
         items,
@@ -2512,7 +2510,7 @@ pub(super) struct OverlayState {
     base_ui_version: String,
     base_manifest_hash: String,
     default_store: Option<String>,
-    feedback_channel: Option<String>,
+    feedback: StaticFeedbackMeta,
     user_name: Option<String>,
     pack_state: EmbeddedPackState,
     base_ui_assets: BTreeMap<String, AssetManifestEntry>,
@@ -2573,7 +2571,7 @@ pub(super) struct OverlayBaseMeta<'a> {
     pub(super) ui_version: &'a str,
     pub(super) manifest_hash: &'a str,
     pub(super) default_store: Option<String>,
-    pub(super) feedback_channel: Option<String>,
+    pub(super) feedback: StaticFeedbackMeta,
     pub(super) user_name: Option<String>,
 }
 
@@ -2589,7 +2587,7 @@ impl OverlayState {
             ui_version: base_ui_version,
             manifest_hash: base_manifest_hash,
             default_store,
-            feedback_channel,
+            feedback,
             user_name,
         } = meta;
         // Seed `base_ui_assets` with both `manifest.assets` and every embedded
@@ -2663,7 +2661,7 @@ impl OverlayState {
             base_ui_version: base_ui_version.to_string(),
             base_manifest_hash: base_manifest_hash.to_string(),
             default_store,
-            feedback_channel,
+            feedback,
             user_name,
             pack_state: pack_state.clone(),
             base_ui_assets,
@@ -2982,7 +2980,7 @@ fn build_overlay_mvp_plugins_json(
             extra_attachment_sources: &manifest_att,
             disabled_set: &ov_state.pack_state.disabled,
             rejected_set: rejected,
-            feedback_channel: ov_state.feedback_channel.as_deref(),
+            feedback: &ov_state.feedback,
             user_name: ov_state.user_name.as_deref(),
         },
         items,
@@ -3099,7 +3097,7 @@ fn refresh_overlay_sync(state: &HostState, ov: &OverlayState) -> Option<Arc<Over
                 &state.base_path,
                 &state.stores,
                 ov.default_store.as_deref(),
-                ov.feedback_channel.as_deref(),
+                &ov.feedback,
             );
             let mut rejected_plugins: BTreeSet<String> =
                 ov.base_packs.keys().map(|(n, _)| n.clone()).collect();
@@ -3757,7 +3755,7 @@ fn refresh_overlay_sync(state: &HostState, ov: &OverlayState) -> Option<Arc<Over
         &state.base_path,
         &state.stores,
         ov.default_store.as_deref(),
-        ov.feedback_channel.as_deref(),
+        &ov.feedback,
     );
     let mvp_plugins_json = build_overlay_mvp_plugins_json(
         &state.base_path,

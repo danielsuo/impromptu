@@ -2362,6 +2362,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     const fbSubmitted = await evalJs<boolean>(cdp, `(async () => {
       const dlg = document.querySelector('[data-widget="workbench.feedback"], dialog[open], imp-dialog[open]');
       if (!dlg) return false;
+      dlg.querySelector('[data-destination="impromptu"]')?.click();
       const summaryInput = dlg.querySelector('input[type="text"], input:not([type])');
       if (summaryInput) {
         summaryInput.focus();

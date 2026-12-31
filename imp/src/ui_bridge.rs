@@ -403,6 +403,7 @@ fn build_static_host(
         trusted_proxies.push(cidr);
     }
 
+    let feedback_routing = impromptu_ui::settings::load_ui_feedback_routing(explicit_config)?;
     let mut cfg = StaticUiConfig {
         base_path: base_path.to_string(),
         ui_dir: if ui_assets_root.is_some() { None } else { plan.ui_dir.clone() },
@@ -418,6 +419,8 @@ fn build_static_host(
         ui_version,
         asset_manifest_hash: hash.clone(),
         trusted_proxies,
+        feedback_default_destination: feedback_routing.default_destination,
+        feedback_github_repo: Some(feedback_routing.github_repo),
         ..StaticUiConfig::default()
     };
     if let Some(limit) = plan.max_proxy_body_bytes {

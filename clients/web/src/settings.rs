@@ -531,11 +531,172 @@ pub fn is_ui_enabled(cfg: Option<&Path>) -> Result<bool, String> {
 }
 
 
+/// Default GitHub repository (`owner/repo`) used when `[ui.feedback].github_repo` is unset.
+pub const DEFAULT_FEEDBACK_GITHUB_REPO: &str = "danielsuo/impromptu";
+const MAX_GITHUB_OWNER_BYTES: usize = 39;
+const MAX_GITHUB_REPO_BYTES: usize = 100;
+
+/// Default delivery target selected in the in-app Feedback modal (`[ui.feedback].default_destination`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FeedbackDestination {
+    /// Open a pre-filled, secret-redacted GitHub issue on `[ui.feedback].github_repo`.
+    #[default]
+    Github,
+    /// Submit feedback and screenshots to the local Impromptu Store for self-solving.
+    Impromptu,
+}
+
+impl FeedbackDestination {
+    /// Canonical lowercase wire/config token (`"github"` or `"impromptu"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Github => "github",
+            Self::Impromptu => "impromptu",
+        }
+    }
+}
+
+impl fmt::Display for FeedbackDestination {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for FeedbackDestination {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        validate_feedback_destination(s)
+    }
+}
+
+impl Serialize for FeedbackDestination {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for FeedbackDestination {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        validate_feedback_destination(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated non-secret routing defaults derived from `[ui.feedback]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedbackRoutingConfig {
+    pub default_destination: FeedbackDestination,
+    pub github_repo: String,
+}
+
+impl Default for FeedbackRoutingConfig {
+    fn default() -> Self {
+        Self {
+            default_destination: FeedbackDestination::Github,
+            github_repo: DEFAULT_FEEDBACK_GITHUB_REPO.to_string(),
+        }
+    }
+}
+
+/// Validates and trims `[ui.feedback].default_destination` (`"github"` or `"impromptu"`).
+pub fn validate_feedback_destination(raw: &str) -> Result<FeedbackDestination, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("ui.feedback.default_destination must not contain control characters".into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("ui.feedback.default_destination must not be empty".into());
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "github" => Ok(FeedbackDestination::Github),
+        "impromptu" => Ok(FeedbackDestination::Impromptu),
+        _ => Err(format!(
+            "ui.feedback.default_destination '{trimmed}' must be 'github' or 'impromptu'"
+        )),
+    }
+}
+
+/// Validates and trims `[ui.feedback].github_repo` as a strict `owner/repo` GitHub slug.
+pub fn validate_feedback_github_repo(raw: &str) -> Result<String, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("ui.feedback.github_repo must not contain control characters".into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("ui.feedback.github_repo must not be empty".into());
+    }
+    let Some((owner, repo)) = trimmed.split_once('/') else {
+        return Err(format!(
+            "ui.feedback.github_repo '{trimmed}' must be formatted as 'owner/repo'"
+        ));
+    };
+    let owner_bytes = owner.as_bytes();
+    let owner_ok = (1..=MAX_GITHUB_OWNER_BYTES).contains(&owner.len())
+        && owner_bytes[0].is_ascii_alphanumeric()
+        && owner_bytes[owner_bytes.len() - 1].is_ascii_alphanumeric()
+        && !owner.contains("--")
+        && owner_bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-');
+    let repo_bytes = repo.as_bytes();
+    let repo_ok = (1..=MAX_GITHUB_REPO_BYTES).contains(&repo.len())
+        && repo_bytes[0].is_ascii_alphanumeric()
+        && !repo.contains("..")
+        && !repo.to_ascii_lowercase().ends_with(".git")
+        && repo_bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if !owner_ok || !repo_ok {
+        return Err(format!(
+            "ui.feedback.github_repo '{trimmed}' must be a valid GitHub 'owner/repo' slug"
+        ));
+    }
+    Ok(format!("{owner}/{repo}"))
+}
+
+/// Extracts and validates `[ui.feedback].{default_destination, github_repo}` from a parsed `[ui]`
+/// config value, defaulting to `github` and `danielsuo/impromptu` when unset.
+pub fn extract_ui_feedback_routing(ui: Option<&Value>) -> Result<FeedbackRoutingConfig, String> {
+    let mut routing = FeedbackRoutingConfig::default();
+    let Some(ui_val) = ui.filter(|v| !v.is_null()) else {
+        return Ok(routing);
+    };
+    let ui_obj = ui_val.as_object().ok_or_else(|| "[ui] must be an object/table".to_string())?;
+    let Some(fb_val) = ui_obj.get("feedback").filter(|v| !v.is_null()) else {
+        return Ok(routing);
+    };
+    let fb_obj =
+        fb_val.as_object().ok_or_else(|| "[ui.feedback] must be an object/table".to_string())?;
+    if let Some(dest) = fb_obj.get("default_destination").filter(|v| !v.is_null()) {
+        let raw = dest
+            .as_str()
+            .ok_or_else(|| "ui.feedback.default_destination must be a string".to_string())?;
+        routing.default_destination = validate_feedback_destination(raw)?;
+    }
+    if let Some(repo) = fb_obj.get("github_repo").filter(|v| !v.is_null()) {
+        let raw =
+            repo.as_str().ok_or_else(|| "ui.feedback.github_repo must be a string".to_string())?;
+        routing.github_repo = validate_feedback_github_repo(raw)?;
+    }
+    Ok(routing)
+}
+
+/// Loads and validates `[ui.feedback].{default_destination, github_repo}` from the optional
+/// explicit config path (or default config file when present).
+pub fn load_ui_feedback_routing(cfg_p: Option<&Path>) -> Result<FeedbackRoutingConfig, String> {
+    let Some(p) = resolve_config_path(cfg_p) else {
+        return Ok(FeedbackRoutingConfig::default());
+    };
+    let ui: Value = try_load_config_section(&p, "ui")?;
+    extract_ui_feedback_routing(Some(&ui))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct UiFeedbackTomlConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_destination: Option<FeedbackDestination>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_repo: Option<String>,
     pub script: Option<String>,
     pub args: Vec<String>,
     pub timeout_secs: Option<u64>,
@@ -673,6 +834,9 @@ pub(crate) fn load_ui_settings(cfg_p: Option<&Path>) -> Result<UiTomlConfig, Str
     validate_ui_views_map(&cfg.views)?;
     if let Some(ref raw_ch) = cfg.feedback.channel {
         cfg.feedback.channel = Some(validate_feedback_channel(raw_ch)?);
+    }
+    if let Some(ref raw_repo) = cfg.feedback.github_repo {
+        cfg.feedback.github_repo = Some(validate_feedback_github_repo(raw_repo)?);
     }
     cfg.push.normalize_and_validate()?;
     Ok(cfg)
@@ -907,6 +1071,7 @@ pub fn validate_ui_settings_value(ui: &Value) -> Result<(), String> {
             if let Some(script) = fb_obj.get("script") {
                 validate_non_empty_opt_string(script, "ui.feedback.script")?;
             }
+            extract_ui_feedback_routing(Some(ui))?;
             if let Some(args) = fb_obj.get("args") {
                 if !args.is_null() {
                     let arr = args
@@ -1159,16 +1324,37 @@ mod tests {
             serialized.get("channel").is_none(),
             "None channel must be omitted when serialized: {serialized}"
         );
+        assert!(
+            serialized.get("default_destination").is_none(),
+            "None default_destination must be omitted when serialized: {serialized}"
+        );
+        assert!(
+            serialized.get("github_repo").is_none(),
+            "None github_repo must be omitted when serialized: {serialized}"
+        );
         let dir = tempfile::tempdir().unwrap();
         let bad_cfg = dir.path().join("bad_fb_ch.toml");
         std::fs::write(&bad_cfg, "[ui.feedback]\nchannel = \"bad\\nchan\"\n").unwrap();
         assert!(load_ui_settings(Some(&bad_cfg)).is_err());
         let ok_cfg = dir.path().join("ok_fb_ch.toml");
-        std::fs::write(&ok_cfg, "[ui.feedback]\nchannel = \" imp::flywheel \"\n").unwrap();
+        std::fs::write(
+            &ok_cfg,
+            "[ui.feedback]\nchannel = \" imp::flywheel \"\ndefault_destination = \" impromptu \"\ngithub_repo = \" acme/imp-fork \"\n",
+        )
+        .unwrap();
+        let loaded_ok = load_ui_settings(Some(&ok_cfg)).unwrap();
+        assert_eq!(loaded_ok.feedback.channel.as_deref(), Some("imp::flywheel"));
         assert_eq!(
-            load_ui_settings(Some(&ok_cfg)).unwrap().feedback.channel.as_deref(),
-            Some("imp::flywheel")
+            loaded_ok.feedback.default_destination,
+            Some(FeedbackDestination::Impromptu)
         );
+        assert_eq!(loaded_ok.feedback.github_repo.as_deref(), Some("acme/imp-fork"));
+        let bad_repo_cfg = dir.path().join("bad_fb_repo.toml");
+        std::fs::write(&bad_repo_cfg, "[ui.feedback]\ngithub_repo = \"../evil\"\n").unwrap();
+        assert!(load_ui_settings(Some(&bad_repo_cfg)).is_err());
+        let bad_dest_cfg = dir.path().join("bad_fb_dest.toml");
+        std::fs::write(&bad_dest_cfg, "[ui.feedback]\ndefault_destination = \"other\"\n").unwrap();
+        assert!(load_ui_settings(Some(&bad_dest_cfg)).is_err());
         let default_ui = load_ui_settings(None).unwrap();
         assert_eq!(default_ui.core.developer_mode, None);
         assert_eq!(default_ui.feedback.channel, None);

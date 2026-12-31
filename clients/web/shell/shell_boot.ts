@@ -23,9 +23,21 @@ export interface PluginManifest {
   readonly enabled?: unknown;
   readonly feedback_channel?: unknown;
   readonly feedbackChannel?: unknown;
+  readonly feedback_default_destination?: unknown;
+  readonly feedbackDefaultDestination?: unknown;
+  readonly feedback_github_repo?: unknown;
+  readonly feedbackGitHubRepo?: unknown;
+}
+
+interface FeedbackBootSeed {
+  readonly feedbackChannel?: string;
+  readonly feedbackDefaultDestination?: 'github' | 'impromptu';
+  readonly feedbackGitHubRepo?: string;
 }
 
 const FEEDBACK_CHANNEL_RE = /^[a-z0-9][a-z0-9_-]*(?:::[a-z0-9][a-z0-9_-]*)?$/;
+const FEEDBACK_GH_OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+const FEEDBACK_GH_REPO_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const MAX_FEEDBACK_CHANNEL_LEN = 64;
 
 const normalizeFeedbackChannel = (raw: unknown): string | undefined => {
@@ -33,6 +45,37 @@ const normalizeFeedbackChannel = (raw: unknown): string | undefined => {
   const clean = raw.trim().toLowerCase();
   if (!clean || clean.length > MAX_FEEDBACK_CHANNEL_LEN || !FEEDBACK_CHANNEL_RE.test(clean)) return undefined;
   return clean;
+};
+
+const normalizeFeedbackDest = (raw: unknown): 'github' | 'impromptu' | undefined => {
+  if (typeof raw !== 'string' || /[\x00-\x1f\x7f]/.test(raw)) return undefined;
+  const clean = raw.trim().toLowerCase();
+  return clean === 'github' || clean === 'impromptu' ? clean : undefined;
+};
+
+const normalizeFeedbackRepo = (raw: unknown): string | undefined => {
+  if (typeof raw !== 'string' || /[\x00-\x1f\x7f]/.test(raw)) return undefined;
+  const clean = raw.trim();
+  const slash = clean.indexOf('/');
+  if (slash <= 0 || clean.indexOf('/', slash + 1) !== -1) return undefined;
+  const owner = clean.slice(0, slash);
+  const repo = clean.slice(slash + 1);
+  if (!FEEDBACK_GH_OWNER_RE.test(owner) || owner.includes('--')) return undefined;
+  if (!FEEDBACK_GH_REPO_RE.test(repo) || repo.includes('..') || repo.toLowerCase().endsWith('.git')) return undefined;
+  return `${owner}/${repo}`;
+};
+
+const readFeedbackSeed = (src: Record<string, unknown>): FeedbackBootSeed => {
+  const feedbackChannel = normalizeFeedbackChannel(src['feedbackChannel'] ?? src['feedback_channel']);
+  const feedbackDefaultDestination = normalizeFeedbackDest(
+    src['feedbackDefaultDestination'] ?? src['feedback_default_destination'],
+  );
+  const feedbackGitHubRepo = normalizeFeedbackRepo(src['feedbackGitHubRepo'] ?? src['feedback_github_repo']);
+  return {
+    ...(feedbackChannel ? { feedbackChannel } : {}),
+    ...(feedbackDefaultDestination ? { feedbackDefaultDestination } : {}),
+    ...(feedbackGitHubRepo ? { feedbackGitHubRepo } : {}),
+  };
 };
 
 const isRec = (v: unknown): v is Record<string, unknown> =>
@@ -231,7 +274,7 @@ interface HeadlessDirectBoot {
 const seedGlobalDirectStoreConfig = (
   basePath: string,
   ctx: HeadlessDirectBoot['ctx'],
-  feedbackChannel?: string,
+  feedback?: FeedbackBootSeed,
 ): Record<string, unknown> => {
   const bp = (ctx.basePath || basePath).replace(/\/+$/, '');
   const bpStores = bp.startsWith('/') ? `${bp}/stores/` : '';
@@ -246,7 +289,7 @@ const seedGlobalDirectStoreConfig = (
   const seeded: Record<string, unknown> = {
     stores,
     ...(activeStoreId ? { activeStoreId } : {}),
-    ...(feedbackChannel ? { feedbackChannel } : {}),
+    ...feedback,
   };
   (globalThis as Record<string, unknown>)['__impDirectStoreConfig'] = seeded;
   return seeded;
@@ -306,10 +349,8 @@ const initDirectStoreHeadless = async (
       ctx.close();
       return null;
     }
-    const cfgFeedbackChannel = isRec(preloadedRaw)
-      ? normalizeFeedbackChannel(preloadedRaw['feedbackChannel'] ?? preloadedRaw['feedback_channel'])
-      : undefined;
-    const seededCfg = seedGlobalDirectStoreConfig(opts.baseUrl, ctx, cfgFeedbackChannel);
+    const cfgFeedback = isRec(preloadedRaw) ? readFeedbackSeed(preloadedRaw) : undefined;
+    const seededCfg = seedGlobalDirectStoreConfig(opts.baseUrl, ctx, cfgFeedback);
     let fallbackRes: Extract<import('./direct_store_boot.js').AutoStoreBootResult, { readonly mode: 'direct' }> | null = null;
     let disposed = false;
     return {
@@ -748,10 +789,12 @@ export const bootStaticShell = async (opts: BootStaticShellOptions = {}): Promis
   }
   if (mf) {
     w['__impBootPlugins'] = mf;
-    const mfChannel = normalizeFeedbackChannel(mf.feedbackChannel ?? mf.feedback_channel);
     const seededCfg = directBootResolved?.seededCfg;
-    if (mfChannel && seededCfg && !seededCfg['feedbackChannel']) {
-      seededCfg['feedbackChannel'] = mfChannel;
+    if (seededCfg) {
+      const mfFeedback = readFeedbackSeed(mf as Record<string, unknown>);
+      for (const [k, v] of Object.entries(mfFeedback)) {
+        if (v && !seededCfg[k]) seededCfg[k] = v;
+      }
     }
   }
   await loadCss(mf);

@@ -1500,6 +1500,8 @@ describe('shell_boot full Workbench direct-store boot & edge cases', () => {
             return new Response(JSON.stringify({
               default_store: 'main',
               feedback_channel: '  ops::feedback  ',
+              feedback_default_destination: '  impromptu ',
+              feedback_github_repo: '  acme-org/impromptu-fork  ',
               stores: [{ id: 'main', url: '/stores/main', proxied: true }],
             }), { status: 200, headers: { 'content-type': 'application/json' } });
           }
@@ -1522,6 +1524,8 @@ describe('shell_boot full Workbench direct-store boot & edge cases', () => {
       });
       assert.equal(h.win['__impBootPlugins'], undefined);
       assert.equal(cfgAtImport?.['feedbackChannel'], 'ops::feedback');
+      assert.equal(cfgAtImport?.['feedbackDefaultDestination'], 'impromptu');
+      assert.equal(cfgAtImport?.['feedbackGitHubRepo'], 'acme-org/impromptu-fork');
       assert.equal(
         ((globalThis as Record<string, unknown>)['__impDirectStoreConfig'] as Record<string, unknown> | undefined)?.['feedbackChannel'],
         'ops::feedback',
@@ -1563,6 +1567,8 @@ describe('shell_boot full Workbench direct-store boot & edge cases', () => {
             return new Response(JSON.stringify({
               default_store: 'main',
               feedback_channel: 'bad\nchannel',
+              feedback_default_destination: 'slack',
+              feedback_github_repo: 'https://evil.example/a/b',
               stores: [{ id: 'main', url: '/stores/main', proxied: true }],
             }), { status: 200, headers: { 'content-type': 'application/json' } });
           }
@@ -1572,6 +1578,8 @@ describe('shell_boot full Workbench direct-store boot & edge cases', () => {
               asset_manifest_hash: 'aaaa1111bbbb2222',
               feedback_destination: true,
               feedback_channel: 'imp::flywheel',
+              feedback_default_destination: 'github',
+              feedback_github_repo: 'danielsuo/impromptu',
               enabled: [{ name: 'workbench', bootUrl: wbBootUrl }],
               disabled: [],
             }), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -1584,6 +1592,8 @@ describe('shell_boot full Workbench direct-store boot & edge cases', () => {
         },
       });
       assert.equal(cfgAtImport2?.['feedbackChannel'], 'imp::flywheel');
+      assert.equal(cfgAtImport2?.['feedbackDefaultDestination'], 'github');
+      assert.equal(cfgAtImport2?.['feedbackGitHubRepo'], 'danielsuo/impromptu');
       disposeMf?.();
       disposeMf = null;
       assert.equal((globalThis as Record<string, unknown>)['__impDirectStoreConfig'], undefined);

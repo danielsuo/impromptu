@@ -2927,6 +2927,7 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
           // Submit MUST refuse to upload the un-redacted capture (0 POSTs) and surface an error toast
           // with Reopen recovery preserving the unsent draft!
           let failClosedBlocked = false;
+          dlg.querySelector('[data-destination="impromptu"]')?.click();
           if (annot && typeof annot.exportBlob === 'function') {
             const origExport = annot.exportBlob.bind(annot);
             annot.exportBlob = async () => { throw new Error('simulated export failure'); };
@@ -3441,6 +3442,7 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
           const detNative = dlg.querySelector('imp-textarea[aria-label="Details"] textarea');
           detNative.value = 'Submitted via Mod+Enter with DPR-2 annotated PNG.';
           detNative.dispatchEvent(new Event('input', { bubbles: true }));
+          dlg.querySelector('[data-destination="impromptu"]')?.click();
           detNative.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
 
           for (let i = 0; i < 80; i++) {
@@ -3712,6 +3714,7 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
         sumHost2.value = longTitle;
         sumNative2.value = longTitle;
         sumNative2.dispatchEvent(new Event('input', { bubbles: true }));
+        dlg2.querySelector('[data-destination="impromptu"]')?.click();
         const send2 = dlg2.querySelector('[data-action="submit"]');
         (send2.querySelector('button') || send2).click();
         for (let i = 0; i < 80; i++) {
@@ -3734,6 +3737,7 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
         sumHost3.value = 'Text-only feedback without screenshot';
         sumNative3.value = 'Text-only feedback without screenshot';
         sumNative3.dispatchEvent(new Event('input', { bubbles: true }));
+        dlg3.querySelector('[data-destination="impromptu"]')?.click();
         const send3 = dlg3.querySelector('[data-action="submit"]');
         (send3.querySelector('button') || send3).click();
         for (let i = 0; i < 80; i++) {
@@ -4070,6 +4074,7 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
           sumHost.value = 'Instant optimistic dismiss test';
           sumNative.value = 'Instant optimistic dismiss test';
           sumNative.dispatchEvent(new Event('input', { bubbles: true }));
+          dlg.querySelector('[data-destination="impromptu"]')?.click();
           const sendBtn = dlg.querySelector('[data-action="submit"]');
           const nativeSend = sendBtn.querySelector('button') || sendBtn;
 
@@ -4158,6 +4163,7 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
           sumHost.value = 'Draft preserved on 400 error';
           sumNative.value = 'Draft preserved on 400 error';
           sumNative.dispatchEvent(new Event('input', { bubbles: true }));
+          dlg.querySelector('[data-destination="impromptu"]')?.click();
           const sendBtn = dlg.querySelector('[data-action="submit"]');
           (sendBtn.querySelector('button') || sendBtn).click();
 
@@ -4217,6 +4223,7 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
           sumHost.value = 'Reduced motion instant dismiss';
           sumNative.value = 'Reduced motion instant dismiss';
           sumNative.dispatchEvent(new Event('input', { bubbles: true }));
+          dlg.querySelector('[data-destination="impromptu"]')?.click();
           const t0 = performance.now();
           const sendBtn = dlg.querySelector('[data-action="submit"]');
           (sendBtn.querySelector('button') || sendBtn).click();

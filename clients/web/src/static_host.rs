@@ -27,7 +27,10 @@ use crate::frame::{
     FrameMintRequest, FrameRegistry, ParsedFrameSrcUrl, MAX_FRAME_MINT_BODY_BYTES,
 };
 use crate::logo::{render_logo_asset, render_logo_svg, LogoAsset, LogoColors};
-use crate::settings::{normalize_base_path, prefix_base_path, strip_base_path, validate_cors_origin, IpCidr};
+use crate::settings::{
+    normalize_base_path, prefix_base_path, strip_base_path, validate_cors_origin,
+    validate_feedback_github_repo, FeedbackDestination, IpCidr, DEFAULT_FEEDBACK_GITHUB_REPO,
+};
 use crate::tailscale::has_forbidden_pair_query_param;
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, OriginalUri, Path as AxumPath, Request, State};
@@ -190,6 +193,11 @@ pub struct StaticUiConfig {
     pub trusted_proxies: Vec<IpCidr>, pub frame_rate_limit: FrameRateLimitConfig,
     /// Optional validated non-secret chat channel for in-app UI feedback (`[ui.feedback].channel`).
     pub feedback_channel: Option<String>,
+    /// Default destination selected in the Feedback modal (`[ui.feedback].default_destination`).
+    pub feedback_default_destination: FeedbackDestination,
+    /// Optional validated GitHub `owner/repo` slug for Feedback issues (`[ui.feedback].github_repo`;
+    /// defaults to [`DEFAULT_FEEDBACK_GITHUB_REPO`]).
+    pub feedback_github_repo: Option<String>,
     /// Optional sanitized SingleUser owner display name exposed on `/api/mvp/plugins` (`None` on `MultiUser`).
     pub user_name: Option<String>,
 }
@@ -203,8 +211,32 @@ impl Default for StaticUiConfig {
             ui_version: env!("CARGO_PKG_VERSION").into(), asset_manifest_hash: "none".into(),
             max_proxy_body_bytes: DEFAULT_MAX_PROXY_BODY_BYTES, proxy_connect_timeout: Duration::from_secs(10),
             trusted_proxies: Vec::new(), frame_rate_limit: FrameRateLimitConfig::default(),
-            feedback_channel: None, user_name: None,
+            feedback_channel: None,
+            feedback_default_destination: FeedbackDestination::Github,
+            feedback_github_repo: None,
+            user_name: None,
         }
+    }
+}
+
+/// Validated non-secret feedback routing metadata surfaced on `/config.json` and `/api/mvp/plugins`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StaticFeedbackMeta {
+    pub(super) channel: Option<String>,
+    pub(super) default_destination: FeedbackDestination,
+    pub(super) github_repo: String,
+}
+
+impl StaticFeedbackMeta {
+    pub(super) fn insert_into(&self, obj: &mut serde_json::Map<String, serde_json::Value>) {
+        if let Some(ref ch) = self.channel {
+            obj.insert("feedback_channel".into(), serde_json::json!(ch));
+        }
+        obj.insert(
+            "feedback_default_destination".into(),
+            serde_json::json!(self.default_destination.as_str()),
+        );
+        obj.insert("feedback_github_repo".into(), serde_json::json!(self.github_repo));
     }
 }
 
@@ -319,6 +351,18 @@ impl StaticUiHostBuilder {
             .map(validate_static_feedback_channel)
             .transpose()
             .map_err(StaticUiHostError::InvalidConfig)?;
+        let feedback_github_repo = cfg
+            .feedback_github_repo
+            .as_deref()
+            .map(validate_feedback_github_repo)
+            .transpose()
+            .map_err(StaticUiHostError::InvalidConfig)?
+            .unwrap_or_else(|| DEFAULT_FEEDBACK_GITHUB_REPO.to_string());
+        let feedback = StaticFeedbackMeta {
+            channel: feedback_channel,
+            default_destination: cfg.feedback_default_destination,
+            github_repo: feedback_github_repo,
+        };
         let user_name = match cfg.user_name.as_deref() {
             Some(raw) => Some(sanitize_static_user_name(raw).ok_or_else(|| {
                 StaticUiHostError::InvalidConfig(
@@ -367,7 +411,7 @@ impl StaticUiHostBuilder {
             &base_path,
             &stores,
             cfg.default_store.as_deref(),
-            feedback_channel.as_deref(),
+            &feedback,
         );
         let version_json = build_version_json(&cfg.ui_version, &cfg.asset_manifest_hash);
         let mvp_raw = embedded.get("mvp_plugins.json").map(|(b, _)| b.clone()).unwrap_or_else(|| {
@@ -377,7 +421,7 @@ impl StaticUiHostBuilder {
                 &base_path,
                 &embedded,
                 &pack_state,
-                feedback_channel.as_deref(),
+                &feedback,
                 user_name.as_deref(),
             )
         });
@@ -389,7 +433,7 @@ impl StaticUiHostBuilder {
                     ui_version: &cfg.ui_version,
                     manifest_hash: &cfg.asset_manifest_hash,
                     default_store: cfg.default_store.clone(),
-                    feedback_channel: feedback_channel.clone(),
+                    feedback: feedback.clone(),
                     user_name: user_name.clone(),
                 },
                 &pack_state,

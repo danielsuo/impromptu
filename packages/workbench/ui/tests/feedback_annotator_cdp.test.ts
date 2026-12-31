@@ -2031,6 +2031,7 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
       cdp,
       `
       const dlg = document.querySelector('#workbench-feedback-dialog');
+      dlg.querySelector('[data-destination="impromptu"]')?.click();
       const sumHost = dlg.querySelector('imp-input[aria-label="Summary"]');
       const sum = sumHost.querySelector('input');
       const detHost = dlg.querySelector('imp-textarea[aria-label="Details"]');
@@ -2154,6 +2155,7 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
     await evalJson(
       cdp,
       `
+      document.querySelector('#workbench-feedback-dialog [data-destination="impromptu"]')?.click();
       const sum = document.querySelector('#workbench-feedback-dialog imp-input[aria-label="Summary"] input');
       sum.focus();
       sum.value = 'Mac Cmd+Enter test';

@@ -442,7 +442,7 @@ pub(super) fn build_discovery_json(
     base_path: &str,
     stores: &[super::StoreEndpoint],
     default_store: Option<&str>,
-    feedback_channel: Option<&str>,
+    feedback: &super::StaticFeedbackMeta,
 ) -> (Bytes, Bytes) {
     let hello = Bytes::from(
         serde_json::json!({
@@ -468,10 +468,8 @@ pub(super) fn build_discovery_json(
         "default_store": default_store,
         "stores": stores,
     });
-    if let Some(ch) = feedback_channel {
-        if let Some(obj) = config_val.as_object_mut() {
-            obj.insert("feedback_channel".into(), serde_json::json!(ch));
-        }
+    if let Some(obj) = config_val.as_object_mut() {
+        feedback.insert_into(obj);
     }
     let config = Bytes::from(config_val.to_string());
     (hello, config)

@@ -393,7 +393,7 @@ describe('Feedback tap preserves and captures open overlays (task-187)', { skip:
       const mpPx = await sampleBoth(...mpPt);
       const expectedUrl = await ev<string>(`return window.__impWorkbench.feedback.lastCapture.peek().dataUrl;`);
       for (const px of [mpPx.raw, mpPx.preview]) assert.ok(px[0]! > 130 && px[1]! < 70 && px[2]! > 170, `modal popover px ${px}`);
-      const fbToast0 = await ev<{ tone: string; msg: string; dur: number }>(`const d=document.querySelector('#workbench-feedback-dialog'),i=d.querySelector('imp-input input');i.value='overlay check';i.dispatchEvent(new Event('input',{bubbles:true}));d.querySelector('[data-action="submit"]')?.click();const t=[...document.querySelectorAll('imp-toast')].filter(e=>!e.dismissed).at(-1);window.__fbWt=t;return{tone:t?.tone??'',msg:t?.message??'',dur:t?.duration??-1};`);
+      const fbToast0 = await ev<{ tone: string; msg: string; dur: number }>(`const d=document.querySelector('#workbench-feedback-dialog'),i=d.querySelector('imp-input input');d.querySelector('[data-destination="impromptu"]')?.click();i.value='overlay check';i.dispatchEvent(new Event('input',{bubbles:true}));d.querySelector('[data-action="submit"]')?.click();const t=[...document.querySelectorAll('imp-toast')].filter(e=>!e.dismissed).at(-1);window.__fbWt=t;return{tone:t?.tone??'',msg:t?.message??'',dur:t?.duration??-1};`);
       assert.deepEqual(fbToast0, { tone: 'info', msg: 'Sending feedback\u2026', dur: 0 });
       await waitFbClosed();
       for (let i = 0; i < 40 && !heldFbReqId; i++) await new Promise((r) => setTimeout(r, 25));
@@ -549,6 +549,7 @@ describe('Feedback tap preserves and captures open overlays (task-187)', { skip:
           const openSync = Boolean(d2?.open && d2.dialogElement?.open);
           const i2 = d2?.querySelector('imp-input input');
           if (i2) { i2.value = 'fast-submit'; i2.dispatchEvent(new Event('input', { bubbles: true })); }
+          d2?.querySelector('[data-destination="impromptu"]')?.click();
           d2?.querySelector('[data-action="submit"]')?.click();
           const dismissedWhilePending = Boolean(d2 && !d2.open && holdBlob.length === 0);
           for (let i = 0; i < 100 && holdBlob.length === 0; i++) await new Promise(r => setTimeout(r, 20));
@@ -562,6 +563,7 @@ describe('Feedback tap preserves and captures open overlays (task-187)', { skip:
           d3?.querySelector('[data-action="remove-screenshot"]')?.click();
           const i3 = d3?.querySelector('imp-input input');
           if (i3) { i3.value = 'removed-submit'; i3.dispatchEvent(new Event('input', { bubbles: true })); }
+          d3?.querySelector('[data-destination="impromptu"]')?.click();
           d3?.querySelector('[data-action="submit"]')?.click();
           for (let i = 0; i < 80 && document.querySelector('imp-dialog[data-widget="workbench.feedback"]'); i++) await new Promise(r => setTimeout(r, 20));
 

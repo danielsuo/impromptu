@@ -475,6 +475,7 @@ describe('channel-only feedback button visibility and submit (task-191)', { skip
 
     const submitPt = await ev<{ x: number; y: number }>(`
       const d = document.querySelector('#workbench-feedback-dialog');
+      d.querySelector('[data-destination="impromptu"]')?.click();
       const host = d.querySelector('imp-input[aria-label="Summary"]');
       host.value = 'Channel-only feedback smoke';
       host.dispatchEvent(new Event('input', { bubbles: true }));
