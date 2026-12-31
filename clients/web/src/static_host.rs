@@ -317,10 +317,21 @@ impl fmt::Display for StaticUiHostError {
 }
 impl std::error::Error for StaticUiHostError {}
 
+pub use proxy::TAILSCALE_BRIDGE_TOKEN_HEADER;
+
+/// Request extension attached strictly by an `SO_PEERCRED`-verified Tailscale
+/// Serve Unix-domain socket listener (never on TCP connections).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedTailscaleUnixPeer {
+    pub uid: u32,
+}
+
 /// Builder for [`StaticUiHost`].
 pub struct StaticUiHostBuilder {
     config: StaticUiConfig, embedded: Vec<(String, Bytes)>,
     plugin_packs: Vec<EmbeddedPluginAssetPack>, enabled_plugins: Vec<String>, disabled_plugins: Vec<String>,
+    #[cfg(unix)]
+    tailscale_unix_upstream: Option<(String, PathBuf, zeroize::Zeroizing<String>)>,
 }
 impl StaticUiHostBuilder {
     /// Registers one embedded asset (e.g. `"index.html"`, `"imp-frame.html"`, `"assets/<h>/a.js"`).
@@ -340,6 +351,19 @@ impl StaticUiHostBuilder {
     /// Disables the named plugins on this host (omitted from `enabled[]` and capability gates).
     pub fn disabled_plugins<S: Into<String>>(mut self, names: impl IntoIterator<Item = S>) -> Self {
         self.disabled_plugins.extend(names.into_iter().map(Into::into)); self
+    }
+    /// Registers an internal Unix-domain socket bridge for proxying requests to
+    /// `store_id` strictly when the incoming request carries [`VerifiedTailscaleUnixPeer`].
+    #[cfg(unix)]
+    pub fn tailscale_unix_upstream(
+        mut self,
+        store_id: impl Into<String>,
+        socket_path: impl Into<PathBuf>,
+        bridge_token: impl Into<String>,
+    ) -> Self {
+        self.tailscale_unix_upstream =
+            Some((store_id.into(), socket_path.into(), zeroize::Zeroizing::new(bridge_token.into())));
+        self
     }
     /// Validates all configuration at the boundary and constructs a [`StaticUiHost`].
     pub fn build(self) -> Result<StaticUiHost, StaticUiHostError> {
@@ -444,13 +468,23 @@ impl StaticUiHostBuilder {
         let mvp_etag = weak_etag(&mvp_raw).ok_or_else(|| StaticUiHostError::InvalidConfig("bad mvp etag".into()))?;
         let embedded_packed_plugins = pack_state.packed_plugins;
         let proxy_client = (!cfg.proxy_stores.is_empty()).then(|| Client::builder().redirect(Policy::none()).no_proxy().connect_timeout(cfg.proxy_connect_timeout).build().map_err(|e| StaticUiHostError::HttpClient(e.to_string()))).transpose()?;
+        #[cfg(unix)]
+        let tailscale_unix_upstream = self
+            .tailscale_unix_upstream
+            .map(|(id, sock, tok)| {
+                proxy::TailscaleUnixUpstream::build(id, &sock, tok, &cfg.proxy_stores, cfg.proxy_connect_timeout)
+            })
+            .transpose()?;
         Ok(StaticUiHost { state: Arc::new(HostState {
             base_path, ui_dir, overlay, boot_id, probe_json, embedded, embedded_plugins,
             embedded_packed_plugins,
             shell_csp, shell_csp_connect, shell_script_hashes, pair_csp_connect,
             stores, default_store: cfg.default_store, hello_json, config_json, version_json,
             mvp_plugins_json: (mvp_raw, mvp_etag), manifest, frames: FrameRegistry::default(),
-            proxy_stores: cfg.proxy_stores, proxy_client, max_proxy_body_bytes: cfg.max_proxy_body_bytes,
+            proxy_stores: cfg.proxy_stores, proxy_client,
+            #[cfg(unix)]
+            tailscale_unix_upstream,
+            max_proxy_body_bytes: cfg.max_proxy_body_bytes,
             trusted_proxies: cfg.trusted_proxies, frame_limiter: Mutex::new(rate_limit::FrameRateLimiter::new(cfg.frame_rate_limit)),
             disk_etags: Mutex::new(DiskEtagCache::default()),
             css_bundle_cache: Mutex::new(None),
@@ -467,7 +501,11 @@ pub struct StaticUiHost { state: Arc<HostState> }
 impl StaticUiHost {
     /// Starts building a [`StaticUiHost`] from `config`.
     pub fn builder(config: StaticUiConfig) -> StaticUiHostBuilder {
-        StaticUiHostBuilder { config, embedded: Vec::new(), plugin_packs: Vec::new(), enabled_plugins: Vec::new(), disabled_plugins: Vec::new() }
+        StaticUiHostBuilder {
+            config, embedded: Vec::new(), plugin_packs: Vec::new(), enabled_plugins: Vec::new(), disabled_plugins: Vec::new(),
+            #[cfg(unix)]
+            tailscale_unix_upstream: None,
+        }
     }
     /// Returns the declarative store descriptors advertised in `GET /api/hello`.
     pub fn stores(&self) -> &[StoreEndpoint] { &self.state.stores }
@@ -477,7 +515,7 @@ impl StaticUiHost {
     /// Builds an [`axum::Router`] serving static assets, `<imp-frame>`, and optional proxy routes.
     pub fn router(&self) -> Router {
         let mut r = Router::new()
-            .route("/", get(handle_asset)).route("/index.html", get(handle_asset)).route("/shell.html", get(handle_asset))
+            .route("/", get(handle_root)).route("/index.html", get(handle_asset)).route("/shell.html", get(handle_asset))
             .route("/sw.js", get(handle_asset)).route("/manifest.webmanifest", get(handle_asset))
             .route("/assets", get(handle_asset).options(handle_asset_options))
             .route("/assets/{*rest}", get(handle_asset).options(handle_asset_options))
@@ -493,7 +531,11 @@ impl StaticUiHost {
             .route("/.well-known/impromptu", get(handle_hello))
             .merge(Router::new().route("/api/frame", post(handle_post_frame_cap)).layer(DefaultBodyLimit::max(MAX_FRAME_MINT_BODY_BYTES)));
         if self.proxy_enabled() {
-            r = r.route("/stores/{store_id}", any(proxy::handle_proxy)).route("/stores/{store_id}/", any(proxy::handle_proxy)).route("/stores/{store_id}/{*rest}", any(proxy::handle_proxy));
+            r = r
+                .route("/api/auth/pair/web", post(proxy::handle_primary_pair_web))
+                .route("/stores/{store_id}", any(proxy::handle_proxy))
+                .route("/stores/{store_id}/", any(proxy::handle_proxy))
+                .route("/stores/{store_id}/{*rest}", any(proxy::handle_proxy));
         }
         let inner = r.fallback(handle_fallback).layer(middleware::from_fn_with_state(Arc::clone(&self.state), cap_asset_mw)).with_state(Arc::clone(&self.state));
         if self.state.base_path.is_empty() { inner } else {
@@ -555,6 +597,8 @@ pub(super) struct HostState {
     hello_json: Bytes, config_json: Bytes, version_json: Bytes, mvp_plugins_json: (Bytes, HeaderValue),
     manifest: AssetManifest, frames: FrameRegistry,
     proxy_stores: BTreeMap<String, Url>, proxy_client: Option<Client>,
+    #[cfg(unix)]
+    tailscale_unix_upstream: Option<proxy::TailscaleUnixUpstream>,
     max_proxy_body_bytes: usize, trusted_proxies: Vec<IpCidr>,
     frame_limiter: Mutex<rate_limit::FrameRateLimiter>, disk_etags: Mutex<DiskEtagCache>,
     css_bundle_cache: Mutex<Option<CachedCssBundles>>,
@@ -1030,6 +1074,18 @@ fn serve_bytes_with_gzip_policy(
         }
     }
     Ok(resp)
+}
+
+async fn handle_root(State(state): State<Arc<HostState>>, OriginalUri(uri): OriginalUri, req: Request) -> Result<Response, StatusCode> {
+    if proxy::has_pair_query(uri.query()) {
+        if let Some(store_id) = proxy::primary_proxy_store(&state) {
+            // Forward only the bare `pair=` marker so the raw bootstrap token is never
+            // echoed, logged, or burned on GET/HEAD (INV-CLOUD-05).
+            return proxy::proxy_to_store(&state, store_id, "", Some("pair="), req).await;
+        }
+    }
+    let rel_path = rel_req_path(&state, &uri)?;
+    serve_resolved_asset(&state, req.method(), req.headers(), rel_path, resolve_asset_route(rel_path)?).await
 }
 
 async fn handle_asset(State(state): State<Arc<HostState>>, method: Method, OriginalUri(uri): OriginalUri, headers: HeaderMap) -> Result<Response, StatusCode> {
@@ -1678,8 +1734,9 @@ async fn handle_frame(State(state): State<Arc<HostState>>, OriginalUri(uri): Ori
     render_static_frame_template(&raw)
 }
 
-async fn handle_post_frame_cap(State(state): State<Arc<HostState>>, ci: Option<Extension<ConnectInfo<SocketAddr>>>, tp: Option<Extension<TrustedProxy>>, headers: HeaderMap, Json(req): Json<FrameMintRequest>) -> Response {
-    let trusted = match rate_limit::check_request(&state.frame_limiter, ci.map(|Extension(c)| c.0.ip()), tp.map(|Extension(t)| t), &state.trusted_proxies, &headers) {
+async fn handle_post_frame_cap(State(state): State<Arc<HostState>>, ci: Option<Extension<ConnectInfo<SocketAddr>>>, tp: Option<Extension<TrustedProxy>>, ts: Option<Extension<VerifiedTailscaleUnixPeer>>, headers: HeaderMap, Json(req): Json<FrameMintRequest>) -> Response {
+    let eff_tp = tp.map(|Extension(t)| t).or_else(|| ts.map(|_| TrustedProxy(true)));
+    let trusted = match rate_limit::check_request(&state.frame_limiter, ci.map(|Extension(c)| c.0.ip()), eff_tp, &state.trusted_proxies, &headers) {
         Ok(t) => t, Err(retry) => return rate_limit::rate_limited_response(retry),
     };
     let err_json = |st, msg: String| json_resp(st, Bytes::from(serde_json::json!({ "error": msg }).to_string()));

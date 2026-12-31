@@ -3,12 +3,14 @@
 //! [`super::updater`].
 
 use super::{
-    ensure_private_dir_strict, lock_or_recover, LeadAgentSnapshot, LeadAgentState,
-    ManagedProcSnapshot, SuperviseLayout, SupervisorStatusState, AGENT_READY_TIMEOUT,
+    ensure_private_dir_strict, lock_or_recover, read_validated_secret_file,
+    resolve_supervised_store_backend, LeadAgentSnapshot, LeadAgentState, ManagedProcSnapshot,
+    SuperviseLayout, SupervisedStoreBackend, SupervisorStatusState, AGENT_READY_TIMEOUT,
     CHILD_GRACE_STOP_TIMEOUT, ENV_SUPERVISOR_AGENT_TOKEN, ENV_SUPERVISOR_DEVICE_AUTH_DIR,
     ENV_SUPERVISOR_LEAD_RUNTIME, ENV_SUPERVISOR_LOOPBACK_PROXY, ENV_SUPERVISOR_OWNER_TOKEN,
-    ENV_SUPERVISOR_WAKE_ROUTER, ENV_UPGRADE_SUPERVISOR_SOCK, MAX_RESTARTS_IN_WINDOW,
-    RESTART_WINDOW, STATE_READYZ_TIMEOUT, UI_READYZ_TIMEOUT,
+    ENV_SUPERVISOR_TS_BRIDGE_TOKEN, ENV_SUPERVISOR_TS_STORE_SOCK, ENV_SUPERVISOR_WAKE_ROUTER,
+    ENV_UPGRADE_SUPERVISOR_SOCK, MAX_RESTARTS_IN_WINDOW, RESTART_WINDOW, STATE_READYZ_TIMEOUT,
+    UI_READYZ_TIMEOUT,
 };
 use crate::runtime::config_provider::default_config_path;
 use crate::runtime::{scrub_std_child_env, write_file_atomic_mode, ChildProcessGroup};
@@ -445,11 +447,69 @@ fn spawn_and_await_json_banner_inner(
     Ok((child, banner))
 }
 
-pub(super) fn spawn_state_process(
+/// PostgreSQL DSN environment variables (which may embed passwords) stripped
+/// from supervised `ui`, `agent`, and `lead` children because they reach the
+/// store strictly over `imp state`'s loopback HTTP endpoint (or local SQLite).
+const POSTGRES_DSN_ENV_VARS: &[&str] = &[
+    impromptu_postgres_store::ENV_POSTGRES_URL,
+    crate::store_server::ENV_IMP_DATABASE_URL,
+    impromptu_postgres_store::ENV_POSTGRES_DIRECT_URL,
+    impromptu_postgres_store::ENV_POSTGRES_TARGET,
+    impromptu_postgres_store::ENV_DATABASE_URL,
+];
+
+fn strip_postgres_dsn_env(cmd: &mut Command) {
+    for key in POSTGRES_DSN_ENV_VARS {
+        cmd.env_remove(key);
+    }
+}
+
+fn socket_paths_collide(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let norm = |p: &Path| -> Option<PathBuf> {
+        let name = p.file_name()?;
+        let parent = p.parent().filter(|d| !d.as_os_str().is_empty())?;
+        Some(fs::canonicalize(parent).ok()?.join(name))
+    };
+    matches!((norm(a), norm(b)), (Some(na), Some(nb)) if na == nb)
+}
+
+fn apply_tailscale_bridge_env(
+    cmd: &mut Command,
+    layout: &SuperviseLayout,
+    auth_mode: &crate::store_server::SupervisedAuthMode,
+    ts_bridge_token: Option<&str>,
+) -> Result<(), String> {
+    let Some(ref ts) = auth_mode.tailscale_serve else {
+        cmd.env_remove(ENV_SUPERVISOR_TS_STORE_SOCK)
+            .env_remove(ENV_SUPERVISOR_TS_BRIDGE_TOKEN);
+        return Ok(());
+    };
+    let tok = ts_bridge_token.filter(|t| !t.is_empty()).ok_or_else(|| {
+        "supervised Tailscale identity_auth requires an ephemeral bridge token".to_string()
+    })?;
+    let bridge_sock = layout.tailscale_store_sock();
+    if socket_paths_collide(&ts.serve_socket, &bridge_sock) {
+        return Err(format!(
+            "store.http.auth.tailscale.serve_socket '{}' must not collide with internal bridge socket '{}'",
+            ts.serve_socket.display(),
+            bridge_sock.display()
+        ));
+    }
+    cmd.env(ENV_SUPERVISOR_TS_STORE_SOCK, &bridge_sock)
+        .env(ENV_SUPERVISOR_TS_BRIDGE_TOKEN, tok);
+    Ok(())
+}
+
+fn build_state_command(
     imp_bin: &Path,
     layout: &SuperviseLayout,
-    restarts: u64,
-) -> Result<(ManagedChild, String), String> {
+    compat: BinaryCliCompat,
+    ts_bridge_token: Option<&str>,
+) -> Result<(Command, SupervisedStoreBackend), String> {
+    let backend = resolve_supervised_store_backend(layout)?;
     let auth_mode = crate::store_server::resolve_supervised_auth_mode(
         layout.config_path.as_deref(),
         &layout.config_dir,
@@ -458,16 +518,16 @@ pub(super) fn spawn_state_process(
     if let Some(ref cfg) = layout.config_path {
         cmd.arg("--config").arg(cfg);
     }
-    let compat = probe_binary_cli_compat(imp_bin);
     let state_flag = if compat.state_flag { "--state" } else { "--store" };
     compat.push_service_subcommand(&mut cmd, "state");
+    if backend == SupervisedStoreBackend::Sqlite {
+        cmd.arg(state_flag).arg(&layout.store_path);
+    }
     cmd.args([
-        state_flag,
-        &layout.store_path.to_string_lossy(),
         "--http",
         "127.0.0.1:0",
         "--backend",
-        "sqlite",
+        backend.as_str(),
         "--auth-config",
         &layout.store_auth_config_path.to_string_lossy(),
         "--output-format",
@@ -482,9 +542,21 @@ pub(super) fn spawn_state_process(
     } else {
         cmd.env_remove(ENV_SUPERVISOR_DEVICE_AUTH_DIR);
     }
+    apply_tailscale_bridge_env(&mut cmd, layout, &auth_mode, ts_bridge_token)?;
+    Ok((cmd, backend))
+}
+
+pub(super) fn spawn_state_process(
+    imp_bin: &Path,
+    layout: &SuperviseLayout,
+    ts_bridge_token: Option<&str>,
+    restarts: u64,
+) -> Result<(ManagedChild, String), String> {
+    let compat = probe_binary_cli_compat(imp_bin);
+    let (cmd, backend) = build_state_command(imp_bin, layout, compat, ts_bridge_token)?;
 
     let log_path = layout.logs_dir.join("state.log");
-    let (child, banner) = spawn_and_await_json_banner(
+    let (mut child, banner) = spawn_and_await_json_banner(
         "state",
         "store",
         cmd,
@@ -492,7 +564,17 @@ pub(super) fn spawn_state_process(
         "listening",
         STATE_READYZ_TIMEOUT,
         restarts,
-    )?;
+    )
+    .map_err(|e| impromptu_store::redact_uri_passwords_in_text(&e))?;
+    if backend == SupervisedStoreBackend::Postgres {
+        let reported = banner["backend"].as_str().unwrap_or("");
+        if !reported.eq_ignore_ascii_case(SupervisedStoreBackend::Postgres.as_str()) {
+            child.stop_reverse_graceful();
+            return Err(format!(
+                "imp state booted backend '{reported}' instead of configured 'postgres'"
+            ));
+        }
+    }
     let url = banner["url"]
         .as_str()
         .map(str::to_string)
@@ -505,6 +587,7 @@ pub(super) fn spawn_ui_process(
     layout: &SuperviseLayout,
     store_url: &str,
     owner_token: Option<&str>,
+    ts_bridge_token: Option<&str>,
     restarts: u64,
 ) -> Result<(ManagedChild, String), String> {
     let auth_mode = crate::store_server::resolve_supervised_auth_mode(
@@ -550,6 +633,7 @@ pub(super) fn spawn_ui_process(
         .env_remove(ENV_SUPERVISOR_DEVICE_AUTH_DIR)
         .env_remove(ENV_SUPERVISOR_WAKE_ROUTER)
         .env_remove(ENV_SUPERVISOR_LEAD_RUNTIME);
+    strip_postgres_dsn_env(&mut cmd);
     if let Some(tok) = owner_token.filter(|_| {
         auth_mode.allow_auto_bearer && (effective_loopback || auth_mode.device_auth_dir.is_some())
     }) {
@@ -557,6 +641,7 @@ pub(super) fn spawn_ui_process(
     } else {
         cmd.env_remove(ENV_SUPERVISOR_OWNER_TOKEN);
     }
+    apply_tailscale_bridge_env(&mut cmd, layout, &auth_mode, ts_bridge_token)?;
 
     let log_path = layout.logs_dir.join("ui.log");
     let (mut child, banner) = spawn_and_await_json_banner(
@@ -625,7 +710,10 @@ pub(super) fn spawn_agent_process(
     .env_remove(ENV_SUPERVISOR_LOOPBACK_PROXY)
     .env_remove(ENV_SUPERVISOR_DEVICE_AUTH_DIR)
     .env_remove(ENV_SUPERVISOR_WAKE_ROUTER)
-    .env_remove(ENV_SUPERVISOR_LEAD_RUNTIME);
+    .env_remove(ENV_SUPERVISOR_LEAD_RUNTIME)
+    .env_remove(ENV_SUPERVISOR_TS_STORE_SOCK)
+    .env_remove(ENV_SUPERVISOR_TS_BRIDGE_TOKEN);
+    strip_postgres_dsn_env(&mut cmd);
 
     let log_path = layout.logs_dir.join("agent.log");
     let (mut child, _banner) = spawn_and_await_json_banner_inner(BannerSpawnSpec {
@@ -1165,12 +1253,14 @@ pub(super) fn evaluate_lead_provider_readiness(layout: &SuperviseLayout) -> Lead
     evaluate_lead_readiness_with(cfg_p, user_cfg_p, &secret_store, &probe)
 }
 
-fn spawn_lead_process(
+fn build_lead_command(
     imp_bin: &Path,
     layout: &SuperviseLayout,
     target: &LeadLaunchTarget,
-    restarts: u64,
-) -> Result<ManagedChild, String> {
+    store_url: Option<&str>,
+    state_flag: &str,
+) -> Result<Command, String> {
+    let backend = resolve_supervised_store_backend(layout)?;
     let mut cmd = Command::new(imp_bin);
     cmd.arg("run");
     if let Some(ref cfg) = target.config_path {
@@ -1178,10 +1268,21 @@ fn spawn_lead_process(
             cmd.arg("--config").arg(cfg);
         }
     }
-    let state_flag = if binary_supports_state_flag(imp_bin) { "--state" } else { "--store" };
-    cmd.arg(state_flag)
-        .arg(&layout.store_path)
-        .args(["--principal", "lead", "--role", "lead"]);
+    let http_token = match backend {
+        SupervisedStoreBackend::Sqlite => {
+            cmd.arg(state_flag).arg(&layout.store_path);
+            None
+        }
+        SupervisedStoreBackend::Postgres => {
+            let url = store_url.filter(|u| !u.trim().is_empty()).ok_or_else(|| {
+                "supervised postgres lead requires a running imp state HTTP URL".to_string()
+            })?;
+            let (agent_token, _) = read_validated_secret_file(&layout.agent_auth_secret_path)?;
+            cmd.arg(state_flag).arg(url);
+            Some(agent_token)
+        }
+    };
+    cmd.args(["--principal", "lead", "--role", "lead"]);
     if target.pass_model_flag {
         if let Some(ref model) = target.model {
             cmd.arg("--model").arg(model);
@@ -1195,8 +1296,15 @@ fn spawn_lead_process(
         .env_remove(ENV_SUPERVISOR_LOOPBACK_PROXY)
         .env_remove(ENV_SUPERVISOR_DEVICE_AUTH_DIR)
         .env_remove(ENV_SUPERVISOR_WAKE_ROUTER)
-        .env_remove(impromptu_store::STORE_AUTH_TOKEN_ENV)
-        .env_remove(impromptu_store::STORE_ENV_TOKEN);
+        .env_remove(ENV_SUPERVISOR_TS_STORE_SOCK)
+        .env_remove(ENV_SUPERVISOR_TS_BRIDGE_TOKEN)
+        .env_remove(impromptu_store::STORE_AUTH_TOKEN_ENV);
+    strip_postgres_dsn_env(&mut cmd);
+    if let Some(tok) = http_token {
+        cmd.env(impromptu_store::STORE_ENV_TOKEN, tok.as_str());
+    } else {
+        cmd.env_remove(impromptu_store::STORE_ENV_TOKEN);
+    }
     match target.kind {
         LeadTargetKind::AgentRuntime => {
             cmd.env(ENV_SUPERVISOR_LEAD_RUNTIME, &target.provider);
@@ -1205,6 +1313,18 @@ fn spawn_lead_process(
             cmd.env_remove(ENV_SUPERVISOR_LEAD_RUNTIME);
         }
     }
+    Ok(cmd)
+}
+
+fn spawn_lead_process(
+    imp_bin: &Path,
+    layout: &SuperviseLayout,
+    target: &LeadLaunchTarget,
+    store_url: Option<&str>,
+    restarts: u64,
+) -> Result<ManagedChild, String> {
+    let state_flag = if binary_supports_state_flag(imp_bin) { "--state" } else { "--store" };
+    let cmd = build_lead_command(imp_bin, layout, target, store_url, state_flag)?;
 
     let log_path = layout.logs_dir.join("lead.log");
     let (mut child, _banner) = spawn_and_await_json_banner(
@@ -1631,8 +1751,15 @@ impl LeadSupervisor {
                 let bin_clone = imp_bin.to_path_buf();
                 let layout_clone = layout.clone();
                 let target_clone = target.clone();
+                let store_url_clone = triad.state.as_ref().and_then(|s| s.url.clone());
                 let spawned = match tokio::task::spawn_blocking(move || {
-                    spawn_lead_process(&bin_clone, &layout_clone, &target_clone, next_restarts)
+                    spawn_lead_process(
+                        &bin_clone,
+                        &layout_clone,
+                        &target_clone,
+                        store_url_clone.as_deref(),
+                        next_restarts,
+                    )
                 })
                 .await
                 {
@@ -1769,15 +1896,19 @@ pub(super) fn check_child_exited(
 #[cfg(all(test, unix))]
 mod tests {
     use super::{
-        binary_supports_state_flag, evaluate_lead_readiness_with, is_plugin_setup_event_line,
-        probe_binary_cli_compat, read_file_stamp, read_log_tail_bounded, sanitize_lead_reason,
-        BinaryCliCompat, HostSetupProbe,
-        LeadAgentState, LeadReadiness, LeadSupervisor, LeadTargetKind, SecretStore,
-        SuperviseLayout, SupervisorStatusState, TriadChildren, MAX_LEAD_REASON_CHARS,
-        MAX_LOG_TAIL_BYTES,
+        binary_supports_state_flag, build_lead_command, build_state_command,
+        evaluate_lead_readiness_with, is_plugin_setup_event_line, probe_binary_cli_compat,
+        read_file_stamp, read_log_tail_bounded, sanitize_lead_reason, BinaryCliCompat,
+        HostSetupProbe, LeadAgentState, LeadLaunchTarget, LeadReadiness, LeadSupervisor,
+        LeadTargetKind, SecretStore, SuperviseLayout, SupervisedStoreBackend,
+        SupervisorStatusState, TriadChildren, ENV_SUPERVISOR_TS_BRIDGE_TOKEN,
+        ENV_SUPERVISOR_TS_STORE_SOCK, MAX_LEAD_REASON_CHARS, MAX_LOG_TAIL_BYTES,
     };
     use impromptu_services::secrets::SetSecretOptions;
+    use std::collections::BTreeMap;
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, SystemTime};
 
@@ -2152,5 +2283,213 @@ mod tests {
         sentinel.content_hash = Some(real_hash ^ 0xdead_beef);
         let reused = read_file_stamp(&p, Some(&sentinel)).unwrap();
         assert_eq!(reused.content_hash, sentinel.content_hash);
+    }
+
+    #[test]
+    fn postgres_state_and_lead_commands_omit_sqlite_and_strip_bridge_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join("cfg");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.toml");
+        let serve_sock = state_dir.join("run/tailscale-ui.sock");
+        fs::write(
+            &cfg_path,
+            format!(
+                "[store]\nbackend = \"postgres\"\n\
+                 [store.http.auth.tailscale]\nidentity_auth = true\nserve_socket = {:?}\nexpected_daemon_uid = 0\n",
+                serve_sock.display().to_string(),
+            ),
+        )
+        .unwrap();
+        let layout = SuperviseLayout::from_dirs(
+            cfg_dir.clone(),
+            Some(cfg_path.clone()),
+            state_dir.clone(),
+            state_dir.join("store.db"),
+            "127.0.0.1".into(),
+            7700,
+        );
+        let boot = super::super::bootstrap_layout_dirs_and_secrets(&layout).unwrap();
+        assert!(!layout.store_path.exists(), "layout bootstrap must not create store.db");
+
+        // Missing bridge token fails closed when Tailscale identity_auth is configured.
+        assert!(
+            build_state_command(Path::new("/bin/imp"), &layout, BinaryCliCompat::CURRENT, None)
+                .is_err()
+        );
+
+        let (state_cmd, backend) = build_state_command(
+            Path::new("/bin/imp"),
+            &layout,
+            BinaryCliCompat::CURRENT,
+            Some(boot.ts_bridge_token.as_str()),
+        )
+        .unwrap();
+        assert_eq!(backend, SupervisedStoreBackend::Postgres);
+        let state_args: Vec<String> =
+            state_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(
+            state_args.windows(2).any(|w| w == ["--backend", "postgres"]),
+            "expected --backend postgres in {state_args:?}"
+        );
+        assert!(!state_args.iter().any(|a| a == "--state" || a == "--store"), "{state_args:?}");
+        assert!(!state_args.iter().any(|a| a.contains("store.db")), "{state_args:?}");
+        let state_envs: BTreeMap<String, Option<String>> = state_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (k.to_string_lossy().into_owned(), v.map(|s| s.to_string_lossy().into_owned()))
+            })
+            .collect();
+        assert_eq!(
+            state_envs.get(ENV_SUPERVISOR_TS_STORE_SOCK).and_then(Option::as_deref),
+            Some(layout.tailscale_store_sock().to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            state_envs.get(ENV_SUPERVISOR_TS_BRIDGE_TOKEN).and_then(Option::as_deref),
+            Some(boot.ts_bridge_token.as_str())
+        );
+
+        let target = LeadLaunchTarget {
+            kind: LeadTargetKind::ModelProvider,
+            provider: "gemini".into(),
+            model: Some("gemini/test".into()),
+            pass_model_flag: true,
+            config_path: Some(cfg_path.clone()),
+            config_digest: 0,
+            secret_digest: 0,
+        };
+        assert!(
+            build_lead_command(Path::new("/bin/imp"), &layout, &target, None, "--state").is_err(),
+            "postgres lead without running imp state URL must fail closed"
+        );
+        let lead_cmd = build_lead_command(
+            Path::new("/bin/imp"),
+            &layout,
+            &target,
+            Some("http://127.0.0.1:41234"),
+            "--state",
+        )
+        .unwrap();
+        let lead_args: Vec<String> =
+            lead_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(
+            lead_args.windows(2).any(|w| w == ["--state", "http://127.0.0.1:41234"]),
+            "{lead_args:?}"
+        );
+        assert!(!lead_args.iter().any(|a| a.contains("store.db")), "{lead_args:?}");
+        let lead_envs: BTreeMap<String, Option<String>> = lead_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (k.to_string_lossy().into_owned(), v.map(|s| s.to_string_lossy().into_owned()))
+            })
+            .collect();
+        assert_eq!(
+            lead_envs.get(impromptu_store::STORE_ENV_TOKEN).and_then(Option::as_deref),
+            Some(boot.agent_token.as_str())
+        );
+        assert_eq!(lead_envs.get(ENV_SUPERVISOR_TS_STORE_SOCK), Some(&None));
+        assert_eq!(lead_envs.get(ENV_SUPERVISOR_TS_BRIDGE_TOKEN), Some(&None));
+        for key in super::POSTGRES_DSN_ENV_VARS {
+            assert_eq!(lead_envs.get(*key), Some(&None), "lead must strip {key}");
+            assert_ne!(state_envs.get(*key), Some(&None), "state must inherit {key}");
+        }
+
+        // serve_socket colliding with internal tailscale-store.sock fails closed.
+        let colliding = state_dir.join("run/./tailscale-store.sock");
+        fs::write(
+            &cfg_path,
+            format!(
+                "[store]\nbackend = \"sqlite\"\n\
+                 [store.http.auth.tailscale]\nidentity_auth = true\nserve_socket = {:?}\n",
+                colliding.display().to_string(),
+            ),
+        )
+        .unwrap();
+        let err = build_state_command(
+            Path::new("/bin/imp"),
+            &layout,
+            BinaryCliCompat::CURRENT,
+            Some(boot.ts_bridge_token.as_str()),
+        )
+        .unwrap_err();
+        assert!(err.contains("collide"), "{err}");
+
+        // Unsupported backend fails closed instead of silently selecting SQLite.
+        fs::write(&cfg_path, "[store]\nbackend = \"memory\"\n").unwrap();
+        let err = build_state_command(Path::new("/bin/imp"), &layout, BinaryCliCompat::CURRENT, None)
+            .unwrap_err();
+        assert!(err.contains("unsupported [store].backend"), "{err}");
+
+        // Explicit sqlite retains --state <store.db> and --backend sqlite.
+        fs::write(&cfg_path, "[store]\nbackend = \"sqlite\"\n").unwrap();
+        let (sq_cmd, sq_backend) =
+            build_state_command(Path::new("/bin/imp"), &layout, BinaryCliCompat::CURRENT, None)
+                .unwrap();
+        assert_eq!(sq_backend, SupervisedStoreBackend::Sqlite);
+        let sq_args: Vec<String> =
+            sq_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(sq_args.windows(2).any(|w| w == ["--backend", "sqlite"]), "{sq_args:?}");
+        assert!(sq_args.iter().any(|a| a.ends_with("store.db")), "{sq_args:?}");
+    }
+
+    #[test]
+    fn bootstrap_preserves_postgres_state_dir_traverse_mode_and_tightens_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join("cfg");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.toml");
+        let mode_of = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777;
+        let make_layout = |state_dir: &Path| {
+            SuperviseLayout::from_dirs(
+                cfg_dir.clone(),
+                Some(cfg_path.clone()),
+                state_dir.to_path_buf(),
+                state_dir.join("store.db"),
+                "127.0.0.1".into(),
+                7700,
+            )
+        };
+
+        fs::write(&cfg_path, "[store]\nbackend = \"postgres\"\n").unwrap();
+
+        // Newly created Postgres state_dir is still forced to 0700.
+        let fresh_state = tmp.path().join("pg-fresh");
+        let fresh_layout = make_layout(&fresh_state);
+        super::super::bootstrap_layout_dirs_and_secrets(&fresh_layout).unwrap();
+        assert_eq!(mode_of(&fresh_state), 0o700);
+
+        // Existing 0751 / 0711 are preserved for local postgres traversal; subdirs stay 0700.
+        let state_dir = tmp.path().join("pg-state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let layout = make_layout(&state_dir);
+        for keep in [0o751, 0o711] {
+            fs::set_permissions(&state_dir, fs::Permissions::from_mode(keep)).unwrap();
+            super::super::bootstrap_layout_dirs_and_secrets(&layout).unwrap();
+            assert_eq!(mode_of(&state_dir), keep, "expected {keep:#o} preserved");
+            for sub in [
+                &layout.config_dir,
+                &layout.slots_dir,
+                &layout.run_dir,
+                &layout.backups_dir,
+                &layout.logs_dir,
+            ] {
+                assert_eq!(mode_of(sub), 0o700, "subdir {} must stay 0700", sub.display());
+            }
+        }
+
+        // Looser modes (0755, 0777) are tightened to 0700 even for Postgres.
+        for loose in [0o755, 0o777] {
+            fs::set_permissions(&state_dir, fs::Permissions::from_mode(loose)).unwrap();
+            super::super::bootstrap_layout_dirs_and_secrets(&layout).unwrap();
+            assert_eq!(mode_of(&state_dir), 0o700, "expected {loose:#o} tightened");
+        }
+
+        // SQLite still tightens an existing 0751 state_dir to 0700.
+        fs::write(&cfg_path, "[store]\nbackend = \"sqlite\"\n").unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o751)).unwrap();
+        super::super::bootstrap_layout_dirs_and_secrets(&layout).unwrap();
+        assert_eq!(mode_of(&state_dir), 0o700);
     }
 }

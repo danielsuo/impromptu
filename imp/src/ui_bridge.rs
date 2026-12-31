@@ -21,7 +21,7 @@ use impromptu::widgets::{
 };
 use impromptu_core::tool::TrustedConfig;
 use impromptu_ui::static_host::{
-    ui_assets_root_from_env, StaticUiConfig, StaticUiHost, StoreEndpoint,
+    ui_assets_root_from_env, StaticUiConfig, StaticUiHost, StaticUiHostBuilder, StoreEndpoint,
 };
 use std::any::Any;
 use std::io::Write as _;
@@ -380,6 +380,18 @@ fn build_static_host(
     ui_assets_root: Option<PathBuf>,
     plugin_subdirs: &[PathBuf],
 ) -> Result<StaticUiHost, String> {
+    build_static_host_builder(plan, explicit_config, base_path, ui_assets_root, plugin_subdirs)?
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+fn build_static_host_builder(
+    plan: &impromptu::StaticUiServePlan,
+    explicit_config: Option<&Path>,
+    base_path: &str,
+    ui_assets_root: Option<PathBuf>,
+    plugin_subdirs: &[PathBuf],
+) -> Result<StaticUiHostBuilder, String> {
     let manifest: serde_json::Value = serde_json::from_str(impromptu_ui_assets::MANIFEST_JSON)
         .map_err(|e| format!("invalid embedded asset manifest: {e}"))?;
     let hash = manifest["asset_manifest_hash"]
@@ -475,21 +487,14 @@ fn build_static_host(
             builder = builder.embedded_asset(format!("assets/{path}"), Bytes::from_static(bytes));
         }
     }
-    builder.build().map_err(|e| e.to_string())
+    Ok(builder)
 }
 
 async fn run_static_ui_plan(
-    plan: impromptu::StaticUiServePlan,
+    mut plan: impromptu::StaticUiServePlan,
     explicit_config: Option<&Path>,
 ) -> Result<(), String> {
     let addrs = impromptu::resolve_static_bind_addrs(&plan.listen, plan.allow_remote).await?;
-    let ui_assets_root = if plan.ui_dir.is_some() { None } else { ui_assets_root_from_env() };
-    let host = build_static_host(&plan, explicit_config, "", ui_assets_root, &[])?;
-    let proxy_enabled = host.proxy_enabled();
-    let stores_json =
-        serde_json::to_value(host.stores()).unwrap_or(serde_json::Value::Array(Vec::new()));
-    let store_count = host.stores().len();
-    let app = host.router();
     #[cfg(all(
         feature = "pkg-store",
         feature = "pkg-store-http",
@@ -499,11 +504,100 @@ async fn run_static_ui_plan(
     ))]
     let supervised_policy =
         colocated::resolve_supervised_proxy_policy(&plan, &addrs, explicit_config)?;
+    #[cfg(all(
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+    ))]
+    if let Some(ref policy) = supervised_policy {
+        for cidr in policy.trusted_proxy_cidrs() {
+            if !plan.trusted_proxies.contains(&cidr) {
+                plan.trusted_proxies.push(cidr);
+            }
+        }
+    }
+    #[cfg(not(all(
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+    )))]
+    let _ = &mut plan;
+    #[cfg(all(
+        unix,
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+    ))]
+    let ts_bridge =
+        impromptu::store_server::resolve_supervised_tailscale_ui_bridge(&plan, explicit_config)?;
+
+    let ui_assets_root = if plan.ui_dir.is_some() { None } else { ui_assets_root_from_env() };
+    let mut host_builder =
+        build_static_host_builder(&plan, explicit_config, "", ui_assets_root, &[])?;
+    #[cfg(all(
+        unix,
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+    ))]
+    if let Some(ref ts) = ts_bridge {
+        host_builder = host_builder.tailscale_unix_upstream(
+            ts.store_id.clone(),
+            ts.store_socket.clone(),
+            ts.bridge_token(),
+        );
+    }
+    #[cfg(not(all(
+        unix,
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+    )))]
+    let _ = &mut host_builder;
+    let host = host_builder.build().map_err(|e| e.to_string())?;
+    let proxy_enabled = host.proxy_enabled();
+    let stores_json =
+        serde_json::to_value(host.stores()).unwrap_or(serde_json::Value::Array(Vec::new()));
+    let store_count = host.stores().len();
+    let app = host.router();
 
     let listener = TcpListener::bind(addrs.as_slice())
         .await
         .map_err(|e| format!("failed to bind static imp ui '{}': {e}", plan.listen))?;
     let local_addr = listener.local_addr().map_err(|e| format!("local_addr failed: {e}"))?;
+    #[cfg(all(
+        unix,
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+    ))]
+    let ts_listener = ts_bridge
+        .as_ref()
+        .map(|ts| {
+            impromptu::store_server::TailscaleServeUnixListener::bind(
+                &ts.serve_socket,
+                ts.expected_daemon_uid,
+            )
+            .map_err(|e| {
+                format!(
+                    "failed to bind Tailscale serve_socket '{}': {e}",
+                    ts.serve_socket.display()
+                )
+            })
+        })
+        .transpose()?;
     #[cfg(all(
         feature = "pkg-store",
         feature = "pkg-store-http",
@@ -544,6 +638,30 @@ async fn run_static_ui_plan(
     }
     let _ = std::io::stdout().flush();
 
+    #[cfg(all(
+        unix,
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+    ))]
+    let serve_res = match ts_listener {
+        Some(unix_listener) => {
+            colocated::serve_ui_tcp_and_tailscale_unix(listener, unix_listener, app, shutdown).await
+        }
+        None => serve_ui_with_drain(listener, app, shutdown)
+            .await
+            .map_err(|e| format!("static imp ui server error: {e}")),
+    };
+    #[cfg(not(all(
+        unix,
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+    )))]
     let serve_res = serve_ui_with_drain(listener, app, shutdown)
         .await
         .map_err(|e| format!("static imp ui server error: {e}"));
@@ -878,9 +996,17 @@ mod colocated {
         let policy = &state.policy;
         let is_commit = req.method() == axum::http::Method::POST
             && req.uri().path().ends_with("/api/v1/commit");
+        let ts_unix_peer = req
+            .extensions()
+            .get::<ConnectInfo<impromptu::store_server::TailscaleUnixPeerCred>>()
+            .map(|c| c.0);
         let action = {
             let headers = req.headers();
-            let peer_ip = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
+            let peer_ip = if ts_unix_peer.is_some() {
+                None
+            } else {
+                req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip())
+            };
             let hosts = collect_header(headers, header::HOST.as_str());
             let origins = collect_header(headers, header::ORIGIN.as_str());
             let sec_fetch_sites = collect_header(headers, "sec-fetch-site");
@@ -917,7 +1043,12 @@ mod colocated {
                 has_any_forwarded_header,
                 store_uid_headers: &store_uid_headers,
             };
-            match policy.evaluate(&view) {
+            let decision = if ts_unix_peer.is_some() {
+                policy.evaluate_tailscale_unix(&view)
+            } else {
+                policy.evaluate(&view)
+            };
+            match decision {
                 Ok(a) => a,
                 Err(impromptu::ColocatedProxyReject::BadRequest(msg)) => {
                     return (StatusCode::BAD_REQUEST, msg).into_response();
@@ -927,6 +1058,20 @@ mod colocated {
                 }
             }
         };
+
+        if let Some(cred) = ts_unix_peer {
+            req.extensions_mut()
+                .insert(impromptu_ui::static_host::VerifiedTailscaleUnixPeer { uid: cred.uid });
+            if !req.headers().contains_key("x-forwarded-proto") {
+                req.headers_mut().insert(
+                    HeaderName::from_static("x-forwarded-proto"),
+                    HeaderValue::from_static("https"),
+                );
+            }
+        } else {
+            req.extensions_mut()
+                .remove::<impromptu_ui::static_host::VerifiedTailscaleUnixPeer>();
+        }
 
         for name in &action.strip_headers {
             req.headers_mut().remove(name.as_str());
@@ -1017,6 +1162,72 @@ mod colocated {
             }
         }
         resp
+    }
+
+    #[cfg(unix)]
+    const _: () = {
+        let a = impromptu::store_server::TAILSCALE_BRIDGE_TOKEN_HEADER.as_bytes();
+        let b = impromptu_ui::static_host::TAILSCALE_BRIDGE_TOKEN_HEADER.as_bytes();
+        assert!(a.len() == b.len(), "TAILSCALE_BRIDGE_TOKEN_HEADER length mismatch");
+        let mut i = 0;
+        while i < a.len() {
+            assert!(a[i] == b[i], "TAILSCALE_BRIDGE_TOKEN_HEADER mismatch");
+            i += 1;
+        }
+    };
+
+    #[cfg(unix)]
+    async fn serve_ui_tailscale_unix_with_drain(
+        listener: impromptu::store_server::TailscaleServeUnixListener,
+        app: axum::Router,
+        shutdown: CancellationToken,
+    ) -> std::io::Result<()> {
+        use std::future::IntoFuture as _;
+        let serve_fut = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<impromptu::store_server::TailscaleUnixPeerCred>(),
+        )
+        .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+        .into_future();
+        tokio::pin!(serve_fut);
+        tokio::select! {
+            res = &mut serve_fut => res,
+            () = shutdown.cancelled() => {
+                tokio::time::timeout(UI_SHUTDOWN_DRAIN_TIMEOUT, &mut serve_fut)
+                    .await
+                    .unwrap_or(Ok(()))
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn serve_ui_tcp_and_tailscale_unix(
+        tcp_listener: TcpListener,
+        unix_listener: impromptu::store_server::TailscaleServeUnixListener,
+        app: axum::Router,
+        shutdown: CancellationToken,
+    ) -> Result<(), String> {
+        let tcp_stop = shutdown.clone();
+        let unix_stop = shutdown.clone();
+        let tcp_app = app.clone();
+        let tcp_fut = async move {
+            let res = serve_ui_with_drain(tcp_listener, tcp_app, tcp_stop.clone()).await;
+            if res.is_err() {
+                tcp_stop.cancel();
+            }
+            res
+        };
+        let unix_fut = async move {
+            let res =
+                serve_ui_tailscale_unix_with_drain(unix_listener, app, unix_stop.clone()).await;
+            if res.is_err() {
+                unix_stop.cancel();
+            }
+            res
+        };
+        let (tcp_res, unix_res) = tokio::join!(tcp_fut, unix_fut);
+        tcp_res.map_err(|e| format!("static imp ui server error: {e}"))?;
+        unix_res.map_err(|e| format!("static imp ui Tailscale Unix server error: {e}"))
     }
 
     pub(super) fn resolve_supervised_proxy_policy(

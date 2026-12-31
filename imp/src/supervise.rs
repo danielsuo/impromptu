@@ -47,6 +47,12 @@ pub(crate) const ENV_SUPERVISOR_WAKE_ROUTER: &str = "IMP_SUPERVISOR_WAKE_ROUTER"
 /// Selects the `agent_runtime = 1` provider plugin for a supervised standing `lead` child
 /// spawned by `imp up` (no CLI flag for LKG rollback safety).
 pub(crate) const ENV_SUPERVISOR_LEAD_RUNTIME: &str = "IMP_SUPERVISOR_LEAD_RUNTIME";
+/// Internal `0600` Unix socket path bridging `imp ui`'s `SO_PEERCRED`-verified
+/// Tailscale Serve listener to `imp state` in Mode A (no CLI flag for LKG rollback safety).
+pub(crate) const ENV_SUPERVISOR_TS_STORE_SOCK: &str = "IMP_SUPERVISOR_TS_STORE_SOCK";
+/// Per-boot in-memory 256-bit token authenticating `imp ui` -> `imp state` over
+/// `ENV_SUPERVISOR_TS_STORE_SOCK` (never on disk, never in `argv`, stripped from `agent`/`lead`).
+pub(crate) const ENV_SUPERVISOR_TS_BRIDGE_TOKEN: &str = "IMP_SUPERVISOR_TS_BRIDGE_TOKEN";
 pub const ENV_UPGRADE_SUPERVISOR_SOCK: &str = "IMP_UPGRADE_SUPERVISOR_SOCK";
 
 const MAX_IPC_LINE_BYTES: usize = 16 * 1024;
@@ -209,6 +215,10 @@ impl SuperviseLayout {
         self.slots_dir.join("lkg")
     }
 
+    pub(crate) fn tailscale_store_sock(&self) -> PathBuf {
+        self.run_dir.join("tailscale-store.sock")
+    }
+
     pub fn lkg_prev_slot_link(&self) -> PathBuf {
         self.slots_dir.join("lkg.prev")
     }
@@ -234,6 +244,7 @@ pub struct BootstrapReport {
 pub struct BootstrappedSecrets {
     pub owner_token: Zeroizing<String>,
     pub agent_token: Zeroizing<String>,
+    pub(crate) ts_bridge_token: Zeroizing<String>,
     pub report: BootstrapReport,
 }
 
@@ -242,6 +253,7 @@ impl fmt::Debug for BootstrappedSecrets {
         f.debug_struct("BootstrappedSecrets")
             .field("owner_token", &"<redacted>")
             .field("agent_token", &"<redacted>")
+            .field("ts_bridge_token", &"<redacted>")
             .field("report", &self.report)
             .finish()
     }
@@ -290,7 +302,15 @@ pub fn current_process_uid() -> Result<u32, String> {
 
 /// Ensures `dir` exists as a real non-symlink directory owned by the current UID with `0700` mode.
 pub fn ensure_private_dir_strict(dir: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(dir) {
+    ensure_private_dir_inner(dir, false)
+}
+
+/// Like [`ensure_private_dir_strict`], but when `preserve_traverse` is `true`
+/// keeps an existing `0711` or `0751` mode (no `g+w`, `o+r`, `o+w`, or special
+/// bits) so a co-located local PostgreSQL service user can still traverse
+/// `state_dir` into its data subdirectory (e.g. `/var/lib/impromptu/postgresql`).
+fn ensure_private_dir_inner(dir: &Path, preserve_traverse: bool) -> Result<(), String> {
+    let existed = match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err(format!("refusing symlink directory '{}'", dir.display()));
@@ -298,15 +318,17 @@ pub fn ensure_private_dir_strict(dir: &Path) -> Result<(), String> {
             if !meta.is_dir() {
                 return Err(format!("expected directory at '{}'", dir.display()));
             }
+            true
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             fs::create_dir_all(dir)
                 .map_err(|ce| format!("failed to create directory '{}': {ce}", dir.display()))?;
+            false
         }
         Err(e) => {
             return Err(format!("failed to stat directory '{}': {e}", dir.display()));
         }
-    }
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -323,9 +345,14 @@ pub fn ensure_private_dir_strict(dir: &Path) -> Result<(), String> {
                 meta.uid()
             ));
         }
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("failed to chmod 0700 '{}': {e}", dir.display()))?;
+        let mode = meta.permissions().mode() & 0o7777;
+        if !(preserve_traverse && existed && matches!(mode, 0o711 | 0o751)) {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("failed to chmod 0700 '{}': {e}", dir.display()))?;
+        }
     }
+    #[cfg(not(unix))]
+    let _ = (existed, preserve_traverse);
     Ok(())
 }
 
@@ -566,32 +593,133 @@ fn write_store_auth_config(
     }
 }
 
+/// Store backend selected for an `imp up`-supervised triad from `[store].backend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SupervisedStoreBackend {
+    Sqlite,
+    Postgres,
+}
+
+impl SupervisedStoreBackend {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sqlite => "sqlite",
+            Self::Postgres => "postgres",
+        }
+    }
+}
+
+/// Resolves the configured `[store].backend` for `layout`, failing closed on
+/// unsupported backends rather than silently falling back to SQLite.
+pub(crate) fn resolve_supervised_store_backend(
+    layout: &SuperviseLayout,
+) -> Result<SupervisedStoreBackend, String> {
+    let Some(cfg_path) = layout.config_path.as_deref() else {
+        return Ok(SupervisedStoreBackend::Sqlite);
+    };
+    let sec = impromptu_store::CoreStoreSection::load_from_path(Some(cfg_path))?;
+    let kind = sec.resolve_backend()?;
+    if matches!(kind, impromptu_store::StoreBackendKind::Sqlite) {
+        Ok(SupervisedStoreBackend::Sqlite)
+    } else if crate::store_server::is_postgres_backend_kind(&kind) {
+        Ok(SupervisedStoreBackend::Postgres)
+    } else {
+        Err(format!(
+            "unsupported [store].backend '{}' for supervised `imp up` (expected 'sqlite' or 'postgres')",
+            kind.as_str()
+        ))
+    }
+}
+
+async fn seed_supervised_postgres_store(
+    config_path: Option<&Path>,
+    server_auth: StoreServerAuth,
+    docs: std::collections::BTreeMap<String, Value>,
+    apply_opts: SeedApplyOpts,
+) -> Result<crate::store_seed::StoreSeedReport, String> {
+    let cli_opts = crate::store_server::StoreServerCliOpts {
+        backend: Some(SupervisedStoreBackend::Postgres.as_str()),
+        http: Some("127.0.0.1:0"),
+        config_path,
+        ..Default::default()
+    };
+    let resolved = crate::store_server::StoreBackendRegistry::with_defaults()
+        .resolve(&cli_opts)
+        .map_err(|e| {
+            format!(
+                "failed to resolve configured postgres store for supervised bootstrap: {}",
+                impromptu_store::redact_uri_passwords_in_text(&e)
+            )
+        })?;
+    let store = crate::store_server::open_store_for_opts(
+        &resolved,
+        &cli_opts,
+        config_path,
+        &server_auth,
+        false,
+    )
+    .await
+    .map_err(|e| {
+        format!(
+            "failed to open configured postgres store for supervised bootstrap: {}",
+            impromptu_store::redact_uri_passwords_in_text(&e)
+        )
+    })?;
+    let caller = if store.hooks().is_some() {
+        impromptu_store::store_caller()
+    } else {
+        impromptu_store::human_caller()
+    };
+    tokio::task::spawn_blocking(move || {
+        crate::store_seed::seed_policy_docs_into_store(&store, &caller, &docs, &apply_opts)
+    })
+    .await
+    .map_err(|e| format!("postgres seed task failed: {e}"))?
+    .map_err(|e| {
+        format!(
+            "failed to seed configured postgres store: {}",
+            impromptu_store::redact_uri_passwords_in_text(&e)
+        )
+    })
+}
+
 /// Idempotently creates `0700` zero-config directories (`config`, `state`, `slots`,
 /// `run`, `backups`, `logs`) and `0600` local auth secrets without creating or
 /// overwriting `config.toml` or `store.db`.
 pub fn bootstrap_layout_dirs_and_secrets(
     layout: &SuperviseLayout,
 ) -> Result<BootstrappedSecrets, String> {
+    let backend = resolve_supervised_store_backend(layout)?;
     ensure_private_dir_strict(&layout.config_dir)?;
-    ensure_private_dir_strict(&layout.state_dir)?;
+    ensure_private_dir_inner(&layout.state_dir, backend == SupervisedStoreBackend::Postgres)?;
     ensure_private_dir_strict(&layout.slots_dir)?;
     ensure_private_dir_strict(&layout.run_dir)?;
     ensure_private_dir_strict(&layout.backups_dir)?;
     ensure_private_dir_strict(&layout.logs_dir)?;
 
-    if let Some(store_parent) = layout.store_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        ensure_private_dir_strict(store_parent)?;
+    if backend == SupervisedStoreBackend::Sqlite {
+        if let Some(store_parent) =
+            layout.store_path.parent().filter(|p| !p.as_os_str().is_empty())
+        {
+            ensure_private_dir_strict(store_parent)?;
+        }
     }
 
     let (owner_token, local_created) = read_or_create_secret_file(&layout.local_auth_secret_path)?;
     let (agent_token, agent_created) = read_or_create_secret_file(&layout.agent_auth_secret_path)?;
+    let ts_bridge_token = crate::store_server::mint_ephemeral_bearer_token()?;
     let auth_mode = crate::store_server::resolve_supervised_auth_mode(
         layout.config_path.as_deref(),
         &layout.config_dir,
     )?;
+    let sqlite_store_paths = [layout.store_path.as_path()];
+    let store_paths: &[&Path] = match backend {
+        SupervisedStoreBackend::Sqlite => &sqlite_store_paths,
+        SupervisedStoreBackend::Postgres => &[],
+    };
     let preferred_iid = match auth_mode.device_auth_dir.as_deref() {
         Some(dir) => {
-            let (_, iid) = ensure_auth_dir_and_instance_id(dir, &[layout.store_path.as_path()])?;
+            let (_, iid) = ensure_auth_dir_and_instance_id(dir, store_paths)?;
             Some(iid)
         }
         None => None,
@@ -606,6 +734,7 @@ pub fn bootstrap_layout_dirs_and_secrets(
     Ok(BootstrappedSecrets {
         owner_token,
         agent_token,
+        ts_bridge_token,
         report: BootstrapReport {
             config_dir: layout.config_dir.clone(),
             state_dir: layout.state_dir.clone(),
@@ -623,24 +752,41 @@ pub fn bootstrap_layout_dirs_and_secrets(
 }
 
 /// Full zero-config bootstrap: `0700` dirs, `0600` local auth secrets, and
-/// idempotent OSS SQLite Store seeding (zero `config.toml` required).
+/// idempotent OSS Store seeding against the configured `[store].backend`
+/// (SQLite by default, or PostgreSQL when configured — never falling back to
+/// SQLite if PostgreSQL is unreachable).
 pub async fn bootstrap_zero_config(layout: &SuperviseLayout) -> Result<BootstrappedSecrets, String> {
+    let backend = resolve_supervised_store_backend(layout)?;
     let mut boot = bootstrap_layout_dirs_and_secrets(layout)?;
     let docs = compose_policy_docs(DEFAULT_SEED_PROFILE, &[])?;
     let server_auth =
         StoreServerAuth::from_env().with_config_path(layout.config_path.clone());
-    let seed_report = crate::builtins::seed_sqlite_store(
-        layout.store_path.to_string_lossy().into_owned(),
-        server_auth,
-        docs,
-        SeedApplyOpts {
-            profile: DEFAULT_SEED_PROFILE.to_string(),
-            dry_run: false,
-            multi_user: None,
-            owner: None,
-        },
-    )
-    .await?;
+    let apply_opts = SeedApplyOpts {
+        profile: DEFAULT_SEED_PROFILE.to_string(),
+        dry_run: false,
+        multi_user: None,
+        owner: None,
+    };
+    let seed_report = match backend {
+        SupervisedStoreBackend::Sqlite => {
+            crate::builtins::seed_sqlite_store(
+                layout.store_path.to_string_lossy().into_owned(),
+                server_auth,
+                docs,
+                apply_opts,
+            )
+            .await?
+        }
+        SupervisedStoreBackend::Postgres => {
+            seed_supervised_postgres_store(
+                layout.config_path.as_deref(),
+                server_auth,
+                docs,
+                apply_opts,
+            )
+            .await?
+        }
+    };
     boot.report.store_seeded_created = seed_report.created;
     boot.report.store_seeded_updated = seed_report.updated;
     boot.report.store_seeded_unchanged = seed_report.unchanged;
@@ -1425,14 +1571,16 @@ impl SuperviseRunner {
         if let Some(ref cfg) = self.layout.config_path {
             cmd.arg("--config").arg(cfg);
         }
+        let backend = resolve_supervised_store_backend(&self.layout)?;
         let state_flag = if triad::binary_supports_state_flag(&exe) { "--state" } else { "--store" };
         cmd.arg("--output-format")
             .arg("jsonl")
             .arg("up")
-            .arg("--supervised")
-            .arg(state_flag)
-            .arg(&self.layout.store_path)
-            .arg("--data-dir")
+            .arg("--supervised");
+        if backend == SupervisedStoreBackend::Sqlite {
+            cmd.arg(state_flag).arg(&self.layout.store_path);
+        }
+        cmd.arg("--data-dir")
             .arg(&self.layout.state_dir)
             .arg("--port")
             .arg(self.layout.ui_port.to_string())
@@ -1623,7 +1771,12 @@ impl SuperviseRunner {
         triad: &mut TriadChildren,
         status_state: &Arc<Mutex<SupervisorStatusState>>,
     ) -> Result<(String, String), String> {
-        let (mut state_proc, store_url) = spawn_state_process(imp_bin, &self.layout, 0)?;
+        let (mut state_proc, store_url) = spawn_state_process(
+            imp_bin,
+            &self.layout,
+            Some(boot.ts_bridge_token.as_str()),
+            0,
+        )?;
         if let Err(e) =
             wait_for_readyz(&format!("{store_url}/readyz"), STATE_READYZ_TIMEOUT, None, None).await
         {
@@ -1639,6 +1792,7 @@ impl SuperviseRunner {
             &self.layout,
             &store_url,
             Some(boot.owner_token.as_str()),
+            Some(boot.ts_bridge_token.as_str()),
             0,
         ) {
             Ok(v) => v,
@@ -2082,6 +2236,7 @@ impl SuperviseRunner {
                             &self.layout,
                             &store_url,
                             Some(boot.owner_token.as_str()),
+                            Some(boot.ts_bridge_token.as_str()),
                             prev + 1,
                         ) {
                             Ok(v) => v,

@@ -45,9 +45,13 @@ use impromptu_store_http::{
     validate_cors_origin, AuthBackend, AuthCredential, AuthError, AuthScope, AuthenticatedIdentity,
     BearerToken, DenyAllAuthBackend, DeviceAuthStore, DigestTokenAuthBackend, HmacTokenAuthBackend,
     IpCidr, PairStartOutput, Principal, RemoteAccessProbeOptions, RemoteAccessState,
-    RemoteAccessStatus, ServerRole, StoreHttpConfig, StoreHttpHandle, StoreHttpServer, TokenGrant,
-    DEVICE_COOKIE_NAME, HOST_DEVICE_COOKIE_NAME, HOST_SESSION_COOKIE_NAME,
-    MAX_REMOTE_ACCESS_PROBE_TIMEOUT, PRINCIPAL_HEADER, SESSION_COOKIE_NAME, STORE_UID_HEADER,
+    RemoteAccessStatus, ServerRole, StoreHttpConfig, StoreHttpHandle, StoreHttpServer,
+    StoreHttpUnixHandle, TokenGrant, DEVICE_COOKIE_NAME, HOST_DEVICE_COOKIE_NAME,
+    HOST_SESSION_COOKIE_NAME, MAX_REMOTE_ACCESS_PROBE_TIMEOUT, MIN_TAILSCALE_BRIDGE_TOKEN_BYTES,
+    PRINCIPAL_HEADER, SESSION_COOKIE_NAME, STORE_UID_HEADER,
+};
+pub use impromptu_store_http::{
+    TailscaleServeUnixListener, TailscaleUnixPeerCred, TAILSCALE_BRIDGE_TOKEN_HEADER,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -1458,6 +1462,11 @@ async fn open_store_for_opts_inner(
                     None => None,
                 };
                 tokio::task::spawn_blocking(move || {
+                    let wake_hooks = if read_only {
+                        None
+                    } else {
+                        crate::builtins::load_supervised_wake_hooks(auth_owned.config_path())?
+                    };
                     let opener = BackendStoreServerOpener::new(PostgresStoreOpener::new(pg_opts));
                     let opened = open_from_server_opener(
                         &opener,
@@ -1474,7 +1483,9 @@ async fn open_store_for_opts_inner(
                             e
                         }
                     })?;
-                    wrap_opened_http_store(opened, &auth_owned, read_only)
+                    let store = wrap_opened_http_store(opened, &auth_owned, read_only)?;
+                    crate::builtins::attach_supervised_wake_hooks(&store, wake_hooks)?;
+                    Ok(store)
                 })
                 .await
                 .map_err(|e| format!("postgres store open task failed: {e}"))?
@@ -1561,6 +1572,7 @@ async fn resolve_bind_addrs(bind: &str, auth_configured: bool) -> Result<Vec<Soc
 /// Handle to a running passive `imp store --http` server.
 pub struct RunningStoreHttpServer {
     handle: StoreHttpHandle,
+    unix_handle: Option<StoreHttpUnixHandle>,
     backend_kind: StoreBackendKind,
     pure_store: bool,
     auth_configured: bool,
@@ -1597,7 +1609,13 @@ impl RunningStoreHttpServer {
 
     /// Signals graceful shutdown and awaits server exit.
     pub async fn shutdown(self) -> Result<(), String> {
-        self.handle.shutdown().await.map_err(|e| format!("store HTTP server shutdown error: {e}"))
+        self.handle.shutdown_token().cancel();
+        let (tcp_res, unix_res) = match self.unix_handle {
+            Some(uh) => tokio::join!(self.handle.shutdown(), uh.shutdown()),
+            None => (self.handle.shutdown().await, Ok(())),
+        };
+        tcp_res.map_err(|e| format!("store HTTP server shutdown error: {e}"))?;
+        unix_res.map_err(|e| format!("store Tailscale Unix server shutdown error: {e}"))
     }
 }
 
@@ -1676,15 +1694,75 @@ pub async fn start_store_http_server_with(
     let listener = TcpListener::bind(bind_addrs.as_slice())
         .await
         .map_err(|e| format!("failed to bind --http '{}': {e}", server.config().bind))?;
-    let handle =
-        server.spawn(listener).map_err(|e| format!("failed to spawn store HTTP server: {e}"))?;
+    let unix_handle = spawn_configured_tailscale_unix(&server)?;
+    let handle = match server.spawn(listener) {
+        Ok(h) => h,
+        Err(e) => {
+            if let Some(uh) = unix_handle {
+                let _ = uh.shutdown().await;
+            }
+            return Err(format!("failed to spawn store HTTP server: {e}"));
+        }
+    };
 
     Ok(RunningStoreHttpServer {
         handle,
+        unix_handle,
         backend_kind: resolved.kind().clone(),
         pure_store: true,
         auth_configured,
     })
+}
+
+fn spawn_configured_tailscale_unix(
+    server: &StoreHttpServer,
+) -> Result<Option<StoreHttpUnixHandle>, String> {
+    let ts_cfg = &server.config().auth.tailscale;
+    if !ts_cfg.identity_auth {
+        return Ok(None);
+    }
+    if let Some(bridge_sock) = read_non_empty_env(crate::supervise::ENV_SUPERVISOR_TS_STORE_SOCK) {
+        let bridge_token = read_non_empty_env(crate::supervise::ENV_SUPERVISOR_TS_BRIDGE_TOKEN)
+            .ok_or_else(|| {
+                format!(
+                    "{} requires {}",
+                    crate::supervise::ENV_SUPERVISOR_TS_STORE_SOCK,
+                    crate::supervise::ENV_SUPERVISOR_TS_BRIDGE_TOKEN
+                )
+            })?;
+        if bridge_token.len() < MIN_TAILSCALE_BRIDGE_TOKEN_BYTES {
+            return Err(format!(
+                "{} must be at least {MIN_TAILSCALE_BRIDGE_TOKEN_BYTES} bytes",
+                crate::supervise::ENV_SUPERVISOR_TS_BRIDGE_TOKEN
+            ));
+        }
+        let euid = crate::supervise::current_process_uid()?;
+        let sock_path = Path::new(bridge_sock.as_str());
+        let ts_listener = TailscaleServeUnixListener::bind(sock_path, euid).map_err(|e| {
+            format!(
+                "failed to bind supervised Tailscale bridge socket '{}': {e}",
+                sock_path.display()
+            )
+        })?;
+        let handle = server
+            .clone()
+            .spawn_tailscale_unix_bridge(ts_listener, bridge_token)
+            .map_err(|e| format!("failed to spawn Tailscale Unix bridge server: {e}"))?;
+        return Ok(Some(handle));
+    }
+    let expected_uid = ts_cfg.expected_daemon_uid.unwrap_or(0);
+    let sock_path = Path::new(&ts_cfg.serve_socket);
+    let ts_listener = TailscaleServeUnixListener::bind(sock_path, expected_uid).map_err(|e| {
+        format!(
+            "failed to bind Tailscale serve_socket '{}': {e}",
+            sock_path.display()
+        )
+    })?;
+    let handle = server
+        .clone()
+        .spawn_tailscale_unix(ts_listener)
+        .map_err(|e| format!("failed to spawn Tailscale Unix server: {e}"))?;
+    Ok(Some(handle))
 }
 
 fn emit_listening_banner(running: &RunningStoreHttpServer, fmt: OutputFormat) {
@@ -2007,6 +2085,10 @@ struct ColocatedProxyStore {
     pinned_store_uid: Option<String>,
     /// Lowercased `[store.http.auth.proxy].header` when `auth.proxy.enabled` is `true`.
     proxy_auth_header: Option<String>,
+    /// Whether the upstream `store_http` server trusts the loopback proxy hop
+    /// (`[store.http].trusted_proxies` contains the upstream loopback IP), so
+    /// forwarded `X-Forwarded-{Proto,Host}` determine its expected `Origin`.
+    upstream_trusts_loopback_proxy: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2168,6 +2250,7 @@ fn single_optional_header<'a>(vals: &'a [Option<&'a str>]) -> Result<Option<&'a 
 }
 
 fn is_forbidden_connection_token(tok: &str) -> bool {
+    const TS_USER_PREFIX: &str = "tailscale-user-";
     tok.eq_ignore_ascii_case("origin")
         || tok.eq_ignore_ascii_case("sec-fetch-site")
         || tok.eq_ignore_ascii_case("cookie")
@@ -2176,6 +2259,8 @@ fn is_forbidden_connection_token(tok: &str) -> bool {
         || tok.eq_ignore_ascii_case(PRINCIPAL_HEADER)
         || tok.eq_ignore_ascii_case(STORE_UID_HEADER)
         || tok.eq_ignore_ascii_case(COLOCATED_TAILSCALE_FUNNEL_HEADER)
+        || tok.eq_ignore_ascii_case("tailscale-headers-info")
+        || tok.get(..TS_USER_PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(TS_USER_PREFIX))
 }
 
 fn is_loopback_ip(ip: IpAddr) -> bool {
@@ -2445,6 +2530,44 @@ fn apply_supervised_store_http_defaults(
     Ok(())
 }
 
+/// Configured `[store.http.auth.tailscale]` Unix-socket listener settings for
+/// Mode A zero-port `tailscale serve` ingress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupervisedTailscaleServe {
+    pub serve_socket: PathBuf,
+    pub expected_daemon_uid: u32,
+}
+
+/// Validated runtime wiring for a supervised `imp ui` process serving
+/// `tailscale serve` on `serve_socket` and bridging verified requests to
+/// `imp state`'s internal Unix socket.
+#[derive(Clone)]
+pub struct SupervisedTailscaleUiBridge {
+    pub serve_socket: PathBuf,
+    pub expected_daemon_uid: u32,
+    pub store_id: String,
+    pub store_socket: PathBuf,
+    bridge_token: Zeroizing<String>,
+}
+
+impl SupervisedTailscaleUiBridge {
+    pub fn bridge_token(&self) -> &str {
+        self.bridge_token.as_str()
+    }
+}
+
+impl fmt::Debug for SupervisedTailscaleUiBridge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SupervisedTailscaleUiBridge")
+            .field("serve_socket", &self.serve_socket)
+            .field("expected_daemon_uid", &self.expected_daemon_uid)
+            .field("store_id", &self.store_id)
+            .field("store_socket", &self.store_socket)
+            .field("bridge_token", &REDACTED)
+            .finish()
+    }
+}
+
 /// Resolved auth posture for an `imp up`-supervised triad.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupervisedAuthMode {
@@ -2462,6 +2585,12 @@ pub struct SupervisedAuthMode {
     pub trusted_proxies: Vec<String>,
     /// Lowercased `[store.http.auth.proxy].header` when proxy identity auth is enabled.
     pub proxy_auth_header: Option<String>,
+    /// Configured `[store.http.auth.tailscale]` Unix socket when `identity_auth = true`
+    /// and `serve_socket` is non-empty.
+    pub tailscale_serve: Option<SupervisedTailscaleServe>,
+    /// Configured `[store.http].trusted_proxies` used to keep `Origin` rewriting
+    /// aligned with whether upstream `imp state` honors `X-Forwarded-{Proto,Host}`.
+    pub(crate) store_trusted_proxies: Vec<IpCidr>,
 }
 
 /// Resolves whether an `imp up` triad may use direct, unforwarded, same-origin
@@ -2547,12 +2676,24 @@ pub(crate) fn resolve_supervised_auth_mode_with_env(
         && !remote_or_proxy_without_device_auth
         && !any_external_auth
         && !server_mu;
+    let tailscale_serve = if http_cfg.auth.tailscale.identity_auth {
+        non_empty_trimmed(Some(&http_cfg.auth.tailscale.serve_socket)).map(|sock| {
+            SupervisedTailscaleServe {
+                serve_socket: PathBuf::from(sock),
+                expected_daemon_uid: http_cfg.auth.tailscale.expected_daemon_uid.unwrap_or(0),
+            }
+        })
+    } else {
+        None
+    };
     Ok(SupervisedAuthMode {
         allow_auto_bearer,
         allow_remote,
         device_auth_dir,
         trusted_proxies: ui_sec.trusted_proxies,
         proxy_auth_header,
+        tailscale_serve,
+        store_trusted_proxies: http_cfg.trusted_proxies,
     })
 }
 
@@ -2672,6 +2813,8 @@ pub(crate) fn resolve_supervised_static_ui_policy_with_inputs(
     };
     let auto_bearer =
         if mode.allow_auto_bearer && !has_env_ui_token { owner_token } else { None };
+    let upstream_trusts_loopback =
+        cidrs_trust_loopback_upstream(&mode.store_trusted_proxies, &target.url);
     let policy = ColocatedProxyPolicy::for_supervised_store(
         &target.id,
         &target.url,
@@ -2679,8 +2822,94 @@ pub(crate) fn resolve_supervised_static_ui_policy_with_inputs(
         &mode.trusted_proxies,
         mode.proxy_auth_header,
         origin_scope,
+        upstream_trusts_loopback,
     )?;
     Ok(Some(policy))
+}
+
+fn cidrs_trust_loopback_upstream(cidrs: &[IpCidr], upstream_url: &str) -> bool {
+    let Some((_, host)) = normalize_http_origin(upstream_url.trim().trim_end_matches('/')) else {
+        return false;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        let canon = ip.to_canonical();
+        return canon.is_loopback() && cidrs.iter().any(|c| c.contains(ip) || c.contains(canon));
+    }
+    if !is_loopback_host(&host) {
+        return false;
+    }
+    let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    cidrs.iter().any(|c| c.contains(v4)) && cidrs.iter().any(|c| c.contains(v6))
+}
+
+/// Resolves the Mode A Tailscale Serve Unix-socket listener and internal Store
+/// bridge for a supervised static `imp ui` process. Returns `Ok(None)` for
+/// standalone static `imp ui` or when `store.http.auth.tailscale.identity_auth`
+/// is disabled.
+pub fn resolve_supervised_tailscale_ui_bridge(
+    plan: &StaticUiServePlan,
+    config_path: Option<&Path>,
+) -> Result<Option<SupervisedTailscaleUiBridge>, String> {
+    let proxy_flag = read_non_empty_env(crate::supervise::ENV_SUPERVISOR_LOOPBACK_PROXY)
+        .is_some_and(|v| v.as_str() == "1");
+    if !proxy_flag {
+        return Ok(None);
+    }
+    let cfg_path = effective_http_config_path(config_path)?
+        .or_else(|| impromptu_core::config::resolve_config_path(None));
+    let Some(cfg_p) = cfg_path.as_deref() else {
+        return Ok(None);
+    };
+    let http_cfg = try_load_config_section::<StoreHttpConfig>(cfg_p, "store.http")?;
+    let ts_cfg = &http_cfg.auth.tailscale;
+    if !ts_cfg.identity_auth {
+        return Ok(None);
+    }
+    let serve_socket = non_empty_trimmed(Some(&ts_cfg.serve_socket))
+        .ok_or_else(|| "store.http.auth.tailscale.identity_auth requires non-empty serve_socket".to_string())?;
+    let store_socket = read_non_empty_env(crate::supervise::ENV_SUPERVISOR_TS_STORE_SOCK)
+        .ok_or_else(|| {
+            format!(
+                "supervised Tailscale identity_auth requires {}",
+                crate::supervise::ENV_SUPERVISOR_TS_STORE_SOCK
+            )
+        })?;
+    let bridge_token = read_non_empty_env(crate::supervise::ENV_SUPERVISOR_TS_BRIDGE_TOKEN)
+        .ok_or_else(|| {
+            format!(
+                "supervised Tailscale identity_auth requires {}",
+                crate::supervise::ENV_SUPERVISOR_TS_BRIDGE_TOKEN
+            )
+        })?;
+    if bridge_token.len() < MIN_TAILSCALE_BRIDGE_TOKEN_BYTES {
+        return Err(format!(
+            "{} must be at least {MIN_TAILSCALE_BRIDGE_TOKEN_BYTES} bytes",
+            crate::supervise::ENV_SUPERVISOR_TS_BRIDGE_TOKEN
+        ));
+    }
+    let target_id = plan.default_store.as_deref().unwrap_or("primary");
+    if !plan.stores.iter().any(|s| s.id == target_id && s.same_origin_proxy) {
+        return Err(format!(
+            "supervised Tailscale identity_auth requires a same-origin-proxied store '{target_id}'"
+        ));
+    }
+    let serve_path = PathBuf::from(serve_socket);
+    let store_path = PathBuf::from(store_socket.as_str());
+    if serve_path == store_path {
+        return Err(format!(
+            "store.http.auth.tailscale.serve_socket '{}' must not collide with internal bridge socket",
+            serve_path.display()
+        ));
+    }
+    Ok(Some(SupervisedTailscaleUiBridge {
+        serve_socket: serve_path,
+        expected_daemon_uid: ts_cfg.expected_daemon_uid.unwrap_or(0),
+        store_id: target_id.to_string(),
+        store_socket: store_path,
+        bridge_token,
+    }))
 }
 
 impl ColocatedProxyPolicy {
@@ -2703,6 +2932,7 @@ impl ColocatedProxyPolicy {
             effective_proxies,
             proxy_auth_header,
             ProxyOriginScope::LoopbackOnly,
+            false,
         )
     }
 
@@ -2713,6 +2943,7 @@ impl ColocatedProxyPolicy {
         trusted_proxies: &[String],
         proxy_auth_header: Option<String>,
         origin_scope: ProxyOriginScope,
+        upstream_trusts_loopback_proxy: bool,
     ) -> Result<Self, String> {
         if !is_valid_static_store_id(store_id) {
             return Err(format!("invalid supervised proxy store id '{store_id}'"));
@@ -2743,6 +2974,7 @@ impl ColocatedProxyPolicy {
                 auto_bearer,
                 pinned_store_uid: None,
                 proxy_auth_header,
+                upstream_trusts_loopback_proxy,
             },
         );
         Ok(Self(Arc::new(ColocatedProxyPolicyInner {
@@ -2770,7 +3002,24 @@ impl ColocatedProxyPolicy {
         self.0.auto_bearer_loopback_only && self.has_loopback_trusted_proxy()
     }
 
-    fn match_store<'a>(&self, path: &'a str) -> Option<(&'a str, &'a str, &ColocatedProxyStore)> {
+    /// Returns the configured trusted reverse-proxy CIDRs as canonical strings.
+    pub fn trusted_proxy_cidrs(&self) -> Vec<String> {
+        self.0.trusted_proxies.iter().map(ToString::to_string).collect()
+    }
+
+    fn primary_store(&self) -> Option<(&str, &ColocatedProxyStore)> {
+        if let Some(ref def) = self.0.default_store {
+            if let Some(entry) = self.0.stores.get(def) {
+                return Some((def.as_str(), entry));
+            }
+        }
+        if self.0.stores.len() == 1 {
+            return self.0.stores.iter().next().map(|(k, v)| (k.as_str(), v));
+        }
+        self.0.stores.get_key_value("primary").map(|(k, v)| (k.as_str(), v))
+    }
+
+    fn match_store<'a>(&'a self, path: &'a str) -> Option<(&'a str, &'a str, &'a ColocatedProxyStore)> {
         let after_base = if self.0.base_path.is_empty() {
             path
         } else {
@@ -2780,6 +3029,10 @@ impl ColocatedProxyPolicy {
             }
             rest
         };
+        if after_base == "/api/auth/pair/web" {
+            let (store_id, entry) = self.primary_store()?;
+            return Some((store_id, "api/auth/pair/web", entry));
+        }
         let rest = after_base.strip_prefix("/stores/")?;
         let (store_id, store_rest) = rest.split_once('/').unwrap_or((rest, ""));
         if store_id.is_empty() {
@@ -2793,16 +3046,52 @@ impl ColocatedProxyPolicy {
     ///
     /// In `LocalAndTailscale` mode (default `imp up` without explicit
     /// `[ui].allow_remote = true`), untrusted public-IP or missing-peer requests
-    /// are rejected `403` on all paths. Otherwise non-`/stores/` paths and
-    /// external (non-colocated) proxy store IDs return a no-op [`ColocatedProxyAction`].
+    /// are rejected `403` on all paths. Otherwise non-`/stores/` paths (except
+    /// the root `/api/auth/pair/web` alias) and external (non-colocated) proxy
+    /// store IDs return a no-op [`ColocatedProxyAction`].
     pub fn evaluate(
         &self,
         req: &ColocatedProxyReq<'_>,
     ) -> Result<ColocatedProxyAction, ColocatedProxyReject> {
-        let trusted_proxy = req.peer_ip.is_some_and(|ip| {
-            let canon = ip.to_canonical();
-            self.0.trusted_proxies.iter().any(|c| c.contains(ip) || c.contains(canon))
-        });
+        self.evaluate_inner(req, false)
+    }
+
+    /// Evaluates an incoming request accepted on an `SO_PEERCRED`-verified
+    /// [`TailscaleServeUnixListener`]. Rejects `Tailscale-Funnel-Request` on all
+    /// paths, treats the connection as a trusted HTTPS reverse proxy, never
+    /// injects loopback `auto_bearer`, and preserves verified same-origin
+    /// `Origin` headers for the Unix-bridged upstream Store.
+    pub fn evaluate_tailscale_unix(
+        &self,
+        req: &ColocatedProxyReq<'_>,
+    ) -> Result<ColocatedProxyAction, ColocatedProxyReject> {
+        self.evaluate_inner(req, true)
+    }
+
+    fn evaluate_inner(
+        &self,
+        req: &ColocatedProxyReq<'_>,
+        is_tailscale_unix: bool,
+    ) -> Result<ColocatedProxyAction, ColocatedProxyReject> {
+        let single_exact_https = req.x_forwarded_protos.len() == 1
+            && req.x_forwarded_protos[0].is_some_and(|s| s.trim().eq_ignore_ascii_case("https"));
+        if is_tailscale_unix {
+            if req.has_tailscale_funnel {
+                return Err(ColocatedProxyReject::Forbidden(
+                    "Tailscale Funnel requests are not accepted",
+                ));
+            }
+            if !req.x_forwarded_protos.is_empty() && !single_exact_https {
+                return Err(ColocatedProxyReject::Forbidden(
+                    "Tailscale Serve Unix socket requires HTTPS",
+                ));
+            }
+        }
+        let trusted_proxy = is_tailscale_unix
+            || req.peer_ip.is_some_and(|ip| {
+                let canon = ip.to_canonical();
+                self.0.trusted_proxies.iter().any(|c| c.contains(ip) || c.contains(canon))
+            });
         if self.0.origin_scope == ProxyOriginScope::LocalAndTailscale
             && !trusted_proxy
             && !req.peer_ip.is_some_and(is_local_or_tailscale_ip)
@@ -2826,16 +3115,21 @@ impl ColocatedProxyPolicy {
                 }
             }
         }
-        let proto_res = resolve_forwarded_proto(req.x_forwarded_protos, trusted_proxy);
+        let proto_res = if is_tailscale_unix {
+            Ok(true)
+        } else {
+            resolve_forwarded_proto(req.x_forwarded_protos, trusted_proxy)
+        };
         let is_https = proto_res.unwrap_or(false);
         let expected = match proto_res {
             Ok(https) => resolve_effective_origin(req, trusted_proxy, https),
             Err(_) => None,
         };
-        let is_forwarded = req.has_any_forwarded_header
+        let is_forwarded = is_tailscale_unix
+            || req.has_any_forwarded_header
             || !req.x_forwarded_hosts.is_empty()
             || !req.x_forwarded_protos.is_empty();
-        let peer_is_loopback = req.peer_ip.is_some_and(is_loopback_ip);
+        let peer_is_loopback = !is_tailscale_unix && req.peer_ip.is_some_and(is_loopback_ip);
         let is_direct_loopback = peer_is_loopback
             && expected.as_ref().is_some_and(|(_, h)| is_loopback_host(h))
             && !(trusted_proxy && is_forwarded);
@@ -2917,7 +3211,14 @@ impl ColocatedProxyPolicy {
             && entry.auto_bearer.is_some();
         let is_safe_method =
             req.method.eq_ignore_ascii_case("GET") || req.method.eq_ignore_ascii_case("HEAD");
-        let trusted_proxy_auth = trusted_proxy && entry.proxy_auth_header.is_some();
+        let trusted_proxy_auth =
+            is_tailscale_unix || (trusted_proxy && entry.proxy_auth_header.is_some());
+        let is_primary = self.primary_store().is_some_and(|(id, _)| id == store_id);
+        let preserve_forwarded_origin = (is_tailscale_unix && is_primary)
+            || (trusted_proxy
+                && peer_is_loopback
+                && single_exact_https
+                && entry.upstream_trusts_loopback_proxy);
 
         let mut inject_bearer = None;
         let mut rewrite_origin = None;
@@ -2945,12 +3246,12 @@ impl ColocatedProxyPolicy {
                 // live middleware folds `x-forwarded-{host,proto}` into it, while
                 // standalone adapters may clear it on a validated re-evaluation view
                 // that retains `x_forwarded_hosts`/`x_forwarded_protos`.
-                !req.has_any_forwarded_header || trusted_proxy
+                !is_tailscale_unix && (!req.has_any_forwarded_header || trusted_proxy)
             };
             if can_inject {
                 inject_bearer = entry.auto_bearer.clone();
             }
-            if had_origin {
+            if had_origin && !preserve_forwarded_origin {
                 rewrite_origin = Some(entry.upstream_origin.clone());
             }
         } else if (has_any_cookie || trusted_proxy_auth) && !req.has_authorization && !is_safe_method
@@ -2963,12 +3264,14 @@ impl ColocatedProxyPolicy {
                 trusted_proxy,
                 true,
             )?;
-            if had_origin {
+            if had_origin && !preserve_forwarded_origin {
                 rewrite_origin = Some(entry.upstream_origin.clone());
             }
         } else if !is_safe_method && !req.has_authorization {
             // Cookieless same-origin POSTs (e.g. `/api/auth/pair/web`) need `Origin`
-            // rewritten to match the loopback upstream `Host` after strict validation.
+            // rewritten to match the loopback upstream `Host` after strict validation,
+            // unless `StaticUiHost` forwards `X-Forwarded-{Proto,Host}` to an upstream
+            // that trusts the loopback proxy hop.
             let same_origin = proto_res.and_then(|_| {
                 verify_same_origin(
                     req,
@@ -2979,7 +3282,9 @@ impl ColocatedProxyPolicy {
                 )
             });
             if matches!(same_origin, Ok(true)) {
-                rewrite_origin = Some(entry.upstream_origin.clone());
+                if !preserve_forwarded_origin {
+                    rewrite_origin = Some(entry.upstream_origin.clone());
+                }
             } else if origins_match_upstream(req.origins, &entry.upstream_origin) {
                 return Err(ColocatedProxyReject::Forbidden("cross-origin request rejected"));
             }
@@ -3304,7 +3609,7 @@ fn validate_colocated_bind_auth(
     Ok(token)
 }
 
-fn is_postgres_backend_kind(kind: &StoreBackendKind) -> bool {
+pub(crate) fn is_postgres_backend_kind(kind: &StoreBackendKind) -> bool {
     let s = kind.as_str();
     s.eq_ignore_ascii_case(POSTGRES_BACKEND_NAME)
         || POSTGRES_ALIASES.iter().any(|a| s.eq_ignore_ascii_case(a))
@@ -3707,7 +4012,7 @@ fn resolve_colocated_store_specs(
     Ok((specs, default_store, primary_path))
 }
 
-fn mint_ephemeral_bearer_token() -> Result<Zeroizing<String>, String> {
+pub(crate) fn mint_ephemeral_bearer_token() -> Result<Zeroizing<String>, String> {
     use std::fmt::Write as _;
     let secret = Zeroizing::new(generate_store_secret()?);
     let mut hex = Zeroizing::new(String::with_capacity(secret.len() * 2));
@@ -4119,6 +4424,10 @@ async fn launch_single_colocated_store(
     let local_store = (spec.id == ctx.default_store && !http_cfg.read_only && !has_http_target)
         .then(|| store.clone());
 
+    let upstream_trusts_loopback_proxy = http_cfg
+        .trusted_proxies
+        .iter()
+        .any(|c| c.contains(IpAddr::V4(Ipv4Addr::LOCALHOST)));
     let mut builder = StoreHttpServer::from_store(store)
         .config(http_cfg)
         .server_auth(server_auth)
@@ -4141,6 +4450,7 @@ async fn launch_single_colocated_store(
         .map_err(|e| format!("failed to spawn colocated store '{}' HTTP server: {e}", spec.id))?;
     let running = RunningStoreHttpServer {
         handle,
+        unix_handle: None,
         backend_kind: resolved.kind().clone(),
         pure_store: true,
         auth_configured,
@@ -4157,6 +4467,7 @@ async fn launch_single_colocated_store(
         auto_bearer,
         pinned_store_uid: spec.pinned_store_uid.clone(),
         proxy_auth_header,
+        upstream_trusts_loopback_proxy,
     };
     Ok((running, static_cfg, proxy_entry, local_store))
 }
@@ -4419,6 +4730,7 @@ mod colocated_tests {
                 auto_bearer: Some(Zeroizing::new("tok-default".into())),
                 pinned_store_uid: None,
                 proxy_auth_header: None,
+                upstream_trusts_loopback_proxy: false,
             },
         );
         stores.insert(
@@ -4428,6 +4740,7 @@ mod colocated_tests {
                 auto_bearer: None,
                 pinned_store_uid: Some("0123456789abcdef0123456789abcdef".into()),
                 proxy_auth_header: None,
+                upstream_trusts_loopback_proxy: false,
             },
         );
         stores.insert(
@@ -4437,6 +4750,7 @@ mod colocated_tests {
                 auto_bearer: None,
                 pinned_store_uid: None,
                 proxy_auth_header: Some("x-custom-sso-user".into()),
+                upstream_trusts_loopback_proxy: false,
             },
         );
         stores.insert(
@@ -4446,6 +4760,7 @@ mod colocated_tests {
                 auto_bearer: None,
                 pinned_store_uid: None,
                 proxy_auth_header: Some(PRINCIPAL_HEADER.to_ascii_lowercase()),
+                upstream_trusts_loopback_proxy: false,
             },
         );
         ColocatedProxyPolicy(Arc::new(ColocatedProxyPolicyInner {
@@ -5997,6 +6312,7 @@ mod colocated_tests {
             &[],
             None,
             ProxyOriginScope::LocalAndTailscale,
+            false,
         )
         .unwrap();
 
@@ -6145,6 +6461,7 @@ mod colocated_tests {
             &["127.0.0.1/32".to_string(), "::1/128".to_string()],
             None,
             ProxyOriginScope::LocalAndTailscale,
+            false,
         )
         .unwrap();
         assert!(ts_serve_pol.has_loopback_trusted_proxy());
@@ -6458,5 +6775,164 @@ mod colocated_tests {
             .hints
             .iter()
             .any(|h| h.contains("http://127.0.0.1:7700") && h.contains("--port 7700")));
+    }
+
+    #[test]
+    fn supervised_policy_cloud_origin_parity_and_tailscale_unix() {
+        let tok = "a".repeat(64);
+        let pol = ColocatedProxyPolicy::for_supervised_store(
+            "primary",
+            "http://127.0.0.1:52342",
+            Some(Zeroizing::new(tok)),
+            &["127.0.0.1/32".to_string(), "10.0.0.1/32".to_string()],
+            None,
+            ProxyOriginScope::LoopbackOnly,
+            true,
+        )
+        .unwrap();
+        let lo = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let non_lo_proxy = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+
+        // Root `/api/auth/pair/web` alias & cookie POST preserve verified HTTPS Origin
+        // when upstream trusts loopback and peer is a trusted loopback proxy.
+        for (path, cookies) in [
+            ("/api/auth/pair/web", &[][..]),
+            ("/stores/primary/api/v1/read", &[Some("__Host-imp_ui_session=abc")][..]),
+        ] {
+            let act = pol
+                .evaluate(&ColocatedProxyReq {
+                    method: "POST",
+                    path,
+                    peer_ip: lo,
+                    hosts: &[Some("1-2-3-4.sslip.io")],
+                    origins: &[Some("https://1-2-3-4.sslip.io")],
+                    x_forwarded_hosts: &[Some("1-2-3-4.sslip.io")],
+                    x_forwarded_protos: &[Some("https")],
+                    has_any_forwarded_header: true,
+                    cookies,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(act.inject_bearer().is_none(), "{path}");
+            assert!(act.rewrite_origin.is_none(), "{path} should preserve HTTPS Origin");
+            assert!(act.force_secure_cookie, "{path}");
+        }
+
+        // Non-loopback trusted proxy and multi-value `https, http` still rewrite Origin
+        // because `StaticUiHost` only forwards single exact `https` from loopback peers.
+        for (peer_ip, proto) in [(non_lo_proxy, "https"), (lo, "https, http")] {
+            let act = pol
+                .evaluate(&ColocatedProxyReq {
+                    method: "POST",
+                    path: "/api/auth/pair/web",
+                    peer_ip,
+                    hosts: &[Some("1-2-3-4.sslip.io")],
+                    origins: &[Some("https://1-2-3-4.sslip.io")],
+                    x_forwarded_hosts: &[Some("1-2-3-4.sslip.io")],
+                    x_forwarded_protos: &[Some(proto)],
+                    has_any_forwarded_header: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(act.rewrite_origin.as_deref(), Some("http://127.0.0.1:52342"));
+        }
+
+        // Direct loopback POST still gets auto_bearer and rewritten upstream Origin.
+        let direct = pol
+            .evaluate(&ColocatedProxyReq {
+                method: "POST",
+                path: "/stores/primary/api/v1/read",
+                peer_ip: lo,
+                hosts: &[Some("127.0.0.1:7700")],
+                origins: &[Some("http://127.0.0.1:7700")],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(direct.inject_bearer().is_some());
+        assert_eq!(direct.rewrite_origin.as_deref(), Some("http://127.0.0.1:52342"));
+
+        // Tailscale Unix listener: rejects Funnel on all paths, rejects HTTP proto,
+        // rejects cross-origin POST, never injects auto_bearer, preserves Origin.
+        assert!(matches!(
+            pol.evaluate_tailscale_unix(&ColocatedProxyReq {
+                method: "GET",
+                path: "/",
+                has_tailscale_funnel: true,
+                hosts: &[Some("imp.tail1234.ts.net")],
+                ..Default::default()
+            }),
+            Err(ColocatedProxyReject::Forbidden(_))
+        ));
+        for bad_protos in [
+            &[Some("http")][..],
+            &[Some("https, http")][..],
+            &[Some("https"), Some("https")][..],
+            &[None][..],
+        ] {
+            for (method, path, has_auth) in [
+                ("GET", "/", false),
+                ("HEAD", "/stores/primary/api/auth/status", false),
+                ("GET", "/stores/primary/api/auth/status", false),
+                ("POST", "/stores/primary/api/v1/read", false),
+                ("POST", "/stores/primary/api/v1/read", true),
+            ] {
+                assert!(
+                    matches!(
+                        pol.evaluate_tailscale_unix(&ColocatedProxyReq {
+                            method,
+                            path,
+                            has_authorization: has_auth,
+                            hosts: &[Some("imp.tail1234.ts.net")],
+                            origins: &[Some("https://imp.tail1234.ts.net")],
+                            x_forwarded_protos: bad_protos,
+                            ..Default::default()
+                        }),
+                        Err(ColocatedProxyReject::Forbidden(_))
+                    ),
+                    "expected 403 for {method} {path} auth={has_auth} protos={bad_protos:?}"
+                );
+            }
+        }
+        for conn_tok in ["tailscale-user-login", "Tailscale-User-Name", "tailscale-headers-info"] {
+            assert!(
+                matches!(
+                    pol.evaluate_tailscale_unix(&ColocatedProxyReq {
+                        method: "GET",
+                        path: "/stores/primary/api/auth/status",
+                        hosts: &[Some("imp.tail1234.ts.net")],
+                        connections: &[Some(conn_tok)],
+                        ..Default::default()
+                    }),
+                    Err(ColocatedProxyReject::BadRequest(_))
+                ),
+                "expected 400 for Connection: {conn_tok}"
+            );
+        }
+        let both_lo: Vec<IpCidr> =
+            vec!["127.0.0.1/32".parse().unwrap(), "::1/128".parse().unwrap()];
+        assert!(cidrs_trust_loopback_upstream(&both_lo, "http://localhost:7710"));
+        assert!(!cidrs_trust_loopback_upstream(&both_lo, "http://store.example.test:7710"));
+        assert!(matches!(
+            pol.evaluate_tailscale_unix(&ColocatedProxyReq {
+                method: "POST",
+                path: "/stores/primary/api/v1/read",
+                hosts: &[Some("imp.tail1234.ts.net")],
+                origins: &[Some("https://evil.example")],
+                ..Default::default()
+            }),
+            Err(ColocatedProxyReject::Forbidden(_))
+        ));
+        let ts_ok = pol
+            .evaluate_tailscale_unix(&ColocatedProxyReq {
+                method: "POST",
+                path: "/stores/primary/api/v1/read",
+                hosts: &[Some("imp.tail1234.ts.net")],
+                origins: &[Some("https://imp.tail1234.ts.net")],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(ts_ok.inject_bearer().is_none());
+        assert!(ts_ok.rewrite_origin.is_none());
+        assert!(ts_ok.force_secure_cookie);
     }
 }

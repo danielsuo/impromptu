@@ -1040,7 +1040,7 @@ const SUPERVISED_WAKE_CRON_INTERVAL: std::time::Duration = std::time::Duration::
 /// `imp state --http` child with `IMP_SUPERVISOR_WAKE_ROUTER=1`, keeping standalone
 /// `imp state --http` 100% passive and domain-free.
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
-fn load_supervised_wake_hooks(
+pub(crate) fn load_supervised_wake_hooks(
     cfg_path: Option<&Path>,
 ) -> Result<Option<(impromptu_swarm::WakeRouter, impromptu_swarm::AttentionCap)>, String> {
     if std::env::var_os(crate::supervise::ENV_SUPERVISOR_WAKE_ROUTER).is_none_or(|v| v != "1") {
@@ -1065,25 +1065,16 @@ fn load_supervised_wake_hooks(
     Ok(Some((wake_router, attention_cap)))
 }
 
-/// Blocking counterpart to [`open_sqlite_http_store`] for callers already inside `spawn_blocking`.
-#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", not(split_store_sqlite)))]
-pub(crate) fn open_sqlite_http_store_blocking(
-    target: String,
-    read_only: bool,
-    server_auth: impromptu_store::StoreServerAuth,
-) -> Result<impromptu_store::Store, String> {
-    use impromptu_store::StoreServerOpener;
-    let wake_hooks = if read_only {
-        None
-    } else {
-        load_supervised_wake_hooks(server_auth.config_path())?
-    };
-    let opened = store_sqlite_rpc::SqliteStoreOpener
-        .open(&impromptu_store::StoreOpenParams { target, read_only, ..Default::default() })
-        .map_err(|e| impromptu_store::redact_uri_passwords_in_text(&e.message))?;
-    let store = crate::store_server::wrap_opened_http_store(opened, &server_auth, read_only)?;
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+pub(crate) fn attach_supervised_wake_hooks(
+    store: &impromptu_store::Store,
+    wake_hooks: Option<(impromptu_swarm::WakeRouter, impromptu_swarm::AttentionCap)>,
+) -> Result<(), String> {
+    if store.backend().is_remote_rpc() {
+        return Ok(());
+    }
     if let Some((wake_router, attention_cap)) = wake_hooks {
-        impromptu_swarm::ensure_read_marker_table(&store)?;
+        impromptu_swarm::ensure_read_marker_table(store)?;
         store.install_hook_plugin(&wake_router)?;
         store.install_hook_plugin(&attention_cap)?;
         if let Some(hooks) = store.hooks() {
@@ -1094,6 +1085,42 @@ pub(crate) fn open_sqlite_http_store_blocking(
             );
         }
     }
+    Ok(())
+}
+
+/// Blocking counterpart to [`open_sqlite_http_store`] for callers already inside `spawn_blocking`.
+///
+/// Under `split_store_sqlite`, wraps the shared `impromptu_core::state::StoreBackend` returned by
+/// `SqliteStoreOpener` directly via `wrap_opened_http_store` (matching the non-split build) instead
+/// of routing through an in-process `RpcStoreBackend`, so authoritative internal `Caller::store()`
+/// commits (cloud bootstrap pairing, Tailscale owner claim, `set_multi_user`) succeed while
+/// `StoreHttpServer` still enforces `StoreSessionAuth` on every external HTTP request.
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+pub(crate) fn open_sqlite_http_store_blocking(
+    target: String,
+    read_only: bool,
+    server_auth: impromptu_store::StoreServerAuth,
+) -> Result<impromptu_store::Store, String> {
+    use store_sqlite_rpc::StoreServerOpener;
+    let wake_hooks = if read_only {
+        None
+    } else {
+        load_supervised_wake_hooks(server_auth.config_path())?
+    };
+    let raw = store_sqlite_rpc::SqliteStoreOpener
+        .open(&impromptu_store::StoreOpenParams { target, read_only, ..Default::default() })
+        .map_err(|e| impromptu_store::redact_uri_passwords_in_text(&e.message))?;
+    #[cfg(split_store_sqlite)]
+    let opened = impromptu_store::OpenedStore {
+        backend: raw.backend,
+        backend_name: raw.backend_name,
+        path: raw.path,
+        shared_hooks: None,
+    };
+    #[cfg(not(split_store_sqlite))]
+    let opened = raw;
+    let store = crate::store_server::wrap_opened_http_store(opened, &server_auth, read_only)?;
+    attach_supervised_wake_hooks(&store, wake_hooks)?;
     Ok(store)
 }
 
@@ -1112,70 +1139,6 @@ pub(crate) async fn open_sqlite_http_store(
     })
     .await
     .map_err(|e| format!("sqlite store open task failed: {e}"))?
-}
-
-/// Blocking `split_store_sqlite` counterpart to [`open_sqlite_http_store`], opening across the
-/// crate boundary over an in-process duplex `RpcStoreBackend` with only neutral L1 `store_http`
-/// schemas registered onto the authoritative inner `impromptu_store_sqlite::Store`.
-#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", split_store_sqlite))]
-pub(crate) fn open_sqlite_http_store_blocking(
-    target: String,
-    read_only: bool,
-    server_auth: impromptu_store::StoreServerAuth,
-) -> Result<impromptu_store::Store, String> {
-    let secret = match server_auth.secret() {
-        Some(s) => *s,
-        None => impromptu_store::generate_store_secret()?,
-    };
-    let scope = server_auth.scope().map(str::to_string);
-    let multi_user = server_auth.is_multi_user();
-    let admin_token = hex::encode(secret);
-    let apply_mu = multi_user && !read_only;
-    let wake_hooks = if read_only {
-        None
-    } else {
-        load_supervised_wake_hooks(server_auth.config_path())?
-    };
-    let init: store_sqlite_rpc::StoreInitFn = Arc::new(move |store, _open_cfg| {
-        configure_pure_split_sqlite_http_store(store, apply_mu)?;
-        if !read_only {
-            let seed_store = store.clone().with_caller(impromptu_store_sqlite::store_caller());
-            crate::store_seed::migrate_legacy_seeded_table_rules(&seed_store)?;
-        }
-        if let Some((ref wake_router, ref attention_cap)) = wake_hooks {
-            impromptu_swarm::ensure_read_marker_table(store)?;
-            store.install_hook_plugin(wake_router)?;
-            store.install_hook_plugin(attention_cap)?;
-            if let Some(hooks) = store.hooks() {
-                hooks.start_periodic_cron_tick(
-                    Arc::clone(store.backend()),
-                    SUPERVISED_WAKE_CRON_INTERVAL,
-                    None,
-                );
-            }
-        }
-        Ok(())
-    });
-    let backend = impromptu_store::RpcStoreBackend::connect_in_process_registry_with_token(
-        move |shutdown| {
-            let auth = store_sqlite_rpc::StoreServerAuth::with_secret(secret, scope)
-                .with_multi_user(multi_user)
-                .with_config_path(None)
-                .with_plugin_roots(Vec::new())
-                .with_store_initializer(init);
-            store_sqlite_rpc::build_store_registry_with_auth(
-                "store",
-                Some(env!("CARGO_PKG_VERSION")),
-                Arc::new(store_sqlite_rpc::SqliteStoreOpener),
-                auth,
-                shutdown,
-            )
-        },
-        Some(admin_token),
-        impromptu_store::StoreOpenParams { target, read_only, ..Default::default() },
-    )
-    .map_err(|e| impromptu_store::redact_uri_passwords_in_text(&e))?;
-    Ok(impromptu_store::Store::from_backend_unhooked(Arc::new(backend)))
 }
 
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", split_store_sqlite))]
@@ -4823,12 +4786,25 @@ pub(crate) async fn run_supervised_standing_lead(
     .await
     .map_err(|e| format!("load standing lead config task failed: {e}"))??;
 
-    let server_auth =
-        impromptu_store::StoreServerAuth::from_env().with_config_path(cfg_owned.clone());
-    let store = Arc::new(
-        open_sqlite_http_store(store_path.to_string_lossy().into_owned(), false, server_auth)
-            .await?,
-    );
+    let store_raw = store_path.to_string_lossy().into_owned();
+    let store = if crate::store_server::is_http_store_target(&store_raw) {
+        let cfg_for_http = cfg_owned.clone();
+        Arc::new(
+            tokio::task::spawn_blocking(move || {
+                crate::store_server::open_http_store_from_env_or_config(
+                    &store_raw,
+                    cfg_for_http.as_deref(),
+                    false,
+                )
+            })
+            .await
+            .map_err(|e| format!("open standing lead HTTP store task failed: {e}"))??,
+        )
+    } else {
+        let server_auth =
+            impromptu_store::StoreServerAuth::from_env().with_config_path(cfg_owned.clone());
+        Arc::new(open_sqlite_http_store(store_raw, false, server_auth).await?)
+    };
     let store_for_coord = Arc::clone(&store);
     let coordinator = tokio::task::spawn_blocking(move || {
         let caller = impromptu_store::Caller::agent("lead")?;

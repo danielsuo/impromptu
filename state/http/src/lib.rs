@@ -136,7 +136,10 @@ pub use scopes::{
     MintScopeTokenRequest, ScopeDescriptorResponse, ScopeTokenResponse, MAX_SCOPE_TOKEN_SCOPES,
     MAX_SCOPE_TOKEN_TTL_MS, SCOPED_STATE_CAPABILITY, SCOPE_TOKEN_HEADER,
 };
-pub use server::{StoreHttpHandle, StoreHttpServer, StoreHttpServerBuilder, StoreHttpUnixHandle};
+pub use server::{
+    StoreHttpHandle, StoreHttpServer, StoreHttpServerBuilder, StoreHttpUnixHandle,
+    MIN_TAILSCALE_BRIDGE_TOKEN_BYTES, TAILSCALE_BRIDGE_TOKEN_HEADER,
+};
 pub use sse::{classify_resync_reason, parse_last_event_id, ResyncReason, RingSlice, SseEventRing};
 pub use tailscale::current_euid;
 pub use tailscale::{

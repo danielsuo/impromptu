@@ -1857,6 +1857,10 @@ impl TailscaleServeUnixListener {
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
+
+    pub const fn expected_uid(&self) -> u32 {
+        self.expected_uid
+    }
 }
 
 impl Drop for TailscaleServeUnixListener {

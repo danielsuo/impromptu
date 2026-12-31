@@ -926,6 +926,124 @@ impl StoreHttpServer {
             task,
         })
     }
+
+    /// Spawns an internal Unix-socket Tailscale bridge listener for a
+    /// supervised UI process that already terminated `tailscale serve` on its
+    /// own `SO_PEERCRED`-verified [`TailscaleServeUnixListener`].
+    ///
+    /// Every request must match `listener.expected_uid()` via `SO_PEERCRED` AND
+    /// present a single [`TAILSCALE_BRIDGE_TOKEN_HEADER`] matching `bridge_token`
+    /// in constant time (preventing co-located same-UID agent children without
+    /// the ephemeral token from forging Tailscale identity headers). The header
+    /// is stripped before `self.router()` executes full `INV-CLOUD-04`
+    /// validation (including Funnel rejection and live `tailscaled` `whois`).
+    pub fn spawn_tailscale_unix_bridge(
+        self,
+        listener: TailscaleServeUnixListener,
+        bridge_token: Zeroizing<String>,
+    ) -> io::Result<StoreHttpUnixHandle> {
+        if bridge_token.len() < MIN_TAILSCALE_BRIDGE_TOKEN_BYTES
+            || bridge_token.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Tailscale Unix bridge token must be at least {MIN_TAILSCALE_BRIDGE_TOKEN_BYTES} printable ASCII bytes"
+                ),
+            ));
+        }
+        let socket_path = listener.socket_path().to_path_buf();
+        let bridge_state = TailscaleBridgeAuth {
+            expected_bridge_uid: listener.expected_uid(),
+            attested_daemon_uid: self
+                .state
+                .config
+                .auth
+                .tailscale
+                .expected_daemon_uid
+                .unwrap_or(0),
+            token: Arc::new(bridge_token),
+        };
+        let server = self.clone();
+        let task = tokio::spawn(async move {
+            let shutdown = server.state.shutdown.clone();
+            server.state.sse_hub.ensure_tailer(
+                server.state.store.clone(),
+                server.state.server_auth.read_authorizer().cloned(),
+                Duration::from_millis(server.state.config.sse_catchup_poll_ms),
+                shutdown.clone(),
+            );
+            let router = server.router().layer(middleware::from_fn_with_state(
+                bridge_state,
+                tailscale_unix_bridge_middleware,
+            ));
+            let serve_fut = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<TailscaleUnixPeerCred>(),
+            )
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .into_future();
+            serve_with_bounded_shutdown(&server.state, serve_fut).await
+        });
+        Ok(StoreHttpUnixHandle {
+            socket_path,
+            server: self,
+            task,
+        })
+    }
+}
+
+/// Internal header authenticating requests forwarded from a supervised UI
+/// process's `SO_PEERCRED`-verified Tailscale Serve Unix socket to
+/// [`StoreHttpServer::spawn_tailscale_unix_bridge`].
+pub const TAILSCALE_BRIDGE_TOKEN_HEADER: &str = "x-imp-tailscale-bridge-token";
+
+/// Minimum length (in printable ASCII bytes) required for a Tailscale Unix
+/// bridge token.
+pub const MIN_TAILSCALE_BRIDGE_TOKEN_BYTES: usize = 32;
+
+#[derive(Clone)]
+struct TailscaleBridgeAuth {
+    expected_bridge_uid: u32,
+    attested_daemon_uid: u32,
+    token: Arc<Zeroizing<String>>,
+}
+
+async fn tailscale_unix_bridge_middleware(
+    axum::extract::State(auth): axum::extract::State<TailscaleBridgeAuth>,
+    mut req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    use axum::extract::ConnectInfo;
+    use axum::response::IntoResponse as _;
+
+    let Some(cred) = req
+        .extensions()
+        .get::<ConnectInfo<TailscaleUnixPeerCred>>()
+        .map(|ci| ci.0)
+    else {
+        return ApiError::forbidden_reason("missing Unix socket peer credentials").into_response();
+    };
+    if cred.uid != auth.expected_bridge_uid {
+        return ApiError::forbidden_reason("untrusted Unix socket peer UID").into_response();
+    }
+    let token_ok = {
+        let mut vals = req.headers().get_all(TAILSCALE_BRIDGE_TOKEN_HEADER).iter();
+        match (vals.next(), vals.next()) {
+            (Some(only), None) => crate::auth::ct_eq(only.as_bytes(), auth.token.as_bytes()),
+            _ => false,
+        }
+    };
+    req.headers_mut().remove(TAILSCALE_BRIDGE_TOKEN_HEADER);
+    if !token_ok {
+        return ApiError::forbidden_reason("invalid Tailscale Unix bridge token").into_response();
+    }
+    req.extensions_mut().insert(ConnectInfo(TailscaleUnixPeerCred {
+        uid: auth.attested_daemon_uid,
+        gid: cred.gid,
+        pid: cred.pid,
+    }));
+    next.run(req).await
 }
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);

@@ -3261,3 +3261,686 @@ async fn imp_up_non_tty_pipe_never_starts_repl_or_blocks_on_stdin() {
     assert!(!collected.contains(UP_REPL_PROMPT), "non-TTY printed prompt:\n{collected}");
     assert!(!collected.contains(UP_REPL_COMMAND_BAR), "non-TTY printed command bar:\n{collected}");
 }
+
+fn spawn_imp_up_supervised_with_config(
+    imp_bin: &Path,
+    home: &Path,
+    cfg_path: &Path,
+    state_home: &Path,
+    data_dir: &Path,
+    stderr_log: &Path,
+) -> (std::process::Child, Value) {
+    let stderr_file = fs::File::create(stderr_log).unwrap();
+    let mut cmd = Command::new(imp_bin);
+    cmd.env("HOME", home)
+        .env("XDG_CONFIG_HOME", cfg_path.parent().unwrap())
+        .env("XDG_STATE_HOME", state_home)
+        .args([
+            "--output-format",
+            "jsonl",
+            "up",
+            "--supervised",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--port",
+            "0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr_file));
+    for key in [
+        "IMP_CONFIG_PATH",
+        "IMP_STORE_PATH",
+        "IMP_STORE_TARGET",
+        "IMP_STORE_SOCKET",
+        "IMP_UI_TOKEN",
+        "IMP_UI_AUTH_TOKEN",
+        "IMP_MULTI_USER",
+        "IMP_SUPERVISOR_OWNER_TOKEN",
+        "IMP_SUPERVISOR_LOOPBACK_PROXY",
+        "IMP_SUPERVISOR_DEVICE_AUTH_DIR",
+        "IMP_SUPERVISOR_TS_STORE_SOCK",
+        "IMP_SUPERVISOR_TS_BRIDGE_TOKEN",
+    ] {
+        cmd.env_remove(key);
+    }
+    let mut child = cmd.spawn().expect("spawn imp up --supervised");
+    let stdout = child.stdout.take().expect("stdout");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(val) = serde_json::from_str::<Value>(line.trim()) {
+                if val["event"].as_str() == Some("triad_ready") {
+                    let _ = tx.send(val);
+                    break;
+                }
+            }
+        }
+    });
+    match rx.recv_timeout(Duration::from_secs(45)) {
+        Ok(val) => (child, val),
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let err_txt = fs::read_to_string(stderr_log).unwrap_or_default();
+            panic!("imp up --supervised did not emit triad_ready ({e}); stderr:\n{err_txt}");
+        }
+    }
+}
+
+fn find_files_named(root: &Path, name: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if entry.file_name() == name {
+                found.push(p.clone());
+            }
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                stack.push(p);
+            }
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn imp_up_supervised_postgres_unreachable_fails_closed_without_sqlite() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let cfg_dir = data_dir.join("config");
+    let state_home = data_dir.join("run/state");
+    let auth_dir = data_dir.join("auth");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&state_home).unwrap();
+    let cfg_path = cfg_dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "[store]\nbackend = \"postgres\"\n\n\
+             [store.postgres]\nschema = \"public\"\nscope = \"default\"\nmax_connections = 8\n\
+             statement_cache_capacity = 64\nlisten = true\n\n\
+             [store.http]\nbind = \"127.0.0.1:7710\"\ntrusted_proxies = [\"127.0.0.1/32\"]\n\
+             allow_remote = false\nallow_funnel = false\nenable_tailscale_probe = false\n\n\
+             [ui]\nenabled = true\nbind = \"127.0.0.1\"\nport = 7700\nallow_remote = false\n\
+             allow_unauthenticated = false\ndevice_auth = true\nauth_dir = {:?}\n\
+             trusted_proxies = [\"127.0.0.1/32\"]\nallow_funnel = false\nhot_reload = false\n",
+            auth_dir.display().to_string(),
+        ),
+    )
+    .unwrap();
+
+    // Reserve and immediately release an ephemeral loopback port so Postgres is unreachable.
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let secret_pw = "s3cr3t_pg_pw_7711";
+    let dsn = format!(
+        "postgres://impromptu:{secret_pw}@127.0.0.1:{closed_port}/impromptu?sslmode=disable"
+    );
+    let imp_bin = common::find_imp_binary();
+    let mut cmd = tokio::process::Command::new(&imp_bin);
+    cmd.env("HOME", &data_dir)
+        .env("XDG_CONFIG_HOME", &cfg_dir)
+        .env("XDG_STATE_HOME", &state_home)
+        .env("IMP_POSTGRES_URL", &dsn)
+        .args([
+            "--output-format",
+            "jsonl",
+            "up",
+            "--supervised",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--port",
+            "0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for key in [
+        "IMP_CONFIG_PATH",
+        "IMP_STORE_PATH",
+        "IMP_STORE_TARGET",
+        "IMP_STORE_SOCKET",
+        "IMP_DATABASE_URL",
+        "IMP_POSTGRES_URL_FILE",
+    ] {
+        cmd.env_remove(key);
+    }
+    let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .expect("imp up --supervised must fail promptly instead of booting SQLite")
+        .expect("wait imp up --supervised");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let combined = format!("{stdout}\n{stderr}");
+    assert!(!out.status.success(), "expected non-zero exit, got:\n{combined}");
+    assert!(
+        combined.to_ascii_lowercase().contains("postgres"),
+        "expected clear postgres failure diagnostic, got:\n{combined}"
+    );
+    assert!(!combined.contains(secret_pw), "DSN password leaked in output:\n{combined}");
+    assert!(!combined.contains("\"backend\":\"sqlite\""), "fell back to sqlite:\n{combined}");
+    assert!(!combined.contains("triad_ready"), "must not emit triad_ready:\n{combined}");
+    let state_log = fs::read_to_string(data_dir.join("logs/state.log")).unwrap_or_default();
+    assert!(!state_log.contains("\"backend\":\"sqlite\""), "state.log:\n{state_log}");
+    let stray = find_files_named(&data_dir, "store.db");
+    assert!(stray.is_empty(), "must never create stray store.db, found: {stray:?}");
+}
+
+#[tokio::test]
+async fn imp_up_supervised_mode_a_tailscale_unix_socket_e2e() {
+    use std::os::unix::fs::FileTypeExt;
+    use tokio::io::AsyncReadExt;
+
+    let tmp = tempfile::Builder::new().prefix("impts-").tempdir_in("/tmp").unwrap();
+    let data_dir = tmp.path().join("d");
+    let cfg_dir = data_dir.join("cfg");
+    let run_dir = data_dir.join("run");
+    let state_home = tmp.path().join("sh");
+    let auth_dir = tmp.path().join("auth");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(&state_home).unwrap();
+
+    let whois_sock = tmp.path().join("tailscaled.sock");
+    let serve_sock = run_dir.join("tailscale-ui.sock");
+    let bridge_sock = run_dir.join("tailscale-store.sock");
+
+    // Pre-create a stale socket at `tailscale-ui.sock` to prove stale-socket cleanup on bind.
+    {
+        let stale = std::os::unix::net::UnixListener::bind(&serve_sock).unwrap();
+        drop(stale);
+    }
+    assert!(fs::symlink_metadata(&serve_sock).unwrap().file_type().is_socket());
+
+    // Mock `tailscaled` LocalAPI `/localapi/v0/whois` Unix socket.
+    let whois_listener = tokio::net::UnixListener::bind(&whois_sock).unwrap();
+    let whois_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = whois_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status, body) = if req.contains("addr=100.64.0.5") {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "Node": { "ID": 101, "StableID": "nAlice", "Name": "laptop.tail1234.ts.net.", "Tags": [] },
+                            "UserProfile": { "ID": 42, "LoginName": "alice@example.com", "DisplayName": "Alice" }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", "{\"error\":\"unknown\"}".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let my_uid = impromptu::supervise::current_process_uid().unwrap();
+    let cfg_path = cfg_dir.join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "[store]\nbackend = \"sqlite\"\n\n\
+             [store.http]\nbind = \"127.0.0.1:7710\"\ntrusted_proxies = [\"127.0.0.1/32\"]\n\
+             allow_remote = false\nallow_funnel = false\nenable_tailscale_probe = true\n\
+             public_url = \"https://imp.tail1234.ts.net\"\n\n\
+             [store.http.auth.tailscale]\nidentity_auth = true\nserve_socket = {:?}\n\
+             tailscaled_socket = {:?}\nexpected_daemon_uid = {my_uid}\n\
+             owner_login = \"alice@example.com\"\nauto_claim_owner = true\n\
+             allow_users = [\"alice@example.com\"]\n\n\
+             [ui]\nenabled = true\nbind = \"127.0.0.1\"\nport = 7700\nallow_remote = false\n\
+             allow_unauthenticated = false\ndevice_auth = true\nauth_dir = {:?}\n\
+             trusted_proxies = [\"127.0.0.1/32\"]\nallow_funnel = false\nhot_reload = false\n\
+             public_url = \"https://imp.tail1234.ts.net\"\n",
+            serve_sock.display().to_string(),
+            whois_sock.display().to_string(),
+            auth_dir.display().to_string(),
+        ),
+    )
+    .unwrap();
+
+    let imp_bin = common::find_imp_binary();
+    let (child, ready) = spawn_imp_up_supervised_with_config(
+        &imp_bin,
+        &data_dir,
+        &cfg_path,
+        &state_home,
+        &data_dir,
+        &tmp.path().join("ts.stderr.log"),
+    );
+    let ui_url = ready["ui_url"].as_str().unwrap().to_string();
+    let sup_sock = PathBuf::from(ready["supervise_sock"].as_str().unwrap());
+
+    let meta = fs::symlink_metadata(&serve_sock).expect("tailscale-ui.sock must exist");
+    assert!(meta.file_type().is_socket());
+    assert_eq!(meta.mode() & 0o777, 0o600, "tailscale-ui.sock must be 0600");
+    let bmeta = fs::symlink_metadata(&bridge_sock).expect("tailscale-store.sock must exist");
+    assert!(bmeta.file_type().is_socket());
+    assert_eq!(bmeta.mode() & 0o777, 0o600, "tailscale-store.sock must be 0600");
+
+    // 1. TCP loopback MUST NEVER trust Tailscale-User-* headers (401, before any owner claim).
+    let tcp_spoof = http_client()
+        .get(format!("{ui_url}/stores/primary/api/auth/status"))
+        .header("x-forwarded-for", "100.64.0.5")
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", "imp.tail1234.ts.net")
+        .header("tailscale-user-login", "alice@example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tcp_spoof.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Same-UID process connecting directly to internal tailscale-store.sock without the
+    //    ephemeral bridge token MUST be rejected 403.
+    let direct_bridge = Client::builder()
+        .redirect(Policy::none())
+        .unix_socket(bridge_sock.as_path())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let bridge_spoof = direct_bridge
+        .get("http://imp.tail1234.ts.net/api/auth/status")
+        .header("x-forwarded-for", "100.64.0.5")
+        .header("x-forwarded-proto", "https")
+        .header("tailscale-user-login", "alice@example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bridge_spoof.status(), StatusCode::FORBIDDEN);
+
+    // 3. Over tailscale-ui.sock: 200 OK Workbench UI + authenticated Store proxy + __Host- cookies.
+    let ts_client = Client::builder()
+        .redirect(Policy::none())
+        .unix_socket(serve_sock.as_path())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let ui_resp = ts_client
+        .get("http://imp.tail1234.ts.net/")
+        .header("x-forwarded-for", "100.64.0.5")
+        .header("tailscale-user-login", "alice@example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ui_resp.status(), StatusCode::OK);
+    let ui_html = ui_resp.text().await.unwrap();
+    assert!(ui_html.contains("imp-static-shell"), "expected Workbench UI shell");
+
+    let auth_resp = ts_client
+        .get("http://imp.tail1234.ts.net/stores/primary/api/auth/status")
+        .header("x-forwarded-for", "100.64.0.5")
+        .header("tailscale-user-login", "alice@example.com")
+        .send()
+        .await
+        .unwrap();
+    let auth_status = auth_resp.status();
+    let auth_cookies: Vec<String> = auth_resp
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(str::to_string)
+        .collect();
+    let auth_body = auth_resp.text().await.unwrap();
+    assert_eq!(auth_status, StatusCode::OK, "auth/status failed: {auth_body}");
+    assert!(
+        auth_cookies.iter().any(|c| c.starts_with("__Host-imp_ui_session=")),
+        "expected __Host-imp_ui_session cookie, got {auth_cookies:?}"
+    );
+    assert!(
+        auth_cookies.iter().any(|c| c.starts_with("__Host-imp_ui_device=")),
+        "expected __Host-imp_ui_device cookie, got {auth_cookies:?}"
+    );
+
+    let read_resp = ts_client
+        .post("http://imp.tail1234.ts.net/stores/primary/api/v1/read")
+        .header("x-forwarded-for", "100.64.0.5")
+        .header("tailscale-user-login", "alice@example.com")
+        .header("origin", "https://imp.tail1234.ts.net")
+        .json(&serde_json::json!({ "op": "read", "read": "SyncMeta" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read_resp.status(), StatusCode::OK, "store read over unix sock failed");
+
+    // 4. Funnel requests are rejected 403 on tailscale-ui.sock.
+    let funnel = ts_client
+        .get("http://imp.tail1234.ts.net/stores/primary/api/auth/status")
+        .header("x-forwarded-for", "100.64.0.5")
+        .header("tailscale-user-login", "alice@example.com")
+        .header("tailscale-funnel-request", "?1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(funnel.status(), StatusCode::FORBIDDEN);
+
+    shutdown_imp_up(child, &sup_sock).await;
+    whois_task.abort();
+
+    // 5. Wrong expected_daemon_uid rejects non-daemon Unix peers (and non-socket path fails closed).
+    let wrong_uid = my_uid.wrapping_add(1);
+    let data_dir2 = tmp.path().join("d2");
+    let state_home2 = tmp.path().join("sh2");
+    let auth_dir2 = tmp.path().join("auth2");
+    fs::create_dir_all(&state_home2).unwrap();
+    let wrong_cfg = fs::read_to_string(&cfg_path)
+        .unwrap()
+        .replace(
+            &format!("expected_daemon_uid = {my_uid}"),
+            &format!("expected_daemon_uid = {wrong_uid}"),
+        )
+        .replace(
+            &format!("{:?}", auth_dir.display().to_string()),
+            &format!("{:?}", auth_dir2.display().to_string()),
+        );
+    fs::write(&cfg_path, wrong_cfg).unwrap();
+    let (child2, ready2) = spawn_imp_up_supervised_with_config(
+        &imp_bin,
+        &data_dir2,
+        &cfg_path,
+        &state_home2,
+        &data_dir2,
+        &tmp.path().join("ts_wrong.stderr.log"),
+    );
+    let sup_sock2 = PathBuf::from(ready2["supervise_sock"].as_str().unwrap());
+    let mut s = UnixStream::connect(&serve_sock).await.unwrap();
+    let _ = s.write_all(b"GET / HTTP/1.1\r\nHost: imp.tail1234.ts.net\r\nConnection: close\r\n\r\n").await;
+    let mut buf = [0u8; 64];
+    let read_res = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await.unwrap();
+    assert!(matches!(read_res, Ok(0) | Err(_)), "wrong UID peer must be dropped: {read_res:?}");
+    shutdown_imp_up(child2, &sup_sock2).await;
+
+    let regular_file = tmp.path().join("not-a-socket");
+    fs::write(&regular_file, b"keep").unwrap();
+    assert!(
+        impromptu::store_server::TailscaleServeUnixListener::bind(&regular_file, my_uid).is_err(),
+        "must refuse to unlink non-socket file at serve_socket"
+    );
+    assert_eq!(fs::read(&regular_file).unwrap(), b"keep");
+}
+
+fn extract_cloud_pair_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let candidate = trimmed
+        .split_once("pair=")
+        .map(|(_, rest)| rest.split_whitespace().next().unwrap_or(""))
+        .unwrap_or(trimmed);
+    assert_eq!(candidate.len(), 43, "unexpected cloud bootstrap token output: {raw:?}");
+    assert!(
+        candidate.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+        "invalid base64url token: {candidate:?}"
+    );
+    candidate.to_string()
+}
+
+#[tokio::test]
+async fn imp_up_supervised_mode_b_caddy_pairing_e2e() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let cfg_dir = data_dir.join("config");
+    let state_home = tmp.path().join("state_home");
+    let auth_dir = tmp.path().join("auth");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&state_home).unwrap();
+    let host = "203-0-113-9.sslip.io";
+    let cfg_path = cfg_dir.join("config.toml");
+    let write_mode_b_cfg = |ui_trusted: &str| {
+        fs::write(
+            &cfg_path,
+            format!(
+                "[store]\nbackend = \"sqlite\"\n\n\
+                 [store.http]\nbind = \"127.0.0.1:7710\"\ntrusted_proxies = [\"127.0.0.1/32\"]\n\
+                 allow_remote = false\nallow_funnel = false\nenable_tailscale_probe = false\n\
+                 public_url = \"https://{host}\"\n\n\
+                 [ui]\nenabled = true\nbind = \"127.0.0.1\"\nport = 7700\nallow_remote = false\n\
+                 allow_unauthenticated = false\ndevice_auth = true\nauth_dir = {:?}\n\
+                 trusted_proxies = {ui_trusted}\nallow_funnel = false\nhot_reload = false\n\
+                 public_url = \"https://{host}\"\n",
+                auth_dir.display().to_string(),
+            ),
+        )
+        .unwrap();
+    };
+    write_mode_b_cfg("[\"127.0.0.1/32\"]");
+
+    let imp_bin = common::find_imp_binary();
+    let (child, ready) = spawn_imp_up_supervised_with_config(
+        &imp_bin,
+        &data_dir,
+        &cfg_path,
+        &state_home,
+        &data_dir,
+        &tmp.path().join("modeb.stderr.log"),
+    );
+    let ui_url = ready["ui_url"].as_str().unwrap().to_string();
+    let sup_sock = PathBuf::from(ready["supervise_sock"].as_str().unwrap());
+
+    let pair_out = Command::new(&imp_bin)
+        .env("HOME", &data_dir)
+        .env("XDG_CONFIG_HOME", &cfg_dir)
+        .env("XDG_STATE_HOME", &state_home)
+        .args(["pair", "--cloud-bootstrap", "--ttl", "900", "--config", cfg_path.to_str().unwrap()])
+        .output()
+        .expect("run imp pair --cloud-bootstrap");
+    assert!(
+        pair_out.status.success(),
+        "imp pair failed: {}",
+        String::from_utf8_lossy(&pair_out.stderr)
+    );
+    let tok = extract_cloud_pair_token(&String::from_utf8_lossy(&pair_out.stdout));
+    let client = http_client();
+
+    // 1. Unauthenticated Caddy-forwarded request gets 401.
+    let unauth = client
+        .get(format!("{ui_url}/stores/primary/api/auth/status"))
+        .header("host", host)
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", host)
+        .header("x-forwarded-for", "198.51.100.42")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. GET & HEAD /?pair=<tok> serve non-burning, non-reflecting landing page targeting /api/auth/pair/web.
+    let landing = client
+        .get(format!("{ui_url}/?pair={tok}"))
+        .header("host", host)
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", host)
+        .header("x-forwarded-for", "198.51.100.42")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(landing.status(), StatusCode::OK);
+    assert!(
+        landing.headers()[reqwest::header::CACHE_CONTROL]
+            .to_str()
+            .unwrap()
+            .contains("no-store")
+    );
+    assert_eq!(landing.headers()[reqwest::header::REFERRER_POLICY], "no-referrer");
+    let landing_html = landing.text().await.unwrap();
+    assert!(landing_html.contains("/api/auth/pair/web"), "{landing_html}");
+    assert!(landing_html.contains("history.replaceState"), "{landing_html}");
+    assert!(!landing_html.contains(&tok), "landing page must never reflect raw token");
+    let head_resp = client
+        .head(format!("{ui_url}/?pair={tok}"))
+        .header("host", host)
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head_resp.status(), StatusCode::OK);
+
+    // 3. Plain-HTTP POST /api/auth/pair/web (no X-Forwarded-Proto) fails closed with 400 E_TLS_REQUIRED.
+    let body_json = serde_json::json!({
+        "code": tok,
+        "mode": "cloud_bootstrap",
+        "device_label": "Cloud Browser",
+        "platform": "web"
+    });
+    let no_tls = client
+        .post(format!("{ui_url}/api/auth/pair/web"))
+        .header("origin", &ui_url)
+        .json(&body_json)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_tls.status(), StatusCode::BAD_REQUEST);
+    let no_tls_body = no_tls.text().await.unwrap();
+    assert!(no_tls_body.contains("E_TLS_REQUIRED"), "{no_tls_body}");
+
+    // 4. Caddy-forwarded HTTPS POST /api/auth/pair/web returns 200 OK + __Host-imp_ui_* cookies.
+    let redeem = client
+        .post(format!("{ui_url}/api/auth/pair/web"))
+        .header("host", host)
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", host)
+        .header("x-forwarded-for", "198.51.100.42")
+        .header("origin", format!("https://{host}"))
+        .json(&body_json)
+        .send()
+        .await
+        .unwrap();
+    let redeem_status = redeem.status();
+    let set_cookies: Vec<String> = redeem
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(str::to_string)
+        .collect();
+    let redeem_body = redeem.text().await.unwrap();
+    assert_eq!(redeem_status, StatusCode::OK, "pair/web failed: {redeem_body}");
+    for prefix in ["__Host-imp_ui_device=", "__Host-imp_ui_session="] {
+        let sc = set_cookies
+            .iter()
+            .find(|c| c.starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing {prefix} in {set_cookies:?}"));
+        let lc = sc.to_ascii_lowercase();
+        assert!(lc.contains("; httponly"), "{sc}");
+        assert!(lc.contains("; secure"), "{sc}");
+        assert!(lc.contains("; samesite=strict"), "{sc}");
+        assert!(sc.split(';').any(|a| a.trim() == "Path=/"), "{sc}");
+        assert!(!lc.contains("domain="), "{sc}");
+    }
+    let sess_cookie = set_cookies
+        .iter()
+        .find(|c| c.starts_with("__Host-imp_ui_session="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 5. Replay is rejected 401 E_PAIR_CODE_USED.
+    let replay = client
+        .post(format!("{ui_url}/api/auth/pair/web"))
+        .header("host", host)
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", host)
+        .header("x-forwarded-for", "198.51.100.42")
+        .header("origin", format!("https://{host}"))
+        .json(&body_json)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+    assert!(replay.text().await.unwrap().contains("E_PAIR_CODE_USED"));
+
+    // 6. Authenticated GET /, GET auth/status, and POST /api/v1/read succeed.
+    let home_resp = client
+        .get(format!("{ui_url}/"))
+        .header("host", host)
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", host)
+        .header("cookie", &sess_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(home_resp.status(), StatusCode::OK);
+    assert!(home_resp.text().await.unwrap().contains("imp-static-shell"));
+
+    let st_resp = client
+        .get(format!("{ui_url}/stores/primary/api/auth/status"))
+        .header("host", host)
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", host)
+        .header("x-forwarded-for", "198.51.100.42")
+        .header("cookie", &sess_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(st_resp.status(), StatusCode::OK);
+
+    let read_resp = client
+        .post(format!("{ui_url}/stores/primary/api/v1/read"))
+        .header("host", host)
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", host)
+        .header("x-forwarded-for", "198.51.100.42")
+        .header("origin", format!("https://{host}"))
+        .header("cookie", &sess_cookie)
+        .json(&serde_json::json!({ "op": "read", "read": "SyncMeta" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read_resp.status(), StatusCode::OK, "authenticated store read failed");
+    shutdown_imp_up(child, &sup_sock).await;
+
+    // 7. Without `[ui].trusted_proxies`, spoofed X-Forwarded-Proto: https fails closed (400 E_TLS_REQUIRED).
+    let data_dir2 = tmp.path().join("d2");
+    let state_home2 = tmp.path().join("state_home2");
+    fs::create_dir_all(&state_home2).unwrap();
+    write_mode_b_cfg("[]");
+    let (child2, ready2) = spawn_imp_up_supervised_with_config(
+        &imp_bin,
+        &data_dir2,
+        &cfg_path,
+        &state_home2,
+        &data_dir2,
+        &tmp.path().join("modeb_untrusted.stderr.log"),
+    );
+    let ui_url2 = ready2["ui_url"].as_str().unwrap().to_string();
+    let sup_sock2 = PathBuf::from(ready2["supervise_sock"].as_str().unwrap());
+    let spoof = client
+        .post(format!("{ui_url2}/api/auth/pair/web"))
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", host)
+        .header("origin", format!("https://{host}"))
+        .json(&body_json)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoof.status(), StatusCode::BAD_REQUEST);
+    assert!(spoof.text().await.unwrap().contains("E_TLS_REQUIRED"));
+    let spoof_unauth = client
+        .get(format!("{ui_url2}/stores/primary/api/auth/status"))
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoof_unauth.status(), StatusCode::UNAUTHORIZED);
+    shutdown_imp_up(child2, &sup_sock2).await;
+}

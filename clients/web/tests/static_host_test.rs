@@ -5147,3 +5147,408 @@ async fn static_host_prebuilt_shell_meta_csp_tracks_upgraded_importmap_or_stays_
         assert!(http_csp.contains(&old_hash), "HTTP CSP must keep old hash: {http_csp}");
     }
 }
+
+#[tokio::test]
+async fn cloud_proxy_pairing_forwarded_proto_and_host_cookie_invariants() {
+    use axum::extract::ConnectInfo;
+    use impromptu_ui::static_host::TAILSCALE_BRIDGE_TOKEN_HEADER;
+
+    let seen_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+    let q_log = Arc::clone(&seen_queries);
+    let echo = move |method: Method, OriginalUri(uri): OriginalUri, headers: HeaderMap| {
+        let q_log = Arc::clone(&q_log);
+        async move {
+            let pq = uri.path_and_query().map_or_else(String::new, |v| v.as_str().to_string());
+            q_log.lock().unwrap().push(format!("{method} {pq}"));
+            let mut map = BTreeMap::new();
+            for (k, v) in &headers {
+                map.insert(k.as_str().to_string(), v.to_str().unwrap_or("<bin>").to_string());
+            }
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                serde_json::json!({ "method": method.as_str(), "pq": pq, "headers": map })
+                    .to_string(),
+            )
+        }
+    };
+    let host_cookies = || async {
+        let mut h = HeaderMap::new();
+        for raw in [
+            "__Host-imp_ui_session=s1; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=3600",
+            "__Host-imp_ui_device=d1; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=86400",
+            "__Host-imp_ui_session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0",
+            "__Host-tok=bad; HttpOnly; Secure; Path=/",
+            "__Host-imp_ui_other=bad; HttpOnly; Secure; Path=/",
+            "__host-imp_ui_session=bad; HttpOnly; Secure; Path=/",
+            "__Host-imp_ui_session=nosec; HttpOnly; Path=/",
+            "__Host-imp_ui_session=noho; Secure; Path=/",
+            "__Host-imp_ui_session=nopath; HttpOnly; Secure",
+            "__Host-imp_ui_session=subpath; HttpOnly; Secure; Path=/stores/primary/",
+            "__Host-imp_ui_session=duppath; HttpOnly; Secure; Path=/; Path=/",
+            "__Host-imp_ui_session=dom; HttpOnly; Secure; Path=/; Domain=example.test",
+            "__Host-imp_ui_session=baredom; HttpOnly; Secure; Path=/; Domain",
+            "__Host-imp_ui_session=secval; HttpOnly; Secure=1; Path=/",
+        ] {
+            h.append(header::SET_COOKIE, HeaderValue::from_static(raw));
+        }
+        (StatusCode::OK, h, "ok")
+    };
+    let upstream = spawn_router(
+        Router::new()
+            .route("/cookies", get(host_cookies))
+            .fallback(any(echo)),
+    )
+    .await;
+    let up_url = Url::parse(&format!("http://{}", upstream.addr)).unwrap();
+
+    let make_host = |base_path: &str, proxies: &[&str]| {
+        let mut cfg = StaticUiConfig {
+            base_path: base_path.to_string(),
+            default_store: Some("primary".into()),
+            trusted_proxies: proxies.iter().map(|s| s.parse::<IpCidr>().unwrap()).collect(),
+            ..StaticUiConfig::default()
+        };
+        cfg.proxy_stores.insert("primary".into(), up_url.clone());
+        cfg.proxy_stores.insert("secondary".into(), up_url.clone());
+        StaticUiHost::builder(cfg)
+            .embedded_asset("index.html", Bytes::from_static(b"<!doctype html>SPA"))
+            .build()
+            .unwrap()
+    };
+
+    let client = http_client();
+    let trusted_srv = spawn_router_with_connect_info(make_host("", &["127.0.0.1/32"]).router()).await;
+
+    // Plain GET / serves SPA; GET & HEAD /?pair=<tok> proxy bare `/?pair=` without leaking token.
+    let spa = client.get(format!("http://{}/", trusted_srv.addr)).send().await.unwrap();
+    assert_eq!(spa.status(), StatusCode::OK);
+    assert!(spa.text().await.unwrap().contains("SPA"));
+
+    let secret_tok = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let pair_get: Value = client
+        .get(format!("http://{}/?pair={secret_tok}", trusted_srv.addr))
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", "cloud.example.test")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pair_get["pq"], "/?pair=");
+    assert_eq!(pair_get["headers"]["x-forwarded-proto"], "https");
+    assert_eq!(pair_get["headers"]["x-forwarded-host"], "cloud.example.test");
+    let pair_head = client
+        .head(format!("http://{}/?pair={secret_tok}", trusted_srv.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pair_head.status(), StatusCode::OK);
+    assert!(
+        seen_queries.lock().unwrap().iter().all(|q| !q.contains(secret_tok)),
+        "raw pair token leaked to upstream: {:?}",
+        *seen_queries.lock().unwrap()
+    );
+
+    // Root POST /api/auth/pair/web proxies to primary store, forwards trusted loopback
+    // X-Forwarded-{Proto,Host,For}, and strips identity/bridge headers over TCP.
+    let post_echo: Value = client
+        .post(format!("http://{}/api/auth/pair/web", trusted_srv.addr))
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", "cloud.example.test")
+        .header("x-forwarded-for", "198.51.100.7, 127.0.0.1")
+        .header("x-forwarded-email", "spoof@example.test")
+        .header("tailscale-user-login", "spoof@example.test")
+        .header("tailscale-headers-info", "spoof")
+        .header(TAILSCALE_BRIDGE_TOKEN_HEADER, "spoof-bridge-token")
+        .body("{}")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(post_echo["method"], "POST");
+    assert_eq!(post_echo["pq"], "/api/auth/pair/web");
+    let hdrs = post_echo["headers"].as_object().unwrap();
+    assert_eq!(hdrs["x-forwarded-proto"], "https");
+    assert_eq!(hdrs["x-forwarded-host"], "cloud.example.test");
+    assert_eq!(hdrs["x-forwarded-for"], "198.51.100.7");
+    for forbidden in [
+        "x-forwarded-email",
+        "tailscale-user-login",
+        "tailscale-headers-info",
+        TAILSCALE_BRIDGE_TOKEN_HEADER,
+    ] {
+        assert!(!hdrs.contains_key(forbidden), "TCP leaked {forbidden}");
+    }
+
+    // Multi-value and duplicate X-Forwarded-Proto are stripped even from trusted loopback.
+    let multi: Value = client
+        .get(format!("http://{}/stores/primary/echo", trusted_srv.addr))
+        .header("x-forwarded-proto", "https, http")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!multi["headers"].as_object().unwrap().contains_key("x-forwarded-proto"));
+    let mut dup_hdrs = reqwest::header::HeaderMap::new();
+    dup_hdrs.append("x-forwarded-proto", "https".parse().unwrap());
+    dup_hdrs.append("x-forwarded-proto", "http".parse().unwrap());
+    let dup: Value = client
+        .get(format!("http://{}/stores/primary/echo", trusted_srv.addr))
+        .headers(dup_hdrs)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!dup["headers"].as_object().unwrap().contains_key("x-forwarded-proto"));
+
+    // Untrusted (empty config), missing ConnectInfo, and non-loopback peer all strip X-Forwarded-*.
+    let no_cfg = spawn_router_with_connect_info(make_host("", &[]).router()).await;
+    let no_ci = spawn_router(make_host("", &["127.0.0.1/32"]).router()).await;
+    let non_lo_router = make_host("", &["10.0.0.0/8"]).router().layer(axum::Extension(
+        ConnectInfo("10.0.0.5:43210".parse::<SocketAddr>().unwrap()),
+    ));
+    let non_lo = spawn_router(non_lo_router).await;
+    for (label, addr) in [("no_cfg", no_cfg.addr), ("no_ci", no_ci.addr), ("non_lo", non_lo.addr)] {
+        let got: Value = client
+            .post(format!("http://{addr}/api/auth/pair/web"))
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-host", "cloud.example.test")
+            .header("x-forwarded-for", "198.51.100.7")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let h = got["headers"].as_object().unwrap();
+        for k in ["x-forwarded-proto", "x-forwarded-host", "x-forwarded-for"] {
+            assert!(!h.contains_key(k), "{label} leaked {k}");
+        }
+    }
+
+    // RFC 6265bis __Host-imp_ui_{session,device} validation + primary-store/root-mount isolation.
+    let collect_ck = |resp: &reqwest::Response| -> Vec<String> {
+        resp.headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect()
+    };
+    let prim_ck = client
+        .get(format!("http://{}/stores/primary/cookies", trusted_srv.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_ck(&prim_ck),
+        vec![
+            "__Host-imp_ui_session=s1; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=3600",
+            "__Host-imp_ui_device=d1; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=86400",
+            "__Host-imp_ui_session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0",
+        ]
+    );
+    let sec_ck = client
+        .get(format!("http://{}/stores/secondary/cookies", trusted_srv.addr))
+        .send()
+        .await
+        .unwrap();
+    assert!(collect_ck(&sec_ck).is_empty(), "secondary store must not set __Host-imp_ui_*");
+    let sub_srv = spawn_router_with_connect_info(make_host("/imp", &["127.0.0.1/32"]).router()).await;
+    let sub_ck = client
+        .get(format!("http://{}/imp/stores/primary/cookies", sub_srv.addr))
+        .send()
+        .await
+        .unwrap();
+    assert!(collect_ck(&sub_ck).is_empty(), "non-root base_path must not set __Host-imp_ui_*");
+
+    // Inbound __Host-imp_ui_* cookies stay on root primary and are stripped from secondary / subpaths.
+    let mixed_cookie = "__Host-imp_ui_session=s; other=1; __Host-imp_ui_device=d; keep=2";
+    let prim_in: Value = client
+        .get(format!("http://{}/stores/primary/api/v1/echo", trusted_srv.addr))
+        .header(header::COOKIE, mixed_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prim_in["headers"]["cookie"], mixed_cookie);
+    for url in [
+        format!("http://{}/stores/secondary/api/v1/echo", trusted_srv.addr),
+        format!("http://{}/imp/stores/primary/api/v1/echo", sub_srv.addr),
+    ] {
+        let stripped: Value = client
+            .get(&url)
+            .header(header::COOKIE, mixed_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stripped["headers"]["cookie"], "other=1; keep=2", "{url}");
+        let only_host: Value = client
+            .get(&url)
+            .header(header::COOKIE, "__Host-imp_ui_session=s; __Host-imp_ui_device=d")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!only_host["headers"].as_object().unwrap().contains_key("cookie"), "{url}");
+    }
+
+    // Comma-separated X-Forwarded-Host is dropped rather than taking the first entry.
+    let multi_xfh: Value = client
+        .post(format!("http://{}/api/auth/pair/web", trusted_srv.addr))
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", "evil.example, cloud.example.test")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!multi_xfh["headers"].as_object().unwrap().contains_key("x-forwarded-host"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tailscale_unix_upstream_routes_only_verified_unix_peer() {
+    use impromptu_ui::static_host::{VerifiedTailscaleUnixPeer, TAILSCALE_BRIDGE_TOKEN_HEADER};
+
+    let tmp = tempfile::Builder::new().prefix("impui-ts-").tempdir_in("/tmp").unwrap();
+    let bridge_sock = tmp.path().join("store.sock");
+    let ui_sock = tmp.path().join("ui.sock");
+    let bridge_tok = "b".repeat(64);
+
+    let make_echo = |tag: &'static str| {
+        Router::new().fallback(any(move |headers: HeaderMap| async move {
+            let mut map = BTreeMap::new();
+            for (k, v) in &headers {
+                map.insert(k.as_str().to_string(), v.to_str().unwrap_or("<bin>").to_string());
+            }
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                serde_json::json!({ "via": tag, "headers": map }).to_string(),
+            )
+        }))
+    };
+    let tcp_up = spawn_router(make_echo("tcp")).await;
+    let unix_up_listener = tokio::net::UnixListener::bind(&bridge_sock).unwrap();
+    let unix_up_task = tokio::spawn(async move {
+        let _ = axum::serve(unix_up_listener, make_echo("unix")).await;
+    });
+
+    let mut cfg = StaticUiConfig {
+        default_store: Some("primary".into()),
+        trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
+        ..StaticUiConfig::default()
+    };
+    cfg.proxy_stores
+        .insert("primary".into(), Url::parse(&format!("http://{}", tcp_up.addr)).unwrap());
+    let host = StaticUiHost::builder(cfg)
+        .embedded_asset("index.html", Bytes::from_static(b"<!doctype html>WORKBENCH"))
+        .tailscale_unix_upstream("primary", &bridge_sock, &bridge_tok)
+        .build()
+        .unwrap();
+
+    let tcp_ui = spawn_router_with_connect_info(host.router()).await;
+    let unix_ui_listener = tokio::net::UnixListener::bind(&ui_sock).unwrap();
+    let unix_ui_router = host
+        .router()
+        .layer(axum::Extension(VerifiedTailscaleUnixPeer { uid: 0 }));
+    let unix_ui_task = tokio::spawn(async move {
+        let _ = axum::serve(unix_ui_listener, unix_ui_router).await;
+    });
+
+    let unix_client = Client::builder()
+        .redirect(Policy::none())
+        .unix_socket(ui_sock.as_path())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let ok: Value = unix_client
+        .get("http://imp.tail1234.ts.net/stores/primary/api/auth/status")
+        .header("x-forwarded-for", "100.64.0.5")
+        .header("tailscale-user-login", "alice@example.com")
+        .header(TAILSCALE_BRIDGE_TOKEN_HEADER, "client-forged")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok["via"], "unix");
+    assert_eq!(ok["headers"][TAILSCALE_BRIDGE_TOKEN_HEADER], bridge_tok);
+    assert_eq!(ok["headers"]["x-forwarded-proto"], "https");
+    assert_eq!(ok["headers"]["x-forwarded-host"], "imp.tail1234.ts.net");
+    assert_eq!(ok["headers"]["x-forwarded-for"], "100.64.0.5");
+    assert_eq!(ok["headers"]["tailscale-user-login"], "alice@example.com");
+
+    // Multi-IP X-Forwarded-For is dropped so upstream whois fails closed; Funnel is 403.
+    let multi_xff: Value = unix_client
+        .get("http://imp.tail1234.ts.net/stores/primary/api/auth/status")
+        .header("x-forwarded-for", "100.64.0.5, 100.64.0.6")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!multi_xff["headers"].as_object().unwrap().contains_key("x-forwarded-for"));
+    let funnel = unix_client
+        .get("http://imp.tail1234.ts.net/stores/primary/api/auth/status")
+        .header("tailscale-funnel-request", "?1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(funnel.status(), StatusCode::FORBIDDEN);
+    for bad_proto in ["http", "https, http"] {
+        let bad_get = unix_client
+            .get("http://imp.tail1234.ts.net/stores/primary/api/auth/status")
+            .header("x-forwarded-proto", bad_proto)
+            .header("x-forwarded-for", "100.64.0.5")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_get.status(), StatusCode::FORBIDDEN, "GET {bad_proto}");
+        let bad_post = unix_client
+            .post("http://imp.tail1234.ts.net/stores/primary/api/v1/read")
+            .header("x-forwarded-proto", bad_proto)
+            .header("authorization", "Bearer tok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_post.status(), StatusCode::FORBIDDEN, "POST {bad_proto}");
+    }
+
+    // TCP never uses the Unix bridge and never forwards Tailscale-User-* or bridge token.
+    let tcp_got: Value = http_client()
+        .get(format!("http://{}/stores/primary/api/auth/status", tcp_ui.addr))
+        .header("tailscale-user-login", "alice@example.com")
+        .header(TAILSCALE_BRIDGE_TOKEN_HEADER, &bridge_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tcp_got["via"], "tcp");
+    let th = tcp_got["headers"].as_object().unwrap();
+    assert!(!th.contains_key("tailscale-user-login"));
+    assert!(!th.contains_key(TAILSCALE_BRIDGE_TOKEN_HEADER));
+
+    unix_ui_task.abort();
+    unix_up_task.abort();
+}

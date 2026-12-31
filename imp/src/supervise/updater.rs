@@ -1152,7 +1152,8 @@ async fn start_and_soak_triad(
     gate: SoakGate,
 ) -> Result<(String, String), String> {
     let SoakGate { readyz_timeout, soak_duration, poll_interval } = gate;
-    let (mut state_proc, store_url) = spawn_state_process(imp_bin, layout, 0)?;
+    let (mut state_proc, store_url) =
+        spawn_state_process(imp_bin, layout, Some(boot.ts_bridge_token.as_str()), 0)?;
     if let Err(e) = wait_for_readyz(&format!("{store_url}/readyz"), readyz_timeout, None, None).await {
         triad.state = Some(state_proc);
         triad.stop_all_reverse();
@@ -1166,6 +1167,7 @@ async fn start_and_soak_triad(
         layout,
         &store_url,
         Some(boot.owner_token.as_str()),
+        Some(boot.ts_bridge_token.as_str()),
         0,
     ) {
         Ok(v) => v,
