@@ -30,7 +30,6 @@ import {
   buildQuotaDrawerDrivable,
   buildQuotaDrawerShell,
   mountModelsQuotaDetail,
-  renderQuotaDrawerBody,
   resolveQuotaDetailLayout,
   restoreQuotaDrawerFocus,
 } from './quota_model';
@@ -69,6 +68,34 @@ export class ImpModelsQuotaDrawer extends ImpElement {
   #h: SlotPlotDimKey = 'input_tps';
   #n: QuotaWindowId | null = null;
   #st: StickySectionsHandle | null = null;
+  #rb: typeof import('./quota_providers.js').renderQuotaDrawerBody | 0 | 1 = 0;
+
+  static #cachedRb: typeof import('./quota_providers.js').renderQuotaDrawerBody | null = null;
+  static #preloadPromise: Promise<void> | null = null;
+
+  static preload(): Promise<void> {
+    if (ImpModelsQuotaDrawer.#cachedRb) return Promise.resolve();
+    if (!ImpModelsQuotaDrawer.#preloadPromise) {
+      ImpModelsQuotaDrawer.#preloadPromise = import('./quota_providers.js').then(
+        (m) => { ImpModelsQuotaDrawer.#cachedRb = m.renderQuotaDrawerBody; },
+        () => { ImpModelsQuotaDrawer.#preloadPromise = null; },
+      );
+    }
+    return ImpModelsQuotaDrawer.#preloadPromise;
+  }
+
+  #preload(): void {
+    if (ImpModelsQuotaDrawer.#cachedRb) {
+      this.#rb = ImpModelsQuotaDrawer.#cachedRb;
+      return;
+    }
+    if (this.#rb !== 0) return;
+    this.#rb = 1;
+    void ImpModelsQuotaDrawer.preload().then(() => {
+      this.#rb = ImpModelsQuotaDrawer.#cachedRb ?? 0;
+      if (this.isConnected && this.#c && this.#b && typeof this.#rb === 'function') this.#e();
+    });
+  }
 
   setOwnerView(view: HTMLElement | null): void { this.#m = view; }
   connectedMoveCallback(): void { this.#g(); }
@@ -139,6 +166,7 @@ export class ImpModelsQuotaDrawer extends ImpElement {
 
   protected override setup(signal: AbortSignal): void {
     defineBadge(); defineButton(); defineIcon(); defineMeter(); definePlot(); defineTabs();
+    this.#preload();
     if (!this.#r) {
       this.#r = buildQuotaDrawerShell(this);
       this.#refreshBtn = this.#r.refreshBtn;
@@ -203,12 +231,26 @@ export class ImpModelsQuotaDrawer extends ImpElement {
 
   #e(): void {
     if (!this.#r) return;
-    renderQuotaDrawerBody({
+    const b = this.currentBucket;
+    if (!b || !this.#c) {
+      this.#r.header.replaceChildren();
+      this.#r.body.replaceChildren();
+      return;
+    }
+    if (typeof this.#rb !== 'function') {
+      if (ImpModelsQuotaDrawer.#cachedRb) {
+        this.#rb = ImpModelsQuotaDrawer.#cachedRb;
+      } else {
+        this.#preload();
+        return;
+      }
+    }
+    this.#rb({
       doc: this.ownerDocument,
       header: this.#r.header,
       body: this.#r.body,
       scrollEl: this.#r.drawer,
-      bucket: this.currentBucket,
+      bucket: b,
       snap: this.#c,
       focusedModelId: this.#d,
       readOnly: this.readOnly,
@@ -225,6 +267,7 @@ export class ImpModelsQuotaDrawer extends ImpElement {
     if (this.open && this.dataset['mobileDocked'] === 'true' && this.dataset['paneDocked'] === 'false') {
       this.emit('imp-open-change', { open: true });
     }
+    if (this.#d) this.#o(this.#d);
   }
 }
 

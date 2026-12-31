@@ -7087,6 +7087,18 @@ describe('Instant Loads S5c: zero HTTP usage_events, single-flight GETs, peekPag
     assert.equal(viewH.snap.snapshots.length, 0);
     await flush();
     assert.ok(calls.includes('/api/usage/series?window=7d&slots_only=1'));
+
+    // Non-slot provider tab suppresses ensureSlotsHistory until switching back to a slot tab.
+    calls.length = 0;
+    viewer = 'carol';
+    mv.setParams({ view: 'quota', tab: 'claude', window: '5m' });
+    await flush();
+    viewH.emit('imp-quota-history-request', { window: '5m', force: false });
+    await flush();
+    assert.equal(calls.filter((u) => u.includes('/api/usage/series')).length, 0, 'non-slot tab must not fetch slot history');
+    mv.setParams({ view: 'quota', tab: 'slots', window: '5m' });
+    await flush();
+    assert.deepEqual(calls.filter((u) => u.includes('/api/usage/series')), ['/api/usage/series?window=24h&slots_only=1']);
     env.sync.value = { ...env.sync.peek(), authRequired: true };
     assert.equal(viewH.snap.snapshots.length, 0);
     assert.equal(viewH.snap.buckets.length, 0);
@@ -7391,13 +7403,13 @@ describe('Shared-slot-only Quota & historical line plots (task-fw-15c64f614c0608
   it('task-512: adopts @imp/components/section sticky headers in Quota main view & detail drawer including nested Metrics vs ceiling', () => {
     const quotaSrc = readFileSync(join(UI_DIR, 'quota.ts'), 'utf8');
     const drawerSrc = readFileSync(join(UI_DIR, 'quota_drawer.ts'), 'utf8');
-    const modelSrc = readFileSync(join(UI_DIR, 'quota_model.ts'), 'utf8');
+    const drawerBodySrc = readFileSync(join(UI_DIR, 'quota_providers.ts'), 'utf8');
     const css = readFileSync(join(UI_DIR, 'quota.css'), 'utf8');
     assert.match(quotaSrc, /attachStickySections/);
     assert.match(drawerSrc, /attachStickySections/);
     assert.match(drawerSrc, /imp-open-change/);
-    assert.match(modelSrc, /metrics-subsec/);
-    assert.match(modelSrc, /imp-section-sticky-head/);
+    assert.match(drawerBodySrc, /metrics-subsec/);
+    assert.match(drawerBodySrc, /imp-section-sticky-head/);
     assert.match(css, /scroll-padding-block-start:\s*calc\(var\(--_sticky-base,\s*0px\)\s*\+\s*var\(--_sticky-stack-h,\s*0px\)/);
     assert.match(css, /:not\(\[data-imp-sticky-trail\]\)::before/);
     assert.match(css, /:scope\[data-mobile-docked='true'\]\[data-pane-docked='false'\] \.imp-section-sticky-head/);
@@ -8041,5 +8053,399 @@ describe('Vendor-neutral ProviderQuotaReport v1 (task-7624)', () => {
     assert.match(quotaCss, /\[data-part='provider-bucket-label'\]\s*\{[^}]*min-inline-size:\s*0;/s);
     assert.match(quotaCss, /\[data-part='provider-bucket-values'\]\s*\{[^}]*flex-shrink:\s*0;[^}]*max-inline-size:\s*65%;/s);
     assert.match(quotaCss, /\[data-part='provider-bucket-value'\]\s*\{[^}]*flex-shrink:\s*0;[^}]*white-space:\s*nowrap;/s);
+  });
+
+  it('projects one tab per provider (native, shared-slot meta.quota_tab, and WidgetRegistry custom tabs) and round-trips ?view=quota&tab=<id>', async () => {
+    const {
+      buildTopbarProviderTabs,
+      parseQuotaTabMeta,
+      projectQuotaProviderTabs,
+      resolveActiveQuotaTab,
+    } = await import('../dist/quota_providers.js');
+    const NOW = 1_800_000_000_000;
+
+    // URL route round-trip for provider tab IDs while keeping legacy tab normalization intact.
+    assert.equal(formatQuotaRoute({ tab: 'claude' }), '?view=quota&tab=claude');
+    assert.equal(formatQuotaRoute({ tab: 'custom-pool', window: '1h' }), '?view=quota&tab=custom-pool&window=1h');
+    assert.deepEqual(parseQuotaRoute('?view=quota&tab=claude&window=1h'), { scope: 'shared-slot', tab: 'claude', window: '1h' });
+    assert.deepEqual(parseQuotaRoute('?view=quota&tab=models'), { scope: 'shared-slot' });
+    assert.deepEqual(parseQuotaRoute('?view=quota&tab=__proto__'), { scope: 'shared-slot' });
+
+    // parseQuotaTabMeta rejects prototype keys, invalid IDs, and self-recursive widgets.
+    assert.equal(parseQuotaTabMeta({ id: '__proto__', label: 'Bad' }), null);
+    assert.equal(parseQuotaTabMeta({ id: 'models', label: 'Legacy' }), null);
+    assert.deepEqual(parseQuotaTabMeta({ id: ' Pool-A ', label: 'Pool\x00 A', sort_order: 25, widget: 'models.quota' }), {
+      id: 'pool-a',
+      label: 'Pool  A',
+      sortOrder: 25,
+      widget: null,
+    });
+    assert.deepEqual(parseQuotaTabMeta({ id: 'pool-a', label: 'Pool A', sort_order: 25, widget: 'acme.quota_tab' }), {
+      id: 'pool-a',
+      label: 'Pool A',
+      sortOrder: 25,
+      widget: 'acme.quota_tab',
+    });
+
+    // Projects one tab per provider across native profiles, shared-slot meta.quota_tab, and WidgetRegistry slots.
+    const snap = evaluateQuotaRisk(
+      {
+        profiles: [
+          {
+            bucket_key: 'claude:provider:quota',
+            provider: 'claude',
+            surface: 'provider',
+            bucket_id: 'quota',
+            display_name: 'Claude',
+            pool_kind: 'account',
+            updated_ms: NOW,
+            meta: {
+              provider_quota: {
+                schema_version: 1,
+                provider_id: 'claude',
+                display_name: 'Claude',
+                sort_order: 10,
+                status: 'ok',
+                checked_at_ms: NOW,
+                buckets: [{ id: 's', label: 'Session', kind: 'percent_used', quoted_value: '20% used', used_fraction: 0.2 }],
+              },
+            },
+          },
+          {
+            bucket_key: 'slot:pool-1',
+            provider: 'router',
+            surface: 'shared',
+            bucket_id: 'pool-1',
+            display_name: 'Pool 1',
+            pool_kind: 'slot',
+            sharing_scope: 'shared_pool',
+            updated_ms: NOW,
+            meta: {
+              poolKind: 'slot',
+              quota_tab: { id: 'shared-pool', label: 'Shared Pool', sort_order: 150 },
+            },
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+
+    const fakeState = {
+      sync: signal({ phase: 'live' as const, storeId: 'default' }),
+      query: () => signal({ items: [], completeness: 'complete' as const }),
+      queryTable: () => signal({ items: [], completeness: 'complete' as const }),
+      mutate: async () => ({ ok: true }),
+      local: <T,>(_s: string, _k: string, fb: T) => signal(fb),
+    };
+    const fakeTheme = signal({
+      id: 'default', scheme: 'dark' as const, contrast: 'normal' as const,
+      density: 1, textScale: 1, motionScale: 1, reducedMotion: false, forcedColors: false,
+    });
+    const reg = createWidgetRegistry({ state: fakeState as never, theme: fakeTheme, allowFirstParty: true });
+    reg.register(
+      {
+        schemaVersion: 1,
+        kind: 'acme.quota_tab',
+        title: 'Acme',
+        mode: 'module',
+        slot: 'models.quota.tab:acme',
+        order: 50,
+        capabilities: { capabilities: ['ui.read'], reads: [], writes: [] },
+      },
+      { trust: 'first-party', factory: () => {} },
+    );
+
+    const tabs = projectQuotaProviderTabs(snap, reg);
+    assert.deepEqual(
+      tabs.map((t) => ({ id: t.id, label: t.label, kind: t.kind, widgetKind: t.widgetKind })),
+      [
+        { id: 'claude', label: 'Claude', kind: 'provider', widgetKind: null },
+        { id: 'acme', label: 'Acme', kind: 'widget', widgetKind: 'acme.quota_tab' },
+        { id: 'shared-pool', label: 'Shared Pool', kind: 'shared-slot', widgetKind: null },
+      ],
+    );
+    assert.equal(resolveActiveQuotaTab(tabs, 'shared-pool', snap)?.id, 'shared-pool');
+    assert.equal(resolveActiveQuotaTab(tabs, 'claude', snap)?.id, 'claude');
+    assert.equal(resolveActiveQuotaTab(tabs, 'unknown')?.id, 'claude');
+    // With snapshot: hasSharedSlotDefault(snap) picks the primary shared-slot tab on omitted/unknown/proto tab,
+    // and tab=slots + legacy tabs map to the renamed primary shared-slot tab.
+    assert.equal(resolveActiveQuotaTab(tabs, '', snap)?.id, 'shared-pool');
+    assert.equal(resolveActiveQuotaTab(tabs, 'unknown', snap)?.id, 'shared-pool');
+    assert.equal(resolveActiveQuotaTab(tabs, '__proto__', snap)?.id, 'shared-pool');
+    assert.equal(resolveActiveQuotaTab(tabs, 'constructor', snap)?.id, 'shared-pool');
+    for (const legacy of ['slots', 'models', 'guardrails', 'all', 'rules', 'buckets', 'endpoints', 'user']) {
+      assert.equal(resolveActiveQuotaTab(tabs, legacy, snap)?.id, 'shared-pool', `tab=${legacy} -> primary slot tab`);
+    }
+    assert.equal(buildTopbarProviderTabs(tabs.slice(0, 1), '', () => {}, snap).tabs, null, 'single tab hides topbar strip');
+    const tb = buildTopbarProviderTabs(tabs, 'acme', () => {}, snap);
+    assert.equal(tb.tabs?.value, 'acme');
+    assert.deepEqual(tb.tabs?.items.map((i) => i.id), ['claude', 'acme', 'shared-pool']);
+    assert.equal(buildTopbarProviderTabs(tabs, '', () => {}, snap).tabs?.value, 'shared-pool');
+  });
+
+  it('enforces quota tab EC1-EC5: dialSource default, sort_order=0, provider meta.quota_tab, disabledPlugins, lazy ensurePlugin, mount error/fallback, and bucket filtering', async () => {
+    const {
+      filterProviderQuotaCards,
+      hasRegisteredQuotaTabs,
+      parseQuotaTabMeta,
+      projectProviderQuotaCards,
+      projectQuotaProviderTabs,
+      resetFailedWidgetTab,
+      resolveActiveQuotaTab,
+      search,
+      syncWidgetTab,
+      unmountWidgetTab,
+    } = await import('../dist/quota_providers.js');
+    const NOW = 1_800_000_000_000;
+
+    // quota_drawer.ts must NOT eagerly preload quota_providers.js at module import time (cold `/` boot).
+    const drawerSrc = readFileSync(join(UI_DIR, 'quota_drawer.ts'), 'utf8');
+    assert.doesNotMatch(drawerSrc, /^void ImpModelsQuotaDrawer\.preload\(\);/m);
+
+    // Reject prototype-key widget segments in TS to match Rust QuotaTabMeta::normalized().
+    assert.equal(parseQuotaTabMeta({ id: 'acme', label: 'Acme', widget: 'acme.constructor' })?.widget, null);
+    assert.equal(parseQuotaTabMeta({ id: 'acme', label: 'Acme', widget: 'constructor.tab' })?.widget, null);
+    assert.equal(parseQuotaTabMeta({ id: 'acme', label: 'Acme', widget: 'acme.prototype' })?.widget, null);
+    assert.equal(parseQuotaTabMeta({ id: 'acme', label: 'Acme', widget: 'models.quota_pill' })?.widget, null);
+    assert.equal(parseQuotaTabMeta({ id: 'acme', label: 'Acme', widget: 'models.quota_detail' })?.widget, null);
+    assert.equal(parseQuotaTabMeta({ id: 'acme', label: 'Acme', widget: 'https://evil.example/x.js' })?.widget, null);
+
+    // Unlabeled shared-slot tab defaults to sort_order=0, never merges into same-provider ProviderQuotaReport,
+    // and provider meta.quota_tab.{id,label,sort_order,widget} is honored.
+    const mkProv = (id: string, name: string, sortOrder: number, extraMeta: Record<string, unknown> = {}, buckets?: unknown[]) => ({
+      bucket_key: `${id}:provider:quota`,
+      provider: id,
+      surface: 'provider',
+      bucket_id: 'quota',
+      display_name: name,
+      pool_kind: 'account',
+      updated_ms: NOW,
+      meta: {
+        provider_quota: {
+          schema_version: 1,
+          provider_id: id,
+          display_name: name,
+          sort_order: sortOrder,
+          status: 'ok',
+          checked_at_ms: NOW,
+          buckets: buckets ?? [{ id: 's', label: 'Session', kind: 'percent_used', quoted_value: '10% used', used_fraction: 0.1 }],
+        },
+        ...extraMeta,
+      },
+    });
+    const mkSlot = (key: string, provider: string, extraMeta: Record<string, unknown> = {}) => ({
+      bucket_key: key,
+      provider,
+      surface: 'shared',
+      bucket_id: key.replace(/^slot:/, ''),
+      display_name: key,
+      pool_kind: 'slot',
+      sharing_scope: 'shared_pool',
+      updated_ms: NOW,
+      meta: { poolKind: 'slot', ...extraMeta },
+    });
+
+    const unlabeledSnap = evaluateQuotaRisk({
+      profiles: [
+        mkProv('alpha', 'Alpha', 100),
+        mkProv('beta', 'Beta Raw', 110, { quota_tab: { id: 'beta-custom', label: 'Beta Pro', sort_order: 50, widget: 'beta.quota_tab' } }, [
+          { id: 'b1', group: 'Fast', label: 'Flash RPM', kind: 'rate_limit', quoted_value: '90 left' },
+          { id: 'b2', group: 'Heavy', label: 'Ultra TPM', kind: 'rate_limit', quoted_value: '40 left' },
+        ]),
+        mkSlot('slot:s1', 'alpha', {
+          dial: { source: 'dial-pool', value: 10, cap: 100, unit: 'tok/s', label: 'In', window: '5m', tsMs: NOW },
+        }),
+      ],
+    }, { nowMs: NOW });
+
+    const unlabeledTabs = projectQuotaProviderTabs(unlabeledSnap);
+    assert.deepEqual(
+      unlabeledTabs.map((t) => ({ id: t.id, label: t.label, sortOrder: t.sortOrder, kind: t.kind })),
+      [
+        { id: 'slots', label: 'Slots', sortOrder: 0, kind: 'shared-slot' },
+        { id: 'beta-custom', label: 'Beta Pro', sortOrder: 50, kind: 'provider' },
+        { id: 'alpha', label: 'Alpha', sortOrder: 100, kind: 'provider' },
+      ],
+    );
+    // Explicit shared meta.quota_tab.id merges slot bucket into that provider tab.
+    const mergedSnap = evaluateQuotaRisk({
+      profiles: [
+        mkProv('alpha', 'Alpha', 100, { quota_tab: { id: 'alpha-all', label: 'Alpha Unified', sort_order: 20 } }),
+        mkSlot('slot:a1', 'alpha', { quota_tab: { id: 'alpha-all', label: 'Alpha Unified', sort_order: 20 } }),
+      ],
+    }, { nowMs: NOW });
+    const mergedTabs = projectQuotaProviderTabs(mergedSnap);
+    assert.equal(mergedTabs.length, 1);
+    assert.equal(mergedTabs[0]!.id, 'alpha-all');
+    assert.deepEqual(mergedTabs[0]!.slotBucketKeys, ['slot:a1']);
+    assert.ok(mergedTabs[0]!.card !== null);
+
+    // dialSource takes precedence over hasSharedSlotDefault (matches tab id or slot bucket dial.source).
+    const dialProvSnap = evaluateQuotaRisk({
+      profiles: [
+        mkProv('alpha', 'Alpha', 100),
+        mkSlot('slot:p1', 'alpha', { quota_tab: { id: 'pool-a', label: 'Pool A', sort_order: 10 } }),
+        mkSlot('slot:p2', 'alpha', {
+          quota_tab: { id: 'pool-b', label: 'Pool B', sort_order: 200 },
+          dial: { source: 'dial-b', value: 20, cap: 100, unit: 'tok/s', label: 'In', window: '5m', tsMs: NOW },
+        }),
+      ],
+      routing: { quotaDial: 'dial-b' },
+    }, { nowMs: NOW });
+    const dialTabs = projectQuotaProviderTabs(dialProvSnap);
+    assert.equal(dialProvSnap.pill.dialSource, 'dial-b');
+    assert.equal(resolveActiveQuotaTab(dialTabs, '', dialProvSnap)?.id, 'pool-b');
+    assert.equal(resolveActiveQuotaTab(dialTabs, 'slots', dialProvSnap)?.id, 'pool-a');
+    assert.equal(resolveActiveQuotaTab(dialTabs, 'models', dialProvSnap)?.id, 'pool-a');
+    const dialByIdSnap = { ...dialProvSnap, pill: { ...dialProvSnap.pill, dialSource: 'alpha' } };
+    assert.equal(resolveActiveQuotaTab(dialTabs, '', dialByIdSnap)?.id, 'alpha');
+    // No slots -> tab=slots and legacy map to first tab.
+    const noSlotSnap = evaluateQuotaRisk({ profiles: [mkProv('gamma', 'Gamma', 30), mkProv('alpha', 'Alpha', 10)] }, { nowMs: NOW });
+    const noSlotTabs = projectQuotaProviderTabs(noSlotSnap);
+    assert.equal(resolveActiveQuotaTab(noSlotTabs, 'slots', noSlotSnap)?.id, 'alpha');
+    assert.equal(resolveActiveQuotaTab(noSlotTabs, 'guardrails', noSlotSnap)?.id, 'alpha');
+
+    // Per-tab narrowBuckets filters buckets & groups inside a provider card; search uses meta.quota_tab.id.
+    const cards = projectProviderQuotaCards(unlabeledSnap);
+    const narrowed = filterProviderQuotaCards(cards, 'flash', { narrowBuckets: true });
+    assert.equal(narrowed.length, 1);
+    assert.deepEqual(narrowed[0]!.buckets.map((b) => b.id), ['b1']);
+    assert.deepEqual(narrowed[0]!.groups.map((g) => g.label), ['Fast']);
+    let jumped = '';
+    const sItems = search(unlabeledSnap, null, (tid) => { jumped = tid; });
+    sItems.find((i) => i.id === 'quota:provider:beta')?.onSelect?.();
+    assert.equal(jumped, 'beta-custom');
+
+    // disabledPlugins + lazy ensurePlugin + override (no duplicate) + proto slot rejection + mount error/fallback.
+    const fakeState = {
+      sync: signal({ phase: 'live' as const, storeId: 'default' }),
+      query: () => signal({ items: [], completeness: 'complete' as const }),
+      queryTable: () => signal({ items: [], completeness: 'complete' as const }),
+      mutate: async () => ({ ok: true }),
+      local: <T,>(_s: string, _k: string, fb: T) => signal(fb),
+    };
+    const fakeTheme = signal({
+      id: 'default', scheme: 'dark' as const, contrast: 'normal' as const,
+      density: 1, textScale: 1, motionScale: 1, reducedMotion: false, forcedColors: false,
+    });
+    const reg = createWidgetRegistry({ state: fakeState as never, theme: fakeTheme, allowFirstParty: true });
+    // Overrides alpha without duplicating; derives id from plugin prefix on bare `models.quota.tab`.
+    reg.register({
+      schemaVersion: 1, kind: 'alpha.quota_tab', title: 'Alpha Widget', mode: 'module',
+      slot: 'models.quota.tab', order: 10, capabilities: { capabilities: ['ui.read'], reads: [], writes: [] },
+    }, { trust: 'first-party', factory: () => {} });
+    // Invalid proto slot suffix is rejected (must not fall back to plugin prefix).
+    reg.register({
+      schemaVersion: 1, kind: 'sneaky.quota_tab', title: 'Sneaky', mode: 'module',
+      slot: 'models.quota.tab:__proto__', order: 5, capabilities: { capabilities: ['ui.read'], reads: [], writes: [] },
+    }, { trust: 'first-party', factory: () => {} });
+    // Failing widget for error-state verification.
+    let failBoom = true;
+    reg.register({
+      schemaVersion: 1, kind: 'boom.quota_tab', title: 'Boom', mode: 'module',
+      slot: 'models.quota.tab:boom', order: 90, capabilities: { capabilities: ['ui.read'], reads: [], writes: [] },
+    }, { trust: 'first-party', factory: () => { if (failBoom) throw new Error('mount exploded'); } });
+
+    const disabled = signal<readonly string[]>(['alpha', 'boom']);
+    const ensured: string[] = [];
+    let registerBetaOnEnsure = false;
+    const host = {
+      disabledPlugins: disabled,
+      ensurePlugin: async (name: string) => {
+        ensured.push(name);
+        if (name === 'beta' && registerBetaOnEnsure) {
+          reg.register({
+            schemaVersion: 1, kind: 'beta.quota_tab', title: 'Beta', mode: 'module',
+            slot: 'models.quota.tab:beta-custom', order: 50, capabilities: { capabilities: ['ui.read'], reads: [], writes: [] },
+          }, { trust: 'first-party', factory: () => {} });
+          return true;
+        }
+        return false;
+      },
+    };
+    assert.equal(hasRegisteredQuotaTabs(reg, host), false, 'disabled + proto-slot widgets ignored');
+    const gatedTabs = projectQuotaProviderTabs(unlabeledSnap, reg, host);
+    assert.deepEqual(ensured, [], 'projecting tabs must never call ensurePlugin');
+    assert.equal(gatedTabs.some((t) => t.id === 'sneaky' || t.id === 'boom'), false);
+    assert.equal(gatedTabs.find((t) => t.id === 'alpha')?.kind, 'provider', 'disabled widget leaves data-driven tab');
+    assert.equal(gatedTabs.find((t) => t.id === 'beta-custom')?.widgetKind, 'beta.quota_tab', 'lazy widget recorded');
+
+    // Minimal fake DOM element for syncWidgetTab lifecycle assertions.
+    const mkNode = (): HTMLElement => {
+      const attrs = new Map<string, string>();
+      const kids: unknown[] = [];
+      const n: Record<string, unknown> = {
+        hidden: true,
+        dataset: {} as Record<string, string>,
+        get childElementCount() { return kids.length; },
+        setAttribute: (k: string, v: string) => { attrs.set(k, v); },
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        removeAttribute: (k: string) => { attrs.delete(k); },
+        replaceChildren: (...xs: unknown[]) => { kids.length = 0; kids.push(...xs); },
+      };
+      n['ownerDocument'] = { createElement: () => mkNode() };
+      return n as unknown as HTMLElement;
+    };
+    const wrap = mkNode();
+    const betaTab = gatedTabs.find((t) => t.id === 'beta-custom')!;
+    // Disabled plugin is never passed to ensurePlugin.
+    disabled.value = ['alpha', 'boom', 'beta'];
+    assert.equal(syncWidgetTab(wrap, reg, betaTab, { window: '5m', query: '', readOnly: false, host }), 'fallback');
+    assert.deepEqual(ensured, []);
+
+    // Enabled but uninstalled lazy widget calls ensurePlugin once, then caches fallback.
+    disabled.value = [];
+    let stateChanges = 0;
+    assert.equal(syncWidgetTab(wrap, reg, betaTab, { window: '5m', query: '', readOnly: false, host, onStateChange: () => { stateChanges += 1; } }), 'loading');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(ensured, ['beta']);
+    assert.equal(stateChanges, 1);
+    assert.equal(syncWidgetTab(wrap, reg, betaTab, { window: '5m', query: '', readOnly: false, host }), 'fallback');
+    assert.deepEqual(ensured, ['beta'], 'cached fallback must not re-call ensurePlugin on tick');
+
+    // Reset + retry when plugin registers mounts cleanly.
+    registerBetaOnEnsure = true;
+    assert.equal(resetFailedWidgetTab(wrap), true);
+    assert.equal(syncWidgetTab(wrap, reg, betaTab, { window: '5m', query: '', readOnly: true, host }), 'loading');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(syncWidgetTab(wrap, reg, betaTab, { window: '1h', query: 'x', readOnly: true, host }), 'active');
+
+    // Async mount rejection reports 'error' (never silently blank) and recovers after resetFailedWidgetTab.
+    const allTabs = projectQuotaProviderTabs(unlabeledSnap, reg, host);
+    assert.equal(allTabs.filter((t) => t.id === 'alpha').length, 1, 'widget overrides alpha without duplicating');
+    assert.equal(allTabs.find((t) => t.id === 'alpha')?.kind, 'widget');
+    const boomTab = allTabs.find((t) => t.id === 'boom')!;
+    stateChanges = 0;
+    assert.equal(syncWidgetTab(wrap, reg, boomTab, { window: '5m', query: '', readOnly: false, host, onStateChange: () => { stateChanges += 1; } }), 'loading');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(stateChanges, 1);
+    assert.equal(syncWidgetTab(wrap, reg, boomTab, { window: '5m', query: '', readOnly: false, host }), 'error');
+    failBoom = false;
+    assert.equal(resetFailedWidgetTab(wrap), true);
+    syncWidgetTab(wrap, reg, boomTab, { window: '5m', query: '', readOnly: false, host });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(syncWidgetTab(wrap, reg, boomTab, { window: '5m', query: '', readOnly: false, host }), 'active');
+    unmountWidgetTab(wrap);
+
+    // registerWidgets(registry, host) forwards disabledPlugins and ensurePlugin to view.setTabRegistry.
+    const idxMod = await import('../dist/index.js');
+    const reg2 = createWidgetRegistry({ state: fakeState as never, theme: fakeTheme, allowFirstParty: true });
+    const ac = new AbortController();
+    idxMod.registerWidgets(reg2, { signal: ac.signal, disabledPlugins: disabled, ensurePlugin: host.ensurePlugin });
+    let capturedHost: { disabledPlugins?: unknown; ensurePlugin?: unknown } | undefined;
+    const fakeView = {
+      dataset: {},
+      applyRoute() {},
+      addEventListener() {},
+      setTabRegistry(_r: unknown, h: { disabledPlugins?: unknown; ensurePlugin?: unknown }) { capturedHost = h; },
+    };
+    const root2 = mkNode();
+    (root2 as unknown as { ownerDocument: unknown; closest: () => null }).ownerDocument = { createElement: () => fakeView };
+    (root2 as unknown as { closest: () => null }).closest = () => null;
+    const mv = await reg2.mount({ kind: 'models.quota', paneId: 'fw-host', root: root2, params: { view: 'quota' }, signal: ac.signal });
+    assert.equal(capturedHost?.disabledPlugins, disabled);
+    assert.equal(capturedHost?.ensurePlugin, host.ensurePlugin);
+    mv.unmount();
+    ac.abort();
   });
 });

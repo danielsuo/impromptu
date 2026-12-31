@@ -883,6 +883,21 @@ export function extractEnumOptions(schema: Readonly<Record<string, unknown>>): r
   return raw.filter((v): v is string => typeof v === 'string');
 }
 
+/** Resolves a human-readable display label for an enum option via optional `x-enum-labels`. */
+export function formatEnumOptionLabel(
+  schema: Readonly<Record<string, unknown>>,
+  value: string,
+): string {
+  const labels = schema['x-enum-labels'];
+  if (labels && typeof labels === 'object' && !Array.isArray(labels)) {
+    const lbl = Object.prototype.hasOwnProperty.call(labels, value)
+      ? (labels as Readonly<Record<string, unknown>>)[value]
+      : undefined;
+    if (typeof lbl === 'string' && lbl.trim().length > 0) return lbl.trim();
+  }
+  return value;
+}
+
 type AppearanceSettingPath = 'ui.theme' | 'ui.color_scheme' | 'ui.contrast' | 'ui.density';
 
 const APPEARANCE_SETTING_PATHS: ReadonlySet<string> = new Set<AppearanceSettingPath>([
@@ -3308,10 +3323,10 @@ function collectSettingValueMeta(field: SettingFieldView): { readonly badge?: st
   }
   for (const opt of extractEnumOptions(field.schema)) {
     keywords.push(opt);
-    if (field.path === 'ui.theme') {
-      const lbl = formatThemeOptionLabel(opt);
-      if (lbl !== opt) keywords.push(lbl);
-    }
+    const lbl = field.path === 'ui.theme'
+      ? formatThemeOptionLabel(opt)
+      : formatEnumOptionLabel(field.schema, opt);
+    if (lbl !== opt) keywords.push(lbl);
   }
   const itemsSchema = field.schema['items'];
   if (itemsSchema && typeof itemsSchema === 'object' && !Array.isArray(itemsSchema)) {
@@ -6667,7 +6682,10 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       const isThemeField = field.path === 'ui.theme';
       sel.options = [
         ...(nullable ? [{ value: '', label: 'None' }] : []),
-        ...enumVals.map((v) => ({ value: v, label: isThemeField ? formatThemeOptionLabel(v) : v })),
+        ...enumVals.map((v) => ({
+          value: v,
+          label: isThemeField ? formatThemeOptionLabel(v) : formatEnumOptionLabel(field.schema, v),
+        })),
       ];
       const optimisticVal = isAppearanceSettingPath(field.path) && pendingAppearanceValues.has(field.path)
         ? pendingAppearanceValues.get(field.path)

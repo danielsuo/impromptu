@@ -490,7 +490,25 @@ impl AgentRuntime for MockAgentRuntime {
                         )
                         .await;
                     if let Ok(decision) = rx.await {
-                        if decision.verdict == InteractionVerdict::Timeout {
+                        if decision.verdict == InteractionVerdict::Deny
+                            && decision.decided_by.as_deref()
+                                == Some(impromptu_agents::DECIDED_BY_POLICY_TIMEOUT)
+                        {
+                            let _ = sink
+                                .emit(
+                                    Some(&tid),
+                                    AgentEvent::TurnCompleted {
+                                        turn_id: tid.clone(),
+                                        status: TurnCompletionStatus::Completed,
+                                        message: decision.reason.clone(),
+                                        stop_reason: Some("permission_timeout_denied".into()),
+                                        error: None,
+                                        usage: None,
+                                        checkpoint: None,
+                                    },
+                                )
+                                .await;
+                        } else if decision.verdict == InteractionVerdict::Timeout {
                             let _ = sink
                                 .emit(
                                     Some(&tid),
@@ -1287,7 +1305,21 @@ async fn inbox_broker_policy_cancel_disconnect_timeout_and_elicitation() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(to_out.status, TurnCompletionStatus::Failed);
+    assert_eq!(to_out.status, TurnCompletionStatus::Completed);
+    assert_eq!(
+        to_out.stop_reason.as_deref(),
+        Some("permission_timeout_denied")
+    );
+    assert!(
+        to_out
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains(
+                "Permission request timed out after 25ms without user approval; tool was not executed."
+            )),
+        "unexpected timeout denial message: {:?}",
+        to_out.message
+    );
     assert_eq!(coord.inbox_broker().pending_count(), 0);
     let to_inbox = store
         .node_get(&format!("inbox-{}-ix-to", s_to.session_id))
@@ -1296,6 +1328,12 @@ async fn inbox_broker_policy_cancel_disconnect_timeout_and_elicitation() {
     assert_eq!(to_inbox.body["status"], "cancelled");
     assert_eq!(to_inbox.body["decision_status"], "cancelled");
     assert_eq!(to_inbox.body["close_reason"], "timed out after 25ms");
+    assert_eq!(to_inbox.body["timed_out"], true);
+    assert!(to_inbox.body["expired_at_ms"].as_i64().is_some());
+    assert_eq!(
+        to_inbox.body["deadline_ms"].as_i64(),
+        to_inbox.body["created_at_ms"].as_i64().map(|c| c + 25)
+    );
 
     // (d) Direct policy + scoped AlwaysAllow + MCP Elicitation schema check + external Store wakeup.
     let broker = coord.inbox_broker();
@@ -2889,10 +2927,26 @@ async fn r1_review_regressions_edges_always_allow_manifest_and_guards() {
         props["max_stop_continuations"]["default"],
         def_cfg.max_stop_continuations
     );
+    assert_eq!(def_cfg.default_interaction_timeout_ms, 60_000);
     assert_eq!(
         props["default_interaction_timeout_ms"]["default"],
         def_cfg.default_interaction_timeout_ms
     );
+    assert_eq!(
+        props["permission_policy"]["default"],
+        json!(def_cfg.permission_policy)
+    );
+    assert_eq!(props["permission_policy"]["default"], "auto_allow_read_only");
+    assert_eq!(props["permission_policy"]["title"], "Agent Permissions");
+    assert_eq!(
+        props["permission_policy"]["x-enum-labels"],
+        json!({
+            "auto_allow_read_only": "Auto-allow read-only",
+            "always_ask": "Always ask",
+            "auto_allow_in_workspace": "Auto-allow in workspace",
+        })
+    );
+    assert!(validate_json_schema(gschema, &json!({"permission_policy": "allow_all"})).is_err());
     assert_eq!(
         props["auto_register_default_presets"]["default"],
         def_cfg.auto_register_default_presets
@@ -2935,6 +2989,7 @@ async fn r1_review_regressions_edges_always_allow_manifest_and_guards() {
                         "enabled": true,
                         "config": {
                             "default_agent": "alpha",
+                            "permission_policy": "always_ask",
                             "default_interaction_timeout_ms": 12345,
                             "max_spawn_depth": 2
                         }
@@ -2949,6 +3004,14 @@ async fn r1_review_regressions_edges_always_allow_manifest_and_guards() {
         assert_eq!(applied.max_spawn_depth, 2);
         assert_eq!(applied.max_stop_continuations, 4);
         assert_eq!(applied.default_interaction_timeout_ms, 12_345);
+        assert_eq!(
+            applied.permission_policy,
+            impromptu_agents::AgentPermissionPolicy::AlwaysAsk
+        );
+        assert_eq!(
+            c_rpc.inbox_broker().permission_policy(),
+            impromptu_agents::AgentPermissionPolicy::AlwaysAsk
+        );
         drop(cli_w);
         drop(lines);
         task.await.unwrap().unwrap();

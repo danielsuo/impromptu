@@ -19,7 +19,10 @@ use crate::queued_inputs::{
     abort_turn_atomically, scope_id_for_session, AbortTurnCommitOutcome, AbortTurnParams,
     AbortedPartialOutput,
 };
-use crate::standing::{is_missing_native_session_error, set_standing_manually_stopped, StandingSupervisor};
+use crate::standing::{
+    is_missing_native_session_error, request_standing_turn_cancel, set_standing_manually_stopped,
+    StandingSupervisor,
+};
 use crate::wire::{
     validate_identifier_slug, CancelReason, ContentBlock, McpMountSpec, SessionStatus, SteerInput,
     TurnInput,
@@ -1556,12 +1559,33 @@ impl CommandHandler for SessionTurnCancelHandler {
                 .map(str::to_string)
                 .or_else(|| rec.active_turn_id.clone());
             let reason = req.reason.unwrap_or(CancelReason::UserRequested);
-            let session = self
-                .deps
-                .coordinator
-                .cancel_turn(&sid, reason)
-                .await
-                .map_err(|e| AgentCommandError::new(E_HANDLER_FAILED, redact_secrets(&e)))?;
+            let (session, cancel_requested) =
+                if !self.deps.coordinator.is_session_live(&sid) && rec.standing_deploy.is_some() {
+                    let st = Arc::clone(&ctx_store);
+                    let principal = rec.effective_principal().to_string();
+                    let target_tid = tid.clone();
+                    crate::run_store_blocking(move || {
+                        request_standing_turn_cancel(
+                            st.as_ref(),
+                            &principal,
+                            target_tid.as_deref(),
+                            reason,
+                        )
+                    })
+                    .await
+                    .map_err(|e| AgentCommandError::new(E_HANDLER_FAILED, redact_secrets(&e)))?;
+                    (rec.clone(), true)
+                } else {
+                    let cancelled = self
+                        .deps
+                        .coordinator
+                        .cancel_turn(&sid, reason)
+                        .await
+                        .map_err(|e| {
+                            AgentCommandError::new(E_HANDLER_FAILED, redact_secrets(&e))
+                        })?;
+                    (cancelled, false)
+                };
             let abort_outcome = if let Some(ref active_tid) = tid {
                 Some(abort_session_turn_queued_inputs(
                     &ctx_store,
@@ -1585,6 +1609,7 @@ impl CommandHandler for SessionTurnCancelHandler {
                 "ok": true,
                 "session_id": sid,
                 "turn_id": tid,
+                "cancel_requested": cancel_requested,
                 "abort_outcome": abort_outcome,
                 "session": session,
             }))

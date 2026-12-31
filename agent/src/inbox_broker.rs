@@ -15,6 +15,11 @@ use crate::inbox_decision::{
 pub use crate::inbox_decision::{
     DECISION_NODE_TAG, DECISION_PACKET_FIELD, DECISION_STATUS_FIELD, INBOX_KIND_DECISION_REQUEST,
 };
+use crate::permission_policy::{
+    classify_shell_permission, is_provably_read_only_shell_command,
+    is_workspace_scoped_non_destructive_shell_command, AgentPermissionPolicy, ShellPermissionMatch,
+    DECIDED_BY_POLICY_TIMEOUT,
+};
 use crate::wire::{
     agent_origin, AgentToolPolicy, DoorClass, ElicitationMode, InteractionDecision,
     InteractionPayload, InteractionRequest, InteractionVerdict, PolicyAction, SessionStatus,
@@ -30,6 +35,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{oneshot, Notify};
@@ -41,6 +47,90 @@ pub const INBOX_KIND_INPUT_REQUEST: &str = "input_request";
 pub const INBOX_ATTENTION_DECISION: &str = "decision";
 pub const EDGE_KIND_INBOX_RELATES_TO: &str = "relates_to";
 const SESSION_CAS_RETRIES: usize = 8;
+
+/// Active waking conversation origin propagated onto Inbox interaction nodes for a turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TurnContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+}
+
+impl TurnContext {
+    pub fn normalized(self) -> Self {
+        let thread_id = self
+            .thread_id
+            .as_deref()
+            .map(str::trim)
+            .map(|s| s.strip_prefix("node:").unwrap_or(s).trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let channel = self
+            .channel
+            .as_deref()
+            .map(str::trim)
+            .map(|s| s.strip_prefix("channel:").unwrap_or(s).trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Self { thread_id, channel }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.thread_id.is_none() && self.channel.is_none()
+    }
+}
+
+/// Formats a millisecond duration concisely (`60s` for whole seconds, else `150ms`).
+pub fn format_timeout_duration(timeout_ms: u64) -> String {
+    if timeout_ms >= 1_000 && timeout_ms.is_multiple_of(1_000) {
+        format!("{}s", timeout_ms / 1_000)
+    } else {
+        format!("{timeout_ms}ms")
+    }
+}
+
+/// Builds the actionable, non-fatal denial message returned to a model when a permission
+/// prompt expires without user approval.
+pub fn format_permission_timeout_denial(timeout_ms: u64) -> String {
+    let dur = format_timeout_duration(timeout_ms);
+    format!(
+        "Permission request timed out after {dur} without user approval; tool was not executed. \
+         Explain what you were trying to do or ask the user how to proceed."
+    )
+}
+
+/// Builds a non-fatal structured [`InteractionVerdict::Deny`] decision for a timed-out
+/// permission request so peer runtimes reject the single tool call (instead of cancelling
+/// the turn) and allow the model to reply to the user.
+pub fn permission_timeout_denial_decision(
+    interaction_id: &str,
+    timeout_ms: u64,
+) -> InteractionDecision {
+    let mut d = InteractionDecision::deny(
+        interaction_id,
+        format_permission_timeout_denial(timeout_ms),
+    );
+    d.decided_by = Some(DECIDED_BY_POLICY_TIMEOUT.into());
+    d.content = Some(json!({
+        "code": "permission_timeout",
+        "timed_out": true,
+        "timeout_ms": timeout_ms,
+        "executed": false,
+    }));
+    d
+}
+
+fn auto_allow_decision(
+    interaction_id: &str,
+    policy: AgentPermissionPolicy,
+    reason: &str,
+) -> InteractionDecision {
+    let mut d = InteractionDecision::allow_once(interaction_id);
+    d.decided_by = Some(policy.decided_by().into());
+    d.reason = Some(reason.into());
+    d
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InteractionContext {
@@ -60,9 +150,15 @@ pub struct PendingInteractionInfo {
     pub runtime_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
     pub request: InteractionRequest,
     pub timeout_ms: u64,
     pub created_at_ms: i64,
+    #[serde(default)]
+    pub deadline_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -79,12 +175,20 @@ struct PendingEntry {
     suppress_always_allow: bool,
 }
 
+#[derive(Debug, Clone)]
+struct ScopedTurnContext {
+    turn_id: Option<String>,
+    context: TurnContext,
+}
+
 #[derive(Default)]
 struct BrokerState {
     default_timeout_ms: u64,
+    permission_policy: AgentPermissionPolicy,
     pending: BTreeMap<String, PendingEntry>,
     opening: BTreeMap<String, String>,
     always_allow: BTreeMap<String, BTreeSet<String>>,
+    turn_contexts: BTreeMap<String, ScopedTurnContext>,
 }
 
 struct OpeningGuard {
@@ -217,6 +321,62 @@ impl InboxBroker {
     pub fn set_default_timeout_ms(&self, ms: u64) {
         lock_or_recover(&self.state).default_timeout_ms = ms.max(1);
     }
+    pub fn default_timeout_ms(&self) -> u64 {
+        lock_or_recover(&self.state).default_timeout_ms
+    }
+    pub fn set_permission_policy(&self, policy: AgentPermissionPolicy) {
+        lock_or_recover(&self.state).permission_policy = policy;
+    }
+    pub fn permission_policy(&self) -> AgentPermissionPolicy {
+        lock_or_recover(&self.state).permission_policy
+    }
+    /// Associates the active waking [`TurnContext`] (`thread_id`, `channel`) with `sid`
+    /// (scoped to `turn_id` when supplied) so both peer-runtime and loopback-MCP permission
+    /// prompts opened during the turn carry the exact conversation origin.
+    pub fn set_session_turn_context(&self, sid: &str, turn_id: Option<&str>, ctx: TurnContext) {
+        let norm = ctx.normalized();
+        let mut g = lock_or_recover(&self.state);
+        if norm.is_empty() {
+            g.turn_contexts.remove(sid);
+        } else {
+            g.turn_contexts.insert(
+                sid.to_string(),
+                ScopedTurnContext {
+                    turn_id: turn_id
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    context: norm,
+                },
+            );
+        }
+    }
+    /// Clears `sid`'s active [`TurnContext`] when `turn_id` is `None` or matches the stored turn.
+    pub fn clear_session_turn_context(&self, sid: &str, turn_id: Option<&str>) {
+        let mut g = lock_or_recover(&self.state);
+        let should_remove = match (turn_id, g.turn_contexts.get(sid)) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(tid), Some(entry)) => entry.turn_id.as_deref() == Some(tid.trim()),
+        };
+        if should_remove {
+            g.turn_contexts.remove(sid);
+        }
+    }
+    /// Returns `sid`'s active [`TurnContext`] if compatible with `turn_id`.
+    pub fn session_turn_context(&self, sid: &str, turn_id: Option<&str>) -> TurnContext {
+        let g = lock_or_recover(&self.state);
+        let Some(entry) = g.turn_contexts.get(sid) else {
+            return TurnContext::default();
+        };
+        match (
+            turn_id.map(str::trim).filter(|s| !s.is_empty()),
+            entry.turn_id.as_deref(),
+        ) {
+            (Some(req_tid), Some(stored_tid)) if req_tid != stored_tid => TurnContext::default(),
+            _ => entry.context.clone(),
+        }
+    }
     pub(crate) fn is_remote_rpc(&self) -> bool {
         self.store.is_remote_rpc()
     }
@@ -258,10 +418,21 @@ impl InboxBroker {
         policy: &AgentToolPolicy,
         req: &InteractionRequest,
     ) -> PolicyEvaluation {
+        self.evaluate_policy_in_workspace(sid, policy, req, None)
+    }
+
+    pub fn evaluate_policy_in_workspace(
+        &self,
+        sid: &str,
+        policy: &AgentToolPolicy,
+        req: &InteractionRequest,
+        workspace_root: Option<&Path>,
+    ) -> PolicyEvaluation {
         let InteractionPayload::Permission {
             tool_name,
             door,
             scope,
+            input_preview,
             ..
         } = &req.payload
         else {
@@ -276,25 +447,102 @@ impl InboxBroker {
         if policy.always_ask_tools.iter().any(|t| t == tool_name) {
             return PolicyEvaluation::RequiresInbox;
         }
-        if *door != DoorClass::OneWay
-            && lock_or_recover(&self.state)
-                .always_allow
-                .get(sid)
-                .is_some_and(|s| s.contains(&scope_key(tool_name, scope.as_deref())))
-        {
-            return PolicyEvaluation::Immediate(Box::new(InteractionDecision::allow_once(
-                &req.interaction_id,
-            )));
-        }
-        match policy.action_for_door(*door) {
-            PolicyAction::Allow => PolicyEvaluation::Immediate(Box::new(
-                InteractionDecision::allow_once(&req.interaction_id),
-            )),
-            PolicyAction::Deny => PolicyEvaluation::Immediate(Box::new(InteractionDecision::deny(
+        let door_action = policy.action_for_door(*door);
+        if door_action == PolicyAction::Deny {
+            return PolicyEvaluation::Immediate(Box::new(InteractionDecision::deny(
                 &req.interaction_id,
                 format!("tool '{tool_name}' ({door:?}) denied"),
-            ))),
-            PolicyAction::Ask => PolicyEvaluation::RequiresInbox,
+            )));
+        }
+        let (perm_policy, has_session_allow) = {
+            let g = lock_or_recover(&self.state);
+            let allowed = *door != DoorClass::OneWay
+                && g.always_allow
+                    .get(sid)
+                    .is_some_and(|s| s.contains(&scope_key(tool_name, scope.as_deref())));
+            (g.permission_policy, allowed)
+        };
+        match classify_shell_permission(tool_name, scope.as_deref(), input_preview) {
+            ShellPermissionMatch::Shell(inv) => match perm_policy {
+                AgentPermissionPolicy::AlwaysAsk => PolicyEvaluation::RequiresInbox,
+                AgentPermissionPolicy::AutoAllowReadOnly => {
+                    if policy.read_only == PolicyAction::Allow
+                        && is_provably_read_only_shell_command(&inv.command)
+                    {
+                        PolicyEvaluation::Immediate(Box::new(auto_allow_decision(
+                            &req.interaction_id,
+                            perm_policy,
+                            "auto-allowed provably read-only shell command",
+                        )))
+                    } else if has_session_allow {
+                        PolicyEvaluation::Immediate(Box::new(InteractionDecision::allow_once(
+                            &req.interaction_id,
+                        )))
+                    } else {
+                        PolicyEvaluation::RequiresInbox
+                    }
+                }
+                AgentPermissionPolicy::AutoAllowInWorkspace => {
+                    let is_ro = is_provably_read_only_shell_command(&inv.command);
+                    if is_ro && policy.read_only == PolicyAction::Allow {
+                        PolicyEvaluation::Immediate(Box::new(auto_allow_decision(
+                            &req.interaction_id,
+                            perm_policy,
+                            "auto-allowed provably read-only shell command",
+                        )))
+                    } else if !is_ro
+                        && policy.read_only == PolicyAction::Allow
+                        && policy.two_way != PolicyAction::Deny
+                        && workspace_root.is_some_and(|ws| {
+                            is_workspace_scoped_non_destructive_shell_command(
+                                &inv.command,
+                                inv.cwd.as_deref().map(Path::new),
+                                ws,
+                            )
+                        })
+                    {
+                        PolicyEvaluation::Immediate(Box::new(auto_allow_decision(
+                            &req.interaction_id,
+                            perm_policy,
+                            "auto-allowed workspace-scoped non-destructive shell command",
+                        )))
+                    } else if has_session_allow {
+                        PolicyEvaluation::Immediate(Box::new(InteractionDecision::allow_once(
+                            &req.interaction_id,
+                        )))
+                    } else {
+                        PolicyEvaluation::RequiresInbox
+                    }
+                }
+            },
+            ShellPermissionMatch::ShellUnparseable => {
+                if perm_policy != AgentPermissionPolicy::AlwaysAsk && has_session_allow {
+                    PolicyEvaluation::Immediate(Box::new(InteractionDecision::allow_once(
+                        &req.interaction_id,
+                    )))
+                } else {
+                    PolicyEvaluation::RequiresInbox
+                }
+            }
+            ShellPermissionMatch::NotShell => {
+                if has_session_allow {
+                    return PolicyEvaluation::Immediate(Box::new(InteractionDecision::allow_once(
+                        &req.interaction_id,
+                    )));
+                }
+                match door_action {
+                    PolicyAction::Allow => PolicyEvaluation::Immediate(Box::new(
+                        InteractionDecision::allow_once(&req.interaction_id),
+                    )),
+                    PolicyAction::Deny => PolicyEvaluation::Immediate(Box::new(
+                        InteractionDecision::deny(
+                            &req.interaction_id,
+                            format!("tool '{tool_name}' ({door:?}) denied"),
+                        ),
+                    )),
+                    PolicyAction::Ask => PolicyEvaluation::RequiresInbox,
+                }
+            }
         }
     }
 
@@ -315,11 +563,21 @@ impl InboxBroker {
             ));
         }
         let (opening_guard, def_ms) = OpeningGuard::enter(&self.state, &ctx.session_id, &iid)?;
-        let timeout_ms = request.timeout_ms.unwrap_or(def_ms).max(1);
+        // Bound permission approval waits by the coordinator's `default_timeout_ms` so longer
+        // peer-runtime hints (e.g. ACP's 300s safety deadline) cannot bypass the 60s default or
+        // race our non-fatal denial reply with a runtime-side `cancelled` outcome.
+        let timeout_ms = if matches!(&request.payload, InteractionPayload::Permission { .. }) {
+            request.timeout_ms.map_or(def_ms, |ms| ms.min(def_ms))
+        } else {
+            request.timeout_ms.unwrap_or(def_ms)
+        }
+        .max(1);
         let inbox_kind = INBOX_KIND_DECISION_REQUEST;
         let spec = build_decision_spec(&ctx, &request, timeout_ms);
         let inbox_node_id = format!("inbox-{}-{iid}", ctx.session_id);
         let now = epoch_now_ms();
+        let deadline_ms = now.saturating_add(i64::try_from(timeout_ms).unwrap_or(i64::MAX));
+        let turn_ctx = self.session_turn_context(&ctx.session_id, ctx.turn_id.as_deref());
         let store_sub = self
             .store
             .subscribe(&[Handle::Node(inbox_node_id.clone())]);
@@ -357,6 +615,7 @@ impl InboxBroker {
             "turn_id": ctx.turn_id,
             "timeout_ms": timeout_ms,
             "created_at_ms": now,
+            "deadline_ms": deadline_ms,
             "updated_at_ms": now,
             "payload": pval,
             "metadata": {
@@ -370,6 +629,8 @@ impl InboxBroker {
         if let (Some(opts), Some(obj)) = (spec.options, base_inbox_body.as_object_mut()) {
             obj.insert("options".into(), opts);
         }
+        let mut resolved_thread_id = turn_ctx.thread_id.clone();
+        let resolved_channel = turn_ctx.channel.clone();
         for attempt in 0..SESSION_CAS_RETRIES {
             let mut preconditions = vec![Precondition::NodeVersion {
                 id: inbox_node_id.clone(),
@@ -378,6 +639,7 @@ impl InboxBroker {
             let mut inbox_body = base_inbox_body.clone();
             let mut session_op = None;
             let mut bundled_session = false;
+            let mut attempt_thread_id = turn_ctx.thread_id.clone();
             if let Some(session_node) = self
                 .store
                 .node_get(&ctx.session_id)?
@@ -393,13 +655,14 @@ impl InboxBroker {
                     {
                         obj.insert("task_id".into(), tid.into());
                     }
-                    if let Some(th) = rec
-                        .thread_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        obj.insert("thread_id".into(), th.into());
+                    if attempt_thread_id.is_none() {
+                        attempt_thread_id = rec
+                            .thread_id
+                            .as_deref()
+                            .map(str::trim)
+                            .map(|s| s.strip_prefix("node:").unwrap_or(s).trim())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
                     }
                 }
                 if matches!(
@@ -421,6 +684,22 @@ impl InboxBroker {
                         body: rec.to_body()?,
                     });
                     bundled_session = true;
+                }
+            }
+            if let Some(obj) = inbox_body.as_object_mut() {
+                if let Some(ref th) = attempt_thread_id {
+                    obj.insert("thread_id".into(), th.clone().into());
+                }
+                if let Some(ref ch) = resolved_channel {
+                    obj.insert("channel".into(), ch.clone().into());
+                }
+                if let Some(meta) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
+                    if let Some(ref th) = attempt_thread_id {
+                        meta.insert("thread_id".into(), th.clone().into());
+                    }
+                    if let Some(ref ch) = resolved_channel {
+                        meta.insert("channel".into(), ch.clone().into());
+                    }
                 }
             }
             let mut ev_payload = inbox_body.clone();
@@ -459,7 +738,10 @@ impl InboxBroker {
                 ops.push(op);
             }
             match self.store.commit_as(&self.caller, &preconditions, &ops) {
-                Ok(_) => break,
+                Ok(_) => {
+                    resolved_thread_id = attempt_thread_id;
+                    break;
+                }
                 Err(CommitError::PreconditionFailed(e)) => {
                     if bundled_session
                         && attempt + 1 < SESSION_CAS_RETRIES
@@ -484,9 +766,12 @@ impl InboxBroker {
             agent_id: ctx.agent_id,
             runtime_id: ctx.runtime_id,
             turn_id: ctx.turn_id,
+            thread_id: resolved_thread_id,
+            channel: resolved_channel,
             request,
             timeout_ms,
             created_at_ms: now,
+            deadline_ms,
         };
         let (tx, rx) = oneshot::channel();
         opening_guard.finish_with_insert(PendingEntry {
@@ -672,6 +957,7 @@ impl InboxBroker {
             let mut g = lock_or_recover(&self.state);
             if clear_always_allow {
                 g.always_allow.remove(sid);
+                g.turn_contexts.remove(sid);
             }
             for e in g.pending.values_mut() {
                 if e.info.session_id != sid {
@@ -828,6 +1114,12 @@ impl InboxBroker {
             decision_status.as_deref(),
             Some(DECISION_STATUS_CANCELLED | "canceled")
         ) {
+            if node.body.get("timed_out").and_then(Value::as_bool) == Some(true) {
+                return Some(InteractionDecision::timed_out(
+                    &info.interaction_id,
+                    info.timeout_ms,
+                ));
+            }
             return Some(InteractionDecision::cancelled(
                 &info.interaction_id,
                 close_reason("decision_cancelled"),
@@ -971,10 +1263,8 @@ impl InboxBroker {
         allow_already_terminal: bool,
     ) -> Result<(), String> {
         let node_id = info.inbox_node_id.as_str();
-        let is_close = matches!(
-            d.verdict,
-            InteractionVerdict::Cancel | InteractionVerdict::Timeout
-        );
+        let is_timeout = d.verdict == InteractionVerdict::Timeout;
+        let is_close = is_timeout || d.verdict == InteractionVerdict::Cancel;
         let resolution_payload = if is_close {
             None
         } else {
@@ -1130,6 +1420,10 @@ impl InboxBroker {
                         if let Some(ref reason) = close_reason {
                             m.insert("close_reason".into(), reason.clone().into());
                         }
+                        if is_timeout {
+                            m.insert("timed_out".into(), true.into());
+                            m.insert("expired_at_ms".into(), now.into());
+                        }
                         m.insert("closed_at_ms".into(), now.into());
                         m.insert("closed_by".into(), actor.clone().into());
                         m.insert("updated_at_ms".into(), now.into());
@@ -1148,6 +1442,10 @@ impl InboxBroker {
                     if let Some(ref reason) = close_reason {
                         closed_ev["close_reason"] = reason.clone().into();
                     }
+                    if is_timeout {
+                        closed_ev["timed_out"] = true.into();
+                        closed_ev["expired_at_ms"] = now.into();
+                    }
                     events.push(CommitOp::EmitEvent {
                         kind: EVENT_DECISION_CLOSED.into(),
                         actor,
@@ -1162,6 +1460,10 @@ impl InboxBroker {
                     m.insert("response".into(), resp.clone());
                 } else if let Some(ref reason) = close_reason {
                     m.insert("close_reason".into(), reason.clone().into());
+                }
+                if is_timeout {
+                    m.insert("timed_out".into(), true.into());
+                    m.insert("expired_at_ms".into(), now.into());
                 }
                 m.insert("updated_at_ms".into(), now.into());
             }

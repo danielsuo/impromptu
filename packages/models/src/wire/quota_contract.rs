@@ -13,6 +13,13 @@ use serde_json::{Map, Value};
 /// Key inside [`QuotaProfile::meta`] carrying a serialized [`ProviderQuotaReport`].
 pub const PROVIDER_QUOTA_META_KEY: &str = "provider_quota";
 
+/// Key inside [`QuotaProfile::meta`] carrying an optional [`QuotaTabMeta`] descriptor.
+pub const QUOTA_TAB_META_KEY: &str = "quota_tab";
+
+/// Canonical `WidgetRegistry` slot prefix for provider-contributed Quota UI tab pages
+/// (`"models.quota.tab"` or `"models.quota.tab:<provider_id>"`).
+pub const QUOTA_TAB_WIDGET_SLOT_PREFIX: &str = "models.quota.tab";
+
 /// Current schema version of [`ProviderQuotaReport`].
 pub const PROVIDER_QUOTA_SCHEMA_VERSION: u32 = 1;
 
@@ -306,6 +313,117 @@ impl ProviderQuotaReport {
         };
         let parsed: Self = serde_json::from_value(raw.clone())
             .map_err(|e| format!("decode {PROVIDER_QUOTA_META_KEY}: {e}"))?;
+        parsed.normalized().map(Some)
+    }
+}
+
+fn check_quota_tab_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 48 {
+        return false;
+    }
+    if matches!(id, "__proto__" | "constructor" | "prototype") {
+        return false;
+    }
+    (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn is_valid_widget_kind(kind: &str) -> bool {
+    let Some((plugin, name)) = kind.split_once('.') else {
+        return false;
+    };
+    if name.contains('.') {
+        return false;
+    }
+    let valid_seg = |s: &str, max_len: usize| -> bool {
+        let b = s.as_bytes();
+        !b.is_empty()
+            && b.len() <= max_len
+            && !matches!(s, "__proto__" | "constructor" | "prototype")
+            && b[0].is_ascii_lowercase()
+            && b[1..]
+                .iter()
+                .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
+    };
+    valid_seg(plugin, 32) && valid_seg(name, 48)
+}
+
+/// Optional provider-owned Quota UI tab descriptor stored in `QuotaProfile.meta["quota_tab"]`.
+///
+/// Allows any provider plugin or adapter to claim a dedicated tab on the Quota page (grouping
+/// shared-slot or provider-native profiles under one `id`, setting its `label` and `sort_order`,
+/// and optionally pointing to a custom `WidgetRegistry` widget `<plugin>.<name>` mounted lazily on
+/// tab activation).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct QuotaTabMeta {
+    pub id: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort_order: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub widget: Option<String>,
+}
+
+impl QuotaTabMeta {
+    /// Normalizes, sanitizes, and validates this tab descriptor before attaching to `QuotaProfile.meta`.
+    pub fn normalized(mut self) -> Result<Self, String> {
+        self.id = clean_text(&self.id).to_ascii_lowercase();
+        if !check_quota_tab_id(&self.id) {
+            return Err(format!("quota_tab id '{}' is invalid", self.id));
+        }
+        self.label = clean_text(&self.label);
+        if self.label.is_empty() {
+            self.label = self.id.clone();
+        }
+        self.widget = match clean_opt_text(self.widget) {
+            Some(w) => {
+                if !is_valid_widget_kind(&w) {
+                    return Err(format!("quota_tab widget '{w}' is invalid"));
+                }
+                if matches!(w.as_str(), "models.quota" | "models.quota_pill" | "models.quota_detail") {
+                    return Err(format!("quota_tab widget '{w}' cannot self-recurse into models quota chrome"));
+                }
+                Some(w)
+            }
+            None => None,
+        };
+        Ok(self)
+    }
+
+    /// Serializes the normalized descriptor into `profile.meta["quota_tab"]`.
+    pub fn attach_to_profile(&self, profile: &mut QuotaProfile) -> Result<(), String> {
+        let clean = self.clone().normalized()?;
+        let val = serde_json::to_value(&clean).map_err(|e| e.to_string())?;
+        match &mut profile.meta {
+            Some(Value::Object(m)) => {
+                m.insert(QUOTA_TAB_META_KEY.to_string(), val);
+            }
+            Some(_) => return Err("quota_profile meta must be a JSON object".into()),
+            None => {
+                let mut map = Map::new();
+                map.insert(QUOTA_TAB_META_KEY.to_string(), val);
+                profile.meta = Some(Value::Object(map));
+            }
+        }
+        Ok(())
+    }
+
+    /// Extracts and normalizes `profile.meta["quota_tab"]` when present.
+    pub fn from_profile(profile: &QuotaProfile) -> Result<Option<Self>, String> {
+        let Some(raw) = profile
+            .meta
+            .as_ref()
+            .and_then(Value::as_object)
+            .and_then(|m| m.get(QUOTA_TAB_META_KEY))
+        else {
+            return Ok(None);
+        };
+        let parsed: Self = serde_json::from_value(raw.clone())
+            .map_err(|e| format!("decode {QUOTA_TAB_META_KEY}: {e}"))?;
         parsed.normalized().map(Some)
     }
 }

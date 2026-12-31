@@ -4545,28 +4545,23 @@ fn build_standing_lead_config(
         prof.runtime == runtime_id || (aid == "lead" && prof.runtime == provider)
     });
     // Default standing `lead` to `two_way = allow` so loopback MCP coordination tools
-    // (`store_reply`, `set_waiting_on`, `task_create`, `task_update`) never deadlock on a
-    // 5-minute Inbox approval while replying, while keeping `one_way` and native shell/file-edit
-    // tools gated on `ask`. Explicit `[agents.lead.tool_policy]` overrides always win.
+    // (`store_reply`, `set_waiting_on`, `task_create`, `task_update`) never deadlock on an
+    // Inbox approval while replying, while keeping `one_way` and native file-edit tools gated
+    // on `ask`. Native shell tools are gated by `[plugins.agents].permission_policy` inside
+    // `InboxBroker` (default `auto_allow_read_only`, prompting on mutating/unknown/empty calls).
+    // Explicit `[agents.lead.tool_policy]` overrides (including `always_ask_tools`) always win.
     let default_lead_tool_policy = || impromptu_agents::wire::AgentToolPolicy {
         read_only: impromptu_agents::wire::PolicyAction::Allow,
         two_way: impromptu_agents::wire::PolicyAction::Allow,
         one_way: impromptu_agents::wire::PolicyAction::Ask,
         always_ask_tools: [
-            "Bash",
             "Edit",
             "MultiEdit",
             "Write",
             "NotebookEdit",
             "CronDelete",
-            "command_execution",
             "file_change",
             "permissions",
-            "bash",
-            "shell",
-            "run_command",
-            "run_shell_command",
-            "execute_command",
             "edit",
             "edit_file",
             "multiedit",
@@ -4970,6 +4965,15 @@ pub(crate) async fn run_supervised_standing_lead(
         }
         let _ = std::io::stdout().flush();
 
+        let cfg_watch_path = cfg_path.map(Path::to_path_buf);
+        let cfg_stamp = |p: &Path| {
+            std::fs::metadata(p)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| (m.modified().ok(), m.len()))
+        };
+        let mut last_cfg_stamp = cfg_watch_path.as_deref().and_then(cfg_stamp);
+        let mut last_cfg_check = std::time::Instant::now();
         let mut health = tokio::time::interval(std::time::Duration::from_millis(250));
         health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -4982,6 +4986,46 @@ pub(crate) async fn run_supervised_standing_lead(
                             "agent runtime '{provider}' exited unexpectedly: {}",
                             impromptu_core::redact::redact_secrets(&host.runtime_exit_summary(&runtime_id))
                         ));
+                    }
+                    if let Some(ref wp) = cfg_watch_path {
+                        if last_cfg_check.elapsed() >= std::time::Duration::from_secs(1) {
+                            last_cfg_check = std::time::Instant::now();
+                            let next_stamp = cfg_stamp(wp);
+                            if next_stamp != last_cfg_stamp {
+                                last_cfg_stamp = next_stamp;
+                                let wp_c = wp.clone();
+                                let reloaded = tokio::task::spawn_blocking(move || {
+                                    let p = wp_c.is_file().then_some(wp_c.as_path());
+                                    let root = impromptu_services::plugin_setup::load_merged_config_root(p, None)?;
+                                    let parsed = match root {
+                                        Some(map) => impromptu_agents::AgentsConfigSet::from_root_value(
+                                            &serde_json::Value::Object(map),
+                                        )
+                                        .map_err(|e| e.to_string())?,
+                                        None => impromptu_agents::AgentsConfigSet::default(),
+                                    };
+                                    Ok::<_, String>((
+                                        parsed.coordinator.permission_policy,
+                                        parsed.coordinator.default_interaction_timeout_ms,
+                                    ))
+                                })
+                                .await;
+                                match reloaded {
+                                    Ok(Ok((perm_policy, timeout_ms))) => {
+                                        let inbox = coordinator.inbox_broker();
+                                        inbox.set_permission_policy(perm_policy);
+                                        inbox.set_default_timeout_ms(timeout_ms);
+                                    }
+                                    Ok(Err(err)) => {
+                                        eprintln!(
+                                            "[standing lead] ignoring invalid config reload: {}",
+                                            impromptu_core::redact::redact_secrets(&err)
+                                        );
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -5185,6 +5229,59 @@ mod standing_lead_config_tests {
                 "tool '{tool}' must remain gated on Inbox"
             );
         }
+
+        let mk_shell = |tool: &str, door: DoorClass, cmd: &str| InteractionRequest {
+            interaction_id: format!("ix-sh-{tool}"),
+            title: format!("Run {cmd}"),
+            timeout_ms: None,
+            payload: InteractionPayload::Permission {
+                tool_name: tool.to_string(),
+                door,
+                scope: None,
+                input_preview: json!({ "command": cmd }),
+                reason: None,
+            },
+        };
+        for (tool, door) in [
+            ("Bash", DoorClass::TwoWay),
+            ("run_command", DoorClass::OneWay),
+            ("command_execution", DoorClass::TwoWay),
+        ] {
+            assert!(
+                matches!(
+                    broker.evaluate_policy("sid-1", policy, &mk_shell(tool, door, "which imp gcloud")),
+                    PolicyEvaluation::Immediate(ref d) if d.verdict == InteractionVerdict::AllowOnce
+                ),
+                "read-only shell '{tool}' must auto-allow under default policy"
+            );
+            assert!(
+                matches!(
+                    broker.evaluate_policy("sid-1", policy, &mk_shell(tool, door, "touch foo")),
+                    PolicyEvaluation::RequiresInbox
+                ),
+                "mutating shell '{tool}' must remain gated on Inbox"
+            );
+        }
+        broker.set_permission_policy(impromptu_agents::AgentPermissionPolicy::AlwaysAsk);
+        assert!(matches!(
+            broker.evaluate_policy(
+                "sid-1",
+                policy,
+                &mk_shell("run_command", DoorClass::OneWay, "which imp gcloud")
+            ),
+            PolicyEvaluation::RequiresInbox
+        ));
+        broker.set_permission_policy(impromptu_agents::AgentPermissionPolicy::AutoAllowReadOnly);
+        let mut explicit_ask = policy.clone();
+        explicit_ask.always_ask_tools.push("Bash".to_string());
+        assert!(matches!(
+            broker.evaluate_policy(
+                "sid-1",
+                &explicit_ask,
+                &mk_shell("Bash", DoorClass::TwoWay, "which imp gcloud")
+            ),
+            PolicyEvaluation::RequiresInbox
+        ));
 
         // Explicit [agents.lead] without tool_policy also gets the default; explicit tool_policy wins.
         let root_no_pol = json!({ "agents": { "lead": { "runtime": "claude" } } });

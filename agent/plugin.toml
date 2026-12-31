@@ -12,6 +12,8 @@ reads_edges = ["assigned_to", "depends_on", "derived_from", "leads", "relates_to
 allow = ["events.emit", "graph.read", "graph.write"]
 allow_in_subagent = true
 emit_allow = [
+    "agents.permission_auto_allowed",
+    "agents.turn_stalled",
     "decision.answered",
     "decision.applied",
     "decision.closed",
@@ -41,7 +43,8 @@ additionalProperties = false
 
 [groups.config_schema.properties]
 default_agent = { type = ["string", "null"], minLength = 1, maxLength = 64, title = "Default agent", description = "Optional default composed agent profile identifier used when callers omit agent_id.", "x-reload" = "hot" }
-default_interaction_timeout_ms = { type = "integer", minimum = 1, default = 300000, title = "Default interaction timeout (ms)", description = "Fail-closed timeout in milliseconds for pending Inbox interaction prompts.", "x-reload" = "hot" }
+permission_policy = { type = "string", enum = ["auto_allow_read_only", "always_ask", "auto_allow_in_workspace"], default = "auto_allow_read_only", title = "Agent Permissions", description = "Shell command approval policy for peer agent sessions: Auto-allow read-only (default) approves provably read-only inspection commands without prompting; Always ask prompts for every shell command; Auto-allow in workspace also approves non-destructive workspace-scoped commands.", "x-enum-labels" = { auto_allow_read_only = "Auto-allow read-only", always_ask = "Always ask", auto_allow_in_workspace = "Auto-allow in workspace" }, "x-reload" = "hot" }
+default_interaction_timeout_ms = { type = "integer", minimum = 1, default = 60000, title = "Default interaction timeout (ms)", description = "Fail-closed timeout in milliseconds for pending Inbox interaction prompts (also bounds permission approval waits before returning a non-fatal denial).", "x-reload" = "hot" }
 max_stop_continuations = { type = "integer", minimum = 0, maximum = 16, default = 1, title = "Max stop-hook continuations", description = "Maximum consecutive stop-hook continuations per turn before the circuit breaker trips.", "x-reload" = "hot" }
 max_spawn_depth = { type = "integer", minimum = 0, maximum = 16, default = 3, title = "Max spawn depth", description = "Maximum nested cross-runtime agent session spawn depth.", "x-reload" = "hot" }
 auto_register_default_presets = { type = "boolean", default = true, title = "Auto-register default presets", description = "Automatically expose a usable default agent preset for each enabled agent_runtime = 1 plugin.", "x-reload" = "hot" }

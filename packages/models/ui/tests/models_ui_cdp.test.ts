@@ -7125,7 +7125,7 @@ describe('packages/models/ui headless Chrome CDP suite', { skip: !chromeBin }, (
     }
   });
 
-  it('renders provider-native quota cards (Claude, Codex, Gemini, AGY, OpenCode, custom) in light & dark at 1440x900 and 390x844 with zero overflow', async () => {
+  it('renders one-tab-per-provider quota pages (EC1-EC5) in light & dark, LTR & RTL at 1440x900, 443x862, and 375x812 with zero overflow', async () => {
     cdp.consoleErrors.length = 0;
     cdp.pageErrors.length = 0;
     const shotDir = process.env['QUOTA_SCREENSHOT_DIR'];
@@ -7141,13 +7141,11 @@ describe('packages/models/ui headless Chrome CDP suite', { skip: !chromeBin }, (
     try {
       await cdp.setViewport(1440, 900, false);
       const initial = await cdp.eval<{
-        cardIds: string[];
-        values: string[];
-        meterCount: number;
-        tabularOk: boolean;
-        slotHidden: boolean;
-        emptyHidden: boolean;
-        unsafeLinks: number;
+        tabIds: string[];
+        tabLabels: string[];
+        activeTab: string;
+        perTab: Record<string, { cardIds: string[]; values: string[]; meterCount: number; tabularOk: boolean; slotHidden: boolean; emptyHidden: boolean; unsafeLinks: number }>;
+        navUrls: string[];
         refreshFired: boolean;
       }>(`
         const NOW = 1_800_000_000_000;
@@ -7231,37 +7229,68 @@ describe('packages/models/ui headless Chrome CDP suite', { skip: !chromeBin }, (
         document.body.append(shell);
         const view = document.createElement('imp-models-quota-view');
         let refreshFired = false;
+        const navUrls = [];
         view.addEventListener('imp-quota-refresh', () => { refreshFired = true; });
+        view.addEventListener('imp-quota-navigate', (e) => { navUrls.push(e.detail.url); });
         pane.append(view);
         view.setData({ profiles }, { nowMs: NOW, window: '5m' });
         for (let i = 0; i < 60 && !view.querySelector('[data-part="provider-card"]'); i++) await raf2();
         view.querySelector('[data-part="refresh"]')?.click();
         await raf2();
-        const valEls = [...view.querySelectorAll('[data-part="provider-bucket-value"]')];
+        const tabsBar = view.querySelector('[data-part="provider-tabs"]');
+        const tabIds = (tabsBar?.tabs ?? []).map((t) => t.id);
+        const tabLabels = (tabsBar?.tabs ?? []).map((t) => t.label);
+        const perTab = {};
+        const captureCurrent = () => {
+          const valEls = [...view.querySelectorAll('[data-part="provider-bucket-value"]')];
+          return {
+            cardIds: [...view.querySelectorAll('[data-part="provider-card"]')].map((c) => c.dataset.providerId),
+            values: valEls.map((e) => e.textContent),
+            meterCount: view.querySelectorAll('[data-part="provider-meter"]').length,
+            tabularOk: valEls.length === 0 || valEls.every((e) => getComputedStyle(e).fontVariantNumeric.includes('tabular-nums')),
+            slotHidden: Boolean(view.querySelector('[data-part="slot-panel-wrap"]')?.hidden),
+            emptyHidden: Boolean(view.querySelector('[data-part="tab-empty"]')?.hidden),
+            unsafeLinks: [...view.querySelectorAll('a[href]')].filter((a) => a.getAttribute('href')?.startsWith('javascript:')).length,
+          };
+        };
+        for (const tid of tabIds) {
+          const btn = [...view.querySelectorAll('[data-part="provider-tabs"] [role="tab"]')].find((b) => (b.dataset.tabId || b.getAttribute('data-tab') || '') === tid)
+            ?? [...view.querySelectorAll('[data-part="provider-tabs"] [role="tab"]')][tabIds.indexOf(tid)];
+          btn?.click();
+          await raf2();
+          perTab[tid] = captureCurrent();
+        }
+        view.querySelectorAll('[data-part="provider-tabs"] [role="tab"]')[0]?.click();
+        await raf2();
         return {
-          cardIds: [...view.querySelectorAll('[data-part="provider-card"]')].map((c) => c.dataset.providerId),
-          values: valEls.map((e) => e.textContent),
-          meterCount: view.querySelectorAll('[data-part="provider-meter"]').length,
-          tabularOk: valEls.length > 0 && valEls.every((e) => getComputedStyle(e).fontVariantNumeric.includes('tabular-nums')),
-          slotHidden: Boolean(view.querySelector('[data-part="slot-panel-wrap"]')?.hidden),
-          emptyHidden: Boolean(view.querySelector('[data-part="tab-empty"]')?.hidden),
-          unsafeLinks: [...view.querySelectorAll('a[href]')].filter((a) => a.getAttribute('href')?.startsWith('javascript:')).length,
+          tabIds,
+          tabLabels,
+          activeTab: view.dataset.activeTab || '',
+          perTab,
+          navUrls,
           refreshFired,
         };
       `);
-      assert.deepEqual(initial.cardIds, ['claude', 'codex', 'gemini', 'agy', 'opencode', 'custom-gateway']);
-      assert.ok(initial.values.includes('42% used'));
-      assert.ok(initial.values.includes('80% left'));
-      assert.ok(initial.values.includes('64% remaining'));
-      assert.ok(initial.values.includes('84% remaining'));
-      assert.ok(initial.values.includes('142.5 credits'));
-      assert.ok(initial.values.includes('Disabled'));
-      assert.ok(initial.values.includes('80 / 1,000 RPM left'));
-      assert.equal(initial.meterCount, 10, 'only buckets with a bounded fraction render <imp-meter>');
-      assert.equal(initial.tabularOk, true, 'quoted values must use tabular-nums');
-      assert.equal(initial.slotHidden, true);
-      assert.equal(initial.emptyHidden, true);
-      assert.equal(initial.unsafeLinks, 0);
+      assert.deepEqual(initial.tabIds, ['claude', 'codex', 'gemini', 'agy', 'opencode', 'custom-gateway']);
+      assert.deepEqual(initial.tabLabels, ['Claude', 'Codex', 'Gemini', 'AGY', 'OpenCode', 'Custom Gateway']);
+      assert.equal(initial.activeTab, 'claude');
+      for (const tid of initial.tabIds) {
+        assert.deepEqual(initial.perTab[tid]?.cardIds, [tid], `tab ${tid} renders only its own provider card`);
+        assert.equal(initial.perTab[tid]?.tabularOk, true, `tab ${tid} values use tabular-nums`);
+        assert.equal(initial.perTab[tid]?.slotHidden, true, `tab ${tid} hides shared-slot panel`);
+        assert.equal(initial.perTab[tid]?.emptyHidden, true, `tab ${tid} hides empty state`);
+        assert.equal(initial.perTab[tid]?.unsafeLinks, 0, `tab ${tid} strips javascript: links`);
+      }
+      assert.ok(initial.perTab['claude']?.values.includes('42% used'));
+      assert.ok(initial.perTab['codex']?.values.includes('80% left'));
+      assert.ok(initial.perTab['codex']?.values.includes('142.5 credits'));
+      assert.ok(initial.perTab['gemini']?.values.includes('64% remaining'));
+      assert.ok(initial.perTab['agy']?.values.includes('84% remaining'));
+      assert.ok(initial.perTab['agy']?.values.includes('Disabled'));
+      assert.ok(initial.perTab['custom-gateway']?.values.includes('80 / 1,000 RPM left'));
+      const totalMeters = initial.tabIds.reduce((sum, id) => sum + (initial.perTab[id]?.meterCount ?? 0), 0);
+      assert.equal(totalMeters, 10, 'only buckets with a bounded fraction render <imp-meter>');
+      assert.ok(initial.navUrls.includes('?view=quota&tab=codex'), `tab switch emits ?view=quota&tab=<id>: ${initial.navUrls.join(', ')}`);
       assert.equal(initial.refreshFired, true);
 
       const schemeBg: Record<string, string> = {};
@@ -7271,35 +7300,84 @@ describe('packages/models/ui headless Chrome CDP suite', { skip: !chromeBin }, (
           document.documentElement.setAttribute('data-scheme', '${scheme}');
           document.documentElement.style.colorScheme = '${scheme}';
         `);
-        for (const [w, h, mobile] of [[1440, 900, false], [390, 844, true]] as const) {
-          await cdp.setViewport(w, h, mobile);
-          const check = await cdp.eval<{ viewOv: number; docOv: number; maxCardOv: number; cardBg: string; cols: number }>(`
-            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-            const view = document.querySelector('#__q-prov-shell imp-models-quota-view');
-            const card = view?.querySelector('[data-part="provider-card"]');
-            const grid = view?.querySelector('[data-part="provider-grid"]');
-            const viewOv = view ? view.scrollWidth - view.clientWidth : 0;
-            const docOv = document.documentElement.scrollWidth - document.documentElement.clientWidth;
-            const maxCardOv = Math.max(0, ...[...document.querySelectorAll('#__q-prov-shell [data-part="provider-card"]')].map((c) => c.scrollWidth - c.clientWidth));
-            const cols = grid ? getComputedStyle(grid).gridTemplateColumns.trim().split(/\\s+/).length : 0;
-            return { viewOv, docOv, maxCardOv, cardBg: card ? getComputedStyle(card).backgroundColor : '', cols };
-          `);
-          assert.ok(check.viewOv <= 0, `${scheme} view overflow at ${w}x${h}: ${check.viewOv}px`);
-          assert.ok(check.docOv <= 0, `${scheme} doc overflow at ${w}x${h}: ${check.docOv}px`);
-          assert.ok(check.maxCardOv <= 0, `${scheme} card overflow at ${w}x${h}: ${check.maxCardOv}px`);
-          assert.equal(check.cols, w === 1440 ? 2 : 1, `${scheme} grid cols at ${w}x${h}`);
-          if (w === 1440) schemeBg[scheme] = check.cardBg;
-          await saveShot(`provider-quota-${w}x${h}-${scheme}.png`);
+        for (const dir of ['ltr', 'rtl'] as const) {
+          await cdp.eval(`document.documentElement.setAttribute('dir', '${dir}');`);
+          for (const [w, h, mobile] of [[1440, 900, false], [443, 862, true], [375, 812, true]] as const) {
+            await cdp.setViewport(w, h, mobile);
+            const check = await cdp.eval<{ viewOv: number; docOv: number; maxCardOv: number; cardBg: string; cols: number; tabBarW: number }>(`
+              await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+              const view = document.querySelector('#__q-prov-shell imp-models-quota-view');
+              const card = view?.querySelector('[data-part="provider-card"]');
+              const grid = view?.querySelector('[data-part="provider-grid"]');
+              const tb = view?.querySelector('[data-part="provider-tabs"]');
+              const viewOv = view ? view.scrollWidth - view.clientWidth : 0;
+              const docOv = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+              const maxCardOv = Math.max(0, ...[...document.querySelectorAll('#__q-prov-shell [data-part="provider-card"]')].map((c) => c.scrollWidth - c.clientWidth));
+              const cols = grid ? getComputedStyle(grid).gridTemplateColumns.trim().split(/\\s+/).length : 0;
+              return { viewOv, docOv, maxCardOv, cardBg: card ? getComputedStyle(card).backgroundColor : '', cols, tabBarW: Math.round(tb?.getBoundingClientRect().width ?? 0) };
+            `);
+            assert.ok(check.viewOv <= 0, `${scheme}/${dir} view overflow at ${w}x${h}: ${check.viewOv}px`);
+            assert.ok(check.docOv <= 0, `${scheme}/${dir} doc overflow at ${w}x${h}: ${check.docOv}px`);
+            assert.ok(check.maxCardOv <= 0, `${scheme}/${dir} card overflow at ${w}x${h}: ${check.maxCardOv}px`);
+            assert.equal(check.cols, 1, `${scheme}/${dir} single-provider tab uses full-width 1-col layout at ${w}x${h}`);
+            assert.ok(check.tabBarW > 0 && check.tabBarW <= w, `${scheme}/${dir} tabBarW at ${w}x${h}: ${check.tabBarW}px`);
+            if (w === 1440 && dir === 'ltr') schemeBg[scheme] = check.cardBg;
+            if (dir === 'ltr' || scheme === 'dark') {
+              await saveShot(`provider-quota-${w}x${h}-${scheme}-${dir}.png`);
+            }
+          }
         }
       }
+      await cdp.eval(`document.documentElement.setAttribute('dir', 'ltr');`);
       assert.notEqual(schemeBg['light'], schemeBg['dark'], 'light and dark card surfaces must differ');
 
-      // Coexistence with shared-slot bucket shows both panels cleanly.
+      // Coexistence with shared-slot provider tab (`meta.quota_tab`) + custom provider WidgetRegistry tab:
+      // switching to the shared-slot tab shows ONLY its slot cards; switching to custom widget mounts it.
       await cdp.setViewport(1440, 900, false);
-      const coexist = await cdp.eval<{ provCount: number; slotVisible: boolean; heading: string }>(`
+      const coexist = await cdp.eval<{
+        tabIds: string[];
+        tabLabels: string[];
+        claudeSlotVisible: boolean;
+        poolSlotVisible: boolean;
+        poolProvCount: number;
+        customText: string;
+        customTabUnmountedOnLeave: boolean;
+        inShellTopbarTabs: string[];
+      }>(`
         const NOW = 1_800_000_000_000;
         const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const { createWidgetRegistry, signal } = globalThis.__test;
         const view = document.querySelector('#__q-prov-shell imp-models-quota-view');
+        const emptyQ = signal({ items: [], completeness: 'complete' });
+        const fakeState = {
+          sync: signal({ phase: 'live', storeId: 'default' }),
+          query: () => emptyQ,
+          queryTable: () => emptyQ,
+          mutate: async () => ({ ok: true }),
+          local: (_s, _k, fb) => signal(fb),
+        };
+        const fakeTheme = signal({ id: 'default', scheme: 'dark', contrast: 'normal', density: 1, textScale: 1, motionScale: 1, reducedMotion: false, forcedColors: false });
+        const reg = createWidgetRegistry({ state: fakeState, theme: fakeTheme, allowFirstParty: true });
+        let aborted = false;
+        reg.register({
+          schemaVersion: 1,
+          kind: 'acme.quota_tab',
+          title: 'Acme Custom',
+          mode: 'module',
+          slot: 'models.quota.tab:acme',
+          order: 70,
+          capabilities: { capabilities: ['ui.read'], reads: [], writes: [] },
+        }, {
+          trust: 'first-party',
+          factory: (root, ctx) => {
+            const el = root.ownerDocument.createElement('div');
+            el.dataset.part = 'acme-custom-page';
+            el.textContent = 'Acme provider custom tab · tab=' + String(ctx.params.value.tab || '');
+            root.replaceChildren(el);
+            ctx.signal.addEventListener('abort', () => { aborted = true; }, { once: true });
+          },
+        });
+        view.setTabRegistry(reg);
         view.setData({
           profiles: [
             ...globalThis.__qProvProfiles,
@@ -7308,28 +7386,387 @@ describe('packages/models/ui headless Chrome CDP suite', { skip: !chromeBin }, (
               bucket_id: 'shared-slot-1',
               provider: 'pool',
               display_name: 'Shared Slot 1',
-              pool_kind: 'shared_pool',
+              pool_kind: 'slot',
+              sharing_scope: 'shared_pool',
               updated_ms: NOW,
-              meta: { slot_id: 'shared-slot-1', capacity_slots_total: 128, capacity_slots_used: 32, capacity_slots_ours: 4 },
+              meta: {
+                slot_id: 'shared-slot-1',
+                quota_tab: { id: 'shared-pool', label: 'Shared Pool', sort_order: 150 },
+                capacity_slots_total: 128,
+                capacity_slots_used: 32,
+                capacity_slots_ours: 4,
+              },
             },
           ],
         }, { nowMs: NOW, window: '5m' });
         await raf2();
+        const tabsBar = view.querySelector('[data-part="provider-tabs"]');
+        const tabIds = (tabsBar?.tabs ?? []).map((t) => t.id);
+        const tabLabels = (tabsBar?.tabs ?? []).map((t) => t.label);
+        const claudeSlotVisible = !view.querySelector('[data-part="slot-panel-wrap"]')?.hidden;
+
+        view.activeTab = 'shared-pool';
+        await raf2();
+        const poolSlotVisible = !view.querySelector('[data-part="slot-panel-wrap"]')?.hidden;
+        const poolProvCount = view.querySelectorAll('[data-part="provider-card"]').length;
+
+        view.activeTab = 'acme';
+        for (let i = 0; i < 20 && !view.querySelector('[data-part="acme-custom-page"]'); i++) await raf2();
+        const customText = view.querySelector('[data-part="acme-custom-page"]')?.textContent || '';
+
+        view.activeTab = 'claude';
+        await raf2();
+        const customTabUnmountedOnLeave = aborted && !view.querySelector('[data-part="acme-custom-page"]');
+
+        const shellHost = document.createElement('div');
+        shellHost.dataset.widget = 'workbench.shell';
+        const seen = [];
+        shellHost.addEventListener('imp-workbench-view-actions', (e) => seen.push(e.detail));
+        const sv = document.createElement('imp-models-quota-view');
+        sv.setTabRegistry(reg);
+        shellHost.append(sv);
+        document.body.append(shellHost);
+        sv.setData({ profiles: globalThis.__qProvProfiles }, { nowMs: NOW, window: '5m' });
+        for (let i = 0; i < 30 && !(seen.at(-1)?.tabs?.items?.length); i++) await raf2();
+        const inShellTopbarTabs = (seen.at(-1)?.tabs?.items ?? []).map((t) => t.id);
+        shellHost.remove();
+        return { tabIds, tabLabels, claudeSlotVisible, poolSlotVisible, poolProvCount, customText, customTabUnmountedOnLeave, inShellTopbarTabs };
+      `);
+      assert.deepEqual(coexist.tabIds, ['claude', 'codex', 'gemini', 'agy', 'opencode', 'custom-gateway', 'acme', 'shared-pool']);
+      assert.ok(coexist.tabLabels.includes('Shared Pool'));
+      assert.ok(coexist.tabLabels.includes('Acme Custom'));
+      assert.equal(coexist.claudeSlotVisible, false, 'Claude tab must not stack shared slots below it');
+      assert.equal(coexist.poolSlotVisible, true, 'Shared Pool tab shows shared-slot panel');
+      assert.equal(coexist.poolProvCount, 0, 'Shared Pool tab must not show other providers');
+      assert.equal(coexist.customText, 'Acme provider custom tab · tab=acme');
+      assert.equal(coexist.customTabUnmountedOnLeave, true);
+      assert.deepEqual(coexist.inShellTopbarTabs, ['claude', 'codex', 'gemini', 'agy', 'opencode', 'custom-gateway', 'acme']);
+
+      // EC1-EC5 lifecycle: 0/1-tab zero chrome, deep-link hold & replace-normalize, tab-switch cleanup
+      // (metric/series/slot/focus/model/drawer), focusModel/inspectPool owning-tab switch, two slot tabs,
+      // lazy ensurePlugin + fallback, rapid-switch abort safety, setParams + tainted, async mount error card,
+      // per-tab q filter + Escape + preserveDom + keyboard roving.
+      const ec = await cdp.eval<{
+        heldNavsWhileLoading: number;
+        heldActiveAfterLoad: string;
+        unknownReplace: { url: string; replace: boolean }[];
+        protoReplace: { url: string; replace: boolean }[];
+        legacySlotTab: string;
+        defaultSlotTab: string;
+        sseKeptTab: string;
+        focusModelTab: string;
+        focusPoolTab: string;
+        twoSlotCardsA: string[];
+        twoSlotCardsB: string[];
+        leaveSlotUrl: string;
+        leaveSlotCleared: boolean;
+        slotActiveOnProv: boolean;
+        slotActiveOnSlot: boolean;
+        ensuredBeforeActivate: string[];
+        ensuredAfterActivate: string[];
+        lazyFallbackCard: string;
+        mountCount: number;
+        paramUpdates: string[];
+        taintedAttr: string;
+        rapidSwitchWinner: string;
+        errCard: { hidden: boolean; kind: string; title: string };
+        disabledDropped: boolean;
+        qFilteredCount: number;
+        qEmptyTitle: string;
+        qTabsVisible: number;
+        afterEscQuery: string;
+        sameTabBtnOnTick: boolean;
+        singleTabHidden: boolean;
+        singleTopbarNull: boolean;
+      }>(`
+        const NOW = 1_800_000_000_000;
+        const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const { createWidgetRegistry, signal } = globalThis.__test;
+        const emptyQ = signal({ items: [], completeness: 'complete' });
+        const fakeState = {
+          sync: signal({ phase: 'live', storeId: 'default' }),
+          query: () => emptyQ,
+          queryTable: () => emptyQ,
+          mutate: async () => ({ ok: true }),
+          local: (_s, _k, fb) => signal(fb),
+        };
+        const fakeTheme = signal({ id: 'default', scheme: 'dark', contrast: 'normal', density: 1, textScale: 1, motionScale: 1, reducedMotion: false, forcedColors: false });
+        const reg = createWidgetRegistry({ state: fakeState, theme: fakeTheme, allowFirstParty: true });
+        let mountCount = 0;
+        const paramUpdates = [];
+        reg.register({
+          schemaVersion: 1, kind: 'live.quota_tab', title: 'Live', mode: 'module',
+          slot: 'models.quota.tab:live', order: 60, capabilities: { capabilities: ['ui.read'], reads: [], writes: [] },
+        }, {
+          trust: 'first-party',
+          factory: (root, ctx) => {
+            mountCount += 1;
+            const el = root.ownerDocument.createElement('div');
+            el.dataset.part = 'live-page';
+            const sync = (p) => {
+              const s = p.view + ':' + p.tab + ':' + p.window + ':' + p.q;
+              paramUpdates.push(s);
+              el.textContent = s;
+            };
+            sync(ctx.params.value);
+            ctx.params.subscribe(sync);
+            root.replaceChildren(el);
+          },
+        });
+        let releaseSlow = null;
+        reg.register({
+          schemaVersion: 1, kind: 'slow.quota_tab', title: 'Slow', mode: 'module',
+          slot: 'models.quota.tab:slow', order: 65, capabilities: { capabilities: ['ui.read'], reads: [], writes: [] },
+        }, {
+          trust: 'first-party',
+          factory: async (root) => {
+            await new Promise((r) => { releaseSlow = r; });
+            const el = root.ownerDocument.createElement('div');
+            el.dataset.part = 'slow-page';
+            el.textContent = 'stale-slow';
+            root.replaceChildren(el);
+          },
+        });
+        reg.register({
+          schemaVersion: 1, kind: 'broken.quota_tab', title: 'Broken', mode: 'module',
+          slot: 'models.quota.tab:broken', order: 70, capabilities: { capabilities: ['ui.read'], reads: [], writes: [] },
+        }, {
+          trust: 'first-party',
+          factory: async () => { await Promise.resolve(); throw new Error('boom'); },
+        });
+        const disabled = signal([]);
+        const ensured = [];
+        const host = {
+          disabledPlugins: disabled,
+          ensurePlugin: async (name) => { ensured.push(name); await Promise.resolve(); return false; },
+        };
+
+        const profiles = [
+          {
+            bucket_key: 'codex:provider:quota', provider: 'codex', surface: 'provider', bucket_id: 'quota',
+            display_name: 'Codex', pool_kind: 'account', updated_ms: NOW,
+            meta: {
+              provider_quota: {
+                schema_version: 1, provider_id: 'codex', display_name: 'Codex', sort_order: 10,
+                status: 'ok', checked_at_ms: NOW,
+                buckets: [
+                  { id: 'c1', label: 'Primary 5h', kind: 'percent_remaining', quoted_value: '80% left', used_fraction: 0.2 },
+                  { id: 'c2', label: 'Credits', kind: 'credits', quoted_value: '142.5 credits' },
+                ],
+              },
+            },
+          },
+          {
+            bucket_key: 'lazy:provider:quota', provider: 'lazy', surface: 'provider', bucket_id: 'quota',
+            display_name: 'Lazy', pool_kind: 'account', updated_ms: NOW,
+            meta: {
+              quota_tab: { id: 'lazy-tab', label: 'Lazy Tab', sort_order: 20, widget: 'missing.quota_tab' },
+              provider_quota: {
+                schema_version: 1, provider_id: 'lazy', display_name: 'Lazy', sort_order: 20,
+                status: 'ok', checked_at_ms: NOW,
+                buckets: [{ id: 'l1', label: 'Fallback row', kind: 'info', quoted_value: 'OK' }],
+              },
+            },
+          },
+          {
+            bucket_key: 'slot:a', bucket_id: 'a', provider: 'codex', surface: 'shared', display_name: 'Slot A',
+            pool_kind: 'slot', sharing_scope: 'shared_pool', updated_ms: NOW,
+            meta: { poolKind: 'slot', slot_id: 'a', quota_tab: { id: 'pool-a', label: 'Pool A', sort_order: 90 } },
+          },
+          {
+            bucket_key: 'slot:b', bucket_id: 'b', provider: 'codex', surface: 'shared', display_name: 'Slot B',
+            pool_kind: 'slot', sharing_scope: 'shared_pool', updated_ms: NOW,
+            meta: { poolKind: 'slot', slot_id: 'b', quota_tab: { id: 'pool-b', label: 'Pool B', sort_order: 95 }, member_models: ['model-b'] },
+          },
+        ];
+        const models = [{ id: 'model-b', provider: 'codex', display_name: 'Model B', bucket_id: 'b', available: true, meta: { bucket_key: 'slot:b', slot_id: 'b' } }];
+
+        const wrap = document.createElement('div');
+        document.body.append(wrap);
+        const v = document.createElement('imp-models-quota-view');
+        const navs = [];
+        v.addEventListener('imp-quota-navigate', (e) => navs.push({ url: e.detail.url, replace: Boolean(e.detail.replace) }));
+        v.setTabRegistry(reg, host);
+        v.loading = true;
+        v.activeTab = 'codex';
+        wrap.append(v);
+        await raf2();
+        const heldNavsWhileLoading = navs.length;
+        v.setData({ profiles, models }, { nowMs: NOW, window: '5m' });
+        for (let i = 0; i < 40 && v.dataset.activeTab !== 'codex'; i++) await raf2();
+        const heldActiveAfterLoad = v.dataset.activeTab || '';
+        const slotActiveOnProv = v.isSlotTabActive;
+        const ensuredBeforeActivate = [...ensured];
+
+        // SSE update keeps explicit tab=codex.
+        v.setData({ profiles, models }, { nowMs: NOW + 30_000, window: '5m' });
+        await raf2();
+        const sseKeptTab = v.dataset.activeTab || '';
+
+        // Omitted tab defaults to primary shared-slot tab (pool-a) even though sort_order=90 > 10.
+        v.applyRoute({ tab: '' });
+        await raf2();
+        const defaultSlotTab = v.dataset.activeTab || '';
+        const slotActiveOnSlot = v.isSlotTabActive;
+        const twoSlotCardsA = [...v.querySelectorAll('[data-part="slot-card"]')].map((e) => e.dataset.bucketKey);
+
+        // Unknown & proto tabs replace-normalize once (no loop).
+        navs.length = 0;
+        v.applyRoute({ tab: 'no-such-provider' });
+        await raf2(); await raf2();
+        const unknownReplace = [...navs];
+        navs.length = 0;
+        v.applyRoute({ tab: '__proto__' });
+        await raf2(); await raf2();
+        const protoReplace = [...navs];
+
+        // Legacy tab=models maps to primary slot tab pool-a.
+        v.applyRoute({ tab: 'codex' });
+        await raf2();
+        v.applyRoute({ tab: 'models' });
+        await raf2();
+        const legacySlotTab = v.dataset.activeTab || '';
+
+        // focusModel switches to pool-b; inspectPool switches to pool-a (also proves 2 slot tabs re-render).
+        v.applyRoute({ tab: 'codex' });
+        await raf2();
+        v.focusModel('model-b');
+        await raf2();
+        const focusModelTab = v.dataset.activeTab || '';
+        const twoSlotCardsB = [...v.querySelectorAll('[data-part="slot-card"]')].map((e) => e.dataset.bucketKey);
+        v.inspectPool('slot:a');
+        await raf2();
+        const focusPoolTab = v.dataset.activeTab || '';
+
+        // Leaving a slot tab closes drawer and clears focus/pool/model/metric/series/slot.
+        v.plotMetric = 'qps';
+        v.plotSeries = 'mine';
+        v.plotSlot = 'slot:a';
+        navs.length = 0;
+        const clickTab = (id) => {
+          const idx = (v.querySelector('[data-part="provider-tabs"]')?.tabs ?? []).findIndex((t) => t.id === id);
+          v.querySelectorAll('[data-part="provider-tabs"] [role="tab"]')[idx]?.click();
+        };
+        clickTab('codex');
+        await raf2();
+        const leaveSlotUrl = navs.at(-1)?.url || '';
+        const leaveSlotCleared = !v.drawerElement?.open && v.plotMetric === 'input_tps' && v.plotSeries === 'guardrail' && v.plotSlot === '';
+
+        // Per-tab q filtering + Escape unwind + preserveDom on age tick.
+        const codexBtnBefore = v.querySelectorAll('[data-part="provider-tabs"] [role="tab"]')[0];
+        v.setData({ profiles, models }, { nowMs: NOW + 60_000, window: '5m' });
+        await raf2();
+        const sameTabBtnOnTick = v.querySelectorAll('[data-part="provider-tabs"] [role="tab"]')[0] === codexBtnBefore;
+        v.query = 'credits';
+        await raf2();
+        const qFilteredCount = v.querySelectorAll('[data-part="provider-bucket-value"]').length;
+        v.query = 'zzz-nope';
+        await raf2();
+        const qEmptyTitle = v.querySelector('[data-part="tab-empty"]')?.title || '';
+        const qTabsVisible = v.querySelectorAll('[data-part="provider-tabs"] [role="tab"]').length;
+        v.querySelector('[data-part="search"]')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        await raf2();
+        const afterEscQuery = v.query;
+
+        // Lazy ensurePlugin runs only on activation; missing widget falls back to data-driven card.
+        clickTab('lazy-tab');
+        for (let i = 0; i < 20 && !v.querySelector('[data-part="provider-card"][data-provider-id="lazy"]'); i++) await raf2();
+        const ensuredAfterActivate = [...ensured];
+        const lazyFallbackCard = v.querySelector('[data-part="provider-card"]')?.dataset.providerId || '';
+
+        // setParams + tainted preserve single mount; rapid switch prevents stale async mount clobbering.
+        clickTab('live');
+        for (let i = 0; i < 20 && !v.querySelector('[data-part="live-page"]'); i++) await raf2();
+        v.query = 'abc';
+        v.window = '1h';
+        v.readOnly = true;
+        await raf2();
+        const taintedAttr = v.querySelector('[data-part="widget-panel-host"]')?.getAttribute('data-tainted') || '';
+        const firstMountCount = mountCount;
+        clickTab('slow');
+        await raf2();
+        clickTab('live');
+        for (let i = 0; i < 20 && !v.querySelector('[data-part="live-page"]'); i++) await raf2();
+        releaseSlow?.();
+        await raf2();
+        const rapidSwitchWinner = v.querySelector('[data-part="slow-page"]') ? 'slow' : (v.querySelector('[data-part="live-page"]') ? 'live' : 'none');
+
+        // Async mount failure renders calm <imp-state-card kind="error">.
+        clickTab('broken');
+        for (let i = 0; i < 20 && v.querySelector('[data-part="tab-empty"]')?.hidden; i++) await raf2();
+        const te = v.querySelector('[data-part="tab-empty"]');
+        const errCard = { hidden: Boolean(te?.hidden), kind: te?.kind || '', title: te?.title || '' };
+
+        // Reactive disabledPlugins drops active broken tab.
+        disabled.value = ['broken', 'live', 'slow'];
+        await raf2();
+        const disabledDropped = !(v.querySelector('[data-part="provider-tabs"]')?.tabs ?? []).some((t) => t.id === 'broken');
+
+        // 1-tab workspace hides standalone tab strip and emits tabs: null in-shell.
+        v.setData({ profiles: [profiles[0]] }, { nowMs: NOW, window: '5m' });
+        await raf2();
+        const singleTabHidden = Boolean(v.querySelector('[data-part="provider-tabs"]')?.hidden);
+        const sh = document.createElement('div');
+        sh.dataset.widget = 'workbench.shell';
+        const shSeen = [];
+        sh.addEventListener('imp-workbench-view-actions', (e) => shSeen.push(e.detail));
+        const sv = document.createElement('imp-models-quota-view');
+        sh.append(sv);
+        document.body.append(sh);
+        sv.setData({ profiles: [profiles[0]] }, { nowMs: NOW, window: '5m' });
+        for (let i = 0; i < 20 && !sv.querySelector('[data-part="provider-card"]'); i++) await raf2();
+        const singleTopbarNull = shSeen.length > 0 && shSeen.at(-1)?.tabs === null;
+        sh.remove();
+        wrap.remove();
+
         return {
-          provCount: view.querySelectorAll('[data-part="provider-card"]').length,
-          slotVisible: !view.querySelector('[data-part="slot-panel-wrap"]')?.hidden,
-          heading: view.querySelector('[data-part="provider-section-title"]')?.textContent ?? '',
+          heldNavsWhileLoading, heldActiveAfterLoad, unknownReplace, protoReplace, legacySlotTab,
+          defaultSlotTab, sseKeptTab, focusModelTab, focusPoolTab, twoSlotCardsA, twoSlotCardsB,
+          leaveSlotUrl, leaveSlotCleared, slotActiveOnProv, slotActiveOnSlot,
+          ensuredBeforeActivate, ensuredAfterActivate, lazyFallbackCard,
+          mountCount: firstMountCount, paramUpdates, taintedAttr, rapidSwitchWinner,
+          errCard, disabledDropped, qFilteredCount, qEmptyTitle, qTabsVisible, afterEscQuery,
+          sameTabBtnOnTick, singleTabHidden, singleTopbarNull,
         };
       `);
-      assert.equal(coexist.provCount, 6);
-      assert.equal(coexist.slotVisible, true);
-      assert.equal(coexist.heading, 'Providers');
+      assert.equal(ec.heldNavsWhileLoading, 0, 'must hold deep-linked tab while loading');
+      assert.equal(ec.heldActiveAfterLoad, 'codex');
+      assert.equal(ec.slotActiveOnProv, false);
+      assert.equal(ec.slotActiveOnSlot, true);
+      assert.equal(ec.sseKeptTab, 'codex');
+      assert.equal(ec.defaultSlotTab, 'pool-a');
+      assert.deepEqual(ec.unknownReplace, [{ url: '?view=quota&tab=pool-a', replace: true }]);
+      assert.deepEqual(ec.protoReplace, [{ url: '?view=quota&tab=pool-a', replace: true }]);
+      assert.equal(ec.legacySlotTab, 'pool-a');
+      assert.equal(ec.focusModelTab, 'pool-b');
+      assert.equal(ec.focusPoolTab, 'pool-a');
+      assert.deepEqual(ec.twoSlotCardsA, ['slot:a']);
+      assert.deepEqual(ec.twoSlotCardsB, ['slot:b']);
+      assert.equal(ec.leaveSlotUrl, '?view=quota&tab=codex');
+      assert.equal(ec.leaveSlotCleared, true);
+      assert.deepEqual(ec.ensuredBeforeActivate, []);
+      assert.deepEqual(ec.ensuredAfterActivate, ['missing']);
+      assert.equal(ec.lazyFallbackCard, 'lazy');
+      assert.equal(ec.mountCount, 1, 'q/window/readOnly updates must reuse mounted widget via setParams');
+      assert.ok(ec.paramUpdates.includes('quota:live:5m:') && ec.paramUpdates.includes('quota:live:1h:abc'), JSON.stringify(ec.paramUpdates));
+      assert.equal(ec.taintedAttr, 'true');
+      assert.equal(ec.rapidSwitchWinner, 'live');
+      assert.deepEqual(ec.errCard, { hidden: false, kind: 'error', title: 'Broken unavailable' });
+      assert.equal(ec.disabledDropped, true);
+      assert.equal(ec.qFilteredCount, 1);
+      assert.equal(ec.qEmptyTitle, 'No matching quota');
+      assert.equal(ec.qTabsVisible, 7);
+      assert.equal(ec.afterEscQuery, '');
+      assert.equal(ec.sameTabBtnOnTick, true);
+      assert.equal(ec.singleTabHidden, true);
+      assert.equal(ec.singleTopbarNull, true);
       assert.deepEqual(cdp.consoleErrors, []);
       assert.deepEqual(cdp.pageErrors, []);
     } finally {
       await cdp.eval(`
         delete globalThis.__qProvProfiles;
         document.getElementById('__q-prov-shell')?.remove();
+        document.documentElement.setAttribute('dir', 'ltr');
         globalThis.__test?.setUserPrefs?.({ scheme: '${prevScheme}', contrast: 'normal' });
         document.documentElement.setAttribute('data-scheme', '${prevScheme}');
         document.documentElement.style.colorScheme = '${prevScheme}';

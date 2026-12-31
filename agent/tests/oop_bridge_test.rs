@@ -405,6 +405,8 @@ async fn exercise_full_bridge_lifecycle() {
     assert_eq!(
         manifest.capabilities.emit_allow,
         vec![
+            "agents.permission_auto_allowed".to_string(),
+            "agents.turn_stalled".to_string(),
             "decision.answered".to_string(),
             "decision.applied".to_string(),
             "decision.closed".to_string(),

@@ -794,7 +794,66 @@ async fn broker_handles_edge_cases_sanitization_grants_supersede_and_timeout() {
     assert_eq!(n_to.body["status"], "cancelled");
     assert_eq!(n_to.body["decision_status"], "cancelled");
     assert_eq!(n_to.body["close_reason"], "timed out after 80ms");
+    assert_eq!(n_to.body["timed_out"], true);
+    assert!(n_to.body["expired_at_ms"].as_i64().is_some());
+    assert_eq!(
+        n_to.body["deadline_ms"].as_i64(),
+        n_to.body["created_at_ms"].as_i64().map(|c| c + 80)
+    );
     assert_eq!(n_to.body["discussion_thread_id"], disc_to.thread_id);
     assert!(!n_to.tags.iter().any(|t| t.starts_with("waiting:") || t.starts_with("attention:")));
+    assert_eq!(broker.pending_count(), 0);
+
+    // (7) Permission timeout hint larger than `default_timeout_ms` (e.g. ACP 300s) is capped,
+    //     and turn-scoped `thread_id` + `channel` + `deadline_ms` pass InboxResponseValidator.
+    broker.set_session_turn_context(
+        "s-edge",
+        Some("t-cap"),
+        impromptu_agents::TurnContext {
+            thread_id: Some("node:msg-root-cap".into()),
+            channel: Some("channel:infra".into()),
+        },
+    );
+    let mut cap_ctx = ix_ctx("s-edge");
+    cap_ctx.turn_id = Some("t-cap".into());
+    let p_cap = broker
+        .open(
+            cap_ctx,
+            InteractionRequest {
+                interaction_id: "ix-cap".into(),
+                title: "Approve deploy".into(),
+                timeout_ms: Some(300_000),
+                payload: InteractionPayload::Permission {
+                    tool_name: "run_shell".into(),
+                    door: DoorClass::OneWay,
+                    scope: None,
+                    input_preview: json!({ "cmd": "make deploy" }),
+                    reason: None,
+                },
+            },
+            CancellationToken::new(),
+        )
+        .expect("turn-scoped permission node must pass InboxResponseValidator");
+    assert_eq!(p_cap.info().timeout_ms, 5_000);
+    assert_eq!(p_cap.info().deadline_ms, p_cap.info().created_at_ms + 5_000);
+    assert_eq!(p_cap.info().thread_id.as_deref(), Some("msg-root-cap"));
+    assert_eq!(p_cap.info().channel.as_deref(), Some("infra"));
+    let n_cap = backend.node_get(&p_cap.info().inbox_node_id).unwrap().unwrap();
+    assert_eq!(n_cap.body["thread_id"], "msg-root-cap");
+    assert_eq!(n_cap.body["channel"], "infra");
+    assert_eq!(n_cap.body["metadata"]["thread_id"], "msg-root-cap");
+    assert_eq!(n_cap.body["metadata"]["channel"], "infra");
+    assert_eq!(n_cap.body["timeout_ms"], 5_000);
+    assert_eq!(n_cap.body["deadline_ms"], p_cap.info().deadline_ms);
+    // Mismatched turn_id must not inherit `t-cap`'s thread context.
+    assert!(broker.session_turn_context("s-edge", Some("t-other")).is_empty());
+    broker.clear_session_turn_context("s-edge", Some("t-other"));
+    assert_eq!(
+        broker.session_turn_context("s-edge", Some("t-cap")).thread_id.as_deref(),
+        Some("msg-root-cap")
+    );
+    broker.clear_session_turn_context("s-edge", Some("t-cap"));
+    assert!(broker.session_turn_context("s-edge", Some("t-cap")).is_empty());
+    drop(p_cap);
     assert_eq!(broker.pending_count(), 0);
 }

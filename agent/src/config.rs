@@ -2,6 +2,7 @@
 //! `[agents.<agent_id>]`), deep-object merge, and path-attributed `runtime_config` schema checks.
 
 use crate::mcp_bridge::is_forbidden_mcp_capability;
+use crate::permission_policy::AgentPermissionPolicy;
 use crate::quota_wake::{
     QuotaAutoResumePolicy, DEFAULT_QUOTA_AUTO_RESUME_MAX_JITTER_MS,
     DEFAULT_QUOTA_AUTO_RESUME_MAX_RETRIES, DEFAULT_QUOTA_AUTO_RESUME_MIN_JITTER_MS,
@@ -18,7 +19,7 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-pub const DEFAULT_INTERACTION_TIMEOUT_MS: u64 = 300_000;
+pub const DEFAULT_INTERACTION_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_MAX_STOP_CONTINUATIONS: u32 = 1;
 pub const DEFAULT_MAX_SPAWN_DEPTH: u32 = 3;
 pub const MAX_QUOTA_AUTO_RESUME_JITTER_MS: u64 = 300_000;
@@ -65,6 +66,7 @@ impl std::error::Error for ConfigError {}
 pub struct AgentsCoordinatorConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_agent: Option<String>,
+    pub permission_policy: AgentPermissionPolicy,
     pub default_interaction_timeout_ms: u64,
     pub max_stop_continuations: u32,
     pub max_spawn_depth: u32,
@@ -81,6 +83,7 @@ impl Default for AgentsCoordinatorConfig {
     fn default() -> Self {
         Self {
             default_agent: None,
+            permission_policy: AgentPermissionPolicy::default(),
             default_interaction_timeout_ms: DEFAULT_INTERACTION_TIMEOUT_MS,
             max_stop_continuations: DEFAULT_MAX_STOP_CONTINUATIONS,
             max_spawn_depth: DEFAULT_MAX_SPAWN_DEPTH,

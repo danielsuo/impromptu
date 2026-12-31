@@ -973,7 +973,10 @@ impl AgentCoordinator {
                 )
             });
         let input = TurnInput::new(turn_id.clone(), prompt);
-        let handle = match self.start_turn_inner(&sid, input, quota_wake).await {
+        let handle = match self
+            .start_turn_inner(&sid, input, quota_wake, TurnContext::default())
+            .await
+        {
             Ok(h) => h,
             Err(err) => {
                 self.record_cron_wake_error(

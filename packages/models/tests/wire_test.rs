@@ -7,11 +7,11 @@ use impromptu_models::wire::{
     CapabilityValue, CatalogDelta, CatalogHealthEvent, CatalogModelEntry, ContextTier,
     CostAccounting, CostSource, DerivationKind, ModelContextTier, ModelTargetRef,
     ObservationProvenance, QuotaConstraint, QuotaPoolKind, QuotaProfile, QuotaSnapshot,
-    QuotaWindow, RegisteredModelOption, SharingScope, SourceKind, TokenJob, TokenUsage,
+    QuotaWindow, QuotaTabMeta, RegisteredModelOption, SharingScope, SourceKind, TokenJob, TokenUsage,
     UnavailableReason, Usage, UsageEvent, UsageSourceCursor, WeightedUnits, CATALOG_DELTA_EVENT,
     DEFAULT_QUOTA_STALE_AFTER_MS, METHOD_TELEMETRY_INGEST_QUOTA, METHOD_TELEMETRY_INGEST_USAGE,
     METHOD_TELEMETRY_QUOTA_PROFILES, METHOD_TELEMETRY_QUOTA_SNAPSHOTS, MODELS_REFRESH_EVENT,
-    MODEL_OBJECT_KIND, QUOTA_UPDATED_EVENT,
+    MODEL_OBJECT_KIND, QUOTA_TAB_META_KEY, QUOTA_TAB_WIDGET_SLOT_PREFIX, QUOTA_UPDATED_EVENT,
 };
 use schemars::schema_for;
 use serde_json::{json, Map, Value};
@@ -249,4 +249,68 @@ fn token_usage_usage_meta_event_and_cursor_preserve_disjoint_invariants() {
 
     assert_eq!(QuotaWindow::parse(Some("24h")).unwrap(), QuotaWindow::W24h);
     assert_eq!(serde_json::to_value(QuotaWindow::W24h).unwrap(), json!("w24h"));
+}
+
+#[test]
+fn quota_tab_meta_validates_sanitizes_and_roundtrips_on_profile() {
+    assert_eq!(QUOTA_TAB_META_KEY, "quota_tab");
+    assert_eq!(QUOTA_TAB_WIDGET_SLOT_PREFIX, "models.quota.tab");
+    let schema = serde_json::to_value(schema_for!(QuotaTabMeta)).unwrap();
+    assert!(schema.is_object(), "expected JSON Schema object: {schema}");
+
+    let mut profile = QuotaProfile {
+        bucket_key: "slot:acme-1".into(),
+        provider: "acme".into(),
+        surface: "shared".into(),
+        bucket_id: "acme-1".into(),
+        display_name: "Acme Slot 1".into(),
+        pool_kind: QuotaPoolKind::Slot,
+        updated_ms: 1_800_000_000_000,
+        ..Default::default()
+    };
+    let tab = QuotaTabMeta {
+        id: " Acme-Pool ".into(),
+        label: "Acme\x00 Pool".into(),
+        sort_order: Some(25),
+        widget: Some("acme.quota_tab".into()),
+    };
+    tab.attach_to_profile(&mut profile).unwrap();
+    let decoded = QuotaTabMeta::from_profile(&profile).unwrap().expect("quota_tab");
+    assert_eq!(decoded.id, "acme-pool");
+    assert_eq!(decoded.label, "Acme  Pool");
+    assert_eq!(decoded.sort_order, Some(25));
+    assert_eq!(decoded.widget.as_deref(), Some("acme.quota_tab"));
+
+    // Rejects prototype keys, invalid tab IDs, malformed widget kinds, and self-recursive widgets.
+    for bad_id in ["", "__proto__", "constructor", "prototype", "-bad", "bad/id", "has space"] {
+        assert!(
+            QuotaTabMeta { id: bad_id.into(), label: "Bad".into(), ..Default::default() }
+                .normalized()
+                .is_err(),
+            "expected invalid tab id `{bad_id}` to fail"
+        );
+    }
+    for bad_widget in [
+        "models.quota",
+        "models.quota_pill",
+        "models.quota_detail",
+        "no_dot",
+        "a.b.c",
+        "__proto__.x",
+        "acme.constructor",
+        "Acme.tab",
+        "https://evil.example/x.js",
+    ] {
+        assert!(
+            QuotaTabMeta {
+                id: "acme".into(),
+                label: "Acme".into(),
+                sort_order: None,
+                widget: Some(bad_widget.into()),
+            }
+            .normalized()
+            .is_err(),
+            "expected invalid widget `{bad_widget}` to fail"
+        );
+    }
 }

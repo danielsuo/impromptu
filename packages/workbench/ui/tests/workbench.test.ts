@@ -1549,6 +1549,20 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(settingsMod.formatThemeOptionLabel('terminal'), 'Terminal (Phosphor)');
     assert.notEqual(settingsMod.formatThemeOptionLabel('terminal-one-dark'), settingsMod.formatThemeOptionLabel('terminal'));
     assert.equal(settingsMod.formatThemeOptionLabel('custom-theme'), 'custom-theme');
+    const permSchema = {
+      type: 'string',
+      enum: ['auto_allow_read_only', 'always_ask', 'auto_allow_in_workspace'],
+      'x-enum-labels': {
+        auto_allow_read_only: 'Auto-allow read-only',
+        always_ask: 'Always ask',
+        auto_allow_in_workspace: 'Auto-allow in workspace',
+      },
+    };
+    assert.equal(settingsMod.formatEnumOptionLabel(permSchema, 'auto_allow_read_only'), 'Auto-allow read-only');
+    assert.equal(settingsMod.formatEnumOptionLabel(permSchema, 'always_ask'), 'Always ask');
+    assert.equal(settingsMod.formatEnumOptionLabel(permSchema, 'auto_allow_in_workspace'), 'Auto-allow in workspace');
+    assert.equal(settingsMod.formatEnumOptionLabel(permSchema, 'unknown'), 'unknown');
+    assert.equal(settingsMod.formatEnumOptionLabel(permSchema, 'toString'), 'toString');
 
     // Provenance badges cover user, cli, env, role, bundle_default, and default cleanly.
     assert.ok(settingsMod.provenanceBadgeSpec(sections[0]!.fields[0]!) !== null);

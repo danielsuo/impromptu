@@ -12,7 +12,12 @@ use crate::hook_bridge::{
     EphemeralSessionDir, HookBridge, HookBridgeDescriptor, HookBridgeParams, HookDispatcher,
 };
 use crate::inbox_broker::{
-    InboxBroker, InteractionContext, PendingInteractionInfo, PolicyEvaluation,
+    permission_timeout_denial_decision, InboxBroker, InteractionContext, PendingInteractionInfo,
+    PolicyEvaluation, TurnContext,
+};
+use crate::permission_policy::{
+    classify_shell_permission, ShellPermissionMatch, DECIDED_BY_AUTO_ALLOW_PREFIX,
+    EVENT_PERMISSION_AUTO_ALLOWED,
 };
 use crate::mcp_bridge::{
     compute_next_fire_ms, list_cron_triggers, persist_cron_trigger, register_bridge_node_kinds,
@@ -32,7 +37,8 @@ use crate::usage_bridge::{IngestOutcome, ReportContext, UsageBridge};
 use crate::wire::{
     agent_origin, is_false, AgentCapabilities, AgentEvent, AgentEventEnvelope, AgentSessionSpec,
     AgentToolPolicy, AgentUsageEvent, AgentUsageReport, CancelReason, HookPhase,
-    InteractionDecision, InteractionRequest, McpMountSpec, RuntimeUsageSnapshot, SessionBridgeRefs,
+    InteractionDecision, InteractionPayload, InteractionRequest, InteractionVerdict, McpMountSpec,
+    RuntimeUsageSnapshot, SessionBridgeRefs,
     SessionCheckpoint, SessionIsolation, SessionOpenMode, SessionStatus, SteerInput,
     TurnCompletionStatus, TurnFailure, TurnFailureCode, TurnInput,
 };
@@ -50,7 +56,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -540,10 +546,40 @@ impl Drop for CronWakeLoopHandle {
     }
 }
 
+/// Upper bound on waiting for a peer runtime's `cancel_turn` RPC so a wedged CLI cannot stall
+/// `session.turn_cancel` indefinitely.
+const DEFAULT_RUNTIME_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_AUDIT_COMMAND_CHARS: usize = 512;
+
+/// Snapshot of an active turn's most recent meaningful progress for no-progress watchdogs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnProgressSnapshot {
+    pub turn_id: String,
+    pub last_progress_at: tokio::time::Instant,
+    pub last_progress_ms: i64,
+    pub waiting_interaction: bool,
+}
+
+fn is_meaningful_turn_progress(event: &AgentEvent) -> bool {
+    match event {
+        AgentEvent::MessageDelta { delta, .. } | AgentEvent::ThoughtDelta { delta, .. } => {
+            !delta.is_empty()
+        }
+        AgentEvent::ToolCall { .. }
+        | AgentEvent::DiffUpdated { .. }
+        | AgentEvent::InteractionRequested { .. }
+        | AgentEvent::SubagentUpdated { .. }
+        | AgentEvent::TurnCompleted { .. } => true,
+        AgentEvent::HookFired { .. } => false,
+    }
+}
+
 struct ActiveTurn {
     turn_id: String,
     cancel: CancellationToken,
     done_tx: Option<oneshot::Sender<TurnOutcome>>,
+    last_progress_at: tokio::time::Instant,
+    last_progress_ms: i64,
 }
 
 struct LiveSession {
@@ -757,11 +793,13 @@ impl AgentCoordinator {
         if bridges.sweep_stale_on_init {
             let _ = sweep_stale_session_dirs(&runtime_root, &BTreeSet::new());
         }
+        let coord_cfg = registry.coordinator_config();
         let inbox = InboxBroker::new(
             store.clone(),
             caller.clone(),
-            registry.coordinator_config().default_interaction_timeout_ms,
+            coord_cfg.default_interaction_timeout_ms,
         );
+        inbox.set_permission_policy(coord_cfg.permission_policy);
         let (event_tx, _) = broadcast::channel(512);
         let seed = store
             .node_query(NodeQuery {
@@ -908,13 +946,41 @@ impl AgentCoordinator {
     }
     pub fn apply_config(&self, cfg: AgentsConfigSet) -> Result<(), ConfigError> {
         self.inner.registry.apply_config(cfg)?;
-        self.inner.inbox.set_default_timeout_ms(
-            self.inner
-                .registry
-                .coordinator_config()
-                .default_interaction_timeout_ms,
-        );
+        let coord_cfg = self.inner.registry.coordinator_config();
+        self.inner
+            .inbox
+            .set_default_timeout_ms(coord_cfg.default_interaction_timeout_ms);
+        self.inner
+            .inbox
+            .set_permission_policy(coord_cfg.permission_policy);
         Ok(())
+    }
+
+    /// Returns the most recent meaningful progress snapshot for `session_id`'s active turn.
+    pub fn active_turn_progress(&self, session_id: &str) -> Option<TurnProgressSnapshot> {
+        let (turn_id, last_progress_at, last_progress_ms) = {
+            let g = lock_or_recover(&self.inner.live);
+            let a = g.get(session_id)?.active_turn.as_ref()?;
+            (a.turn_id.clone(), a.last_progress_at, a.last_progress_ms)
+        };
+        Some(TurnProgressSnapshot {
+            turn_id,
+            last_progress_at,
+            last_progress_ms,
+            waiting_interaction: self.inner.inbox.has_active_for_session(session_id),
+        })
+    }
+
+    pub(crate) fn touch_turn_progress(&self, session_id: &str, turn_id: Option<&str>) {
+        let now_inst = tokio::time::Instant::now();
+        let now_ms = epoch_now_ms();
+        let mut g = lock_or_recover(&self.inner.live);
+        if let Some(a) = g.get_mut(session_id).and_then(|l| l.active_turn.as_mut()) {
+            if turn_id.is_none_or(|t| t == a.turn_id) {
+                a.last_progress_at = now_inst;
+                a.last_progress_ms = now_ms;
+            }
+        }
     }
 
     pub async fn create_session(
@@ -1168,7 +1234,20 @@ impl AgentCoordinator {
         session_id: &str,
         input: TurnInput,
     ) -> Result<TurnHandle, String> {
-        self.start_turn_inner(session_id, input, false).await
+        self.start_turn_inner(session_id, input, false, TurnContext::default())
+            .await
+    }
+
+    /// Starts a turn while binding `context` (`thread_id`, `channel`) so any Inbox interaction
+    /// opened during the turn carries the exact waking conversation origin.
+    pub async fn start_turn_with_context(
+        &self,
+        session_id: &str,
+        input: TurnInput,
+        context: TurnContext,
+    ) -> Result<TurnHandle, String> {
+        self.start_turn_inner(session_id, input, false, context)
+            .await
     }
 
     async fn start_turn_inner(
@@ -1176,6 +1255,7 @@ impl AgentCoordinator {
         session_id: &str,
         mut input: TurnInput,
         from_quota_wake: bool,
+        context: TurnContext,
     ) -> Result<TurnHandle, String> {
         let (sid, tid) = (
             req_str("session_id", session_id)?,
@@ -1204,27 +1284,46 @@ impl AgentCoordinator {
             if let Some(ref hb) = l.hook_bridge {
                 hb.reset_turn_stop_circuit(Some(&tid));
             }
+            let now_ms = epoch_now_ms();
             l.active_turn = Some(ActiveTurn {
                 turn_id: tid.clone(),
                 cancel: l.session_cancel.child_token(),
                 done_tx: Some(tx),
+                last_progress_at: tokio::time::Instant::now(),
+                last_progress_ms: now_ms,
             });
             (l.runtime.clone(), l.runtime_session_id.clone())
         };
+        self.inner
+            .inbox
+            .set_session_turn_context(&sid, Some(&tid), context);
         if !from_quota_wake {
             self.cancel_quota_wakes_async(&sid, "manual_resume", true, epoch_now_ms())
                 .await;
         }
         let running_tid = tid.clone();
-        self.update_session_async(&sid, move |r| {
-            r.status = SessionStatus::Running;
-            r.active_turn_id = Some(running_tid.clone());
-            r.stop_continuations = 0;
-            r.stop_circuit_open = false;
-            r.last_error = None;
-            r.updated_at_ms = epoch_now_ms();
-        })
-        .await?;
+        if let Err(err) = self
+            .update_session_async(&sid, move |r| {
+                r.status = SessionStatus::Running;
+                r.active_turn_id = Some(running_tid.clone());
+                r.stop_continuations = 0;
+                r.stop_circuit_open = false;
+                r.last_error = None;
+                r.updated_at_ms = epoch_now_ms();
+            })
+            .await
+        {
+            if let Some(a) = lock_or_recover(&self.inner.live)
+                .get_mut(&sid)
+                .and_then(|l| l.active_turn.take())
+            {
+                a.cancel.cancel();
+            }
+            self.inner
+                .inbox
+                .clear_session_turn_context(&sid, Some(&tid));
+            return Err(err);
+        }
         if let Err(err) = rt.start_turn(&rsid, input).await {
             if let Some(a) = lock_or_recover(&self.inner.live)
                 .get_mut(&sid)
@@ -1232,6 +1331,9 @@ impl AgentCoordinator {
             {
                 a.cancel.cancel();
             }
+            self.inner
+                .inbox
+                .clear_session_turn_context(&sid, Some(&tid));
             let fail = TurnFailure::new(TurnFailureCode::RuntimeError, redact_secrets(&err));
             let fail_sid = sid.clone();
             let _ = self
@@ -1298,6 +1400,9 @@ impl AgentCoordinator {
             }
             (l.runtime.clone(), l.runtime_session_id.clone(), p)
         };
+        self.inner
+            .inbox
+            .clear_session_turn_context(&sid, popped.as_ref().map(|t| t.turn_id.as_str()));
         {
             let cancel_sid = sid.clone();
             self.store_op(move |c| {
@@ -1319,7 +1424,11 @@ impl AgentCoordinator {
             self.inner.inbox.wait_for_session_drained(&sid).await;
         }
         if popped.is_some() && rt.descriptor().capabilities.cancel {
-            let _ = rt.cancel_turn(&rsid, reason).await;
+            let _ = tokio::time::timeout(
+                DEFAULT_RUNTIME_CANCEL_TIMEOUT,
+                rt.cancel_turn(&rsid, reason),
+            )
+            .await;
         }
         let rec = self
             .update_session_async(&sid, |r| {
@@ -1878,6 +1987,9 @@ impl AgentCoordinator {
         tid: Option<String>,
         event: AgentEvent,
     ) -> Result<(), String> {
+        let now = epoch_now_ms();
+        let now_inst = tokio::time::Instant::now();
+        let counts_as_progress = is_meaningful_turn_progress(&event);
         let (seq, eff_tid, max_s) = {
             let mut g = lock_or_recover(&self.inner.live);
             let l = g
@@ -1890,9 +2002,16 @@ impl AgentCoordinator {
                     AgentEvent::TurnCompleted { turn_id, .. } => Some(turn_id.clone()),
                     _ => None,
                 });
+            if counts_as_progress {
+                if let Some(a) = l.active_turn.as_mut() {
+                    if t.as_deref().is_none_or(|et| et == a.turn_id) {
+                        a.last_progress_at = now_inst;
+                        a.last_progress_ms = now;
+                    }
+                }
+            }
             (l.tape_seq, t, l.max_stop_continuations)
         };
-        let now = epoch_now_ms();
         let env = AgentEventEnvelope {
             seq,
             session_id: sid.into(),
@@ -2030,13 +2149,27 @@ impl AgentCoordinator {
             )
         };
         let rec = self.require_session(sid)?;
-        match self.inner.inbox.evaluate_policy(sid, &policy, &req) {
+        let ws_root = (!rec.cwd.trim().is_empty()).then(|| Path::new(rec.cwd.as_str()));
+        match self
+            .inner
+            .inbox
+            .evaluate_policy_in_workspace(sid, &policy, &req, ws_root)
+        {
             PolicyEvaluation::Immediate(d) => {
+                if let Some(decided_by) = d
+                    .decided_by
+                    .as_deref()
+                    .filter(|b| b.starts_with(DECIDED_BY_AUTO_ALLOW_PREFIX))
+                {
+                    self.emit_auto_allow_audit(&rec, rid, tid.as_deref(), &req, decided_by);
+                }
                 tokio::spawn(async move {
                     let _ = rt.reply_interaction(&rsid, *d).await;
                 });
             }
             PolicyEvaluation::RequiresInbox => {
+                let is_permission =
+                    matches!(&req.payload, InteractionPayload::Permission { .. });
                 let ctx = InteractionContext {
                     session_id: sid.into(),
                     agent_id: rec.agent_id,
@@ -2045,16 +2178,20 @@ impl AgentCoordinator {
                 };
                 let pending = self.inner.inbox.open(ctx, req, cancel)?;
                 let inbox_node_id = pending.info().inbox_node_id.clone();
+                let timeout_ms = pending.info().timeout_ms;
                 let (weak, s) = (Arc::downgrade(&self.inner), sid.to_string());
                 let handle = tokio::runtime::Handle::current();
                 handle.spawn(async move {
                     let d = pending.wait().await;
-                    let is_close = matches!(
-                        d.verdict,
-                        crate::wire::InteractionVerdict::Cancel
-                            | crate::wire::InteractionVerdict::Timeout
-                    );
+                    let is_timeout = d.verdict == InteractionVerdict::Timeout;
+                    let is_close = is_timeout || d.verdict == InteractionVerdict::Cancel;
+                    let reply = if is_permission && is_timeout {
+                        permission_timeout_denial_decision(&d.interaction_id, timeout_ms)
+                    } else {
+                        d
+                    };
                     if let Some(coord) = AgentCoordinator::from_weak(&weak) {
+                        coord.touch_turn_progress(&s, tid.as_deref());
                         let _ = coord
                             .store_op(move |c| {
                                 c.restore_running_if_idle(&s, Some(tid.as_deref()));
@@ -2062,7 +2199,7 @@ impl AgentCoordinator {
                             })
                             .await;
                     }
-                    if rt.reply_interaction(&rsid, d).await.is_ok() && !is_close {
+                    if rt.reply_interaction(&rsid, reply).await.is_ok() && !is_close {
                         if let Some(coord) = AgentCoordinator::from_weak(&weak) {
                             let _ = coord
                                 .store_op(move |c| c.inner.inbox.mark_applied(&inbox_node_id))
@@ -2073,6 +2210,68 @@ impl AgentCoordinator {
             }
         }
         Ok(())
+    }
+
+    fn emit_auto_allow_audit(
+        &self,
+        rec: &AgentSessionRecord,
+        rid: &str,
+        tid: Option<&str>,
+        req: &InteractionRequest,
+        decided_by: &str,
+    ) {
+        let InteractionPayload::Permission {
+            tool_name,
+            scope,
+            input_preview,
+            ..
+        } = &req.payload
+        else {
+            return;
+        };
+        let cmd_preview = match classify_shell_permission(tool_name, scope.as_deref(), input_preview)
+        {
+            ShellPermissionMatch::Shell(inv) => {
+                let scrubbed = redact_secrets(&inv.command);
+                scrubbed.chars().take(MAX_AUDIT_COMMAND_CHARS).collect::<String>()
+            }
+            _ => String::new(),
+        };
+        let turn_ctx = self.inner.inbox.session_turn_context(&rec.session_id, tid);
+        let thread_id = turn_ctx.thread_id.or_else(|| rec.thread_id.clone());
+        let policy_name = decided_by.strip_prefix("policy:").unwrap_or(decided_by);
+        let mut payload = json!({
+            "interaction_id": req.interaction_id,
+            "session_id": rec.session_id,
+            "agent_id": rec.agent_id,
+            "runtime_id": rid,
+            "turn_id": tid,
+            "tool_name": redact_secrets(tool_name),
+            "command": cmd_preview,
+            "policy": policy_name,
+            "decided_by": decided_by,
+            "verdict": "allow_once",
+            "at_ms": epoch_now_ms(),
+            "handles": [self.inner.caller.principal, format!("node:{}", rec.session_id)],
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(th) = thread_id {
+                obj.insert("thread_id".into(), th.into());
+            }
+            if let Some(ch) = turn_ctx.channel {
+                obj.insert("channel".into(), ch.into());
+            }
+        }
+        let _ = self.inner.store.commit_as(
+            &self.inner.caller,
+            &[],
+            &[CommitOp::EmitEvent {
+                kind: EVENT_PERMISSION_AUTO_ALLOWED.into(),
+                actor: self.inner.caller.principal.clone(),
+                target: rec.session_id.clone(),
+                payload,
+            }],
+        );
     }
 
     async fn on_turn_done(
@@ -2108,6 +2307,9 @@ impl AgentCoordinator {
                 .await;
             return Ok(());
         };
+        self.inner
+            .inbox
+            .clear_session_turn_context(sid, Some(&turn_id));
         let nerr = error.map(TurnFailure::normalized);
         let (rec, mut out_ckpt) = {
             let done_sid = sid.to_string();

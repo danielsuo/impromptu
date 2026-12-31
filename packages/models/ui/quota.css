@@ -1168,6 +1168,22 @@
       font-variant-numeric: tabular-nums lining-nums;
     }
 
+    [data-part='provider-tabs'] {
+      min-inline-size: 0;
+    }
+
+    [data-part='provider-tabs'][hidden],
+    [data-part='widget-panel-wrap'][hidden] {
+      display: none;
+    }
+
+    [data-part='widget-panel-wrap'] {
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-3);
+      min-inline-size: 0;
+    }
+
     [data-part='provider-panel-wrap'] {
       min-inline-size: 0;
     }
@@ -1212,7 +1228,7 @@
     }
 
     @media (min-width: 820px) {
-      [data-part='provider-grid'] {
+      [data-part='provider-grid']:not([data-single='true']) {
         grid-template-columns: repeat(2, minmax(0, 1fr));
       }
     }

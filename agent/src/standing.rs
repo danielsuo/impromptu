@@ -16,6 +16,7 @@ use crate::coordinator::{
     AgentCoordinator, AgentSessionRecord, CreateSessionRequest, ResumeSessionRequest, TurnOutcome,
     EDGE_LEADS,
 };
+use crate::inbox_broker::{format_timeout_duration, TurnContext};
 use crate::mcp_bridge::{EDGE_REPLIES_TO, NODE_KIND_MESSAGE};
 use crate::wire::{CancelReason, SessionStatus, TurnCompletionStatus, TurnFailureCode, TurnInput};
 use impromptu_core::lock_or_recover;
@@ -38,6 +39,9 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 pub const EVENT_WAKE_DELIVER: &str = "wake.deliver";
+/// Store event emitted when a standing turn stalls (or clears a prior stall) past
+/// [`DEFAULT_STANDING_STALL_TIMEOUT`] with zero meaningful progress.
+pub const EVENT_TURN_STALLED: &str = "agents.turn_stalled";
 pub const STANDING_STATE_KEY_PREFIX: &str = "agents.standing.";
 pub const STANDING_STATE_SCHEMA_VERSION: u32 = 1;
 pub const MANAGED_BY_AGENTS: &str = "agents";
@@ -45,7 +49,10 @@ pub const MANAGED_BY_AGENTS: &str = "agents";
 pub const DEFAULT_STANDING_POLL_INTERVAL: Duration = Duration::from_millis(200);
 pub const DEFAULT_STANDING_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 pub const DEFAULT_STANDING_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Upper bound on a single standing wake turn (above the 300s default Inbox interaction timeout)
+/// Default no-progress threshold before a standing turn emits observable stall metadata
+/// (`active_turn_stalled`) and [`EVENT_TURN_STALLED`]. Paused while an Inbox interaction waits.
+pub const DEFAULT_STANDING_STALL_TIMEOUT: Duration = Duration::from_secs(90);
+/// Upper bound on a single standing wake turn (above the 60s default Inbox interaction timeout)
 /// so a stalled peer runtime cannot hold `active_turn = true` (`thinking…`) forever.
 pub const DEFAULT_STANDING_TURN_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -71,6 +78,7 @@ const META_STANDING_DIAGNOSTIC: &str = "standing_diagnostic";
 const META_SESSION_ID: &str = "session_id";
 const META_RUNTIME_SESSION_ID: &str = "runtime_session_id";
 const META_ACTIVE_TURN: &str = "active_turn";
+const META_ACTIVE_TURN_ID: &str = "active_turn_id";
 const META_ACTIVE_THREAD: &str = "active_thread";
 const META_ACTIVE_NODE: &str = "active_node";
 const META_ACTIVE_NODES: &str = "active_nodes";
@@ -78,6 +86,12 @@ const META_ACTIVE_PHASE: &str = "active_phase";
 const META_ACTIVE_TOOL: &str = "active_tool";
 const META_ACTIVE_TURN_STARTED_MS: &str = "active_turn_started_ms";
 const META_ACTIVE_SINCE_MS: &str = "active_since_ms";
+const META_ACTIVE_LAST_PROGRESS_MS: &str = "active_last_progress_ms";
+const META_ACTIVE_TURN_STALLED: &str = "active_turn_stalled";
+const META_ACTIVE_TURN_STALLED_AT_MS: &str = "active_turn_stalled_at_ms";
+const META_ACTIVE_STALL_REASON: &str = "active_stall_reason";
+const META_CANCEL_REQUESTED_TURN_ID: &str = "cancel_requested_turn_id";
+const META_CANCEL_REQUESTED_REASON: &str = "cancel_requested_reason";
 const META_ACTIVE_WAKE_SEQ: &str = "active_wake_seq";
 const META_CONSUMED_WAKE_SEQ: &str = "consumed_wake_seq";
 const META_LAST_TURN_DONE_MS: &str = "last_turn_done_ms";
@@ -87,6 +101,7 @@ const META_LAST_TURN_ERROR: &str = "last_turn_error";
 
 const ACTIVE_TURN_META_KEYS: &[&str] = &[
     META_ACTIVE_TURN,
+    META_ACTIVE_TURN_ID,
     META_ACTIVE_THREAD,
     META_ACTIVE_NODE,
     META_ACTIVE_NODES,
@@ -94,6 +109,12 @@ const ACTIVE_TURN_META_KEYS: &[&str] = &[
     META_ACTIVE_TOOL,
     META_ACTIVE_TURN_STARTED_MS,
     META_ACTIVE_SINCE_MS,
+    META_ACTIVE_LAST_PROGRESS_MS,
+    META_ACTIVE_TURN_STALLED,
+    META_ACTIVE_TURN_STALLED_AT_MS,
+    META_ACTIVE_STALL_REASON,
+    META_CANCEL_REQUESTED_TURN_ID,
+    META_CANCEL_REQUESTED_REASON,
     META_ACTIVE_WAKE_SEQ,
 ];
 
@@ -302,12 +323,72 @@ struct SupervisorState {
     workers: BTreeMap<String, RunningWorker>,
 }
 
+/// Records a cross-process `session.turn_cancel` request on a standing actor's `meta` so a
+/// dedicated standing supervisor child (whose live session is not hosted in the command
+/// handler's coordinator) aborts the matching active turn on its next maintenance tick.
+pub fn request_standing_turn_cancel(
+    store: &dyn StoreBackend,
+    principal: &str,
+    turn_id: Option<&str>,
+    reason: CancelReason,
+) -> Result<(), String> {
+    let bare = normalize_agent_principal(principal)?;
+    let caller = Caller::agent(&bare)?;
+    let actor_id = caller.principal.clone();
+    let target_turn = turn_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("*");
+    for _ in 0..MAX_CAS_RETRIES {
+        let cur = store
+            .node_get(&actor_id)?
+            .filter(|n| !n.deleted && n.has_tag(TAG_ACTOR))
+            .ok_or_else(|| format!("unknown actor '{actor_id}'"))?;
+        let mut body = ensure_actor_body(cur.body.clone());
+        let meta = ensure_obj_field(&mut body, "meta");
+        if meta.get(META_ACTIVE_TURN).and_then(Value::as_bool) != Some(true) {
+            return Ok(());
+        }
+        meta.insert(META_CANCEL_REQUESTED_TURN_ID.into(), json!(target_turn));
+        meta.insert(META_CANCEL_REQUESTED_REASON.into(), json!(reason.as_str()));
+        match store.commit_as(
+            &caller,
+            &[Precondition::NodeVersion {
+                id: actor_id.clone(),
+                expected: cur.version,
+            }],
+            &[CommitOp::PutNode {
+                id: Some(actor_id.clone()),
+                tags: cur.tags.clone(),
+                owner: cur.owner,
+                body: Value::Object(body),
+            }],
+        ) {
+            Ok(_) => return Ok(()),
+            Err(CommitError::PreconditionFailed(_)) => continue,
+            Err(e) => return Err(format!("request turn cancel on '{actor_id}': {e}")),
+        }
+    }
+    Err(format!("CAS contention requesting turn cancel on '{actor_id}'"))
+}
+
+fn parse_cancel_reason(raw: Option<&str>) -> CancelReason {
+    match raw.map(str::trim) {
+        Some("timeout") => CancelReason::Timeout,
+        Some("quota_exhausted") => CancelReason::QuotaExhausted,
+        Some("stop_circuit_breaker") => CancelReason::StopCircuitBreaker,
+        Some("shutdown") => CancelReason::Shutdown,
+        _ => CancelReason::UserRequested,
+    }
+}
+
 /// Supervises all active standing peer-runtime `[deploy.<name>]` deployments for one coordinator.
 #[derive(Clone)]
 pub struct StandingSupervisor {
     coord: Arc<AgentCoordinator>,
     cfg: StandingSupervisorConfig,
     turn_timeout: Option<Duration>,
+    stall_timeout: Option<Duration>,
     gate: Arc<AsyncMutex<()>>,
     state: Arc<Mutex<SupervisorState>>,
 }
@@ -324,6 +405,7 @@ impl StandingSupervisor {
                 config_dir: cfg.config_dir,
             },
             turn_timeout: Some(DEFAULT_STANDING_TURN_TIMEOUT),
+            stall_timeout: Some(DEFAULT_STANDING_STALL_TIMEOUT),
             gate: Arc::new(AsyncMutex::new(())),
             state: Arc::new(Mutex::new(SupervisorState {
                 closed: false,
@@ -335,6 +417,13 @@ impl StandingSupervisor {
     /// Overrides the per-turn timeout applied to newly spawned standing workers (`None` disables).
     pub fn with_turn_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.turn_timeout = timeout.map(|d| d.max(Duration::from_millis(10)));
+        self
+    }
+
+    /// Overrides the per-turn no-progress stall watchdog threshold applied to newly spawned
+    /// standing workers (`None` disables; defaults to [`DEFAULT_STANDING_STALL_TIMEOUT`]).
+    pub fn with_stall_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.stall_timeout = timeout.map(|d| d.max(Duration::from_millis(10)));
         self
     }
 
@@ -426,6 +515,7 @@ impl StandingSupervisor {
                 coord: Arc::clone(&self.coord),
                 cfg: self.cfg.clone(),
                 turn_timeout: self.turn_timeout,
+                stall_timeout: self.stall_timeout,
                 spec: spec.clone(),
                 profile: profile.clone(),
                 cancel: cancel.clone(),
@@ -470,10 +560,24 @@ struct WorkerContext {
     coord: Arc<AgentCoordinator>,
     cfg: StandingSupervisorConfig,
     turn_timeout: Option<Duration>,
+    stall_timeout: Option<Duration>,
     spec: StandingDeployConfig,
     profile: ComposedAgentProfile,
     cancel: CancellationToken,
     status: Arc<Mutex<StandingDeploymentStatus>>,
+}
+
+struct TurnWatchdog {
+    session_id: String,
+    turn_id: String,
+    thread_id: Option<String>,
+    channel: Option<String>,
+    stall_timeout: Option<Duration>,
+    last_progress_at: Instant,
+    last_progress_ms: i64,
+    published_progress_ms: i64,
+    stalled: bool,
+    external_cancel: Option<CancelReason>,
 }
 
 #[derive(Debug, Clone)]
@@ -725,11 +829,16 @@ impl WorkerLoop {
     }
 
     async fn read_manually_stopped(&self) -> bool {
+        self.read_actor_control(None).await.0
+    }
+
+    async fn read_actor_control(&self, active_turn_id: Option<&str>) -> (bool, Option<CancelReason>) {
         let store = Arc::clone(self.ctx.coord.store());
         let aid = self.actor_id.clone();
-        run_blocking(move || Ok(actor_is_manually_stopped(store.as_ref(), &aid)))
+        let tid = active_turn_id.map(str::to_string);
+        run_blocking(move || Ok(actor_control_signals(store.as_ref(), &aid, tid.as_deref())))
             .await
-            .unwrap_or(self.manually_stopped)
+            .unwrap_or((self.manually_stopped, None))
     }
 
     async fn sync_manual_stop(&mut self) -> bool {
@@ -1217,13 +1326,14 @@ impl WorkerLoop {
         let store = Arc::clone(self.ctx.coord.store());
         let payload_c = wake.payload.clone();
         let wake_seq = wake.seq;
-        let (node_ids, thread_id, turn_start_seq) = run_blocking(move || {
+        let (node_ids, thread_id, channel, turn_start_seq) = run_blocking(move || {
             let (nids, tid) = extract_wake_targets(store.as_ref(), &payload_c);
+            let ch = extract_wake_channel(store.as_ref(), &payload_c, tid.as_deref(), &nids);
             let head = store.head_seq().unwrap_or(wake_seq);
-            Ok((nids, tid, head))
+            Ok((nids, tid, ch, head))
         })
         .await
-        .unwrap_or_else(|_| (Vec::new(), None, wake_seq));
+        .unwrap_or_else(|_| (Vec::new(), None, None, wake_seq));
         let now_ms = epoch_now_ms();
         let reply_ctx = WakeReplyCtx {
             node_ids: node_ids.clone(),
@@ -1244,8 +1354,10 @@ impl WorkerLoop {
         let prompt = format_wake_prompt(&self.actor_id, &wake, thread_id.as_deref());
         let mut set = vec![
             (META_ACTIVE_TURN.into(), json!(true)),
+            (META_ACTIVE_TURN_ID.into(), json!(turn_id)),
             (META_ACTIVE_PHASE.into(), json!("thinking")),
             (META_ACTIVE_TURN_STARTED_MS.into(), json!(now_ms)),
+            (META_ACTIVE_LAST_PROGRESS_MS.into(), json!(now_ms)),
             (
                 META_ACTIVE_SINCE_MS.into(),
                 json!(if wake.created_at > 0 { wake.created_at } else { now_ms }),
@@ -1273,24 +1385,50 @@ impl WorkerLoop {
         .await;
 
         let turn_timeout = self.ctx.turn_timeout;
+        let mut watchdog = TurnWatchdog {
+            session_id: session_id.to_string(),
+            turn_id: turn_id.clone(),
+            thread_id: thread_id.clone(),
+            channel: channel.clone(),
+            stall_timeout: self.ctx.stall_timeout,
+            last_progress_at: Instant::now(),
+            last_progress_ms: now_ms,
+            published_progress_ms: now_ms,
+            stalled: false,
+            external_cancel: None,
+        };
         let coord = Arc::clone(&self.ctx.coord);
         let sid_owned = session_id.to_string();
+        let turn_ctx = TurnContext {
+            thread_id: thread_id.clone(),
+            channel: channel.clone(),
+        };
         let input = TurnInput::new(turn_id, prompt);
         let start_fut = async move {
             match turn_timeout {
-                Some(limit) => tokio::time::timeout(limit, coord.start_turn(&sid_owned, input))
-                    .await
-                    .unwrap_or_else(|_| Err(format_turn_timeout_msg("starting turn", limit))),
-                None => coord.start_turn(&sid_owned, input).await,
+                Some(limit) => tokio::time::timeout(
+                    limit,
+                    coord.start_turn_with_context(&sid_owned, input, turn_ctx),
+                )
+                .await
+                .unwrap_or_else(|_| Err(format_turn_timeout_msg("starting turn", limit))),
+                None => {
+                    coord
+                        .start_turn_with_context(&sid_owned, input, turn_ctx)
+                        .await
+                }
             }
         };
-        let Some(start_res) = self.await_with_maintenance(start_fut).await else {
+        let Some(start_res) = self.await_with_watchdog(start_fut, Some(&mut watchdog)).await else {
+            self.finish_external_cancel_if_any(&mut watchdog, &wake, &reply_ctx)
+                .await;
             return;
         };
         let handle = match start_res {
             Ok(h) => h,
             Err(err) => {
                 self.active_turn = false;
+                self.clear_stall_event_if_needed(&mut watchdog).await;
                 if err.contains("already running") || err.contains("cannot start turn") {
                     self.patch_meta(ActorMetaPatch {
                         clear_active_turn: true,
@@ -1319,10 +1457,13 @@ impl WorkerLoop {
                 None => Some(handle.wait().await),
             }
         };
-        let Some(timed_res) = self.await_with_maintenance(wait_fut).await else {
+        let Some(timed_res) = self.await_with_watchdog(wait_fut, Some(&mut watchdog)).await else {
+            self.finish_external_cancel_if_any(&mut watchdog, &wake, &reply_ctx)
+                .await;
             return;
         };
         self.active_turn = false;
+        self.clear_stall_event_if_needed(&mut watchdog).await;
         let Some(wait_res) = timed_res else {
             let limit = turn_timeout.unwrap_or(DEFAULT_STANDING_TURN_TIMEOUT);
             let cancel_ok = tokio::time::timeout(
@@ -1360,6 +1501,17 @@ impl WorkerLoop {
     where
         F: std::future::Future<Output = T>,
     {
+        self.await_with_watchdog(fut, None).await
+    }
+
+    async fn await_with_watchdog<T, F>(
+        &mut self,
+        fut: F,
+        mut watchdog: Option<&mut TurnWatchdog>,
+    ) -> Option<T>
+    where
+        F: std::future::Future<Output = T>,
+    {
         tokio::pin!(fut);
         let mut tick = tokio::time::interval(self.ctx.cfg.poll_interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1373,15 +1525,228 @@ impl WorkerLoop {
                 }
                 res = &mut fut => return Some(res),
                 _ = tick.tick() => {
-                    if self.read_manually_stopped().await {
+                    let active_tid = watchdog.as_deref().map(|w| w.turn_id.as_str());
+                    let (stopped, cancel_req) = self.read_actor_control(active_tid).await;
+                    if stopped {
                         self.enter_paused().await;
                         return None;
+                    }
+                    if let (Some(wd), Some(reason)) = (watchdog.as_deref_mut(), cancel_req) {
+                        if wd.external_cancel.is_none() {
+                            wd.external_cancel = Some(reason);
+                            let cancel_ok = tokio::time::timeout(
+                                self.close_timeout,
+                                self.ctx.coord.cancel_turn(&wd.session_id, reason),
+                            )
+                            .await
+                            .is_ok_and(|r| r.is_ok());
+                            if !cancel_ok {
+                                self.ctx
+                                    .coord
+                                    .disconnect_session_async(
+                                        &wd.session_id,
+                                        "standing_turn_cancel_timeout",
+                                    )
+                                    .await;
+                            }
+                            self.active_turn = false;
+                            return None;
+                        }
+                    }
+                    if let Some(wd) = watchdog.as_deref_mut() {
+                        self.tick_turn_watchdog(wd).await;
                     }
                     self.maybe_heartbeat().await;
                     self.poll_wakes().await;
                 }
             }
         }
+    }
+
+    async fn finish_external_cancel_if_any(
+        &mut self,
+        wd: &mut TurnWatchdog,
+        wake: &QueuedWake,
+        reply_ctx: &WakeReplyCtx,
+    ) {
+        let Some(reason) = wd.external_cancel.take() else {
+            return;
+        };
+        self.clear_stall_event_if_needed(wd).await;
+        let outcome = TurnOutcome {
+            session_id: wd.session_id.clone(),
+            turn_id: wd.turn_id.clone(),
+            status: TurnCompletionStatus::Interrupted,
+            message: None,
+            stop_reason: Some(reason.as_str().to_string()),
+            error: None,
+            checkpoint: None,
+        };
+        self.handle_turn_outcome(&wd.session_id, wake, reply_ctx, outcome)
+            .await;
+    }
+
+    async fn clear_stall_event_if_needed(&self, wd: &mut TurnWatchdog) {
+        if wd.stalled {
+            wd.stalled = false;
+            self.emit_turn_stall_event(wd, false, epoch_now_ms(), 0, "")
+                .await;
+        }
+    }
+
+    async fn tick_turn_watchdog(&mut self, wd: &mut TurnWatchdog) {
+        let now_inst = Instant::now();
+        let now_ms = epoch_now_ms();
+        let (waiting, snap_progress) = match self.ctx.coord.active_turn_progress(&wd.session_id) {
+            Some(snap) if snap.turn_id == wd.turn_id => (
+                snap.waiting_interaction,
+                Some((snap.last_progress_at, snap.last_progress_ms)),
+            ),
+            _ => (
+                self.ctx
+                    .coord
+                    .inbox_broker()
+                    .has_active_for_session(&wd.session_id),
+                None,
+            ),
+        };
+        if waiting {
+            // Pause and reset the stall clock while a permission/decision card is actively
+            // counting down so the user is not shown a duplicate stall banner.
+            wd.last_progress_at = now_inst;
+            wd.last_progress_ms = now_ms;
+            if wd.stalled {
+                self.clear_turn_stall(wd, now_ms).await;
+            }
+            return;
+        }
+        if let Some((at, ms)) = snap_progress {
+            if at > wd.last_progress_at {
+                wd.last_progress_at = at;
+                wd.last_progress_ms = ms;
+                if wd.stalled {
+                    self.clear_turn_stall(wd, now_ms).await;
+                    return;
+                }
+            }
+        }
+        if let Some(limit) = wd.stall_timeout {
+            let elapsed = now_inst.saturating_duration_since(wd.last_progress_at);
+            if !wd.stalled && elapsed >= limit {
+                wd.stalled = true;
+                wd.published_progress_ms = wd.last_progress_ms;
+                let limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+                let quiet_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+                let reason = format!("no turn progress for {}", format_timeout_duration(limit_ms));
+                self.patch_meta(ActorMetaPatch {
+                    set: vec![
+                        (META_SESSION_ID.into(), json!(wd.session_id)),
+                        (META_ACTIVE_TURN_ID.into(), json!(wd.turn_id)),
+                        (META_ACTIVE_LAST_PROGRESS_MS.into(), json!(wd.last_progress_ms)),
+                        (META_ACTIVE_TURN_STALLED.into(), json!(true)),
+                        (META_ACTIVE_TURN_STALLED_AT_MS.into(), json!(now_ms)),
+                        (META_ACTIVE_STALL_REASON.into(), json!(reason)),
+                    ],
+                    touch_heartbeat: true,
+                    ..Default::default()
+                })
+                .await;
+                self.emit_turn_stall_event(wd, true, now_ms, quiet_ms, &reason)
+                    .await;
+                return;
+            }
+        }
+        if !self.manually_stopped
+            && self.last_heartbeat.elapsed() >= self.ctx.cfg.heartbeat_interval
+            && wd.last_progress_ms > wd.published_progress_ms
+        {
+            wd.published_progress_ms = wd.last_progress_ms;
+            self.patch_meta(ActorMetaPatch {
+                set: vec![(META_ACTIVE_LAST_PROGRESS_MS.into(), json!(wd.last_progress_ms))],
+                clear_offline: true,
+                touch_heartbeat: true,
+                ..Default::default()
+            })
+            .await;
+        }
+    }
+
+    async fn clear_turn_stall(&mut self, wd: &mut TurnWatchdog, now_ms: i64) {
+        wd.stalled = false;
+        wd.published_progress_ms = wd.last_progress_ms;
+        self.patch_meta(ActorMetaPatch {
+            set: vec![(META_ACTIVE_LAST_PROGRESS_MS.into(), json!(wd.last_progress_ms))],
+            remove: vec![
+                META_ACTIVE_TURN_STALLED.into(),
+                META_ACTIVE_TURN_STALLED_AT_MS.into(),
+                META_ACTIVE_STALL_REASON.into(),
+            ],
+            touch_heartbeat: true,
+            ..Default::default()
+        })
+        .await;
+        self.emit_turn_stall_event(wd, false, now_ms, 0, "").await;
+    }
+
+    async fn emit_turn_stall_event(
+        &self,
+        wd: &TurnWatchdog,
+        stalled: bool,
+        now_ms: i64,
+        quiet_ms: u64,
+        reason: &str,
+    ) {
+        let mut handles = vec![
+            "role:human".to_string(),
+            self.actor_id.clone(),
+            format!("node:{}", wd.session_id),
+        ];
+        if let Some(ref tid) = wd.thread_id {
+            handles.push(format!("node:{tid}"));
+        }
+        let mut payload = json!({
+            "event": "imp-turn-stall",
+            "stalled": stalled,
+            "agent_id": self.actor_id,
+            "actor_id": self.actor_id,
+            "session_id": wd.session_id,
+            "turn_id": wd.turn_id,
+            "last_progress_ms": wd.last_progress_ms,
+            "quiet_ms": quiet_ms,
+            "at_ms": now_ms,
+            "handles": handles,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if stalled {
+                obj.insert("stalled_at_ms".into(), json!(now_ms));
+                obj.insert("reason".into(), json!(reason));
+            }
+            if let Some(ref tid) = wd.thread_id {
+                obj.insert("thread_id".into(), json!(tid));
+            }
+            if let Some(ref ch) = wd.channel {
+                obj.insert("channel".into(), json!(ch));
+            }
+        }
+        let store = Arc::clone(self.ctx.coord.store());
+        let caller = self.caller.clone();
+        let target = wd.session_id.clone();
+        let _ = run_blocking(move || {
+            store
+                .commit_as(
+                    &caller,
+                    &[],
+                    &[CommitOp::EmitEvent {
+                        kind: EVENT_TURN_STALLED.into(),
+                        actor: caller.principal.clone(),
+                        target,
+                        payload,
+                    }],
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+        .await;
     }
 
     async fn handle_turn_outcome(
@@ -1853,32 +2218,75 @@ fn summarize_standing_error(raw: &str) -> String {
     out
 }
 
-fn resolve_standing_reply_channel(root: &Node) -> String {
-    let raw = root
-        .tags
-        .iter()
-        .find_map(|t| t.strip_prefix("channel:"))
-        .or_else(|| root.body.get("channel").and_then(Value::as_str))
-        .or_else(|| {
-            root.has_tag("branch")
-                .then(|| root.body.get("origin_channel").and_then(Value::as_str))
-                .flatten()
-        })
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("main");
-    let slug = raw.strip_prefix("channel:").unwrap_or(raw).to_ascii_lowercase();
+fn normalize_channel_slug(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let slug = trimmed
+        .strip_prefix("channel:")
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
     let valid = !slug.is_empty()
         && slug.len() <= 120
         && slug.as_bytes()[0].is_ascii_alphanumeric()
         && slug
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'));
-    if valid {
-        slug
-    } else {
-        "main".to_string()
+    valid.then_some(slug)
+}
+
+fn node_explicit_channel(node: &Node) -> Option<String> {
+    node.tags
+        .iter()
+        .find_map(|t| t.strip_prefix("channel:"))
+        .or_else(|| node.body.get("channel").and_then(Value::as_str))
+        .or_else(|| {
+            node.has_tag("branch")
+                .then(|| node.body.get("origin_channel").and_then(Value::as_str))
+                .flatten()
+        })
+        .and_then(normalize_channel_slug)
+}
+
+fn extract_wake_channel(
+    store: &dyn StoreBackend,
+    payload: &Value,
+    thread_id: Option<&str>,
+    node_ids: &[String],
+) -> Option<String> {
+    let mut saw_node = false;
+    for id in thread_id
+        .into_iter()
+        .chain(node_ids.first().map(String::as_str))
+    {
+        if let Some(node) = store.node_get(id).ok().flatten().filter(|n| !n.deleted) {
+            saw_node = true;
+            if let Some(ch) = node_explicit_channel(&node) {
+                return Some(ch);
+            }
+        }
     }
+    if let Some(ch) = payload
+        .get("channel")
+        .and_then(Value::as_str)
+        .and_then(normalize_channel_slug)
+    {
+        return Some(ch);
+    }
+    if let Some(items) = payload.get("items").and_then(Value::as_array) {
+        for item in items {
+            if let Some(ch) = item
+                .get("channel")
+                .and_then(Value::as_str)
+                .and_then(normalize_channel_slug)
+            {
+                return Some(ch);
+            }
+        }
+    }
+    saw_node.then(|| "main".to_string())
+}
+
+fn resolve_standing_reply_channel(root: &Node) -> String {
+    node_explicit_channel(root).unwrap_or_else(|| "main".to_string())
 }
 
 fn actor_already_replied_in_thread(
@@ -2230,13 +2638,36 @@ pub(crate) fn node_is_manually_stopped(node: &Node) -> bool {
         == Some(true)
 }
 
-fn actor_is_manually_stopped(store: &dyn StoreBackend, actor_id: &str) -> bool {
-    store
+fn actor_control_signals(
+    store: &dyn StoreBackend,
+    actor_id: &str,
+    active_turn_id: Option<&str>,
+) -> (bool, Option<CancelReason>) {
+    let Some(node) = store
         .node_get(actor_id)
         .ok()
         .flatten()
         .filter(|n| !n.deleted)
-        .is_some_and(|n| node_is_manually_stopped(&n))
+    else {
+        return (false, None);
+    };
+    let stopped = node_is_manually_stopped(&node);
+    let cancel_req = active_turn_id.and_then(|tid| {
+        let meta = node.body.get("meta")?;
+        let target = meta
+            .get(META_CANCEL_REQUESTED_TURN_ID)
+            .and_then(Value::as_str)
+            .map(str::trim)?;
+        if target == "*" || target == tid {
+            let reason = meta
+                .get(META_CANCEL_REQUESTED_REASON)
+                .and_then(Value::as_str);
+            Some(parse_cancel_reason(reason))
+        } else {
+            None
+        }
+    });
+    (stopped, cancel_req)
 }
 
 pub(crate) fn privileged_sourced_tags(store: &dyn StoreBackend, actor_id: &str) -> BTreeSet<String> {

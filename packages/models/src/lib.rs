@@ -106,9 +106,10 @@ pub use wire::{
     DerivationKind, GuardrailAxis, GuardrailAxisKind, GuardrailCompleteness, OverflowPolicy,
     PoolHealthSignals, ProviderQuotaBucket, ProviderQuotaBucketKind, ProviderQuotaReport,
     ProviderQuotaStatus, QuotaConstraint, QuotaPoolKind, QuotaProfile, QuotaScope, QuotaSnapshot,
-    QuotaWindow, RateAxisLimit, RateLimitSource, SharingScope, UnavailableReason, UnmeteredReason,
-    UsageAttribution, COARSE_QUOTA_STALE_AFTER_MS, DEFAULT_QUOTA_STALE_AFTER_MS,
+    QuotaTabMeta, QuotaWindow, RateAxisLimit, RateLimitSource, SharingScope, UnavailableReason,
+    UnmeteredReason, UsageAttribution, COARSE_QUOTA_STALE_AFTER_MS, DEFAULT_QUOTA_STALE_AFTER_MS,
     PROVIDER_QUOTA_META_KEY, PROVIDER_QUOTA_SCHEMA_VERSION, QUOTA_SNAPSHOT_RETENTION_MS,
+    QUOTA_TAB_META_KEY, QUOTA_TAB_WIDGET_SLOT_PREFIX,
 };
 
 /// Canonical manifest name of the `models` plugin bundle.

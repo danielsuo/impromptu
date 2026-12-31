@@ -17,7 +17,10 @@ use crate::hook_bridge::{
     scrub_text_with_literals, write_ephemeral_file_0600, EphemeralSessionDir,
     MCP_IMPROMPTU_TOOL_PREFIX,
 };
-use crate::inbox_broker::{InboxBroker, InteractionContext, PolicyEvaluation, INBOX_NODE_KIND};
+use crate::inbox_broker::{
+    permission_timeout_denial_decision, InboxBroker, InteractionContext, PolicyEvaluation,
+    INBOX_NODE_KIND,
+};
 use crate::wire::{
     validate_identifier_slug, AgentEvent, AgentToolPolicy, DoorClass, InteractionDecision,
     InteractionPayload, InteractionRequest, InteractionVerdict, McpMountSpec, McpMountTransport,
@@ -1692,17 +1695,20 @@ async fn authorize_mcp_tool(
                 completed: false,
             };
             let inbox_node_id = pending.info().inbox_node_id.clone();
+            let timeout_ms = pending.info().timeout_ms;
             let dec = pending.wait().await;
             wait_guard.completed = true;
             drop(wait_guard);
-            if !matches!(
-                dec.verdict,
-                InteractionVerdict::Cancel | InteractionVerdict::Timeout
-            ) {
-                let inbox = state.inbox.clone();
-                let _ = crate::run_store_blocking(move || inbox.mark_applied(&inbox_node_id)).await;
+            if dec.verdict == InteractionVerdict::Timeout {
+                permission_timeout_denial_decision(&dec.interaction_id, timeout_ms)
+            } else {
+                if dec.verdict != InteractionVerdict::Cancel {
+                    let inbox = state.inbox.clone();
+                    let _ =
+                        crate::run_store_blocking(move || inbox.mark_applied(&inbox_node_id)).await;
+                }
+                dec
             }
-            dec
         }
     };
 
