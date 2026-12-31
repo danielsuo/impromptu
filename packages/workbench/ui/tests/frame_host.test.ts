@@ -907,4 +907,58 @@ describe('packages/workbench/ui/frame_host — provenance/block gate & frame hos
     });
     ac.abort();
   });
+
+  it('delays blob URL revocation in triggerHostBlobDownload so Safari/iOS downloads are not truncated', async () => {
+    const { HOST_BLOB_DOWNLOAD_REVOKE_MS, triggerHostBlobDownload } = await import('../frame_host.ts');
+    assert.equal(HOST_BLOB_DOWNLOAD_REVOKE_MS, 60_000);
+    const origSetTimeout = globalThis.setTimeout;
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    const scheduled: Array<{ fn: () => void; ms: number; unreffed: boolean }> = [];
+    const revoked: string[] = [];
+    let clicked = false;
+    let removed = false;
+    let appended = false;
+    const anchor = {
+      href: '',
+      download: '',
+      rel: '',
+      style: { display: '' },
+      click: () => { clicked = true; },
+      remove: () => { removed = true; },
+    };
+    const fakeDoc = {
+      body: { appendChild: () => { appended = true; } },
+      createElement: () => anchor,
+    } as unknown as Document;
+    URL.createObjectURL = () => 'blob:https://imp.example.test/dl-1';
+    URL.revokeObjectURL = (u: string) => { revoked.push(u); };
+    globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+      const rec = { fn, ms: ms ?? 0, unreffed: false };
+      scheduled.push(rec);
+      return { unref: () => { rec.unreffed = true; } };
+    }) as unknown as typeof setTimeout;
+    try {
+      const ok = triggerHostBlobDownload(fakeDoc, {
+        filename: 'report.png',
+        mime: 'image/png',
+        bytes: new Uint8Array([1, 2, 3]),
+      });
+      assert.equal(ok, true);
+      assert.equal(appended, true);
+      assert.equal(clicked, true);
+      assert.equal(removed, true);
+      assert.equal(anchor.download, 'report.png');
+      assert.deepEqual(revoked, []);
+      assert.equal(scheduled.length, 1);
+      assert.equal(scheduled[0]!.ms, 60_000);
+      assert.equal(scheduled[0]!.unreffed, true);
+      scheduled[0]!.fn();
+      assert.deepEqual(revoked, ['blob:https://imp.example.test/dl-1']);
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
+  });
 });

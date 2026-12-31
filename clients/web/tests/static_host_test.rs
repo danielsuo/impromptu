@@ -1839,6 +1839,22 @@ async fn pair_emits_hash_only_deep_link_with_zero_query_secrets() {
             && !html.contains("cr.textContent=pc"),
         "expected non-secret #code-ready cue without echoing pairing code into DOM"
     );
+    assert!(
+        html.contains("viewport-fit=cover")
+            && html.contains(r##"<meta name="theme-color" content="#282c34">"##)
+            && html.contains("min-block-size:100dvh")
+            && html.contains("font-size:16px")
+            && html.contains("Open in Impromptu (iOS)")
+            && html.contains("install the PWA")
+            && html.contains("if(c&&isIos)"),
+        "expected PWA-aligned /pair HTML (100dvh, 16px inputs, viewport-fit, iOS-gated app link, Android PWA hint)"
+    );
+    let shell_meta = build_static_shell_html("0123456789abcdef", "0.0.0", true, "/imp");
+    assert!(
+        shell_meta.contains(r#"<meta name="apple-mobile-web-app-status-bar-style" content="default">"#)
+            && !shell_meta.contains("black-translucent"),
+        "expected default Apple status-bar style so theme-color controls light/dark contrast"
+    );
 
     // Configured default_store is emitted HTML-escaped into data-default-store.
     let mut proxy_stores = BTreeMap::new();

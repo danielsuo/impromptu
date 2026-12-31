@@ -48,7 +48,7 @@ import {
   hasProtoKey,
   isProtoKey,
 } from '@imp/core/mount';
-import { type PlatformAdapter, type StagedDeltaRecord, createPlatformAdapter, getPlatformAdapter, isValidSpaceId, normalizeStagedDelta } from '@imp/core/host/platform';
+import { type PlatformAdapter, type StagedDeltaRecord, createPlatformAdapter, getPlatformAdapter, isValidSpaceId, isWebViewNavigator, normalizeStagedDelta } from '@imp/core/host/platform';
 import type { NativeOutboxBridge, PushController } from './push_client';
 import { type IdleDeadlineLike, type Queue, type QueueStats, createQueue } from '@imp/core/queue';
 import {
@@ -8149,15 +8149,16 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const nativeRefreshSession = hasNativeAuth
     ? (): Promise<boolean> => {
         if (signedOut) return Promise.resolve(false);
-        return (refreshInflight ??= Promise.resolve().then(() => platformAdapter.auth.refreshSession()).catch(() => false).finally(() => { refreshInflight = null; }));
+        return (refreshInflight ??= Promise.resolve().then(() => platformAdapter.auth.refreshSession()).finally(() => { refreshInflight = null; }));
       }
     : undefined;
   const metaBasePath = readMetaContent(doc, 'imp-base-path').replace(/\/+$/, '');
   const metaInstanceId = readMetaContent(doc, 'imp-instance-id');
-  const rawClient = options.client ?? (nativeRefreshSession || metaBasePath || metaInstanceId
+  const rawClient = options.client ?? (nativeRefreshSession || isNativeHost || metaBasePath || metaInstanceId
     ? createImpClient({
         ...(metaBasePath ? { baseUrl: metaBasePath } : {}),
         ...(metaInstanceId ? { instanceId: metaInstanceId } : {}),
+        ...(isNativeHost ? { useSharedWorker: false } : {}),
         auth: nativeRefreshSession
           ? { kind: 'cookie', refreshSession: nativeRefreshSession }
           : { kind: 'cookie' },
@@ -10596,8 +10597,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         }
       },
     });
-    const ua = win?.navigator?.userAgent ?? '';
-    const isMobileWebView = isNativeHost || /\bwv\b|Capacitor/i.test(ua);
+    const isMobileWebView = isNativeHost || isWebViewNavigator(win?.navigator);
     const transportClient: ImpClient = {
       ...client,
       openSse(path, sseOpts) {
@@ -20778,7 +20778,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           },
           notifications: {
             loadSnapshot: async () => (await ensurePushController()).refresh(),
-            enable: async (mode) => (await ensurePushController()).enable(mode),
+            enable: (mode) => pushCtrl ? pushCtrl.enable(mode) : ensurePushController().then((c) => c.enable(mode)),
             disable: async () => (await ensurePushController()).disable(),
             setMode: async (mode) => (await ensurePushController()).setMode(mode),
           },

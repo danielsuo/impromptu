@@ -325,15 +325,9 @@
 
 /* Adaptive backdrop-filter reduction on low-power, reduced-transparency, and
    software-composited / slow-update hosts (specs/instant-local-ui.md M2.4).
-   Scoped to @layer widgets with higher specificity than frosted iOS chrome
-   rules (no !important); desktop, forced-colors, and wide bottombar stay intact. */
+   Scoped to @layer widgets (no !important); forced-colors stays intact. */
 @layer widgets {
   @supports (backdrop-filter: none) or (-webkit-backdrop-filter: none) {
-    html[data-imp-host='ios']:is(
-      [data-low-power]:not([data-low-power='false']),
-      [data-compositor='software'],
-      [data-reduced-transparency]:not([data-reduced-transparency='false'])
-    ) :is(#pane-topbar, #pane-bottombar),
     html:is(
       [data-low-power]:not([data-low-power='false']),
       [data-compositor='software'],
@@ -344,7 +338,6 @@
     }
 
     @media (prefers-reduced-transparency: reduce), (update: slow) {
-      html:root[data-imp-host='ios'] :is(#pane-topbar, #pane-bottombar),
       html:root [data-imp-glass] {
         -webkit-backdrop-filter: none;
         backdrop-filter: none;
@@ -353,15 +346,6 @@
   }
 
   @media not (forced-colors: active) {
-    html[data-imp-host='ios']:is(
-      [data-low-power]:not([data-low-power='false']),
-      [data-compositor='software'],
-      [data-reduced-transparency]:not([data-reduced-transparency='false'])
-    ) #pane-topbar {
-      background: var(--imp-surface-1);
-      border-block-end-color: var(--imp-border-subtle);
-    }
-
     html:is(
       [data-low-power]:not([data-low-power='false']),
       [data-compositor='software'],
@@ -376,48 +360,16 @@
       }
     }
 
-    @media (width <= 768px) {
-      html[data-imp-host='ios']:is(
-        [data-low-power]:not([data-low-power='false']),
-        [data-compositor='software'],
-        [data-reduced-transparency]:not([data-reduced-transparency='false'])
-      ) #pane-bottombar {
-        background: var(--imp-surface-1);
-        border-block-start-color: var(--imp-border-subtle);
-      }
-    }
-
     @media (prefers-reduced-transparency: reduce), (update: slow) {
-      html:root[data-imp-host='ios'] #pane-topbar {
-        background: var(--imp-surface-1);
-        border-block-end-color: var(--imp-border-subtle);
-      }
-
       html:root [data-imp-glass] {
         background: var(--imp-surface-1);
-      }
-
-      @media (width <= 768px) {
-        html:root[data-imp-host='ios'] #pane-bottombar {
-          background: var(--imp-surface-1);
-          border-block-start-color: var(--imp-border-subtle);
-        }
       }
     }
   }
 
-  /* Prevent iOS WKWebView/Safari auto-zoom (scale > 1, never restored on blur) on <16px inputs. */
-  @media (width <= 768px) {
-    html[data-imp-host='ios'] :is(
-      input:not([type='checkbox'], [type='radio'], [type='range'], [type='color'], [type='file'], [type='hidden'], [type='button'], [type='submit'], [type='reset']),
-      textarea,
-      select,
-      [contenteditable='true'],
-      .imp-omnibox-placeholder
-    ) {
-      font-size: max(1rem, var(--imp-fs-md));
-    }
-
+  /* Prevent iOS Safari/WKWebView auto-zoom (scale > 1, never restored on blur) on <16px inputs
+     in both portrait and landscape phone viewports. */
+  @media (width <= 768px), (height <= 500px) {
     @supports (-webkit-touch-callout: none) {
       html:root :is(
         input:not([type='checkbox'], [type='radio'], [type='range'], [type='color'], [type='file'], [type='hidden'], [type='button'], [type='submit'], [type='reset']),

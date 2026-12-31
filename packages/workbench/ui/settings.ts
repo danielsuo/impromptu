@@ -8287,7 +8287,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
           setDevicesState({
             kind: 'empty',
             title: 'Connect via server URL',
-            description: `${connectUrl} \u2014 scan with your phone camera to open via browser/SSO, or copy this URL into Impromptu on iOS/Android. Enable ui.device_auth (or run imp up --tailscale) for one-time in-app pairing QR codes.`,
+            description: `${connectUrl} \u2014 scan with your phone camera to open via browser/SSO and install the PWA (Android, iOS, or desktop), or copy this URL into Impromptu on iOS. Enable ui.device_auth (or run imp up --tailscale) for one-time in-app pairing QR codes.`,
             showRetry: false,
             showPair: false,
             pairDisabled: true,
@@ -8297,7 +8297,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
           setDevicesState({
             kind: 'empty',
             title: 'Device pairing is off',
-            description: 'Enable ui.device_auth or run imp up --tailscale (then imp pair) to show a one-time pairing QR code for iOS/Android.',
+            description: 'Enable ui.device_auth or run imp up --tailscale (then imp pair) to show a one-time pairing QR code for Impromptu on iOS or the installable PWA on Android and desktop.',
             showRetry: false,
             showPair: false,
             pairDisabled: true,
@@ -8959,8 +8959,8 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     dlg.id = 'workbench-settings-pair-dialog';
     dlg.title = urlOnly ? 'Connect Mobile' : 'Pairing Mode';
     dlg.description = urlOnly
-      ? 'Scan with your phone camera to open via browser/SSO, or copy this URL into Impromptu on iOS/Android.'
-      : 'Scan with your phone camera or the Impromptu app to pair.';
+      ? 'Scan with your phone camera to open via browser/SSO and install the PWA (Android, iOS, or desktop), or copy this URL into Impromptu on iOS.'
+      : 'Scan with your phone camera to pair and install the PWA (Android/desktop), or scan in Impromptu on iOS.';
     dlg.size = 'md';
 
     const pairBody = doc.createElement('div');

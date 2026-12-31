@@ -160,8 +160,9 @@ export const purgeAll = (o: PurgeAllOptions = {}): Promise<void> => wipeDbs(N, o
 export const purgeInstance = (instanceId: string, o: PurgeAllOptions = {}): Promise<void> => { let e = instanceId.trim(); return e ? wipeDbs(e, o) : Promise.resolve(); };
 
 export function createIdbStorage(opts: IdbStorageOptions): IdbStorage {
+  const nv = G.navigator, ua = nv?.userAgent ?? '',
+    h = opts.schemaVersion, eo = opts.maxRecords ?? (/Mobi|Android|iP(?:hone|ad|od)/i.test(ua) || (/Macintosh/i.test(ua) && (nv?.maxTouchPoints ?? 0) > 1) ? 5e3 : 1e4), ei = opts.maxBytes ?? MAX_IDB_DATA_BYTES;
   let j = (opts.instanceId ?? 'default').trim(), w = opts.storeId, l = formatIdbName(opts.principalHash, w, j),
-    h = opts.schemaVersion, eo = opts.maxRecords ?? (/Mobi|Android|iP(hone|ad|od)/i.test(G.navigator?.userAgent ?? '') ? 5e3 : 1e4), ei = opts.maxBytes ?? MAX_IDB_DATA_BYTES,
     si = opts.scheduleIdle, sb = Math.max(0.5, Math.min(MAX_P2_CHECKPOINT_SLICE_MS, opts.sliceBudgetMs ?? MAX_P2_CHECKPOINT_SLICE_MS)),
     ip = opts.isInputPending, clk = opts.now ?? (() => G.performance?.now?.() ?? Date.now()),
     u = opts.indexedDB === U ? getIdbFactory() : opts.indexedDB,

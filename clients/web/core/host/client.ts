@@ -1,5 +1,6 @@
 // Unified baseUrl-aware HTTP/SSE client with SharedWorker read coalescing, single-flight 401 refresh, and GET dedup (specs/mobile-native.md 3.2).
 
+import { isWebViewNavigator } from './platform.js';
 import {
   DEFAULT_MAX_CONCURRENT_READS, type EventSourceLike, type ReadCoalescer, type ReadCoalescerOptions,
   type ReadSnap, type ReadYieldHandler, type SseClientMsg, type SwPortLike, SCH, abErr, buildReadCoalesceKey, createReadCoalescer, isS, noop,
@@ -161,7 +162,7 @@ export function createSharedReadCoalescer(o: SharedReadCoalescerOptions = {}): S
     tid = G.crypto?.randomUUID?.() ?? `r${Math.random()}`, cn: ReturnType<typeof openSw> | undefined,
     tm: ReturnType<typeof setTimeout> | undefined, ack = 0, x = 0, sq = 0, pf = 0, mt = 0, ti = 0, ml: 1 | 2 = o.maxLowConcurrent! >= 2 ? 2 : 1,
     ps = new Map<string, (s?: ReadSnap, e?: unknown, rt?: 1) => void>(), ys = new Map<string, ReadYieldHandler>();
-  if (!u && o.workerUrl !== N) try0(() => { let w = l && /^https?:$/.test(l.protocol) && !/\bwv\b|Capacitor/i.test(G.navigator?.userAgent ?? '') ? new URL('./sse_worker.js', import.meta.url) : N; if (w?.origin === l?.origin) u = w.href; });
+  if (!u && o.workerUrl !== N) try0(() => { const w = l && /^https?:$/.test(l.protocol) && !isWebViewNavigator(G.navigator) ? new URL('./sse_worker.js', import.meta.url) : N; if (w?.origin === l?.origin) u = w.href; });
   let sw = o.useSharedWorker !== !1 && !!u && (!!o.createSharedWorker || (!o.fetch && typeof SharedWorker === 'function')),
     ph = (on?: 1): void => { G.document && G[on ? 'addEventListener' : 'removeEventListener']?.('pagehide', bye); },
     t0 = (): { readonly tabId: string } | false => !ti && (ti = 1, { tabId: tid }),

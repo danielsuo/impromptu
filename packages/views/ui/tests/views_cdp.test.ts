@@ -6358,10 +6358,10 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
         assert.notEqual(cat.pinBg, 'rgba(0, 0, 0, 0)', `${vp.w}x${vp.h}: opaque sticky bg`);
         assert.notEqual(cat.pinBorder, '0px', `${vp.w}x${vp.h}: stuck divider present`);
         if (vp.ios) {
-          assert.ok(cat.trailBeforeContent.includes('\u203a'), `iOS Views folded ::before breadcrumb preserved (got ${cat.trailBeforeContent})`);
-          assert.equal(cat.trailBeforePos, 'static', 'iOS Views mask must not override folded ::before position');
-          assert.equal(cat.trailAfterPos, 'absolute', 'iOS Views folded L1 keeps ::after reserve mask');
-          assert.ok(cat.trailAfterH > 0, `iOS Views folded L1 ::after reserve mask has positive height (got ${cat.trailAfterH})`);
+          assert.ok(cat.trailBeforeContent.includes('\u203a'), `Views folded ::before breadcrumb preserved (got ${cat.trailBeforeContent})`);
+          assert.equal(cat.trailBeforePos, 'static', 'Views folded ::before position stays static');
+          assert.notEqual(cat.trailAfterPos, 'absolute', 'Views has no iOS-only ::after reserve mask');
+          assert.equal(cat.trailAfterH, 0, `Views has no iOS-only ::after reserve mask height (got ${cat.trailAfterH})`);
         }
         assert.equal(cat.unpinStuck, 'true', `${vp.w}x${vp.h}: Unpinned pins after push-off`);
         assert.equal(cat.pinAfterPush, 'false', `${vp.w}x${vp.h}: Pinned unsticks after push-off`);

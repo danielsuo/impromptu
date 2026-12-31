@@ -637,16 +637,24 @@ interface ManagedSandboxedBlock {
   hostCleanup: (() => void) | null;
 }
 
-/** Creates Workbench's fail-closed `<imp-frame>` factory and non-1P Stage-A block reconciler. */
+/** Grace window before revoking a download `blob:` URL so Safari/iOS downloads finish reading it. */
+export const HOST_BLOB_DOWNLOAD_REVOKE_MS = 60_000;
+
+/** Triggers a verified `<imp-frame>` `blob:` download and revokes its URL after the grace window. */
 export function triggerHostBlobDownload(doc: Document, req: VerifiedFrameDownload): boolean {
   if (typeof Blob !== 'function' || typeof URL?.createObjectURL !== 'function') return false;
   const url = URL.createObjectURL(new Blob([new Uint8Array(req.bytes)], { type: req.mime })), anchor = doc.createElement('a');
   anchor.href = url; anchor.download = req.filename; anchor.rel = 'noopener'; anchor.style.display = 'none';
   (doc.body ?? doc.documentElement)?.appendChild(anchor);
-  try { anchor.click(); } finally { anchor.remove(); setTimeout(() => { try { URL.revokeObjectURL(url); } catch {} }, 0); }
+  try { anchor.click(); } finally {
+    anchor.remove();
+    const t = setTimeout(() => { try { URL.revokeObjectURL(url); } catch {} }, HOST_BLOB_DOWNLOAD_REVOKE_MS);
+    (t as unknown as { unref?: () => void } | null)?.unref?.();
+  }
   return true;
 }
 
+/** Creates Workbench's fail-closed `<imp-frame>` factory and non-1P Stage-A block reconciler. */
 export function createWorkbenchFrameHost(opts: WorkbenchFrameHostOptions): WorkbenchFrameHost {
   const pluginsByName = new Map<string, PluginAssetRecord>();
   const pluginsByPrefix = new Map<string, PluginAssetRecord>();

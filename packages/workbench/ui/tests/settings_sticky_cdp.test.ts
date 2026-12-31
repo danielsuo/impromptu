@@ -1091,11 +1091,12 @@ describe('Workbench Settings hierarchical sticky sections CDP (task-511)', { ski
         hiddenL1Top: r1Hid.top, hiddenBeforeH, hiddenBeforeBg,
       };
     })()`);
-    assert.ok(Math.abs(ios.headTop - (ios.scTop + 24)) <= 2, `iOS headTop=${ios.headTop} vs ${ios.scTop + 24}`);
+    // Even if a legacy TestFlight host stamps data-imp-host='ios', Settings uses canonical PWA grid-row 2 (0px offset, no mask).
+    assert.ok(Math.abs(ios.headTop - ios.scTop) <= 2, `iOS headTop=${ios.headTop} vs ${ios.scTop}`);
     assert.ok(Math.abs(ios.l1Top - ios.headBot) <= 2, `iOS l1Top=${ios.l1Top} vs headBot=${ios.headBot}`);
-    assert.ok(Math.abs(ios.headBeforeH - 24) <= 1.5 && ios.headBeforeBg !== 'rgba(0, 0, 0, 0)', `ios=${JSON.stringify(ios)}`);
-    assert.ok(Math.abs(ios.hiddenL1Top - (ios.scTop + 24)) <= 2, `iOS hidden head l1Top=${ios.hiddenL1Top} vs ${ios.scTop + 24} (${JSON.stringify(ios)})`);
-    assert.ok(Math.abs(ios.hiddenBeforeH - 24) <= 1.5 && ios.hiddenBeforeBg !== 'rgba(0, 0, 0, 0)', `ios hidden=${JSON.stringify(ios)}`);
+    assert.ok(!Number.isFinite(ios.headBeforeH) || ios.headBeforeH === 0, `ios=${JSON.stringify(ios)}`);
+    assert.ok(Math.abs(ios.hiddenL1Top - ios.scTop) <= 2, `iOS hidden head l1Top=${ios.hiddenL1Top} vs ${ios.scTop} (${JSON.stringify(ios)})`);
+    assert.ok(!Number.isFinite(ios.hiddenBeforeH) || ios.hiddenBeforeH === 0, `ios hidden=${JSON.stringify(ios)}`);
     assert.deepEqual(pageErrors, []);
   });
 

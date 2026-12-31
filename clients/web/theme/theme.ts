@@ -2270,11 +2270,18 @@ function syncThemeColorMeta(
     if (csMeta && csMeta.getAttribute('content') !== resolvedMetaScheme) {
       csMeta.setAttribute('content', resolvedMetaScheme);
     }
+    const sbMeta = d.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+    if (sbMeta && sbMeta.getAttribute('content') !== 'default') {
+      sbMeta.setAttribute('content', 'default');
+    }
     const mfLink = d.querySelector('link[rel="manifest"]');
     if (mfLink) {
       const mfTheme = BUILTIN_MAP.has(id) ? id : 'default';
-      const nextHref = `/manifest.webmanifest?theme=${encodeURIComponent(mfTheme)}&scheme=${effectiveScheme}&contrast=${contrast}`;
-      if (mfLink.getAttribute('href') !== nextHref) {
+      const curHref = mfLink.getAttribute('href') ?? '';
+      const bp = (d.querySelector('meta[name="imp-base-path"]')?.getAttribute('content') ?? '').replace(/\/+$/, '');
+      const mfPath = curHref.split(/[?#]/, 1)[0] || `${bp}/manifest.webmanifest`;
+      const nextHref = `${mfPath}?theme=${encodeURIComponent(mfTheme)}&scheme=${effectiveScheme}&contrast=${contrast}`;
+      if (curHref !== nextHref) {
         mfLink.setAttribute('href', nextHref);
       }
     }
@@ -3038,7 +3045,7 @@ export function getThemeBootstrapScript(
     "if(typeof d.textScale==='number'&&Number.isFinite(d.textScale))r.style.setProperty('--imp-text-scale',String(cl(d.textScale,0.85,2)));",
     "const m=typeof d.motionScale==='number'&&Number.isFinite(d.motionScale)?cl(d.motionScale,0,10):d.reducedMotion===true?0:d.reducedMotion===false?1:null;",
     "if(m!==null){r.setAttribute('data-motion',m===0?'reduce':'full');r.style.setProperty('--imp-motion-scale',String(m));}",
-    "const b={more:['#ffffff','#050607'],default:['#fbfbfa','#101012'],'warm-paper':['#f7f3ed','#17130f'],terminal:['#f2f5f4','#0c1110'],'terminal-one-dark':['#f3f4f6','#282c34']},k=r.getAttribute('data-theme')||'terminal-one-dark',th=Object.hasOwn(b,k)?k:'default',rs=r.getAttribute('data-scheme'),dk=sc==='dark'||(sc!=='light'&&rs==='dark')||(sc!=='light'&&rs!=='light'&&typeof matchMedia==='function'&&matchMedia('(prefers-color-scheme:dark)').matches),hc=d.contrast==='more'||(d.contrast!=='normal'&&typeof matchMedia==='function'&&matchMedia('(prefers-contrast:more)').matches),hex=(hc?b.more:b[th])[dk?1:0],cs=sc==='light'||sc==='dark'?sc:rs==='light'||rs==='dark'?rs:'light dark';if(typeof document.querySelectorAll==='function'){const ms=document.querySelectorAll('meta[name=\"theme-color\"]');if(ms.length){ms[0].removeAttribute?.('media');ms[0].setAttribute('content',hex);for(let i=1;i<ms.length;i++)ms[i].remove?.();}}if(typeof document.querySelector==='function'){const cm=document.querySelector('meta[name=\"color-scheme\"]'),ml=document.querySelector('link[rel=\"manifest\"]');if(cm)cm.setAttribute('content',cs);if(ml)ml.setAttribute('href','/manifest.webmanifest?theme='+th+'&scheme='+(dk?'dark':'light')+'&contrast='+(hc?'more':'normal'));}if(t&&typeof document.cookie==='string')document.cookie='imp_theme='+th+'.'+(sc==='light'||sc==='dark'?sc:'system')+'.'+(d.contrast==='normal'||d.contrast==='more'?d.contrast:'system')+'.'+(dk?'d':'l')+';path=/;max-age=31536000;SameSite=Lax';",
+    "const b={more:['#ffffff','#050607'],default:['#fbfbfa','#101012'],'warm-paper':['#f7f3ed','#17130f'],terminal:['#f2f5f4','#0c1110'],'terminal-one-dark':['#f3f4f6','#282c34']},k=r.getAttribute('data-theme')||'terminal-one-dark',th=Object.hasOwn(b,k)?k:'default',rs=r.getAttribute('data-scheme'),dk=sc==='dark'||(sc!=='light'&&rs==='dark')||(sc!=='light'&&rs!=='light'&&typeof matchMedia==='function'&&matchMedia('(prefers-color-scheme:dark)').matches),hc=d.contrast==='more'||(d.contrast!=='normal'&&typeof matchMedia==='function'&&matchMedia('(prefers-contrast:more)').matches),hex=(hc?b.more:b[th])[dk?1:0],cs=sc==='light'||sc==='dark'?sc:rs==='light'||rs==='dark'?rs:'light dark';if(typeof document.querySelectorAll==='function'){const ms=document.querySelectorAll('meta[name=\"theme-color\"]');if(ms.length){ms[0].removeAttribute?.('media');ms[0].setAttribute('content',hex);for(let i=1;i<ms.length;i++)ms[i].remove?.();}}if(typeof document.querySelector==='function'){const cm=document.querySelector('meta[name=\"color-scheme\"]'),sb=document.querySelector('meta[name=\"apple-mobile-web-app-status-bar-style\"]'),ml=document.querySelector('link[rel=\"manifest\"]');if(cm)cm.setAttribute('content',cs);if(sb)sb.setAttribute('content','default');if(ml){const mp=(ml.getAttribute('href')||'').split(/[?#]/,1)[0]||((document.querySelector('meta[name=\"imp-base-path\"]')?.getAttribute('content')||'').replace(/\\/+$/,'')+'/manifest.webmanifest');ml.setAttribute('href',mp+'?theme='+th+'&scheme='+(dk?'dark':'light')+'&contrast='+(hc?'more':'normal'));}}if(t&&typeof document.cookie==='string')document.cookie='imp_theme='+th+'.'+(sc==='light'||sc==='dark'?sc:'system')+'.'+(d.contrast==='normal'||d.contrast==='more'?d.contrast:'system')+'.'+(dk?'d':'l')+';path=/;max-age=31536000;SameSite=Lax';",
     '}catch{}})();',
   ].join('\n');
 }

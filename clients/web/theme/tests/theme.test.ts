@@ -1788,6 +1788,10 @@ describe('@imp/theme — (e) ThemeManifest strict validator, runtime API & zero-
     const extraMeta = makeMeta('theme-color', '(prefers-color-scheme: dark)');
     const csMeta = makeMeta('color-scheme');
     csMeta.setAttribute('content', 'light dark');
+    const sbMeta = makeMeta('apple-mobile-web-app-status-bar-style');
+    sbMeta.setAttribute('content', 'black-translucent');
+    const bpMeta = makeMeta('imp-base-path');
+    bpMeta.setAttribute('content', '');
     const mfAttrs = new Map<string, string>([['rel', 'manifest'], ['href', '/manifest.webmanifest']]);
     const mfLink = {
       getAttribute: (k: string) => mfAttrs.get(k) ?? null,
@@ -1808,6 +1812,8 @@ describe('@imp/theme — (e) ThemeManifest strict validator, runtime API & zero-
       },
       querySelector: (sel: string) => {
         if (sel === 'meta[name="color-scheme"]') return csMeta;
+        if (sel === 'meta[name="apple-mobile-web-app-status-bar-style"]') return sbMeta;
+        if (sel === 'meta[name="imp-base-path"]') return bpMeta;
         if (sel === 'link[rel="manifest"]') return mfLink;
         return null;
       },
@@ -1841,6 +1847,7 @@ describe('@imp/theme — (e) ThemeManifest strict validator, runtime API & zero-
     assert.equal(primaryMeta.getAttribute('content'), expectedPairs['warm-paper']![0]);
     assert.equal(removedNodes.length, 1);
     assert.equal(csMeta.getAttribute('content'), 'light dark');
+    assert.equal(sbMeta.getAttribute('content'), 'default');
     assert.equal(mfLink.getAttribute('href'), '/manifest.webmanifest?theme=warm-paper&scheme=light&contrast=normal');
     assert.ok(fakeDoc.cookie.includes('imp_theme=warm-paper.system.normal.l'));
 
@@ -1881,6 +1888,34 @@ describe('@imp/theme — (e) ThemeManifest strict validator, runtime API & zero-
     assert.equal(csMeta.getAttribute('content'), 'dark');
     assert.equal(mfLink.getAttribute('href'), '/manifest.webmanifest?theme=default&scheme=dark&contrast=normal');
     assert.ok(fakeDoc.cookie.includes('imp_theme=default.dark.normal.d'));
+
+    // Sub-path & relative manifest hrefs preserve base_path and reset legacy black-translucent status bar.
+    mfLink.setAttribute('href', '/imp/manifest.webmanifest?theme=old');
+    sbMeta.setAttribute('content', 'black-translucent');
+    bootstrapTheme(fakeRoot, {
+      getItem: () => JSON.stringify({theme: 'warm-paper', scheme: 'light', contrast: 'normal'}),
+    });
+    assert.equal(mfLink.getAttribute('href'), '/imp/manifest.webmanifest?theme=warm-paper&scheme=light&contrast=normal');
+    assert.equal(sbMeta.getAttribute('content'), 'default');
+    mfLink.setAttribute('href', './manifest.webmanifest');
+    sbMeta.setAttribute('content', 'black-translucent');
+    runInline(
+      fakeDoc,
+      {getItem: () => JSON.stringify({theme: 'terminal', scheme: 'light', contrast: 'normal'})},
+      () => ({matches: false}),
+    );
+    assert.equal(mfLink.getAttribute('href'), './manifest.webmanifest?theme=terminal&scheme=light&contrast=normal');
+    assert.equal(sbMeta.getAttribute('content'), 'default');
+    mfLink.setAttribute('href', '');
+    bpMeta.setAttribute('content', '/sub/');
+    runInline(
+      fakeDoc,
+      {getItem: () => JSON.stringify({theme: 'default', scheme: 'dark', contrast: 'normal'})},
+      () => ({matches: false}),
+    );
+    assert.equal(mfLink.getAttribute('href'), '/sub/manifest.webmanifest?theme=default&scheme=dark&contrast=normal');
+    mfLink.setAttribute('href', '/manifest.webmanifest');
+    bpMeta.setAttribute('content', '');
 
     // setTheme(..., { persist: false }) updates active theme without overwriting localStorage (used by /__gallery).
     const mockStore = new Map<string, string>();
@@ -1942,10 +1977,12 @@ describe('@imp/theme — (e) ThemeManifest strict validator, runtime API & zero-
     const manifestPath = path.join(THEME_DIR, '..', 'static', 'manifest.webmanifest');
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
       display: string;
+      display_override?: string[];
       background_color: string;
       theme_color: string;
     };
     assert.equal(manifest.display, 'standalone');
+    assert.deepEqual(manifest.display_override, ['standalone']);
     assert.equal(manifest.background_color, expectedPairs['terminal-one-dark']![1]);
     assert.equal(manifest.theme_color, expectedPairs['terminal-one-dark']![1]);
 

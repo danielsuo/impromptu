@@ -407,6 +407,7 @@ describe('Feedback modal dual-destination CDP', { skip: SKIP_CDP }, () => {
           ghLines: number;
           impLines: number;
           hasShot: boolean;
+          fileInput: { hidden: boolean; display: string; opacity: string; tabIndex: number; ariaHidden: string | null; w: number; h: number } | null;
         }>(`(async () => {
           window.__h?.dispose();
           delete window.__impDirectStoreConfig;
@@ -458,6 +459,13 @@ describe('Feedback modal dual-destination CDP', { skip: SKIP_CDP }, () => {
             ghLines: lineCount(gh),
             impLines: lineCount(imp),
             hasShot: dlg.querySelector('[data-part="screenshot-card"]')?.dataset.hasShot === 'true',
+            fileInput: (() => {
+              const fi = dlg.querySelector('input[type="file"][data-part="file-input"]');
+              if (!fi) return null;
+              const cs = getComputedStyle(fi);
+              const r = fi.getBoundingClientRect();
+              return { hidden: fi.hidden, display: cs.display, opacity: cs.opacity, tabIndex: fi.tabIndex, ariaHidden: fi.getAttribute('aria-hidden'), w: r.width, h: r.height };
+            })(),
           };
         })()`);
 
@@ -477,6 +485,13 @@ describe('Feedback modal dual-destination CDP', { skip: SKIP_CDP }, () => {
         assert.equal(metrics.surfaceFitsVp, true, `${label}: surface must fit viewport`);
         assert.equal(metrics.ghLines, 1, `${label}: GitHub Issue label stays single-line`);
         assert.equal(metrics.impLines, 1, `${label}: Impromptu (self-solve) label stays single-line`);
+        assert.ok(metrics.fileInput, `${label}: feedback file input present`);
+        assert.equal(metrics.fileInput.hidden, false, `${label}: file input not hidden (iOS WKWebView picker)`);
+        assert.notEqual(metrics.fileInput.display, 'none', `${label}: file input not display:none`);
+        assert.equal(metrics.fileInput.opacity, '0', `${label}: file input visually hidden`);
+        assert.equal(metrics.fileInput.tabIndex, -1, `${label}: file input skipped from tab order`);
+        assert.equal(metrics.fileInput.ariaHidden, 'true', `${label}: file input aria-hidden`);
+        assert.ok(metrics.fileInput.w <= 1 && metrics.fileInput.h <= 1, `${label}: file input <= 1x1px (got ${metrics.fileInput.w}x${metrics.fileInput.h})`);
         if (vp.mobile) {
           assert.ok(
             metrics.ghHeight >= 44 && metrics.impHeight >= 44,

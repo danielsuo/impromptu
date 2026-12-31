@@ -782,9 +782,8 @@ describe('Agent, Human & Pool Detail disclosure projections and canonical routin
       assert.equal(hdr.dataset['impStickyCollapsed'], 'false');
     }
     const detailSrc = readFileSync(resolve(SWARM_UI_ROOT, 'agent_detail.ts'), 'utf8');
-    assert.match(detailSrc, /html\[data-imp-host='ios'\] \[data-slot='main'\] \.swarm-agents:not\(:has\(> \.swarm-agents-bar:not\(\[hidden\]\)\)\)/);
-    assert.match(detailSrc, /--_sticky-base:var\(--imp-reserve-top,0px\)/);
-    assert.match(detailSrc, /:not\(\[data-imp-sticky-trail\]\)::before/);
+    assert.doesNotMatch(detailSrc, /data-imp-host/);
+    assert.match(detailSrc, /\.swarm-agent-detail\{scroll-padding-block-start:calc\(var\(--_sticky-base,0px\) \+ var\(--_sticky-stack-h,0px\) \+ var\(--imp-space-1\)\)\}/);
     ac.abort();
   });
 });

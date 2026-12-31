@@ -594,9 +594,6 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
     const ivm = assertBalancedSwiftDelimiters(
       'clients/mobile/ios/App/InstanceViewManager.swift',
     );
-    const demo = assertBalancedSwiftDelimiters(
-      'clients/mobile/ios/App/EmbeddedDemoServer.swift',
-    );
     const rootVc = assertBalancedSwiftDelimiters(
       'clients/mobile/ios/App/RootViewController.swift',
     );
@@ -634,9 +631,6 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
     assert.match(ivm, /func webView\([^)]*didCommit[^)]*\)\s*\{[\s\S]*?updateConstraints\(constraints\)/);
     assert.match(ivm, /func webView\([^)]*didFinish[^)]*\)\s*\{[\s\S]*?updateConstraints\(constraints\)/);
     assert.match(ivm, /slot\.updateConstraints\(env\.hostConstraints\)/);
-    assert.match(demo, /func webView\([^)]*didCommit[^)]*\)\s*\{\s*applyConstraintsIfLoaded\(\)/);
-    assert.match(demo, /func webView\([^)]*didFinish[^)]*\)\s*\{\s*applyConstraintsIfLoaded\(\)/);
-    assert.match(demo, /initialConstraints:\s*latestConstraints/);
     assert.match(rootVc, /networkMonitor\.onConstraintsChanged/);
     assert.match(rootVc, /func handleSceneDidBecomeActive\(\)\s*\{[\s\S]*?syncHostConstraints\(networkMonitor\.currentConstraints\(\)\)/);
     assert.match(rootVc, /emitZoneAEvent\(\.hostConstraints\(constraints\)\)/);
@@ -1775,15 +1769,16 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
             };
           `);
 
-        // Normal iOS 443x862: frosted blur active.
+        // Normal iOS 443x862: canonical opaque PWA chrome (no frosted fork); [data-imp-glass] still blurs.
         const normal = await readChrome();
-        assert.match(normal.tbBf, /blur\(/);
-        assert.match(normal.bbBf, /blur\(/);
+        assert.equal(normal.tbBf, 'none');
+        assert.equal(normal.bbBf, 'none');
         assert.match(normal.glBf, /blur\(/);
         assert.notEqual(normal.refBg, 'rgba(0, 0, 0, 0)');
-        assert.notEqual(normal.tbBg, normal.refBg);
+        assert.equal(normal.tbBg, normal.refBg);
+        assert.equal(normal.bbBg, normal.refBg);
 
-        // Live native Low Power Mode toggle -> blur stripped + opaque --imp-surface-1.
+        // Live native Low Power Mode toggle -> [data-imp-glass] blur stripped + opaque --imp-surface-1.
         await evalAsync(`
           window.dispatchEvent(new CustomEvent(${JSON.stringify(ch)}, {
             detail: { token: ${JSON.stringify(tok)}, kind: 'constraints', payload: { lowData: false, lowPower: true } },
@@ -1798,15 +1793,15 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
         assert.equal(lowPower.bbBg, lowPower.refBg);
         assert.equal(lowPower.glBg, lowPower.refBg);
 
-        // Restore via native event -> blur returns; explicit data-low-power="false" keeps blur.
+        // Restore via native event -> [data-imp-glass] blur returns; explicit data-low-power="false" keeps blur.
         await evalAsync(`
           window.dispatchEvent(new CustomEvent(${JSON.stringify(ch)}, {
             detail: { token: ${JSON.stringify(tok)}, kind: 'constraints', payload: { lowData: false, lowPower: false } },
           }));
         `);
-        assert.match((await readChrome()).tbBf, /blur\(/);
+        assert.match((await readChrome()).glBf, /blur\(/);
         await evalAsync(`document.documentElement.setAttribute('data-low-power', 'false');`);
-        assert.match((await readChrome()).tbBf, /blur\(/);
+        assert.match((await readChrome()).glBf, /blur\(/);
         await evalAsync(`document.documentElement.removeAttribute('data-low-power');`);
 
         // Software compositor & reduced-transparency attributes.
@@ -1818,8 +1813,10 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
           const s = await readChrome();
           assert.equal(s.tbBf, 'none', attr);
           assert.equal(s.bbBf, 'none', attr);
+          assert.equal(s.glBf, 'none', attr);
           assert.equal(s.tbBg, s.refBg, attr);
           assert.equal(s.bbBg, s.refBg, attr);
+          assert.equal(s.glBg, s.refBg, attr);
           await evalAsync(`document.documentElement.removeAttribute(${JSON.stringify(attr)});`);
         }
 
@@ -1830,7 +1827,9 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
         const prt = await readChrome();
         assert.equal(prt.tbBf, 'none');
         assert.equal(prt.bbBf, 'none');
+        assert.equal(prt.glBf, 'none');
         assert.equal(prt.tbBg, prt.refBg);
+        assert.equal(prt.glBg, prt.refBg);
 
         // forced-colors: active preserves system Canvas/CanvasText (not clobbered by low-power rule).
         await cdp.send('Emulation.setEmulatedMedia', {

@@ -870,6 +870,20 @@ pub(crate) async fn handle_post_pair_web(
             resp.headers_mut().append(header::SET_COOKIE, hv);
         }
     }
+    if state.config.base_path.is_empty() {
+        if has_named_cookie(&headers, HOST_SESSION_COOKIE_NAME) {
+            let clear = strict_session_cookie_header("", 0, true, "");
+            if let Ok(hv) = HeaderValue::from_str(&clear) {
+                resp.headers_mut().append(header::SET_COOKIE, hv);
+            }
+        }
+        if has_named_cookie(&headers, HOST_DEVICE_COOKIE_NAME) {
+            let clear = strict_device_cookie_header("", 0, true, "");
+            if let Ok(hv) = HeaderValue::from_str(&clear) {
+                resp.headers_mut().append(header::SET_COOKIE, hv);
+            }
+        }
+    }
     Ok(resp)
 }
 

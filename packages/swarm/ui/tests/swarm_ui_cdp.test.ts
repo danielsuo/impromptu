@@ -3025,12 +3025,11 @@ describe('W4 packages/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP
       assert.equal(stCheck.wStuck, 'true', `agent detail Working on pins at ${w}x${h}`);
       assert.notEqual(stCheck.wBg, 'rgba(0, 0, 0, 0)', `agent detail sticky opaque bg at ${w}x${h}`);
       assert.notEqual(stCheck.wBorder, '0px', `agent detail stuck divider at ${w}x${h}`);
-      assert.ok(Math.abs(stCheck.wTopDelta - (ios ? 24 : 0)) <= 2, `agent detail sticky top delta at ${w}x${h} (ios=${ios}): got ${stCheck.wTopDelta}`);
+      assert.ok(Math.abs(stCheck.wTopDelta) <= 2, `agent detail sticky top delta matches canonical PWA at ${w}x${h} (ios=${ios}): got ${stCheck.wTopDelta}`);
       if (ios) {
-        assert.ok(stCheck.scrollPadTop >= 24 + stCheck.wH, `agent detail iOS scroll-padding-block-start (${stCheck.scrollPadTop}) includes reserve + stack (${24 + stCheck.wH})`);
-        assert.equal(stCheck.maskPos, 'absolute', 'agent detail iOS reserve mask positioned');
-        assert.equal(stCheck.maskH, '24px', 'agent detail iOS reserve mask height matches --imp-reserve-top');
-        assert.notEqual(stCheck.maskBg, 'rgba(0, 0, 0, 0)', 'agent detail iOS reserve mask opaque');
+        assert.ok(stCheck.scrollPadTop >= stCheck.wH, `agent detail scroll-padding-block-start (${stCheck.scrollPadTop}) includes stack (${stCheck.wH})`);
+        assert.notEqual(stCheck.maskPos, 'absolute', 'agent detail has no iOS-only reserve mask');
+        assert.notEqual(stCheck.maskH, '24px', 'agent detail ignores --imp-reserve-top mask fork');
       }
       assert.equal(stCheck.aStuck, 'true', `agent detail Recent activity pins after push-off at ${w}x${h}`);
       assert.equal(stCheck.wAfter, 'false', `agent detail Working on unsticks after push-off at ${w}x${h}`);

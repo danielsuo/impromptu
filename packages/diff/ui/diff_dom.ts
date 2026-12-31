@@ -915,7 +915,8 @@ export function bindSplitPref(splitEl: ImpSplit | null, pref: Signal<number>, si
 export function bindViewport(doc: Document, win: Window | null, signal: AbortSignal, onChange: (w: number, kb: boolean) => void): () => void {
   const sync = (): void => {
     const w = win?.innerWidth || 1280;
-    const kb = Number.parseFloat(win?.getComputedStyle(doc.documentElement).getPropertyValue('--imp-inset-kb').trim() ?? '0') > 0;
+    const kb = Boolean(doc.querySelector?.('imp-shell[data-kb-open]'))
+      || Number.parseFloat(win?.getComputedStyle(doc.documentElement).getPropertyValue('--imp-inset-kb').trim() ?? '0') > 0;
     onChange(w, kb);
   };
   win?.addEventListener('resize', sync, { passive: true, signal });

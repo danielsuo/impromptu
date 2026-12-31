@@ -10,7 +10,8 @@ use impromptu_store_http::{
     CommitRequest, DeviceAuthError, DeviceAuthStore, DeviceScope, DeviceSummary,
     DigestTokenAuthBackend, HelloResponse, IpCidr, PairExchangeInput, PairStartInput, Principal,
     StoreHttpConfig, StoreHttpHandle, StoreHttpServer, TokenGrant, TokenPairOutput,
-    DEVICE_COOKIE_NAME, REFRESH_GRACE_WINDOW_MS, SESSION_COOKIE_NAME,
+    DEVICE_COOKIE_NAME, HOST_DEVICE_COOKIE_NAME, HOST_SESSION_COOKIE_NAME,
+    REFRESH_GRACE_WINDOW_MS, SESSION_COOKIE_NAME,
 };
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
@@ -649,10 +650,18 @@ async fn pair_web_session_bridge_csrf_and_logout_lifecycle() {
         StatusCode::UNSUPPORTED_MEDIA_TYPE
     );
 
-    // Same-origin /api/auth/pair/web succeeds and sets HttpOnly; SameSite=Lax imp_ui_device cookie.
+    // Same-origin /api/auth/pair/web succeeds, sets HttpOnly; SameSite=Lax imp_ui_device cookie,
+    // and clears any stale imp_ui_session / __Host-imp_ui_{session,device} cookies at root so they
+    // cannot shadow the newly minted imp_ui_device cookie.
     let web_r = http
         .post(format!("{base}/api/auth/pair/web"))
         .header("origin", &origin)
+        .header(
+            header::COOKIE,
+            format!(
+                "{SESSION_COOKIE_NAME}=stale-s; {HOST_SESSION_COOKIE_NAME}=stale-hs; {HOST_DEVICE_COOKIE_NAME}=stale-hd"
+            ),
+        )
         .json(&json!({ "code": qr, "device_label": "Browser" }))
         .send()
         .await
@@ -673,6 +682,18 @@ async fn pair_web_session_bridge_csrf_and_logout_lifecycle() {
         extract_cookie_pair(&web_r, DEVICE_COOKIE_NAME).expect("imp_ui_device cookie");
     assert!(dev_set_cookie.contains("HttpOnly"));
     assert!(dev_set_cookie.contains("SameSite=Lax"));
+    for cleared_name in [SESSION_COOKIE_NAME, HOST_SESSION_COOKIE_NAME, HOST_DEVICE_COOKIE_NAME] {
+        let (val, hdr) = extract_cookie_pair(&web_r, cleared_name)
+            .unwrap_or_else(|| panic!("expected Set-Cookie clearing stale {cleared_name}"));
+        assert!(val.is_empty(), "expected empty cleared value for {cleared_name}, got {hdr}");
+        assert!(hdr.contains("Max-Age=0"), "expected Max-Age=0 for {cleared_name}, got {hdr}");
+        if cleared_name.starts_with("__Host-") {
+            assert!(
+                hdr.contains("HttpOnly") && hdr.contains("Secure") && hdr.contains("Path=/"),
+                "expected strict __Host- clear attributes for {cleared_name}, got {hdr}"
+            );
+        }
+    }
     let web_body = web_r.text().await.unwrap();
     assert!(!web_body.contains(&dev_cookie), "raw cookie never in JSON body");
 

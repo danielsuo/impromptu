@@ -1105,6 +1105,8 @@ describe('Settings Remote Access & Connect Phone QR pairing (task-433)', () => {
       assert.equal(sec.hidden, false);
       assert.equal(listCalls, 0);
       assert.equal(byPart(sec, 'devices-state')!.title, 'Connect via server URL');
+      assert.match(String(byPart(sec, 'devices-state')!.description ?? ''), /install the PWA/);
+      assert.doesNotMatch(String(byPart(sec, 'devices-state')!.description ?? ''), /iOS\/Android/);
       assert.equal(byAction(sec, 'show-server-qr')!.hidden, false);
       assert.equal(byAction(sec, 'copy-server-url')!.hidden, false);
       byAction(sec, 'show-server-qr')!.click();
@@ -1163,6 +1165,8 @@ describe('Settings Remote Access & Connect Phone QR pairing (task-433)', () => {
         byAction(sec, 'toggle-disclosure')!.click();
       }
       assert.equal(byPart(sec, 'devices-state')!.title, 'Device pairing is off');
+      assert.match(String(byPart(sec, 'devices-state')!.description ?? ''), /PWA on Android/);
+      assert.doesNotMatch(String(byPart(sec, 'devices-state')!.description ?? ''), /iOS\/Android/);
       assert.equal(byAction(sec, 'show-server-qr')!.hidden, true);
       ac.abort();
     }

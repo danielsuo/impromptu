@@ -946,39 +946,6 @@ export function applyFeedItemsPreservingFocus(
   return anchored;
 }
 
-/** Tracks `data-ios-flush` on iOS hosts without a CSS `:has()` subtree-invalidation rule. */
-export function bindIosFeedFlush(
-  doc: Document,
-  wrap: HTMLElement,
-  feed: HTMLElement,
-  sig: AbortSignal,
-): () => void {
-  const sync = (): void => {
-    if (doc.documentElement?.dataset?.['impHost'] !== 'ios') return;
-    let ok = !feed.hidden;
-    for (let c = feed.previousElementSibling; ok && c; c = c.previousElementSibling) {
-      if (!(c as HTMLElement).hidden && !c.matches('imp-tooltip, imp-dialog, [popover]')) ok = false;
-    }
-    wrap.toggleAttribute('data-ios-flush', ok);
-  };
-  if (doc.documentElement?.dataset?.['impHost'] === 'ios') {
-    sync();
-    if (typeof MutationObserver === 'function') {
-      const mo = new MutationObserver(() => { rebind(); sync(); });
-      const rebind = (): void => {
-        mo.disconnect();
-        mo.observe(wrap, { childList: true });
-        for (let c: Element | null = feed; c; c = c.previousElementSibling) {
-          mo.observe(c, { attributes: true, attributeFilter: ['hidden'] });
-        }
-      };
-      rebind();
-      sig.addEventListener('abort', () => mo.disconnect(), { once: true });
-    }
-  }
-  return sync;
-}
-
 function sameStringList(a: readonly string[], b: readonly string[]): boolean {
   if (a === b) return true;
   if (a.length !== b.length) return false;

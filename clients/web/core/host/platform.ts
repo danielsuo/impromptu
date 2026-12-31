@@ -250,7 +250,7 @@ const F = Object.freeze,
   SST = mkS('ready failed needs_rewarm invalidate'),
   SRN = mkS('no_session version_mismatch missing_asset boot_error schema_changed'),
   RST = mkS('acked conflict failed unknown not_found'),
-  FORB = mkS('__proto__ constructor prototype access_token refresh_token accessToken refreshToken relay_token revoke_secret sender_tag live_activity_token push_token private_key hpke_private_key proxy_headers auth_token imp_ui_session'),
+  FORB = mkS('__proto__ constructor prototype access_token refresh_token accessToken refreshToken relay_token revoke_secret sender_tag live_activity_token push_token private_key hpke_private_key proxy_headers auth_token imp_ui_session imp_ui_device __Host-imp_ui_session __Host-imp_ui_device'),
   B64 = /^[A-Za-z0-9+/]+={0,2}$/,
   MIME = /^[A-Za-z0-9.+-]+\/[A-Za-z0-9.+-]+$/,
   TE = typeof TextEncoder === 'function' ? new TextEncoder() : N,
@@ -643,10 +643,9 @@ export function detectBackgroundCapabilities(
       nativeBackground = hasAny(cs, 'background.v1 background.delta_v1 background.outbox_v1');
     return F({ ...base, surface: 'native', tier: 'native', nativePush, nativeBackground, pushSupported: nativePush, badging: nativeBackground });
   }
-  let mm = (q: string) => w?.matchMedia?.(`(display-mode: ${q})`)?.matches,
+  const mm = (q: string) => w?.matchMedia?.(`(display-mode: ${q})`)?.matches,
     standalone = !!(mm('standalone') || mm('minimal-ui') || (nv as unknown as Rec | null)?.standalone === !0),
-    ua = isS(nv?.userAgent) ? nv.userAgent : '',
-    isIos = /iP(?:hone|ad|od)/i.test(ua) || (/Macintosh/i.test(ua) && ((nv as { maxTouchPoints?: number } | null)?.maxTouchPoints ?? 0) > 1),
+    isIos = isIosNavigator(nv),
     hasSw = !!nv?.serviceWorker,
     hasPm = !!(hasSw && (reg?.pushManager || (w as unknown as Rec | null)?.PushManager)),
     badging = !!(isF((nv as unknown as Rec | null)?.setAppBadge) && isF((nv as unknown as Rec | null)?.clearAppBadge)),
@@ -659,6 +658,26 @@ export function detectBackgroundCapabilities(
     ...base, surface: standalone ? 'pwa' : 'browser', tier,
     pushSupported: hasPm, badging, backgroundSync, periodicSync, requiresInstall, suppressedWebPush: !1,
   });
+}
+
+/** Minimal navigator subset for shared UA/touch platform detection. */
+export interface NavigatorUaLike {
+  readonly userAgent?: string;
+  readonly maxTouchPoints?: number;
+  readonly userAgentData?: { readonly mobile?: boolean } | null;
+}
+
+function navUa(nv?: NavigatorUaLike | null): string { return isS(nv?.userAgent) ? nv.userAgent : ''; }
+/** Returns `true` for iOS and iPadOS (including desktop-mode iPadOS Safari/WKWebView). */
+export function isIosNavigator(nv?: NavigatorUaLike | null): boolean {
+  const ua = navUa(nv);
+  return /iP(?:hone|ad|od)/i.test(ua) || (/Macintosh/i.test(ua) && (nv?.maxTouchPoints ?? 0) > 1);
+}
+/** Returns `true` for embedded Android/legacy-Capacitor WebView user agents. */
+export function isWebViewNavigator(nv?: NavigatorUaLike | null): boolean { return /\bwv\b|Capacitor/i.test(navUa(nv)); }
+/** Returns `true` for mobile/tablet browsers (Android, iOS/iPadOS, `Mobi*`, WebView, or `userAgentData.mobile`). */
+export function isMobileNavigator(nv?: NavigatorUaLike | null): boolean {
+  return nv?.userAgentData?.mobile === !0 || /Mobi|Android/i.test(navUa(nv)) || isIosNavigator(nv) || isWebViewNavigator(nv);
 }
 
 let def: PlatformAdapter | null = N;

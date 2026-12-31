@@ -24,7 +24,7 @@
 - `ui/core/format.js`: escapeApprovalText, formatBytes (+11)
 - `ui/core/gesture.js`: attachDrag, attachLongPress (+9)
 - `ui/core/host/client.js`: buildReadCoalesceKey, createFetchEventSource (+6)
-- `ui/core/host/platform.js`: createPlatformAdapter, detectBackgroundCapabilities (+4)
+- `ui/core/host/platform.js`: createPlatformAdapter, detectBackgroundCapabilities (+7)
 - `ui/core/host/sse_worker.js`: abErr, buildEventsUrl (+19)
 - `ui/core/host/store.js`: createStoreTransport, isValidClientOpId
 - `ui/core/host/sw.js`: instanceCachePrefix, isNativeZoneAOrigin (+2)

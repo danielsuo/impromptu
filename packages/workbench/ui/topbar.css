@@ -20,50 +20,6 @@
     min-inline-size: 0;
   }
 
-  /* Native iOS edge-to-edge header: bleed frosted glass behind 0..safeTop; keep controls >= safeTop. */
-  html[data-imp-host='ios'] #pane-topbar {
-    min-block-size: calc(var(--imp-touch-min) + var(--imp-border-width));
-  }
-
-  html[data-imp-host='ios'] #pane-topbar .imp-wb-topbar {
-    min-block-size: var(--imp-touch-min);
-    padding-block: 0;
-  }
-
-  @supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
-    html[data-imp-host='ios'] #pane-topbar {
-      background: color-mix(in oklab, var(--imp-surface-1) 52%, transparent);
-      border-block-end-color: color-mix(in oklab, var(--imp-border-subtle) 65%, transparent);
-      -webkit-backdrop-filter: blur(12px) saturate(180%);
-      backdrop-filter: blur(12px) saturate(180%);
-    }
-  }
-
-  @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
-    html[data-imp-host='ios'] #pane-topbar {
-      background: var(--imp-surface-1);
-      border-block-end-color: var(--imp-border-subtle);
-      -webkit-backdrop-filter: none;
-      backdrop-filter: none;
-    }
-  }
-
-  html[data-imp-host='ios'][data-contrast='more'] #pane-topbar {
-    background: var(--imp-surface-1);
-    border-block-end-color: var(--imp-border-subtle);
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-  }
-
-  @media (forced-colors: active) {
-    html[data-imp-host='ios'] #pane-topbar {
-      background: Canvas;
-      border-block-end-color: CanvasText;
-      -webkit-backdrop-filter: none;
-      backdrop-filter: none;
-    }
-  }
-
   .imp-wb-topbar-title {
     display: flex;
     align-items: center;

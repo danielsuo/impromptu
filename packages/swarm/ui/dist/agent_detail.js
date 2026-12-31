@@ -31,8 +31,6 @@ export function projectAgentDetail(Q){let a=ee(Q.requested)||Q.requested.trim(),
 let bt=0;
 const t=new WeakSet,n=`@layer widgets{
 .swarm-agent-detail{scroll-padding-block-start:calc(var(--_sticky-base,0px) + var(--_sticky-stack-h,0px) + var(--imp-space-1))}
-html[data-imp-host='ios'] [data-slot='main'] .swarm-agents:not(:has(> .swarm-agents-bar:not([hidden]))) imp-scroll.swarm-agent-detail{--_sticky-base:var(--imp-reserve-top,0px);scroll-padding-block-start:calc(var(--imp-reserve-top,0px) + var(--_sticky-stack-h,0px) + var(--imp-space-1))}
-html[data-imp-host='ios'] [data-slot='main'] .swarm-agents:not(:has(> .swarm-agents-bar:not([hidden]))) .swarm-agent-section-head.imp-section-sticky-head[data-imp-sticky-stuck='true'][data-imp-sticky-level='1']:not([data-imp-sticky-trail])::before{content:'';position:absolute;inset-block-end:100%;inset-inline:calc(-1 * var(--imp-space-4));block-size:var(--imp-reserve-top,0px);background-color:var(--_sticky-bg,var(--imp-surface-2));pointer-events:none}
 .swarm-agent-detail section[data-imp-sticky-section]{overflow:visible}
 .swarm-agent-section-head.imp-section-sticky-head{--_sticky-bg:var(--imp-surface-2);padding-block:var(--imp-space-1)}
 .swarm-agent-pane .swarm-agent-section-head.imp-section-sticky-head{--_sticky-bg:var(--imp-surface-1)}

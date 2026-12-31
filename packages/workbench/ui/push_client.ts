@@ -176,7 +176,8 @@ const FORBIDDEN_BRIDGE_KEYS = new Set([
   'access_token', 'refresh_token', 'accessToken', 'refreshToken',
   'relay_token', 'revoke_secret', 'sender_tag', 'live_activity_token',
   'push_token', 'private_key', 'hpke_private_key', 'proxy_headers',
-  'auth_token', 'imp_ui_session',
+  'auth_token', 'imp_ui_session', 'imp_ui_device',
+  '__Host-imp_ui_session', '__Host-imp_ui_device',
 ]);
 const UTF8_ENC = typeof TextEncoder === 'function' ? new TextEncoder() : null;
 const utf8Len = (s: string): number => UTF8_ENC ? UTF8_ENC.encode(s).byteLength : s.length * 3;
@@ -1432,6 +1433,26 @@ export function createPushController(opts: PushControllerOptions): PushControlle
   };
 
   const enable = async (mode?: PushMode): Promise<boolean> => {
+    const notifApi = (win as unknown as { Notification?: { permission?: string; requestPermission?(): Promise<string> } } | null)?.Notification;
+    // Request permission synchronously inside the user gesture before awaiting SW/network
+    // discovery so Safari/iOS PWA does not expire transient user activation.
+    let earlyPerm: Promise<string | undefined> | null = null;
+    if (
+      platform.kind === 'web'
+      && !isFrame()
+      && snap.tier === 'webpush'
+      && snap.serverSupportsWebPush
+      && discovery.webpushVapidPubkey
+      && notifApi
+      && notifApi.permission !== 'granted'
+      && typeof notifApi.requestPermission === 'function'
+    ) {
+      try {
+        earlyPerm = Promise.resolve(notifApi.requestPermission()).catch(() => 'denied');
+      } catch {
+        earlyPerm = Promise.resolve('denied');
+      }
+    }
     const cur = await computeSnapshot();
     if (cur.surface === 'frame') return false;
     if (cur.tier === 'native') {
@@ -1446,11 +1467,10 @@ export function createPushController(opts: PushControllerOptions): PushControlle
       return ok;
     }
     if (cur.tier !== 'webpush' || !cur.serverSupportsWebPush || !discovery.webpushVapidPubkey) return false;
-    const notifApi = (win as unknown as { Notification?: { permission?: string; requestPermission?(): Promise<string> } } | null)?.Notification;
     if (!notifApi) return false;
     let perm = notifApi.permission;
     if (perm !== 'granted') {
-      perm = await notifApi.requestPermission?.().catch(() => 'denied');
+      perm = earlyPerm ? await earlyPerm : await notifApi.requestPermission?.().catch(() => 'denied');
     }
     if (perm !== 'granted') {
       await computeSnapshot();

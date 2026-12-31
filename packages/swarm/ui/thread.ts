@@ -92,7 +92,6 @@ import {
   SWARM_THREAD_MANIFEST,
   acquireSwarmBus,
   applyFeedItemsPreservingFocus,
-  bindIosFeedFlush,
   attachControlTooltip,
   bindSwarmResumeSync,
   collectGraphEdges,
@@ -386,7 +385,6 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
     repliesTailEl.textContent = 'Loading replies…';
     const loader = createDelayedLoader(doc, 3, true, sig, wrap);
     wrap.append(header, prov.bar, offlineOlderEl, loader.el, stateCard, feed, repliesTailEl, activityBar.el);
-    bindIosFeedFlush(doc, wrap, feed, sig);
     const updateLayoutAttr = (): void => {
       const layout = resolveThreadLayout(win?.innerWidth ?? 1280);
       const inShell = Boolean(root.closest('[data-widget="workbench.shell"]'));

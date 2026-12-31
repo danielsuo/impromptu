@@ -3,7 +3,7 @@
 
 import { createImpClient, type ImpClient } from '@imp/core/host/client';
 import type { ConnectionState, WireDomainRevDelta } from '@imp/core/host/store';
-import { createPlatformAdapter } from '@imp/core/host/platform';
+import { createPlatformAdapter, isMobileNavigator } from '@imp/core/host/platform';
 import type {
   BootSnapshot,
   CachedBlobRecord,
@@ -223,15 +223,12 @@ export interface MobileBlobBudgetEnv {
   readonly navigator?: MobileBlobBudgetNavigatorLike | null;
 }
 
-const MOBILE_UA_RE = /Android|iPhone|iPad|iPod|Mobile|\bwv\b|Capacitor/i;
-
 /** Returns `true` for native mobile `PlatformAdapter` shells and mobile/tablet browser environments. */
 export function isMobileBlobEnvironment(env: MobileBlobBudgetEnv = {}): boolean {
   const hasWin = 'window' in env, w = hasWin ? (env.window ?? null) : ((globalThis as { readonly window?: MobileBlobBudgetWindowLike }).window ?? null);
   if (createPlatformAdapter('host' in env ? { host: env.host, window: null, document: null, navigator: null } : { window: isObj(w) ? (w as unknown as Window) : null, document: null, navigator: null }).kind !== 'web') return true;
-  const nav = 'navigator' in env ? (env.navigator ?? null) : (w?.navigator ?? (hasWin ? null : ((globalThis as { readonly navigator?: MobileBlobBudgetNavigatorLike }).navigator ?? null))),
-    ua = isStr(nav?.userAgent) ? nav.userAgent : '';
-  if (nav?.userAgentData?.mobile === true || MOBILE_UA_RE.test(ua) || (typeof nav?.maxTouchPoints === 'number' && nav.maxTouchPoints > 1 && /Macintosh/i.test(ua))) return true;
+  const nav = 'navigator' in env ? (env.navigator ?? null) : (w?.navigator ?? (hasWin ? null : ((globalThis as { readonly navigator?: MobileBlobBudgetNavigatorLike }).navigator ?? null)));
+  if (isMobileNavigator(nav)) return true;
   try { return w?.matchMedia?.('(pointer: coarse)').matches === true; } catch { return false; }
 }
 

@@ -878,6 +878,12 @@ describe('iOS WKWebsiteDataStore offline shell warmer & Zone B bridge', () => {
     assert.equal(reloads, 0);
     assert.equal(resumes, 0);
 
+    // shell.ts nativeRefreshSession must not collapse rejections into false (F5) and disables
+    // SharedWorker read coalescing on native hosts (F23).
+    const shellSrc = readFileSync(resolve(WB_UI, 'shell.ts'), 'utf8');
+    assert.doesNotMatch(shellSrc, /platformAdapter\.auth\.refreshSession\(\)\)\.catch\(/);
+    assert.match(shellSrc, /isNativeHost \? \{ useSharedWorker: false \}/);
+
     // Reply send treats native refreshSession network_error as retryable (keeps outbox entry queued).
     const backend = shellMod.createHttpWorkbenchBackend(cl);
     const sendRes = await backend.commitReply({
@@ -966,12 +972,16 @@ describe('iOS WKWebsiteDataStore offline shell warmer & Zone B bridge', () => {
 
     assert.equal(css.get('--imp-inset-top'), '44px');
     assert.equal(css.get('--imp-inset-bottom'), '34px');
-    assert.equal(css.get('--imp-inset-kb'), '0px');
+    // ios_shell_warm never writes --imp-inset-kb; <imp-shell> (visualViewport) owns keyboard sizing.
+    assert.equal(css.get('--imp-inset-kb'), undefined);
     native.emitInsets({ top: 44, right: 0, bottom: 34, left: 0, keyboard: 310 });
-    assert.equal(css.get('--imp-inset-kb'), '310px');
-    // Native's bootstrap script sets --imp-inset-* before firing onChange; still notify shell layout.
+    assert.equal(css.get('--imp-inset-kb'), undefined);
+    assert.equal(log.at(-1), 'insets:310');
+    // Existing TestFlight bootstrap scripts may set --imp-inset-kb before firing onChange;
+    // leave it untouched and still notify shell layout.
     css.set('--imp-inset-kb', '0px');
     native.emitInsets({ top: 44, right: 0, bottom: 34, left: 0, keyboard: 0 });
+    assert.equal(css.get('--imp-inset-kb'), '0px');
     assert.equal(log.at(-1), 'insets:0');
 
     // Deep links buffer until markReady(), normalize routes domain-freely, and reject malformed tokens
@@ -1575,13 +1585,14 @@ describe('iOS WKWebsiteDataStore offline shell warmer & Zone B bridge', () => {
       setTimer: oldClock.setTimer,
       clearTimer: oldClock.clearTimer,
     });
-    // resize before raw insets(336) -> 0px; blur-before-expand -> re-focus stays 0px (no baseline poisoning).
+    // Raw insets(336) from an older host must never write/clobber --imp-inset-kb (stays host-set 0px or unset).
     oldVp.activeTag = 'INPUT';
     oldVp.h = 508;
     oldVp.vvH = 508;
     oldWin.dispatchEvent(new Event('resize'));
     oldNative.emitInsets({ top: 44, right: 0, bottom: 34, left: 0, keyboard: 336 });
-    assert.equal(oldCss.get('--imp-inset-kb'), '0px');
+    assert.equal(oldCss.get('--imp-inset-kb'), undefined);
+    oldCss.set('--imp-inset-kb', '0px');
     oldVp.activeTag = '';
     oldNative.emitInsets({ top: 44, right: 0, bottom: 34, left: 0, keyboard: 0 });
     oldVp.activeTag = 'INPUT';

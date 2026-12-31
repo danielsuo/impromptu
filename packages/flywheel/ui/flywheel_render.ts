@@ -4395,10 +4395,7 @@ export class ImpFlywheelView extends HTMLElement {
 
   private _sB(): void {
     const sc = this._sc; if (!sc) return;
-    const d = this.ownerDocument, ios = d.documentElement?.dataset?.['impHost'] === 'ios';
-    const sh = this.closest?.<HTMLElement>('[data-safe-work-rect]');
-    const rt = ios ? (Number.parseFloat(sh?.style?.getPropertyValue('--imp-reserve-top') || d.documentElement?.style?.getPropertyValue('--imp-reserve-top') || '') || 0) : 0;
-    const v = `${Math.round(((this._c ? this._b0H : 0) + Math.max(0, rt)) * 10) / 10}px`;
+    const v = `${Math.round((this._c ? this._b0H : 0) * 10) / 10}px`;
     if (sc.style.getPropertyValue('--_sticky-base') !== v) sc.style.setProperty('--_sticky-base', v);
   }
 

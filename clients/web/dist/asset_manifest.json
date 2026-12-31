@@ -1,12 +1,12 @@
 {
-  "asset_manifest_hash": "c34b93431535d1e7",
+  "asset_manifest_hash": "261c668c0cec29c3",
   "assets": {
     "ui/boot.css": {
-      "bytes": 11345,
-      "gzip_bytes": 2897,
+      "bytes": 9960,
+      "gzip_bytes": 2809,
       "mime": "text/css; charset=utf-8",
-      "sha16": "74ea2d10c024e983",
-      "sha256": "74ea2d10c024e9835d782da325140d0129f6e8f6aa627ad28e4ba8f2fcd78699"
+      "sha16": "6c1906f3f1563906",
+      "sha256": "6c1906f3f15639065ee17029f0bb56b65b9d9526ec30971254e829b7db005eef"
     },
     "ui/boot.js": {
       "bytes": 3808,
@@ -968,18 +968,18 @@
       "sha256": "257345673b6317abdf03d1237631c1a0e1c9d0c9ca73ec18da8a18e286ee8d45"
     },
     "ui/core/host/client.js": {
-      "bytes": 10142,
-      "gzip_bytes": 4907,
+      "bytes": 10159,
+      "gzip_bytes": 4906,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "8fec75ceac283741",
-      "sha256": "8fec75ceac28374122e06c9ba1b3abbff5b1845f6f8840604aa07c10236cee44"
+      "sha16": "8601e745202887b6",
+      "sha256": "8601e745202887b60550bf8d050dc2397835467cc1a69dca8ca040acd25b3ae8"
     },
     "ui/core/host/platform.js": {
-      "bytes": 14679,
-      "gzip_bytes": 6294,
+      "bytes": 15011,
+      "gzip_bytes": 6418,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "d929cc3624ce2b0b",
-      "sha256": "d929cc3624ce2b0b66a858d1e79b66bfb3e80f8ca7fe182d764acc9d65df5748"
+      "sha16": "5205807d71294dde",
+      "sha256": "5205807d71294ddeeb8cbdcba6a22301374be843251e9665cfe03fd1c0bd00c6"
     },
     "ui/core/host/sse_worker.js": {
       "bytes": 18597,
@@ -1003,11 +1003,11 @@
       "sha256": "900069f79fbaea33437b7a4b0876ac99404f28f086def98f6b4fbf5196cf64f5"
     },
     "ui/core/idb.js": {
-      "bytes": 21525,
-      "gzip_bytes": 9279,
+      "bytes": 21590,
+      "gzip_bytes": 9326,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "a534467510019189",
-      "sha256": "a53446751001918995d08de27e33ae276deec009ac51a3fca242a0cfed227736"
+      "sha16": "170a3ec66cf2a025",
+      "sha256": "170a3ec66cf2a025e6621349079645c376cab89df9ddefd81ca8b9278b43f16c"
     },
     "ui/core/key.js": {
       "bytes": 20912,
@@ -1185,11 +1185,11 @@
       "sha256": "fcab7bf6ebabf7aedbd23bc46f8b03b3b920fb1bab00cab665a5c6cb3b0144a1"
     },
     "ui/theme/base.css": {
-      "bytes": 13462,
-      "gzip_bytes": 3520,
+      "bytes": 11701,
+      "gzip_bytes": 3359,
       "mime": "text/css; charset=utf-8",
-      "sha16": "9508dc16627090e4",
-      "sha256": "9508dc16627090e4ce1d188c30a86bc4fde8d1c79578b447bcb702d1b3e50876"
+      "sha16": "2d7614da0ae2e413",
+      "sha256": "2d7614da0ae2e4139abfa076a3d6c8cc7d0ed20954a19202f050b4ba92e6343c"
     },
     "ui/theme/index.css": {
       "bytes": 406,
@@ -1227,11 +1227,11 @@
       "sha256": "21807321071c8877bbc9e91775d046b8b641048b80d77ca8e0973775b96cbc49"
     },
     "ui/theme/theme.js": {
-      "bytes": 49384,
-      "gzip_bytes": 14635,
+      "bytes": 49981,
+      "gzip_bytes": 14809,
       "mime": "text/javascript; charset=utf-8",
-      "sha16": "22b8620a4ffe79aa",
-      "sha256": "22b8620a4ffe79aac45ffccb5f176c52dcb673849821546736bbd29b5f78eae6"
+      "sha16": "5054278658c032e7",
+      "sha256": "5054278658c032e7463787b2283c6b81492e0202ca3fe281d8d2019b0bd6c257"
     },
     "ui/theme/themes/default.css": {
       "bytes": 3421,
@@ -1281,11 +1281,11 @@
       "bytes": 16222,
       "gzip_bytes": 5465,
       "mime": "text/plain; charset=utf-8",
-      "sha16": "84022020112e45ce",
-      "sha256": "84022020112e45ce1e991f9d03b7ace7ac1f0913e333bbc96e850e9b68cd0b9f"
+      "sha16": "a05d42a2bbd5b415",
+      "sha256": "a05d42a2bbd5b415b8f3f3b69e24432a7fe211347d37d55d778ab433a9634f8a"
     }
   },
   "schema_version": 1,
-  "theme_bootstrap": "(()=>{try{const r=document.documentElement;let s=null;try{s=localStorage.getItem(\"imp:theme\");}catch{}\nconst t=s?s.trim():'',d=!t?{}:t==='light'||t==='dark'?{theme:'default',scheme:t}:JSON.parse(t);if(!d||typeof d!=='object')return;\nconst id=typeof d.theme==='string'?d.theme:d.id,domTh=r.getAttribute('data-theme');if(typeof id==='string'&&/^[a-z][a-z0-9-]{1,31}$/.test(id))r.setAttribute('data-theme',id);else if(!t&&!domTh)r.setAttribute('data-theme','terminal-one-dark');\nconst sc=d.scheme??d.colorScheme,domSc=r.getAttribute('data-scheme');if(sc==='light'||sc==='dark'){r.setAttribute('data-scheme',sc);r.style.colorScheme=sc;}else if(t){r.removeAttribute('data-scheme');r.style.colorScheme='light dark';}else if(domSc==='light'||domSc==='dark'){r.style.colorScheme=domSc;}else if(!domTh){r.setAttribute('data-scheme','dark');r.style.colorScheme='dark';}\nif(d.contrast==='more'||d.contrast==='normal')r.setAttribute('data-contrast',d.contrast);\nconst cl=(v,a,b)=>Math.round(Math.min(b,Math.max(a,v))*1e3)/1e3;\nif(typeof d.density==='number'&&Number.isFinite(d.density))r.style.setProperty('--imp-density',String(cl(d.density,0.8,1.25)));\nif(typeof d.textScale==='number'&&Number.isFinite(d.textScale))r.style.setProperty('--imp-text-scale',String(cl(d.textScale,0.85,2)));\nconst m=typeof d.motionScale==='number'&&Number.isFinite(d.motionScale)?cl(d.motionScale,0,10):d.reducedMotion===true?0:d.reducedMotion===false?1:null;\nif(m!==null){r.setAttribute('data-motion',m===0?'reduce':'full');r.style.setProperty('--imp-motion-scale',String(m));}\nconst b={more:['#ffffff','#050607'],default:['#fbfbfa','#101012'],'warm-paper':['#f7f3ed','#17130f'],terminal:['#f2f5f4','#0c1110'],'terminal-one-dark':['#f3f4f6','#282c34']},k=r.getAttribute('data-theme')||'terminal-one-dark',th=Object.hasOwn(b,k)?k:'default',rs=r.getAttribute('data-scheme'),dk=sc==='dark'||(sc!=='light'&&rs==='dark')||(sc!=='light'&&rs!=='light'&&typeof matchMedia==='function'&&matchMedia('(prefers-color-scheme:dark)').matches),hc=d.contrast==='more'||(d.contrast!=='normal'&&typeof matchMedia==='function'&&matchMedia('(prefers-contrast:more)').matches),hex=(hc?b.more:b[th])[dk?1:0],cs=sc==='light'||sc==='dark'?sc:rs==='light'||rs==='dark'?rs:'light dark';if(typeof document.querySelectorAll==='function'){const ms=document.querySelectorAll('meta[name=\"theme-color\"]');if(ms.length){ms[0].removeAttribute?.('media');ms[0].setAttribute('content',hex);for(let i=1;i<ms.length;i++)ms[i].remove?.();}}if(typeof document.querySelector==='function'){const cm=document.querySelector('meta[name=\"color-scheme\"]'),ml=document.querySelector('link[rel=\"manifest\"]');if(cm)cm.setAttribute('content',cs);if(ml)ml.setAttribute('href','/manifest.webmanifest?theme='+th+'&scheme='+(dk?'dark':'light')+'&contrast='+(hc?'more':'normal'));}if(t&&typeof document.cookie==='string')document.cookie='imp_theme='+th+'.'+(sc==='light'||sc==='dark'?sc:'system')+'.'+(d.contrast==='normal'||d.contrast==='more'?d.contrast:'system')+'.'+(dk?'d':'l')+';path=/;max-age=31536000;SameSite=Lax';\n}catch{}})();",
-  "ui_version": "c34b93431535d1e7"
+  "theme_bootstrap": "(()=>{try{const r=document.documentElement;let s=null;try{s=localStorage.getItem(\"imp:theme\");}catch{}\nconst t=s?s.trim():'',d=!t?{}:t==='light'||t==='dark'?{theme:'default',scheme:t}:JSON.parse(t);if(!d||typeof d!=='object')return;\nconst id=typeof d.theme==='string'?d.theme:d.id,domTh=r.getAttribute('data-theme');if(typeof id==='string'&&/^[a-z][a-z0-9-]{1,31}$/.test(id))r.setAttribute('data-theme',id);else if(!t&&!domTh)r.setAttribute('data-theme','terminal-one-dark');\nconst sc=d.scheme??d.colorScheme,domSc=r.getAttribute('data-scheme');if(sc==='light'||sc==='dark'){r.setAttribute('data-scheme',sc);r.style.colorScheme=sc;}else if(t){r.removeAttribute('data-scheme');r.style.colorScheme='light dark';}else if(domSc==='light'||domSc==='dark'){r.style.colorScheme=domSc;}else if(!domTh){r.setAttribute('data-scheme','dark');r.style.colorScheme='dark';}\nif(d.contrast==='more'||d.contrast==='normal')r.setAttribute('data-contrast',d.contrast);\nconst cl=(v,a,b)=>Math.round(Math.min(b,Math.max(a,v))*1e3)/1e3;\nif(typeof d.density==='number'&&Number.isFinite(d.density))r.style.setProperty('--imp-density',String(cl(d.density,0.8,1.25)));\nif(typeof d.textScale==='number'&&Number.isFinite(d.textScale))r.style.setProperty('--imp-text-scale',String(cl(d.textScale,0.85,2)));\nconst m=typeof d.motionScale==='number'&&Number.isFinite(d.motionScale)?cl(d.motionScale,0,10):d.reducedMotion===true?0:d.reducedMotion===false?1:null;\nif(m!==null){r.setAttribute('data-motion',m===0?'reduce':'full');r.style.setProperty('--imp-motion-scale',String(m));}\nconst b={more:['#ffffff','#050607'],default:['#fbfbfa','#101012'],'warm-paper':['#f7f3ed','#17130f'],terminal:['#f2f5f4','#0c1110'],'terminal-one-dark':['#f3f4f6','#282c34']},k=r.getAttribute('data-theme')||'terminal-one-dark',th=Object.hasOwn(b,k)?k:'default',rs=r.getAttribute('data-scheme'),dk=sc==='dark'||(sc!=='light'&&rs==='dark')||(sc!=='light'&&rs!=='light'&&typeof matchMedia==='function'&&matchMedia('(prefers-color-scheme:dark)').matches),hc=d.contrast==='more'||(d.contrast!=='normal'&&typeof matchMedia==='function'&&matchMedia('(prefers-contrast:more)').matches),hex=(hc?b.more:b[th])[dk?1:0],cs=sc==='light'||sc==='dark'?sc:rs==='light'||rs==='dark'?rs:'light dark';if(typeof document.querySelectorAll==='function'){const ms=document.querySelectorAll('meta[name=\"theme-color\"]');if(ms.length){ms[0].removeAttribute?.('media');ms[0].setAttribute('content',hex);for(let i=1;i<ms.length;i++)ms[i].remove?.();}}if(typeof document.querySelector==='function'){const cm=document.querySelector('meta[name=\"color-scheme\"]'),sb=document.querySelector('meta[name=\"apple-mobile-web-app-status-bar-style\"]'),ml=document.querySelector('link[rel=\"manifest\"]');if(cm)cm.setAttribute('content',cs);if(sb)sb.setAttribute('content','default');if(ml){const mp=(ml.getAttribute('href')||'').split(/[?#]/,1)[0]||((document.querySelector('meta[name=\"imp-base-path\"]')?.getAttribute('content')||'').replace(/\\/+$/,'')+'/manifest.webmanifest');ml.setAttribute('href',mp+'?theme='+th+'&scheme='+(dk?'dark':'light')+'&contrast='+(hc?'more':'normal'));}}if(t&&typeof document.cookie==='string')document.cookie='imp_theme='+th+'.'+(sc==='light'||sc==='dark'?sc:'system')+'.'+(d.contrast==='normal'||d.contrast==='more'?d.contrast:'system')+'.'+(dk?'d':'l')+';path=/;max-age=31536000;SameSite=Lax';\n}catch{}})();",
+  "ui_version": "261c668c0cec29c3"
 }

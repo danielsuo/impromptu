@@ -4212,11 +4212,15 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     shotLabel.dataset['part'] = 'shot-label';
     shotToggle.append(shotChevron, shotLabel);
 
+    // Keep visually hidden (not display:none/inert) so iOS WKWebView & Safari reliably present
+    // the photo/file picker and deliver change/cancel events (matching omnibox.ts).
     const fileInput = doc.createElement('input');
     fileInput.type = 'file';
     fileInput.accept = 'image/png,image/jpeg,image/webp,image/gif';
     fileInput.multiple = true;
-    fileInput.hidden = true;
+    fileInput.className = 'imp-wb-fb-file-input';
+    fileInput.tabIndex = -1;
+    fileInput.setAttribute('aria-hidden', 'true');
     fileInput.dataset['part'] = 'file-input';
 
     const makeIconBtn = (

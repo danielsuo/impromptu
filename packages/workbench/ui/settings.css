@@ -18,28 +18,6 @@
     background: var(--imp-surface-2);
   }
 
-  html[data-imp-host='ios'] [data-slot='main'] .imp-wb-settings {
-    box-sizing: border-box;
-    padding-block-start: var(--imp-reserve-top, 0px);
-    scroll-padding-block-start: calc(max(var(--imp-reserve-top, 0px), var(--_sticky-base, var(--imp-sticky-base, 0px))) + var(--_sticky-stack-h, 0px) + var(--imp-space-1));
-  }
-
-  html[data-imp-host='ios'] [data-slot='main'] .imp-wb-settings > .imp-wb-settings-head::before,
-  html[data-imp-host='ios'] [data-slot='main'] .imp-wb-settings:has(> .imp-wb-settings-head[hidden])
-    :is(.imp-section-sticky-head, imp-section[sticky][open] > [data-part='header'])[data-imp-sticky-stuck='true'][data-imp-sticky-level='1']::before {
-    content: '';
-    position: absolute;
-    inset-block-end: 100%;
-    inset-inline: calc(-1 * var(--imp-space-4));
-    block-size: var(--imp-reserve-top, 0px);
-    background-color: var(--_sticky-bg, var(--imp-surface-2));
-    pointer-events: none;
-  }
-
-  html[data-imp-host='ios'] [data-slot='main'] .imp-wb-settings > .imp-wb-settings-head::before {
-    inset-inline: 0;
-  }
-
   .imp-wb-settings:focus-visible {
     outline-offset: -2px;
   }

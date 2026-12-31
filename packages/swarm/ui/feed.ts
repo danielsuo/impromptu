@@ -103,7 +103,6 @@ import {
   attachControlTooltip,
   attachFeedThreadUnread,
   bindBusLocalReady,
-  bindIosFeedFlush,
   bindSwarmResumeSync,
   clearAckedSends,
   collectGraphEdges,
@@ -377,7 +376,6 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     const offlineOlderEl = createOfflineOlderNote(doc);
     const loader = createDelayedLoader(doc, 4, true, sig, wrap);
     wrap.append(feedBar, offlineOlderEl, loader.el, stateCard, feed);
-    const syncIosFlush = bindIosFeedFlush(doc, wrap, feed, sig);
     root.replaceChildren(wrap);
     if (wantWaitingChip) {
       void import('./search_tags.js').then((m) => {
@@ -1149,7 +1147,6 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
         focusKey,
         usedDivider: vm.divCur,
         applyItems: (ro) => {
-          syncIosFlush();
           if (lastRowsRef === rows) return;
           lastRowsRef = rows;
           const anchored = applyFeedItemsPreservingFocus(doc, feed, vm.built.rows, ro);

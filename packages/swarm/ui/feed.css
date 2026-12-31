@@ -1,22 +1,4 @@
 @layer widgets {
-  html[data-imp-host='ios'] [data-slot='main'] :is(:is(.swarm-feed, .swarm-thread)[data-ios-flush], .swarm-agents:not(:has(> .swarm-agents-bar:not([hidden])))) {
-    padding-block-start: 0;
-    > imp-feed .imp-feed-scroll,
-    .swarm-agents-list,
-    .swarm-agent-detail {
-      scroll-padding-block-start: var(--imp-reserve-top, 0px);
-    }
-
-    > imp-feed .imp-feed-log,
-    .swarm-agents-list {
-      padding-block-start: calc(var(--imp-space-1) + var(--imp-reserve-top, 0px));
-    }
-
-    > imp-feed .imp-feed-empty { padding-block-start: var(--imp-reserve-top, 0px); }
-
-    .swarm-agent-detail > imp-stack { padding-block-start: calc(var(--imp-space-3) + var(--imp-reserve-top, 0px)); }
-  }
-
   @scope (.swarm-feed) to (imp-frame, imp-markdown, imp-dialog) {
     :scope {
       position: relative;

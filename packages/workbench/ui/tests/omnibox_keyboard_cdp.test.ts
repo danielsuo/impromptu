@@ -1579,6 +1579,9 @@ new PerformanceObserver((l) => {
             bbPadBottom: string;
             insetBottom: string;
             mainPadTop: number;
+            mainTop: number;
+            tbBf: string;
+            bbBf: string;
             header: Box;
             bottombar: Box;
             omnibox: Box;
@@ -1617,6 +1620,9 @@ new PerformanceObserver((l) => {
               bbPadBottom: getComputedStyle(bb).paddingBlockEnd,
               insetBottom: getComputedStyle(document.documentElement).getPropertyValue('--imp-inset-bottom').trim(),
               mainPadTop: slotChild ? parseFloat(getComputedStyle(slotChild).paddingBlockStart) : -1,
+              mainTop: document.querySelector('[data-slot="main"]')?.getBoundingClientRect().top ?? -1,
+              tbBf: getComputedStyle(tb).backdropFilter,
+              bbBf: getComputedStyle(bb).backdropFilter,
               header: box(tb),
               bottombar: box(bb),
               omnibox: box(om),
@@ -1634,7 +1640,11 @@ new PerformanceObserver((l) => {
           assert.equal(baseline.kbOpen, false);
           assert.equal(baseline.navHidden, false);
           assert.equal(baseline.insetBottom, '34px');
-          assert.ok(Number(baseline.bbPadBottom.replace(/px$/, '')) > 0, `expected safe-area bottom chin, got ${baseline.bbPadBottom}`);
+          assert.equal(baseline.bbPadBottom, '34px', 'iOS matches canonical PWA safe-area bottom chin');
+          assert.equal(baseline.mainTop, baseline.header.bottom, 'iOS main sits in canonical PWA grid-row 2 below topbar');
+          assert.equal(baseline.mainPadTop, 0, 'iOS main slot child has no reserve-top padding fork');
+          assert.equal(baseline.tbBf, 'none', 'iOS topbar matches canonical opaque PWA chrome');
+          assert.equal(baseline.bbBf, 'none', 'iOS bottombar matches canonical opaque PWA chrome');
 
           // Mode A: 3 cycles of interactive-widget=resizes-content (844 -> 508, partial 608, emoji 380).
           for (let cycle = 1; cycle <= 3; cycle++) {
@@ -1737,7 +1747,8 @@ new PerformanceObserver((l) => {
             const panned = await snapIos();
             assert.equal(panned.header.y, 200, `vv c${cycle} pan: header anchored to visualViewport top (screen y=0)`);
             assert.equal(Math.round(panned.bottombar.bottom), 708, `vv c${cycle} pan: bottombar anchored to visualViewport bottom`);
-            assert.equal(panned.mainPadTop, Math.ceil(panned.header.height), `vv c${cycle} pan: main padding-block-start excludes vvTop`);
+            assert.equal(panned.mainPadTop, 0, `vv c${cycle} pan: main padding-block-start stays 0 (canonical grid-row 2)`);
+            assert.equal(panned.mainTop, panned.header.bottom, `vv c${cycle} pan: main stays flush below header without double-counting vvTop`);
 
             // Dismiss: keyboardWillChangeFrame(0) fires while vv is STILL shrunk/panned (508, offsetTop=200).
             if (cycle === 3) {

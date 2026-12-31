@@ -489,12 +489,13 @@ describe('BG-2 push_client adaptive tier selection, VAPID subscribe/unsubscribe,
     let unsubCalled = 0;
     let activeSub: { endpoint: string; unsubscribe(): Promise<boolean>; toJSON(): Record<string, unknown> } | null = null;
     const vapidKey = pushClientMod.uint8ArrayToBase64Url(new Uint8Array(65).fill(4));
+    const enableOrder: string[] = [];
     const fakeWin = {
       origin: 'https://imp.example.test',
       PushManager: function PushManager() {},
       Notification: {
         permission: 'default',
-        requestPermission: async () => 'granted',
+        requestPermission: async () => { enableOrder.push('requestPermission'); return 'granted'; },
       },
       matchMedia: (q: string) => ({ matches: q.includes('standalone') }),
     } as unknown as Window;
@@ -538,10 +539,13 @@ describe('BG-2 push_client adaptive tier selection, VAPID subscribe/unsubscribe,
       principalHash: 'ph_p',
       storeId: 'default',
       getRegistration: async () => fakeReg,
-      getHello: async () => ({
-        capabilities: ['push.webpush_v1'],
-        push: { enabled: true, modes: [], webpush_vapid_pubkey: vapidKey },
-      }),
+      getHello: async () => {
+        enableOrder.push('getHello');
+        return {
+          capabilities: ['push.webpush_v1'],
+          push: { enabled: true, modes: [], webpush_vapid_pubkey: vapidKey },
+        };
+      },
       fetch: (async (url: string, init?: RequestInit) => {
         putCalls.push({
           url,
@@ -555,7 +559,14 @@ describe('BG-2 push_client adaptive tier selection, VAPID subscribe/unsubscribe,
     const st0 = await ctrl.refresh();
     assert.equal(st0.runtimeLabel, 'Installed PWA');
     assert.equal(st0.tier, 'webpush');
-    assert.equal(await ctrl.enable(), true);
+    enableOrder.length = 0;
+    const enableP = ctrl.enable();
+    // Safari/iOS PWA requires Notification.requestPermission() synchronously inside the gesture,
+    // before awaiting SW registration or /api/hello discovery.
+    assert.deepEqual(enableOrder, ['requestPermission']);
+    assert.equal(await enableP, true);
+    assert.equal(enableOrder.filter((e) => e === 'requestPermission').length, 1);
+    assert.equal(enableOrder[1], 'getHello');
     assert.equal(putCalls.some((c) => c.method === 'PUT' && c.url.startsWith('/api/push/subscriptions/')), true);
 
     // Frame-0 staged delta ingestion: rejects cross-partition, skips stale, applies newer & signals skipRefetch.
@@ -1756,7 +1767,9 @@ describe('RC S10b: SW bounded Option B wake staging & shared ReadCache ingestion
     // Malformed, prototype-key, secret-key, viewer_scope-mismatch, rev_epoch-mismatch, and resync_required all fail closed.
     assert.equal(pushClientMod.parseStagedSyncJson('not-json'), null);
     assert.equal(pushClientMod.parseStagedSyncJson('{"v":1,"__proto__":{"polluted":true},"eventsPage":{"store_uid":"u","schema_version":1,"rev_epoch":"e","acl_epoch":0,"head_seq":1,"events":[]}}'), null);
-    assert.equal(pushClientMod.parseStagedSyncJson(JSON.stringify({ v: 1, eventsPage: mkEventsPage({ access_token: 'leak' }) })), null);
+    for (const badKey of ['access_token', 'imp_ui_session', 'imp_ui_device', '__Host-imp_ui_session', '__Host-imp_ui_device']) {
+      assert.equal(pushClientMod.parseStagedSyncJson(JSON.stringify({ v: 1, eventsPage: mkEventsPage({ [badKey]: 'leak' }) })), null, badKey);
+    }
 
     const wrongVs = await pushClientMod.ingestStagedSyncIntoReadCache(delta, readCache, {
       storeId: 'default', storeBase: '/stores/default', storeUid: 'uid_s10b_0001', schemaVersion: 2, revEpoch: 'ep_s10b_1', aclEpoch: 3, viewerScope: 'vs_bob',

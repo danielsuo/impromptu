@@ -11,7 +11,10 @@ import {
   type StagedDeltaRecord,
   createPlatformAdapter,
   detectBackgroundCapabilities,
+  isIosNavigator,
+  isMobileNavigator,
   isValidSpaceId,
+  isWebViewNavigator,
   normalizeStagedDelta,
   validateExternalUrl,
 } from '../core/host/dist/platform.js';
@@ -724,13 +727,25 @@ describe('PlatformAdapter (clients/web/core/host/platform.ts)', () => {
         ops: [{ PutNode: { id: 'n4', body: { access_token: 'secret' } } }],
       },
       {
+        clientOpId: 'op-tainted-dev', storeId: 'default', door: 'two-way', kind: 'commit', createdAt: 14,
+        ops: [{ PutNode: { id: 'n4b', body: { imp_ui_device: 'secret' } } }],
+      },
+      {
+        clientOpId: 'op-tainted-hs', storeId: 'default', door: 'two-way', kind: 'commit', createdAt: 14,
+        ops: [{ PutNode: { id: 'n4c', body: { '__Host-imp_ui_session': 'secret' } } }],
+      },
+      {
+        clientOpId: 'op-tainted-hd', storeId: 'default', door: 'two-way', kind: 'commit', createdAt: 14,
+        ops: [{ PutNode: { id: 'n4d', body: { '__Host-imp_ui_device': 'secret' } } }],
+      },
+      {
         clientOpId: 'op-deep', storeId: 'default', door: 'two-way', kind: 'commit', createdAt: 15,
         ops: [{ PutNode: { id: 'n5', body: deep } }],
       },
     ]);
     assert.equal(ok, true);
     const flat = handoffBatches.flat() as Array<Record<string, unknown>>;
-    assert.equal(flat.length, 6);
+    assert.equal(flat.length, 9);
     const byId = new Map(flat.map((x) => [String(x['clientOpId']), x]));
     assert.equal(Array.isArray(byId.get('op-commit')?.['ops']), true);
     assert.equal(byId.get('op-commit')?.['needsProbe'], true);
@@ -740,7 +755,9 @@ describe('PlatformAdapter (clients/web/core/host/platform.ts)', () => {
     assert.equal('ops' in byId.get('op-oneway')!, false, 'one-way op must never carry raw payload');
     assert.equal(byId.get('op-oneway')?.['needsProbe'], true);
     assert.equal('ops' in byId.get('op-big')!, false, 'oversized op must downgrade to probe-only hint');
-    assert.equal('ops' in byId.get('op-tainted')!, false, 'Tier-1-tainted op must downgrade to probe-only hint');
+    for (const id of ['op-tainted', 'op-tainted-dev', 'op-tainted-hs', 'op-tainted-hd']) {
+      assert.equal('ops' in byId.get(id)!, false, `${id} must downgrade to probe-only hint`);
+    }
     assert.equal('ops' in byId.get('op-deep')!, false, 'depth>16 op must downgrade to probe-only hint');
 
     // Multi-item batch exceeding 64 KiB splits across multiple calls so each envelope stays <= 64 KiB.
@@ -955,5 +972,28 @@ describe('PlatformAdapter (clients/web/core/host/platform.ts)', () => {
     await fp.background.clearStagedDeltas();
     await fp.background.clearStagedDeltas('team-core');
     assert.deepEqual(frameCalls, []);
+  });
+
+  it('classifies iOS/iPadOS, mobile, and WebView navigators via shared helpers', () => {
+    const ipad = { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', maxTouchPoints: 5 };
+    const mac = { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', maxTouchPoints: 0 };
+    const iphone = { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)' };
+    const android = { userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) Mobile' };
+    const wv = { userAgent: 'Mozilla/5.0 (Linux; Android 15; wv)' };
+    assert.equal(isIosNavigator(ipad), true);
+    assert.equal(isIosNavigator(iphone), true);
+    assert.equal(isIosNavigator(mac), false);
+    assert.equal(isIosNavigator(android), false);
+    assert.equal(isIosNavigator(null), false);
+    assert.equal(isWebViewNavigator(wv), true);
+    assert.equal(isWebViewNavigator({ userAgent: 'Capacitor/6' }), true);
+    assert.equal(isWebViewNavigator(android), false);
+    assert.equal(isMobileNavigator(ipad), true);
+    assert.equal(isMobileNavigator(iphone), true);
+    assert.equal(isMobileNavigator(android), true);
+    assert.equal(isMobileNavigator(wv), true);
+    assert.equal(isMobileNavigator({ userAgent: '', userAgentData: { mobile: true } }), true);
+    assert.equal(isMobileNavigator(mac), false);
+    assert.equal(isMobileNavigator(undefined), false);
   });
 });

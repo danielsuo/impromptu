@@ -44,37 +44,6 @@
     gap: var(--imp-space-2);
   }
 
-  html[data-imp-host='ios'] [data-slot='main'] imp-flywheel-view {
-    padding-block-start: 0;
-    .fw-scroll {
-      scroll-padding-block-start: calc(max(var(--imp-reserve-top, 0px), var(--_sticky-base, 0px)) + var(--_sticky-stack-h, 0px) + var(--imp-space-1));
-    }
-    .fw-wrap { padding-block-start: calc(var(--imp-space-3) + var(--imp-reserve-top, 0px)); }
-    .fw-band0 { inset-block-start: var(--imp-reserve-top, 0px); }
-    .fw-band0::before {
-      content: '';
-      position: absolute;
-      inset-block-end: 100%;
-      inset-inline: calc(-1 * var(--imp-space-4));
-      block-size: var(--imp-reserve-top, 0px);
-      background-color: var(--_sticky-bg, var(--imp-surface-2));
-      pointer-events: none;
-    }
-    @media (min-width: 768px) {
-      .fw-scroll .imp-section-sticky-head[data-imp-sticky-stuck='true'][data-imp-sticky-level='1']:not([data-imp-sticky-trail])::before,
-      .fw-scroll .imp-section-sticky-head[data-imp-sticky-stuck='true'][data-imp-sticky-level='1'][data-imp-sticky-trail]::after {
-        content: '';
-        position: absolute;
-        inset-block-end: 100%;
-        inset-inline: calc(-1 * var(--imp-space-4));
-        block-size: var(--imp-reserve-top, 0px);
-        background-color: var(--_sticky-bg, var(--imp-surface-2));
-        pointer-events: none;
-      }
-    }
-    .fw-status-strip { inset-block-start: calc(var(--imp-reserve-top, 0px) + 3rem + var(--imp-space-2)); }
-  }
-
   .fw-main,
   .fw-outbox-banner,
   .fw-drawer-body {
@@ -485,9 +454,7 @@
 
   .fw-notice-banner {
     position: absolute;
-    inset-block-end: calc(
-      var(--imp-space-3) + var(--imp-reserve-bottom, 0px) + env(safe-area-inset-bottom, 0px)
-    );
+    inset-block-end: calc(var(--imp-space-3) + var(--imp-reserve-bottom, 0px));
     inset-inline: var(--imp-space-4);
     max-inline-size: calc(75rem - 2 * var(--imp-space-4));
     margin-inline: auto;
@@ -734,9 +701,8 @@
 
   .fw-status-strip {
     position: absolute;
-    inset-block-start: calc(3rem + var(--imp-space-2) + env(safe-area-inset-top, 0px));
-    inset-inline-start: calc(var(--imp-space-3) + env(safe-area-inset-left, 0px));
-    inset-inline-end: calc(var(--imp-space-3) + env(safe-area-inset-right, 0px));
+    inset-block-start: calc(3rem + var(--imp-space-2));
+    inset-inline: var(--imp-space-3);
     z-index: calc(var(--imp-z-sticky) + 3);
     display: flex;
     align-items: center;
@@ -2483,8 +2449,8 @@
     overflow: clip;
     overscroll-behavior: auto;
     touch-action: auto;
-    padding-inline-start: calc(var(--imp-space-4) + env(safe-area-inset-left, 0px));
-    padding-inline-end: calc(var(--imp-space-4) + env(safe-area-inset-right, 0px));
+    padding-inline-start: calc(var(--imp-space-4) + var(--imp-inset-left, 0px));
+    padding-inline-end: calc(var(--imp-space-4) + var(--imp-inset-right, 0px));
     padding-block-end: var(--imp-space-2);
   }
 
@@ -2520,18 +2486,13 @@
   @media (max-width: 767.98px) {
     .fw-scroll {
       scroll-padding-block-start: calc(var(--_sticky-base, 3.25rem) + var(--_sticky-stack-h, 0px) + var(--imp-space-1));
-      scroll-padding-block-end: calc(
-        var(--imp-space-4) + var(--imp-reserve-bottom, 0px) + env(safe-area-inset-bottom, 0px)
-      );
+      scroll-padding-block-end: calc(var(--imp-space-4) + var(--imp-reserve-bottom, 0px));
     }
 
     .fw-wrap {
       padding-block-start: var(--imp-space-0h);
-      padding-inline-start: calc(var(--imp-space-2) + env(safe-area-inset-left, 0px));
-      padding-inline-end: calc(var(--imp-space-2) + env(safe-area-inset-right, 0px));
-      padding-block-end: calc(
-        var(--imp-space-4) + var(--imp-reserve-bottom, 0px) + env(safe-area-inset-bottom, 0px)
-      );
+      padding-inline: var(--imp-space-2);
+      padding-block-end: calc(var(--imp-space-4) + var(--imp-reserve-bottom, 0px));
     }
 
     .fw-btn,
@@ -2560,7 +2521,7 @@
       z-index: calc(var(--imp-z-sticky) + 3);
       min-block-size: 3rem;
       gap: var(--imp-space-1);
-      padding-block: calc(2px + env(safe-area-inset-top, 0px)) 2px;
+      padding-block: 2px;
       background: var(--imp-surface-2);
       border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
     }

@@ -152,23 +152,6 @@
     }
   }
 
-  html[data-imp-host='ios'] [data-slot='main'] imp-models-quota-view {
-    --_sticky-base: var(--imp-reserve-top, 0px);
-    padding-block-start: calc(var(--imp-space-3) + var(--imp-reserve-top, 0px));
-    scroll-padding-block-start: calc(var(--imp-reserve-top, 0px) + var(--_sticky-stack-h, 0px) + var(--imp-space-1));
-  }
-
-  html[data-imp-host='ios'] [data-slot='main'] imp-models-quota-view .imp-section-sticky-head[data-imp-sticky-stuck='true'][data-imp-sticky-level='1']:not([data-imp-sticky-trail])::before,
-  html[data-imp-host='ios'] [data-slot='main'] imp-models-quota-view .imp-section-sticky-head[data-imp-sticky-stuck='true'][data-imp-sticky-level='1'][data-imp-sticky-trail]::after {
-    content: '';
-    position: absolute;
-    inset-block-end: 100%;
-    inset-inline: calc(-1 * var(--imp-space-4));
-    block-size: var(--imp-reserve-top, 0px);
-    background-color: var(--_sticky-bg, var(--imp-surface-2));
-    pointer-events: none;
-  }
-
   @scope (imp-models-quota-view) to (imp-models-quota-drawer) {
     :scope {
       display: flex;

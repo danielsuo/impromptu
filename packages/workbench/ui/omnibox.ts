@@ -2,6 +2,7 @@
 import { type Dispatcher, mintClientOpId } from '@imp/core/dispatch';
 import { resolveSafeWorkRect } from '@imp/core/floating';
 import { announce, attachRovingFocus, isEditableElement } from '@imp/core/focus';
+import { isMobileNavigator } from '@imp/core/host/platform';
 import { extractMentions, isValidSourceView, parseOptionalSourceView, recoverFilterFocus } from '@imp/components/omnibox_search';
 import type { KeyEngine } from '@imp/core/key';
 import { tierDurationMs } from '@imp/core/motion';
@@ -5435,10 +5436,7 @@ export interface CaptureViewLike {
 /** Returns `true` on mobile/tablet touch devices where `capture="environment"` should be set. */
 export function shouldUseMobileCapture(view?: CaptureViewLike | null): boolean {
   if (!view) return false;
-  if (view.matchMedia?.('(pointer: coarse)').matches) return true;
-  const ua = view.navigator?.userAgent ?? '';
-  if (/Android|iPhone|iPad|iPod/i.test(ua)) return true;
-  return (view.navigator?.maxTouchPoints ?? 0) > 1 && /Macintosh/i.test(ua);
+  return Boolean(view.matchMedia?.('(pointer: coarse)').matches) || isMobileNavigator(view.navigator);
 }
 
 /** Minimal file handle returned by `window.showOpenFilePicker`. */
