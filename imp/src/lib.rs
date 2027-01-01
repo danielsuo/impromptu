@@ -459,6 +459,23 @@ pub fn build_version() -> &'static str {
     RUNTIME_BUILD_VERSION.get().copied().unwrap_or(impromptu_core::IMP_VERSION)
 }
 
+static OSS_DEFAULT_UPDATE_CHECKER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Enables the default OSS GitHub Releases update checker for the `imp` leaf binary.
+///
+/// Downstream or custom binaries omit this call so their `[upgrade]` behavior stays
+/// strictly opt-in and never defaults to upstream OSS release artifacts.
+pub fn enable_oss_default_update_checker() {
+    OSS_DEFAULT_UPDATE_CHECKER.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Returns `true` when the active leaf binary opted into the default OSS GitHub
+/// Releases update checker.
+pub fn oss_default_update_checker_enabled() -> bool {
+    OSS_DEFAULT_UPDATE_CHECKER.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Projects `ctx`'s attached Store handle into a pure [`impromptu_core::state::AttachedBackend`]
 /// so binary-only UI adapters stay decoupled from `impromptu_store` while preserving forked
 /// `inproc://` child store handles and principals.

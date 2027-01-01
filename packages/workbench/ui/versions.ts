@@ -2528,6 +2528,18 @@ async function resolveDirectStore(client: ImpClient, sig?: AbortSignal) {
   return binding ? { ds, binding } : null;
 }
 
+async function resolveDirectApprover(
+  ctx: NonNullable<Awaited<ReturnType<typeof resolveDirectStore>>>,
+  client: ImpClient,
+  raw: string | null | undefined,
+  sig?: AbortSignal,
+): Promise<string> {
+  const t = (raw ?? '').trim();
+  if (/^(?:agent|role|node|store):/i.test(t)) return normalizeHumanApprover(t);
+  const authPrincipal = await ctx.ds.resolveDirectHumanPrincipal(client, ctx.binding, undefined, sig);
+  return normalizeHumanApprover(authPrincipal ?? t);
+}
+
 /** Creates `no-store` HTTP / Direct-Store callers for version checks and self-update actions. */
 export function createHttpVersionsApi(client: ImpClient): VersionsApi {
   return {
@@ -2554,7 +2566,7 @@ export function createHttpVersionsApi(client: ImpClient): VersionsApi {
     async applyServerUpdate(req, sig) {
       const ctx = await resolveDirectStore(client, sig);
       if (ctx) {
-        const approvedBy = normalizeHumanApprover(req.approvedBy);
+        const approvedBy = await resolveDirectApprover(ctx, client, req.approvedBy, sig);
         const targetRev = str(req.targetRev, 64);
         const out = await ctx.ds.dispatchAgentCommand(client, ctx.binding, {
           op: 'upgrade.apply',
@@ -2605,7 +2617,7 @@ export function createHttpVersionsApi(client: ImpClient): VersionsApi {
       }
       const ctx = await resolveDirectStore(client, sig);
       if (ctx) {
-        const approvedBy = normalizeHumanApprover(req.approvedBy);
+        const approvedBy = await resolveDirectApprover(ctx, client, req.approvedBy, sig);
         const out = await ctx.ds.dispatchAgentCommand(client, ctx.binding, {
           op: 'upgrade.rollback',
           door: 'one_way',

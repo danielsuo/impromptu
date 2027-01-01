@@ -630,6 +630,7 @@ pub(super) fn spawn_ui_process(
         cmd.arg("--allow-remote");
     }
     cmd.env(ENV_SUPERVISOR_LOOPBACK_PROXY, "1")
+        .env(ENV_UPGRADE_SUPERVISOR_SOCK, &layout.supervise_sock)
         .env_remove(ENV_SUPERVISOR_DEVICE_AUTH_DIR)
         .env_remove(ENV_SUPERVISOR_WAKE_ROUTER)
         .env_remove(ENV_SUPERVISOR_LEAD_RUNTIME);

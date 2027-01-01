@@ -713,6 +713,14 @@ async fn run_static_ui_plan(
         }
         None => app,
     };
+    #[cfg(all(
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+    ))]
+    let app = colocated::layer_oss_version_metadata(app, "", explicit_config);
     let url = format!("http://{local_addr}");
     let shutdown = CancellationToken::new();
     let sig_task = impromptu::runtime::spawn_signal_shutdown(&shutdown);
@@ -1349,6 +1357,63 @@ mod colocated {
         )
     }
 
+    const MAX_VERSION_REWRITE_BODY_BYTES: usize = 256 * 1024;
+
+    #[derive(Clone)]
+    struct OssVersionMetaState {
+        version_path: String,
+        config_path: Option<PathBuf>,
+    }
+
+    async fn oss_version_metadata_middleware(
+        State(state): State<OssVersionMetaState>,
+        req: Request,
+        next: Next,
+    ) -> Response {
+        let is_version_get =
+            req.method() == axum::http::Method::GET && req.uri().path() == state.version_path;
+        let resp = next.run(req).await;
+        if !is_version_get
+            || resp.status() != StatusCode::OK
+            || resp.headers().contains_key(header::CONTENT_ENCODING)
+        {
+            return resp;
+        }
+        let (mut parts, body) = resp.into_parts();
+        let Ok(bytes) = axum::body::to_bytes(body, MAX_VERSION_REWRITE_BODY_BYTES).await else {
+            return (StatusCode::BAD_GATEWAY, "version response too large").into_response();
+        };
+        let raw = bytes.clone();
+        let cfg_path = state.config_path.clone();
+        let out_bytes = tokio::task::spawn_blocking(move || {
+            impromptu::supervise::enrich_runtime_oss_version_json(&raw, cfg_path.as_deref())
+        })
+        .await
+        .ok()
+        .flatten()
+        .map_or(bytes, Bytes::from);
+        parts.headers.remove(header::CONTENT_LENGTH);
+        if let Ok(len_hv) = HeaderValue::from_str(&out_bytes.len().to_string()) {
+            parts.headers.insert(header::CONTENT_LENGTH, len_hv);
+        }
+        Response::from_parts(parts, axum::body::Body::from(out_bytes))
+    }
+
+    pub(super) fn layer_oss_version_metadata(
+        app: axum::Router,
+        base_path: &str,
+        config_path: Option<&Path>,
+    ) -> axum::Router {
+        let trimmed = base_path.trim_end_matches('/');
+        app.layer(middleware::from_fn_with_state(
+            OssVersionMetaState {
+                version_path: format!("{trimmed}/api/version"),
+                config_path: config_path.map(Path::to_path_buf),
+            },
+            oss_version_metadata_middleware,
+        ))
+    }
+
     pub(super) fn layer_proxy_policy(
         app: axum::Router,
         policy: impromptu::ColocatedProxyPolicy,
@@ -1467,6 +1532,7 @@ mod colocated {
             launch.config_path.as_deref(),
             commit_notify,
         );
+        let app = layer_oss_version_metadata(app, &launch.base_path, launch.config_path.as_deref());
         let stop = shutdown.clone();
         let task = tokio::spawn(async move {
             serve_ui_with_drain(listener, app, stop)

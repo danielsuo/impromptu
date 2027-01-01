@@ -17,11 +17,17 @@ use impromptu_postgres_store::{
     backup_postgres_env_file, run_backup, BackupOptions, BackupReport, DEFAULT_BACKUP_KEEP,
 };
 use impromptu_services::auto_update::{
-    current_release_archive_triple, download_and_verify_release_archive, extract_sha256sums_entry,
-    is_valid_executable_header, load_upgrade_config, release_archive_filename,
-    validate_release_base_url, validate_release_tag, wait_for_readyz, ReleaseDownloadSpec,
-    UpgradeConfig, VerifiedReleaseArchive, DEFAULT_MAX_STAGING_DISK_MB, DEFAULT_RELEASE_BASE_URL,
-    DEFAULT_SIGNING_PUBKEY_PATH, INSTALL_METADATA_FILENAME, MAX_SHA256SUMS_BYTES,
+    build_detector, build_updater, current_release_archive_triple,
+    download_and_verify_release_archive, extract_sha256sums_entry, is_valid_executable_header,
+    load_upgrade_config, parse_canonical_semver, read_active_head_sync_lock,
+    release_archive_filename, sanitize_version_text, summarize_server_update,
+    validate_release_base_url, validate_release_tag, validate_release_url, validate_version_token,
+    wait_for_readyz, DetectorConfig, GitHubReleaseDetector, ReleaseDownloadSpec,
+    ServerUpdateSummary, UpdateCandidate, UpdateCatalogSnapshot, UpdateDetector, UpdateSourceMode,
+    UpdateStatus, UpgradeConfig, VerifiedReleaseArchive, VersionUpdateState,
+    DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_RELEASE_REPO, DEFAULT_MAX_STAGING_DISK_MB,
+    DEFAULT_RELEASE_BASE_URL, DEFAULT_SIGNING_PUBKEY_PATH, INSTALL_METADATA_FILENAME,
+    MAX_SHA256SUMS_BYTES, MAX_VERSION_SUMMARY_CHARS,
 };
 use impromptu_services::plugin_setup::is_blocked_probe_host;
 use serde::{Deserialize, Serialize};
@@ -2631,4 +2637,922 @@ async fn run_ephemeral_canary_probe(
         let _ = h.join();
     }
     probe_res
+}
+
+// ---------------------------------------------------------------------------
+// Default OSS GitHub Releases server update checker, cache & apply helpers
+// ---------------------------------------------------------------------------
+
+/// Timeout applied to lightweight release-channel metadata probes (`SHA256SUMS`).
+pub const RELEASE_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bounded `0600` JSON snapshot shared between `imp agent` and `imp ui` under `<state_dir>/run/`.
+pub const UPDATE_STATUS_CACHE_FILENAME: &str = "update_status.json";
+const MAX_UPDATE_STATUS_CACHE_BYTES: u64 = 256 * 1024;
+const RELEASE_CHANNEL_NAME: &str = "release";
+const HEAD_CHANNEL_NAME: &str = "head";
+const OSS_IMP_BINARY_NAME: &str = "imp";
+
+/// Reads a trimmed, non-empty [`ENV_IMP_RELEASE_BASE_URL`] override when set.
+pub fn env_release_base_url() -> Option<String> {
+    std::env::var(ENV_IMP_RELEASE_BASE_URL)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Returns `true` when `cfg` tracks the release channel (or a custom `release_base_url` mirror)
+/// without a custom updater.
+pub fn is_release_channel_without_custom_updater(cfg: &UpgradeConfig) -> bool {
+    let custom_mirror = cfg.release_base_url.is_some()
+        && cfg.mode != Some(UpdateSourceMode::SourceCheckout)
+        && cfg.channel != HEAD_CHANNEL_NAME;
+    cfg.updater.is_none()
+        && cfg.apply_cmd.is_none()
+        && (matches!(cfg.detector, Some(DetectorConfig::GithubRelease { .. }))
+            || ((cfg.channel == RELEASE_CHANNEL_NAME || custom_mirror)
+                && cfg.detector.is_none()
+                && cfg.check_cmd.is_none()))
+}
+
+/// Returns `true` when `cfg` (plus optional `IMP_RELEASE_BASE_URL`) should apply via the
+/// verified release-artifact staging pipeline rather than a custom `[upgrade.updater]`.
+pub fn is_oss_release_apply_channel(cfg: &UpgradeConfig, env_base: Option<&str>) -> bool {
+    cfg.updater.is_none()
+        && cfg.apply_cmd.is_none()
+        && (cfg.is_release_artifact_mode()
+            || env_base.is_some()
+            || is_release_channel_without_custom_updater(cfg))
+}
+
+/// Resolves the GitHub Releases download base URL for `cfg`.
+pub fn resolve_release_base_url(cfg: &UpgradeConfig) -> String {
+    if let Some(ref url) = cfg.release_base_url {
+        return url.clone();
+    }
+    if let Some(DetectorConfig::GithubRelease { ref repo, .. }) = cfg.detector {
+        let trimmed = repo.trim().trim_matches('/');
+        if !trimmed.is_empty() {
+            return format!("https://github.com/{trimmed}/releases");
+        }
+    }
+    DEFAULT_RELEASE_BASE_URL.to_string()
+}
+
+fn strip_version_prefix(raw: &str) -> &str {
+    raw.trim().trim_start_matches('v')
+}
+
+fn parse_semver_triple(raw: &str) -> Option<(u32, u32, u32)> {
+    let canon = parse_canonical_semver(strip_version_prefix(raw))?;
+    let mut parts = canon.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    parts.next().is_none().then_some((major, minor, patch))
+}
+
+/// Returns `true` for unstamped placeholder (`0.0.0`, `0.0.1`) or non-canonical dev versions.
+pub fn is_unstamped_dev_version(version: &str) -> bool {
+    let trimmed = strip_version_prefix(version);
+    matches!(trimmed, "0.0.0" | "0.0.1") || parse_canonical_semver(trimmed).is_none()
+}
+
+/// Returns `true` when `tag` represents a newer release than `current_version`.
+pub fn release_tag_is_newer(tag: &str, current_version: &str) -> bool {
+    match (parse_semver_triple(tag), parse_semver_triple(current_version)) {
+        (Some(next), Some(cur)) => next > cur,
+        _ => strip_version_prefix(tag) != strip_version_prefix(current_version),
+    }
+}
+
+/// Probes `{base_url}/latest/download/SHA256SUMS` and returns an [`UpdateCandidate`] when the
+/// published release tag for this platform is newer than `current_version`.
+pub async fn probe_release_base_url_for_version(
+    base_url: &str,
+    allow_loopback_http: bool,
+    current_version: &str,
+) -> Result<Option<UpdateCandidate>, String> {
+    let triple = current_release_archive_triple()?;
+    let tag = fetch_latest_release_tag_from_base_url(
+        base_url,
+        triple,
+        allow_loopback_http,
+        RELEASE_CHECK_TIMEOUT,
+    )
+    .await?;
+    if !release_tag_is_newer(&tag, current_version) {
+        return Ok(None);
+    }
+    let release_url =
+        validate_release_url(&format!("{}/tag/{tag}", base_url.trim_end_matches('/'))).ok();
+    Ok(Some(UpdateCandidate {
+        source: RELEASE_CHANNEL_NAME.into(),
+        current_rev: Some(strip_version_prefix(current_version).to_string()),
+        target_rev: tag.clone(),
+        summary: None,
+        metadata: serde_json::json!({
+            "release_base_url": base_url,
+            "target_triple": triple,
+            "tag_name": tag,
+            "release_url": release_url,
+        }),
+    }))
+}
+
+/// Populates the default OSS GitHub Releases detector (`danielsuo/impromptu`) when `cfg` is
+/// enabled and carries no explicit detector, updater, `release_base_url` mirror,
+/// `source_checkout` mode, or `head` channel.
+///
+/// Leaves `cfg.mode` untouched so local `--repo` source builds stay allowed and standard
+/// non-cloud installs do not require `/etc/impromptu/release-signing-key.pub`.
+pub fn apply_oss_default_release_detector(cfg: &mut UpgradeConfig) -> bool {
+    if !cfg.enabled
+        || cfg.detector.is_some()
+        || cfg.check_cmd.is_some()
+        || cfg.updater.is_some()
+        || cfg.apply_cmd.is_some()
+        || cfg.release_base_url.is_some()
+        || cfg.mode == Some(UpdateSourceMode::SourceCheckout)
+        || cfg.channel == HEAD_CHANNEL_NAME
+    {
+        return false;
+    }
+    cfg.detector = Some(DetectorConfig::GithubRelease {
+        repo: DEFAULT_GITHUB_RELEASE_REPO.to_string(),
+        api_base: DEFAULT_GITHUB_API_BASE.to_string(),
+        poll_secs: cfg.poll_secs,
+    });
+    true
+}
+
+/// Infers `<state_dir>` from [`super::ENV_UPGRADE_SUPERVISOR_SOCK`] when it points to
+/// `<state_dir>/run/supervise.sock`.
+pub fn resolve_supervisor_data_dir_from_env() -> Option<PathBuf> {
+    let raw = std::env::var_os(super::ENV_UPGRADE_SUPERVISOR_SOCK)?;
+    let sock = PathBuf::from(raw);
+    if sock.file_name() != Some(OsStr::new("supervise.sock")) {
+        return None;
+    }
+    let run_dir = sock.parent()?;
+    if run_dir.file_name() != Some(OsStr::new("run")) {
+        return None;
+    }
+    run_dir.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf)
+}
+
+/// Resolves the active [`SuperviseLayout`], honoring `ENV_UPGRADE_SUPERVISOR_SOCK` for
+/// supervised children spawned under a custom `--data-dir`.
+pub fn resolve_runtime_supervise_layout(cfg_path: Option<&Path>) -> Result<SuperviseLayout, String> {
+    let data_dir = resolve_supervisor_data_dir_from_env();
+    SuperviseLayout::resolve(cfg_path, None, data_dir.as_deref(), None)
+}
+
+/// Loads `[upgrade]` for a server process and optionally applies the OSS default GitHub
+/// Releases detector when `oss_default` is `true`.
+pub fn load_server_upgrade_config(
+    cfg_path: Option<&Path>,
+    layout: &SuperviseLayout,
+    oss_default: bool,
+) -> Result<UpgradeConfig, String> {
+    let mut cfg = match cfg_path {
+        Some(p) => load_upgrade_config(Some(p))?,
+        None => load_layout_upgrade_config(layout)?,
+    };
+    if oss_default {
+        apply_oss_default_release_detector(&mut cfg);
+    }
+    Ok(cfg)
+}
+
+/// Whether the running server may apply a verified release-artifact upgrade in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseApplyReadiness {
+    pub can_apply: bool,
+    pub disabled_reason: Option<String>,
+}
+
+impl ReleaseApplyReadiness {
+    fn enabled() -> Self {
+        Self { can_apply: true, disabled_reason: None }
+    }
+
+    fn disabled(reason: impl Into<String>) -> Self {
+        Self { can_apply: false, disabled_reason: Some(reason.into()) }
+    }
+}
+
+fn is_existing_dir_writable(dir: &Path) -> bool {
+    let Ok(meta) = fs::metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.permissions().readonly() {
+        return false;
+    }
+    tempfile::tempfile_in(dir).is_ok()
+}
+
+fn is_dir_or_nearest_ancestor_writable(dir: &Path) -> bool {
+    for ancestor in dir.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            return false;
+        }
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => return is_existing_dir_writable(ancestor),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn is_symlink_to_current_slot_bin(target: &Path, slots_dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(target) else {
+        return false;
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    let slots_root = fs::canonicalize(slots_dir).unwrap_or_else(|_| slots_dir.to_path_buf());
+    let slot_link_bin = slots_root.join("current/bin/imp");
+    fs::read_link(target).ok().as_deref() == Some(slot_link_bin.as_path())
+}
+
+/// Evaluates whether the running OSS `imp` binary can safely self-update via release artifacts.
+///
+/// Returned `disabled_reason` strings are intentionally free of host filesystem paths so they
+/// remain safe to expose on `GET /api/version`.
+pub fn evaluate_release_apply_readiness(
+    cfg: &UpgradeConfig,
+    current_version: &str,
+    exe_path: Option<&Path>,
+    cli_target: Option<&Path>,
+    slots_dir: &Path,
+) -> ReleaseApplyReadiness {
+    if !cfg.enabled {
+        return ReleaseApplyReadiness::disabled("upgrade pipeline disabled");
+    }
+    if is_unstamped_dev_version(current_version) {
+        let ver = validate_version_token(strip_version_prefix(current_version))
+            .unwrap_or_else(|_| "unknown".to_string());
+        return ReleaseApplyReadiness::disabled(format!(
+            "Unstamped local dev build ({ver}); automatic release updates are disabled."
+        ));
+    }
+    if current_release_archive_triple().is_err() {
+        return ReleaseApplyReadiness::disabled(
+            "No prebuilt release archive is available for this platform.",
+        );
+    }
+    if cfg.is_release_artifact_mode() {
+        let key_path = cfg
+            .signing_pubkey_path
+            .as_deref()
+            .unwrap_or_else(|| Path::new(DEFAULT_SIGNING_PUBKEY_PATH));
+        if !key_path.is_file() {
+            return ReleaseApplyReadiness::disabled(
+                "Release signing public key is missing; configure [upgrade].signing_pubkey_path.",
+            );
+        }
+    }
+    let Some(exe) = exe_path else {
+        return ReleaseApplyReadiness::disabled(
+            "Cannot determine running binary path for self-update.",
+        );
+    };
+    if exe.file_name() != Some(OsStr::new(OSS_IMP_BINARY_NAME)) {
+        return ReleaseApplyReadiness::disabled(
+            "Running binary is not a standard imp release binary.",
+        );
+    }
+    if !super::is_path_parent_inside_dir(exe, slots_dir) {
+        let writable = exe
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .is_some_and(is_existing_dir_writable);
+        if !writable {
+            return ReleaseApplyReadiness::disabled(
+                "Installed binary directory is not writable; upgrade manually.",
+            );
+        }
+    }
+    if let Some(target) = cli_target {
+        if !super::is_path_parent_inside_dir(target, slots_dir)
+            && !is_symlink_to_current_slot_bin(target, slots_dir)
+        {
+            let writable = target
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .is_some_and(is_dir_or_nearest_ancestor_writable);
+            if !writable {
+                return ReleaseApplyReadiness::disabled(
+                    "Installed binary directory is not writable; upgrade manually.",
+                );
+            }
+        }
+    }
+    if !is_dir_or_nearest_ancestor_writable(slots_dir) {
+        return ReleaseApplyReadiness::disabled(
+            "Update slot directory is not writable; upgrade manually.",
+        );
+    }
+    ReleaseApplyReadiness::enabled()
+}
+
+/// Resolves the active process's CLI sync target using `IMP_INSTALL_DIR` and `argv[0]`.
+pub fn resolve_runtime_cli_sync_target(
+    layout: &SuperviseLayout,
+    cfg_path: Option<&Path>,
+    exe_path: Option<&Path>,
+) -> Option<PathBuf> {
+    let install_dir_env = std::env::var_os(super::ENV_IMP_INSTALL_DIR).map(PathBuf::from);
+    let argv0 = std::env::args_os().next().map(PathBuf::from);
+    super::resolve_cli_sync_target(
+        layout,
+        cfg_path,
+        exe_path,
+        argv0.as_deref(),
+        install_dir_env.as_deref(),
+    )
+}
+
+/// Evaluates `can_apply` and `disabled_reason` for either the OSS release-artifact channel or a
+/// configured custom `[upgrade.updater]` / `apply_cmd`.
+pub fn evaluate_server_apply_readiness(
+    cfg: &UpgradeConfig,
+    layout: &SuperviseLayout,
+    cfg_path: Option<&Path>,
+    current_version: &str,
+    exe_path: Option<&Path>,
+    oss_release_enabled: bool,
+) -> ReleaseApplyReadiness {
+    if !cfg.enabled {
+        return ReleaseApplyReadiness::disabled("upgrade pipeline disabled");
+    }
+    let env_base = env_release_base_url();
+    if oss_release_enabled && is_oss_release_apply_channel(cfg, env_base.as_deref()) {
+        let cli_target = resolve_runtime_cli_sync_target(layout, cfg_path, exe_path);
+        return evaluate_release_apply_readiness(
+            cfg,
+            current_version,
+            exe_path,
+            cli_target.as_deref(),
+            &layout.slots_dir,
+        );
+    }
+    ReleaseApplyReadiness {
+        can_apply: build_updater(cfg).is_some(),
+        disabled_reason: None,
+    }
+}
+
+/// Returns the path to the shared `0600` cached [`UpdateCatalogSnapshot`] file.
+pub fn update_status_cache_path(layout: &SuperviseLayout) -> PathBuf {
+    layout.run_dir.join(UPDATE_STATUS_CACHE_FILENAME)
+}
+
+/// Atomically persists a normalized, validated [`UpdateCatalogSnapshot`] to `<run_dir>/update_status.json`.
+pub fn write_cached_update_catalog(
+    layout: &SuperviseLayout,
+    snapshot: &UpdateCatalogSnapshot,
+) -> Result<(), String> {
+    let mut clean = snapshot.clone();
+    clean.normalize();
+    clean.validate()?;
+    let bytes = serde_json::to_vec(&clean)
+        .map_err(|e| format!("failed serializing cached update catalog: {e}"))?;
+    if bytes.len() as u64 > MAX_UPDATE_STATUS_CACHE_BYTES {
+        return Err(format!(
+            "cached update catalog exceeds {MAX_UPDATE_STATUS_CACHE_BYTES} bytes"
+        ));
+    }
+    ensure_private_dir_strict(&layout.run_dir)?;
+    write_file_atomic_mode(&update_status_cache_path(layout), &bytes, true)
+}
+
+/// Reads a cached [`UpdateCatalogSnapshot`] fail-closed, returning `None` when absent, invalid,
+/// symlinked, oversized, or recorded by a different `current_version`.
+pub fn read_cached_update_catalog(
+    layout: &SuperviseLayout,
+    current_version: &str,
+) -> Option<UpdateCatalogSnapshot> {
+    let path = update_status_cache_path(layout);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_UPDATE_STATUS_CACHE_BYTES
+    {
+        return None;
+    }
+    let file = fs::File::open(&path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_UPDATE_STATUS_CACHE_BYTES + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_UPDATE_STATUS_CACHE_BYTES {
+        return None;
+    }
+    let snap: UpdateCatalogSnapshot = serde_json::from_slice(&buf).ok()?;
+    snap.validate().ok()?;
+    if strip_version_prefix(&snap.build_info.version) != strip_version_prefix(current_version) {
+        return None;
+    }
+    Some(snap)
+}
+
+fn version_update_state_str(state: VersionUpdateState) -> &'static str {
+    match state {
+        VersionUpdateState::Unconfigured => "unconfigured",
+        VersionUpdateState::Unknown => "unknown",
+        VersionUpdateState::UpToDate => "up_to_date",
+        VersionUpdateState::UpdateAvailable => "update_available",
+        VersionUpdateState::Updating => "updating",
+        VersionUpdateState::Error => "error",
+    }
+}
+
+/// Projects an [`UpdateCatalogSnapshot`]'s server entry into a scrubbed [`ServerUpdateSummary`].
+pub fn summarize_catalog_server_update(cat: &UpdateCatalogSnapshot) -> ServerUpdateSummary {
+    let s = &cat.server;
+    let st = UpdateStatus {
+        available: matches!(
+            s.status,
+            VersionUpdateState::UpdateAvailable | VersionUpdateState::Updating
+        ),
+        status: version_update_state_str(s.status).to_string(),
+        current: s.current_version.clone(),
+        latest: s.available_version.clone(),
+        current_rev: s.current_rev.clone(),
+        available_rev: s.available_rev.clone(),
+        summary: s.summary.clone(),
+        pending_changes: s.pending_changes.clone(),
+        total_pending_count: s.total_pending_count,
+        area_counts: s.area_counts.clone(),
+        channel: s.channel.clone(),
+        can_apply: s.can_apply,
+        disabled_reason: s.disabled_reason.clone(),
+        stage: cat.active_run.as_ref().map(|r| r.stage.clone()),
+        ..UpdateStatus::default()
+    };
+    summarize_server_update(&st, s.can_check)
+}
+
+const RUNTIME_READINESS_CACHE_TTL: Duration = Duration::from_secs(30);
+
+#[derive(PartialEq, Eq)]
+struct ReadinessCacheKey {
+    cfg: UpgradeConfig,
+    slots_dir: PathBuf,
+    cfg_path: Option<PathBuf>,
+    current_version: String,
+    exe_path: Option<PathBuf>,
+    env_base: Option<String>,
+    install_dir_env: Option<std::ffi::OsString>,
+}
+
+struct CachedReadiness {
+    key: ReadinessCacheKey,
+    checked_at: Instant,
+    readiness: ReleaseApplyReadiness,
+}
+
+static RUNTIME_READINESS_CACHE: std::sync::Mutex<Option<CachedReadiness>> =
+    std::sync::Mutex::new(None);
+
+fn evaluate_server_apply_readiness_cached(
+    cfg: &UpgradeConfig,
+    layout: &SuperviseLayout,
+    cfg_path: Option<&Path>,
+    current_version: &str,
+    exe_path: Option<&Path>,
+    env_base: Option<&str>,
+) -> ReleaseApplyReadiness {
+    let key = ReadinessCacheKey {
+        cfg: cfg.clone(),
+        slots_dir: layout.slots_dir.clone(),
+        cfg_path: cfg_path.map(Path::to_path_buf),
+        current_version: current_version.to_string(),
+        exe_path: exe_path.map(Path::to_path_buf),
+        env_base: env_base.map(str::to_string),
+        install_dir_env: std::env::var_os(super::ENV_IMP_INSTALL_DIR),
+    };
+    let now = Instant::now();
+    {
+        let guard = impromptu_core::lock_or_recover(&RUNTIME_READINESS_CACHE);
+        if let Some(entry) = guard.as_ref() {
+            if entry.key == key
+                && now.saturating_duration_since(entry.checked_at) < RUNTIME_READINESS_CACHE_TTL
+            {
+                return entry.readiness.clone();
+            }
+        }
+    }
+    let readiness =
+        evaluate_server_apply_readiness(cfg, layout, cfg_path, current_version, exe_path, true);
+    *impromptu_core::lock_or_recover(&RUNTIME_READINESS_CACHE) =
+        Some(CachedReadiness { key, checked_at: now, readiness: readiness.clone() });
+    readiness
+}
+
+fn build_oss_version_update_overlay_inner(
+    cfg_path: Option<&Path>,
+    layout: &SuperviseLayout,
+    current_version: &str,
+    exe_path: Option<&Path>,
+    cache_readiness: bool,
+) -> Option<(ServerUpdateSummary, Option<UpdateCatalogSnapshot>)> {
+    let cfg = load_server_upgrade_config(cfg_path, layout, true).ok()?;
+    if !cfg.enabled {
+        return None;
+    }
+    let env_base = env_release_base_url();
+    let channel = if env_base.is_some() {
+        RELEASE_CHANNEL_NAME.to_string()
+    } else if let Some(det) = build_detector(&cfg) {
+        det.channel().to_string()
+    } else if cfg.is_release_artifact_mode() || is_release_channel_without_custom_updater(&cfg) {
+        RELEASE_CHANNEL_NAME.to_string()
+    } else {
+        return None;
+    };
+    let readiness = if cache_readiness {
+        evaluate_server_apply_readiness_cached(
+            &cfg,
+            layout,
+            cfg_path,
+            current_version,
+            exe_path,
+            env_base.as_deref(),
+        )
+    } else {
+        evaluate_server_apply_readiness(&cfg, layout, cfg_path, current_version, exe_path, true)
+    };
+    if let Some(mut cat) = read_cached_update_catalog(layout, current_version) {
+        if cat.server.channel == channel {
+            cat.read_only = false;
+            cat.server.configured = true;
+            cat.server.can_check = true;
+            cat.server.can_apply = readiness.can_apply;
+            cat.server.disabled_reason = readiness.disabled_reason;
+            cat.normalize();
+            let summary = summarize_catalog_server_update(&cat);
+            return Some((summary, Some(cat)));
+        }
+    }
+    let st = UpdateStatus {
+        status: version_update_state_str(VersionUpdateState::Unknown).to_string(),
+        current: Some(strip_version_prefix(current_version).to_string()),
+        channel,
+        can_apply: readiness.can_apply,
+        disabled_reason: readiness.disabled_reason,
+        ..UpdateStatus::default()
+    };
+    Some((summarize_server_update(&st, true), None))
+}
+
+/// Computes the zero-network `GET /api/version` update overlay for an OSS `imp` server.
+///
+/// Returns `None` when `[upgrade].enabled = false`, config is invalid, or no detector applies.
+/// Emits `catalog` only after a cached probe exists for `current_version` and the active channel
+/// so cold boots avoid eagerly loading the lazy versions bundle.
+pub fn build_oss_version_update_overlay(
+    cfg_path: Option<&Path>,
+    layout: &SuperviseLayout,
+    current_version: &str,
+    exe_path: Option<&Path>,
+) -> Option<(ServerUpdateSummary, Option<UpdateCatalogSnapshot>)> {
+    build_oss_version_update_overlay_inner(cfg_path, layout, current_version, exe_path, false)
+}
+
+/// Merges `current_version` and an optional update overlay into a raw `GET /api/version` payload.
+pub fn enrich_version_json_bytes(
+    raw: &[u8],
+    current_version: &str,
+    overlay: Option<(&ServerUpdateSummary, Option<&UpdateCatalogSnapshot>)>,
+) -> Option<Vec<u8>> {
+    let mut val: Value = serde_json::from_slice(raw).ok()?;
+    let obj = val.as_object_mut()?;
+    if let Ok(ver) = validate_version_token(strip_version_prefix(current_version)) {
+        obj.insert("server_version".into(), Value::String(ver));
+    }
+    match overlay {
+        Some((summary, catalog)) => {
+            obj.insert("server_update".into(), serde_json::to_value(summary).ok()?);
+            if let Some(cat) = catalog {
+                obj.insert("catalog".into(), serde_json::to_value(cat).ok()?);
+                obj.insert("checked_at_ms".into(), serde_json::json!(cat.checked_at_ms));
+            } else {
+                obj.remove("catalog");
+                obj.remove("checked_at_ms");
+            }
+        }
+        None => {
+            obj.insert("server_update".into(), Value::Null);
+            obj.remove("catalog");
+            obj.remove("checked_at_ms");
+        }
+    }
+    serde_json::to_vec(&val).ok()
+}
+
+/// Enriches a `GET /api/version` JSON payload for the running OSS `imp` binary without performing
+/// any outbound network I/O. Returns `None` when the leaf binary did not opt in.
+pub fn enrich_runtime_oss_version_json(raw: &[u8], cfg_path: Option<&Path>) -> Option<Vec<u8>> {
+    if !crate::oss_default_update_checker_enabled() {
+        return None;
+    }
+    let current_version = crate::build_version();
+    let exe_path = std::env::current_exe().ok();
+    let overlay = resolve_runtime_supervise_layout(cfg_path).ok().and_then(|layout| {
+        build_oss_version_update_overlay_inner(
+            cfg_path,
+            &layout,
+            current_version,
+            exe_path.as_deref(),
+            true,
+        )
+    });
+    enrich_version_json_bytes(
+        raw,
+        current_version,
+        overlay.as_ref().map(|(summary, cat)| (summary, cat.as_ref())),
+    )
+}
+
+/// Redacts and bounds an update-probe failure message for viewer-safe catalog summaries.
+pub fn scrub_update_probe_error(err: &str) -> String {
+    let redacted = redact_secrets(&impromptu_store::redact_uri_passwords_in_text(err));
+    sanitize_version_text(&redacted, MAX_VERSION_SUMMARY_CHARS)
+        .unwrap_or_else(|| "Update check failed".to_string())
+}
+
+/// Inputs for [`apply_oss_release_update`].
+pub struct OssReleaseApplyRequest<'a> {
+    pub cfg: &'a UpgradeConfig,
+    pub layout: &'a SuperviseLayout,
+    pub cfg_path: Option<&'a Path>,
+    pub current_version: &'a str,
+    pub exe_path: Option<&'a Path>,
+    pub cli_target: Option<&'a Path>,
+    pub release_base_url_override: Option<&'a str>,
+    pub target_rev: Option<&'a str>,
+    pub soak_secs: Option<u64>,
+    pub force: bool,
+}
+
+/// Outcome returned by [`apply_oss_release_update`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OssReleaseApplyResult {
+    pub changed: bool,
+    pub restarting: bool,
+    pub restart_required: bool,
+    pub target_rev: Option<String>,
+    pub slot_id: Option<String>,
+    pub logs: Vec<String>,
+}
+
+/// Failure returned by [`apply_oss_release_update`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OssReleaseApplyError {
+    InvalidTarget(String),
+    Failed(String),
+}
+
+fn target_rev_matches_candidate(expected: &str, candidate: &UpdateCandidate) -> bool {
+    if candidate.target_rev.trim() == expected.trim() {
+        return true;
+    }
+    match (normalize_release_tag(expected), normalize_release_tag(&candidate.target_rev)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn spawn_detached_supervisor_apply(
+    exe: &Path,
+    req: &OssReleaseApplyRequest<'_>,
+    slot_id: &str,
+    staging_dir: &Path,
+    tag: &str,
+) -> Result<(), String> {
+    let log_out = super::open_log_file_0600(&req.layout.logs_dir.join("upgrade.log"))?;
+    let log_err =
+        log_out.try_clone().map_err(|e| format!("failed cloning upgrade log handle: {e}"))?;
+    let mut cmd = tokio::process::Command::new(exe);
+    scrub_child_env(&mut cmd, &[]);
+    cmd.env_remove(super::ENV_SUPERVISOR_AGENT_TOKEN)
+        .env_remove(super::ENV_SUPERVISOR_OWNER_TOKEN);
+    if let Some(cfg_p) = req.cfg_path.or(req.layout.config_path.as_deref()) {
+        cmd.arg("--config").arg(cfg_p);
+    }
+    cmd.args(["--json", "upgrade", "apply", "--data-dir"])
+        .arg(&req.layout.state_dir)
+        .arg("--slot")
+        .arg(slot_id)
+        .arg("--staging-dir")
+        .arg(staging_dir)
+        .arg("--target-rev")
+        .arg(tag);
+    if let Some(secs) = req.soak_secs {
+        cmd.arg("--soak-secs").arg(secs.to_string());
+    }
+    if req.force {
+        cmd.arg("--force");
+    }
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(log_out))
+        .stderr(Stdio::from(log_err))
+        .kill_on_drop(false);
+    let mut child =
+        cmd.spawn().map_err(|e| format!("failed launching detached `imp upgrade apply`: {e}"))?;
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+    Ok(())
+}
+
+/// Checks readiness, probes, downloads and SHA-256-verifies a release archive into an isolated
+/// staging slot, then hands it off to a live `imp up` supervisor (detached so the calling
+/// `imp agent` can return `restarting: true` before the triad drains) or applies standalone.
+pub async fn apply_oss_release_update(
+    req: OssReleaseApplyRequest<'_>,
+) -> Result<OssReleaseApplyResult, OssReleaseApplyError> {
+    let readiness = evaluate_release_apply_readiness(
+        req.cfg,
+        req.current_version,
+        req.exe_path,
+        req.cli_target,
+        &req.layout.slots_dir,
+    );
+    if !readiness.can_apply {
+        let reason =
+            readiness.disabled_reason.unwrap_or_else(|| "self-update is disabled".to_string());
+        return Err(OssReleaseApplyError::Failed(format!(
+            "upgrade.apply unavailable: release upgrade pipeline cannot apply: {reason}"
+        )));
+    }
+    let Some(exe) = req.exe_path else {
+        return Err(OssReleaseApplyError::Failed(
+            "upgrade.apply unavailable: missing running binary path".to_string(),
+        ));
+    };
+    if read_active_head_sync_lock(&req.layout.head_sync_lock_path).is_some() {
+        return Err(OssReleaseApplyError::Failed(
+            "upgrade.apply unavailable: another update is already in progress".to_string(),
+        ));
+    }
+    let triple = current_release_archive_triple().map_err(OssReleaseApplyError::Failed)?;
+    let (base_url, allow_loopback_http) = match req.release_base_url_override {
+        Some(b) => (b.to_string(), true),
+        None => (resolve_release_base_url(req.cfg), false),
+    };
+    let candidate = if let Some(base) = req.release_base_url_override {
+        probe_release_base_url_for_version(base, true, req.current_version).await
+    } else if let Some(DetectorConfig::GithubRelease { ref repo, ref api_base, .. }) =
+        req.cfg.detector
+    {
+        match GitHubReleaseDetector::with_api_base(repo, api_base) {
+            Ok(det) => det.with_current_version(req.current_version).probe().await,
+            Err(e) => Err(e),
+        }
+    } else if let Some(det) = build_detector(req.cfg) {
+        det.probe().await
+    } else {
+        probe_release_base_url_for_version(&base_url, false, req.current_version).await
+    }
+    .map_err(OssReleaseApplyError::Failed)?;
+
+    if let Some(expected_rev) = req.target_rev {
+        if !candidate.as_ref().is_some_and(|c| target_rev_matches_candidate(expected_rev, c)) {
+            return Err(OssReleaseApplyError::InvalidTarget(format!(
+                "upgrade.apply target_rev '{expected_rev}' does not match probed candidate"
+            )));
+        }
+    }
+    let tag = match candidate {
+        Some(c) => normalize_release_tag(&c.target_rev).map_err(OssReleaseApplyError::Failed)?,
+        None if req.force => fetch_latest_release_tag_from_base_url(
+            &base_url,
+            triple,
+            allow_loopback_http,
+            RELEASE_CHECK_TIMEOUT,
+        )
+        .await
+        .map_err(OssReleaseApplyError::Failed)?,
+        None => {
+            return Ok(OssReleaseApplyResult {
+                changed: false,
+                restarting: false,
+                restart_required: false,
+                target_rev: None,
+                slot_id: None,
+                logs: vec!["Already up to date".to_string()],
+            });
+        }
+    };
+
+    let signing_pubkey_path = if req.cfg.is_release_artifact_mode() {
+        Some(
+            req.cfg
+                .signing_pubkey_path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_SIGNING_PUBKEY_PATH)),
+        )
+    } else {
+        req.cfg.signing_pubkey_path.clone()
+    };
+    let now_ms = now_epoch_ms();
+    let run_id = format!("rel-{now_ms}");
+    let base_slot = format!("slot-{tag}");
+    let slot_id = if req.force
+        && req.layout.slots_dir.join(&base_slot).exists()
+        && !super::is_slot_quarantined(req.layout, &base_slot)
+    {
+        format!("{base_slot}-{now_ms}")
+    } else {
+        base_slot
+    };
+    let spec = ReleaseChannelDownloadSpec {
+        release_base_url: base_url,
+        tag: tag.clone(),
+        target_triple: triple.to_string(),
+        signing_pubkey_path,
+        max_archive_bytes: req.cfg.max_staging_disk_mb.saturating_mul(1024 * 1024),
+        allow_loopback_http,
+        timeout: super::DEFAULT_BUILD_TIMEOUT,
+    };
+    let (staging_dir, _) = stage_release_channel_archive(req.layout, &run_id, &slot_id, &spec)
+        .await
+        .map_err(|err| {
+            cleanup_staging_slot_dir(&req.layout.slots_dir.join(format!("staging-{run_id}")));
+            OssReleaseApplyError::Failed(err)
+        })?;
+
+    let supervisor_live =
+        super::send_supervise_request(&req.layout.supervise_sock, &super::SuperviseRequest::Status)
+            .await
+            .is_ok_and(|r| r.ok);
+    if supervisor_live {
+        if let Err(err) = spawn_detached_supervisor_apply(exe, &req, &slot_id, &staging_dir, &tag) {
+            cleanup_staging_slot_dir(&staging_dir);
+            return Err(OssReleaseApplyError::Failed(err));
+        }
+        return Ok(OssReleaseApplyResult {
+            changed: true,
+            restarting: true,
+            restart_required: false,
+            target_rev: Some(tag.clone()),
+            slot_id: Some(slot_id),
+            logs: vec![format!("Downloaded and verified {tag}; applying via live supervisor")],
+        });
+    }
+
+    // Use an ephemeral UI port for the standalone verification triad so it does not collide with
+    // a running colocated `imp ui` server.
+    let mut standalone_layout = req.layout.clone();
+    standalone_layout.ui_port = 0;
+    if let Err(err) = super::ensure_initial_slot_seeded_from(&standalone_layout, exe) {
+        cleanup_staging_slot_dir(&staging_dir);
+        return Err(OssReleaseApplyError::Failed(err));
+    }
+    let mut opts =
+        super::SelfUpdateOpts::new(CandidateSource::PreStagedDir { staging_dir: staging_dir.clone() });
+    opts.slot_id = Some(slot_id);
+    opts.force_quarantined = req.force;
+    opts.allow_source_build =
+        Some(req.cfg.allow_source_build && !req.cfg.is_release_artifact_mode());
+    opts.retain_slots = Some(req.cfg.retain_slots);
+    opts.pre_migrate_backup = Some(req.cfg.pre_migrate_backup);
+    if let Some(secs) = req.soak_secs {
+        opts.soak_duration = Duration::from_secs(secs);
+    }
+    let outcome = match super::run_standalone_self_update(&standalone_layout, opts, false, None)
+        .await
+    {
+        Ok(out) => out,
+        Err(err) => {
+            cleanup_staging_slot_dir(&staging_dir);
+            return Err(OssReleaseApplyError::Failed(err));
+        }
+    };
+    match outcome {
+        super::SelfUpdateOutcome::Applied { new_slot, .. } => {
+            if let Some(target) = req.cli_target {
+                super::sync_cli_binary_to_current_slot_at(req.layout, target)
+                    .map_err(OssReleaseApplyError::Failed)?;
+            }
+            Ok(OssReleaseApplyResult {
+                changed: true,
+                restarting: false,
+                restart_required: true,
+                target_rev: Some(tag.clone()),
+                slot_id: Some(new_slot.clone()),
+                logs: vec![format!(
+                    "Downloaded, verified, and installed {tag} into {new_slot}; restart server to load it"
+                )],
+            })
+        }
+        super::SelfUpdateOutcome::RolledBack { failed_slot, restored_slot, reason, .. } => {
+            Err(OssReleaseApplyError::Failed(format!(
+                "upgrade apply rolled back slot '{failed_slot}' to '{restored_slot}': {reason}"
+            )))
+        }
+    }
 }

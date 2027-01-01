@@ -508,6 +508,58 @@ describe('Self-Update U5 behavioral contracts', () => {
       delete (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
     }
 
+    // Zero-config Direct-Store resolves the server-authenticated human:* principal from
+    // /api/auth/status (even when approvedBy is omitted or differs from ui.user_name),
+    // while still rejecting explicit agent:* principals fail-closed.
+    const authCommits: Array<Record<string, unknown>> = [];
+    const authClient = createImpClient({
+      fetch: async (input, init) => {
+        const u = String(input);
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        if (u.endsWith('/api/auth/status')) {
+          return jsonRes({ authenticated: true, principal: 'human:owner', read_only: false });
+        }
+        if (u.endsWith('/api/v1/commit')) {
+          authCommits.push(body);
+          return jsonRes({ head_seq: authCommits.length, nodes: [] });
+        }
+        if (u.endsWith('/api/v1/read')) {
+          const id = ((body['read'] as Record<string, Record<string, string>>)['Node']!)['id']!;
+          return jsonRes({
+            result: {
+              Node: {
+                id,
+                tags: ['agent_command', 'status:succeeded'],
+                owner: 'human:owner',
+                body: { result: { ok: true, restarting: true } },
+                version: 2,
+                updated_at: 1000,
+              },
+            },
+          });
+        }
+        return jsonRes({}, 404);
+      },
+    });
+    const authBinding = ds.bindDirectStoreConfig(authClient, { stores: [{ id: 'primary', url: 'http://127.0.0.1:7710' }] });
+    (globalThis as Record<string, unknown>)['__impDirectStoreConfig'] = authBinding.config;
+    try {
+      const authApi = ver.createHttpVersionsApi(authClient);
+      await assert.rejects(() => authApi.applyServerUpdate!({ targetRev: '0.0.2707', approvedBy: 'agent:worker1' }), /approval/i);
+      assert.equal(authCommits.length, 0);
+
+      await authApi.applyServerUpdate!({ targetRev: '0.0.2707', force: false, approvedBy: null });
+      const zeroCfgOps = authCommits[0]!['ops'] as Array<{ PutNode: { body: Record<string, unknown> } }>;
+      assert.equal(zeroCfgOps[0]!.PutNode.body['approved_by'], 'human:owner');
+      assert.equal(zeroCfgOps[1]!.PutNode.body['op'], 'upgrade.apply');
+
+      await authApi.applyServerUpdate!({ targetRev: '0.0.2707', force: false, approvedBy: 'display-name' });
+      const aliasOps = authCommits[1]!['ops'] as Array<{ PutNode: { body: Record<string, unknown> } }>;
+      assert.equal(aliasOps[0]!.PutNode.body['approved_by'], 'human:owner');
+    } finally {
+      delete (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
+    }
+
     // HTTP mode calls only registered routes and fails closed cleanly on rollback (no fake route).
     const httpCalls: string[] = [];
     const httpClient = createImpClient({

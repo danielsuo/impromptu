@@ -8,27 +8,28 @@ use crate::cli::style::{
 use crate::cli::OutputFormat;
 use crate::supervise::{
     build_upgrade_status_snapshot, cleanup_staging_slot_dir, duration_to_ms,
-    ensure_initial_slot_seeded_from, fetch_latest_release_tag_from_base_url, is_slot_quarantined,
-    load_layout_upgrade_config, normalize_release_tag, now_epoch_ms, read_slot_manifest,
+    ensure_initial_slot_seeded_from, env_release_base_url, fetch_latest_release_tag_from_base_url,
+    is_release_channel_without_custom_updater, is_slot_quarantined, load_layout_upgrade_config,
+    normalize_release_tag, now_epoch_ms, probe_release_base_url_for_version, read_slot_manifest,
     read_slot_symlink, resolve_candidate_source_for_config, resolve_cli_sync_target,
-    resolve_fast_cargo_build_async, rollback_to_lkg, run_standalone_self_update,
-    scrub_update_log_line_ansi, send_supervise_request, stage_candidate_into_slot_timed,
-    stage_release_channel_archive, strip_ansi_sequences, sync_cli_binary_to_current_slot,
-    verify_staged_slot_canary, CanaryCheckOpts, CandidateSource, CandidateSourceInput,
-    CliBinSyncReport, CliBinSyncStatus, FastCargoBuild, ReleaseChannelDownloadSpec,
-    SelfUpdateLeaseGuard, SelfUpdateOpts, SelfUpdateOutcome, StepEmitter, StepStatus, StepTiming,
-    SuperviseLayout, SuperviseRequest, UpdateStageEvent, UpdateStageKind, UpdateStepSignal,
-    DEFAULT_BUILD_TIMEOUT, DEFAULT_CANARY_TIMEOUT, DEFAULT_LEASE_RENEW_INTERVAL,
-    DEFAULT_SELF_UPDATE_LEASE_TTL_MS, ENV_IMP_INSTALL_DIR, ENV_IMP_RELEASE_BASE_URL,
-    INITIAL_SLOT_ID,
+    resolve_fast_cargo_build_async, resolve_release_base_url, rollback_to_lkg,
+    run_standalone_self_update, scrub_update_log_line_ansi, send_supervise_request,
+    stage_candidate_into_slot_timed, stage_release_channel_archive, strip_ansi_sequences,
+    sync_cli_binary_to_current_slot, verify_staged_slot_canary, CanaryCheckOpts, CandidateSource,
+    CandidateSourceInput, CliBinSyncReport, CliBinSyncStatus, FastCargoBuild,
+    ReleaseChannelDownloadSpec, SelfUpdateLeaseGuard, SelfUpdateOpts, SelfUpdateOutcome,
+    StepEmitter, StepStatus, StepTiming, SuperviseLayout, SuperviseRequest, UpdateStageEvent,
+    UpdateStageKind, UpdateStepSignal, DEFAULT_BUILD_TIMEOUT, DEFAULT_CANARY_TIMEOUT,
+    DEFAULT_LEASE_RENEW_INTERVAL, DEFAULT_SELF_UPDATE_LEASE_TTL_MS, ENV_IMP_INSTALL_DIR,
+    INITIAL_SLOT_ID, RELEASE_CHECK_TIMEOUT,
 };
 use clap::{Args, Subcommand};
 use impromptu_core::lock_or_recover;
 use impromptu_core::redact::redact_secrets;
 use impromptu_services::auto_update::{
     build_detector, build_oss_pipeline, current_release_archive_triple, load_upgrade_config,
-    rollback_binaries, DetectorConfig, SyncRunReport, UpdateCandidate, UpdaterConfig,
-    UpgradeConfig, DEFAULT_RELEASE_BASE_URL, DEFAULT_SIGNING_PUBKEY_PATH, E_SOURCE_BUILD_DISABLED,
+    rollback_binaries, SyncRunReport, UpdaterConfig, UpgradeConfig, DEFAULT_SIGNING_PUBKEY_PATH,
+    E_SOURCE_BUILD_DISABLED,
 };
 use serde_json::{json, Value};
 use std::io::{self, Write};
@@ -38,7 +39,6 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-const RELEASE_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const STEP_TIMER_INTERVAL: Duration = Duration::from_millis(100);
 const ANSI_CLEAR_LINE: &str = "\r\x1b[2K";
 const SUMMARY_CARD_MAX_WIDTH: usize = 96;
@@ -1819,13 +1819,6 @@ fn spawn_sync_log_printer(
     (tx, handle)
 }
 
-fn env_release_base_url() -> Option<String> {
-    std::env::var(ENV_IMP_RELEASE_BASE_URL)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
 fn emit_cli_sync_notice(sync: &CliBinSyncReport, as_json: bool) {
     if as_json {
         return;
@@ -1839,55 +1832,8 @@ fn emit_cli_sync_notice(sync: &CliBinSyncReport, as_json: bool) {
     }
 }
 
-fn is_release_channel_without_custom_updater(cfg: &UpgradeConfig) -> bool {
-    cfg.updater.is_none()
-        && cfg.apply_cmd.is_none()
-        && (matches!(cfg.detector, Some(DetectorConfig::GithubRelease { .. }))
-            || (cfg.channel == "release" && cfg.detector.is_none() && cfg.check_cmd.is_none()))
-}
-
 fn version_matches_current(tag: &str) -> bool {
     tag.trim().trim_start_matches('v') == crate::build_version().trim().trim_start_matches('v')
-}
-
-async fn probe_release_base_url(
-    base_url: &str,
-    allow_loopback_http: bool,
-) -> Result<Option<UpdateCandidate>, String> {
-    let triple = current_release_archive_triple()?;
-    let tag = fetch_latest_release_tag_from_base_url(
-        base_url,
-        triple,
-        allow_loopback_http,
-        RELEASE_CHECK_TIMEOUT,
-    )
-    .await?;
-    if version_matches_current(&tag) {
-        return Ok(None);
-    }
-    Ok(Some(UpdateCandidate {
-        source: "release".into(),
-        current_rev: Some(crate::build_version().to_string()),
-        target_rev: tag,
-        summary: None,
-        metadata: json!({
-            "release_base_url": base_url,
-            "target_triple": triple,
-        }),
-    }))
-}
-
-fn resolve_release_base_url(cfg: &UpgradeConfig) -> String {
-    if let Some(ref url) = cfg.release_base_url {
-        return url.clone();
-    }
-    if let Some(DetectorConfig::GithubRelease { ref repo, .. }) = cfg.detector {
-        let trimmed = repo.trim().trim_matches('/');
-        if !trimmed.is_empty() {
-            return format!("https://github.com/{trimmed}/releases");
-        }
-    }
-    DEFAULT_RELEASE_BASE_URL.to_string()
 }
 
 async fn run_upgrade_check(
@@ -1899,7 +1845,7 @@ async fn run_upgrade_check(
     let (det_kind, cand) = if let Some(base) = env_release_base_url() {
         let spinner =
             super::style::Spinner::start_if(!as_json, "Checking for updates (release)...");
-        let cand = probe_release_base_url(&base, true).await?;
+        let cand = probe_release_base_url_for_version(&base, true, crate::build_version()).await?;
         spinner.finish_clear();
         ("release".to_string(), cand)
     } else {
@@ -1920,7 +1866,8 @@ async fn run_upgrade_check(
             let base = resolve_release_base_url(&cfg);
             let spinner =
                 super::style::Spinner::start_if(!as_json, "Checking for updates (release)...");
-            let cand = probe_release_base_url(&base, false).await?;
+            let cand =
+                probe_release_base_url_for_version(&base, false, crate::build_version()).await?;
             spinner.finish_clear();
             ("release".to_string(), cand)
         } else {

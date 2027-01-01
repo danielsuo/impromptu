@@ -2384,3 +2384,788 @@ async fn upgrade_cli_and_staging_wire_fast_cargo_env_and_ansi_color_end_to_end()
     assert_eq!(q_names, vec!["check", "apply"], "{qv}");
 }
 
+#[tokio::test]
+async fn oss_default_update_checker_github_releases_opt_out_and_readiness() {
+    use impromptu::supervise::{
+        apply_oss_default_release_detector, build_oss_version_update_overlay,
+        enrich_runtime_oss_version_json, enrich_version_json_bytes,
+        evaluate_release_apply_readiness, is_unstamped_dev_version, load_server_upgrade_config,
+        read_cached_update_catalog, release_tag_is_newer, scrub_update_probe_error,
+        update_status_cache_path, write_cached_update_catalog,
+    };
+    use impromptu_services::auto_update::{
+        build_catalog_snapshot_from_probe, BuildInfo, CatalogProbeInput, DetectorConfig,
+        GitHubReleaseDetector, UpdateDetector, UpdateSourceMode, UpgradeConfig, VersionUpdateState,
+        DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_RELEASE_REPO,
+    };
+
+    let tmp = tempfile::Builder::new()
+        .prefix("imp-oss-upd-")
+        .tempdir_in("/tmp")
+        .expect("short /tmp dir");
+    let cfg_dir = tmp.path().join("cfg");
+    let cfg_path = cfg_dir.join("config.toml");
+    let state_dir = tmp.path().join("state");
+    let bin_dir = tmp.path().join("bin");
+    let exe_path = bin_dir.join("imp");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::write(&cfg_path, "").unwrap();
+    write_exec(&exe_path, "#!/bin/sh\nexit 0\n");
+
+    let layout = SuperviseLayout::from_dirs(
+        cfg_dir.clone(),
+        Some(cfg_path.clone()),
+        state_dir.clone(),
+        state_dir.join("store.db"),
+        "127.0.0.1".into(),
+        0,
+    );
+    let base_ver_json = br#"{"build_id":"0.0.2690-abc","server_version":"0.0.2690","server_update":null,"ui_version":"abc","asset_manifest_hash":"abc","read_only":false,"plugins":[]}"#;
+
+    // 1. Downstream/library callers default to opt-out (never auto-enable GitHub Releases).
+    assert!(!impromptu::oss_default_update_checker_enabled());
+    assert!(enrich_runtime_oss_version_json(base_ver_json, Some(&cfg_path)).is_none());
+    let lib_cfg = load_server_upgrade_config(Some(&cfg_path), &layout, false).unwrap();
+    assert!(lib_cfg.detector.is_none());
+
+    // 2. Empty config.toml (no [upgrade], no install.toml) with OSS default enabled.
+    let oss_cfg = load_server_upgrade_config(Some(&cfg_path), &layout, true).unwrap();
+    assert!(oss_cfg.enabled);
+    assert_eq!(oss_cfg.mode, None, "must keep mode unset for --repo and non-cloud installs");
+    assert!(oss_cfg.require_source_build_allowed().is_ok());
+    assert_eq!(
+        oss_cfg.detector,
+        Some(DetectorConfig::GithubRelease {
+            repo: DEFAULT_GITHUB_RELEASE_REPO.into(),
+            api_base: DEFAULT_GITHUB_API_BASE.into(),
+            poll_secs: oss_cfg.poll_secs,
+        })
+    );
+
+    let (init_summary, init_cat) =
+        build_oss_version_update_overlay(Some(&cfg_path), &layout, "0.0.2690", Some(&exe_path))
+            .expect("default overlay");
+    assert!(init_cat.is_none(), "cold boot omits catalog until first probe");
+    let init_bytes =
+        enrich_version_json_bytes(base_ver_json, "0.0.2690", Some((&init_summary, None))).unwrap();
+    let init_v: Value = serde_json::from_slice(&init_bytes).unwrap();
+    assert_eq!(init_v["server_update"]["configured"], true);
+    assert_eq!(init_v["server_update"]["status"], "unknown");
+    assert_eq!(init_v["server_update"]["channel"], "github");
+    assert_eq!(init_v["server_update"]["can_check"], true);
+    assert_eq!(init_v["server_update"]["can_apply"], true);
+    assert!(init_v.get("catalog").is_none());
+
+    // 3. Mock GitHub Releases API: v0.0.2690 -> v0.0.2707, up_to_date, 500, 403, malformed, offline.
+    let release_url = "https://github.com/danielsuo/impromptu/releases/tag/v0.0.2707";
+    let mode = Arc::new(Mutex::new("ok"));
+    let mode_c = Arc::clone(&mode);
+    let gh_srv = LoopbackServer::start_handler(move |req| {
+        if req.path != "/repos/danielsuo/impromptu/releases/latest" {
+            return Resp::err(404, "not found");
+        }
+        match *mode_c.lock().unwrap() {
+            "ok" => Resp::ok(json!({
+                "tag_name": "v0.0.2707",
+                "name": "Fix mobile typing and self-update",
+                "html_url": release_url,
+                "draft": false,
+                "prerelease": false,
+            })),
+            "500" => Resp::err(500, "upstream failure"),
+            "403" => Resp::err(403, "API rate limit exceeded"),
+            "malformed" => Resp::raw(200, "application/json", "{not-json"),
+            _ => Resp::err(500, "unexpected"),
+        }
+    })
+    .await;
+
+    let det = GitHubReleaseDetector::with_api_base(DEFAULT_GITHUB_RELEASE_REPO, &gh_srv.base_url)
+        .unwrap()
+        .with_current_version("0.0.2690");
+    let cand = det.probe().await.expect("probe ok").expect("update candidate");
+    assert_eq!(cand.current_rev.as_deref(), Some("0.0.2690"));
+    assert_eq!(cand.target_rev, "0.0.2707");
+    assert_eq!(cand.metadata["release_url"], release_url);
+
+    let mut build_info = BuildInfo::current(1, None);
+    build_info.version = "0.0.2690".into();
+    let snap = build_catalog_snapshot_from_probe(
+        &oss_cfg,
+        CatalogProbeInput {
+            detector_channel: Some(det.channel()),
+            probed: true,
+            candidate: Some(&cand),
+            build_info: build_info.clone(),
+            packages: Vec::new(),
+            checked_at_ms: 1_700_000_000_000,
+            read_only: false,
+        },
+    );
+    write_cached_update_catalog(&layout, &snap).expect("write cache");
+    let cache_mode = fs::metadata(update_status_cache_path(&layout)).unwrap().permissions().mode();
+    assert_eq!(cache_mode & 0o777, 0o600);
+
+    let (upd_summary, upd_cat) =
+        build_oss_version_update_overlay(Some(&cfg_path), &layout, "0.0.2690", Some(&exe_path))
+            .expect("cached overlay");
+    let upd_bytes = enrich_version_json_bytes(
+        base_ver_json,
+        "0.0.2690",
+        Some((&upd_summary, upd_cat.as_ref())),
+    )
+    .unwrap();
+    let upd_v: Value = serde_json::from_slice(&upd_bytes).unwrap();
+    assert_eq!(upd_v["server_update"]["status"], "update_available");
+    assert_eq!(upd_v["server_update"]["available"], true);
+    assert_eq!(upd_v["server_update"]["current_version"], "0.0.2690");
+    assert_eq!(upd_v["server_update"]["available_version"], "0.0.2707");
+    assert_eq!(upd_v["server_update"]["can_check"], true);
+    assert_eq!(upd_v["server_update"]["can_apply"], true);
+    assert_eq!(upd_v["catalog"]["mode"], "release_artifact");
+    assert_eq!(upd_v["catalog"]["server"]["release_url"], release_url);
+    assert_eq!(upd_v["catalog"]["server"]["can_apply"], true);
+    assert!(upd_v["catalog"]["server"]["disabled_reason"].is_null());
+    assert_eq!(upd_v["checked_at_ms"], 1_700_000_000_000_i64);
+
+    // Same version is up_to_date, stale cache is invalidated, and downgrades are ignored.
+    let det_same =
+        GitHubReleaseDetector::with_api_base(DEFAULT_GITHUB_RELEASE_REPO, &gh_srv.base_url)
+            .unwrap()
+            .with_current_version("0.0.2707");
+    assert!(det_same.probe().await.expect("probe same").is_none());
+    assert!(read_cached_update_catalog(&layout, "0.0.2707").is_none());
+    assert!(release_tag_is_newer("v0.0.2707", "0.0.2690"));
+    assert!(!release_tag_is_newer("v0.0.2690", "0.0.2707"));
+    assert!(!release_tag_is_newer("v0.0.2707", "0.0.2707"));
+
+    // 4. Readiness guards: dev builds, non-imp binary, read-only binary dir, read-only slots dir.
+    for dev_ver in ["0.0.0", "0.0.1", "v0.0.1", "0.0.1-dev"] {
+        assert!(is_unstamped_dev_version(dev_ver));
+        let r = evaluate_release_apply_readiness(
+            &oss_cfg,
+            dev_ver,
+            Some(&exe_path),
+            None,
+            &layout.slots_dir,
+        );
+        assert!(!r.can_apply, "{dev_ver}");
+        assert!(r.disabled_reason.unwrap().contains("Unstamped local dev build"));
+    }
+    assert!(!is_unstamped_dev_version("0.0.2690"));
+
+    let custom_bin = bin_dir.join("custom-agent");
+    write_exec(&custom_bin, "#!/bin/sh\nexit 0\n");
+    let custom_r = evaluate_release_apply_readiness(
+        &oss_cfg,
+        "0.0.2690",
+        Some(&custom_bin),
+        None,
+        &layout.slots_dir,
+    );
+    assert!(!custom_r.can_apply);
+    assert!(custom_r.disabled_reason.unwrap().contains("not a standard imp release binary"));
+
+    let ro_bin_dir = tmp.path().join("ro-bin");
+    let ro_exe = ro_bin_dir.join("imp");
+    fs::create_dir_all(&ro_bin_dir).unwrap();
+    write_exec(&ro_exe, "#!/bin/sh\nexit 0\n");
+    set_mode(&ro_bin_dir, 0o555);
+    let (ro_summary, ro_cat) =
+        build_oss_version_update_overlay(Some(&cfg_path), &layout, "0.0.2690", Some(&ro_exe))
+            .expect("ro overlay");
+    set_mode(&ro_bin_dir, 0o755);
+    assert!(ro_summary.can_check);
+    assert!(!ro_summary.can_apply);
+    let ro_reason = ro_cat.unwrap().server.disabled_reason.expect("disabled_reason");
+    assert!(ro_reason.contains("not writable"), "{ro_reason}");
+    assert!(!ro_reason.contains(&ro_bin_dir.display().to_string()), "must not leak host path");
+
+    let ro_slots_parent = tmp.path().join("ro-state");
+    fs::create_dir_all(&ro_slots_parent).unwrap();
+    set_mode(&ro_slots_parent, 0o555);
+    let ro_slots_r = evaluate_release_apply_readiness(
+        &oss_cfg,
+        "0.0.2690",
+        Some(&exe_path),
+        None,
+        &ro_slots_parent.join("slots"),
+    );
+    set_mode(&ro_slots_parent, 0o755);
+    assert!(!ro_slots_r.can_apply);
+    assert!(ro_slots_r.disabled_reason.unwrap().contains("not writable"));
+
+    // 5. Explicit opt-out and custom overrides stay untouched.
+    fs::write(&cfg_path, "[upgrade]\nenabled = false\n").unwrap();
+    assert!(
+        build_oss_version_update_overlay(Some(&cfg_path), &layout, "0.0.2690", Some(&exe_path))
+            .is_none()
+    );
+    let off_v: Value =
+        serde_json::from_slice(&enrich_version_json_bytes(&upd_bytes, "0.0.2690", None).unwrap())
+            .unwrap();
+    assert!(off_v["server_update"].is_null());
+    assert!(off_v.get("catalog").is_none());
+    for mut override_cfg in [
+        UpgradeConfig { enabled: false, ..UpgradeConfig::default() },
+        UpgradeConfig { mode: Some(UpdateSourceMode::SourceCheckout), ..UpgradeConfig::default() },
+        UpgradeConfig { channel: "head".into(), ..UpgradeConfig::default() },
+        UpgradeConfig { check_cmd: Some(vec!["true".into()]), ..UpgradeConfig::default() },
+        UpgradeConfig { apply_cmd: Some(vec!["true".into()]), ..UpgradeConfig::default() },
+        UpgradeConfig {
+            release_base_url: Some("https://mirror.example.com/releases".into()),
+            ..UpgradeConfig::default()
+        },
+    ] {
+        assert!(!apply_oss_default_release_detector(&mut override_cfg));
+        assert!(override_cfg.detector.is_none());
+    }
+    fs::write(
+        &cfg_path,
+        "[upgrade]\nrelease_base_url = \"https://mirror.example.com/releases\"\n",
+    )
+    .unwrap();
+    let mirror_cfg = load_server_upgrade_config(Some(&cfg_path), &layout, true).unwrap();
+    assert!(mirror_cfg.detector.is_none());
+    assert_eq!(
+        impromptu::supervise::resolve_release_base_url(&mirror_cfg),
+        "https://mirror.example.com/releases"
+    );
+    let (mirror_sum, _) =
+        build_oss_version_update_overlay(Some(&cfg_path), &layout, "0.0.2690", Some(&exe_path))
+            .expect("custom release_base_url mirror stays configured");
+    assert_eq!(mirror_sum.channel, "release");
+    assert!(mirror_sum.can_check && mirror_sum.can_apply);
+    fs::write(&cfg_path, "").unwrap();
+
+    // 6. HTTP 500, 403, malformed JSON, and offline errors fail gracefully without breaking /api/version.
+    for bad in ["500", "403", "malformed"] {
+        *mode.lock().unwrap() = bad;
+        let err = det.probe().await.expect_err(bad);
+        let scrubbed = scrub_update_probe_error(&err);
+        assert!(!scrubbed.is_empty());
+    }
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+    let offline_det = GitHubReleaseDetector::with_api_base(
+        DEFAULT_GITHUB_RELEASE_REPO,
+        &format!("http://{closed_addr}"),
+    )
+    .unwrap()
+    .with_current_version("0.0.2690");
+    let offline_err = offline_det.probe().await.expect_err("offline probe");
+    let mut err_snap = build_catalog_snapshot_from_probe(
+        &oss_cfg,
+        CatalogProbeInput {
+            detector_channel: Some("github"),
+            probed: true,
+            candidate: None,
+            build_info,
+            packages: Vec::new(),
+            checked_at_ms: 1_700_000_001_000,
+            read_only: false,
+        },
+    );
+    err_snap.server.status = VersionUpdateState::Error;
+    err_snap.server.summary = Some(scrub_update_probe_error(&offline_err));
+    write_cached_update_catalog(&layout, &err_snap).unwrap();
+    let (err_sum, err_cat) =
+        build_oss_version_update_overlay(Some(&cfg_path), &layout, "0.0.2690", Some(&exe_path))
+            .expect("error overlay");
+    assert_eq!(err_sum.status, VersionUpdateState::Error);
+    assert!(err_sum.can_check);
+    assert!(err_cat.is_some());
+
+    // Symlinked cache file is rejected fail-closed.
+    let cache_path = update_status_cache_path(&layout);
+    let moved = tmp.path().join("moved_cache.json");
+    fs::rename(&cache_path, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &cache_path).unwrap();
+    assert!(read_cached_update_catalog(&layout, "0.0.2690").is_none());
+}
+
+#[tokio::test]
+async fn oss_default_release_apply_sha256_mismatch_fail_closed_and_valid_swap() {
+    use impromptu::supervise::{
+        apply_oss_release_update, load_server_upgrade_config, OssReleaseApplyError,
+        OssReleaseApplyRequest,
+    };
+
+    let tmp = tempfile::Builder::new()
+        .prefix("imp-oss-app-")
+        .tempdir_in("/tmp")
+        .expect("short /tmp dir");
+    let cfg_dir = tmp.path().join("cfg");
+    let cfg_path = cfg_dir.join("config.toml");
+    let state_dir = tmp.path().join("state");
+    let install_dir = tmp.path().join("bin");
+    let installed_imp = install_dir.join("imp");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::write(&cfg_path, "").unwrap();
+
+    let src_imp = common::find_imp_binary();
+    fs::copy(&src_imp, &installed_imp).unwrap();
+    set_mode(&installed_imp, 0o755);
+    let orig_sha = sha256_hex(&fs::read(&installed_imp).unwrap());
+
+    let backing = tmp.path().join("imp-backing");
+    fs::copy(&src_imp, &backing).unwrap();
+    set_mode(&backing, 0o755);
+
+    let layout = SuperviseLayout::from_dirs(
+        cfg_dir,
+        Some(cfg_path.clone()),
+        state_dir.clone(),
+        state_dir.join("store.db"),
+        "127.0.0.1".into(),
+        0,
+    );
+    let cfg = load_server_upgrade_config(Some(&cfg_path), &layout, true).unwrap();
+
+    // 1. Unstamped dev build and read-only binary dir fail closed before any network call.
+    let dev_err = apply_oss_release_update(OssReleaseApplyRequest {
+        cfg: &cfg,
+        layout: &layout,
+        cfg_path: Some(&cfg_path),
+        current_version: "0.0.1",
+        exe_path: Some(&installed_imp),
+        cli_target: Some(&installed_imp),
+        release_base_url_override: Some("http://127.0.0.1:1"),
+        target_rev: Some("0.0.2707"),
+        soak_secs: Some(0),
+        force: false,
+    })
+    .await
+    .expect_err("dev build must refuse apply");
+    match dev_err {
+        OssReleaseApplyError::Failed(msg) => {
+            assert!(msg.contains("pipeline") && msg.contains("Unstamped local dev build"), "{msg}");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    set_mode(&install_dir, 0o555);
+    let ro_err = apply_oss_release_update(OssReleaseApplyRequest {
+        cfg: &cfg,
+        layout: &layout,
+        cfg_path: Some(&cfg_path),
+        current_version: "0.0.2690",
+        exe_path: Some(&installed_imp),
+        cli_target: Some(&installed_imp),
+        release_base_url_override: Some("http://127.0.0.1:1"),
+        target_rev: Some("0.0.2707"),
+        soak_secs: Some(0),
+        force: false,
+    })
+    .await
+    .expect_err("read-only binary dir must refuse apply");
+    set_mode(&install_dir, 0o755);
+    assert!(matches!(ro_err, OssReleaseApplyError::Failed(ref m) if m.contains("not writable")), "{ro_err:?}");
+
+    // 2. Mock release archive v0.0.2707 with bad SHA256SUMS first, then good SHA256SUMS.
+    let tag = "v0.0.2707";
+    let triple = current_release_archive_triple().expect("triple");
+    let pkg_name = format!("imp-{tag}-{triple}");
+    let archive_name = format!("{pkg_name}.tar.gz");
+    let wrapper = format!(
+        "#!/bin/sh\nset -eu\nif [ \"$#\" -eq 1 ] && [ \"$1\" = \"--version\" ]; then\n  echo 'imp 0.0.2707'\n  exit 0\nfi\nif [ \"$#\" -eq 1 ] && [ \"$1\" = \"--build-info\" ]; then\n  echo '{{\"name\":\"imp\",\"version\":\"0.0.2707\",\"build_rev\":\"{tag}\"}}'\n  exit 0\nfi\nexec '{}' \"$@\"\n",
+        backing.display()
+    );
+    let entry_name = format!("{pkg_name}/bin/imp");
+    let tgz = build_tar_gz(&[TarEntry {
+        name: &entry_name,
+        mode: 0o755,
+        typeflag: b'0',
+        linkname: "",
+        data: wrapper.as_bytes(),
+    }]);
+    let good_sums = format!("{}  {archive_name}\n", sha256_hex(&tgz));
+    let bad_sums = format!("{}  {archive_name}\n", "0".repeat(64));
+    let assets = Arc::new(Mutex::new(HashMap::from([
+        ("/latest/download/SHA256SUMS".to_string(), good_sums.as_bytes().to_vec()),
+        (format!("/download/{tag}/SHA256SUMS"), bad_sums.as_bytes().to_vec()),
+        (format!("/download/{tag}/{archive_name}"), tgz),
+    ])));
+    let (base_url, srv_handle) = start_binary_release_server(Arc::clone(&assets)).await;
+
+    // Mismatched target_rev fails with InvalidTarget.
+    let wrong_rev = apply_oss_release_update(OssReleaseApplyRequest {
+        cfg: &cfg,
+        layout: &layout,
+        cfg_path: Some(&cfg_path),
+        current_version: "0.0.2690",
+        exe_path: Some(&installed_imp),
+        cli_target: Some(&installed_imp),
+        release_base_url_override: Some(&base_url),
+        target_rev: Some("0.0.9999"),
+        soak_secs: Some(0),
+        force: false,
+    })
+    .await
+    .expect_err("wrong target_rev must fail");
+    assert!(matches!(wrong_rev, OssReleaseApplyError::InvalidTarget(_)), "{wrong_rev:?}");
+
+    // SHA-256 mismatch aborts fail-closed without touching live binary or leaving staging dirs.
+    let bad_err = apply_oss_release_update(OssReleaseApplyRequest {
+        cfg: &cfg,
+        layout: &layout,
+        cfg_path: Some(&cfg_path),
+        current_version: "0.0.2690",
+        exe_path: Some(&installed_imp),
+        cli_target: Some(&installed_imp),
+        release_base_url_override: Some(&base_url),
+        target_rev: Some("0.0.2707"),
+        soak_secs: Some(0),
+        force: false,
+    })
+    .await
+    .expect_err("SHA-256 mismatch must fail");
+    assert!(
+        matches!(bad_err, OssReleaseApplyError::Failed(ref m) if m.contains("SHA-256 mismatch")),
+        "{bad_err:?}"
+    );
+    assert!(!fs::symlink_metadata(&installed_imp).unwrap().file_type().is_symlink());
+    assert_eq!(sha256_hex(&fs::read(&installed_imp).unwrap()), orig_sha);
+    assert!(!layout.current_slot_link().exists());
+    let leftover: Vec<_> = fs::read_dir(&layout.slots_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("staging-"))
+        .collect();
+    assert!(leftover.is_empty(), "leftover staging dirs: {leftover:?}");
+
+    // Valid SHA-256 applies v0.0.2707 and atomically links installed CLI binary.
+    assets
+        .lock()
+        .unwrap()
+        .insert(format!("/download/{tag}/SHA256SUMS"), good_sums.as_bytes().to_vec());
+    let applied = apply_oss_release_update(OssReleaseApplyRequest {
+        cfg: &cfg,
+        layout: &layout,
+        cfg_path: Some(&cfg_path),
+        current_version: "0.0.2690",
+        exe_path: Some(&installed_imp),
+        cli_target: Some(&installed_imp),
+        release_base_url_override: Some(&base_url),
+        target_rev: Some("0.0.2707"),
+        soak_secs: Some(0),
+        force: false,
+    })
+    .await
+    .expect("valid release apply");
+    assert!(applied.changed);
+    assert_eq!(applied.target_rev.as_deref(), Some("v0.0.2707"));
+    assert_eq!(applied.slot_id.as_deref(), Some("slot-v0.0.2707"));
+    assert_eq!(
+        fs::canonicalize(&installed_imp).unwrap(),
+        fs::canonicalize(layout.current_slot_link().join("bin/imp")).unwrap()
+    );
+    let ver_out = Command::new(&installed_imp).arg("--version").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&ver_out.stdout).trim(), "imp 0.0.2707");
+    srv_handle.abort();
+}
+
+#[tokio::test]
+async fn oss_default_imp_up_version_endpoint_and_upgrade_status_e2e() {
+    use impromptu_store::{CommitMeta, CommitOp, Handle};
+
+    let tmp = tempfile::Builder::new()
+        .prefix("imp-oss-e2e-")
+        .tempdir_in("/tmp")
+        .expect("short /tmp dir");
+    let home = tmp.path().join("h");
+    let cfg_home = tmp.path().join("c");
+    let cfg_dir = cfg_home.join("impromptu");
+    let cfg_path = cfg_dir.join("config.toml");
+    let state_home = tmp.path().join("s");
+    let data_dir = tmp.path().join("custom-data");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&state_home).unwrap();
+    fs::write(&cfg_path, "").unwrap();
+
+    let triple = current_release_archive_triple().expect("triple");
+    let mock_tag = "v99.0.0";
+    let good_sums = format!("{}  imp-{mock_tag}-{triple}.tar.gz\n", "a".repeat(64));
+    let mode = Arc::new(Mutex::new("ok"));
+    let mode_c = Arc::clone(&mode);
+    let rel_srv = LoopbackServer::start_handler(move |req| {
+        if req.path != "/latest/download/SHA256SUMS" {
+            return Resp::err(404, "not found");
+        }
+        match *mode_c.lock().unwrap() {
+            "ok" => Resp::raw(200, "text/plain", good_sums.clone()),
+            "500" => Resp::err(500, "server error"),
+            "malformed" => Resp::raw(200, "text/plain", "not-a-valid-sha256sums\n"),
+            _ => Resp::err(500, "unexpected"),
+        }
+    })
+    .await;
+
+    let imp_bin = common::find_imp_binary();
+    let stderr_log = tmp.path().join("triad.stderr.log");
+    let mut cmd = Command::new(&imp_bin);
+    cmd.env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .env("XDG_STATE_HOME", &state_home)
+        .env("IMP_RELEASE_BASE_URL", &rel_srv.base_url)
+        .args([
+            "--output-format",
+            "jsonl",
+            "up",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--port",
+            "0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(fs::File::create(&stderr_log).unwrap()));
+    for key in [
+        "IMP_CONFIG_PATH",
+        "IMP_STORE_PATH",
+        "IMP_STORE_TARGET",
+        "IMP_STORE_SOCKET",
+        "IMP_UI_TOKEN",
+        "IMP_UI_AUTH_TOKEN",
+        "IMP_INSTALL_DIR",
+    ] {
+        cmd.env_remove(key);
+    }
+
+    let mut child = cmd.spawn().expect("spawn imp up");
+    let stdout = child.stdout.take().expect("stdout");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                let _ = tx.send(v);
+            }
+        }
+    });
+    let ready = loop {
+        match rx.recv_timeout(Duration::from_secs(45)) {
+            Ok(v) if v["event"] == "triad_ready" => break v,
+            Ok(_) => continue,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "imp up failed: {e}; stderr={}",
+                    fs::read_to_string(&stderr_log).unwrap_or_else(|_| String::new())
+                );
+            }
+        }
+    };
+    let sock_path = PathBuf::from(ready["supervise_sock"].as_str().unwrap());
+    let ui_url = ready["ui_url"].as_str().expect("ui_url").to_string();
+    let ui_addr: std::net::SocketAddr = ui_url
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .parse()
+        .expect("parse ui addr");
+    let store_url = ready["store_url"].as_str().expect("store_url").to_string();
+    let layout = SuperviseLayout::from_dirs(
+        cfg_dir.clone(),
+        Some(cfg_path.clone()),
+        data_dir.clone(),
+        data_dir.join("store.db"),
+        "127.0.0.1".into(),
+        0,
+    );
+
+    let check_res = tokio::spawn(async move {
+        // 1. Fresh GET /api/version exposes a configured checker immediately (no [upgrade] block).
+        let ver0 = common::http::raw_http(ui_addr, "GET", "/api/version", &[], None).await;
+        assert_eq!(ver0.status, 200, "{}", ver0.body());
+        assert!(ver0.headers.to_ascii_lowercase().contains("vary: cookie, authorization"));
+        assert!(ver0.headers.to_ascii_lowercase().contains("cache-control: no-store"));
+        let v0: Value = serde_json::from_str(ver0.body()).unwrap();
+        let server_ver = v0["server_version"].as_str().expect("server_version").to_string();
+        assert!(
+            impromptu::supervise::release_tag_is_newer(mock_tag, &server_ver),
+            "mock tag {mock_tag} must be newer than running server_version {server_ver}"
+        );
+        let is_unstamped = impromptu::supervise::is_unstamped_dev_version(&server_ver);
+        assert_eq!(v0["server_update"]["configured"], true, "{v0}");
+        assert_eq!(v0["server_update"]["can_check"], true, "{v0}");
+        assert_eq!(v0["server_update"]["channel"], "release", "{v0}");
+
+        // Helper dispatching `upgrade.status { probe: true }` just like versions.ts checkUpdates().
+        let store = connect_supervise_http_store(&layout, &store_url).await.expect("connect store");
+        let dispatch_probe = |cmd_id: &'static str| {
+            let s = store.clone();
+            tokio::task::spawn_blocking(move || {
+                let now_ms = i64::try_from(impromptu::supervise::now_epoch_ms()).unwrap();
+                s.commit_with_meta(
+                    &Caller::new("human:owner"),
+                    &[],
+                    &[
+                        CommitOp::PutNode {
+                            id: Some(cmd_id.into()),
+                            tags: vec!["agent_command".into(), "status:queued".into()],
+                            owner: "human:owner".into(),
+                            body: json!({
+                                "op": "upgrade.status",
+                                "door": "read",
+                                "params": { "probe": true },
+                                "expires_at_ms": now_ms + 60_000,
+                            }),
+                        },
+                        CommitOp::PutEdge {
+                            actor: "human:owner".into(),
+                            src: cmd_id.into(),
+                            dst: Handle::Agent("lead".into()),
+                            kind: Some("assigned_to".into()),
+                        },
+                    ],
+                    CommitMeta::default(),
+                )
+                .expect("queue upgrade.status");
+                let deadline = std::time::Instant::now() + Duration::from_secs(20);
+                loop {
+                    let node = s.node_get(cmd_id).expect("node_get").expect("cmd node");
+                    if node.has_tag("status:succeeded") {
+                        return node.body["result"].clone();
+                    }
+                    if node.has_tag("status:failed") {
+                        panic!("upgrade.status failed: {:?}", node.body);
+                    }
+                    assert!(std::time::Instant::now() < deadline, "timed out waiting for {cmd_id}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            })
+        };
+
+        // 2. Check Now detects the newer mock tag and updates both Store catalog and GET /api/version.
+        let res_ok = dispatch_probe("cmd:oss-upd-ok").await.unwrap();
+        assert_eq!(res_ok["ok"], true, "{res_ok}");
+        assert_eq!(res_ok["available"], true, "{res_ok}");
+        assert_eq!(res_ok["catalog"]["mode"], "release_artifact");
+        assert_eq!(res_ok["catalog"]["server"]["status"], "update_available");
+        assert_eq!(res_ok["catalog"]["server"]["available_version"], mock_tag);
+        assert_eq!(res_ok["catalog"]["server"]["can_check"], true);
+        let can_apply = res_ok["catalog"]["server"]["can_apply"].as_bool().expect("can_apply bool");
+        if is_unstamped {
+            assert!(!can_apply, "{res_ok}");
+            assert!(res_ok["catalog"]["server"]["disabled_reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("Unstamped local dev build")));
+        } else if can_apply {
+            assert!(res_ok["catalog"]["server"]["disabled_reason"].is_null(), "{res_ok}");
+        } else {
+            assert!(
+                res_ok["catalog"]["server"]["disabled_reason"]
+                    .as_str()
+                    .is_some_and(|r| !r.contains("Unstamped local dev build")),
+                "{res_ok}"
+            );
+        }
+
+        let ver1 = common::http::raw_http(ui_addr, "GET", "/api/version", &[], None).await;
+        assert_eq!(ver1.status, 200);
+        let v1: Value = serde_json::from_str(ver1.body()).unwrap();
+        assert_eq!(v1["server_update"]["status"], "update_available", "{v1}");
+        assert_eq!(v1["server_update"]["available_version"], mock_tag, "{v1}");
+        assert_eq!(v1["server_update"]["can_apply"], can_apply, "{v1}");
+        assert_eq!(v1["catalog"]["mode"], "release_artifact", "{v1}");
+        assert_eq!(
+            v1["catalog"]["server"]["disabled_reason"],
+            res_ok["catalog"]["server"]["disabled_reason"],
+            "{v1}"
+        );
+
+        // 3. HTTP 500 and malformed responses fail gracefully without breaking GET /api/version.
+        for (bad_mode, cid) in [("500", "cmd:oss-upd-500"), ("malformed", "cmd:oss-upd-bad")] {
+            *mode.lock().unwrap() = bad_mode;
+            let res_bad = dispatch_probe(cid).await.unwrap();
+            assert_eq!(res_bad["ok"], true, "{res_bad}");
+            assert_eq!(res_bad["catalog"]["server"]["status"], "error", "{res_bad}");
+            assert!(res_bad["probe_error"].as_str().is_some_and(|s| !s.is_empty()));
+            let ver_bad = common::http::raw_http(ui_addr, "GET", "/api/version", &[], None).await;
+            assert_eq!(ver_bad.status, 200);
+            let vb: Value = serde_json::from_str(ver_bad.body()).unwrap();
+            assert_eq!(vb["server_update"]["status"], "error", "{vb}");
+            assert_eq!(vb["server_update"]["can_check"], true, "{vb}");
+        }
+
+        // 4. Explicit `[upgrade] enabled = false` cleanly disables GET /api/version server_update.
+        fs::write(&cfg_path, "[upgrade]\nenabled = false\n").unwrap();
+        let ver_off = common::http::raw_http(ui_addr, "GET", "/api/version", &[], None).await;
+        assert_eq!(ver_off.status, 200);
+        let vo: Value = serde_json::from_str(ver_off.body()).unwrap();
+        assert!(vo["server_update"].is_null(), "{vo}");
+        assert!(vo.get("catalog").is_none(), "{vo}");
+
+        // 5. Standalone `imp ui` with empty config.toml and NO IMP_RELEASE_BASE_URL defaults to
+        //    the `github` channel with zero outbound HTTP probes.
+        let plain_cfg = cfg_dir.join("plain.toml");
+        fs::write(&plain_cfg, "").unwrap();
+        let mut ui_child = Command::new(&imp_bin)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &cfg_home)
+            .env("XDG_STATE_HOME", &state_home)
+            .env_remove("IMP_RELEASE_BASE_URL")
+            .env_remove("IMP_UPGRADE_SUPERVISOR_SOCK")
+            .env_remove("IMP_CONFIG_PATH")
+            .args([
+                "--config",
+                plain_cfg.to_str().unwrap(),
+                "--output-format",
+                "jsonl",
+                "ui",
+                "--listen",
+                "127.0.0.1:0",
+                "--endpoint",
+                &format!("primary={store_url}"),
+                "--default-state",
+                "primary",
+                "--same-origin-proxy",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn plain imp ui");
+        let ui_out = ui_child.stdout.take().unwrap();
+        let plain_addr: std::net::SocketAddr = tokio::task::spawn_blocking(move || {
+            for line in BufReader::new(ui_out).lines().map_while(Result::ok) {
+                if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                    if v["event"] == "listening" {
+                        return v["addr"].as_str().unwrap().parse().unwrap();
+                    }
+                }
+            }
+            panic!("plain imp ui exited before listening");
+        })
+        .await
+        .unwrap();
+        let plain_ver = common::http::raw_http(plain_addr, "GET", "/api/version", &[], None).await;
+        let _ = ui_child.kill();
+        let _ = ui_child.wait();
+        assert_eq!(plain_ver.status, 200, "{}", plain_ver.body());
+        let pv: Value = serde_json::from_str(plain_ver.body()).unwrap();
+        assert_eq!(pv["server_update"]["configured"], true, "{pv}");
+        assert_eq!(pv["server_update"]["channel"], "github", "{pv}");
+        assert_eq!(pv["server_update"]["status"], "unknown", "{pv}");
+        assert_eq!(pv["server_update"]["can_check"], true, "{pv}");
+        assert!(pv.get("catalog").is_none(), "{pv}");
+    })
+    .await;
+
+    let _ = send_supervise_request(&sock_path, &SuperviseRequest::Shutdown).await;
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = child.wait();
+    })
+    .await;
+    if let Err(err) = check_res {
+        std::panic::resume_unwind(err.into_panic());
+    }
+}
+

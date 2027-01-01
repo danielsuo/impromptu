@@ -7,10 +7,16 @@
 
 use crate::default_config::oss_embedded_plugin_manifests;
 use crate::runtime::{default_state_dir, scrub_child_env};
+#[cfg(feature = "pkg-agents")]
+use crate::supervise::{is_unstamped_dev_version, read_cached_update_catalog};
 use crate::supervise::{
-    detect_postgres_pre_migrate_backup, ensure_private_dir_strict, now_epoch_ms,
-    resolve_active_imp_binary, resolve_server_pg_bin_dir, run_postgres_pre_migrate_backup,
-    run_sqlite_backup, SuperviseLayout,
+    apply_oss_release_update, detect_postgres_pre_migrate_backup, ensure_private_dir_strict,
+    env_release_base_url, evaluate_server_apply_readiness, is_oss_release_apply_channel,
+    is_release_channel_without_custom_updater, load_server_upgrade_config, now_epoch_ms,
+    probe_release_base_url_for_version, resolve_active_imp_binary, resolve_release_base_url,
+    resolve_runtime_cli_sync_target, resolve_runtime_supervise_layout, resolve_server_pg_bin_dir,
+    run_postgres_pre_migrate_backup, run_sqlite_backup, scrub_update_probe_error,
+    write_cached_update_catalog, OssReleaseApplyError, OssReleaseApplyRequest, SuperviseLayout,
 };
 use impromptu_core::plugin::PluginManifest;
 use impromptu_core::redact::redact_secrets;
@@ -31,7 +37,8 @@ use impromptu_services::auto_update::{
     collect_cloud_health, load_upgrade_config, probe_cloud_target, sync_cloud_health_to_store,
     sync_update_catalog_to_store, update_cloud_prefs, validate_cloud_launch_catalog,
     validate_cloud_target_url, validate_version_token, BuildInfo, CatalogProbeInput,
-    CloudHealthCollectOpts, EgressTrafficClass, PackageUpdateCatalogEntry, UpdateInvasivenessTier,
+    CloudHealthCollectOpts, EgressTrafficClass, PackageUpdateCatalogEntry, UpdateCandidate,
+    UpdateCatalogSnapshot, UpdateDetector, UpdateInvasivenessTier, UpdateSourceMode, UpgradeConfig,
     VersionUpdateState, E_CLOUD_TARGET_BLOCKED, E_CLOUD_TARGET_INVALID_INPUT,
     E_SEALED_ENVELOPE_UNAVAILABLE,
 };
@@ -86,6 +93,7 @@ pub(crate) struct HostCommandCtx {
     pub command_id: String,
     pub door: DoorClass,
     pub now_ms: i64,
+    pub config_path: Option<PathBuf>,
 }
 
 /// Embedded `tools/deploy/cloud/manifest.json` served by `cloud.launch_catalog`.
@@ -881,23 +889,76 @@ fn collect_embedded_package_catalog_entries() -> Vec<PackageUpdateCatalogEntry> 
     entries
 }
 
-async fn run_upgrade_status(
-    ctx: &HostCommandCtx,
-    params: Value,
-    force_probe: bool,
-) -> Result<Value, HostCommandError> {
-    let p: UpgradeStatusParams = parse_params(params)?;
-    let do_probe = force_probe || p.probe;
-    let cfg = load_upgrade_config(None).map_err(handler_err)?;
-    let detector = build_detector(&cfg);
-    let detector_kind = detector.as_ref().map(|d| d.kind().to_string());
-    let detector_channel = detector.as_ref().map(|d| d.channel().to_string());
-    let (probed_catalog, candidate) = if do_probe {
-        match detector {
-            Some(d) => match d.probe_catalog(ctx.now_ms).await.map_err(handler_err)? {
-                Some(rich) => {
+#[cfg(feature = "pkg-agents")]
+const OSS_UPDATE_POLL_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(feature = "pkg-agents")]
+const OSS_UPDATE_POLL_MIN_INTERVAL_SECS: u64 = 30;
+#[cfg(feature = "pkg-agents")]
+const OSS_UPDATE_POLL_DISABLED_RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
+
+struct UpgradeProbeOutcome {
+    detector_kind: Option<String>,
+    detector_channel: Option<String>,
+    probed_catalog: Option<UpdateCatalogSnapshot>,
+    candidate: Option<UpdateCandidate>,
+    probe_error: Option<String>,
+}
+
+fn load_host_upgrade_config(
+    cfg_path: Option<&Path>,
+    oss_default: bool,
+) -> Result<(UpgradeConfig, Option<SuperviseLayout>), String> {
+    if oss_default {
+        let layout = resolve_runtime_supervise_layout(cfg_path)?;
+        let cfg = load_server_upgrade_config(cfg_path, &layout, true)?;
+        Ok((cfg, Some(layout)))
+    } else {
+        Ok((load_upgrade_config(cfg_path)?, None))
+    }
+}
+
+async fn probe_upgrade_source(
+    cfg: &UpgradeConfig,
+    detector: Option<&dyn UpdateDetector>,
+    env_base: Option<&str>,
+    current_version: &str,
+    now_ms: i64,
+    do_probe: bool,
+) -> UpgradeProbeOutcome {
+    if !cfg.enabled {
+        return UpgradeProbeOutcome {
+            detector_kind: None,
+            detector_channel: None,
+            probed_catalog: None,
+            candidate: None,
+            probe_error: None,
+        };
+    }
+    if let Some(base) = env_base {
+        let (candidate, probe_error) = if do_probe {
+            match probe_release_base_url_for_version(base, true, current_version).await {
+                Ok(c) => (c, None),
+                Err(e) => (None, Some(scrub_update_probe_error(&e))),
+            }
+        } else {
+            (None, None)
+        };
+        return UpgradeProbeOutcome {
+            detector_kind: Some("release".to_string()),
+            detector_channel: Some("release".to_string()),
+            probed_catalog: None,
+            candidate,
+            probe_error,
+        };
+    }
+    if let Some(d) = detector {
+        let detector_kind = Some(d.kind().to_string());
+        let detector_channel = Some(d.channel().to_string());
+        let (probed_catalog, candidate, probe_error) = if do_probe {
+            match d.probe_catalog(now_ms).await {
+                Ok(Some(rich)) => {
                     let cand = (rich.server.status == VersionUpdateState::UpdateAvailable).then(|| {
-                        impromptu_services::auto_update::UpdateCandidate {
+                        UpdateCandidate {
                             source: rich.server.channel.clone(),
                             current_rev: rich.server.current_rev.clone(),
                             target_rev: rich
@@ -910,54 +971,322 @@ async fn run_upgrade_status(
                             metadata: serde_json::to_value(&rich).unwrap_or(Value::Null),
                         }
                     });
-                    (Some(rich), cand)
+                    (Some(rich), cand, None)
                 }
-                None => (None, d.probe().await.map_err(handler_err)?),
-            },
-            None => (None, None),
+                Ok(None) => match d.probe().await {
+                    Ok(c) => (None, c, None),
+                    Err(e) => (None, None, Some(scrub_update_probe_error(&e))),
+                },
+                Err(e) => (None, None, Some(scrub_update_probe_error(&e))),
+            }
+        } else {
+            (None, None, None)
+        };
+        return UpgradeProbeOutcome {
+            detector_kind,
+            detector_channel,
+            probed_catalog,
+            candidate,
+            probe_error,
+        };
+    }
+    if crate::oss_default_update_checker_enabled()
+        && (cfg.is_release_artifact_mode() || is_release_channel_without_custom_updater(cfg))
+    {
+        let (candidate, probe_error) = if do_probe {
+            let base = resolve_release_base_url(cfg);
+            match probe_release_base_url_for_version(&base, false, current_version).await {
+                Ok(c) => (c, None),
+                Err(e) => (None, Some(scrub_update_probe_error(&e))),
+            }
+        } else {
+            (None, None)
+        };
+        return UpgradeProbeOutcome {
+            detector_kind: Some("release".to_string()),
+            detector_channel: Some("release".to_string()),
+            probed_catalog: None,
+            candidate,
+            probe_error,
+        };
+    }
+    UpgradeProbeOutcome {
+        detector_kind: None,
+        detector_channel: None,
+        probed_catalog: None,
+        candidate: None,
+        probe_error: None,
+    }
+}
+
+struct AssembleSnapshotInput<'a> {
+    cfg: &'a UpgradeConfig,
+    layout: Option<&'a SuperviseLayout>,
+    cfg_path: Option<&'a Path>,
+    current_version: &'a str,
+    exe_path: Option<&'a Path>,
+    env_base: Option<&'a str>,
+    oss_default: bool,
+    do_probe: bool,
+    schema_version: u64,
+    now_ms: i64,
+    outcome: &'a UpgradeProbeOutcome,
+}
+
+fn assemble_upgrade_snapshot(inp: AssembleSnapshotInput<'_>) -> UpdateCatalogSnapshot {
+    let mut build_info = BuildInfo::current(inp.schema_version, None);
+    if let Ok(ver) = validate_version_token(inp.current_version.trim().trim_start_matches('v')) {
+        build_info.version = ver;
+    }
+    let packages = collect_embedded_package_catalog_entries();
+    let mut snapshot = match inp.outcome.probed_catalog.clone() {
+        Some(mut cat) => {
+            cat.checked_at_ms = inp.now_ms.max(0);
+            cat.read_only = false;
+            cat.build_info.schema_version = inp.schema_version;
+            if !packages.is_empty() {
+                cat.packages = packages;
+            }
+            cat
         }
-    } else {
-        (None, None)
+        None => build_catalog_snapshot_from_probe(
+            inp.cfg,
+            CatalogProbeInput {
+                detector_channel: inp.outcome.detector_channel.as_deref(),
+                probed: inp.do_probe,
+                candidate: inp.outcome.candidate.as_ref(),
+                build_info,
+                packages,
+                checked_at_ms: inp.now_ms,
+                read_only: false,
+            },
+        ),
     };
+    if let Some(ref err) = inp.outcome.probe_error {
+        snapshot.server.status = VersionUpdateState::Error;
+        snapshot.server.summary = Some(err.clone());
+    }
+    if inp.oss_default && is_oss_release_apply_channel(inp.cfg, inp.env_base) {
+        snapshot.mode = UpdateSourceMode::ReleaseArtifact;
+        if let Some(layout) = inp.layout {
+            let readiness = evaluate_server_apply_readiness(
+                inp.cfg,
+                layout,
+                inp.cfg_path,
+                inp.current_version,
+                inp.exe_path,
+                true,
+            );
+            snapshot.server.can_apply = readiness.can_apply;
+            snapshot.server.disabled_reason = readiness.disabled_reason;
+        }
+    }
+    snapshot.normalize();
+    snapshot
+}
+
+/// Spawns the periodic background OSS update-check loop for the primary `imp agent`.
+///
+/// Returns `None` for downstream binaries that did not call
+/// [`crate::enable_oss_default_update_checker`], and for debug builds (`cfg!(debug_assertions)`)
+/// or unstamped local dev builds (`0.0.0` / `0.0.1` / non-canonical) unless
+/// `IMP_RELEASE_BASE_URL` is explicitly set (keeping tests and dev runs offline, including on
+/// version-stamped OSS checkouts).
+#[cfg(feature = "pkg-agents")]
+pub(crate) fn spawn_oss_update_check_loop(
+    store: Store,
+    agent_principal: String,
+    config_path: Option<PathBuf>,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !crate::oss_default_update_checker_enabled() {
+        return None;
+    }
+    let current_version = build_version();
+    if (cfg!(debug_assertions) || is_unstamped_dev_version(current_version))
+        && env_release_base_url().is_none()
+    {
+        return None;
+    }
+    Some(tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(OSS_UPDATE_POLL_INITIAL_DELAY) => {}
+        }
+        let mut cached_detector: Option<(UpgradeConfig, Box<dyn UpdateDetector>)> = None;
+        loop {
+            if shutdown.is_cancelled() {
+                break;
+            }
+            let cfg_p = config_path.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                load_host_upgrade_config(cfg_p.as_deref(), true)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok);
+            let Some((cfg, Some(layout))) = loaded else {
+                cached_detector = None;
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => break,
+                    () = tokio::time::sleep(OSS_UPDATE_POLL_DISABLED_RECHECK) => continue,
+                }
+            };
+            if !cfg.enabled || cfg.poll_secs == 0 {
+                cached_detector = None;
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => break,
+                    () = tokio::time::sleep(OSS_UPDATE_POLL_DISABLED_RECHECK) => continue,
+                }
+            }
+            let interval =
+                std::time::Duration::from_secs(cfg.poll_secs.max(OSS_UPDATE_POLL_MIN_INTERVAL_SECS));
+            let now_ms = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
+            let prior_layout = layout.clone();
+            let prior = tokio::task::spawn_blocking(move || {
+                read_cached_update_catalog(&prior_layout, current_version)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(ref prev) = prior {
+                let age_ms = now_ms.saturating_sub(prev.checked_at_ms);
+                let interval_ms = i64::try_from(interval.as_millis()).unwrap_or(i64::MAX);
+                if prev.server.status != VersionUpdateState::Error
+                    && age_ms >= 0
+                    && age_ms < interval_ms
+                {
+                    let wait_ms = u64::try_from(interval_ms.saturating_sub(age_ms)).unwrap_or(0);
+                    tokio::select! {
+                        biased;
+                        () = shutdown.cancelled() => break,
+                        () = tokio::time::sleep(std::time::Duration::from_millis(wait_ms.max(1_000))) => continue,
+                    }
+                }
+            }
+            let env_base = env_release_base_url();
+            if env_base.is_none() {
+                if cached_detector.as_ref().is_none_or(|(prev_cfg, _)| prev_cfg != &cfg) {
+                    cached_detector = build_detector(&cfg).map(|d| (cfg.clone(), d));
+                }
+            } else {
+                cached_detector = None;
+            }
+            let det_ref = cached_detector.as_ref().map(|(_, d)| d.as_ref());
+            let outcome = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                out = probe_upgrade_source(
+                    &cfg,
+                    det_ref,
+                    env_base.as_deref(),
+                    current_version,
+                    now_ms,
+                    true,
+                ) => out,
+            };
+            let keep_prior_available = outcome.probe_error.is_some()
+                && prior
+                    .as_ref()
+                    .is_some_and(|p| p.server.status == VersionUpdateState::UpdateAvailable);
+            if !keep_prior_available && outcome.detector_channel.is_some() {
+                let s = store.clone();
+                let principal = agent_principal.clone();
+                let cfg_p = config_path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let schema_version = s.sync_meta().map(|m| m.schema_version).unwrap_or(1).max(1);
+                    let exe_path = std::env::current_exe().ok();
+                    let snapshot = assemble_upgrade_snapshot(AssembleSnapshotInput {
+                        cfg: &cfg,
+                        layout: Some(&layout),
+                        cfg_path: cfg_p.as_deref(),
+                        current_version,
+                        exe_path: exe_path.as_deref(),
+                        env_base: env_base.as_deref(),
+                        oss_default: true,
+                        do_probe: true,
+                        schema_version,
+                        now_ms,
+                        outcome: &outcome,
+                    });
+                    let _ = write_cached_update_catalog(&layout, &snapshot);
+                    let _ = sync_update_catalog_to_store(&s, &Caller::new(&principal), &snapshot);
+                })
+                .await;
+            }
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                () = tokio::time::sleep(interval) => {}
+            }
+        }
+    }))
+}
+
+async fn run_upgrade_status(
+    ctx: &HostCommandCtx,
+    params: Value,
+    force_probe: bool,
+) -> Result<Value, HostCommandError> {
+    let p: UpgradeStatusParams = parse_params(params)?;
+    let do_probe = force_probe || p.probe;
+    let oss_default = crate::oss_default_update_checker_enabled();
+    let cfg_path = ctx.config_path.clone();
+    let (cfg, layout) =
+        load_host_upgrade_config(cfg_path.as_deref(), oss_default).map_err(handler_err)?;
+    let env_base = if oss_default { env_release_base_url() } else { None };
+    let detector = if cfg.enabled && env_base.is_none() {
+        build_detector(&cfg)
+    } else {
+        None
+    };
+    let current_version = build_version();
+    let outcome = probe_upgrade_source(
+        &cfg,
+        detector.as_deref(),
+        env_base.as_deref(),
+        current_version,
+        ctx.now_ms,
+        do_probe,
+    )
+    .await;
+    let detector_kind = outcome.detector_kind.clone();
+    let candidate = outcome.candidate.clone();
+    let probe_error = outcome.probe_error.clone();
 
     let store = ctx.store.clone();
     let agent_principal = ctx.agent_principal.clone();
     let now_ms = ctx.now_ms;
     let cfg_clone = cfg.clone();
-    let cand_clone = candidate.clone();
     let (snapshot, synced) = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let schema_version = store
             .sync_meta()
             .map(|m| m.schema_version)
             .unwrap_or(1)
             .max(1);
-        let build_info = BuildInfo::current(schema_version, None);
-        let packages = collect_embedded_package_catalog_entries();
-        let snapshot = match probed_catalog {
-            Some(mut cat) => {
-                cat.checked_at_ms = now_ms.max(0);
-                cat.read_only = false;
-                cat.build_info.schema_version = schema_version;
-                if !packages.is_empty() {
-                    cat.packages = packages;
-                }
-                cat.normalize();
-                cat
-            }
-            None => build_catalog_snapshot_from_probe(
-                &cfg_clone,
-                CatalogProbeInput {
-                    detector_channel: detector_channel.as_deref(),
-                    probed: do_probe,
-                    candidate: cand_clone.as_ref(),
-                    build_info,
-                    packages,
-                    checked_at_ms: now_ms,
-                    read_only: false,
-                },
-            ),
-        };
+        let exe_path = std::env::current_exe().ok();
+        let snapshot = assemble_upgrade_snapshot(AssembleSnapshotInput {
+            cfg: &cfg_clone,
+            layout: layout.as_ref(),
+            cfg_path: cfg_path.as_deref(),
+            current_version,
+            exe_path: exe_path.as_deref(),
+            env_base: env_base.as_deref(),
+            oss_default,
+            do_probe,
+            schema_version,
+            now_ms,
+            outcome: &outcome,
+        });
         let synced = if do_probe {
+            if let Some(ref lay) = layout {
+                if cfg_clone.enabled && snapshot.server.configured {
+                    let _ = write_cached_update_catalog(lay, &snapshot);
+                }
+            }
             sync_update_catalog_to_store(&store, &Caller::new(&agent_principal), &snapshot)?
         } else {
             false
@@ -968,9 +1297,9 @@ async fn run_upgrade_status(
     .map_err(|e| handler_err(format!("upgrade status sync task failed: {e}")))?
     .map_err(handler_err)?;
 
-    Ok(json!({
+    let mut out = json!({
         "ok": true,
-        "current_version": build_version(),
+        "current_version": current_version,
         "enabled": cfg.enabled,
         "auto_apply": cfg.auto_apply,
         "allow_remote": cfg.allow_remote,
@@ -979,7 +1308,11 @@ async fn run_upgrade_status(
         "candidate": candidate,
         "synced": synced,
         "catalog": snapshot,
-    }))
+    });
+    if let Some(err) = probe_error {
+        out["probe_error"] = Value::String(err);
+    }
+    Ok(out)
 }
 
 #[derive(Default, Deserialize)]
@@ -988,34 +1321,78 @@ struct UpgradePlanParams {
     force: bool,
 }
 
-async fn run_upgrade_plan(params: Value) -> Result<Value, HostCommandError> {
-        let p: UpgradePlanParams = parse_params(params)?;
-        let mut cfg = load_upgrade_config(None).map_err(handler_err)?;
-        if p.force {
-            cfg.enabled = true;
+async fn run_upgrade_plan(ctx: &HostCommandCtx, params: Value) -> Result<Value, HostCommandError> {
+    let p: UpgradePlanParams = parse_params(params)?;
+    let oss_default = crate::oss_default_update_checker_enabled();
+    let cfg_path = ctx.config_path.as_deref();
+    let (mut cfg, layout) = load_host_upgrade_config(cfg_path, oss_default).map_err(handler_err)?;
+    let was_enabled = cfg.enabled;
+    if p.force {
+        cfg.enabled = true;
+    }
+    let env_base = if oss_default { env_release_base_url() } else { None };
+    let current_version = build_version();
+    if oss_default && was_enabled && is_oss_release_apply_channel(&cfg, env_base.as_deref()) {
+        let detector = if env_base.is_none() { build_detector(&cfg) } else { None };
+        let outcome = probe_upgrade_source(
+            &cfg,
+            detector.as_deref(),
+            env_base.as_deref(),
+            current_version,
+            ctx.now_ms,
+            true,
+        )
+        .await;
+        if let Some(err) = outcome.probe_error {
+            return Err(handler_err(err));
         }
-        let runner = build_oss_pipeline(&cfg);
-        let (configured, detector, updater, autoreloader, candidate) = match runner {
-            Some(r) => {
-                let det = r.detector.kind().to_string();
-                let upd = r.updater.kind().to_string();
-                let rel = r.autoreloader.kind().to_string();
-                let cand = r.detector.probe().await.map_err(handler_err)?;
-                (true, Some(det), Some(upd), Some(rel), cand)
-            }
-            None => (false, None, None, None, None),
-        };
-        Ok(json!({
+        let exe_path = std::env::current_exe().ok();
+        let readiness = layout.as_ref().map(|lay| {
+            evaluate_server_apply_readiness(
+                &cfg,
+                lay,
+                cfg_path,
+                current_version,
+                exe_path.as_deref(),
+                true,
+            )
+        });
+        return Ok(json!({
             "ok": true,
             "dry_run": true,
-            "current_version": build_version(),
+            "current_version": current_version,
             "enabled": cfg.enabled,
-            "configured": configured,
-            "detector": detector,
-            "updater": updater,
-            "autoreloader": autoreloader,
-            "candidate": candidate,
-        }))
+            "configured": true,
+            "detector": outcome.detector_kind,
+            "updater": "github_release",
+            "autoreloader": "supervisor",
+            "can_apply": readiness.as_ref().is_some_and(|r| r.can_apply),
+            "disabled_reason": readiness.and_then(|r| r.disabled_reason),
+            "candidate": outcome.candidate,
+        }));
+    }
+    let runner = build_oss_pipeline(&cfg);
+    let (configured, detector, updater, autoreloader, candidate) = match runner {
+        Some(r) => {
+            let det = r.detector.kind().to_string();
+            let upd = r.updater.kind().to_string();
+            let rel = r.autoreloader.kind().to_string();
+            let cand = r.detector.probe().await.map_err(handler_err)?;
+            (true, Some(det), Some(upd), Some(rel), cand)
+        }
+        None => (false, None, None, None, None),
+    };
+    Ok(json!({
+        "ok": true,
+        "dry_run": true,
+        "current_version": current_version,
+        "enabled": cfg.enabled,
+        "configured": configured,
+        "detector": detector,
+        "updater": updater,
+        "autoreloader": autoreloader,
+        "candidate": candidate,
+    }))
 }
 
 #[derive(Default, Deserialize)]
@@ -1454,9 +1831,53 @@ async fn run_upgrade_apply(ctx: &HostCommandCtx, params: Value) -> Result<Value,
             .await
             .map_err(|e| handler_err(format!("approval check task failed: {e}")))??;
 
-        let mut cfg = load_upgrade_config(None).map_err(handler_err)?;
+        let oss_default = crate::oss_default_update_checker_enabled();
+        let cfg_path = ctx.config_path.as_deref();
+        let (mut cfg, layout) =
+            load_host_upgrade_config(cfg_path, oss_default).map_err(handler_err)?;
+        let was_enabled = cfg.enabled;
         if p.force {
             cfg.enabled = true;
+        }
+        let env_base = if oss_default { env_release_base_url() } else { None };
+        if oss_default && was_enabled && is_oss_release_apply_channel(&cfg, env_base.as_deref()) {
+            let layout = match layout {
+                Some(l) => l,
+                None => resolve_runtime_supervise_layout(cfg_path).map_err(handler_err)?,
+            };
+            let exe_path = std::env::current_exe().ok();
+            let cli_target =
+                resolve_runtime_cli_sync_target(&layout, cfg_path, exe_path.as_deref());
+            let res = apply_oss_release_update(OssReleaseApplyRequest {
+                cfg: &cfg,
+                layout: &layout,
+                cfg_path,
+                current_version: build_version(),
+                exe_path: exe_path.as_deref(),
+                cli_target: cli_target.as_deref(),
+                release_base_url_override: env_base.as_deref(),
+                target_rev: p.target_rev.as_deref(),
+                soak_secs: None,
+                force: p.force,
+            })
+            .await
+            .map_err(|err| match err {
+                OssReleaseApplyError::InvalidTarget(msg) => invalid_params(msg),
+                OssReleaseApplyError::Failed(msg) => handler_err(msg),
+            })?;
+            return Ok(json!({
+                "ok": true,
+                "restarting": res.restarting,
+                "restart_required": res.restart_required,
+                "target_rev": res.target_rev,
+                "slot_id": res.slot_id,
+                "report": {
+                    "changed": res.changed,
+                    "new_rev": res.target_rev,
+                    "reloaded": res.restarting,
+                },
+                "logs": res.logs,
+            }));
         }
         let runner = build_oss_pipeline(&cfg).ok_or_else(|| {
             handler_err("upgrade.apply unavailable: no [upgrade] pipeline configured or enabled")
@@ -2565,7 +2986,7 @@ pub(crate) async fn execute_host_command(
         "inspect.hooks" => run_inspect_hooks(ctx, params).await,
         "upgrade.check" => run_upgrade_status(ctx, params, true).await,
         "upgrade.status" => run_upgrade_status(ctx, params, false).await,
-        "upgrade.plan" => run_upgrade_plan(params).await,
+        "upgrade.plan" => run_upgrade_plan(ctx, params).await,
         "upgrade.apply" => run_upgrade_apply(ctx, params).await,
         "cloud.launch_catalog" => run_cloud_launch_catalog(params),
         "cloud.health" => run_cloud_health(ctx, params).await,
@@ -2611,6 +3032,7 @@ mod tests {
             boot_id: "boot_test_1".to_string(),
             command_id: "cmd:host-test-1".to_string(),
             door,
+            config_path: None,
         }
     }
 

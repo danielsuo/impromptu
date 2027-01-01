@@ -2465,6 +2465,14 @@ impl crate::agent_cli::AgentCommandRunner for RunnerHandle {
                     });
                     impromptu_core::lock_or_recover(&tasks).push(cron_handle);
                 }
+                if let Some(update_handle) = crate::host_commands::spawn_oss_update_check_loop(
+                    primary.store().clone(),
+                    primary.caller_principal().trim().to_string(),
+                    resolve_config_path(self.0.config_path.as_deref()),
+                    shutdown.clone(),
+                ) {
+                    impromptu_core::lock_or_recover(&tasks).push(update_handle);
+                }
             }
         }
         let (standing, runtime_host) = match agents_rt {
@@ -2568,16 +2576,19 @@ impl crate::agent_cli::AgentCommandRunner for RunnerHandle {
 }
 
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
-struct BuiltinHostCommandHandler(&'static str);
+struct BuiltinHostCommandHandler {
+    op: &'static str,
+    config_path: Option<PathBuf>,
+}
 
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
 impl impromptu_agents::CommandHandler for BuiltinHostCommandHandler {
     fn op(&self) -> &str {
-        self.0
+        self.op
     }
 
     fn min_door(&self) -> impromptu_turn::DoorClass {
-        crate::host_commands::host_command_min_door(self.0)
+        crate::host_commands::host_command_min_door(self.op)
     }
 
     fn execute<'a>(
@@ -2596,8 +2607,9 @@ impl impromptu_agents::CommandHandler for BuiltinHostCommandHandler {
                 command_id: ctx.command_id.clone(),
                 door: ctx.door,
                 now_ms: ctx.now_ms,
+                config_path: self.config_path.clone(),
             };
-            crate::host_commands::execute_host_command(self.0, &hctx, params)
+            crate::host_commands::execute_host_command(self.op, &hctx, params)
                 .await
                 .map_err(|e| {
                     let code = match e.kind {
@@ -2830,15 +2842,17 @@ fn build_default_builtin_command_registry_with_services(
 
     #[cfg(feature = "pkg-skills")]
     {
-        let skills_rt =
-            Arc::new(impromptu_skills::SkillsCommandRuntime::default().with_config_path(cfg_path));
+        let skills_rt = Arc::new(
+            impromptu_skills::SkillsCommandRuntime::default().with_config_path(cfg_path.clone()),
+        );
         impromptu_skills::register_skills_command_handlers(&mut reg, skills_rt)?;
     }
-    #[cfg(not(feature = "pkg-skills"))]
-    let _ = cfg_path;
 
     for &op in crate::host_commands::HOST_COMMAND_OPS {
-        reg.register(Arc::new(BuiltinHostCommandHandler(op)))?;
+        reg.register(Arc::new(BuiltinHostCommandHandler {
+            op,
+            config_path: cfg_path.clone(),
+        }))?;
     }
     Ok(BuiltinCommandBundle {
         registry: reg,
@@ -4716,9 +4730,12 @@ pub fn spawn_colocated_setup_worker(
             feature = "pkg-turn"
         ))]
         for &op in crate::host_commands::HOST_COMMAND_OPS {
-            if op.starts_with("cloud.") || op.starts_with("state.") {
-                if let Err(err) = reg.register(Arc::new(BuiltinHostCommandHandler(op))) {
-                    eprintln!("[imp ui] failed to register cloud/state command handler '{op}': {err}");
+            if op.starts_with("cloud.") || op.starts_with("state.") || op.starts_with("upgrade.") {
+                if let Err(err) = reg.register(Arc::new(BuiltinHostCommandHandler {
+                    op,
+                    config_path: config_path.clone(),
+                })) {
+                    eprintln!("[imp ui] failed to register host command handler '{op}': {err}");
                     return;
                 }
             }

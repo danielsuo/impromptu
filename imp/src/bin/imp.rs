@@ -38,6 +38,7 @@ async fn run() -> Result<ExitCode, String> {
         option_env!("IMP_BUILD_COMMIT"),
         option_env!("IMP_BUILD_DIRTY"),
     );
+    impromptu::enable_oss_default_update_checker();
     if let Some(res) = impromptu::try_run_subsystem_cli_from_env().await {
         return res.map(|()| ExitCode::SUCCESS);
     }

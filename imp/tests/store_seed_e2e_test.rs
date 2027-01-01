@@ -953,6 +953,12 @@ fn agent_executes_host_commands_and_rejects_unapproved_one_way_upgrade() {
     let s7_ops = s7.to_commit_ops(WORKER_1).expect("s7 ops");
     commit_as(&worker_client, WORKER_1, &[], &s7_ops).expect("queue agent delete cmd");
 
+    // Opt out of the default OSS release detector so the approved upgrade.apply hits the
+    // disabled-pipeline path offline on both unstamped (0.0.1) and version-stamped OSS builds.
+    let agent_cfg_dir = home.join(".config/impromptu");
+    fs::create_dir_all(&agent_cfg_dir).unwrap();
+    fs::write(agent_cfg_dir.join("config.toml"), "[upgrade]\nenabled = false\n").unwrap();
+
     let mut agent_proc = SpawnedProc::spawn(
         &home,
         &state,
