@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Runner for tools/verify/surface_map.test.ts.
-# Mirrors clients/web/tests/run_surface_crawler_cdp.sh: skips cleanly only when
-# Node.js or tsc is unavailable in a minimal sandbox unless REQUIRE_TSC=1.
+# Launcher for tools/verify/map.ts.
+#
+# Resolves NODE_BIN and TSC_BIN via explicit env overrides, PATH, or optional
+# downstream stack helpers (<stack>/deploy/frontend_toolchain.sh), matching
+# clients/web/scripts/build_frontend.sh with zero hardcoded vendor paths.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-REQUIRE_TOOLCHAIN="${REQUIRE_TSC:-0}"
 
 RESOLVED_NODE="${NODE_BIN:-}"
 RESOLVED_TSC="${TSC_BIN:-}"
@@ -49,27 +50,13 @@ if [[ -z "${RESOLVED_NODE}" || -z "${RESOLVED_TSC}" ]]; then
 fi
 
 if [[ -z "${RESOLVED_NODE}" || ! -x "${RESOLVED_NODE}" ]]; then
-  if [[ "${REQUIRE_TOOLCHAIN}" == "1" ]]; then
-    echo "test_surface_map.sh: Node.js unavailable (REQUIRE_TSC=1)" >&2
-    exit 1
-  fi
-  echo "skipping surface_map_test: Node.js unavailable (set REQUIRE_TSC=1 to fail closed)" >&2
-  exit 0
-fi
-
-if [[ -z "${RESOLVED_TSC}" || ! -e "${RESOLVED_TSC}" ]]; then
-  if [[ "${REQUIRE_TOOLCHAIN}" == "1" ]]; then
-    echo "test_surface_map.sh: tsc unavailable (REQUIRE_TSC=1)" >&2
-    exit 1
-  fi
-  echo "skipping surface_map_test: tsc unavailable (set REQUIRE_TSC=1 to fail closed)" >&2
-  exit 0
+  echo "map.sh: missing Node.js runtime (set NODE_BIN or add node to PATH)" >&2
+  exit 127
 fi
 
 export NODE_BIN="${RESOLVED_NODE}"
-export TSC_BIN="${RESOLVED_TSC}"
+if [[ -n "${RESOLVED_TSC}" ]]; then
+  export TSC_BIN="${RESOLVED_TSC}"
+fi
 
-exec "${RESOLVED_NODE}" \
-  --experimental-strip-types \
-  --no-warnings \
-  "${SCRIPT_DIR}/surface_map.test.ts"
+exec "${RESOLVED_NODE}" --experimental-strip-types --no-warnings "${SCRIPT_DIR}/map.ts" "$@"

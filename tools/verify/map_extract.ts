@@ -41,8 +41,8 @@ import {
   sep,
 } from 'node:path';
 
-/** Schema version emitted in surface_map.json, coverage.json, and checklist.json. */
-export const SURFACE_MAP_SCHEMA_VERSION = 1;
+/** Schema version emitted in map.json, coverage.json, and checklist.json. */
+export const MAP_SCHEMA_VERSION = 1;
 
 /** Top-level surface dimension extracted from code. */
 export type SurfaceKind = 'view' | 'modal' | 'endpoint' | 'action';
@@ -195,7 +195,7 @@ export interface LiveViewSummary {
   readonly error?: string;
 }
 
-/** Aggregate live CDP DOM crawl results attached to a surface map. */
+/** Aggregate live CDP DOM crawl results attached to a map. */
 export interface LiveCrawlReport {
   readonly mode: 'seeded' | 'imp' | 'url';
   readonly viewport: string;
@@ -216,8 +216,8 @@ export interface SurfaceCounts {
   readonly total: number;
 }
 
-/** Deterministic, sorted surface map emitted as surface_map.json. */
-export interface SurfaceMap {
+/** Deterministic, sorted map emitted as map.json. */
+export interface MapReport {
   readonly schema_version: number;
   readonly scope: string;
   readonly counts: SurfaceCounts;
@@ -243,9 +243,9 @@ export interface ExtractOptions {
   readonly ts?: TsCompilerApi;
 }
 
-/** Extracted surface map plus internal metadata for coverage and --affected. */
+/** Extracted map plus internal metadata for coverage and --affected. */
 export interface ExtractResult {
-  readonly map: SurfaceMap;
+  readonly map: MapReport;
   readonly effectiveRoot: string;
   readonly isExternalScope: boolean;
   readonly scopeRel: string;
@@ -3488,7 +3488,7 @@ function resolveImportPath(
   return undefined;
 }
 
-/** Extracts the complete deterministic surface map for a repo or `--scope`. */
+/** Extracts the complete deterministic map for a repo or `--scope`. */
 export function extractSurface(opts: ExtractOptions): ExtractResult {
   const repoRoot = resolve(opts.repoRoot);
   let effectiveRoot = repoRoot;
@@ -3663,8 +3663,8 @@ export function extractSurface(opts: ExtractOptions): ExtractResult {
   const endpoints = disambiguateIds([...linkedManifestEndpoints, ...rustEndpoints]);
   const actions = disambiguateIds([...mergedCommands, ...mergedShortcuts, ...tsActions]);
 
-  const map: SurfaceMap = {
-    schema_version: SURFACE_MAP_SCHEMA_VERSION,
+  const map: MapReport = {
+    schema_version: MAP_SCHEMA_VERSION,
     scope: scopeRel,
     counts: {
       views: views.length,

@@ -187,19 +187,19 @@ subdirectory using its path to `tools/verify/<stage>.sh`):
 - `RUN_CARGO_MUTANTS=0` / `REQUIRE_CARGO_MUTANTS=1`: Control `cargo-mutants`
   execution in `mutants.sh`.
 
-## Surface Map & Coverage Holes (`surface_map.sh`)
+## Map & Coverage Holes (`map.sh`)
 
-`tools/verify/surface_map.sh` keeps code as the source of truth and
+`tools/verify/map.sh` keeps code as the source of truth and
 deterministically extracts Views, Modals/Overlays, HTTP/RPC/Tool Endpoints, and
-UI User Actions into `surface_map.json`, evaluates direct test coverage into
+UI User Actions into `map.json`, evaluates direct test coverage into
 `coverage.json` and `coverage_holes.md`, and drives downstream `--affected`,
 `--checklist`, `--live` (Shadow-DOM CDP crawl), and `--screenshots`
 (`1280x800` + `390x844` PNGs + `index.html` gallery) runs:
 
 ```sh
-./tools/verify/surface_map.sh extract --out /tmp/surface
-./tools/verify/surface_map.sh coverage --out /tmp/surface --checklist
-./tools/verify/surface_map.sh coverage --scope packages/permissions --holes
-./tools/verify/surface_map.sh coverage --affected --files packages/tasks/ui/index.ts --checklist
-./tools/verify/surface_map.sh extract --live --screenshots --filter tasks,chat --out /tmp/surface-shots
+./tools/verify/map.sh extract --out /tmp/map
+./tools/verify/map.sh coverage --out /tmp/map --checklist
+./tools/verify/map.sh coverage --scope packages/permissions --holes
+./tools/verify/map.sh coverage --affected --files packages/tasks/ui/index.ts --checklist
+./tools/verify/map.sh extract --live --screenshots --filter tasks,chat --out /tmp/map-shots
 ```

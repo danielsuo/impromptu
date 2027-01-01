@@ -1,5 +1,5 @@
 /**
- * Deterministic unit and CLI integration tests for tools/verify/surface_map.*.
+ * Deterministic unit and CLI integration tests for tools/verify/map.*.
  * Zero network, zero Chrome, and zero external dependencies.
  */
 
@@ -35,17 +35,17 @@ import {
   resolveChangedFiles,
   stripCommentsAndExtractLiterals,
   type TsCompilerApi,
-} from './surface_map.ts';
+} from './map.ts';
 import {
   DOM_CRAWL_SCRIPT,
   matchLiveElementToStatic,
   parseViewports,
   renderScreenshotGalleryHtml,
-} from './surface_map_cdp.ts';
+} from './map_cdp.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..', '..');
-const CLI_PATH = join(HERE, 'surface_map.ts');
+const CLI_PATH = join(HERE, 'map.ts');
 
 function tmpParent(): string {
   const cand = process.env['SWARM_TMP_ROOT'] || process.env['TEST_TMPDIR'] || tmpdir();
@@ -60,7 +60,7 @@ function writeFiles(root: string, files: Record<string, string>): void {
   }
 }
 
-describe('surface_map', () => {
+describe('map', () => {
   let ts: TsCompilerApi;
   const tempDirs: string[] = [];
 
@@ -286,7 +286,7 @@ describe('surface_map', () => {
   });
 
   it('extracts JSX and html template literals in an external project scope', () => {
-    const ext = makeTmp('imp-smap-ext-');
+    const ext = makeTmp('imp-map-ext-');
     writeFiles(ext, {
       'src/App.tsx': `
         export function App() {
@@ -331,7 +331,7 @@ describe('surface_map', () => {
   });
 
   it('extracts Rust axum routes, nests, consts, RPCs, and skips comments/raw strings/cfg(test)/non-axum calls', () => {
-    const repo = makeTmp('imp-smap-rs-');
+    const repo = makeTmp('imp-map-rs-');
     writeFiles(repo, {
       'core/src/lib.rs': `
         pub const METHOD_SHARED_PING: &str = "core/ping";
@@ -442,7 +442,7 @@ describe('surface_map', () => {
   });
 
   it('prevents false-green coverage and tracks added/removed uncovered holes deterministically', () => {
-    const repo = makeTmp('imp-smap-cov-');
+    const repo = makeTmp('imp-map-cov-');
     writeFiles(repo, {
       'core/src/lib.rs': '',
       'clients/web/src/lib.rs': '',
@@ -609,7 +609,7 @@ describe('surface_map', () => {
   });
 
   it('filters --affected via direct file, mirror, 1-hop reverse import, and git diff', () => {
-    const repo = makeTmp('imp-smap-aff-');
+    const repo = makeTmp('imp-map-aff-');
     writeFiles(repo, {
       'src/shared.ts': 'export const TAG = "v1";',
       'src/consumer.ts': `
@@ -659,7 +659,7 @@ describe('surface_map', () => {
   });
 
   it('rejects false-green selector-bearing keydown, loose single-word data-*, and CSS/alias prefix matches', () => {
-    const repo = makeTmp('imp-smap-fg-');
+    const repo = makeTmp('imp-map-fg-');
     writeFiles(repo, {
       'core/src/lib.rs': '',
       'clients/web/src/lib.rs': '',
@@ -690,11 +690,17 @@ describe('surface_map', () => {
           clearBtn.dataset['action'] = 'clear';
           const closeBtn = doc.createElement('button');
           closeBtn.dataset['part'] = 'close';
+          const undoBtn = doc.createElement('button');
+          undoBtn.dataset['action'] = 'undo';
+          const redoBtn = doc.createElement('button');
+          redoBtn.dataset['action'] = 'redo';
+          const triggerBtn = doc.createElement('button');
+          triggerBtn.dataset['part'] = 'trigger';
           const compoundBtn = doc.createElement('button');
           compoundBtn.dataset['part'] = 'drawer-toggle';
           const crossBtn = doc.createElement('imp-select');
           crossBtn.dataset['part'] = 'alpha-default-select';
-          return { bar, tab, idBtn, toolBtn, clearBtn, closeBtn, compoundBtn, crossBtn };
+          return { bar, tab, idBtn, toolBtn, clearBtn, closeBtn, undoBtn, redoBtn, triggerBtn, compoundBtn, crossBtn };
         }
       `,
       'packages/alpha/ui/tests/unrelated.test.ts': `
@@ -705,11 +711,15 @@ describe('surface_map', () => {
         const otherPart = '[data-part="other"]';
         const otherAct = '[data-action="other"]';
         const otherClose = '[data-part="close"]';
+        const otherUndo = '[data-action="undo"]';
+        const otherRedo = '[data-action="redo"]';
+        const otherTrigger = '[data-part="trigger"]';
         const w1 = 'tool';
         const w2 = 'clear';
         const helperPart = 'drawer-toggle';
         void ev; void cls; void idSel; void aliasUrl; void otherPart;
-        void otherAct; void otherClose; void w1; void w2; void helperPart;
+        void otherAct; void otherClose; void otherUndo; void otherRedo;
+        void otherTrigger; void w1; void w2; void helperPart;
       `,
       'packages/workbench/ui/tests/host_lazy.test.ts': `
         import {mountTabsHost} from '../../../alpha/ui/tabs_host.ts';
@@ -728,6 +738,9 @@ describe('surface_map', () => {
     assert.equal(byLabel('tool')?.status, 'uncovered');
     assert.equal(byLabel('clear')?.status, 'uncovered');
     assert.equal(byLabel('close')?.status, 'uncovered');
+    assert.equal(byLabel('undo')?.status, 'uncovered');
+    assert.equal(byLabel('redo')?.status, 'uncovered');
+    assert.equal(byLabel('trigger')?.status, 'uncovered');
     assert.equal(byLabel('drawer-toggle')?.status, 'covered');
     // CSS .cls / #id and alias view= prefixes do not match longer identifiers.
     assert.equal(byLabel('tab')?.status, 'uncovered');
@@ -887,7 +900,7 @@ describe('surface_map', () => {
     assert.equal(parseCliArgs(['--affected', 'main']).affectedBase, 'main');
     assert.equal(parseCliArgs(['--affected', '--files', 'a.ts,b.ts']).affectedBase, undefined);
 
-    const proj = makeTmp('imp-smap-cli-');
+    const proj = makeTmp('imp-map-cli-');
     const out = join(proj, 'out');
     writeFiles(proj, {
       'src/a.ts': `
@@ -928,7 +941,7 @@ describe('surface_map', () => {
       {encoding: 'utf8', env: cliEnv},
     );
     assert.equal(failRun.status, 1, failRun.stderr);
-    for (const f of ['surface_map.json', 'coverage.json', 'coverage_holes.md', 'checklist.json', 'checklist.md']) {
+    for (const f of ['map.json', 'coverage.json', 'coverage_holes.md', 'checklist.json', 'checklist.md']) {
       assert.ok(existsSync(join(out, f)), `missing ${f}`);
     }
     const cov = JSON.parse(readFileSync(join(out, 'coverage.json'), 'utf8')) as {

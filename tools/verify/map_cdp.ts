@@ -1,4 +1,4 @@
-// Optional live headless Chrome CDP runner for surface_map.ts.
+// Optional live headless Chrome CDP runner for map.ts.
 //
 // Loaded dynamically only when `--live` or `--screenshots` is requested so
 // static extraction and coverage evaluation never require Chrome or `imp`.
@@ -46,11 +46,11 @@ import {
   type LiveCrawlReport,
   type LiveDomElement,
   type LiveViewSummary,
+  type MapReport,
   type ModalEntry,
   slugify,
-  type SurfaceMap,
   type ViewEntry,
-} from './surface_map_extract.ts';
+} from './map_extract.ts';
 
 /** Server hosting mode used for --live and --screenshots CDP runs. */
 export type LiveMode = 'seeded' | 'imp' | 'url';
@@ -94,7 +94,7 @@ export interface ScreenshotReport {
 /** Options controlling live CDP DOM crawling and screenshot capture. */
 export interface CdpRunOptions {
   readonly repoRoot: string;
-  readonly map: SurfaceMap;
+  readonly map: MapReport;
   readonly mode?: LiveMode;
   readonly impBin?: string;
   readonly baseUrl?: string;
@@ -106,9 +106,9 @@ export interface CdpRunOptions {
   readonly timeoutMs?: number;
 }
 
-/** Updated surface map and optional screenshot report from a CDP run. */
+/** Updated map and optional screenshot report from a CDP run. */
 export interface CdpRunResult {
-  readonly map: SurfaceMap;
+  readonly map: MapReport;
   readonly screenshots?: ScreenshotReport;
 }
 
@@ -300,7 +300,7 @@ async function startSeededHost(
   const pluginByName = new Map(plugins.map((p) => [p.name, p]));
   const mvpManifest = {
     ok: true,
-    ui_version: 'surface-map-v1',
+    ui_version: 'map-v1',
     asset_manifest_hash: sha,
     user_name: 'tester',
     viewer_principal: 'human:tester',
@@ -327,13 +327,13 @@ async function startSeededHost(
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="imp-ui-build-id" content="surface-map-v1">
+  <meta name="imp-ui-build-id" content="map-v1">
   <meta name="imp-asset-manifest" content="${sha}">
-  <meta name="imp-instance-id" content="surface-map-inst">
+  <meta name="imp-instance-id" content="map-inst">
   <meta name="imp-user-name" content="tester">
   <meta name="imp-viewer-principal" content="human:tester">
   <meta name="imp-feedback-enabled" content="1">
-  <title>Impromptu Surface Map</title>
+  <title>Impromptu Map</title>
   <link rel="stylesheet" href="/assets/${sha}/ui/theme.css">
   <link rel="stylesheet" href="/assets/${sha}/ui/theme/themes/warm-paper.css">
   <link rel="stylesheet" href="/assets/${sha}/ui/theme/themes/terminal-one-dark.css">
@@ -355,8 +355,8 @@ async function startSeededHost(
     sha,
     mvpManifest,
     now: seedMod.VISUAL_MATRIX_EPOCH_MS,
-    uiVersion: 'surface-map-v1',
-    instanceId: 'surface-map-inst',
+    uiVersion: 'map-v1',
+    instanceId: 'map-inst',
     frameAssetBase: `${origin}/assets/${sha}/ui`,
     frameComputerUiBase: `${origin}/plugin-assets/computer/${sha}/ui`,
     frameUrlPrefix: '',
@@ -383,7 +383,7 @@ async function startSeededHost(
       }
       if (p === '/sw.js') {
         res.writeHead(200, {'content-type': MIME['.js']!, 'cache-control': 'no-store'});
-        res.end('// no-op service worker for deterministic surface map crawl\n');
+        res.end('// no-op service worker for deterministic map crawl\n');
         return;
       }
       if (p === '/config.json') {
@@ -538,7 +538,7 @@ async function startImpHost(
 ): Promise<StartedHost> {
   const port = await allocPort();
   const origin = `http://127.0.0.1:${port}`;
-  const tmp = mkdtempSync(join(tmpParent, 'imp-surface-map-srv-'));
+  const tmp = mkdtempSync(join(tmpParent, 'imp-map-srv-'));
   for (const d of ['data', 'home', 'xdg', 'state']) {
     mkdirSync(join(tmp, d), {recursive: true});
   }
@@ -722,7 +722,7 @@ export function renderScreenshotGalleryHtml(report: ScreenshotReport): string {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Surface Map Visual Gallery</title>
+  <title>Map Visual Gallery</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -766,7 +766,7 @@ export function renderScreenshotGalleryHtml(report: ScreenshotReport): string {
 </head>
 <body>
   <div class="bar">
-    <h1>Surface Map Gallery (${report.shots.length} captures · mode: ${escapeHtml(report.mode)})</h1>
+    <h1>Map Gallery (${report.shots.length} captures · mode: ${escapeHtml(report.mode)})</h1>
     <input id="q" type="search" placeholder="Filter view, package, file..." aria-label="Filter captures">
     <select id="vp" aria-label="Viewport"><option value="">All viewports</option>${vpOptions}</select>
     <select id="kind" aria-label="Kind"><option value="">All kinds</option><option value="view">Views</option><option value="modal">Modals</option></select>
@@ -982,7 +982,7 @@ export async function runCdpSurface(opts: CdpRunOptions): Promise<CdpRunResult> 
 
   try {
     const cPort = await allocPort();
-    profileDir = mkdtempSync(join(tmpParent, 'imp-surface-map-cdp-'));
+    profileDir = mkdtempSync(join(tmpParent, 'imp-map-cdp-'));
     chrome = spawn(
       chromeBin,
       [

@@ -1,5 +1,5 @@
 // Deterministic test-coverage evaluator, ranked hole finder, --affected filter,
-// and Markdown/JSON report + checklist formatter for surface_map.json.
+// and Markdown/JSON report + checklist formatter for map.json.
 //
 // Runtime: Node.js >= 22.18 (native erasable TypeScript; zero enum, namespace,
 // or parameter properties). Zero timestamps for byte-identical output.
@@ -17,14 +17,14 @@ import {
   isDownstreamStackDir,
   isImpromptuLayout,
   isTestFilePath,
+  MAP_SCHEMA_VERSION,
+  type MapReport,
   type ModalEntry,
-  SURFACE_MAP_SCHEMA_VERSION,
   type SurfaceEntry,
   type SurfaceKind,
-  type SurfaceMap,
   toPosix,
   type ViewEntry,
-} from './surface_map_extract.ts';
+} from './map_extract.ts';
 
 /** Direct test-coverage verdict for one extracted surface item. */
 export type CoverageStatus = 'covered' | 'uncovered';
@@ -130,7 +130,7 @@ export interface ChecklistReport {
 /** Options controlling direct test-coverage evaluation. */
 export interface CoverageOptions {
   readonly root: string;
-  readonly map: SurfaceMap;
+  readonly map: MapReport;
   readonly inlineRustTests?: readonly InlineRustTestBlock[];
   readonly isExternalScope?: boolean;
   readonly affectedFiles?: readonly string[];
@@ -189,6 +189,8 @@ const GENERIC_LABELS = new Set([
   'show',
   'hide',
   'stop',
+  'undo',
+  'redo',
   'help',
   'info',
   'menu',
@@ -218,6 +220,7 @@ const GENERIC_LABELS = new Set([
   'resume',
   'select',
   'toggle',
+  'trigger',
   'dismiss',
   'confirm',
   'refresh',
@@ -587,7 +590,7 @@ function discoverTestFiles(
         continue;
       }
       if (!ent.isFile()) continue;
-      if (rel === 'tools/verify/surface_map.test.ts') continue;
+      if (rel === 'tools/verify/map.test.ts') continue;
       if (ent.name.endsWith('.d.ts')) continue;
       if (!isTestFilePath(rel)) continue;
       const ext = extname(ent.name).toLowerCase();
@@ -1599,7 +1602,7 @@ export function buildCoverageReportFromItems(
   for (const h of holes) holesByPriority[h.priority] += 1;
 
   return {
-    schema_version: SURFACE_MAP_SCHEMA_VERSION,
+    schema_version: MAP_SCHEMA_VERSION,
     scope,
     test_files_scanned: testFilesScanned,
     inline_rust_test_files: inlineRustTestFiles,
@@ -1640,14 +1643,14 @@ export function normalizeChangedFiles(
 }
 
 /**
- * Filters a surface map to entries affected by `changedFiles` (direct file
+ * Filters a map to entries affected by `changedFiles` (direct file
  * match, mirror/also_at match, or 1-hop reverse TS/JS import closure).
  */
 export function filterAffectedMap(
-  map: SurfaceMap,
+  map: MapReport,
   changedFiles: readonly string[],
   importsByFile: ReadonlyMap<string, readonly string[]>,
-): SurfaceMap {
+): MapReport {
   const changed = new Set(changedFiles);
   const affectedSourceFiles = new Set(changedFiles);
   for (const [importer, deps] of importsByFile.entries()) {
@@ -1696,7 +1699,7 @@ export function formatCoverageHolesMarkdown(
   maxHoles = 200,
 ): string {
   const lines: string[] = [];
-  lines.push(`# Surface Coverage & Holes Report (\`${report.scope}\`)`);
+  lines.push(`# Map Coverage & Holes Report (\`${report.scope}\`)`);
   lines.push('');
   lines.push(
     `Scanned **${report.test_files_scanned}** test files (+ **${report.inline_rust_test_files}** Rust files with inline \`#[cfg(test)]\` blocks).`,
@@ -1797,7 +1800,7 @@ export function buildChecklist(
         )
       : report.holes;
   return {
-    schema_version: SURFACE_MAP_SCHEMA_VERSION,
+    schema_version: MAP_SCHEMA_VERSION,
     scope: report.scope,
     mode,
     total: source.length,

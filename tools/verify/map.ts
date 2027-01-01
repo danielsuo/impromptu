@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-// Automatic code + optional live-DOM Surface Map extractor, test-coverage hole
+// Automatic code + optional live-DOM map extractor, test-coverage hole
 // finder, and downstream runner (--affected, --screenshots, --checklist).
 //
 // Usage:
-//   ./tools/verify/surface_map.sh extract  [--scope <dir>] [--out <dir>] [--live]
-//   ./tools/verify/surface_map.sh coverage [--scope <dir>] [--out <dir>] [--holes]
-//   ./tools/verify/surface_map.sh coverage --affected [<base-ref>] [--files a,b] [--checklist]
-//   ./tools/verify/surface_map.sh extract  --screenshots --out <dir> [--filter tasks,chat]
+//   ./tools/verify/map.sh extract  [--scope <dir>] [--out <dir>] [--live]
+//   ./tools/verify/map.sh coverage [--scope <dir>] [--out <dir>] [--holes]
+//   ./tools/verify/map.sh coverage --affected [<base-ref>] [--files a,b] [--checklist]
+//   ./tools/verify/map.sh extract  --screenshots --out <dir> [--filter tasks,chat]
 //
 // Runtime: Node.js >= 22.18 (native erasable TypeScript; zero enum, namespace,
 // or parameter properties).
@@ -25,21 +25,21 @@ import {
   formatChecklistMarkdown,
   formatCoverageHolesMarkdown,
   normalizeChangedFiles,
-} from './surface_map_coverage.ts';
+} from './map_coverage.ts';
 import {
   cmpStr,
   extractSurface,
-  type SurfaceMap,
+  type MapReport,
   toPosix,
-} from './surface_map_extract.ts';
+} from './map_extract.ts';
 
-export * from './surface_map_extract.ts';
-export * from './surface_map_coverage.ts';
+export * from './map_extract.ts';
+export * from './map_coverage.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = resolve(HERE, '..', '..');
 
-/** Validated command-line options for surface_map.ts. */
+/** Validated command-line options for map.ts. */
 export interface CliOptions {
   readonly command: 'extract' | 'coverage';
   readonly root: string;
@@ -66,17 +66,17 @@ export interface CliOptions {
   readonly help: boolean;
 }
 
-const USAGE = `Usage: surface_map.sh [extract|coverage] [OPTIONS]
+const USAGE = `Usage: map.sh [extract|coverage] [OPTIONS]
 
 Code-as-source-of-truth extractor for Views, Modals/Overlays, HTTP/RPC Endpoints,
 and UI User Actions, plus direct test-coverage hole finding and downstream
 --affected, --screenshots, and --checklist runners.
 
 Commands:
-  extract                 Extract deterministic surface_map.json (default unless
+  extract                 Extract deterministic map.json (default unless
                           --holes, --affected, or --checklist is passed)
   coverage                Extract + evaluate direct test coverage, emitting
-                          surface_map.json, coverage.json, and coverage_holes.md
+                          map.json, coverage.json, and coverage_holes.md
 
 Options:
   --root <dir>            Repository root (default: parent of tools/verify/)
@@ -95,7 +95,7 @@ Options:
   --checklist             Emit agent-ready verification checklist (checklist.json
                           and checklist.md)
   --format <json|md|both> Output format for stdout / --checklist (default: both)
-  --live                  Augment surface_map.json with live headless Chrome CDP
+  --live                  Augment map.json with live headless Chrome CDP
                           DOM + Shadow DOM crawl
   --live-mode <mode>      Host mode for --live/--screenshots: seeded (default),
                           imp (boots real 'imp serve ui'), or url
@@ -349,7 +349,7 @@ function writeJson(filePath: string, data: unknown): void {
   writeFileSync(filePath, JSON.stringify(data, null, 2) + '\n', 'utf8');
 }
 
-function formatSummaryLine(map: SurfaceMap, report?: CoverageReport): string {
+function formatSummaryLine(map: MapReport, report?: CoverageReport): string {
   const c = map.counts;
   const parts = [
     `scope=${map.scope}`,
@@ -374,7 +374,7 @@ function formatSummaryLine(map: SurfaceMap, report?: CoverageReport): string {
   return parts.join(' | ');
 }
 
-/** Executes the surface_map CLI and returns its process exit code. */
+/** Executes the map CLI and returns its process exit code. */
 export async function runCli(argv: readonly string[]): Promise<number> {
   const opts = parseCliArgs(argv);
   if (opts.help) {
@@ -458,7 +458,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   let screenshotGallery: string | undefined;
   let screenshotCount = 0;
   if (opts.live || opts.screenshots) {
-    const cdpMod = await import('./surface_map_cdp.ts');
+    const cdpMod = await import('./map_cdp.ts');
     const cdpRes = await cdpMod.runCdpSurface({
       repoRoot: opts.root,
       map,
@@ -487,7 +487,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   if (opts.outDir) {
     mkdirSync(opts.outDir, {recursive: true});
     const written: string[] = [];
-    const mapPath = join(opts.outDir, 'surface_map.json');
+    const mapPath = join(opts.outDir, 'map.json');
     writeJson(mapPath, map);
     written.push(mapPath);
     if (report) {
@@ -555,7 +555,7 @@ if (isMain) {
     })
     .catch((err: unknown) => {
       const msg = err instanceof Error ? err.message : String(err);
-      process.stderr.write(`surface_map: ${msg}\n`);
+      process.stderr.write(`map: ${msg}\n`);
       process.exitCode = 1;
     });
 }
