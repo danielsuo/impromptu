@@ -61,6 +61,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private var lastMemoryWarningUptime: TimeInterval?
     private var currentOpenToken: UInt64 = 0
     private var activeOpen: ActiveOpen?
+    private var resumablePairingId: String?
     private var awaitingInitialPathForColdLaunch = false
     private var showingManualUIBundleFeedback = false
     private var uiBundleBannerHideTask: Task<Void, Never>?
@@ -305,6 +306,9 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             scrollPinner: zoneAScrollPinner
         )
         wv.overrideUserInterfaceStyle = zoneATheme.uiUserInterfaceStyle
+        let backEdgePan = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleZoneABackEdgePan(_:)))
+        backEdgePan.edges = .left
+        wv.addGestureRecognizer(backEdgePan)
         self.zoneAWebView = wv
 
         view.addSubview(wv)
@@ -324,7 +328,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         view.addSubview(zoneBContainer)
 
         // Non-spoofable native left-edge swipe returning straight to Zone A (specs/mobile-native.md),
-        // complementing Workbench's inline `Switch server` topbar action (`ImpHost.openInstanceSwitcher`)
+        // complementing Workbench's `Servers` navigation view (`ImpHost.openInstanceSwitcher`)
         // without floating native chrome over topbar buttons.
         let edgePan = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleEscapeEdgePan(_:)))
         edgePan.edges = .left
@@ -682,6 +686,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     private func showZoneB() {
+        resumablePairingId = nil
         zoneAWebView?.endEditing(true)
         zoneBContainer.isHidden = false
         view.bringSubviewToFront(zoneBContainer)
@@ -694,11 +699,18 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         nativeIntakeController.scheduleFlush()
     }
 
-    private func showZoneA() {
+    private func showZoneA(allowResume: Bool = false) {
         zoneBContainer.endEditing(true)
+        let candidate = allowResume ? instanceManager.activePairingId : nil
         cancelActiveOpen(advanceToken: true)
+        resumablePairingId = candidate.flatMap {
+            instanceManager.canResumeWarmSlot(pairingId: $0) ? $0.lowercased() : nil
+        }
         instanceManager.deactivateActiveSlot()
         hideZoneBContainer()
+        if allowResume {
+            emitZoneAEvent(.switcherOpened(activePairingId: resumablePairingId))
+        }
     }
 
     private func hideZoneBContainer() {
@@ -1051,14 +1063,61 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         let translation = recognizer.translation(in: view).x
         let velocity = recognizer.velocity(in: view).x
         if translation > 72 || velocity > 450 {
-            showZoneA()
+            showZoneA(allowResume: true)
         }
     }
 
+    @objc private func handleZoneABackEdgePan(_ recognizer: UIScreenEdgePanGestureRecognizer) {
+        guard recognizer.state == .ended, zoneBContainer.isHidden, resumablePairingId != nil else { return }
+        let translation = recognizer.translation(in: view).x
+        let velocity = recognizer.velocity(in: view).x
+        if translation > 72 || velocity > 450 {
+            Task { @MainActor [weak self] in
+                await self?.resumeActiveWorkspaceFromZoneA()
+            }
+        }
+    }
+
+    private func resumeActiveWorkspaceFromZoneA() async {
+        guard zoneBContainer.isHidden,
+              activeOpen == nil,
+              let pairingId = resumablePairingId,
+              instanceManager.canResumeWarmSlot(pairingId: pairingId),
+              let webView = zoneAWebView else {
+            return
+        }
+        let probe = """
+        const root = document.getElementById('imp-root');
+        if (!root || root.dataset.zoneAView !== 'switcher') return false;
+        return !document.querySelector('imp-dialog[open], imp-confirm-gate[open], imp-menu[open], imp-sheet[open], imp-drawer[open], imp-popover[open], imp-select[open]');
+        """
+        guard let canExit = (try? await webView.callAsyncJavaScript(probe, arguments: [:], in: nil, contentWorld: .page)) as? Bool,
+              canExit,
+              zoneBContainer.isHidden,
+              activeOpen == nil,
+              resumablePairingId == pairingId,
+              await coordinator.canResumeWarm(pairingId: pairingId) != nil,
+              zoneBContainer.isHidden,
+              activeOpen == nil,
+              resumablePairingId == pairingId,
+              instanceManager.resumeWarmSlot(pairingId: pairingId) != nil else {
+            return
+        }
+        showZoneB()
+    }
+
     override func accessibilityPerformEscape() -> Bool {
-        guard !zoneBContainer.isHidden else { return false }
-        showZoneA()
-        return true
+        if !zoneBContainer.isHidden {
+            showZoneA(allowResume: true)
+            return true
+        }
+        if let pairingId = resumablePairingId, instanceManager.canResumeWarmSlot(pairingId: pairingId) {
+            Task { @MainActor [weak self] in
+                await self?.resumeActiveWorkspaceFromZoneA()
+            }
+            return true
+        }
+        return false
     }
 
     #if DEBUG
@@ -1524,7 +1583,13 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             }
             await clearStalePairedHostUIBundleManifest(remaining: result.registry)
             await clearStaleDirectStoreSessions(remaining: result.registry)
-            if instanceManager.activePairingId == nil {
+            if resumablePairingId == pairingId.lowercased() {
+                resumablePairingId = nil
+            }
+            if activeOpen?.pairingId == pairingId.lowercased() {
+                cancelActiveOpen(advanceToken: true)
+            }
+            if instanceManager.activePairingId == nil, !zoneBContainer.isHidden {
                 showZoneA()
             }
             return result.toJSONValue()
@@ -1606,6 +1671,22 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         let canonical = pairingId.lowercased()
         activeOpen = ActiveOpen(token: openToken, pairingId: canonical, generation: nil, probeTask: nil)
         defer { clearActiveOpen(token: openToken) }
+        if mode == .auto,
+           route == nil,
+           resumablePairingId == canonical,
+           instanceManager.canResumeWarmSlot(pairingId: canonical),
+           let registry = await coordinator.canResumeWarm(pairingId: canonical) {
+            guard openToken == currentOpenToken else {
+                return await cancelledOpenReply()
+            }
+            if resumablePairingId == canonical,
+               let resumed = instanceManager.resumeWarmSlot(pairingId: canonical) {
+                clearActiveOpen(token: openToken)
+                showZoneB()
+                let state = resumed == .online ? "opened_online" : "opened_offline"
+                return (openedReply(state: state, registry: registry), false)
+            }
+        }
         let env = networkMonitor.snapshot()
         let priorInstanceId = (try? await coordinator.currentRegistry())?
             .instance(forPairingId: canonical)?
@@ -2400,10 +2481,13 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             return
         }
         #endif
-        showZoneA()
+        showZoneA(allowResume: true)
     }
 
     func instanceViewManager(_ manager: InstanceViewManager, didDetachActiveSlot pairingId: String) {
+        if resumablePairingId == pairingId.lowercased() {
+            resumablePairingId = nil
+        }
         // Hide Zone B immediately when a wipe detaches the active WKWebView without cancelling
         // the in-flight probe task that is finishing the wipe and reporting its typed abort.
         if manager.activePairingId == nil && !manager.hasActiveEphemeralHost {
@@ -2419,6 +2503,9 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         revoked: Bool
     ) {
         let key = pairingId.lowercased()
+        if resumablePairingId == key {
+            resumablePairingId = nil
+        }
         let isForeground = !manager.hasActiveEphemeralHost
             && (manager.activePairingId == nil || manager.activePairingId == key)
             && (activeOpen == nil || activeOpen?.pairingId == key)

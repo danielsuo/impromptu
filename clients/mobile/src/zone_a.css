@@ -499,6 +499,19 @@
     box-shadow: inset 0 -2px 0 var(--imp-accent);
   }
 
+  .imp-za-back-btn {
+    inline-size: auto;
+    gap: var(--imp-space-1);
+    padding-inline: var(--imp-space-2);
+    color: var(--imp-fg);
+    font-family: inherit;
+    font-size: var(--imp-fs-sm);
+    font-weight: var(--imp-fw-medium);
+    line-height: var(--imp-lh-control);
+    letter-spacing: var(--imp-track-body);
+    white-space: nowrap;
+  }
+
   .imp-za-icon-btn:disabled {
     color: var(--imp-fg-disabled);
     opacity: 0.48;

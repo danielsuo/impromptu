@@ -55,6 +55,7 @@ import {
   type ZoneAController,
   type ZoneAState,
   type ZoneAView,
+  resolveActiveBackInstance,
 } from './controller.js';
 import {
   APP_MAX_PROTO,
@@ -792,8 +793,13 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     menu.show(anchor);
   }
 
-  function renderTopbar(crumbs: readonly BreadcrumbItem[], trailing: readonly HTMLElement[] = []): HTMLElement {
+  function renderTopbar(
+    crumbs: readonly BreadcrumbItem[],
+    trailing: readonly HTMLElement[] = [],
+    leading?: HTMLElement | null,
+  ): HTMLElement {
     const bar = el(doc, 'div', 'imp-za-topbar');
+    if (leading) bar.appendChild(leading);
 
     const nav = el(doc, 'nav', 'imp-za-topbar-title');
     nav.setAttribute('aria-label', 'Breadcrumb');
@@ -1505,7 +1511,13 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     row.selected = isActive;
     row.setAttribute('aria-label', `Open ${name}`);
     row.dataset['testid'] = `open-server-${inst.pairing_id}`;
-    row.addEventListener('imp-action', () => void controller.openInstance(inst.pairing_id));
+    row.addEventListener('imp-action', () => {
+      if (isActive && state.openedPairingId === inst.pairing_id) {
+        void controller.resumeInstance(inst.pairing_id);
+      } else {
+        void controller.openInstance(inst.pairing_id);
+      }
+    });
 
     const av = avatar(doc, name, 'sm');
     av.dataset['slot'] = 'leading';
@@ -1645,6 +1657,28 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
   }
 
   function renderSwitcher(state: ZoneAState): ViewFrame {
+    const backTarget = resolveActiveBackInstance(state);
+    let backBtn: HTMLButtonElement | null = null;
+    if (backTarget) {
+      const backLabel = `Back to ${effectiveDisplayName(backTarget)}`;
+      const btn = el(doc, 'button', 'imp-za-icon-btn imp-za-back-btn');
+      btn.type = 'button';
+      btn.dataset['testid'] = 'switcher-back-btn';
+      btn.dataset['action'] = 'nav-back';
+      btn.dataset['part'] = 'nav-back';
+      btn.dataset['icon'] = 'arrow-left';
+      btn.setAttribute('aria-label', backLabel);
+      btn.title = backLabel;
+      if (state.openingPairingId === backTarget.pairing_id) {
+        btn.disabled = true;
+        btn.setAttribute('aria-busy', 'true');
+      }
+      btn.append(icon(doc, 'arrow-left', 'md'), el(doc, 'span', 'imp-za-back-label', 'Back'));
+      btn.addEventListener('click', () => {
+        if (!btn.disabled) void controller.resumeInstance(backTarget.pairing_id);
+      });
+      backBtn = btn;
+    }
     const topbar = renderTopbar(
       [{ label: 'Servers' }],
       [
@@ -1654,6 +1688,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
         iconBtn(doc, 'settings', 'App settings', () => controller.showSettings(), { testId: 'open-settings' }),
         feedbackBtn(),
       ],
+      backBtn,
     );
 
     const nodes: HTMLElement[] = [];
@@ -2168,6 +2203,26 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
   };
   doc.addEventListener('visibilitychange', checkHeldExpiry, { signal: ac.signal });
   win?.addEventListener('focus', checkHeldExpiry, { signal: ac.signal });
+  doc.addEventListener(
+    'keydown',
+    (ev) => {
+      if (ev.key !== 'Escape' || ev.defaultPrevented || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+      const cur = controller.state;
+      if (cur.view !== 'switcher') return;
+      if (
+        doc.querySelector(
+          'imp-dialog[open], imp-confirm-gate[open], imp-menu[open], imp-sheet[open], imp-drawer[open], imp-popover[open], imp-select[open]',
+        )
+      ) {
+        return;
+      }
+      const backTarget = resolveActiveBackInstance(cur);
+      if (!backTarget || cur.openingPairingId === backTarget.pairing_id) return;
+      ev.preventDefault();
+      void controller.resumeInstance(backTarget.pairing_id);
+    },
+    { signal: ac.signal },
+  );
 
   // Deduplicate native --imp-inset-kb against interactive-widget=resizes-content layout shrink
   // (before <imp-shell>'s bubble resize listener, avoiding even a 1-frame collapse) and keep the

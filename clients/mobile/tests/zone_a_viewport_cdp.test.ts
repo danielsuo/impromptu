@@ -374,11 +374,13 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
                       reg = env.args.registry;
                       return { ok: true };
                     case 'server.probe':
+                      (window.__zaProbes = window.__zaProbes || []).push(env.args.baseUrl);
                       return { status: 'ok', baseUrl: env.args.baseUrl, handshake: hs };
                     case 'pair.scanQr':
                       return { uri: null };
                     case 'instance.open':
-                      return { state: 'opened_online', registry: reg };
+                      (window.__zaOpens = window.__zaOpens || []).push({ pairingId: env.args.pairingId, mode: env.args.mode || 'auto' });
+                      return reg.instances.length > 0 ? { state: 'opened_online', registry: reg } : { state: 'opened_online' };
                     case 'instance.disconnect':
                       reg = { ...reg, instances: reg.instances.filter((i) => i.pairing_id !== env.args.pairingId) };
                       return { ok: true, serverRevoked: false, registry: reg };
@@ -709,10 +711,32 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
       await cdp.eval(`window.dispatchEvent(new CustomEvent('imp:zone-a', { detail: { type: 'registry_updated', registry: ${JSON.stringify(reg)}, credentialPairingIds: ['11111111-1111-4111-8111-111111111111'] } }))`);
       await cdp.eval(`document.querySelector('[data-testid="header-back"]')?.click()`);
       await checkView('switcher', 'switcher', vp);
+      const backInfo = await cdp.eval<{ exists: boolean; label: string; w: number; h: number }>(`(() => {
+        const b = document.querySelector('[data-testid="switcher-back-btn"]');
+        const r = b?.getBoundingClientRect();
+        return { exists: Boolean(b), label: b?.getAttribute('aria-label') || '', w: r ? r.width : 0, h: r ? r.height : 0 };
+      })()`);
+      assert.equal(backInfo.exists, true, `switcher Back button visible @ ${vp.width}x${vp.height}`);
+      assert.equal(backInfo.label, 'Back to Home Lab');
+      assert.ok(backInfo.w + 0.5 >= 44 && backInfo.h + 0.5 >= 44, `switcher Back >= 44x44 @ ${vp.width}`);
       if (vp.fullFlows) {
         const pid = '11111111-1111-4111-8111-111111111111';
+        await cdp.eval(`window.dispatchEvent(new CustomEvent('imp:zone-a', { detail: { type: 'switcher_opened', activePairingId: '${pid}' } }))`);
+        await cdp.eval(`window.__zaOpens = []; window.__zaProbes = []; document.querySelector('[data-testid="switcher-back-btn"]').click();`);
+        await waitFor(`(window.__zaOpens || []).length === 1`, 'switcher Back triggers instance.open');
+        assert.deepEqual(await cdp.eval(`window.__zaOpens`), [{ pairingId: pid, mode: 'auto' }]);
+        assert.deepEqual(await cdp.eval(`window.__zaProbes`), []);
+        await cdp.eval(`window.__zaOpens = []; window.__zaProbes = []; document.querySelector('[data-testid="open-server-${pid}"]').click();`);
+        await waitFor(`(window.__zaOpens || []).length === 1`, 'active server row triggers instance.open');
+        assert.deepEqual(await cdp.eval(`window.__zaOpens`), [{ pairingId: pid, mode: 'auto' }]);
+        assert.deepEqual(await cdp.eval(`window.__zaProbes`), []);
+        await cdp.eval(`window.__zaOpens = [];`);
         await cdp.eval(`document.querySelector('[data-testid="server-menu-${pid}"]').click()`);
         await waitFor(`Boolean(document.querySelector('imp-menu[data-testid="server-menu-list-${pid}"][open]'))`, 'server menu');
+        await cdp.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+        assert.deepEqual(await cdp.eval(`window.__zaOpens`), [], 'Escape while menu is open must not exit Servers');
+        await cdp.eval(`if (!document.querySelector('imp-menu[data-testid="server-menu-list-${pid}"][open]')) document.querySelector('[data-testid="server-menu-${pid}"]').click();`);
+        await waitFor(`Boolean(document.querySelector('imp-menu[data-testid="server-menu-list-${pid}"][open]'))`, 'server menu reopened');
         await checkView('switcher-menu', 'switcher', vp, { capture: false });
         await cdp.eval(`(() => {
           const items = [...document.querySelectorAll('imp-menu[open] [role="menuitem"]')];

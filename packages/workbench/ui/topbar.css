@@ -1173,7 +1173,6 @@
 
   @media (max-width: 768px) {
     .imp-wb-view-action-btn,
-    .imp-wb-switcher-btn,
     .imp-wb-feedback-btn,
     .imp-wb-reload-btn {
       min-inline-size: var(--imp-touch-min);

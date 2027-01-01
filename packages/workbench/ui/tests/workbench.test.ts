@@ -3959,26 +3959,25 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(btn2.getAttribute('aria-busy'), 'true');
     ac2.abort();
 
-    // Native switcher.v1 mounts a Switch server button; onReload resolving false clears busy state.
+    // Topbar omits any dedicated Servers button next to Refresh; onReload resolving false clears busy state.
     const root3 = doc.createElement('div');
     const ac3 = new AbortController();
-    let switched = 0;
     wb.mountWorkbenchTopbar(root3 as unknown as HTMLElement, {
       view: signal('chat'),
       slots: signal([]),
       navigateView: () => {},
       dispatcher: { dispatch: async () => ({ ok: true }) } as unknown as import('@imp/core/dispatch').Dispatcher,
-      onOpenSwitcher: () => { switched += 1; },
       onReload: async () => false,
       signal: ac3.signal,
     });
     const right3 = root3.children[0]!.children[2]!;
-    const swBtn = right3.children[1]!;
-    const relBtn3 = right3.children[2]!;
-    assert.equal(swBtn.dataset['action'], 'open-instance-switcher');
-    assert.equal(swBtn.getAttribute('aria-label'), 'Switch server');
-    swBtn.fireClick(1);
-    assert.equal(switched, 1);
+    assert.equal(
+      right3.children.some((c) => c.dataset['action'] === 'open-instance-switcher'),
+      false,
+      'topbar must not mount a dedicated Servers/switcher button next to Refresh',
+    );
+    const relBtn3 = right3.children[1]!;
+    assert.equal(relBtn3.dataset['action'], 'reload-ui');
     relBtn3.fireClick(1);
     assert.equal(relBtn3.disabled, true);
     await Promise.resolve();
@@ -3986,6 +3985,21 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(relBtn3.disabled, false);
     assert.equal(relBtn3.getAttribute('aria-busy'), null);
     ac3.abort();
+
+    // Host-provided Servers descriptor starts unpinned (Available) and is pinnable on switcher.v1 hosts only.
+    {
+      const pm = await import('../pages.ts');
+      const webNav = pm.resolveWorkbenchNav([pm.SETTINGS_PAGE_DESCRIPTOR, pm.DRAFTS_PAGE_DESCRIPTOR], null);
+      assert.equal(webNav.unpinned.some((p) => p.id === pm.SERVERS_PAGE_ID), false);
+      const iosPages = [pm.SETTINGS_PAGE_DESCRIPTOR, pm.DRAFTS_PAGE_DESCRIPTOR, pm.SERVERS_PAGE_DESCRIPTOR];
+      const iosNav = pm.resolveWorkbenchNav(iosPages, null);
+      assert.deepEqual(iosNav.pinned.map((p) => p.id), ['settings']);
+      assert.deepEqual(iosNav.unpinned.map((p) => p.id), ['drafts', 'servers']);
+      const pinMut = pm.setWorkbenchNavPinned(iosPages, null, pm.SERVERS_PAGE_ID, true);
+      assert.equal(pinMut.changed, true);
+      assert.equal(pm.resolveWorkbenchNav(iosPages, pinMut.layout).pinned.some((p) => p.id === 'servers'), true);
+      assert.equal(pm.resolveWorkbenchNav([pm.SETTINGS_PAGE_DESCRIPTOR, pm.DRAFTS_PAGE_DESCRIPTOR], pinMut.layout).pinned.some((p) => p.id === 'servers'), false);
+    }
 
     // Topbar Back button (task-391): reactive canGoBack, pointer/keyboard dispatch, tooltip dismiss,
     // breadcrumb DOM preservation, and safe focus rescue that yields to async nav-origin restoration.

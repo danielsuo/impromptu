@@ -375,6 +375,8 @@ import {
   DRAFTS_PAGE_DESCRIPTOR,
   DRAFTS_PAGE_ID,
   type LinkedWorkbenchInfo,
+  SERVERS_PAGE_DESCRIPTOR,
+  SERVERS_PAGE_ID,
   SETTINGS_PAGE_DESCRIPTOR,
   SETTINGS_PAGE_ID,
   type SpaceHealthState,
@@ -12129,9 +12131,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const actionLayouts = createWorkbenchActionLayoutStore(layoutOpts);
   const navLayouts = createWorkbenchNavLayoutStore(layoutOpts);
   const navPending = signal<readonly WorkbenchPageDescriptor[]>([]);
+  const isHostServersView = (id: string): boolean =>
+    hasSwitcher && id === SERVERS_PAGE_ID && !pageRegistry.peek().byId.has(SERVERS_PAGE_ID);
   const navPages = computed<readonly WorkbenchPageDescriptor[]>(() => {
     const base = enabledPages.value, pend = navPending.value;
-    return pend.length ? [...base, ...pend.filter((p) => !base.some((b) => b.id === p.id))] : base;
+    const extra = hasSwitcher ? [...pend, SERVERS_PAGE_DESCRIPTOR] : pend;
+    return extra.length ? [...base, ...extra.filter((p) => !base.some((b) => b.id === p.id))] : base;
   });
   const setNavLayout = (next: WorkbenchNavLayout | null): boolean => runP0(() => navLayouts.set(next));
   const resolvedNav = computed(() => resolveWorkbenchNav(navPages.value, navLayouts.layout.value));
@@ -12617,6 +12622,10 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     extra?: Partial<WorkbenchParams>,
     opts?: { readonly history?: 'push' | 'replace' },
   ): void => {
+    if (isHostServersView(nextView)) {
+      platformAdapter.openInstanceSwitcher();
+      return;
+    }
     applyParamsTransition({ ...extra, view: nextView }, { history: opts?.history ?? 'push', resetDetail: !extra });
   };
 
@@ -15373,7 +15382,6 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       await hotReload.manualReload();
       return lastReloadTriggered;
     },
-    ...(hasSwitcher ? { onOpenSwitcher: () => platformAdapter.openInstanceSwitcher() } : {}),
     sync: {
       state,
       hideReview: isMobileDetail,
@@ -15496,7 +15504,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     railCollapsed: railPrefs.desktopCollapsed,
     compactRailExpanded: railPrefs.compactExpanded,
     navigateView: (vid) => {
-      if (isWorkbenchViewId(vid, pageRegistry.peek()) || pageRegistry.peek().aliasById.has(vid)) {
+      if (isHostServersView(vid) || isWorkbenchViewId(vid, pageRegistry.peek()) || pageRegistry.peek().aliasById.has(vid)) {
         navigateView(vid);
       }
     },
@@ -16229,10 +16237,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const slot = typeof rawSlot === 'number' ? rawSlot : Number(rawSlot);
     if (!Number.isInteger(slot) || slot < 1) return { switched: false, view: curView };
     const slotPage = resolvedNav.peek().pinned[slot - 1];
-    if (!slotPage || slotPage.id === curView || !pageRegistry.peek().byId.has(slotPage.id)) return { switched: false, view: curView };
+    if (!slotPage || slotPage.id === curView) return { switched: false, view: curView };
+    const hostServers = isHostServersView(slotPage.id);
+    if (!hostServers && !pageRegistry.peek().byId.has(slotPage.id)) return { switched: false, view: curView };
     closeTransientOmniboxPopup();
     navigateView(slotPage.id);
-    return { switched: params.peek().view === slotPage.id, view: params.peek().view };
+    return { switched: hostServers || params.peek().view === slotPage.id, view: params.peek().view };
   };
 
   const cmd = (
@@ -16823,9 +16833,9 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   if (hasSwitcher) {
     dispatcher.registerCommand(null, {
       id: 'workbench.switch_server',
-      title: 'Switch server',
-      description: 'Open the companion app server switcher.',
-      category: 'Workbench',
+      title: 'Go to Servers',
+      description: 'Open Servers to switch, pair, or manage servers.',
+      category: 'Navigation',
       door: 'two-way',
       capabilities: [],
       run: () => {

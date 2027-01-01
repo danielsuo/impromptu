@@ -294,6 +294,31 @@ public actor PairingCoordinator {
         try credentialStore.listPairingIds()
     }
 
+    /// Verifies locally (without network I/O) that a paused warm Zone B slot is still
+    /// paired, backed by valid bound Tier-1 credentials, and free of fail-closed block flags.
+    public func canResumeWarm(pairingId: String) -> InstanceRegistry? {
+        guard let parsed = Identifiers.parsePairingId(pairingId),
+              let registry = try? registryStore.load(),
+              let instance = registry.instance(forPairingId: parsed.canonical),
+              let serverURL = try? NormalizedServerURL.parse(instance.baseURL, requireExplicitScheme: true),
+              let creds = try? credentialStore.load(pairingId: parsed.canonical),
+              !creds.requiresRepair,
+              creds.matchesBinding(serverURL: serverURL, instanceId: instance.instanceId) else {
+            return nil
+        }
+        let expectedPrincipalHash = PrincipalHash.compute(creds.principal)
+        if instance.offlineShell?.conflictsWithIdentity(
+            instanceId: instance.instanceId,
+            principalHash: expectedPrincipalHash
+        ) == true {
+            return nil
+        }
+        guard bootMachines[parsed.canonical]?.blockFlag == nil else {
+            return nil
+        }
+        return registry
+    }
+
     public func proxyHeaders(forPairingId pairingId: String, serverURL: NormalizedServerURL) -> [String: String] {
         guard let creds = try? credentialStore.load(pairingId: pairingId),
               creds.origin == serverURL.origin.serialized else {

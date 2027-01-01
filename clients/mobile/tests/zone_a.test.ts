@@ -109,7 +109,7 @@ const {
 } = await import('../src/host_bridge.ts');
 
 const { createFakeZoneABridge } = await import('./fake_zone_a_bridge.ts');
-const { ZoneAController } = await import('../src/controller.ts');
+const { ZoneAController, resolveActiveBackInstance } = await import('../src/controller.ts');
 const {
   UI_BUNDLE_AUTO_CHECK_MIN_INTERVAL_MS,
   UiBundleHotReloadController,
@@ -4073,6 +4073,112 @@ describe('instance.wipeSpacePartition and isValidWorkbenchSpaceId', () => {
       assert.equal(ctrl.state.onboarding.codeInput, 'K7M4-P9Q2');
       assert.equal(ctrl.state.pendingConfirmation?.baseUrl, 'https://box.tail1234.ts.net');
       assert.equal(ctrl.state.pendingConfirmation?.code, 'K7M4-P9Q2');
+    } finally {
+      ctrl.dispose();
+    }
+  });
+});
+
+describe('Servers view Back/exit & warm resume', () => {
+  it('parses switcher_opened strictly and rejects invalid UUIDs or Tier-1 keys', () => {
+    assert.deepEqual(
+      parseZoneANativeEvent({ type: 'switcher_opened', activePairingId: PAIR_A.toUpperCase() }),
+      { type: 'switcher_opened', activePairingId: PAIR_A },
+    );
+    assert.deepEqual(
+      parseZoneANativeEvent({ type: 'switcher_opened', activePairingId: null }),
+      { type: 'switcher_opened', activePairingId: null },
+    );
+    assert.deepEqual(
+      parseZoneANativeEvent({ type: 'switcher_opened' }),
+      { type: 'switcher_opened', activePairingId: null },
+    );
+    assert.equal(parseZoneANativeEvent({ type: 'switcher_opened', activePairingId: 'not-a-uuid' }), null);
+    assert.equal(
+      parseZoneANativeEvent({ type: 'switcher_opened', activePairingId: PAIR_A, access_token: 'secret' }),
+      null,
+    );
+  });
+
+  it('resolves Back target, resumes opened active workspace via mode=auto without re-probing, and clears stuck openingPairingId on error', async () => {
+    let probes = 0;
+    let throwOpen = false;
+    let spoofIdentity = false;
+    const opens: Array<{ pairingId: string; mode: string }> = [];
+    const initial = makeRegistry([makeSavedInstance({ display_name: 'Home Lab' })], PAIR_A);
+    const bridge = createFakeZoneABridge({
+      storage: new MemoryStorage(),
+      initialRegistry: initial,
+      initialCredentialPairingIds: [PAIR_A],
+      onProbe: async ({ baseUrl }) => {
+        probes += 1;
+        return {
+          status: 'ok',
+          baseUrl,
+          handshake: makeHandshake(spoofIdentity ? { instance_id: INST_B } : {}),
+        };
+      },
+      onOpenInstance: async (args) => {
+        opens.push({ pairingId: args.pairingId, mode: args.mode ?? 'auto' });
+        if (throwOpen) throw new Error('Bridge timeout');
+        return { state: 'opened_online' };
+      },
+    });
+    const ctrl = new ZoneAController({ bridge, now: () => NOW, autoOpenOnBoot: false });
+    try {
+      await ctrl.boot();
+      assert.equal(ctrl.state.view, 'switcher');
+      assert.equal(resolveActiveBackInstance(ctrl.state)?.pairing_id, PAIR_A);
+
+      // Cold-booted (no openedPairingId yet): resumeInstance delegates to full fail-closed probe.
+      await ctrl.resumeInstance();
+      assert.equal(probes, 1);
+      assert.deepEqual(opens, [{ pairingId: PAIR_A, mode: 'online' }]);
+      assert.equal(ctrl.state.openedPairingId, PAIR_A);
+
+      // Leave Zone A on settings; switcher_opened returns to switcher and keeps active pairing synced.
+      ctrl.showSettings();
+      assert.equal(ctrl.state.view, 'settings');
+      await ctrl.handleNativeEvent({ type: 'switcher_opened', activePairingId: PAIR_A });
+      assert.equal(ctrl.state.view, 'switcher');
+      assert.equal(ctrl.state.openedPairingId, PAIR_A);
+
+      // Active opened workspace: resumeInstance calls mode=auto with zero extra probe.
+      probes = 0;
+      opens.length = 0;
+      await ctrl.resumeInstance();
+      assert.equal(probes, 0);
+      assert.deepEqual(opens, [{ pairingId: PAIR_A, mode: 'auto' }]);
+      assert.equal(ctrl.state.openingPairingId, null);
+
+      // Thrown bridge error on resumeInstance and openInstance must never leave openingPairingId stuck.
+      throwOpen = true;
+      await ctrl.resumeInstance(PAIR_A);
+      assert.equal(ctrl.state.openingPairingId, null);
+      assert.equal(ctrl.state.notice?.tone, 'danger');
+      await ctrl.openInstance(PAIR_A);
+      assert.equal(ctrl.state.openingPairingId, null);
+      assert.equal(ctrl.state.notice?.tone, 'danger');
+      throwOpen = false;
+
+      // Once flagged (Identity changed), Back target is omitted and resumeInstance fails closed via probe.
+      spoofIdentity = true;
+      await ctrl.refreshStatuses();
+      assert.equal(ctrl.state.statuses[PAIR_A], 'Identity changed');
+      assert.equal(resolveActiveBackInstance(ctrl.state), null);
+      opens.length = 0;
+      await ctrl.resumeInstance(PAIR_A);
+      assert.deepEqual(opens, []);
+      assert.equal(ctrl.state.statusCard?.badge, 'Identity changed');
+
+      // 0 paired servers: Back target is null and view is onboarding.
+      await ctrl.handleNativeEvent({
+        type: 'registry_updated',
+        registry: makeRegistry([], null),
+        credentialPairingIds: [],
+      });
+      assert.equal(ctrl.state.view, 'onboarding');
+      assert.equal(resolveActiveBackInstance(ctrl.state), null);
     } finally {
       ctrl.dispose();
     }

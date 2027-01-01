@@ -13,6 +13,8 @@ export const MAX_AUX_VIEW_ROWS = 5;
 export const MAX_PARAMS_PER_PAGE = 16;
 export const SETTINGS_PAGE_ID = 'settings' as const;
 export const DRAFTS_PAGE_ID = 'drafts' as const;
+/** Navigation ID for the host-provided companion Servers view (`switcher.v1`). */
+export const SERVERS_PAGE_ID = 'servers' as const;
 export const SETTINGS_FALLBACK_PRIORITY = 1000;
 
 const WORKBENCH_PLUGIN = 'workbench';
@@ -491,6 +493,16 @@ export const DRAFTS_PAGE_DESCRIPTOR: WorkbenchPageDescriptor = frz({
   params: frz(['q']), filterParams: frz(['q']), unwindParams: frz([]), auxViews: frz([]),
   slash: 'drafts', slashArgParam: 'q',
   search: frz({ enabled: true, label: 'Drafts', placeholder: 'Search drafts\u2026', icon: 'edit' }),
+});
+
+/** Host-provided companion Servers view surfaced in nav only when `switcher.v1` is present. */
+export const SERVERS_PAGE_DESCRIPTOR: WorkbenchPageDescriptor = frz({
+  ...SHELL_PAGE_BASE,
+  id: SERVERS_PAGE_ID, title: 'Servers', description: 'Switch, pair, or manage servers.',
+  icon: 'chevrons-up-down', ariaLabel: 'Servers', nav: 'none', navOrder: 95,
+  defaultPriority: 999, widget: 'workbench.servers',
+  params: frz([]), filterParams: frz([]), unwindParams: frz([]), auxViews: frz([]),
+  search: frz({ enabled: false, label: 'Servers', placeholder: '', icon: 'chevrons-up-down' }),
 });
 
 /** Projects the local saved-draft count into the Drafts nav page-hook indicator (`null` when `< 1`). */

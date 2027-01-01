@@ -280,6 +280,26 @@ function isBlockedForOfflineBoot(status: InstanceStatus | undefined): boolean {
   return status === 'Re-pair required' || status === 'Identity changed' || status === 'Update needed';
 }
 
+/**
+ * Resolves the active, unblocked paired server workspace that the Servers view's
+ * Back/exit control should return to, or `null` when none exists (e.g. first-run
+ * onboarding or when the active server requires re-pairing/update).
+ */
+export function resolveActiveBackInstance(
+  state: Pick<ZoneAState, 'registry' | 'openedPairingId' | 'statuses'>,
+): SavedInstance | null {
+  const candidates = [state.openedPairingId, state.registry.active_pairing_id];
+  for (const raw of candidates) {
+    if (!raw) continue;
+    const id = raw.toLowerCase();
+    const inst = state.registry.instances.find((i) => i.pairing_id === id);
+    if (inst && !isBlockedForOfflineBoot(state.statuses[inst.pairing_id])) {
+      return inst;
+    }
+  }
+  return null;
+}
+
 export class ZoneAController {
   readonly #bridge: ZoneAHostBridge;
   readonly #now: () => number;
@@ -1557,6 +1577,50 @@ export class ZoneAController {
   }
 
   /**
+   * Return immediately to an already-opened active workspace via `instance.open(mode: 'auto')`
+   * so the native host can resume its live warm Zone B slot without re-probing or reloading.
+   * Falls back to `openInstance` (full fail-closed probe) when no live session is tracked or
+   * the pairing is missing credentials / flagged.
+   */
+  async resumeInstance(pairingIdRaw?: string): Promise<void> {
+    const targetId = (pairingIdRaw ?? resolveActiveBackInstance(this.state)?.pairing_id ?? '').toLowerCase();
+    if (!targetId) return;
+    const inst = this.#registry.instances.find((i) => i.pairing_id === targetId);
+    if (!inst) return;
+    if (
+      this.#openedPairingId !== targetId ||
+      !this.#credentialIds.has(targetId) ||
+      isBlockedForOfflineBoot(this.#computeStatus(inst))
+    ) {
+      await this.openInstance(targetId);
+      return;
+    }
+    if (this.#registry.prefs.biometric_lock && !this.#biometricUnlocked) {
+      const ok = await this.unlockBiometric('Unlock to open your paired Impromptu server');
+      if (!ok) return;
+    }
+    const gen = ++this.#openGen;
+    this.#openingPairingId = targetId;
+    this.#emit();
+    let res: InstanceOpenResult;
+    try {
+      res = await this.#bridge.openInstance({ pairingId: targetId, mode: 'auto' });
+    } catch (err) {
+      if (gen !== this.#openGen) return;
+      this.#openingPairingId = null;
+      this.#notice = {
+        tone: 'danger',
+        message: err instanceof Error ? err.message : 'Could not return to server.',
+      };
+      this.#emit();
+      return;
+    }
+    if (gen !== this.#openGen) return;
+    this.#openingPairingId = null;
+    await this.#applyOpenResult(targetId, res, false);
+  }
+
+  /**
    * Probe and open a saved pairing with fail-closed identity/TLS/skew/Tier-1
    * guards and single-attempt loop-free offline fallback (§2.4, §3.3, §3.4).
    */
@@ -1650,12 +1714,25 @@ export class ZoneAController {
         },
         { makeActive: true },
       );
-      await this.#persistRegistry(updated);
-      const res = await this.#bridge.openInstance({
-        pairingId,
-        mode: 'online',
-        ...(route !== undefined ? { route } : {}),
-      });
+      let res: InstanceOpenResult;
+      try {
+        await this.#persistRegistry(updated);
+        res = await this.#bridge.openInstance({
+          pairingId,
+          mode: 'online',
+          ...(route !== undefined ? { route } : {}),
+        });
+      } catch (err) {
+        if (gen !== this.#openGen) return;
+        this.#openingPairingId = null;
+        if (this.#view === 'loading') this.#view = 'switcher';
+        this.#notice = {
+          tone: 'danger',
+          message: err instanceof Error ? err.message : 'Could not open server.',
+        };
+        this.#emit();
+        return;
+      }
       if (gen !== this.#openGen) return;
       this.#openingPairingId = null;
       await this.#applyOpenResult(pairingId, res, false);
@@ -1743,11 +1820,24 @@ export class ZoneAController {
     }
 
     if (latest.offline_shell !== null && !this.#offlineBootFailed.has(pairingId)) {
-      const res = await this.#bridge.openInstance({
-        pairingId,
-        mode: 'offline',
-        ...(route !== undefined ? { route } : {}),
-      });
+      let res: InstanceOpenResult;
+      try {
+        res = await this.#bridge.openInstance({
+          pairingId,
+          mode: 'offline',
+          ...(route !== undefined ? { route } : {}),
+        });
+      } catch (err) {
+        if (gen !== this.#openGen) return;
+        this.#openingPairingId = null;
+        if (this.#view === 'loading') this.#view = 'switcher';
+        this.#notice = {
+          tone: 'danger',
+          message: err instanceof Error ? err.message : 'Could not open server offline.',
+        };
+        this.#emit();
+        return;
+      }
       if (gen !== this.#openGen) return;
       this.#openingPairingId = null;
       await this.#applyOpenResult(pairingId, res, true);
@@ -2194,6 +2284,26 @@ export class ZoneAController {
       }
       case 'host_constraints': {
         // Applied to :root and @imp/core/prefetch by attachZoneAHostConstraints.
+        return;
+      }
+      case 'switcher_opened': {
+        this.#openGen += 1;
+        this.#openingPairingId = null;
+        if (event.activePairingId) {
+          const id = event.activePairingId.toLowerCase();
+          const inst = this.#registry.instances.find((i) => i.pairing_id === id);
+          if (inst && this.#credentialIds.has(id) && !isBlockedForOfflineBoot(this.#computeStatus(inst))) {
+            if (this.#openedPairingId !== id) this.#openedMode = null;
+            this.#openedPairingId = id;
+          } else {
+            this.#openedPairingId = null;
+            this.#openedMode = null;
+          }
+        } else {
+          this.#openedPairingId = null;
+          this.#openedMode = null;
+        }
+        this.showSwitcher();
         return;
       }
     }

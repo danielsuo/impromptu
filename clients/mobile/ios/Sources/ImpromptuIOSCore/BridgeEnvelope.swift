@@ -676,6 +676,7 @@ public enum ZoneANativeEvent: Equatable, Sendable {
     case pairingDeepLink(pairingId: String, instanceId: String, route: InstanceRoute)
     case uiBundleUpdated(status: UIBundleStatus)
     case hostConstraints(HostConstraints)
+    case switcherOpened(activePairingId: String?)
 
     public func toJSONValue() -> JSONValue {
         switch self {
@@ -720,6 +721,11 @@ public enum ZoneANativeEvent: Equatable, Sendable {
                 "type": .string("host_constraints"),
                 "lowData": .bool(constraints.lowData),
                 "lowPower": .bool(constraints.lowPower),
+            ])
+        case let .switcherOpened(activePairingId):
+            return .object([
+                "type": .string("switcher_opened"),
+                "activePairingId": activePairingId.map { .string($0.lowercased()) } ?? .null,
             ])
         }
     }

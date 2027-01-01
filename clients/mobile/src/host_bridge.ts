@@ -246,7 +246,8 @@ export type ZoneANativeEvent =
       readonly route: InstanceRoute;
     }
   | { readonly type: 'ui_bundle_updated'; readonly status: UiBundleStatus }
-  | { readonly type: 'host_constraints'; readonly lowData: boolean; readonly lowPower: boolean };
+  | { readonly type: 'host_constraints'; readonly lowData: boolean; readonly lowPower: boolean }
+  | { readonly type: 'switcher_opened'; readonly activePairingId: string | null };
 
 export type ZoneABridgeErrorCode =
   | PairErrorCode
@@ -904,6 +905,14 @@ export function parseZoneANativeEvent(raw: unknown): ZoneANativeEvent | null {
       const lowPower = rec['lowPower'];
       if (typeof lowData !== 'boolean' || typeof lowPower !== 'boolean') return null;
       return Object.freeze({ type: 'host_constraints', lowData, lowPower });
+    }
+    if (type === 'switcher_opened') {
+      const rawId = rec['activePairingId'];
+      if (rawId === undefined || rawId === null) {
+        return Object.freeze({ type: 'switcher_opened', activePairingId: null });
+      }
+      if (typeof rawId !== 'string' || !isUuidV4(rawId)) return null;
+      return Object.freeze({ type: 'switcher_opened', activePairingId: rawId.toLowerCase() });
     }
     return null;
   } catch {

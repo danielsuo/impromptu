@@ -230,6 +230,12 @@ enum OfflineOpenOutcome {
     case cancelled
 }
 
+/// Loaded mode of a paused Zone B slot eligible for instant reload-free resume from Zone A.
+enum WarmResumeMode: Equatable {
+    case online
+    case offline
+}
+
 /// One isolated Zone B `InstanceView` bound to a single `pairing_id` and `WKWebsiteDataStore(forIdentifier:)`.
 @MainActor
 final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply {
@@ -365,6 +371,32 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
 
     var isWarmOnline: Bool {
         hasCompletedOnlineLoad && !isOfflineBootActive && webView != nil
+    }
+
+    var warmResumeMode: WarmResumeMode? {
+        guard !isBootCancelled,
+              !isOfflineBootActive,
+              !isOptimisticBootActive,
+              let webView,
+              let currentURL = webView.url,
+              serverURL.allowsImpHost(for: currentURL) else {
+            return nil
+        }
+        if hasCompletedOnlineLoad {
+            return .online
+        }
+        if loadedFromCachedShell {
+            return .offline
+        }
+        return nil
+    }
+
+    func resumeWarm(isOnline: Bool) {
+        setLoadingMask(visible: false)
+        if isPaused {
+            emitEvent(kind: "resume", payload: .object(["hiddenMs": .int(0)]))
+            emitEvent(kind: "network", payload: .object(["online": .bool(isOnline)]))
+        }
     }
 
     var nativeIntakeToken: NativeIntakeSurfaceToken {
@@ -1695,6 +1727,24 @@ final class InstanceViewManager {
         }
     }
     #endif
+
+    func canResumeWarmSlot(pairingId: String) -> Bool {
+        slots[pairingId.lowercased()]?.warmResumeMode != nil
+    }
+
+    /// Re-activates an already-loaded, paused Zone B slot without reloading its `WKWebView`.
+    func resumeWarmSlot(pairingId: String) -> WarmResumeMode? {
+        let key = pairingId.lowercased()
+        guard let slot = slots[key], let mode = slot.warmResumeMode else {
+            return nil
+        }
+        for evictedId in lru.touch(key) where evictedId != key {
+            evictSlot(evictedId)
+        }
+        activateSlot(slot)
+        slot.resumeWarm(isOnline: currentEnvironment().isSatisfied)
+        return mode
+    }
 
     func deactivateActiveSlot(endLiveActivity: Bool = false) {
         #if DEBUG

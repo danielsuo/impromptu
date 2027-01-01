@@ -851,7 +851,6 @@ export interface WorkbenchTopbarOptions {
   readonly updateCount?: ReadonlySignal<number>;
   readonly onOpenUpdates?: () => void;
   readonly onReload?: () => void | Promise<boolean | void>;
-  readonly onOpenSwitcher?: () => void;
   readonly sync?: WorkbenchTopbarSyncOptions;
   readonly feedback?: WorkbenchTopbarFeedbackOptions;
   readonly actionLayout?: WorkbenchTopbarActionLayoutOptions;
@@ -2496,26 +2495,6 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     }
   }, { signal: opts.signal });
 
-  let switcherBtn: HTMLButtonElement | null = null;
-  if (opts.onOpenSwitcher) {
-    const btn = doc.createElement('button');
-    btn.type = 'button';
-    btn.className = 'imp-wb-icon-btn imp-wb-switcher-btn';
-    btn.dataset['action'] = 'open-instance-switcher';
-    btn.setAttribute('aria-label', 'Switch server');
-    btn.title = 'Switch server';
-    const icon = doc.createElement('imp-icon') as ImpIcon;
-    icon.name = 'chevrons-up-down';
-    icon.size = 'md';
-    icon.setAttribute('aria-hidden', 'true');
-    btn.append(icon);
-    btn.addEventListener('click', (ev) => {
-      ev.preventDefault();
-      opts.onOpenSwitcher?.();
-    }, { signal: opts.signal });
-    switcherBtn = btn;
-  }
-
   const actionsEl = doc.createElement('div');
   actionsEl.className = 'imp-wb-topbar-actions';
   actionsEl.dataset['part'] = 'view-actions';
@@ -2615,8 +2594,7 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     return btn;
   };
 
-  if (switcherBtn) rightEl.append(statusEl, switcherBtn, reloadBtn);
-  else rightEl.append(statusEl, reloadBtn);
+  rightEl.append(statusEl, reloadBtn);
   bar.append(backBtn, titleEl, rightEl, backTip);
   root.replaceChildren(bar);
 
@@ -3426,9 +3404,9 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     }
 
     if (nextMain.length > 0) {
-      // Keep CRUD create immediately inline-start of reload-ui when top-status/switcher is visible,
+      // Keep CRUD create immediately inline-start of reload-ui when top-status is visible,
       // while preserving ['view-actions', 'top-status', 'reload-ui', ...] when empty or non-CRUD.
-      const wantAnchor = hasCreate && (mounted.length > 0 || switcherBtn !== null) ? reloadBtn : statusEl;
+      const wantAnchor = hasCreate && mounted.length > 0 ? reloadBtn : statusEl;
       if (actionsEl.parentNode !== rightEl || actionsAnchor !== wantAnchor) {
         rightEl.insertBefore(actionsEl, wantAnchor);
         actionsAnchor = wantAnchor;
