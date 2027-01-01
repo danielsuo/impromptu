@@ -13,7 +13,8 @@ use crate::hook_bridge::{
 };
 use crate::inbox_broker::{
     permission_timeout_denial_decision, InboxBroker, InteractionContext, PendingInteractionInfo,
-    PolicyEvaluation, TurnContext,
+    PendingWaitOutcome, PolicyEvaluation, TurnContext, UnappliedDecisionRef,
+    STOP_REASON_APPROVAL_PAUSED,
 };
 use crate::permission_policy::{
     classify_shell_permission, ShellPermissionMatch, DECIDED_BY_AUTO_ALLOW_PREFIX,
@@ -46,7 +47,8 @@ use impromptu_core::lock_or_recover;
 use crate::generate_random_uid as generate_store_uid;
 use impromptu_core::redact::{redact_json, redact_secrets, REDACTED};
 use impromptu_core::state::{
-    epoch_now_ms, register_known_node_kinds, register_typed_node_into, ActorHandleKind, Caller,
+    epoch_now_ms, is_human_principal, register_known_node_kinds, register_typed_node_into,
+    ActorHandleKind, Caller,
     CommitError, CommitOp, EdgeKind, EdgeSchema, FieldType, GraphSchemaProvider,
     GraphSchemaRegistry, GraphSchemaSink, Handle, NodeKind, NodeQuery, NodeSchema, Precondition,
     StoreBackend, StoreBackendExt, TypedNode,
@@ -1395,9 +1397,6 @@ impl AgentCoordinator {
                 .get_mut(&sid)
                 .ok_or_else(|| format!("agent_session '{sid}' is not open"))?;
             let p = l.active_turn.take();
-            if let Some(ref t) = p {
-                t.cancel.cancel();
-            }
             (l.runtime.clone(), l.runtime_session_id.clone(), p)
         };
         self.inner
@@ -1405,22 +1404,35 @@ impl AgentCoordinator {
             .clear_session_turn_context(&sid, popped.as_ref().map(|t| t.turn_id.as_str()));
         {
             let cancel_sid = sid.clone();
-            self.store_op(move |c| {
-                let _ = c
-                    .inner
-                    .inbox
-                    .cancel_pending_for_session(&cancel_sid, "session_cancelled")?;
-                let _ = cancel_session_quota_wakes(
-                    c.inner.store.as_ref(),
-                    &c.inner.caller,
-                    &cancel_sid,
-                    "session_cancelled",
-                    false,
-                    epoch_now_ms(),
-                );
-                Ok(())
-            })
-            .await?;
+            let suspend_resumable = reason != CancelReason::UserRequested;
+            let drain_res = self
+                .store_op(move |c| {
+                    if suspend_resumable {
+                        let _ = c
+                            .inner
+                            .inbox
+                            .suspend_pending_for_session(&cancel_sid, reason.as_str())?;
+                    } else {
+                        let _ = c
+                            .inner
+                            .inbox
+                            .cancel_pending_for_session(&cancel_sid, "session_cancelled")?;
+                    }
+                    let _ = cancel_session_quota_wakes(
+                        c.inner.store.as_ref(),
+                        &c.inner.caller,
+                        &cancel_sid,
+                        "session_cancelled",
+                        false,
+                        epoch_now_ms(),
+                    );
+                    Ok(())
+                })
+                .await;
+            if let Some(ref t) = popped {
+                t.cancel.cancel();
+            }
+            drain_res?;
             self.inner.inbox.wait_for_session_drained(&sid).await;
         }
         if popped.is_some() && rt.descriptor().capabilities.cancel {
@@ -1714,6 +1726,21 @@ impl AgentCoordinator {
                 on_inbox_wait: Some(Arc::new(move |waiting| {
                     if !waiting {
                         if let Some(coord) = AgentCoordinator::from_weak(&wait_weak) {
+                            if coord.inner.inbox.has_suspended_turn(&wait_sid, None) {
+                                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                                    let ws = wait_sid.clone();
+                                    handle.spawn(async move {
+                                        coord
+                                            .suspend_turn_for_approval(
+                                                &ws,
+                                                None,
+                                                "mcp_approval_paused",
+                                            )
+                                            .await;
+                                    });
+                                    return;
+                                }
+                            }
                             if coord.inner.store.is_remote_rpc() {
                                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                                     let ws = wait_sid.clone();
@@ -2168,6 +2195,17 @@ impl AgentCoordinator {
                 });
             }
             PolicyEvaluation::RequiresInbox => {
+                if let Some(grant) = self.inner.inbox.consume_one_shot_grant(
+                    sid,
+                    tid.as_deref(),
+                    &policy,
+                    &req,
+                ) {
+                    tokio::spawn(async move {
+                        let _ = rt.reply_interaction(&rsid, grant).await;
+                    });
+                    return Ok(());
+                }
                 let is_permission =
                     matches!(&req.payload, InteractionPayload::Permission { .. });
                 let ctx = InteractionContext {
@@ -2179,10 +2217,23 @@ impl AgentCoordinator {
                 let pending = self.inner.inbox.open(ctx, req, cancel)?;
                 let inbox_node_id = pending.info().inbox_node_id.clone();
                 let timeout_ms = pending.info().timeout_ms;
+                let resumable = pending.info().resumable;
+                let resume_principal = pending.info().resume_principal.clone();
+                let thread_id = pending.info().thread_id.clone();
                 let (weak, s) = (Arc::downgrade(&self.inner), sid.to_string());
                 let handle = tokio::runtime::Handle::current();
                 handle.spawn(async move {
-                    let d = pending.wait().await;
+                    let d = match pending.wait_outcome().await {
+                        PendingWaitOutcome::Decision(d) => *d,
+                        PendingWaitOutcome::Suspended { reason } => {
+                            if let Some(coord) = AgentCoordinator::from_weak(&weak) {
+                                coord
+                                    .suspend_turn_for_approval(&s, tid.as_deref(), &reason)
+                                    .await;
+                            }
+                            return;
+                        }
+                    };
                     let is_timeout = d.verdict == InteractionVerdict::Timeout;
                     let is_close = is_timeout || d.verdict == InteractionVerdict::Cancel;
                     let reply = if is_permission && is_timeout {
@@ -2190,6 +2241,7 @@ impl AgentCoordinator {
                     } else {
                         d
                     };
+                    let decided_by = reply.decided_by.clone();
                     if let Some(coord) = AgentCoordinator::from_weak(&weak) {
                         coord.touch_turn_progress(&s, tid.as_deref());
                         let _ = coord
@@ -2199,12 +2251,31 @@ impl AgentCoordinator {
                             })
                             .await;
                     }
-                    if rt.reply_interaction(&rsid, reply).await.is_ok() && !is_close {
-                        if let Some(coord) = AgentCoordinator::from_weak(&weak) {
-                            let _ = coord
-                                .store_op(move |c| c.inner.inbox.mark_applied(&inbox_node_id))
-                                .await;
+                    match rt.reply_interaction(&rsid, reply).await {
+                        Ok(()) if !is_close => {
+                            if let Some(coord) = AgentCoordinator::from_weak(&weak) {
+                                let _ = coord
+                                    .store_op(move |c| c.inner.inbox.mark_applied(&inbox_node_id))
+                                    .await;
+                            }
                         }
+                        Err(_) if !is_close && resumable => {
+                            if let (Some(coord), Some(principal), Some(actor)) = (
+                                AgentCoordinator::from_weak(&weak),
+                                resume_principal.as_deref(),
+                                decided_by.as_deref().filter(|a| is_human_principal(a)),
+                            ) {
+                                coord.inner.inbox.record_unapplied_resume(
+                                    principal,
+                                    UnappliedDecisionRef {
+                                        inbox_node_id,
+                                        actor: actor.to_string(),
+                                        thread_id,
+                                    },
+                                );
+                            }
+                        }
+                        _ => {}
                     }
                 });
             }
@@ -2315,10 +2386,17 @@ impl AgentCoordinator {
             let done_sid = sid.to_string();
             let done_tid = turn_id.clone();
             let res = self.store_op(move |c| {
-                let _ = c
-                    .inner
-                    .inbox
-                    .cancel_pending_for_session(&done_sid, "turn_completed");
+                if status == TurnCompletionStatus::Completed {
+                    let _ = c
+                        .inner
+                        .inbox
+                        .cancel_pending_for_session(&done_sid, "turn_completed");
+                } else {
+                    let _ = c
+                        .inner
+                        .inbox
+                        .suspend_pending_for_session(&done_sid, "turn_ended");
+                }
                 let mut out_ckpt = None;
                 let rec = c.update_session(&done_sid, |r| {
                     r.last_tape_seq = r.last_tape_seq.max(seq);
@@ -2388,7 +2466,11 @@ impl AgentCoordinator {
                 )
                 .map(|_| ())
         });
-        if status == TurnCompletionStatus::Completed {
+        let approval_paused = self
+            .inner
+            .inbox
+            .has_suspended_turn(sid, Some(turn_id.as_str()));
+        if status == TurnCompletionStatus::Completed && !approval_paused {
             self.cancel_quota_wakes_async(sid, "turn_completed", true, now)
                 .await;
             if self.file_checkpoints_active() {
@@ -2475,14 +2557,26 @@ impl AgentCoordinator {
             }
         }
         if let Some(tx) = active.done_tx.take() {
-            let _ = tx.send(TurnOutcome {
-                session_id: sid.into(),
-                turn_id,
-                status,
-                message,
-                stop_reason,
-                error: rec.last_error,
-                checkpoint: out_ckpt,
+            let _ = tx.send(if approval_paused {
+                TurnOutcome {
+                    session_id: sid.into(),
+                    turn_id,
+                    status: TurnCompletionStatus::Interrupted,
+                    message: None,
+                    stop_reason: Some(STOP_REASON_APPROVAL_PAUSED.into()),
+                    error: None,
+                    checkpoint: out_ckpt,
+                }
+            } else {
+                TurnOutcome {
+                    session_id: sid.into(),
+                    turn_id,
+                    status,
+                    message,
+                    stop_reason,
+                    error: rec.last_error,
+                    checkpoint: out_ckpt,
+                }
             });
         }
         ures
@@ -2490,12 +2584,23 @@ impl AgentCoordinator {
 
     fn on_disconnect(&self, sid: &str, raw: &str) {
         let removed = lock_or_recover(&self.inner.live).remove(sid);
+        let active_tid = removed
+            .as_ref()
+            .and_then(|l| l.active_turn.as_ref().map(|t| t.turn_id.clone()));
+        // Suspend resumable pending permissions before cancelling `session_cancel` so the node is
+        // synchronously CAS-marked `paused` and `suspended_turns` is set before `finish_active`.
+        let _ = self
+            .inner
+            .inbox
+            .suspend_or_cancel_session(sid, "agent_runtime_exited", true);
         if let Some(ref l) = removed {
             l.session_cancel.cancel();
             l.revoke_bridges();
             self.inner.event_router.unbind(sid);
         }
-        let _ = self.inner.inbox.cancel_session(sid, "agent_runtime_exited");
+        let paused = active_tid
+            .as_deref()
+            .is_some_and(|tid| self.inner.inbox.has_suspended_turn(sid, Some(tid)));
         let c = redact_secrets(raw);
         let fail = TurnFailure::new(
             TurnFailureCode::Disconnected,
@@ -2508,18 +2613,27 @@ impl AgentCoordinator {
         let _ = self.update_session(sid, |r| {
             if r.status != SessionStatus::Closed {
                 r.status = SessionStatus::Disconnected;
-                r.last_error = Some(fail.clone());
+                r.last_error = if paused { None } else { Some(fail.clone()) };
             }
             r.active_turn_id = None;
             r.updated_at_ms = epoch_now_ms();
         });
         if let Some(mut l) = removed {
-            finish_active(
-                l.active_turn.take(),
-                sid,
-                "agent_runtime_exited",
-                Some(fail),
-            );
+            if paused {
+                finish_active(
+                    l.active_turn.take(),
+                    sid,
+                    STOP_REASON_APPROVAL_PAUSED,
+                    None,
+                );
+            } else {
+                finish_active(
+                    l.active_turn.take(),
+                    sid,
+                    "agent_runtime_exited",
+                    Some(fail),
+                );
+            }
             drop(l.mcp_bridge.take());
             drop(l.hook_bridge.take());
         }

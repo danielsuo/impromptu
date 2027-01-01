@@ -35,6 +35,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const EVENT_TOOL_ACCESS_REQUESTED: &str = "tool_access.requested";
 pub(crate) const EVENT_TOOL_ACCESS_RESOLVED: &str = "tool_access.resolved";
+pub(crate) const EVENT_DECISION_ANSWERED: &str = "decision.answered";
 /// Non-waking Store trace event emitted by `set_waiting_on` when a caller explicitly claims a
 /// `waiting:human:*` tag currently owned by a propagated `tool_access_request` wait, allowing the
 /// Store-scoped hook to flip `owned = false` on `state:store:swarm.waiting.aod.task.*` over RPC.
@@ -1323,6 +1324,133 @@ pub(crate) async fn extract_tool_access_resolved_wake(
         "grant_id": grant_id,
         "one_shot": eff_one_shot,
         "expires_at": expires_at,
+    });
+    Ok(Some(ToolAccessResolvedWake {
+        agent_target,
+        inbox_id: node.id.clone(),
+        actor: actor.to_string(),
+        summary,
+        detail,
+        node,
+    }))
+}
+
+/// Returns `true` when `node` is a brokered permission `decision_request` that cleanly paused
+/// its live runtime connection (`resumable == true && delivery_mode == "paused"`) and is awaiting
+/// a fresh-connection resume once a human answers it. Live fast-path nodes always return `false`.
+pub(crate) fn is_paused_resumable_decision_node(node: &Node) -> bool {
+    is_brokered_inbox_interaction_node(node)
+        && non_empty_str(&node.body, "blocked_kind")
+            .is_some_and(|k| k.eq_ignore_ascii_case(INBOX_KIND_TOOL_ACCESS_REQUEST))
+        && node.body.get("resumable").and_then(Value::as_bool) == Some(true)
+        && non_empty_str(&node.body, "delivery_mode")
+            .is_some_and(|m| m.eq_ignore_ascii_case("paused"))
+}
+
+/// Validates a human `decision.answered` event for a paused resumable permission `decision:v1`
+/// node and returns a single direct `tool_access_resolved` wake for its owning `agent:<principal>`.
+///
+/// Returns `None` for live fast-path resolutions (preventing spurious second turns), non-human or
+/// spoofed actors, already-applied (`decision_status != "answered"`) nodes, or non-agent targets.
+pub(crate) async fn extract_paused_decision_resolved_wake(
+    ev: &StoreEvent,
+    sf: &StateFn,
+) -> Result<Option<ToolAccessResolvedWake>, String> {
+    let actor = ev.actor.trim();
+    if !is_human_principal(actor) {
+        return Ok(None);
+    }
+    let Some(inbox_id) = tool_access_event_inbox_id(ev) else {
+        return Ok(None);
+    };
+    let Some(node) = read_node(sf, &inbox_id).await?.filter(|n| !n.deleted) else {
+        return Ok(None);
+    };
+    if !is_paused_resumable_decision_node(&node) {
+        return Ok(None);
+    }
+    let inbox_status = non_empty_str(&node.body, "status");
+    let decision_status = non_empty_str(&node.body, "decision_status");
+    if !inbox_status.is_some_and(|s| s.eq_ignore_ascii_case("responded"))
+        || !decision_status.is_some_and(|s| s.eq_ignore_ascii_case("answered"))
+    {
+        return Ok(None);
+    }
+    for key in ["answered_by", "resolved_by"] {
+        if let Some(by) = non_empty_str(&node.body, key) {
+            if !is_human_principal(by) {
+                return Ok(None);
+            }
+        }
+    }
+    let resume_ctx = node.body.get("resume_context");
+    let Some(agent_target) = resume_ctx
+        .and_then(|rc| non_empty_str(rc, "agent_principal"))
+        .or_else(|| non_empty_str(&node.body, "principal"))
+        .and_then(parse_agent_principal)
+    else {
+        return Ok(None);
+    };
+    if agent_target == actor {
+        return Ok(None);
+    }
+    let chosen = non_empty_str(&node.body, "chosen_option_id").map(str::to_ascii_lowercase);
+    let (status, decision, one_shot) = match chosen.as_deref() {
+        Some("allow_once") => (ResolvedAodStatus::Approved, DECISION_ALLOW_ONCE, Some(true)),
+        Some("always_allow" | "allow_session") => {
+            (ResolvedAodStatus::Approved, DECISION_ALLOW_SESSION, Some(false))
+        }
+        Some("deny") => (ResolvedAodStatus::Denied, DECISION_DENY, None),
+        None if non_empty_str(&node.body, "answer_text").is_some() => {
+            (ResolvedAodStatus::Denied, DECISION_DENY, None)
+        }
+        _ => return Ok(None),
+    };
+    let clean = |raw: Option<&str>| -> Option<String> {
+        raw.map(|s| sanitize_single_line(s, MAX_WAKE_FIELD_CHARS)).filter(|s| !s.is_empty())
+    };
+    let tool = clean(
+        resume_ctx
+            .and_then(|rc| non_empty_str(rc, "tool"))
+            .or_else(|| node.body.pointer("/payload/tool_name").and_then(Value::as_str)),
+    );
+    let scope = clean(
+        resume_ctx
+            .and_then(|rc| non_empty_str(rc, "scope_key"))
+            .or_else(|| node.body.pointer("/payload/scope").and_then(Value::as_str)),
+    );
+    let session_id = clean(
+        resume_ctx
+            .and_then(|rc| non_empty_str(rc, "session_id"))
+            .or_else(|| non_empty_str(&node.body, "session_id")),
+    );
+    let thread_id = clean(
+        resume_ctx
+            .and_then(|rc| non_empty_str(rc, "thread_id"))
+            .or_else(|| non_empty_str(&node.body, "thread_id")),
+    );
+    let origin_message_id = clean(
+        resume_ctx
+            .and_then(|rc| non_empty_str(rc, "origin_message_id"))
+            .or_else(|| non_empty_str(&node.body, "origin_message_id")),
+    );
+    let summary = format!(
+        "paused permission {decision} ({}): tool={} scope={}",
+        node.id,
+        tool.as_deref().unwrap_or("-"),
+        scope.as_deref().unwrap_or("-"),
+    );
+    let detail = json!({
+        "inbox_id": node.id,
+        "status": status.as_str(),
+        "decision": decision,
+        "resumed": true,
+        "tool": tool,
+        "scope": scope,
+        "session_id": session_id,
+        "thread_id": thread_id,
+        "origin_message_id": origin_message_id,
+        "one_shot": one_shot,
     });
     Ok(Some(ToolAccessResolvedWake {
         agent_target,

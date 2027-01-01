@@ -4,18 +4,29 @@
  * status, and end-to-end agent unblock (`imp up` + fake `claude` runtime).
  *
  * Verifies on BOTH mobile (390x844) and desktop (1280x800) with zero manual refresh:
- *  1. Permission-gated shell command surfaces the sticky feed approval bar,
- *     live `@lead waiting for approval…` status, Brief nav badge, and (after
- *     clicking Review) the inline Decision Card + sticky thread approval bar
- *     with >= 44x44 mobile touch targets, zero omnibox overlap, and no duplicate
- *     feed bar on desktop split view.
- *  2. Clicking Allow once (double-clicked for idempotency) resolves the card to
- *     `Allowed`, clears the sticky bar across both tabs via SSE, unblocks the
- *     agent to reply in-thread, and emits zero spurious `human_post` re-wake.
- *  3. Clicking Deny on the sticky bar resolves the card to `Denied`, clears the
- *     sticky bar across both tabs, and unblocks the agent with denial feedback.
- *  4. Letting a permission request expire transitions the card to `Expired`,
- *     clears the sticky bar, and persists across a full page reload.
+ *  1. Permission-gated shell command surfaces the sticky feed approval bar
+ *     (hiding 1-tap `Allow once` -> `Review` + `Deny` when `.sab-cmd` is clipped
+ *     on mobile), subtle `Live` badge, live `@lead waiting for approval…` status,
+ *     Brief nav badge, and (after clicking Review) the inline Decision Card +
+ *     sticky thread approval bar with >= 44x44 mobile touch targets, zero omnibox
+ *     overlap, and no duplicate feed bar on desktop split view.
+ *  2. Live fast path: double-clicking Allow once within the live window resolves
+ *     the card to `Allowed`, clears the sticky bar across both tabs via SSE,
+ *     unblocks the agent over the SAME open subprocess, and emits zero spurious
+ *     second turn (`RC-5`).
+ *  3. Paused -> fresh-connection resume (`Allow once`) + one-shot security:
+ *     letting the live window elapse releases the subprocess cleanly with zero
+ *     `"timed out"` reply and keeps the card actionable with `Paused · will resume`.
+ *     Clicking Allow once shows `Resuming…`, spawns a fresh subprocess (`--resume`),
+ *     auto-grants exact command A without re-prompting, and STILL prompts for a
+ *     different command B (reusing `perm_1`); denying B finishes the reply in-thread.
+ *  4. Paused -> fresh-connection resume (`Deny`): letting the live window elapse
+ *     then clicking Deny spawns a fresh subprocess with `DENIED` context, posts
+ *     the reply in-thread, and flips the card to `Denied`.
+ *  5. Cross-restart durability: restarting `imp down` + `imp up` while a card is
+ *     `Paused · will resume` and reloading the browser keeps the card open and
+ *     actionable (zero duplicate prompt); clicking Allow once resumes on a fresh
+ *     subprocess and completes the reply in-thread.
  */
 
 import assert from 'node:assert/strict';
@@ -42,16 +53,19 @@ const SKIP = !CHROME && !REQUIRE
     : false;
 const SHOTS_DIR = process.env['IMP_SHOTS_DIR']?.trim() || '';
 
-const CMD_TEXT = "find ~ -maxdepth 3 -name 'impromptu' 2>/dev/null | head -n 20";
+const CMD_TEXT = "find ~ -maxdepth 3 -name 'impromptu' -not -path '*/target/*' 2>/dev/null | head -n 20";
 const CMD_DESC = 'Locate the Impromptu codebase and docs';
+const CMD_B = 'rm -rf /tmp/unapproved-target';
+const CMD_B_DESC = 'Unapproved follow-up command';
 
 const FAKE_CLAUDE_PY = `#!/usr/bin/env python3
-import json, os, sys, time
+import atexit, json, os, signal, sys, time
 
 LOG = os.environ["FAKE_CLAUDE_LOG"]
+PID = os.getpid()
 def log(ev):
     with open(LOG, "a") as f:
-        f.write(json.dumps({"ts": time.time(), **ev}) + "\\n")
+        f.write(json.dumps({"ts": time.time(), "pid": PID, **ev}) + "\\n")
 
 argv = sys.argv[1:]
 if "--version" in argv or "-v" in argv:
@@ -61,17 +75,61 @@ if argv[:2] == ["auth", "status"]:
     print(json.dumps({"loggedIn": True, "authMethod": "claude.ai", "email": "test@example.com"}))
     sys.exit(0)
 
-sid, model = "fake-sess-1", "sonnet"
+sid, model, resumed = "fake-sess-1", "sonnet", False
 for i, a in enumerate(argv):
     if a in ("--session-id", "--resume", "-r") and i + 1 < len(argv):
         sid = argv[i + 1]
+        if a in ("--resume", "-r"):
+            resumed = True
     elif a == "--model" and i + 1 < len(argv):
         model = argv[i + 1]
+
+exited = False
+def mark_exit(sig=None):
+    global exited
+    if not exited:
+        exited = True
+        log({"event": "exit", "sig": sig})
+atexit.register(mark_exit)
+for s in (signal.SIGTERM, signal.SIGINT):
+    signal.signal(s, lambda signum, _f: (mark_exit(signum), sys.exit(0)))
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\\n")
     sys.stdout.flush()
 
+def ask_perm(req_id, cmd, desc, turn):
+    send({
+        "type": "control_request",
+        "request_id": req_id,
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "tool_use_id": f"tu_{PID}_{req_id}",
+            "input": {"command": cmd, "description": desc},
+        },
+    })
+    for rline in sys.stdin:
+        rline = rline.strip()
+        if not rline:
+            continue
+        rmsg = json.loads(rline)
+        if rmsg.get("type") == "control_response":
+            inner = (rmsg.get("response") or {}).get("response") or {}
+            behavior = inner.get("behavior", "unknown")
+            detail = inner.get("message", "")
+            log({"event": "decision", "turn": turn, "req_id": req_id, "cmd": cmd, "behavior": behavior, "detail": detail})
+            return behavior, detail
+        elif rmsg.get("type") == "control_request":
+            send({"type": "control_response", "response": {"subtype": "success", "request_id": rmsg.get("request_id", ""), "response": {}}})
+    log({"event": "eof_during_perm", "turn": turn, "req_id": req_id})
+    sys.exit(0)
+
+def finish(turn, reply):
+    send({"type": "assistant", "session_id": sid, "message": {"id": f"msg_{PID}_{turn}", "role": "assistant", "model": model, "content": [{"type": "text", "text": reply}]}})
+    send({"type": "result", "subtype": "success", "is_error": False, "session_id": sid, "result": reply, "usage": {"input_tokens": 10, "output_tokens": 10}})
+
+log({"event": "spawn", "sid": sid, "resumed": resumed})
 send({"type": "system", "subtype": "init", "session_id": sid, "model": model})
 turn = 0
 for line in sys.stdin:
@@ -84,38 +142,31 @@ for line in sys.stdin:
         send({"type": "control_response", "response": {"subtype": "success", "request_id": msg.get("request_id", ""), "response": {}}})
     elif t == "user":
         turn += 1
-        log({"event": "user_turn", "turn": turn})
-        send({
-            "type": "control_request",
-            "request_id": f"perm_{turn}",
-            "request": {
-                "subtype": "can_use_tool",
-                "tool_name": "Bash",
-                "tool_use_id": f"tu_{turn}",
-                "input": {
-                    "command": ${JSON.stringify(CMD_TEXT)},
-                    "description": ${JSON.stringify(CMD_DESC)},
-                },
-            },
-        })
-        behavior, detail = "eof", ""
-        for rline in sys.stdin:
-            rline = rline.strip()
-            if not rline:
-                continue
-            rmsg = json.loads(rline)
-            if rmsg.get("type") == "control_response":
-                inner = (rmsg.get("response") or {}).get("response") or {}
-                behavior = inner.get("behavior", "unknown")
-                detail = inner.get("message", "")
-                break
-            elif rmsg.get("type") == "control_request":
-                send({"type": "control_response", "response": {"subtype": "success", "request_id": rmsg.get("request_id", ""), "response": {}}})
-        log({"event": "decision", "turn": turn, "behavior": behavior, "detail": detail})
-        reply = f"FAKE_REPLY turn={turn} behavior={behavior} detail={detail}"
-        send({"type": "assistant", "session_id": sid, "message": {"id": f"msg_{turn}", "role": "assistant", "model": model, "content": [{"type": "text", "text": reply}]}})
-        send({"type": "result", "subtype": "success", "is_error": False, "session_id": sid, "result": reply, "usage": {"input_tokens": 10, "output_tokens": 10}})
+        raw = json.dumps(msg)
+        is_resume = "[store:decision.resume" in raw
+        log({"event": "user_turn", "turn": turn, "is_resume": is_resume, "resumed_proc": resumed})
+        if is_resume and "verdict=DENIED" in raw:
+            finish(turn, f"FAKE_REPLY pid={PID} mode=resumed_deny")
+        elif is_resume and "verdict=APPROVED" in raw and "PAUSE_ALLOW_ONESHOT" in raw:
+            ba, _ = ask_perm("perm_a", ${JSON.stringify(CMD_TEXT)}, "Rephrased after resume", turn)
+            bb, _ = ask_perm("perm_1", ${JSON.stringify(CMD_B)}, ${JSON.stringify(CMD_B_DESC)}, turn)
+            finish(turn, f"FAKE_REPLY pid={PID} mode=resumed_allow a={ba} b={bb}")
+        elif is_resume and "verdict=APPROVED" in raw and "PAUSE_RESTART" in raw:
+            ba, _ = ask_perm("perm_1", ${JSON.stringify(CMD_TEXT)}, ${JSON.stringify(CMD_DESC)}, turn)
+            finish(turn, f"FAKE_REPLY pid={PID} mode=resumed_restart a={ba}")
+        else:
+            behavior, detail = ask_perm(f"perm_{turn}", ${JSON.stringify(CMD_TEXT)}, ${JSON.stringify(CMD_DESC)}, turn)
+            finish(turn, f"FAKE_REPLY pid={PID} turn={turn} behavior={behavior} detail={detail}")
 `;
+
+const isPidAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
@@ -135,7 +186,7 @@ async function waitFor<T>(label: string, timeoutMs: number, fn: () => Promise<T 
 }
 
 describe('Live imp up inline permission Decision Card & sticky approval bar CDP', { skip: SKIP }, () => {
-  it('surfaces approvals on feed + thread (390x844 & 1280x800), unblocks on Allow/Deny without re-wake, and persists Expired', { timeout: 120_000 }, async () => {
+  it('handles live fast path, paused fresh-connection resume (Allow once + one-shot A/B + Deny), and cross-restart durability', { timeout: 180_000 }, async () => {
     assert.ok(CHROME, 'Chrome required when IMP_REQUIRE_CDP=1');
     assert.ok(IMP_BIN, 'IMP_BIN required when IMP_REQUIRE_CDP=1');
     if (SHOTS_DIR) mkdirSync(SHOTS_DIR, { recursive: true });
@@ -160,7 +211,7 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
       'model = "claude:sonnet"',
       '',
       '[plugins.agents]',
-      'default_interaction_timeout_ms = 15000',
+      'default_interaction_timeout_ms = 8000',
       '',
       '[plugins.claude]',
       'enabled = true',
@@ -184,19 +235,24 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
     let ws: WebSocket | null = null;
     let startedImp = false;
 
-    try {
+    const startImp = (port: string): string => {
+      startedImp = true;
       const up = spawnSync(IMP_BIN, [
-        'up', '--detach', '--json', '--port', '0',
+        'up', '--detach', '--json', '--port', port,
         '--localhost-only', '--no-tailscale', '--no-setup', '--non-interactive',
         '--config', cfgPath, '--data-dir', dataDir,
-      ], { env: impEnv, encoding: 'utf8', timeout: 45_000 });
+      ], { env: impEnv, encoding: 'utf8', timeout: 60_000 });
       assert.equal(up.status, 0, `imp up failed (rc=${up.status}): stdout=${up.stdout} stderr=${up.stderr}`);
-      startedImp = true;
       const readyLine = up.stdout.trim().split('\n').reverse().find((l) => l.includes('"ui_url"'));
       assert.ok(readyLine, `missing triad_ready JSON in: ${up.stdout}`);
       const ready = JSON.parse(readyLine) as { ui_url: string; lead?: { state?: string } };
       assert.equal(ready.lead?.state, 'ready', `expected lead ready, got ${readyLine}`);
-      const uiUrl = ready.ui_url;
+      return ready.ui_url;
+    };
+
+    try {
+      const uiUrl = startImp('0');
+      const uiPort = new URL(uiUrl).port;
 
       profileDir = mkdtempSync(join(resolveTmpParent(), 'imp-live-approvals-chrome-'));
       chrome = spawn(CHROME, [
@@ -320,9 +376,15 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
         }).filter((x) => x.w < 44 || x.h < 44);
         const brief = document.querySelector('[data-slot-id="brief"]')?.getAttribute('aria-label')
           || document.querySelector('[aria-label*="to decide"]')?.getAttribute('aria-label') || '';
+        const cmdEl = bar.querySelector('[data-part="approval-bar-command"]');
         return {
           title: bar.querySelector('[data-part="approval-bar-title"]')?.textContent?.trim() || '',
-          cmd: bar.querySelector('[data-part="approval-bar-command"]')?.textContent?.trim() || '',
+          timer: bar.querySelector('[data-part="approval-bar-timer"]')?.textContent?.trim() || '',
+          cmd: cmdEl?.textContent?.trim() || '',
+          cmdTruncated: Boolean(cmdEl && cmdEl.scrollWidth > cmdEl.clientWidth),
+          allowHidden: Boolean(bar.querySelector('[data-action="bar-allow-once"]')?.hidden),
+          denyHidden: Boolean(bar.querySelector('[data-action="bar-deny"]')?.hidden),
+          reviewHidden: Boolean(bar.querySelector('[data-action="review-approval"]')?.hidden),
           status: st?.textContent?.trim() || '',
           overlapsOmni: Boolean(or && br.bottom > or.top + 1),
           overflowX: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
@@ -339,13 +401,20 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
         return r && r['status'] && r['brief'] === 'Brief · 1 to decide' ? r : null;
       });
       assert.equal(mobFeed['title'], '@lead needs permission to run shell');
+      assert.equal(mobFeed['timer'], 'Live');
       assert.equal(mobFeed['cmd'], CMD_TEXT);
+      assert.equal(mobFeed['cmdTruncated'], true, 'expected long command to clip on 390px mobile feed bar');
+      assert.equal(mobFeed['allowHidden'], true, 'clipped mobile feed bar must hide 1-tap Allow once');
+      assert.equal(mobFeed['denyHidden'], false);
+      assert.equal(mobFeed['reviewHidden'], false);
       assert.equal(mobFeed['status'], '@lead waiting for approval…');
       assert.equal(mobFeed['overlapsOmni'], false, `mobile feed bar overlaps omnibox: ${JSON.stringify(mobFeed)}`);
       assert.equal(mobFeed['overflowX'], 0);
       assert.deepEqual(mobFeed['small'], [], 'mobile feed bar buttons must be >= 44x44');
       assert.equal(mobFeed['brief'], 'Brief · 1 to decide');
       assert.equal(dskFeed['title'], '@lead needs permission to run shell');
+      assert.equal(dskFeed['timer'], 'Live');
+      assert.equal(dskFeed['allowHidden'], dskFeed['cmdTruncated']);
       assert.equal(dskFeed['brief'], 'Brief · 1 to decide');
       assert.equal(dskFeed['overlapsOmni'], false, `desktop feed bar overlaps omnibox: ${JSON.stringify(dskFeed)}`);
       assert.equal(dskFeed['overflowX'], 0);
@@ -366,10 +435,21 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
           const r = b.getBoundingClientRect();
           return { a: b.dataset.action, w: Math.round(r.width), h: Math.round(r.height) };
         }).filter((x) => x.w < 44 || x.h < 44);
+        const allowBtn = card.querySelector('[data-action="allow-once"]');
+        const allowSessBtn = card.querySelector('[data-action="allow-session"]');
+        const denyBtn = card.querySelector('[data-action="deny"]');
+        const timerEl = card.querySelector('[data-timer-mode]');
         return {
           title: card.querySelector('[data-part="thread-permission-title"]')?.textContent?.trim() || '',
           cmd: card.querySelector('[data-part="thread-permission-command"]')?.textContent?.trim() || '',
           meta: card.querySelector('.stp-m')?.textContent?.trim() || '',
+          timer: timerEl?.textContent?.trim() || '',
+          timerMode: timerEl?.getAttribute('data-timer-mode') || '',
+          barTimer: bar.querySelector('[data-part="approval-bar-timer"]')?.textContent?.trim() || '',
+          allowEnabled: Boolean(allowBtn && !allowBtn.disabled && !allowBtn.hidden),
+          allowSessionEnabled: Boolean(allowSessBtn && !allowSessBtn.disabled && !allowSessBtn.hidden),
+          denyEnabled: Boolean(denyBtn && !denyBtn.disabled && !denyBtn.hidden),
+          pendingCount: document.querySelectorAll('.swarm-thread [data-part="thread-permission-card"]').length,
           inLog: Boolean(card.closest('.imp-feed-log')),
           barTitle: bar.querySelector('[data-part="approval-bar-title"]')?.textContent?.trim() || '',
           barOverlapsOmni: Boolean(or && br.bottom > or.top + 1),
@@ -398,10 +478,13 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
       await mob.shot('02_mobile_thread_pending.png');
       await dsk.shot('02_desktop_thread_pending.png');
 
-      // 2. Double-click Allow once on mobile -> unblocks agent, resolves to Allowed, clears bar on BOTH tabs, 0 re-wake.
+      // 2. Live fast path: double-click Allow once on mobile -> resolves on SAME pid1, 0 spurious re-wake.
+      const userTurns = () => readFakeLog().filter((e) => e['event'] === 'user_turn');
+      const pid1 = Number(userTurns()[0]?.['pid']);
+      assert.ok(pid1 > 0, 'expected fake-claude pid1');
       await mob.click('.swarm-thread [data-part="thread-permission-card"] [data-action="allow-once"]', 2);
-      await waitFor('fake claude turn 1 allow', 10_000, async () =>
-        readFakeLog().some((e) => e['event'] === 'decision' && e['turn'] === 1 && e['behavior'] === 'allow'));
+      await waitFor('fake claude turn 1 live allow on pid1', 10_000, async () =>
+        readFakeLog().some((e) => e['event'] === 'decision' && e['pid'] === pid1 && e['turn'] === 1 && e['behavior'] === 'allow'));
       const waitResolved = (tab: typeof mob, state: string, replyNeedle: string) =>
         waitFor(`resolved ${state} + ${replyNeedle}`, 25_000, () => tab.ev<boolean>(`
           const pending = document.querySelectorAll('.swarm-thread [data-part="thread-permission-card"]').length;
@@ -410,46 +493,132 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
           const hasReply = (document.querySelector('.swarm-thread')?.textContent || '').includes(${JSON.stringify(replyNeedle)});
           return pending === 0 && (!bar || bar.hidden) && Boolean(res) && hasReply;
         `));
+      const waitPaused = (tab: typeof mob, label: string) =>
+        waitFor(label, 20_000, async () => {
+          const r = await tab.ev<Record<string, unknown> | null>(readThreadPending);
+          return r && r['timer'] === 'Paused · will resume' && r['timerMode'] === 'paused' ? r : null;
+        });
+      const assertNoTimeoutReply = async (tab: typeof mob) => {
+        const txt = await tab.ev<string>(`return document.querySelector('.swarm-thread')?.textContent || '';`);
+        assert.equal(/timed out|could not respond/i.test(txt), false, `unexpected timeout/error reply in thread: ${txt}`);
+      };
       await Promise.all([
-        waitResolved(mob, 'allowed', 'FAKE_REPLY turn=1 behavior=allow'),
-        waitResolved(dsk, 'allowed', 'FAKE_REPLY turn=1 behavior=allow'),
+        waitResolved(mob, 'allowed', `FAKE_REPLY pid=${pid1} turn=1 behavior=allow`),
+        waitResolved(dsk, 'allowed', `FAKE_REPLY pid=${pid1} turn=1 behavior=allow`),
       ]);
-      await sleep(2_000);
-      const turnsAfterAllow = readFakeLog().filter((e) => e['event'] === 'user_turn').length;
-      assert.equal(turnsAfterAllow, 1, `expected 0 spurious re-wake after Allow, got ${turnsAfterAllow} turns`);
-      await mob.shot('03_mobile_thread_allowed.png');
+      await sleep(1_500);
+      assert.equal(userTurns().length, 1, `expected 0 spurious re-wake after live Allow, got ${userTurns().length} turns`);
 
-      // 3. Send reply 2 in-thread on desktop -> appears live via SSE -> click Deny on sticky bar.
-      await dsk.sendMsg('Try again so I can deny');
-      await Promise.all([
-        waitFor('mobile turn 2 pending', 10_000, () => mob.ev<Record<string, unknown> | null>(readThreadPending)),
-        waitFor('desktop turn 2 pending', 10_000, () => dsk.ev<Record<string, unknown> | null>(readThreadPending)),
+      // 3. Paused -> fresh-connection resume (Allow once) + one-shot security invariant (A allowed, B prompts!).
+      await mob.sendMsg('PAUSE_ALLOW_ONESHOT');
+      const [mobPaused, dskPaused] = await Promise.all([
+        waitPaused(mob, 'mobile paused card (allow)'),
+        waitPaused(dsk, 'desktop paused card (allow)'),
       ]);
-      await dsk.click('.swarm-thread-prompts [data-action="bar-deny"]');
-      await waitFor('fake claude turn 2 deny', 10_000, async () =>
-        readFakeLog().some((e) => e['event'] === 'decision' && e['turn'] === 2 && e['behavior'] === 'deny'));
-      await Promise.all([
-        waitResolved(mob, 'denied', 'FAKE_REPLY turn=2 behavior=deny'),
-        waitResolved(dsk, 'denied', 'FAKE_REPLY turn=2 behavior=deny'),
-      ]);
-      await dsk.shot('04_desktop_thread_denied.png');
+      assert.equal(mobPaused['allowEnabled'], true);
+      assert.equal(mobPaused['allowSessionEnabled'], true);
+      assert.equal(mobPaused['denyEnabled'], true);
+      assert.equal(mobPaused['barTimer'], 'Paused · will resume');
+      assert.equal(mobPaused['barOverlapsOmni'], false);
+      assert.equal(mobPaused['overflowX'], 0);
+      assert.equal(dskPaused['allowEnabled'], true);
+      assert.equal(dskPaused['denyEnabled'], true);
+      await waitFor('pid1 released after suspend', 15_000, async () => !isPidAlive(pid1));
+      assert.equal(
+        readFakeLog().some((e) => e['event'] === 'decision' && e['pid'] === pid1 && e['turn'] === 2),
+        false,
+        'must not send timeout denial to pid1 on suspend',
+      );
+      await assertNoTimeoutReply(mob);
+      await mob.shot('03_mobile_thread_paused.png');
+      await dsk.shot('03_desktop_thread_paused.png');
 
-      // 4. Send reply 3 in-thread -> let 15s timeout expire -> verify Expired persists across reload.
-      await mob.sendMsg('Try once more and let it expire');
-      await waitFor('mobile turn 3 pending', 10_000, () => mob.ev<Record<string, unknown> | null>(readThreadPending));
-      await Promise.all([
-        waitResolved(mob, 'expired', 'FAKE_REPLY turn=3 behavior=deny'),
-        waitResolved(dsk, 'expired', 'FAKE_REPLY turn=3 behavior=deny'),
-      ]);
-      await cdp('Page.reload', {}, mob.sessionId);
-      const statesAfterReload = await waitFor('expired persisted after reload', 15_000, async () => {
-        const s = await mob.ev<string[]>(`
-          return [...document.querySelectorAll('.swarm-thread [data-part="thread-permission-resolved"]')].map((e) => e.dataset.state || '');
-        `);
-        return s.includes('expired') ? s : null;
+      // Record transient Resuming… state synchronously via MutationObserver when clicking Allow once.
+      await mob.ev<void>(`
+        window.__sawResuming = false;
+        const root = document.querySelector('.swarm-thread');
+        if (root) {
+          const obs = new MutationObserver(() => {
+            if ((root.textContent || '').includes('Resuming…')) window.__sawResuming = true;
+          });
+          obs.observe(root, { subtree: true, childList: true, characterData: true });
+          window.__resumingObs = obs;
+        }
+      `);
+      await mob.click('.swarm-thread [data-part="thread-permission-card"] [data-action="allow-once"]', 2);
+      const resAllowTurn = await waitFor('fresh-connection resume turn (allow)', 20_000, async () =>
+        userTurns().find((e) => e['is_resume'] === true && Number(e['pid']) !== pid1));
+      const pid2 = Number(resAllowTurn['pid']);
+      assert.equal(resAllowTurn['resumed_proc'], true, 'expected fresh subprocess launched with --resume');
+      const sawResuming = await mob.ev<boolean>(`window.__resumingObs?.disconnect(); return Boolean(window.__sawResuming);`);
+      assert.equal(sawResuming, true, 'expected Resuming… indicator after tapping paused Allow once');
+      // Command A is auto-granted without re-prompting; different command B MUST prompt!
+      await waitFor('command A auto-granted on pid2', 15_000, async () =>
+        readFakeLog().some((e) => e['event'] === 'decision' && e['pid'] === pid2 && e['cmd'] === CMD_TEXT && e['behavior'] === 'allow'));
+      const cmdBCard = await waitFor('command B blocked & prompted on desktop', 15_000, async () => {
+        const r = await dsk.ev<Record<string, unknown> | null>(readThreadPending);
+        return r && r['cmd'] === CMD_B ? r : null;
       });
-      assert.deepEqual(statesAfterReload, ['allowed', 'denied', 'expired']);
-      await mob.shot('05_mobile_thread_expired.png');
+      assert.equal(cmdBCard['pendingCount'], 1);
+      await dsk.click('.swarm-thread-prompts [data-action="bar-deny"]');
+      await Promise.all([
+        waitResolved(mob, 'denied', `FAKE_REPLY pid=${pid2} mode=resumed_allow a=allow b=deny`),
+        waitResolved(dsk, 'denied', `FAKE_REPLY pid=${pid2} mode=resumed_allow a=allow b=deny`),
+      ]);
+      await mob.shot('04_mobile_thread_resumed.png');
+      await dsk.shot('04_desktop_thread_resumed.png');
+
+      // 4. Paused -> fresh-connection resume (Deny).
+      await dsk.sendMsg('PAUSE_DENY');
+      await Promise.all([
+        waitPaused(mob, 'mobile paused card (deny)'),
+        waitPaused(dsk, 'desktop paused card (deny)'),
+      ]);
+      await waitFor('pid2 released after suspend', 15_000, async () => !isPidAlive(pid2));
+      await assertNoTimeoutReply(dsk);
+      await dsk.click('.swarm-thread [data-part="thread-permission-card"] [data-action="deny"]');
+      const resDenyTurn = await waitFor('fresh-connection resume turn (deny)', 20_000, async () =>
+        userTurns().find((e) => e['is_resume'] === true && Number(e['pid']) !== pid1 && Number(e['pid']) !== pid2));
+      const pid3 = Number(resDenyTurn['pid']);
+      assert.equal(resDenyTurn['resumed_proc'], true);
+      await Promise.all([
+        waitResolved(mob, 'denied', `FAKE_REPLY pid=${pid3} mode=resumed_deny`),
+        waitResolved(dsk, 'denied', `FAKE_REPLY pid=${pid3} mode=resumed_deny`),
+      ]);
+
+      // 5. Cross-restart durability: pause, restart `imp down` + `imp up`, reload browser, click Allow once.
+      await mob.sendMsg('PAUSE_RESTART');
+      await waitPaused(mob, 'mobile paused card (restart)');
+      await waitFor('pid3 released after suspend', 15_000, async () => !isPidAlive(pid3));
+      const turnsBeforeRestart = userTurns().length;
+      const down = spawnSync(IMP_BIN, ['down', '--data-dir', dataDir], { env: impEnv, encoding: 'utf8', timeout: 20_000 });
+      assert.equal(down.status, 0, `imp down failed: ${down.stdout} ${down.stderr}`);
+      startedImp = false;
+      const restartedUrl = startImp(uiPort);
+      assert.equal(new URL(restartedUrl).port, uiPort);
+      await cdp('Page.reload', {}, mob.sessionId);
+      const afterRestart = await waitPaused(mob, 'mobile paused card persisted after restart + reload');
+      assert.equal(afterRestart['cmd'], CMD_TEXT);
+      assert.equal(afterRestart['allowEnabled'], true);
+      assert.equal(afterRestart['allowSessionEnabled'], true);
+      assert.equal(afterRestart['denyEnabled'], true);
+      assert.equal(afterRestart['pendingCount'], 1);
+      assert.equal(userTurns().length, turnsBeforeRestart, 'restart must not replay suspended origin wake');
+      await mob.shot('05_mobile_paused_after_restart.png');
+
+      await mob.click('.swarm-thread [data-part="thread-permission-card"] [data-action="allow-once"]');
+      const seenPids = new Set([pid1, pid2, pid3]);
+      const resRestartTurn = await waitFor('fresh-connection resume turn after restart', 20_000, async () =>
+        userTurns().find((e) => e['is_resume'] === true && !seenPids.has(Number(e['pid']))));
+      const pid4 = Number(resRestartTurn['pid']);
+      assert.equal(resRestartTurn['resumed_proc'], true);
+      await waitResolved(mob, 'allowed', `FAKE_REPLY pid=${pid4} mode=resumed_restart a=allow`);
+      const statesFinal = await mob.ev<string[]>(`
+        return [...document.querySelectorAll('.swarm-thread [data-part="thread-permission-resolved"]')].map((e) => e.dataset.state || '');
+      `);
+      assert.deepEqual(statesFinal, ['allowed', 'allowed', 'denied', 'denied', 'allowed']);
+      await assertNoTimeoutReply(mob);
+      await mob.shot('06_mobile_resumed_after_restart.png');
 
       assert.deepEqual(pageErrors, []);
     } finally {

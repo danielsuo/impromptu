@@ -22,8 +22,8 @@ use crate::store_util::{
     parse_after_event, read_edges, read_node, read_nodes, read_state_typed, statuses_of,
 };
 use crate::tool_access_wait::{
-    build_explicit_wait_claim_op, is_tool_access_request_node, tool_access_event_inbox_id,
-    EVENT_TOOL_ACCESS_REQUESTED, EVENT_TOOL_ACCESS_RESOLVED,
+    build_explicit_wait_claim_op, is_brokered_inbox_interaction_node, is_tool_access_request_node,
+    tool_access_event_inbox_id, EVENT_TOOL_ACCESS_REQUESTED, EVENT_TOOL_ACCESS_RESOLVED,
 };
 use impromptu_core::{Event, StateFn};
 use impromptu_core::state::node_tag_entries_backend;
@@ -5219,7 +5219,8 @@ pub async fn reconcile_waiting_after_commit_with_meta(
             } else {
                 ev.actor.clone()
             };
-            let wake_via_lifecycle = is_tool_access_request_node(&node);
+            let wake_via_lifecycle =
+                is_tool_access_request_node(&node) || is_brokered_inbox_interaction_node(&node);
             build_clear_waits_commit(
                 node,
                 sf,
@@ -5337,15 +5338,17 @@ pub async fn reconcile_waiting_after_commit_with_meta(
             } else {
                 WaitClearScope::DecisionBy(&resolved_by)
             };
-            // `task.decided` already emits its own dedicated `WakeRouter` lifecycle wake; suppress
-            // duplicate requester wake delivery on the paired `wait.resolved` event.
+            // `task.decided` and brokered agent interactions handle their own wake lifecycle;
+            // suppress duplicate requester wake delivery on the paired `wait.resolved` event.
+            let wake_via_lifecycle =
+                ev.kind == "task.decided" || is_brokered_inbox_interaction_node(&node);
             build_clear_waits_commit(
                 node,
                 sf,
                 &resolved_by,
                 WAIT_REASON_DECIDED,
                 scope,
-                ev.kind == "task.decided",
+                wake_via_lifecycle,
             )
             .await
         }

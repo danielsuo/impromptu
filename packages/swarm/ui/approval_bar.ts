@@ -106,6 +106,47 @@ export const mkBtn = (doc: Document, action: string, label: string, variant: But
 export const setBtnBusy = (b: ImpButton, dis: boolean, loading: boolean, label: string): void => {
   b.disabled = dis; b.loading = loading; setText(b, label);
 };
+export const RESUMING_LABEL = 'Resuming…';
+export function fmtCompactSecs(secs: number, keepSecsUnder = 60): string {
+  const s = Math.max(0, Math.floor(secs));
+  if (s < keepSecsUnder) return `${s}s`;
+  const m = Math.floor(s / 60), rem = s % 60;
+  if (m < 60) return rem ? `${m}m ${rem}s` : `${m}m`;
+  const h = Math.floor(m / 60), rm = m % 60;
+  return rm ? `${h}h ${rm}m` : `${h}h`;
+}
+
+/** Formats the live/paused, countdown, or elapsed-wait badge for an inline permission prompt. */
+export function formatPromptTimer(
+  item: Pick<ThreadPermissionPrompt, 'deadlineMs' | 'createdMs' | 'resumable' | 'paused' | 'liveUntilMs'>,
+  nowMs: number,
+  busy = false,
+): ThreadPromptTimer {
+  if (item.resumable) {
+    if (item.paused || (item.liveUntilMs != null && item.liveUntilMs <= nowMs)) {
+      return busy
+        ? { text: RESUMING_LABEL, mode: 'resuming', tone: 'accent' }
+        : { text: 'Paused · will resume', mode: 'paused', tone: 'neutral' };
+    }
+    return { text: 'Live', mode: 'live', tone: 'warn' };
+  }
+  if (item.deadlineMs !== null) {
+    const remMs = item.deadlineMs - nowMs;
+    if (remMs <= 0) return { text: 'Expiring…', mode: 'expired', tone: 'danger' };
+    const remSec = Math.ceil(remMs / 1000);
+    return { text: `${fmtCompactSecs(remSec)} left`, mode: 'countdown', tone: remSec <= 15 ? 'danger' : 'warn' };
+  }
+  return item.createdMs && item.createdMs > 0
+    ? { text: `Waiting ${fmtCompactSecs((nowMs - item.createdMs) / 1000)}`, mode: 'elapsed', tone: 'warn' }
+    : { text: 'Waiting for you', mode: 'waiting', tone: 'warn' };
+}
+
+export const applyTimerBadge = (el: ImpBadge, t: ThreadPromptTimer): void => {
+  setText(el, t.text);
+  if (el.tone !== t.tone) el.tone = t.tone;
+  if (el.dataset['timerMode'] !== t.mode) el.dataset['timerMode'] = t.mode;
+};
+
 export const makePromptIcon = (doc: Document, name: 'shield-alert' | 'alert-triangle' | 'check-circle' | 'x-circle' | 'hourglass'): ImpIcon => {
   const ic = mkIc(doc, name);
   ic.className = 'stp-ic';
@@ -402,16 +443,22 @@ export function createApprovalBar(doc: Document, opts: {
   let curScope: ApprovalBarState['scope'] = 'active';
   let allowAct: ThreadPromptAction | null = null;
   let denyAct: ThreadPromptAction | null = null;
+  const syncAllow = (): void => {
+    allowBtn.hidden = !allowAct || (curScope === 'feed' && Boolean(cur?.multiline || (!cmdEl.hidden && cmdEl.scrollWidth > cmdEl.clientWidth)));
+  };
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(syncAllow);
+    ro.observe(cmdEl);
+    opts.signal.addEventListener('abort', () => ro.disconnect(), { once: true });
+  }
   const on = (b: ImpButton, fn: () => void) => b.addEventListener('imp-action', fn, { signal: opts.signal });
   on(reviewBtn, () => { if (cur) opts.onReview(cur, curScope); });
-  on(allowBtn, () => { if (cur && allowAct) opts.onAction(cur, allowAct, allowBtn); });
+  on(allowBtn, () => { syncAllow(); if (cur && allowAct && !allowBtn.hidden) opts.onAction(cur, allowAct, allowBtn); });
   on(denyBtn, () => { if (cur && denyAct) opts.onAction(cur, denyAct, denyBtn); });
 
   const updateTimer = (t: ThreadPromptTimer | null): void => {
     timerEl.hidden = !t;
-    if (!t) return;
-    setText(timerEl, t.text);
-    if (timerEl.tone !== t.tone) timerEl.tone = t.tone;
+    if (t) applyTimerBadge(timerEl, t);
   };
 
   return {
@@ -447,17 +494,13 @@ export function createApprovalBar(doc: Document, opts: {
       const canAct = st.scope !== 'other';
       allowAct = canAct ? (cur.actions.find((a) => a.actionAttr === 'allow-once' && !a.confirm) ?? null) : null;
       denyAct = canAct ? (cur.actions.find((a) => a.actionAttr === 'deny' && !a.confirm) ?? null) : null;
-      allowBtn.hidden = !allowAct;
+      syncAllow();
       denyBtn.hidden = !denyAct;
       const busy = st.busyKey !== null;
+      const pl = (a: ThreadPromptAction, lbl: string) => st.busyKey === a.key ? (st.timer?.mode === 'resuming' ? RESUMING_LABEL : a.pendingLabel) : lbl;
       reviewBtn.disabled = busy;
-      if (allowAct) {
-        const lbl = st.scope === 'feed' ? 'Allow once' : 'Allow';
-        setBtnBusy(allowBtn, busy, st.busyKey === allowAct.key, st.busyKey === allowAct.key ? allowAct.pendingLabel : lbl);
-      }
-      if (denyAct) {
-        setBtnBusy(denyBtn, busy, st.busyKey === denyAct.key, st.busyKey === denyAct.key ? denyAct.pendingLabel : 'Deny');
-      }
+      if (allowAct) setBtnBusy(allowBtn, busy, st.busyKey === allowAct.key, pl(allowAct, st.scope === 'feed' ? 'Allow once' : 'Allow'));
+      if (denyAct) setBtnBusy(denyBtn, busy, st.busyKey === denyAct.key, pl(denyAct, 'Deny'));
       return wasHidden;
     },
   };
@@ -605,7 +648,7 @@ export async function bindFeedApprovals(opts: {
     tick = setTimeout(() => {
       tick = null;
       if (sig.aborted || doc.hidden || wrap.hidden || !shown) return;
-      bar.updateTimer(tp.formatPromptTimer(shown, Date.now()));
+      bar.updateTimer(formatPromptTimer(shown, Date.now(), pending.has(shown.id)));
       armTick();
     }, 1000);
   };
@@ -667,15 +710,15 @@ export async function bindFeedApprovals(opts: {
     shown = first;
     const mutate = (): boolean => {
       const wasHidden = wrap.hidden;
+      wrap.hidden = !first;
       const ch = bar.update({
         prompt: first,
         scope: 'feed',
         extraCount: Math.max(0, visible.length - 1),
         busyKey: first ? (pending.get(first.id) ?? null) : null,
         error: first ? (errors.get(first.id) ?? '') : '',
-        timer: first ? tp.formatPromptTimer(first, Date.now()) : null,
+        timer: first ? formatPromptTimer(first, Date.now(), pending.has(first.id)) : null,
       });
-      wrap.hidden = !first;
       return ch || wasHidden !== wrap.hidden;
     };
     if (opts.preserveBottom ? opts.preserveBottom(mutate) : mutate()) opts.onChange();

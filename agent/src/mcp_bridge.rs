@@ -18,8 +18,8 @@ use crate::hook_bridge::{
     MCP_IMPROMPTU_TOOL_PREFIX,
 };
 use crate::inbox_broker::{
-    permission_timeout_denial_decision, InboxBroker, InteractionContext, PolicyEvaluation,
-    INBOX_NODE_KIND,
+    permission_timeout_denial_decision, InboxBroker, InteractionContext, PendingWaitOutcome,
+    PolicyEvaluation, INBOX_NODE_KIND,
 };
 use crate::wire::{
     validate_identifier_slug, AgentEvent, AgentToolPolicy, DoorClass, InteractionDecision,
@@ -1636,6 +1636,16 @@ async fn authorize_mcp_tool(
             .evaluate_policy(&state.session_id, &state.tool_policy, &req)
     };
 
+    let eval = match eval {
+        PolicyEvaluation::RequiresInbox => state
+            .inbox
+            .consume_one_shot_grant(&state.session_id, turn_id.as_deref(), &state.tool_policy, &req)
+            .map_or(PolicyEvaluation::RequiresInbox, |g| {
+                PolicyEvaluation::Immediate(Box::new(g))
+            }),
+        other => other,
+    };
+
     let decision: InteractionDecision = match eval {
         PolicyEvaluation::Immediate(dec) => *dec,
         PolicyEvaluation::RequiresInbox => {
@@ -1648,24 +1658,27 @@ async fn authorize_mcp_tool(
             impl Drop for InboxWaitGuard<'_> {
                 fn drop(&mut self) {
                     if !self.completed {
-                        let cancel_dec = InteractionDecision::cancelled(
-                            self.interaction_id,
-                            "mcp_request_cancelled",
-                        );
                         if self.inbox.is_remote_rpc() {
                             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                                 let inbox = self.inbox.clone();
                                 let iid = self.interaction_id.to_string();
+                                let hook = self.on_wait.cloned();
                                 handle.spawn_blocking(move || {
-                                    let _ = inbox.resolve(&iid, cancel_dec);
+                                    inbox.suspend_or_cancel_interaction(
+                                        &iid,
+                                        "mcp_request_cancelled",
+                                    );
+                                    if let Some(hook) = hook {
+                                        hook(false);
+                                    }
                                 });
-                                if let Some(hook) = self.on_wait {
-                                    hook(false);
-                                }
                                 return;
                             }
                         }
-                        let _ = self.inbox.resolve(self.interaction_id, cancel_dec);
+                        self.inbox.suspend_or_cancel_interaction(
+                            self.interaction_id,
+                            "mcp_request_cancelled",
+                        );
                     }
                     if let Some(hook) = self.on_wait {
                         hook(false);
@@ -1696,18 +1709,36 @@ async fn authorize_mcp_tool(
             };
             let inbox_node_id = pending.info().inbox_node_id.clone();
             let timeout_ms = pending.info().timeout_ms;
-            let dec = pending.wait().await;
+            let outcome = pending.wait_outcome().await;
             wait_guard.completed = true;
             drop(wait_guard);
-            if dec.verdict == InteractionVerdict::Timeout {
-                permission_timeout_denial_decision(&dec.interaction_id, timeout_ms)
-            } else {
-                if dec.verdict != InteractionVerdict::Cancel {
-                    let inbox = state.inbox.clone();
-                    let _ =
-                        crate::run_store_blocking(move || inbox.mark_applied(&inbox_node_id)).await;
+            match outcome {
+                PendingWaitOutcome::Suspended { reason } => {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(200),
+                        state.cancel.cancelled(),
+                    )
+                    .await;
+                    return Err((
+                        JSONRPC_PERMISSION_DENIED,
+                        format!("approval paused for '{}': {reason}", tool.name),
+                    ));
                 }
-                dec
+                PendingWaitOutcome::Decision(dec) => {
+                    let dec = *dec;
+                    if dec.verdict == InteractionVerdict::Timeout {
+                        permission_timeout_denial_decision(&dec.interaction_id, timeout_ms)
+                    } else {
+                        if dec.verdict != InteractionVerdict::Cancel {
+                            let inbox = state.inbox.clone();
+                            let _ = crate::run_store_blocking(move || {
+                                inbox.mark_applied(&inbox_node_id)
+                            })
+                            .await;
+                        }
+                        dec
+                    }
+                }
             }
         }
     };

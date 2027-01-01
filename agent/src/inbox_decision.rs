@@ -520,11 +520,28 @@ fn format_multi_question_context(questions: &[QuestionPrompt]) -> String {
     lines.join("\n")
 }
 
+pub(crate) const GRANT_DIGEST_LINE_PREFIX: &str = "Permission grant_digest: ";
+
+/// Extracts the immutable `grant_digest` pinned inside `decision_packet.technical_details`.
+pub(crate) fn extract_packet_grant_digest(body: &Value) -> Option<&str> {
+    let details = body
+        .get(DECISION_PACKET_FIELD)?
+        .get("technical_details")?
+        .as_str()?;
+    details
+        .lines()
+        .next_back()?
+        .strip_prefix(GRANT_DIGEST_LINE_PREFIX)
+        .map(str::trim)
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Builds a validated, secret-redacted canonical `decision:v1` packet for `request`.
 pub(crate) fn build_decision_spec(
     ctx: &InteractionContext,
     request: &InteractionRequest,
     timeout_ms: u64,
+    resumable_grant_digest: Option<&str>,
 ) -> BuiltDecisionSpec {
     let safe_title =
         redacted_non_empty(Some(&request.title)).unwrap_or_else(|| "Agent request".into());
@@ -692,12 +709,18 @@ pub(crate) fn build_decision_spec(
     let mut packet = Map::new();
     packet.insert("headline".into(), Value::String(headline.clone()));
     packet.insert("context".into(), Value::String(context.clone()));
-    packet.insert(
-        "if_ignored".into(),
-        Value::String(format!(
-            "Times out and cancels fail-closed after {timeout_ms} ms."
-        )),
-    );
+    let if_ignored = if let Some(digest) = resumable_grant_digest {
+        // Pinned as the final line of immutable `decision_packet.technical_details` so
+        // `InboxResponseValidator` blocks post-creation tampering of `resume_context`.
+        details.push(format!("{GRANT_DIGEST_LINE_PREFIX}{digest}"));
+        let dur = crate::inbox_broker::format_timeout_duration(timeout_ms);
+        format!(
+            "Pauses the live turn after {dur} and stays open; resumes on a fresh connection when you decide."
+        )
+    } else {
+        format!("Times out and cancels fail-closed after {timeout_ms} ms.")
+    };
+    packet.insert("if_ignored".into(), Value::String(if_ignored));
     if !evidence.is_empty() {
         packet.insert("evidence".into(), Value::Array(evidence));
     }

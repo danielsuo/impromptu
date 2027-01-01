@@ -812,6 +812,7 @@ async fn broker_handles_edge_cases_sanitization_grants_supersede_and_timeout() {
         impromptu_agents::TurnContext {
             thread_id: Some("node:msg-root-cap".into()),
             channel: Some("channel:infra".into()),
+            ..Default::default()
         },
     );
     let mut cap_ctx = ix_ctx("s-edge");

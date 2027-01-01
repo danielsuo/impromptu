@@ -2927,7 +2927,7 @@ async fn r1_review_regressions_edges_always_allow_manifest_and_guards() {
         props["max_stop_continuations"]["default"],
         def_cfg.max_stop_continuations
     );
-    assert_eq!(def_cfg.default_interaction_timeout_ms, 60_000);
+    assert_eq!(def_cfg.default_interaction_timeout_ms, 180_000);
     assert_eq!(
         props["default_interaction_timeout_ms"]["default"],
         def_cfg.default_interaction_timeout_ms

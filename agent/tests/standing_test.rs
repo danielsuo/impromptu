@@ -15,7 +15,7 @@ use impromptu_agents::{
     AgentCommandSpec, AgentCommandStatus, AgentCoordinator, AgentEventSink, AgentPermissionPolicy,
     AgentRuntime, AgentsConfigSet, CommandHandlerRegistry, CoordinatorBridgeConfig,
     DefaultCommandHandlerRegistry, McpBridgeDescriptor, McpWaitingHandler, PlannedWaitOps,
-    PolicyEvaluation, StandingSupervisor, StandingSupervisorConfig, DECIDED_BY_POLICY_TIMEOUT,
+    PolicyEvaluation, StandingSupervisor, StandingSupervisorConfig,
     DEFAULT_INTERACTION_TIMEOUT_MS, DEFAULT_STANDING_STALL_TIMEOUT, EDGE_LEADS,
     EVENT_PERMISSION_AUTO_ALLOWED, EVENT_TURN_STALLED, EVENT_WAKE_DELIVER, MANAGED_BY_AGENTS,
     OP_SESSION_TURN_CANCEL,
@@ -69,6 +69,7 @@ struct FakeStandingRuntime {
     received_decisions: Mutex<Vec<InteractionDecision>>,
     fail_next_quota: Mutex<bool>,
     fail_turns: Mutex<VecDeque<String>>,
+    scripted_interactions: Mutex<VecDeque<Vec<InteractionRequest>>>,
 }
 
 impl FakeStandingRuntime {
@@ -116,7 +117,12 @@ impl FakeStandingRuntime {
             received_decisions: Mutex::new(Vec::new()),
             fail_next_quota: Mutex::new(false),
             fail_turns: Mutex::new(VecDeque::new()),
+            scripted_interactions: Mutex::new(VecDeque::new()),
         })
+    }
+
+    fn push_scripted_interactions(&self, reqs: Vec<InteractionRequest>) {
+        self.scripted_interactions.lock().unwrap().push_back(reqs);
     }
 
     fn opens(&self) -> Vec<OpenRecord> {
@@ -229,6 +235,54 @@ impl AgentRuntime for FakeStandingRuntime {
                             message: None,
                             stop_reason: Some("error".into()),
                             error: Some(TurnFailure::new(TurnFailureCode::RuntimeError, err_msg)),
+                            usage: None,
+                            checkpoint: None,
+                        },
+                    )
+                    .await;
+            });
+            return Ok(());
+        }
+        if let Some(reqs) = self.scripted_interactions.lock().unwrap().pop_front() {
+            let mut steps = Vec::with_capacity(reqs.len());
+            for req in reqs {
+                let (tx, rx) = oneshot::channel();
+                self.interaction_waiters
+                    .lock()
+                    .unwrap()
+                    .insert(req.interaction_id.clone(), tx);
+                steps.push((req, rx));
+            }
+            tokio::spawn(async move {
+                let mut outcomes = Vec::new();
+                for (request, rx) in steps {
+                    let iid = request.interaction_id.clone();
+                    if sink
+                        .emit(Some(&tid), AgentEvent::InteractionRequested { request })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let Ok(dec) = rx.await else {
+                        return;
+                    };
+                    outcomes.push(format!("{iid}:{:?}", dec.verdict));
+                }
+                let msg = if outcomes.is_empty() {
+                    "scripted:none".to_string()
+                } else {
+                    format!("scripted:{}", outcomes.join(","))
+                };
+                let _ = sink
+                    .emit(
+                        Some(&tid),
+                        AgentEvent::TurnCompleted {
+                            turn_id: tid.clone(),
+                            status: TurnCompletionStatus::Completed,
+                            message: Some(msg),
+                            stop_reason: Some("end_turn".into()),
+                            error: None,
                             usage: None,
                             checkpoint: None,
                         },
@@ -1481,7 +1535,7 @@ async fn run_turn_cancel_command(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn standing_permission_propagates_thread_channel_deadline_and_auto_allows_read_only() {
-    assert_eq!(DEFAULT_INTERACTION_TIMEOUT_MS, 60_000);
+    assert_eq!(DEFAULT_INTERACTION_TIMEOUT_MS, 180_000);
     let tmp = TempDir::new().unwrap();
     let work = tmp.path().join("ws");
     std::fs::create_dir_all(&work).unwrap();
@@ -1535,7 +1589,7 @@ async fn standing_permission_propagates_thread_channel_deadline_and_auto_allows_
     let sid = rt.opens()[0].session_id.clone();
 
     // 1. Reply wake in `infra` resolves root `msg-root-1`, carries `channel: infra`, and caps
-    //    the runtime's 300s hint to the 60s default with exact `deadline_ms`.
+    //    the runtime's 300s hint to the 180s default live window (`live_until_ms`, no hard `deadline_ms`).
     let w1 = emit_wake(
         &store,
         &router,
@@ -1551,16 +1605,26 @@ async fn standing_permission_propagates_thread_channel_deadline_and_auto_allows_
     let p1 = coord.inbox_broker().list_pending().pop().unwrap();
     assert_eq!(p1.thread_id.as_deref(), Some("msg-root-1"));
     assert_eq!(p1.channel.as_deref(), Some("infra"));
-    assert_eq!(p1.timeout_ms, 60_000);
-    assert_eq!(p1.deadline_ms, p1.created_at_ms + 60_000);
+    assert_eq!(p1.timeout_ms, 180_000);
+    assert_eq!(p1.deadline_ms, p1.created_at_ms + 180_000);
     let n1 = store.node_get(&p1.inbox_node_id).unwrap().unwrap();
     assert_eq!(n1.body["thread_id"], "msg-root-1");
     assert_eq!(n1.body["channel"], "infra");
     assert_eq!(n1.body["metadata"]["thread_id"], "msg-root-1");
     assert_eq!(n1.body["metadata"]["channel"], "infra");
-    assert_eq!(n1.body["timeout_ms"], 60_000);
+    assert_eq!(n1.body["timeout_ms"], 180_000);
     assert_eq!(n1.body["created_at_ms"], p1.created_at_ms);
-    assert_eq!(n1.body["deadline_ms"], p1.deadline_ms);
+    assert_eq!(n1.body["resumable"], true);
+    assert_eq!(n1.body["delivery_mode"], "live");
+    assert_eq!(n1.body["live_until_ms"], p1.deadline_ms);
+    assert!(n1.body.get("deadline_ms").is_none(), "resumable prompt must omit hard deadline_ms");
+    assert_eq!(n1.body["resume_context"]["agent_principal"], "agent:lead");
+    assert_eq!(n1.body["resume_context"]["origin_message_id"], "msg-reply-1");
+    assert_eq!(n1.body["resume_context"]["thread_id"], "msg-root-1");
+    assert_eq!(n1.body["resume_context"]["channel"], "infra");
+    assert_eq!(n1.body["resume_context"]["tool"], "deploy");
+    assert_eq!(n1.body["resume_context"]["scope_key"], "deploy:workspace");
+    assert!(n1.body["resume_context"]["input_hash"].as_str().is_some_and(|h| h.len() == 64));
     let req_ev = store
         .events_since(0, None)
         .unwrap()
@@ -1569,7 +1633,8 @@ async fn standing_permission_propagates_thread_channel_deadline_and_auto_allows_
         .expect("decision.requested event");
     assert_eq!(req_ev.payload["thread_id"], "msg-root-1");
     assert_eq!(req_ev.payload["channel"], "infra");
-    assert_eq!(req_ev.payload["deadline_ms"], p1.deadline_ms);
+    assert_eq!(req_ev.payload["live_until_ms"], p1.deadline_ms);
+    assert!(req_ev.payload.get("deadline_ms").is_none());
 
     coord
         .inbox_broker()
@@ -1601,7 +1666,8 @@ async fn standing_permission_propagates_thread_channel_deadline_and_auto_allows_
     assert_eq!(n2.body["thread_id"], "msg-root-2");
     assert_eq!(n2.body["channel"], "ops");
     assert_eq!(n2.body["timeout_ms"], 15_000);
-    assert_eq!(n2.body["deadline_ms"], p2.created_at_ms + 15_000);
+    assert_eq!(n2.body["live_until_ms"], p2.created_at_ms + 15_000);
+    assert!(n2.body.get("deadline_ms").is_none());
     coord
         .inbox_broker()
         .resolve_as(&human, &p2.interaction_id, InteractionDecision::allow_once(&p2.interaction_id))
@@ -1727,26 +1793,119 @@ async fn standing_permission_propagates_thread_channel_deadline_and_auto_allows_
     sup.shutdown().await;
 }
 
+fn answer_decision_in_store(
+    store: &Store,
+    human: &Caller,
+    inbox_id: &str,
+    option_id: &str,
+    note: Option<&str>,
+) {
+    let n = store.node_get(inbox_id).unwrap().expect("inbox node");
+    let mut body = n.body.clone();
+    let now = epoch_now_ms();
+    body["status"] = json!("responded");
+    body["decision_status"] = json!("answered");
+    body["chosen_option_id"] = json!(option_id);
+    if let Some(txt) = note {
+        body["answer_text"] = json!(txt);
+    }
+    body["answered_by"] = json!(human.principal);
+    body["answered_at_ms"] = json!(now);
+    body["resolved_by"] = json!(human.principal);
+    body["resolved_at"] = json!(now);
+    body["answer"] = json!(option_id);
+    body["response"] = json!({ "option_id": option_id, "value": option_id });
+    let mut tags: Vec<String> = n
+        .tags
+        .into_iter()
+        .filter(|t| !t.starts_with("status:") && !t.starts_with("attention:"))
+        .collect();
+    tags.push("status:responded".into());
+    store
+        .commit_as(
+            human,
+            &[Precondition::NodeVersion {
+                id: inbox_id.into(),
+                expected: n.version,
+            }],
+            &[
+                CommitOp::PutNode {
+                    id: Some(inbox_id.into()),
+                    tags,
+                    owner: n.owner,
+                    body,
+                },
+                CommitOp::EmitEvent {
+                    kind: "decision.answered".into(),
+                    actor: human.principal.clone(),
+                    target: inbox_id.into(),
+                    payload: json!({
+                        "node_id": inbox_id,
+                        "request_id": inbox_id,
+                        "status": "responded",
+                        "decision_status": "answered",
+                        "chosen_option_id": option_id,
+                        "actor": human.principal,
+                        "at_ms": now,
+                    }),
+                },
+            ],
+        )
+        .unwrap();
+}
+
+fn thread_reply_texts(store: &Store, root_id: &str) -> Vec<String> {
+    store
+        .edge_list_kind(None, Some(&format!("node:{root_id}")), Some("replies_to"))
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| store.node_get(&e.src).unwrap())
+        .map(|n| n.body["body"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+fn mk_bash_perm(iid: &str, cmd: &str, desc: &str, door: DoorClass, timeout_ms: u64) -> InteractionRequest {
+    InteractionRequest {
+        interaction_id: iid.into(),
+        title: format!("Run {cmd}"),
+        timeout_ms: Some(timeout_ms),
+        payload: InteractionPayload::Permission {
+            tool_name: "Bash".into(),
+            door,
+            scope: Some(format!("exact:{cmd}")),
+            input_preview: json!({ "command": cmd, "description": desc }),
+            reason: None,
+        },
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn standing_permission_timeout_expires_inbox_and_returns_non_fatal_denial() {
+async fn standing_permission_suspends_durably_serves_other_thread_and_resumes_with_scoped_grants() {
     let tmp = TempDir::new().unwrap();
     let work = tmp.path().join("ws");
     std::fs::create_dir_all(&work).unwrap();
     let store = make_store();
     let human = Caller::human("owner").unwrap();
     let router = Caller::agent("router").unwrap();
-    store
-        .commit_as(
-            &human,
-            &[],
-            &[CommitOp::PutNode {
-                id: Some("msg-to".into()),
-                tags: vec!["message".into(), "channel:main".into()],
-                owner: human.principal.clone(),
-                body: json!({ "body": "ASK_APPROVAL_300S", "channel": "main", "created_at": 1000 }),
-            }],
-        )
-        .unwrap();
+    for (id, body) in [
+        ("msg-a", "run command A"),
+        ("msg-other", "quick question in another thread"),
+        ("msg-deny", "run risky command"),
+        ("msg-sess", "run session-scoped edit"),
+    ] {
+        store
+            .commit_as(
+                &human,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(id.into()),
+                    tags: vec!["message".into(), "channel:main".into()],
+                    owner: human.principal.clone(),
+                    body: json!({ "body": body, "channel": "main", "created_at": 1000 }),
+                }],
+            )
+            .unwrap();
+    }
 
     let cfg = AgentsConfigSet::from_toml_str(&standing_lead_toml(
         &work,
@@ -1760,75 +1919,606 @@ async fn standing_permission_timeout_expires_inbox_and_returns_non_fatal_denial(
     let sup = StandingSupervisor::new(Arc::clone(&coord), fast_sup_cfg(tmp.path()));
     assert!(sup.reconcile(&cfg.deployments).await.is_empty());
     wait_until("session opened", || !rt.opens().is_empty()).await;
+    let sid = rt.opens()[0].session_id.clone();
+    let rsid = rt.opens()[0].runtime_session_id.clone();
 
-    let w = emit_wake(
+    // 1. Live window (120ms, capping 300s hint) elapses -> clean suspend, zero denial reply,
+    //    session released and NOT eagerly respawned while idle, card stays status:pending/paused.
+    rt.push_scripted_interactions(vec![mk_bash_perm(
+        "perm_1",
+        "touch /tmp/a",
+        "create a",
+        DoorClass::OneWay,
+        300_000,
+    )]);
+    let w1 = emit_wake(
         &store,
         &router,
         "agent:lead",
         json!({
             "actor": "human:owner",
             "reason": "human_post",
-            "node_id": "msg-to",
-            "summary": "ASK_APPROVAL_300S"
+            "node_id": "msg-a",
+            "summary": "run command A"
         }),
     );
-    wait_until("turn completed after non-fatal permission timeout", || {
+    wait_until("turn paused cleanly", || {
         store.node_get("agent:lead").unwrap().is_some_and(|n| {
-            n.body["meta"]["consumed_wake_seq"].as_u64().unwrap_or(0) >= w.seq
+            n.body["meta"]["consumed_wake_seq"].as_u64().unwrap_or(0) >= w1.seq
+                && n.body["meta"]["last_turn_status"] == json!("paused")
+                && n.body["meta"].get("active_turn").is_none()
+        })
+    })
+    .await;
+    assert!(
+        rt.received_decisions.lock().unwrap().is_empty(),
+        "must not send timeout denial to runtime on suspend"
+    );
+    assert_eq!(rt.closes.lock().unwrap().len(), 1, "live runtime session released");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(rt.opens().len(), 1, "must not eagerly respawn idle runtime while paused");
+    assert!(thread_reply_texts(&store, "msg-a").is_empty(), "zero timeout reply posted");
+
+    let inbox_a_id = format!("inbox-{sid}-perm_1");
+    let inbox_a = store.node_get(&inbox_a_id).unwrap().expect("inbox node A");
+    assert_eq!(inbox_a.body["status"], "pending");
+    assert_eq!(inbox_a.body["decision_status"], "open");
+    assert_eq!(inbox_a.body["resumable"], true);
+    assert_eq!(inbox_a.body["delivery_mode"], "paused");
+    assert!(inbox_a.body.get("deadline_ms").is_none());
+    assert!(inbox_a.body.get("timed_out").is_none());
+    assert_eq!(
+        inbox_a.body["live_until_ms"].as_i64(),
+        inbox_a.body["created_at_ms"].as_i64().map(|c| c + 120)
+    );
+    assert_eq!(inbox_a.body["resume_context"]["agent_principal"], "agent:lead");
+    assert_eq!(inbox_a.body["resume_context"]["runtime_id"], "alpha");
+    assert_eq!(inbox_a.body["resume_context"]["session_id"], sid);
+    assert_eq!(inbox_a.body["resume_context"]["runtime_session_id"], rsid);
+    assert_eq!(inbox_a.body["resume_context"]["thread_id"], "msg-a");
+    assert_eq!(inbox_a.body["resume_context"]["origin_message_id"], "msg-a");
+    assert_eq!(inbox_a.body["resume_context"]["tool"], "Bash");
+    assert_eq!(inbox_a.body["resume_context"]["command"], "touch /tmp/a");
+    assert!(inbox_a.has_tag("status:pending"));
+    assert!(inbox_a.has_tag("thread:msg-a"));
+    assert_eq!(coord.inbox_broker().pending_count(), 0);
+
+    // 2. Another thread stays responsive while msg-a's Decision Card waits indefinitely.
+    let w_other = emit_wake(
+        &store,
+        &router,
+        "agent:lead",
+        json!({
+            "actor": "human:owner",
+            "reason": "human_post",
+            "node_id": "msg-other",
+            "summary": "quick question"
+        }),
+    );
+    wait_until("other thread served", || {
+        store.node_get("agent:lead").unwrap().is_some_and(|n| {
+            n.body["meta"]["consumed_wake_seq"].as_u64().unwrap_or(0) >= w_other.seq
                 && n.body["meta"]["last_turn_status"] == json!("completed")
         })
     })
     .await;
+    assert_eq!(thread_reply_texts(&store, "msg-other"), vec!["ok"]);
+    assert_eq!(rt.opens().len(), 2, "fresh connection opened via Resume");
+    assert!(matches!(
+        &rt.opens()[1].open_mode,
+        SessionOpenMode::Resume { runtime_session_id } if runtime_session_id == &rsid
+    ));
+    assert_eq!(store.node_get(&inbox_a_id).unwrap().unwrap().body["status"], "pending");
 
-    let dec = rt.received_decisions.lock().unwrap().last().cloned().unwrap();
-    assert_eq!(dec.verdict, InteractionVerdict::Deny);
-    assert_eq!(dec.decided_by.as_deref(), Some(DECIDED_BY_POLICY_TIMEOUT));
-    assert_eq!(
-        dec.reason.as_deref(),
-        Some(
-            "Permission request timed out after 120ms without user approval; tool was not executed. \
-             Explain what you were trying to do or ask the user how to proceed."
-        )
+    // 3. Resolve paused A with Allow once -> resumed turn requests:
+    //    (a) exact command A (with rephrased description) -> pre-authorized immediately (no prompt)
+    //    (b) different command B (reusing colliding interaction_id `perm_1`!) -> MUST prompt!
+    //    (c) second identical command A -> MUST prompt (one-shot already consumed)!
+    coord.inbox_broker().set_default_timeout_ms(5_000);
+    rt.push_scripted_interactions(vec![
+        mk_bash_perm("perm_a_ok", "touch /tmp/a", "rephrased desc", DoorClass::OneWay, 5_000),
+        mk_bash_perm("perm_1", "rm -rf /tmp/b", "different cmd", DoorClass::OneWay, 5_000),
+        mk_bash_perm("perm_a_again", "touch /tmp/a", "second call", DoorClass::OneWay, 5_000),
+    ]);
+    answer_decision_in_store(&store, &human, &inbox_a_id, "allow_once", None);
+    let w_res_a = emit_wake(
+        &store,
+        &router,
+        "agent:lead",
+        json!({
+            "actor": "human:owner",
+            "reason": "tool_access_resolved",
+            "node_id": inbox_a_id,
+            "thread_id": "msg-a",
+            "tool_access": { "inbox_id": inbox_a_id, "decision": "allow_once", "resumed": true }
+        }),
     );
+    wait_until("command B prompted after A auto-granted", || {
+        coord
+            .inbox_broker()
+            .list_pending()
+            .iter()
+            .any(|p| p.interaction_id == "perm_1")
+    })
+    .await;
+    let p_b = coord.inbox_broker().list_pending().pop().unwrap();
+    assert_ne!(p_b.inbox_node_id, inbox_a_id, "colliding interaction_id must disambiguate");
     assert_eq!(
-        dec.content,
-        Some(json!({
-            "code": "permission_timeout",
-            "timed_out": true,
-            "timeout_ms": 120,
-            "executed": false,
-        }))
+        store.node_get(&inbox_a_id).unwrap().unwrap().body["decision_status"],
+        "resolved"
+    );
+    coord
+        .inbox_broker()
+        .resolve_as(&human, "perm_1", InteractionDecision::deny("perm_1", "no B"))
+        .unwrap();
+    wait_until("second command A prompted (one-shot consumed)", || {
+        coord
+            .inbox_broker()
+            .list_pending()
+            .iter()
+            .any(|p| p.interaction_id == "perm_a_again")
+    })
+    .await;
+    coord
+        .inbox_broker()
+        .resolve_as(&human, "perm_a_again", InteractionDecision::deny("perm_a_again", "once only"))
+        .unwrap();
+    wait_until("resumed A completed", || {
+        store.node_get("agent:lead").unwrap().is_some_and(|n| {
+            n.body["meta"]["consumed_wake_seq"].as_u64().unwrap_or(0) >= w_res_a.seq
+                && n.body["meta"]["last_turn_status"] == json!("completed")
+        })
+    })
+    .await;
+    assert_eq!(
+        thread_reply_texts(&store, "msg-a"),
+        vec!["scripted:perm_a_ok:AllowOnce,perm_1:Deny,perm_a_again:Deny"]
     );
 
-    let sid = rt.opens()[0].session_id.clone();
-    let inbox = store
-        .node_get(&format!("inbox-{sid}-{}", dec.interaction_id))
-        .unwrap()
-        .expect("inbox node");
-    assert_eq!(inbox.body["status"], "cancelled");
-    assert_eq!(inbox.body["decision_status"], "cancelled");
-    assert_eq!(inbox.body["timed_out"], true);
-    assert!(inbox.body["expired_at_ms"].as_i64().is_some());
-    assert_eq!(inbox.body["close_reason"], "timed out after 120ms");
-    assert_eq!(
-        inbox.body["deadline_ms"].as_i64(),
-        inbox.body["created_at_ms"].as_i64().map(|c| c + 120)
+    // Duplicate wake for already-applied inbox_a_id must NOT start a second turn.
+    let turns_before_dup = rt.turns().len();
+    let w_dup = emit_wake(
+        &store,
+        &router,
+        "agent:lead",
+        json!({
+            "actor": "human:owner",
+            "reason": "tool_access_resolved",
+            "node_id": inbox_a_id,
+            "thread_id": "msg-a",
+            "tool_access": { "inbox_id": inbox_a_id, "decision": "allow_once", "resumed": true }
+        }),
     );
-    assert_eq!(coord.inbox_broker().pending_count(), 0);
+    wait_until("duplicate wake skipped", || {
+        store.node_get("agent:lead").unwrap().is_some_and(|n| {
+            n.body["meta"]["consumed_wake_seq"].as_u64().unwrap_or(0) >= w_dup.seq
+        })
+    })
+    .await;
+    assert_eq!(rt.turns().len(), turns_before_dup, "zero duplicate resumed turn");
 
-    let replies: Vec<_> = store
-        .edge_list_kind(None, Some("node:msg-to"), Some("replies_to"))
-        .unwrap()
-        .into_iter()
-        .filter_map(|e| store.node_get(&e.src).unwrap())
-        .collect();
-    assert_eq!(replies.len(), 1, "replies={replies:?}");
-    assert!(replies[0].body["body"]
-        .as_str()
-        .unwrap_or("")
-        .contains("continuing without tool: Permission request timed out after 120ms"));
+    // 4. Paused -> Deny resumes on a fresh connection with denial context and zero grant.
+    coord.inbox_broker().set_default_timeout_ms(120);
+    rt.push_scripted_interactions(vec![mk_bash_perm(
+        "perm_deny",
+        "rm -rf /tmp/risky",
+        "delete risky",
+        DoorClass::OneWay,
+        120,
+    )]);
+    let w_d = emit_wake(
+        &store,
+        &router,
+        "agent:lead",
+        json!({ "actor": "human:owner", "reason": "human_post", "node_id": "msg-deny" }),
+    );
+    wait_until("deny turn paused", || {
+        store.node_get("agent:lead").unwrap().is_some_and(|n| {
+            n.body["meta"]["consumed_wake_seq"].as_u64().unwrap_or(0) >= w_d.seq
+                && n.body["meta"]["last_turn_status"] == json!("paused")
+        })
+    })
+    .await;
+    let opens_before_deny = rt.opens().len();
+    let inbox_d_id = format!("inbox-{sid}-perm_deny");
+    coord.inbox_broker().set_default_timeout_ms(5_000);
+    rt.push_scripted_interactions(vec![]);
+    answer_decision_in_store(&store, &human, &inbox_d_id, "deny", Some("keep that file"));
+    let w_res_d = emit_wake(
+        &store,
+        &router,
+        "agent:lead",
+        json!({
+            "actor": "human:owner",
+            "reason": "tool_access_resolved",
+            "node_id": inbox_d_id,
+            "thread_id": "msg-deny",
+            "tool_access": { "inbox_id": inbox_d_id, "decision": "deny", "resumed": true }
+        }),
+    );
+    wait_until("deny resume completed", || {
+        store.node_get("agent:lead").unwrap().is_some_and(|n| {
+            n.body["meta"]["consumed_wake_seq"].as_u64().unwrap_or(0) >= w_res_d.seq
+                && n.body["meta"]["last_turn_status"] == json!("completed")
+        })
+    })
+    .await;
+    assert_eq!(rt.opens().len(), opens_before_deny + 1, "fresh connection on deny resume");
+    let deny_prompt = rt.turns().last().unwrap().prompt.clone();
+    assert!(deny_prompt.contains("DENIED") && deny_prompt.contains("keep that file"), "{deny_prompt}");
+    assert_eq!(thread_reply_texts(&store, "msg-deny"), vec!["scripted:none"]);
+
+    // 5. Paused -> Allow session (TwoWay) grants session-scoped rule across repeated calls.
+    coord.inbox_broker().set_default_timeout_ms(120);
+    rt.push_scripted_interactions(vec![mk_bash_perm(
+        "perm_sess",
+        "touch /tmp/s",
+        "create s",
+        DoorClass::TwoWay,
+        120,
+    )]);
+    let w_s = emit_wake(
+        &store,
+        &router,
+        "agent:lead",
+        json!({ "actor": "human:owner", "reason": "human_post", "node_id": "msg-sess" }),
+    );
+    wait_until("session turn paused", || {
+        store.node_get("agent:lead").unwrap().is_some_and(|n| {
+            n.body["meta"]["consumed_wake_seq"].as_u64().unwrap_or(0) >= w_s.seq
+                && n.body["meta"]["last_turn_status"] == json!("paused")
+        })
+    })
+    .await;
+    let inbox_s_id = format!("inbox-{sid}-perm_sess");
+    coord.inbox_broker().set_default_timeout_ms(5_000);
+    rt.push_scripted_interactions(vec![
+        mk_bash_perm("perm_s1", "touch /tmp/s", "first", DoorClass::TwoWay, 5_000),
+        mk_bash_perm("perm_s2", "touch /tmp/s", "second", DoorClass::TwoWay, 5_000),
+    ]);
+    answer_decision_in_store(&store, &human, &inbox_s_id, "always_allow", None);
+    let w_res_s = emit_wake(
+        &store,
+        &router,
+        "agent:lead",
+        json!({
+            "actor": "human:owner",
+            "reason": "tool_access_resolved",
+            "node_id": inbox_s_id,
+            "thread_id": "msg-sess",
+            "tool_access": { "inbox_id": inbox_s_id, "decision": "allow_session", "resumed": true }
+        }),
+    );
+    wait_until("session resume completed without re-prompt", || {
+        store.node_get("agent:lead").unwrap().is_some_and(|n| {
+            n.body["meta"]["consumed_wake_seq"].as_u64().unwrap_or(0) >= w_res_s.seq
+                && n.body["meta"]["last_turn_status"] == json!("completed")
+        })
+    })
+    .await;
+    assert_eq!(thread_reply_texts(&store, "msg-sess").len(), 1);
+    assert!(thread_reply_texts(&store, "msg-sess")[0].contains("perm_s2:AllowOnce"));
 
     sup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standing_permission_survives_restart_disconnect_and_rejects_tampered_digest() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path().join("ws");
+    std::fs::create_dir_all(&work).unwrap();
+    let store = make_store();
+    let human = Caller::human("owner").unwrap();
+    let router = Caller::agent("router").unwrap();
+    for id in ["msg-disc", "msg-stop", "msg-tamper"] {
+        store
+            .commit_as(
+                &human,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(id.into()),
+                    tags: vec!["message".into(), "channel:main".into()],
+                    owner: human.principal.clone(),
+                    body: json!({ "body": id, "channel": "main", "created_at": 1000 }),
+                }],
+            )
+            .unwrap();
+    }
+
+    let cfg = AgentsConfigSet::from_toml_str(&standing_lead_toml(
+        &work,
+        "default_interaction_timeout_ms = 5000",
+    ))
+    .unwrap();
+    let rt1 = FakeStandingRuntime::new("alpha", true);
+    let coord1 = make_coord(store.clone(), &tmp.path().join("rt1"));
+    coord1.register_runtime(rt1.clone()).unwrap();
+    coord1.apply_config(cfg.clone()).unwrap();
+    let sup1 = StandingSupervisor::new(Arc::clone(&coord1), fast_sup_cfg(tmp.path()));
+    assert!(sup1.reconcile(&cfg.deployments).await.is_empty());
+    wait_until("sup1 opened", || !rt1.opens().is_empty()).await;
+    let sid = rt1.opens()[0].session_id.clone();
+
+    // 1. Runtime disconnects while permission is pending -> paused, zero error reply.
+    rt1.push_scripted_interactions(vec![mk_bash_perm(
+        "perm_disc",
+        "touch /tmp/disc",
+        "disc",
+        DoorClass::OneWay,
+        5_000,
+    )]);
+    let w_disc = emit_wake(
+        &store,
+        &router,
+        "agent:lead",
+        json!({ "actor": "human:owner", "reason": "human_post", "node_id": "msg-disc" }),
+    );
+    wait_until("perm_disc pending", || coord1.inbox_broker().pending_count() == 1).await;
+    rt1.opens()[0].sink.notify_disconnected("provider_socket_reset").await;
+    wait_until("disc turn paused", || {
+        store.node_get("agent:lead").unwrap().is_some_and(|n| {
+            n.body["meta"]["consumed_wake_seq"].as_u64().unwrap_or(0) >= w_disc.seq
+                && n.body["meta"]["last_turn_status"] == json!("paused")
+        })
+    })
+    .await;
+    let inbox_disc_id = format!("inbox-{sid}-perm_disc");
+    let n_disc = store.node_get(&inbox_disc_id).unwrap().unwrap();
+    assert_eq!(n_disc.body["status"], "pending");
+    assert_eq!(n_disc.body["delivery_mode"], "paused");
+    assert!(thread_reply_texts(&store, "msg-disc").is_empty());
+
+    // 2. Standing supervisor shuts down while a live permission is open -> paused, not cancelled,
+    //    and original wake is NOT replayed as a duplicate prompt after restart.
+    rt1.push_scripted_interactions(vec![mk_bash_perm(
+        "perm_stop",
+        "touch /tmp/stop",
+        "stop",
+        DoorClass::OneWay,
+        5_000,
+    )]);
+    let _w_stop = emit_wake(
+        &store,
+        &router,
+        "agent:lead",
+        json!({ "actor": "human:owner", "reason": "human_post", "node_id": "msg-stop" }),
+    );
+    wait_until("perm_stop pending", || coord1.inbox_broker().pending_count() == 1).await;
+    sup1.shutdown().await;
+    let inbox_stop_id = format!("inbox-{sid}-perm_stop");
+    let n_stop = store.node_get(&inbox_stop_id).unwrap().unwrap();
+    assert_eq!(n_stop.body["status"], "pending");
+    assert_eq!(n_stop.body["delivery_mode"], "paused");
+
+    // 3. Fresh coordinator + supervisor restarts -> does not replay w_stop; resolves perm_stop
+    //    on a fresh connection without re-prompting.
+    let rt2 = FakeStandingRuntime::new("alpha", true);
+    let coord2 = make_coord(store.clone(), &tmp.path().join("rt2"));
+    coord2.register_runtime(rt2.clone()).unwrap();
+    coord2.apply_config(cfg.clone()).unwrap();
+    let sup2 = StandingSupervisor::new(Arc::clone(&coord2), fast_sup_cfg(tmp.path()));
+    assert!(sup2.reconcile(&cfg.deployments).await.is_empty());
+    wait_until("sup2 opened", || !rt2.opens().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(rt2.turns().is_empty(), "must not replay suspended origin wake on restart");
+
+    rt2.push_scripted_interactions(vec![mk_bash_perm(
+        "perm_stop_retry",
+        "touch /tmp/stop",
+        "stop",
+        DoorClass::OneWay,
+        5_000,
+    )]);
+    answer_decision_in_store(&store, &human, &inbox_stop_id, "allow_once", None);
+    let valid_answered_stop = store.node_get(&inbox_stop_id).unwrap().unwrap();
+    let w_res_stop = emit_wake(
+        &store,
+        &router,
+        "agent:lead",
+        json!({
+            "actor": "human:owner",
+            "reason": "tool_access_resolved",
+            "node_id": inbox_stop_id,
+            "thread_id": "msg-stop",
+            "tool_access": { "inbox_id": inbox_stop_id, "decision": "allow_once", "resumed": true }
+        }),
+    );
+    wait_until("sup2 resumed perm_stop", || {
+        store.node_get("agent:lead").unwrap().is_some_and(|n| {
+            n.body["meta"]["consumed_wake_seq"].as_u64().unwrap_or(0) >= w_res_stop.seq
+                && n.body["meta"]["last_turn_status"] == json!("completed")
+        })
+    })
+    .await;
+    assert_eq!(
+        thread_reply_texts(&store, "msg-stop"),
+        vec!["scripted:perm_stop_retry:AllowOnce"]
+    );
+
+    // 4. Tampered resume_context.input_hash must fail closed (never grant or execute).
+    let mut tampered = store.node_get(&inbox_disc_id).unwrap().unwrap();
+    tampered.body["resume_context"]["input_hash"] = json!("0".repeat(64));
+    store
+        .commit_as(
+            &Caller::store(),
+            &[Precondition::NodeVersion {
+                id: inbox_disc_id.clone(),
+                expected: tampered.version,
+            }],
+            &[CommitOp::PutNode {
+                id: Some(inbox_disc_id.clone()),
+                tags: tampered.tags,
+                owner: tampered.owner,
+                body: tampered.body,
+            }],
+        )
+        .unwrap();
+    answer_decision_in_store(&store, &human, &inbox_disc_id, "allow_once", None);
+    let turns_before_tamper = rt2.turns().len();
+    let w_tamper = emit_wake(
+        &store,
+        &router,
+        "agent:lead",
+        json!({
+            "actor": "human:owner",
+            "reason": "tool_access_resolved",
+            "node_id": inbox_disc_id,
+            "thread_id": "msg-disc",
+            "tool_access": { "inbox_id": inbox_disc_id, "decision": "allow_once", "resumed": true }
+        }),
+    );
+    wait_until("tampered wake consumed without turn", || {
+        store.node_get("agent:lead").unwrap().is_some_and(|n| {
+            n.body["meta"]["consumed_wake_seq"].as_u64().unwrap_or(0) >= w_tamper.seq
+        })
+    })
+    .await;
+    assert_eq!(rt2.turns().len(), turns_before_tamper, "tampered grant_digest must not resume");
+    assert_eq!(
+        store.node_get(&inbox_disc_id).unwrap().unwrap().body["decision_status"],
+        "answered"
+    );
+
+    // 5. Forged nodes outside the broker-owned InboxResponseValidator domain (even carrying a
+    //    valid grant_digest) and pending-card payload/command tampering must all be rejected
+    //    with zero turns and zero grants, both on wake.deliver and on restart reconciliation.
+    let worker = Caller::agent("worker").unwrap();
+    let store_caller = Caller::store();
+    let valid_owner = valid_answered_stop.owner.clone();
+    let valid_tags = valid_answered_stop.tags.clone();
+    let mut exempt_tags = valid_tags.clone();
+    exempt_tags.push("task".into());
+    let mut wrong_kind_body = valid_answered_stop.body.clone();
+    wrong_kind_body["blocked_kind"] = json!("input_request");
+    let mut bait_payload_body = valid_answered_stop.body.clone();
+    bait_payload_body["payload"]["input_preview"]["command"] = json!("ls");
+    let mut bait_cmd_body = valid_answered_stop.body.clone();
+    bait_cmd_body["resume_context"]["command"] = json!("ls");
+    let forged_cases = [
+        (
+            "note-fake",
+            &worker,
+            "agent:worker".to_string(),
+            vec!["note".to_string()],
+            valid_answered_stop.body.clone(),
+        ),
+        (
+            "note-fake-owned",
+            &store_caller,
+            valid_owner.clone(),
+            vec!["note".to_string()],
+            valid_answered_stop.body.clone(),
+        ),
+        (
+            "state:agent:worker:fake",
+            &store_caller,
+            valid_owner.clone(),
+            valid_tags.clone(),
+            valid_answered_stop.body.clone(),
+        ),
+        (
+            "inbox-fake-task",
+            &store_caller,
+            valid_owner.clone(),
+            exempt_tags,
+            valid_answered_stop.body.clone(),
+        ),
+        (
+            "inbox-fake-owner",
+            &store_caller,
+            "agent:worker".to_string(),
+            valid_tags.clone(),
+            valid_answered_stop.body.clone(),
+        ),
+        (
+            "inbox-fake-kind",
+            &store_caller,
+            valid_owner.clone(),
+            valid_tags.clone(),
+            wrong_kind_body,
+        ),
+        (
+            "inbox-fake-payload",
+            &store_caller,
+            valid_owner.clone(),
+            valid_tags.clone(),
+            bait_payload_body,
+        ),
+        (
+            "inbox-fake-cmd",
+            &store_caller,
+            valid_owner,
+            valid_tags,
+            bait_cmd_body,
+        ),
+    ];
+    for (fid, writer, owner, tags, body) in forged_cases {
+        store
+            .commit_as(
+                writer,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(fid.to_string()),
+                    owner,
+                    tags,
+                    body,
+                }],
+            )
+            .unwrap_or_else(|e| panic!("seed forged node {fid}: {e}"));
+        assert!(
+            matches!(
+                coord2.inbox_broker().claim_paused_decision(fid, "agent:lead").unwrap(),
+                impromptu_agents::inbox_broker::ClaimedDecisionOutcome::Rejected(_)
+            ),
+            "claim_paused_decision must reject forged node {fid}"
+        );
+        let w_fake = emit_wake(
+            &store,
+            &worker,
+            "agent:lead",
+            json!({
+                "actor": "human:owner",
+                "reason": "tool_access_resolved",
+                "node_id": fid,
+                "thread_id": "msg-stop"
+            }),
+        );
+        wait_until(&format!("forged wake {fid} rejected"), || {
+            store.node_get("agent:lead").unwrap().is_some_and(|n| {
+                n.body["meta"]["consumed_wake_seq"].as_u64().unwrap_or(0) >= w_fake.seq
+            })
+        })
+        .await;
+        assert_eq!(
+            rt2.turns().len(),
+            turns_before_tamper,
+            "forged node {fid} must not dispatch a turn"
+        );
+        assert_eq!(
+            store.node_get("agent:lead").unwrap().unwrap().body["meta"]["last_turn_status"],
+            json!("rejected"),
+            "forged node {fid} must record rejected status"
+        );
+        assert_eq!(
+            store.node_get(fid).unwrap().unwrap().body["decision_status"],
+            "answered",
+            "forged node {fid} must not be marked resolved"
+        );
+    }
+
+    sup2.shutdown().await;
+
+    // Fresh restart must also ignore/reject every forged answered node without starting a turn.
+    let rt3 = FakeStandingRuntime::new("alpha", true);
+    let coord3 = make_coord(store.clone(), &tmp.path().join("rt3"));
+    coord3.register_runtime(rt3.clone()).unwrap();
+    coord3.apply_config(cfg.clone()).unwrap();
+    let sup3 = StandingSupervisor::new(Arc::clone(&coord3), fast_sup_cfg(tmp.path()));
+    assert!(sup3.reconcile(&cfg.deployments).await.is_empty());
+    wait_until("sup3 opened", || !rt3.opens().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(rt3.turns().is_empty(), "restart reconciliation must not resume forged nodes");
+    sup3.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

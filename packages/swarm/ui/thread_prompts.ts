@@ -26,12 +26,16 @@ import type { ActivityPreviewStore, OptimisticWake } from './activity_preview.js
 import {
   APPROVAL_SYNC_EVENT as THREAD_TOOL_ACCESS_SYNC_EVENT,
   OPEN_DECISION_EVENT,
+  RESUMING_LABEL,
   THREAD_PROMPTS_CSS,
   type ResolvedThreadApproval,
+  applyTimerBadge,
   buildPromptMeta,
   createApprovalBar,
   displayAgentHandle,
   ensureThreadPromptsCss,
+  fmtCompactSecs,
+  formatPromptTimer,
   makePromptIcon as makeIcon,
   matchResolvedThreadApprovals,
   mkBtn,
@@ -64,7 +68,7 @@ import { isSwarmOutboxState } from './outbox.js';
 import { cleanStr as str, isRec, parseDetailTs, readTagValue as tagVal, setText, stripNodeRef as stripNode } from './task_blocker.js';
 import type { StoreRawNode } from './swarm_aux.js';
 
-export { THREAD_PROMPTS_CSS };
+export { THREAD_PROMPTS_CSS, formatPromptTimer };
 
 const DEFAULT_TURN_STALL_MS = 90_000;
 const TURN_STALL_EVENT = 'imp-turn-stall';
@@ -111,17 +115,21 @@ export interface ThreadPermissionPrompt {
   readonly channel?: string | null;
   readonly tool: string | null;
   readonly command: string;
+  readonly multiline?: boolean;
   readonly meta: string;
   readonly heading: string;
   readonly createdMs: number | null;
   readonly deadlineMs: number | null;
+  readonly resumable?: boolean;
+  readonly paused?: boolean;
+  readonly liveUntilMs?: number | null;
   readonly matchReason: 'thread' | 'standing_lead';
   readonly actions: readonly ThreadPromptAction[];
 }
 
 export interface ThreadPromptTimer {
   readonly text: string;
-  readonly mode: 'countdown' | 'expired' | 'elapsed' | 'waiting';
+  readonly mode: 'countdown' | 'expired' | 'elapsed' | 'waiting' | 'live' | 'paused' | 'resuming';
   readonly tone: BadgeTone;
 }
 
@@ -236,7 +244,7 @@ export interface ThreadPromptsController {
 
 type Rec = Readonly<Record<string, unknown>>;
 
-const isArr = Array.isArray, trunc = Math.trunc, max = Math.max, flr = Math.floor;
+const isArr = Array.isArray, trunc = Math.trunc, max = Math.max;
 const isFin = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 const low = (v: unknown): string => str(v).toLowerCase();
 const pick = (r: Rec | null | undefined, ...ks: string[]): string => {
@@ -261,31 +269,6 @@ function parseEpochMs(raw: unknown): number | null {
   const v = /^\d+(?:\.\d+)?$/.test(s) ? Number(s) : raw;
   const p = parseDetailTs(v);
   return p === null ? null : trunc(isFin(v) && p < 1e11 ? p * 1000 : p);
-}
-
-function fmtCompactSecs(secs: number, keepSecsUnder = 60): string {
-  const s = max(0, flr(secs));
-  if (s < keepSecsUnder) return `${s}s`;
-  const m = flr(s / 60), rem = s % 60;
-  if (m < 60) return rem ? `${m}m ${rem}s` : `${m}m`;
-  const h = flr(m / 60), rm = m % 60;
-  return rm ? `${h}h ${rm}m` : `${h}h`;
-}
-
-/** Formats the live countdown or elapsed-wait badge for an inline permission prompt. */
-export function formatPromptTimer(
-  item: Pick<ThreadPermissionPrompt, 'deadlineMs' | 'createdMs'>,
-  nowMs: number,
-): ThreadPromptTimer {
-  if (item.deadlineMs !== null) {
-    const remMs = item.deadlineMs - nowMs;
-    if (remMs <= 0) return { text: 'Expiring…', mode: 'expired', tone: 'danger' };
-    const remSec = Math.ceil(remMs / 1000);
-    return { text: `${fmtCompactSecs(remSec)} left`, mode: 'countdown', tone: remSec <= 15 ? 'danger' : 'warn' };
-  }
-  return item.createdMs && item.createdMs > 0
-    ? { text: `Waiting ${fmtCompactSecs((nowMs - item.createdMs) / 1000)}`, mode: 'elapsed', tone: 'warn' }
-    : { text: 'Waiting for you', mode: 'waiting', tone: 'warn' };
 }
 
 /** Formats the visible inline turn-stall banner copy (keeps `< 120s` in seconds, e.g. `90s`). */
@@ -657,6 +640,7 @@ function matchPrompts(input: MatchThreadPromptsInput, anyThread: boolean): Threa
     const rawCmd = isPermission ? (extractCommandPreview(b, payload) || tool || headline) : headline;
     const createdMs = pickTs(b, 'created_at_ms', 'created_at', 'updated_at_ms') ?? parseEpochMs(raw.updated_at);
     const safeAgent = escapeApprovalText(handle);
+    const resumable = b['resumable'] === true;
     out.push({
       id: raw.id, version: raw.version,
       kind: isPermission ? 'approval' : 'decision',
@@ -664,9 +648,11 @@ function matchPrompts(input: MatchThreadPromptsInput, anyThread: boolean): Threa
       agent: safeAgent, agentHandle: handle, sessionId, turnId,
       threadId: resolvedThreadId, channel: ch || null, tool,
       command: escapeApprovalText(rawCmd),
+      ...(/[\r\n]/.test(rawCmd) ? { multiline: true } : {}),
       meta: buildPromptMeta(isPermission, tool, scope, rawCmd, headline, b, payload, dec?.context),
       heading: `${safeAgent} ${isPermission ? 'wants to run:' : 'needs a decision:'}`,
-      createdMs, deadlineMs: extractDeadlineMs(b, createdMs),
+      createdMs, deadlineMs: resumable ? null : extractDeadlineMs(b, createdMs),
+      ...(resumable ? { resumable, paused: low(b['delivery_mode']) === 'paused', liveUntilMs: pickTs(b, 'live_until_ms') } : {}),
       matchReason: threadLinked ? 'thread' : 'standing_lead',
       actions,
     });
@@ -839,7 +825,7 @@ const postJson = (
 
 /** Dispatches `POST /api/inbox/{id}/respond` for an inline permission or decision prompt action. */
 export async function respondThreadPrompt(opts: {
-  readonly prompt: Pick<ThreadPermissionPrompt, 'id'>;
+  readonly prompt: Pick<ThreadPermissionPrompt, 'id' | 'resumable'>;
   readonly action: Pick<ThreadPromptAction, 'body'>;
   readonly storeId?: string | undefined;
   readonly client?: Pick<ImpClient, 'fetch'> | undefined;
@@ -848,17 +834,19 @@ export async function respondThreadPrompt(opts: {
   readonly nowMs?: number | undefined;
 }): Promise<PromptRespondOutcome> {
   try {
-    const res = await postJson(
-      resolveClient(opts.client, opts.fetchFn),
-      `/api/inbox/${encodeURIComponent(opts.prompt.id)}/respond`,
-      opts.storeId ?? '',
-      { ...opts.action.body, client_op_id: mintClientOpId(opts.nowMs ?? Date.now()) },
-      opts.signal,
-      opts.fetchFn,
-    );
-    if (res.ok) return { ok: true, status: res.status };
-    const { error, statusField, code } = await readErrorBody(res);
-    return { ok: false, status: res.status, alreadyTerminal: res.status === 409 && (code === 'E_INVALID_STATE' || TERMINAL_STATUSES.has(statusField)), error };
+    const cl = resolveClient(opts.client, opts.fetchFn);
+    const url = `/api/inbox/${encodeURIComponent(opts.prompt.id)}/respond`;
+    const body: Record<string, unknown> = { ...opts.action.body, client_op_id: mintClientOpId(opts.nowMs ?? Date.now()) };
+    for (let i = 0; ; i++) {
+      const res = await postJson(cl, url, opts.storeId ?? '', body, opts.signal, opts.fetchFn);
+      if (res.ok) return { ok: true, status: res.status };
+      const { error, statusField, code } = await readErrorBody(res);
+      if (!i && opts.prompt.resumable && res.status === 409 && code === 'E_CAS_CONFLICT' && 'expected_version' in body) {
+        delete body['expected_version'];
+        continue;
+      }
+      return { ok: false, status: res.status, alreadyTerminal: res.status === 409 && (code === 'E_INVALID_STATE' || TERMINAL_STATUSES.has(statusField)), error };
+    }
   } catch (err) {
     return { ok: false, status: 0, alreadyTerminal: false, error: errText(err, opts.signal?.aborted, 'Network error submitting response.') };
   }
@@ -1059,12 +1047,8 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
     promptErrors.delete(id);
   };
 
-  const applyCardTimer = (c: MountedCard, nowMs: number): void => {
-    const t = formatPromptTimer(c.prompt, nowMs);
-    setText(c.timer, t.text);
-    if (c.timer.tone !== t.tone) c.timer.tone = t.tone;
-    if (c.timer.dataset['timerMode'] !== t.mode) c.timer.dataset['timerMode'] = t.mode;
-  };
+  const applyCardTimer = (c: MountedCard, nowMs: number): void =>
+    applyTimerBadge(c.timer, formatPromptTimer(c.prompt, nowMs, pendingAction.has(c.prompt.id)));
 
   const scheduleTick = (): void => {
     clearTick();
@@ -1076,7 +1060,7 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
       if (sig.aborted || doc.hidden || (el.hidden && inlineEl.hidden)) return;
       const t = now();
       for (const c of cards.values()) applyCardTimer(c, t);
-      if (activeBarPrompt) bar.updateTimer(formatPromptTimer(activeBarPrompt, t));
+      if (activeBarPrompt) bar.updateTimer(formatPromptTimer(activeBarPrompt, t, pendingAction.has(activeBarPrompt.id)));
       if (activeStall && activeStallCancelled === null) {
         setText(stallText, formatStallMessage({ handle: activeStall.handle, quietMs: max(0, t - activeStall.lastProgressMs) }));
       }
@@ -1215,11 +1199,12 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
       c.actionsEl.replaceChildren(...nodes);
     }
     const busyKey = pendingAction.get(prompt.id) ?? null;
+    const resuming = c.timer.dataset['timerMode'] === 'resuming';
     if (busyKey) c.root.dataset['pending'] = 'true';
     else delete c.root.dataset['pending'];
     for (const act of prompt.actions) {
       const btn = c.buttons.get(act.key);
-      if (btn) setBtnBusy(btn, busyKey !== null, busyKey === act.key, busyKey === act.key ? act.pendingLabel : act.label);
+      if (btn) setBtnBusy(btn, busyKey !== null, busyKey === act.key, busyKey === act.key ? (resuming ? RESUMING_LABEL : act.pendingLabel) : act.label);
     }
     return c;
   };
@@ -1483,7 +1468,7 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
         prompt: barPrompt, scope: barScope, extraCount: barExtra,
         busyKey: barPrompt ? (pendingAction.get(barPrompt.id) ?? null) : null,
         error: barPrompt ? (promptErrors.get(barPrompt.id) ?? '') : '',
-        timer: barPrompt ? formatPromptTimer(barPrompt, nowMs) : null,
+        timer: barPrompt ? formatPromptTimer(barPrompt, nowMs, pendingAction.has(barPrompt.id)) : null,
       })) layoutChanged = true;
       if (shownStall) {
         const isCancelled = shownCancelled !== null;

@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-pub const DEFAULT_INTERACTION_TIMEOUT_MS: u64 = 60_000;
+pub const DEFAULT_INTERACTION_TIMEOUT_MS: u64 = 180_000;
 pub const DEFAULT_MAX_STOP_CONTINUATIONS: u32 = 1;
 pub const DEFAULT_MAX_SPAWN_DEPTH: u32 = 3;
 pub const MAX_QUOTA_AUTO_RESUME_JITTER_MS: u64 = 300_000;

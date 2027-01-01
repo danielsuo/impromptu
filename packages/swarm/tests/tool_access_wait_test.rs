@@ -1995,3 +1995,239 @@ fn brokered_inbox_decision_request_does_not_wake_as_human_post_or_mention() {
         "resolving brokered interaction question must not emit spurious human_post/mention wake: {q_wakes:?}"
     );
 }
+
+#[test]
+fn paused_resumable_decision_answered_wakes_owner_once_while_live_stays_silent() {
+    // Use real 30s AttentionCap window to verify human-authored paused decision wakes bypass coalescing.
+    let st = setup_swarm_store(Vec::new(), 30_000);
+    register_human(&st, "owner");
+    register_agent(&st, "lead", &["lead"]);
+    register_agent(&st, "worker2", &["worker"]);
+    st.node_put(
+        &store_caller(),
+        NodePutReq {
+            id: Some("channel:main".into()),
+            tags: vec!["channel".into()],
+            body: json!({ "name": "main", "wake_on_human_posts": true, "lead": "agent:lead" }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    st.node_put(
+        &human_caller(),
+        NodePutReq {
+            id: Some("msg-1".into()),
+            tags: vec!["message".into(), "channel:main".into()],
+            body: json!({ "body": "run it", "channel": "main" }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+
+    let mk_answered = |id: &str, mode: &str, dec_status: &str, opt: &str, answered_by: &str| {
+        json!({
+            "inbox_kind": "decision_request",
+            "blocked_kind": "tool_access_request",
+            "status": "responded",
+            "decision_status": dec_status,
+            "resumable": true,
+            "delivery_mode": mode,
+            "interaction_id": id,
+            "session_id": "sess-lead-1",
+            "agent_id": "lead-claude",
+            "runtime_id": "claude",
+            "principal": "agent:agents",
+            "requested_by": "agent:agents",
+            "thread_id": "msg-1",
+            "channel": "main",
+            "chosen_option_id": opt,
+            "answered_by": answered_by,
+            "resolved_by": answered_by,
+            "prompt": "echo hi @worker2",
+            "resume_context": {
+                "agent_principal": "agent:lead",
+                "runtime_id": "claude",
+                "session_id": "sess-lead-1",
+                "thread_id": "msg-1",
+                "channel": "main",
+                "origin_message_id": "msg-1",
+                "tool": "Bash",
+                "scope_key": "Bash:exact:touch /tmp/x"
+            }
+        })
+    };
+    let commit_answer = |id: &str, caller: &Caller, body: Value, opt: &str| {
+        let mut seed = body.clone();
+        seed["status"] = json!("pending");
+        seed["decision_status"] = json!("open");
+        if let Some(m) = seed.as_object_mut() {
+            m.remove("chosen_option_id");
+            m.remove("answered_by");
+            m.remove("resolved_by");
+        }
+        st.node_put(
+            &agent("agents"),
+            NodePutReq {
+                id: Some(id.into()),
+                tags: vec![
+                    "inbox".into(),
+                    "decision:v1".into(),
+                    "inbox_kind:decision_request".into(),
+                    "status:pending".into(),
+                    "attention:decision".into(),
+                    "thread:msg-1".into(),
+                ],
+                body: seed,
+                expected_version: None,
+            },
+        )
+        .unwrap();
+        st.commit_as(
+            caller,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some(id.into()),
+                    tags: vec![
+                        "inbox".into(),
+                        "decision:v1".into(),
+                        "inbox_kind:decision_request".into(),
+                        "status:responded".into(),
+                        "thread:msg-1".into(),
+                    ],
+                    owner: "agent:agents".into(),
+                    body,
+                },
+                CommitOp::EmitEvent {
+                    kind: "decision.answered".into(),
+                    actor: caller.principal.clone(),
+                    target: id.into(),
+                    payload: json!({
+                        "node_id": id,
+                        "request_id": id,
+                        "status": "responded",
+                        "decision_status": "answered",
+                        "chosen_option_id": opt,
+                        "actor": caller.principal,
+                    }),
+                },
+                CommitOp::EmitEvent {
+                    kind: "decision.resolved".into(),
+                    actor: caller.principal.clone(),
+                    target: id.into(),
+                    payload: json!({
+                        "node_id": id,
+                        "request_id": id,
+                        "status": "responded",
+                        "decision_status": "answered",
+                        "chosen_option_id": opt,
+                        "resolved_by": caller.principal,
+                    }),
+                },
+            ],
+        )
+        .unwrap();
+    };
+
+    // 1. Live fast-path resolution -> ZERO wakes to lead or worker2 (RC-5 invariant).
+    let b_live = st.head_seq().unwrap();
+    commit_answer(
+        "inbox-live-1",
+        &human_caller(),
+        mk_answered("ix-live", "live", "answered", "allow_once", "human:owner"),
+        "allow_once",
+    );
+    let live_wakes: Vec<_> = wake_pairs(&st.events_since(b_live, None).unwrap())
+        .into_iter()
+        .filter(|(t, _)| t == "agent:lead" || t == "agent:worker2")
+        .collect();
+    assert!(live_wakes.is_empty(), "live resolution must emit zero agent wakes: {live_wakes:?}");
+
+    // 2. Paused resumable resolution by human -> exactly ONE tool_access_resolved wake to agent:lead
+    //    (even though principal is agent:agents and prompt mentions @worker2).
+    let b_paused = st.head_seq().unwrap();
+    commit_answer(
+        "inbox-paused-1",
+        &human_caller(),
+        mk_answered("ix-paused", "paused", "answered", "allow_once", "human:owner"),
+        "allow_once",
+    );
+    let paused_evs = st.events_since(b_paused, None).unwrap();
+    let paused_wakes: Vec<_> = wake_pairs(&paused_evs)
+        .into_iter()
+        .filter(|(t, _)| t == "agent:lead" || t == "agent:worker2")
+        .collect();
+    assert_eq!(
+        paused_wakes,
+        vec![("agent:lead".into(), WAKE_REASON_TOOL_ACCESS_RESOLVED.into())]
+    );
+    let deliver = paused_evs
+        .iter()
+        .find(|e| e.kind == EVENT_WAKE_DELIVER && e.target == "agent:lead")
+        .expect("wake.deliver");
+    assert_eq!(deliver.payload["node_id"], "inbox-paused-1");
+    assert_eq!(deliver.payload["thread_id"], "msg-1");
+    assert_eq!(deliver.payload["tool_access"]["decision"], "allow_once");
+    assert_eq!(deliver.payload["tool_access"]["resumed"], true);
+    assert_eq!(deliver.payload["tool_access"]["one_shot"], true);
+
+    // 3. Replayed decision.answered + paired wait.resolved -> ZERO duplicate wakes.
+    let b_dup = st.head_seq().unwrap();
+    st.commit_as(
+        &human_caller(),
+        &[],
+        &[CommitOp::EmitEvent {
+            kind: "decision.answered".into(),
+            actor: "human:owner".into(),
+            target: "inbox-paused-1".into(),
+            payload: json!({
+                "node_id": "inbox-paused-1",
+                "status": "responded",
+                "decision_status": "answered",
+                "chosen_option_id": "allow_once",
+            }),
+        }],
+    )
+    .unwrap();
+    st.commit_as(
+        &store_caller(),
+        &[],
+        &[CommitOp::EmitEvent {
+            kind: EVENT_WAIT_RESOLVED.into(),
+            actor: STORE_PRINCIPAL.into(),
+            target: "inbox-paused-1".into(),
+            payload: json!({
+                "node_id": "inbox-paused-1",
+                "requester": "agent:lead",
+                "resolved_by": "human:owner",
+                "reason": "decided",
+            }),
+        }],
+    )
+    .unwrap();
+    let dup_wakes: Vec<_> = wake_pairs(&st.events_since(b_dup, None).unwrap())
+        .into_iter()
+        .filter(|(t, _)| t == "agent:lead")
+        .collect();
+    assert!(dup_wakes.is_empty(), "duplicate/wait.resolved must not re-wake: {dup_wakes:?}");
+
+    // 4. Spoofed non-human actor and already-resolved decision -> ZERO wakes.
+    let b_spoof = st.head_seq().unwrap();
+    commit_answer(
+        "inbox-spoof-1",
+        &agent("worker2"),
+        mk_answered("ix-spoof", "paused", "answered", "allow_once", "agent:worker2"),
+        "allow_once",
+    );
+    commit_answer(
+        "inbox-done-1",
+        &human_caller(),
+        mk_answered("ix-done", "paused", "resolved", "deny", "human:owner"),
+        "deny",
+    );
+    let spoof_wakes: Vec<_> = wake_pairs(&st.events_since(b_spoof, None).unwrap())
+        .into_iter()
+        .filter(|(t, _)| t == "agent:lead")
+        .collect();
+    assert!(spoof_wakes.is_empty(), "spoofed/already-resolved must not wake: {spoof_wakes:?}");
+}

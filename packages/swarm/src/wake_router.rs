@@ -35,8 +35,9 @@ use crate::task_dispatch::{
     TaskDispatchConfig, EVENT_TASK_DISPATCH_RESUME, EVENT_TASK_PROMOTED, TAG_PARKED,
 };
 use crate::tool_access_wait::{
-    append_waiting_reconcile_events, extract_tool_access_resolved_wake,
-    is_brokered_inbox_interaction_node, is_tool_access_request_node, EVENT_TOOL_ACCESS_RESOLVED,
+    append_waiting_reconcile_events, extract_paused_decision_resolved_wake,
+    extract_tool_access_resolved_wake, is_brokered_inbox_interaction_node,
+    is_tool_access_request_node, EVENT_DECISION_ANSWERED, EVENT_TOOL_ACCESS_RESOLVED,
     STATE_WAITING_AOD_GLOB,
 };
 use crate::waiting::{
@@ -410,7 +411,10 @@ impl WakeRouter {
             EVENT_WAIT_OPENED => self.collect_wait_opened(&ev, sf).await,
             EVENT_WAIT_RESOLVED => self.collect_wait_resolved(&ev, sf).await,
             k if k.eq_ignore_ascii_case(EVENT_TOOL_ACCESS_RESOLVED) => {
-                self.collect_tool_access_resolved(&ev, sf).await
+                self.collect_tool_access_resolved(&ev, sf, false).await
+            }
+            k if k.eq_ignore_ascii_case(EVENT_DECISION_ANSWERED) => {
+                self.collect_tool_access_resolved(&ev, sf, true).await
             }
             _ => self.collect_custom_event(&ev, sf).await,
         }?;
@@ -1039,6 +1043,11 @@ impl WakeRouter {
             return Ok(Vec::new());
         }
         let node = read_node(sf, node_id).await?.filter(|n| !n.deleted);
+        // Brokered agent interaction nodes either unblock the live turn directly or resume via
+        // the dedicated deduplicated `tool_access_resolved` wake on `decision.answered`.
+        if node.as_ref().is_some_and(is_brokered_inbox_interaction_node) {
+            return Ok(Vec::new());
+        }
         if node.as_ref().is_some_and(is_diff_review_entity_node)
             && ev
                 .payload
@@ -1107,8 +1116,14 @@ impl WakeRouter {
         &self,
         ev: &StoreEvent,
         sf: &StateFn,
+        paused_decision: bool,
     ) -> Result<Vec<WakeCandidate>, String> {
-        let Some(wake) = extract_tool_access_resolved_wake(ev, sf).await? else {
+        let wake = if paused_decision {
+            extract_paused_decision_resolved_wake(ev, sf).await?
+        } else {
+            extract_tool_access_resolved_wake(ev, sf).await?
+        };
+        let Some(wake) = wake else {
             return Ok(Vec::new());
         };
         let scopes = node_scopes(&wake.node);

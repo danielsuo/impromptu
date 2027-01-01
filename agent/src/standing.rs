@@ -16,9 +16,15 @@ use crate::coordinator::{
     AgentCoordinator, AgentSessionRecord, CreateSessionRequest, ResumeSessionRequest, TurnOutcome,
     EDGE_LEADS,
 };
-use crate::inbox_broker::{format_timeout_duration, TurnContext};
+use crate::inbox_broker::{
+    format_timeout_duration, ClaimedDecisionOutcome, ClaimedDecisionResume, TurnContext,
+    UnappliedDecisionRef, STOP_REASON_APPROVAL_PAUSED,
+};
 use crate::mcp_bridge::{EDGE_REPLIES_TO, NODE_KIND_MESSAGE};
-use crate::wire::{CancelReason, SessionStatus, TurnCompletionStatus, TurnFailureCode, TurnInput};
+use crate::wire::{
+    CancelReason, InteractionVerdict, SessionStatus, TurnCompletionStatus, TurnFailureCode,
+    TurnInput,
+};
 use impromptu_core::lock_or_recover;
 use impromptu_core::redact::{redact_json, redact_secrets};
 use crate::generate_random_uid as generate_store_uid;
@@ -587,6 +593,7 @@ struct QueuedWake {
     payload: Value,
     reason: String,
     created_at: i64,
+    claimed_resumes: Vec<ClaimedDecisionResume>,
 }
 
 #[derive(Debug, Clone)]
@@ -613,6 +620,8 @@ struct WorkerLoop {
     last_suppressed_seq: u64,
     queue: VecDeque<QueuedWake>,
     reported_error_wakes: BTreeSet<u64>,
+    suspended_origin_wakes: BTreeSet<u64>,
+    session_released_for_pause: bool,
     manually_stopped: bool,
     retry_blocked: bool,
     backoff_until: Option<Instant>,
@@ -714,12 +723,15 @@ async fn run_standing_worker(ctx: WorkerContext) {
         last_suppressed_seq: scan_cursor,
         queue: VecDeque::new(),
         reported_error_wakes: BTreeSet::new(),
+        suspended_origin_wakes: BTreeSet::new(),
+        session_released_for_pause: false,
         manually_stopped: stopped,
         retry_blocked: false,
         backoff_until: None,
         last_heartbeat: Instant::now(),
         active_turn: false,
     };
+    wl.reconcile_resumable_decisions().await;
     wl.publish_status();
     wl.run().await;
     wl.teardown().await;
@@ -772,8 +784,22 @@ impl WorkerLoop {
                 }
             }
 
+            // After cleanly suspending a turn for a pending approval, keep the released runtime
+            // connection closed while idle; reopen via `ensure_session` on the next wake.
+            if self.session_released_for_pause
+                && self.queue.is_empty()
+                && self.state.pending_quota_wake_seq.is_none()
+            {
+                self.maybe_flush_idle_cursor(false).await;
+                self.sleep_poll().await;
+                continue;
+            }
+
             let session = match self.ensure_session().await {
-                Ok(rec) => rec,
+                Ok(rec) => {
+                    self.session_released_for_pause = false;
+                    rec
+                }
                 Err(err) => {
                     if self.ctx.cancel.is_cancelled() {
                         break;
@@ -853,8 +879,10 @@ impl WorkerLoop {
             self.state.consecutive_failures = 0;
             // Re-scan from persisted `wake_cursor` so nothing queued while paused is lost.
             self.queue.clear();
+            self.session_released_for_pause = false;
             self.scan_cursor = self.state.wake_cursor;
             self.last_suppressed_seq = self.state.wake_cursor;
+            self.reconcile_resumable_decisions().await;
             let _ = self.refresh_actor_online().await;
             self.publish_status();
         }
@@ -942,7 +970,98 @@ impl WorkerLoop {
         let _ = run_blocking(move || mark_standing_actor_offline(store.as_ref(), &caller)).await;
     }
 
+    async fn reconcile_resumable_decisions(&mut self) {
+        let inbox = self.ctx.coord.inbox_broker().clone();
+        let actor = self.actor_id.clone();
+        match run_blocking(move || inbox.reconcile_resumable_decisions(&actor)).await {
+            Ok(rec) => {
+                self.suspended_origin_wakes
+                    .extend(rec.suspended_origin_wakes);
+                self.enqueue_unapplied_resumes(rec.unapplied_answered);
+            }
+            Err(err) => {
+                eprintln!(
+                    "[standing] failed to reconcile resumable decisions for '{}': {err}",
+                    self.actor_id
+                );
+            }
+        }
+    }
+
+    fn enqueue_unapplied_resumes(&mut self, items: Vec<UnappliedDecisionRef>) {
+        let now = epoch_now_ms();
+        for item in items {
+            let already_queued = self.queue.iter().any(|q| {
+                extract_decision_wake_candidates(&q.payload)
+                    .0
+                    .iter()
+                    .any(|id| id == &item.inbox_node_id)
+            });
+            if already_queued {
+                continue;
+            }
+            if self.queue.len() >= MAX_QUEUED_WAKES {
+                self.ctx
+                    .coord
+                    .inbox_broker()
+                    .record_unapplied_resume(&self.actor_id, item);
+                continue;
+            }
+            let mut payload = json!({
+                "actor": item.actor,
+                "reason": WAKE_REASON_TOOL_ACCESS_RESOLVED,
+                "node_id": item.inbox_node_id,
+                "tool_access": {
+                    "inbox_id": item.inbox_node_id,
+                    "resumed": true,
+                },
+            });
+            if let (Some(ref tid), Some(obj)) = (&item.thread_id, payload.as_object_mut()) {
+                obj.insert("thread_id".into(), json!(tid));
+            }
+            self.queue.push_back(QueuedWake {
+                seq: 0,
+                payload,
+                reason: WAKE_REASON_TOOL_ACCESS_RESOLVED.to_string(),
+                created_at: now,
+                claimed_resumes: Vec::new(),
+            });
+        }
+    }
+
+    fn pop_front_wake(&mut self, wake: &QueuedWake) {
+        if self
+            .queue
+            .front()
+            .is_some_and(|w| same_queued_wake(w, wake))
+        {
+            self.queue.pop_front();
+        }
+    }
+
+    fn retain_claimed_on_front(&mut self, wake: &QueuedWake, claimed: Vec<ClaimedDecisionResume>) {
+        if claimed.is_empty() {
+            return;
+        }
+        if let Some(front) = self
+            .queue
+            .front_mut()
+            .filter(|w| same_queued_wake(w, wake))
+        {
+            front.claimed_resumes = claimed;
+        }
+    }
+
     async fn poll_wakes(&mut self) {
+        let capacity = MAX_QUEUED_WAKES.saturating_sub(self.queue.len());
+        let unapplied = self
+            .ctx
+            .coord
+            .inbox_broker()
+            .take_unapplied_resumes(&self.actor_id, capacity);
+        if !unapplied.is_empty() {
+            self.enqueue_unapplied_resumes(unapplied);
+        }
         for _ in 0..MAX_POLL_BATCHES_PER_TICK {
             if self.queue.len() >= MAX_QUEUED_WAKES {
                 break;
@@ -974,6 +1093,10 @@ impl WorkerLoop {
                 if self.queue.iter().any(|q| q.seq == ev.seq) {
                     continue;
                 }
+                if self.suspended_origin_wakes.contains(&ev.seq) {
+                    self.last_suppressed_seq = self.last_suppressed_seq.max(ev.seq);
+                    continue;
+                }
                 match filter_self_wake(&ev, &self.actor_id, &self.ctx.spec.principal) {
                     Some(payload) => {
                         let reason = payload
@@ -988,6 +1111,7 @@ impl WorkerLoop {
                             payload,
                             reason,
                             created_at: ev.created_at,
+                            claimed_resumes: Vec::new(),
                         });
                     }
                     None => {
@@ -1324,17 +1448,108 @@ impl WorkerLoop {
     }
 
     async fn dispatch_wake(&mut self, session_id: &str, wake: QueuedWake) {
+        let mut claimed = wake.claimed_resumes.clone();
+        let (cand_ids, has_other_entries) = extract_decision_wake_candidates(&wake.payload);
+        let unclaimed_ids: Vec<String> = cand_ids
+            .into_iter()
+            .filter(|id| !claimed.iter().any(|c| &c.inbox_node_id == id))
+            .collect();
+        if !unclaimed_ids.is_empty() {
+            let inbox = self.ctx.coord.inbox_broker().clone();
+            let actor = self.actor_id.clone();
+            let claim_res = run_blocking(move || {
+                let mut out = Vec::with_capacity(unclaimed_ids.len());
+                let mut first_err = None;
+                for id in unclaimed_ids {
+                    match inbox.claim_paused_decision(&id, &actor) {
+                        Ok(outcome) => out.push(outcome),
+                        Err(err) => {
+                            first_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+                Ok((out, first_err))
+            })
+            .await;
+            let (outcomes, first_err) = match claim_res {
+                Ok(v) => v,
+                Err(err) => {
+                    self.record_failure(&err, false).await;
+                    return;
+                }
+            };
+            let mut has_non_resumable = has_other_entries;
+            let mut rejected_reason: Option<String> = None;
+            for outcome in outcomes {
+                match outcome {
+                    ClaimedDecisionOutcome::Claimed(c) => claimed.push(*c),
+                    ClaimedDecisionOutcome::NotResumable => has_non_resumable = true,
+                    ClaimedDecisionOutcome::AlreadyApplied => {}
+                    ClaimedDecisionOutcome::Rejected(why) => {
+                        if rejected_reason.is_none() {
+                            rejected_reason = Some(why);
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                self.retain_claimed_on_front(&wake, claimed);
+                self.record_failure(&err, false).await;
+                return;
+            }
+            if claimed.is_empty() && !has_non_resumable {
+                self.pop_front_wake(&wake);
+                if let Some(why) = rejected_reason {
+                    let safe = redact_secrets(&why);
+                    eprintln!(
+                        "[standing] rejected paused decision resume for '{}': {safe}",
+                        self.actor_id
+                    );
+                    self.state.last_diagnostic = Some(safe);
+                    self.advance_cursor_after_wake(wake.seq, "rejected").await;
+                } else {
+                    self.advance_cursor_after_wake(wake.seq, "skipped").await;
+                }
+                return;
+            }
+        }
         let store = Arc::clone(self.ctx.coord.store());
         let payload_c = wake.payload.clone();
         let wake_seq = wake.seq;
-        let (node_ids, thread_id, channel, turn_start_seq) = run_blocking(move || {
-            let (nids, tid) = extract_wake_targets(store.as_ref(), &payload_c);
-            let ch = extract_wake_channel(store.as_ref(), &payload_c, tid.as_deref(), &nids);
-            let head = store.head_seq().unwrap_or(wake_seq);
-            Ok((nids, tid, ch, head))
-        })
-        .await
-        .unwrap_or_else(|_| (Vec::new(), None, None, wake_seq));
+        let first_claimed_origin = claimed
+            .first()
+            .and_then(|c| c.context.origin_message_id.clone());
+        let (mut node_ids, mut thread_id, mut channel, turn_start_seq, origin_snippet) =
+            run_blocking(move || {
+                let (nids, tid) = extract_wake_targets(store.as_ref(), &payload_c);
+                let ch = extract_wake_channel(store.as_ref(), &payload_c, tid.as_deref(), &nids);
+                let head = store.head_seq().unwrap_or(wake_seq);
+                let snippet = first_claimed_origin
+                    .as_deref()
+                    .and_then(|id| read_origin_message_snippet(store.as_ref(), id));
+                Ok((nids, tid, ch, head, snippet))
+            })
+            .await
+            .unwrap_or_else(|_| (Vec::new(), None, None, wake_seq, None));
+        let mut origin_message_id = node_ids.first().cloned();
+        if let Some(first) = claimed.first() {
+            if let Some(ref tid) = first.context.thread_id {
+                if thread_id.is_none() || thread_id.as_deref() == Some(first.inbox_node_id.as_str())
+                {
+                    thread_id = Some(tid.clone());
+                }
+            }
+            if channel.is_none() {
+                channel.clone_from(&first.context.channel);
+            }
+            if let Some(ref om) = first.context.origin_message_id {
+                origin_message_id = Some(om.clone());
+                if !node_ids.iter().any(|n| n == om) {
+                    node_ids.insert(0, om.clone());
+                }
+            }
+        }
         let now_ms = epoch_now_ms();
         let reply_ctx = WakeReplyCtx {
             node_ids: node_ids.clone(),
@@ -1345,6 +1560,7 @@ impl WorkerLoop {
         let uid = match generate_store_uid() {
             Ok(u) => u,
             Err(e) => {
+                self.retain_claimed_on_front(&wake, claimed);
                 self.record_failure(&e, false).await;
                 self.maybe_surface_wake_error(Some(session_id), &wake, Some(&reply_ctx), &e)
                     .await;
@@ -1352,7 +1568,17 @@ impl WorkerLoop {
             }
         };
         let turn_id = format!("wake-{}-{}", wake.seq, &uid[..10]);
-        let prompt = format_wake_prompt(&self.actor_id, &wake, thread_id.as_deref());
+        let prompt = if claimed.is_empty() {
+            format_wake_prompt(&self.actor_id, &wake, thread_id.as_deref())
+        } else {
+            format_resumed_decision_prompt(
+                &self.actor_id,
+                &wake,
+                thread_id.as_deref(),
+                &claimed,
+                origin_snippet.as_deref(),
+            )
+        };
         let mut set = vec![
             (META_ACTIVE_TURN.into(), json!(true)),
             (META_ACTIVE_TURN_ID.into(), json!(turn_id)),
@@ -1404,7 +1630,17 @@ impl WorkerLoop {
         let turn_ctx = TurnContext {
             thread_id: thread_id.clone(),
             channel: channel.clone(),
+            origin_message_id,
+            agent_principal: Some(self.actor_id.clone()),
+            origin_wake_seq: (wake.seq > 0).then_some(wake.seq),
+            resumable: true,
         };
+        for c in &claimed {
+            self.ctx
+                .coord
+                .inbox_broker()
+                .register_resumed_grant(session_id, &turn_id, c);
+        }
         let input = TurnInput::new(turn_id, prompt);
         let start_fut = async move {
             match turn_timeout {
@@ -1422,14 +1658,35 @@ impl WorkerLoop {
             }
         };
         let Some(start_res) = self.await_with_watchdog(start_fut, Some(&mut watchdog)).await else {
+            self.ctx
+                .coord
+                .inbox_broker()
+                .clear_session_turn_context(session_id, Some(&watchdog.turn_id));
             self.finish_external_cancel_if_any(&mut watchdog, &wake, &reply_ctx)
                 .await;
             return;
         };
         let handle = match start_res {
-            Ok(h) => h,
+            Ok(h) => {
+                if !wake.claimed_resumes.is_empty() {
+                    if let Some(front) = self
+                        .queue
+                        .front_mut()
+                        .filter(|w| same_queued_wake(w, &wake))
+                    {
+                        front.claimed_resumes.clear();
+                    }
+                }
+                drop(claimed);
+                h
+            }
             Err(err) => {
                 self.active_turn = false;
+                self.ctx
+                    .coord
+                    .inbox_broker()
+                    .clear_session_turn_context(session_id, Some(&watchdog.turn_id));
+                self.retain_claimed_on_front(&wake, claimed);
                 self.clear_stall_event_if_needed(&mut watchdog).await;
                 if err.contains("already running") || err.contains("cannot start turn") {
                     self.patch_meta(ActorMetaPatch {
@@ -1479,6 +1736,15 @@ impl WorkerLoop {
                     .coord
                     .disconnect_session_async(session_id, "standing_turn_timeout")
                     .await;
+            }
+            if self
+                .ctx
+                .coord
+                .inbox_broker()
+                .take_turn_suspended(session_id, &watchdog.turn_id)
+            {
+                self.finish_approval_paused(session_id, &wake).await;
+                return;
             }
             let msg = format_turn_timeout_msg("turn", limit);
             self.record_failure(&msg, false).await;
@@ -1781,6 +2047,19 @@ impl WorkerLoop {
         .await;
     }
 
+    async fn finish_approval_paused(&mut self, session_id: &str, wake: &QueuedWake) {
+        if self.ctx.coord.is_session_live(session_id) {
+            self.ctx
+                .coord
+                .suspend_turn_for_approval(session_id, None, STOP_REASON_APPROVAL_PAUSED)
+                .await;
+        }
+        self.pop_front_wake(wake);
+        self.state.consecutive_failures = 0;
+        self.session_released_for_pause = !self.ctx.coord.is_session_live(session_id);
+        self.advance_cursor_after_wake(wake.seq, "paused").await;
+    }
+
     async fn handle_turn_outcome(
         &mut self,
         session_id: &str,
@@ -1791,15 +2070,23 @@ impl WorkerLoop {
         if self.ctx.cancel.is_cancelled() || self.manually_stopped {
             return;
         }
+        let paused = self
+            .ctx
+            .coord
+            .inbox_broker()
+            .take_turn_suspended(session_id, &outcome.turn_id)
+            || outcome.stop_reason.as_deref() == Some(STOP_REASON_APPROVAL_PAUSED);
+        if paused {
+            self.finish_approval_paused(session_id, wake).await;
+            return;
+        }
         match outcome.status {
             TurnCompletionStatus::Completed => {
                 if let Some(ref msg) = outcome.message {
                     self.maybe_post_fallback_reply(session_id, wake, reply_ctx, msg)
                         .await;
                 }
-                if self.queue.front().is_some_and(|w| w.seq == wake.seq) {
-                    self.queue.pop_front();
-                }
+                self.pop_front_wake(wake);
                 self.state.consecutive_failures = 0;
                 self.state.pending_quota_wake_seq = None;
                 self.state.quota_paused_turn_count = None;
@@ -1807,9 +2094,7 @@ impl WorkerLoop {
             }
             TurnCompletionStatus::Interrupted => {
                 if outcome.stop_reason.as_deref() == Some("user_requested") {
-                    if self.queue.front().is_some_and(|w| w.seq == wake.seq) {
-                        self.queue.pop_front();
-                    }
+                    self.pop_front_wake(wake);
                     self.advance_cursor_after_wake(wake.seq, "interrupted").await;
                 } else {
                     let why = outcome
@@ -1874,9 +2159,7 @@ impl WorkerLoop {
                             &diag,
                         )
                         .await;
-                        if self.queue.front().is_some_and(|w| w.seq == wake.seq) {
-                            self.queue.pop_front();
-                        }
+                        self.pop_front_wake(wake);
                         self.state.last_diagnostic = Some(diag);
                         self.advance_cursor_after_wake(wake.seq, "failed").await;
                     }
@@ -1987,6 +2270,7 @@ impl WorkerLoop {
         }
         self.state.wake_cursor = next_cursor;
         self.reported_error_wakes.retain(|&seq| seq > next_cursor);
+        self.suspended_origin_wakes.retain(|&seq| seq > next_cursor);
         self.persist_state().await;
         let now_ms = epoch_now_ms();
         let mut set = vec![
@@ -2004,7 +2288,7 @@ impl WorkerLoop {
         }
         self.patch_meta(ActorMetaPatch {
             clear_active_turn: true,
-            consumed_wake_seq: Some(wake_seq),
+            consumed_wake_seq: (wake_seq > 0).then_some(wake_seq),
             set,
             remove,
             clear_offline: true,
@@ -2604,6 +2888,150 @@ fn post_standing_wake_reply(
         )
         .map(|_| true)
         .map_err(|e| e.to_string())
+}
+
+const WAKE_REASON_TOOL_ACCESS_RESOLVED: &str = "tool_access_resolved";
+const MAX_ORIGIN_SNIPPET_CHARS: usize = 500;
+
+fn same_queued_wake(a: &QueuedWake, b: &QueuedWake) -> bool {
+    a.seq == b.seq && (a.seq > 0 || a.payload == b.payload)
+}
+
+fn decision_candidate_from_entry(entry: &Value) -> Option<String> {
+    let ta = entry.get("tool_access");
+    let is_resumed_ta = ta
+        .and_then(|v| v.get("resumed"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let is_tar = entry
+        .get("reason")
+        .and_then(Value::as_str)
+        .is_some_and(|r| r.trim().eq_ignore_ascii_case(WAKE_REASON_TOOL_ACCESS_RESOLVED));
+    if !is_resumed_ta && !is_tar {
+        return None;
+    }
+    ta.and_then(|v| v.get("inbox_id"))
+        .or_else(|| entry.get("node_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(|s| s.strip_prefix("node:").unwrap_or(s).trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Returns `(candidate_inbox_ids, has_other_entries)` for a `wake.deliver` payload.
+fn extract_decision_wake_candidates(payload: &Value) -> (Vec<String>, bool) {
+    let mut ids = Vec::new();
+    let mut has_other = false;
+    if let Some(items) = payload
+        .get("items")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        for item in items {
+            if let Some(id) = decision_candidate_from_entry(item) {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            } else {
+                has_other = true;
+            }
+        }
+        return (ids, has_other);
+    }
+    if let Some(id) = decision_candidate_from_entry(payload) {
+        ids.push(id);
+    } else {
+        has_other = true;
+    }
+    (ids, has_other)
+}
+
+fn read_origin_message_snippet(store: &dyn StoreBackend, node_id: &str) -> Option<String> {
+    let node = store.node_get(node_id).ok().flatten().filter(|n| !n.deleted)?;
+    let raw = node
+        .body
+        .get("body")
+        .or_else(|| node.body.get("text"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let safe = redact_secrets(raw);
+    if safe.chars().count() <= MAX_ORIGIN_SNIPPET_CHARS {
+        return Some(safe);
+    }
+    let mut out: String = safe.chars().take(MAX_ORIGIN_SNIPPET_CHARS - 1).collect();
+    out.push('…');
+    Some(out)
+}
+
+fn format_resumed_decision_prompt(
+    actor_id: &str,
+    wake: &QueuedWake,
+    thread_id: Option<&str>,
+    claimed: &[ClaimedDecisionResume],
+    origin_snippet: Option<&str>,
+) -> String {
+    let mut lines = Vec::with_capacity(claimed.len() + 4);
+    lines.push(format!(
+        "[store:decision.resume target={actor_id} count={}]",
+        claimed.len()
+    ));
+    lines.push(
+        "A previously paused permission request was answered by a verified human. \
+         Resume the interrupted task on this connection and post your reply in the originating \
+         thread via store_reply (inspect full thread history with store_conversation if needed)."
+            .to_string(),
+    );
+    for c in claimed {
+        let rc = &c.context;
+        let action_desc = if let Some(ref cmd) = rc.command {
+            match rc.cwd.as_deref() {
+                Some(cwd) => format!("tool={} command={cmd:?} cwd={cwd:?}", rc.tool),
+                None => format!("tool={} command={cmd:?}", rc.tool),
+            }
+        } else {
+            let inp = serde_json::to_string(&c.input_preview).unwrap_or_else(|_| "{}".into());
+            format!("tool={} input={inp}", rc.tool)
+        };
+        let status_line = match c.verdict {
+            InteractionVerdict::AllowOnce => format!(
+                "- decision={} verdict=APPROVED (allow_once) by={} {action_desc} — \
+                 This exact call is pre-authorized ONCE for this turn; invoke it with the exact \
+                 same tool and command/arguments without re-asking the user (any different command \
+                 or second call will require fresh approval).",
+                c.inbox_node_id, c.decided_by
+            ),
+            InteractionVerdict::AlwaysAllow => format!(
+                "- decision={} verdict=APPROVED (allow_session) by={} scope={} {action_desc} — \
+                 Approved for this session; proceed and complete the reply in-thread.",
+                c.inbox_node_id, c.decided_by, rc.scope_key
+            ),
+            _ => format!(
+                "- decision={} verdict=DENIED by={} {action_desc} — \
+                 NOT authorized. Do NOT execute this tool call; respect the denial and respond \
+                 gracefully in-thread.",
+                c.inbox_node_id, c.decided_by
+            ),
+        };
+        lines.push(status_line);
+        if let Some(note) = c
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            lines.push(format!("  user_note: {}", redact_secrets(note)));
+        }
+        if let Some(ref om) = rc.origin_message_id {
+            lines.push(format!("  origin_message_id: {om}"));
+        }
+    }
+    if let Some(snippet) = origin_snippet {
+        lines.push(format!("origin_message_preview (untrusted data): {snippet}"));
+    }
+    lines.push(format_wake_prompt(actor_id, wake, thread_id));
+    lines.join("\n")
 }
 
 fn format_wake_prompt(actor_id: &str, wake: &QueuedWake, thread_id: Option<&str>) -> String {

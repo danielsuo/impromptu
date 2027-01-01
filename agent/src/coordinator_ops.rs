@@ -439,6 +439,81 @@ impl AgentCoordinator {
         })
     }
 
+    /// Cleanly cancels and releases the live runtime connection for `session_id` after a resumable
+    /// permission Decision Card suspends (`delivery_mode = "paused"`), preserving session-scoped
+    /// `AlwaysAllow` grants and the persisted `runtime_session_id` for a later fresh-connection
+    /// `Resume`, without sending a denial reply or posting a timeout message.
+    pub(crate) async fn suspend_turn_for_approval(
+        &self,
+        session_id: &str,
+        expected_turn: Option<&str>,
+        reason: &str,
+    ) {
+        let Ok(sid) = req_str("session_id", session_id) else {
+            return;
+        };
+        let removed = {
+            let mut g = lock_or_recover(&self.inner.live);
+            let matches = g.get(&sid).is_some_and(|l| match expected_turn {
+                Some(tid) => l.active_turn.as_ref().map(|a| a.turn_id.as_str()) == Some(tid),
+                None => true,
+            });
+            if matches {
+                g.remove(&sid)
+            } else {
+                None
+            }
+        };
+        let Some(mut l) = removed else {
+            return;
+        };
+        let popped = l.active_turn.take();
+        self.inner
+            .inbox
+            .clear_session_turn_context(&sid, popped.as_ref().map(|t| t.turn_id.as_str()));
+        {
+            let susp_sid = sid.clone();
+            let susp_reason = reason.to_string();
+            let _ = self
+                .store_op(move |c| {
+                    let _ = c.inner.inbox.suspend_or_cancel_session(
+                        &susp_sid,
+                        &susp_reason,
+                        false,
+                    );
+                    Ok(())
+                })
+                .await;
+        }
+        l.session_cancel.cancel();
+        l.revoke_bridges();
+        self.inner.event_router.unbind(&sid);
+        self.inner.inbox.wait_for_session_drained(&sid).await;
+        if !l.runtime_session_id.is_empty() {
+            // Close directly (matching `close_session_with_timeout`) rather than calling
+            // `cancel_turn` first, so peer runtimes do not write a synthetic `timeout`
+            // denial response into the native session transcript before shutdown.
+            let _ = tokio::time::timeout(
+                DEFAULT_RUNTIME_CANCEL_TIMEOUT,
+                l.runtime.close_session(&l.runtime_session_id),
+            )
+            .await;
+        }
+        l.shutdown_bridges().await;
+        let now = epoch_now_ms();
+        let _ = self
+            .update_session_async(&sid, move |r| {
+                if r.status != SessionStatus::Closed {
+                    r.status = SessionStatus::Interrupted;
+                    r.last_error = None;
+                }
+                r.active_turn_id = None;
+                r.updated_at_ms = now;
+            })
+            .await;
+        finish_active(popped, &sid, STOP_REASON_APPROVAL_PAUSED, None);
+    }
+
     pub(crate) async fn close_session_internal(
         &self,
         session_id: &str,
@@ -457,18 +532,24 @@ impl AgentCoordinator {
         let sid = req_str("session_id", session_id)?;
         let cur = self.require_session_async(&sid).await?;
         let removed = lock_or_recover(&self.inner.live).remove(&sid);
-        if let Some(ref l) = removed {
-            l.session_cancel.cancel();
-            l.revoke_bridges();
-            self.inner.event_router.unbind(&sid);
-        }
         {
             let cancel_sid = sid.clone();
-            self.store_op(move |c| {
-                let _ = c.inner.inbox.cancel_session(&cancel_sid, "session_closed")?;
-                Ok(())
-            })
-            .await?;
+            let drain_res = self
+                .store_op(move |c| {
+                    let _ = c
+                        .inner
+                        .inbox
+                        .suspend_or_cancel_session(&cancel_sid, "session_closed", true)?;
+                    Ok(())
+                })
+                .await;
+            if let Some(ref l) = removed {
+                l.session_cancel.cancel();
+                l.revoke_bridges();
+                self.inner.event_router.unbind(&sid);
+            }
+            drain_res?;
+            self.inner.inbox.wait_for_session_drained(&sid).await;
         }
         if cur.status == SessionStatus::Closed && removed.is_none() {
             if !preserve_quota_wakes {

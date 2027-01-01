@@ -1054,4 +1054,128 @@ describe('thread_prompts: inline permission matching, timers, RPCs, and 90s stal
     ]);
     bac.abort();
   });
+
+  it('renders resumable Live/Paused/Resuming states, retries CAS once on resumable bump, and hides feed Allow once on clipped/multiline commands', async () => {
+    const ab = await import('../approval_bar.ts');
+    const prompts = tp.matchThreadPermissionPrompts({
+      rootId: 'th-r',
+      nodes: [
+        mkAcpPerm('r-live', {
+          thread_id: 'th-r', resumable: true, delivery_mode: 'live',
+          live_until_ms: NOW + 120_000, created_at_ms: NOW - 4_000, timeout_ms: 180_000,
+        }, { withSessionOpt: 'always_allow', command: 'touch /tmp/ok', version: 1 }),
+        mkAcpPerm('r-elapsed', {
+          thread_id: 'th-r', resumable: true, delivery_mode: 'live',
+          live_until_ms: NOW - 1, created_at_ms: NOW - 3_000, timeout_ms: 2_000,
+        }, { withSessionOpt: 'always_allow', command: 'touch /tmp/ok' }),
+        mkAcpPerm('r-paused', {
+          thread_id: 'th-r', resumable: true, delivery_mode: 'paused',
+          live_until_ms: NOW - 3_600_000, created_at_ms: NOW - 2_000, timeout_ms: 2_000,
+        }, { withSessionOpt: 'always_allow', command: 'echo ok\nrm -rf /tmp/x', version: 2 }),
+        mkAcpPerm('r-legacy', {
+          thread_id: 'th-r', created_at_ms: NOW - 1_000, deadline_ms: NOW + 10_000,
+        }, { version: 1 }),
+      ],
+    });
+    const [pLive, pElapsed, pPaused, pLegacy] = prompts;
+    assert.equal(pLive!.deadlineMs, null);
+    assert.equal(pPaused!.deadlineMs, null);
+    assert.deepEqual(pPaused!.actions.map((a) => a.actionAttr), ['allow-once', 'allow-session', 'deny']);
+    assert.deepEqual(tp.formatPromptTimer(pLive!, NOW), { text: 'Live', mode: 'live', tone: 'warn' });
+    assert.deepEqual(tp.formatPromptTimer(pElapsed!, NOW), { text: 'Paused · will resume', mode: 'paused', tone: 'neutral' });
+    assert.deepEqual(tp.formatPromptTimer(pPaused!, NOW), { text: 'Paused · will resume', mode: 'paused', tone: 'neutral' });
+    assert.deepEqual(tp.formatPromptTimer(pPaused!, NOW, true), { text: 'Resuming…', mode: 'resuming', tone: 'accent' });
+    assert.deepEqual(tp.formatPromptTimer(pLegacy!, NOW), { text: '10s left', mode: 'countdown', tone: 'danger' });
+
+    // Resumable prompt retries once without stale expected_version (same client_op_id) on E_CAS_CONFLICT;
+    // non-resumable prompt does not retry.
+    const sent: Array<Record<string, unknown>> = [];
+    const casFetch = (async (_url: string, init?: RequestInit) => {
+      const b = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      sent.push(b);
+      if (sent.length === 1) {
+        return new Response(JSON.stringify({ code: 'E_CAS_CONFLICT', error: 'Version mismatch' }), { status: 409 });
+      }
+      return new Response(JSON.stringify({ ok: true, status: 'responded' }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const okRes = await tp.respondThreadPrompt({
+      prompt: pLive!, action: pLive!.actions[0]!, fetchFn: casFetch, nowMs: NOW,
+    });
+    assert.deepEqual(okRes, { ok: true, status: 200 });
+    assert.equal(sent.length, 2);
+    assert.equal(sent[0]!['expected_version'], 1);
+    assert.equal('expected_version' in sent[1]!, false);
+    assert.equal(sent[0]!['client_op_id'], sent[1]!['client_op_id']);
+
+    sent.length = 0;
+    const legRes = await tp.respondThreadPrompt({
+      prompt: pLegacy!, action: pLegacy!.actions[0]!, fetchFn: casFetch, nowMs: NOW,
+    });
+    assert.equal(legRes.ok, false);
+    assert.equal(sent.length, 1);
+
+    // Feed approval bar hides 1-tap Allow once (leaving Review + Deny) when .sab-cmd is multi-line or truncated,
+    // and shows Resuming… when a paused action is busy.
+    type FakeEl = EventTarget & {
+      tagName: string; className: string; dataset: Record<string, string>;
+      hidden: boolean; disabled: boolean; loading: boolean; textContent: string;
+      title: string; tone?: string; clientWidth: number; scrollWidth: number;
+      children: FakeEl[]; setAttribute: (k: string, v: string) => void;
+      append: (...ns: FakeEl[]) => void; appendChild: (n: FakeEl) => FakeEl;
+    };
+    const allEls: FakeEl[] = [];
+    const miniDoc = {
+      createElement(tag: string): FakeEl {
+        const e = Object.assign(new EventTarget(), {
+          tagName: tag.toUpperCase(), className: '', dataset: {} as Record<string, string>,
+          hidden: false, disabled: false, loading: false, textContent: '', title: '',
+          clientWidth: 0, scrollWidth: 0, children: [] as FakeEl[],
+          setAttribute() {},
+          append(...ns: FakeEl[]) { e.children.push(...ns); },
+          appendChild(n: FakeEl) { e.children.push(n); return n; },
+        });
+        allEls.push(e);
+        return e;
+      },
+    } as unknown as Document;
+    const ac = new AbortController();
+    const fired: string[] = [];
+    const bar = ab.createApprovalBar(miniDoc, {
+      signal: ac.signal,
+      onReview: () => fired.push('review'),
+      onAction: (_p, a) => fired.push(a.actionAttr),
+    });
+    const cmdEl = allEls.find((e) => e.dataset['part'] === 'approval-bar-command')!;
+    const allowBtn = allEls.find((e) => e.dataset['action'] === 'bar-allow-once')!;
+    const denyBtn = allEls.find((e) => e.dataset['action'] === 'bar-deny')!;
+    const reviewBtn = allEls.find((e) => e.dataset['action'] === 'review-approval')!;
+
+    // Fits on 1 line -> Allow once visible.
+    cmdEl.clientWidth = 300; cmdEl.scrollWidth = 120;
+    bar.update({ prompt: pLive!, scope: 'feed', extraCount: 0, busyKey: null, error: '', timer: tp.formatPromptTimer(pLive!, NOW) });
+    assert.equal(allowBtn.hidden, false);
+    assert.equal(denyBtn.hidden, false);
+    assert.equal(reviewBtn.hidden, false);
+
+    // Horizontally truncated -> Review + Deny only (and click on hidden Allow is ignored).
+    cmdEl.clientWidth = 200; cmdEl.scrollWidth = 340;
+    bar.update({ prompt: pLive!, scope: 'feed', extraCount: 0, busyKey: null, error: '', timer: tp.formatPromptTimer(pLive!, NOW) });
+    assert.equal(allowBtn.hidden, true);
+    assert.equal(denyBtn.hidden, false);
+    assert.equal(reviewBtn.hidden, false);
+    allowBtn.dispatchEvent(new Event('imp-action'));
+    assert.deepEqual(fired, []);
+
+    // Multi-line raw command (even when escapeApprovalText turns \n into \\n and width fits) -> Review + Deny only.
+    cmdEl.clientWidth = 400; cmdEl.scrollWidth = 150;
+    bar.update({ prompt: pPaused!, scope: 'feed', extraCount: 0, busyKey: null, error: '', timer: tp.formatPromptTimer(pPaused!, NOW) });
+    assert.equal(allowBtn.hidden, true);
+    assert.equal(denyBtn.hidden, false);
+
+    // Paused active-thread bar busy -> Resuming… button label.
+    bar.update({ prompt: pPaused!, scope: 'active', extraCount: 0, busyKey: 'allow_once', error: '', timer: tp.formatPromptTimer(pPaused!, NOW, true) });
+    assert.equal(allowBtn.hidden, false);
+    assert.equal(allowBtn.textContent, 'Resuming…');
+    ac.abort();
+  });
 });
