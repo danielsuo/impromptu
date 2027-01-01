@@ -40,6 +40,7 @@ pub(crate) const EVENT_TOOL_ACCESS_RESOLVED: &str = "tool_access.resolved";
 /// Store-scoped hook to flip `owned = false` on `state:store:swarm.waiting.aod.task.*` over RPC.
 pub(crate) const EVENT_TRACE_WAIT_CLAIMED: &str = "trace.wait_claimed";
 pub(crate) const INBOX_KIND_TOOL_ACCESS_REQUEST: &str = "tool_access_request";
+const INBOX_KIND_DECISION_REQUEST: &str = "decision_request";
 pub(crate) const STATE_WAITING_AOD_GLOB: &str = "swarm.waiting.aod.*";
 pub(crate) const AWAITING_TOOL_ACCESS_SUMMARY: &str =
     "paused awaiting pending tool_access_request approval";
@@ -197,6 +198,30 @@ pub(crate) fn is_tool_access_request_node(node: &Node) -> bool {
         (Some(k), None) | (None, Some(k)) => k.eq_ignore_ascii_case(INBOX_KIND_TOOL_ACCESS_REQUEST),
         (None, None) => false,
     }
+}
+
+/// Returns `true` for canonical `inbox` `decision_request` nodes owned by a live agent
+/// interaction broker (`blocked_kind == "tool_access_request"` or non-empty `interaction_id`
+/// paired with `session_id`), whose resolution unblocks the active turn directly rather than
+/// representing a new human Chat post or prose-mention source.
+pub(crate) fn is_brokered_inbox_interaction_node(node: &Node) -> bool {
+    if node.deleted
+        || !node.has_tag(TAG_INBOX)
+        || node.has_tag(TAG_TASK)
+        || node.has_tag(TAG_GOAL)
+        || node.has_tag(TAG_KNOWLEDGE)
+    {
+        return false;
+    }
+    if !non_empty_str(&node.body, "inbox_kind")
+        .is_some_and(|k| k.eq_ignore_ascii_case(INBOX_KIND_DECISION_REQUEST))
+    {
+        return false;
+    }
+    non_empty_str(&node.body, "blocked_kind")
+        .is_some_and(|k| k.eq_ignore_ascii_case(INBOX_KIND_TOOL_ACCESS_REQUEST))
+        || (non_empty_str(&node.body, "interaction_id").is_some()
+            && non_empty_str(&node.body, "session_id").is_some())
 }
 
 pub(crate) fn is_pending_tool_access_request_node(node: &Node) -> bool {

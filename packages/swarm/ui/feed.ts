@@ -530,11 +530,13 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       sig.addEventListener('abort', () => wakeAc.abort(), { once: true });
       effect(() => {
         if (provSig.value) { wakeAc.abort(); return; }
+        const cs = ctx.chromeSummary?.value;
         if (
           hd.value.derivedGoals.size
           || tq.value.items.length
           || bus.liveGoals.value.items.length
-          || (ctx.chromeSummary?.value?.waitingCount ?? 0) > 0
+          || (cs?.waitingCount ?? 0) > 0
+          || (cs?.openApprovals ?? 0) > 0
           || fc.hasFilterSig.value
           || mq.value.items.some(hasNodeWait)
           || hd.value.nodes?.some(hasNodeWait)
@@ -1192,7 +1194,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       clearActivityTimer();
 
       const anyActive = hasAnyActiveTurn(actors);
-      if (anyActive) void previewStore.version.value;
+      if (anyActive) { void previewStore.version.value; ensureProv(); }
       if (!actors.length || (!anyActive && !wakeNodes.length && !rawOptimistic.length)) {
         if (latestActivityByThread.size || latestQueueByThread.size) applyAct(EMPTY_MAP, EMPTY_MAP);
         return;

@@ -577,6 +577,7 @@ struct TurnWatchdog {
     last_progress_ms: i64,
     published_progress_ms: i64,
     stalled: bool,
+    waiting_interaction: bool,
     external_cancel: Option<CancelReason>,
 }
 
@@ -1395,6 +1396,7 @@ impl WorkerLoop {
             last_progress_ms: now_ms,
             published_progress_ms: now_ms,
             stalled: false,
+            waiting_interaction: false,
             external_cancel: None,
         };
         let coord = Arc::clone(&self.ctx.coord);
@@ -1612,13 +1614,43 @@ impl WorkerLoop {
         };
         if waiting {
             // Pause and reset the stall clock while a permission/decision card is actively
-            // counting down so the user is not shown a duplicate stall banner.
+            // counting down so the user is not shown a duplicate stall banner, and surface
+            // `active_phase = "waiting"` so Chat shows "waiting for approval…" instead of
+            // "thinking…".
             wd.last_progress_at = now_inst;
             wd.last_progress_ms = now_ms;
             if wd.stalled {
                 self.clear_turn_stall(wd, now_ms).await;
             }
+            if !wd.waiting_interaction {
+                wd.waiting_interaction = true;
+                wd.published_progress_ms = now_ms;
+                self.patch_meta(ActorMetaPatch {
+                    set: vec![
+                        (META_ACTIVE_PHASE.into(), json!("waiting")),
+                        (META_ACTIVE_LAST_PROGRESS_MS.into(), json!(now_ms)),
+                    ],
+                    touch_heartbeat: true,
+                    ..Default::default()
+                })
+                .await;
+            }
             return;
+        }
+        if wd.waiting_interaction {
+            wd.waiting_interaction = false;
+            wd.last_progress_at = now_inst;
+            wd.last_progress_ms = now_ms;
+            wd.published_progress_ms = now_ms;
+            self.patch_meta(ActorMetaPatch {
+                set: vec![
+                    (META_ACTIVE_PHASE.into(), json!("thinking")),
+                    (META_ACTIVE_LAST_PROGRESS_MS.into(), json!(now_ms)),
+                ],
+                touch_heartbeat: true,
+                ..Default::default()
+            })
+            .await;
         }
         if let Some((at, ms)) = snap_progress {
             if at > wd.last_progress_at {

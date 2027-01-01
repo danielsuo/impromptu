@@ -36,7 +36,8 @@ use crate::task_dispatch::{
 };
 use crate::tool_access_wait::{
     append_waiting_reconcile_events, extract_tool_access_resolved_wake,
-    is_tool_access_request_node, EVENT_TOOL_ACCESS_RESOLVED, STATE_WAITING_AOD_GLOB,
+    is_brokered_inbox_interaction_node, is_tool_access_request_node, EVENT_TOOL_ACCESS_RESOLVED,
+    STATE_WAITING_AOD_GLOB,
 };
 use crate::waiting::{
     node_wait_requester, WaitTarget, WaitTargetKind, EVENT_WAIT_OPENED, EVENT_WAIT_RESOLVED,
@@ -1903,6 +1904,7 @@ fn is_human_feedback_task(node: &Node) -> bool {
 fn suppresses_prose_mentions(node: &Node, actor: &str) -> bool {
     has_tag(&node.tags, TAG_FEEDBACK)
         || is_tool_access_request_node(node)
+        || is_brokered_inbox_interaction_node(node)
         || is_diff_review_entity_node(node)
         || node.id.starts_with("channel:")
         || has_tag(&node.tags, "channel")

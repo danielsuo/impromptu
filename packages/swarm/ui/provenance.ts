@@ -1319,7 +1319,7 @@ export interface PaneProvenanceOptions {
   readonly doc: Document;
   readonly host: HTMLElement;
   readonly feed: ParentNode;
-  readonly ctx: Pick<WidgetContext, 'state' | 'dispatch' | 'signal' | 'owner'>;
+  readonly ctx: Pick<WidgetContext, 'state' | 'dispatch' | 'signal' | 'owner'> & Partial<Pick<WidgetContext, 'chromeSummary'>>;
   readonly bus: SwarmSharedBus;
   readonly getThread: () => string;
   readonly getSelf: () => string;
@@ -1486,6 +1486,27 @@ export function bindFeedProvenance(opts: PaneProvenanceOptions) {
         if (preserveBottom ? preserveBottom(run) : run()) onChange();
       }, { signal: ctx.signal, owner: ctx.owner });
       wait.start(taskQuery, msgQuery, projection, historyData, provSig, onChange, preserveBottom);
+      if (!ctx.signal.aborted && typeof opts.host?.appendChild === 'function') {
+        const inboxQ = queryNodes(ctx.state, ['inbox', 'status:pending'], ctx.signal, undefined, { limit: 100 });
+        let bound = false, loading = false;
+        const wakeAc = new AbortController();
+        ctx.signal.addEventListener('abort', () => wakeAc.abort(), { once: true });
+        effect(() => {
+          if (bound || loading || !inboxQ.value.items.length) return;
+          loading = true;
+          void import('./approval_bar.js').then((m) => {
+            loading = false;
+            if (ctx.signal.aborted || bound) return;
+            bound = true;
+            wakeAc.abort();
+            void m.bindFeedApprovals({
+              doc: opts.doc, host: opts.host, ctx, bus: opts.bus, inboxQuery: inboxQ, taskQuery,
+              client: opts.client, getStoreId: opts.getStoreId, getThread: opts.getThread,
+              getMsgs: opts.getMsgs, beforeNav: opts.beforeNav, onChange, preserveBottom,
+            });
+          }, () => { loading = false; });
+        }, { signal: wakeAc.signal, owner: ctx.owner });
+      }
     },
   };
 }

@@ -22,7 +22,6 @@ import {
   fetchSwarmSnap,
   formatSwarmPartitionKey,
   getSharedOfflineCache,
-  hasWaitingTag,
   invalidateSwarmGet,
   isSwarmAuthBlocked,
   normalizeChannelParam,
@@ -656,8 +655,9 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
         } else if (op.kind === 'set_tags' || op.kind === 'put_node' || op.kind === 'delete_node') {
           const put = op.kind === 'put_node', src = put ? op.node : op, id = src.id, v = nonNeg(src.version);
           if (!id || !v) continue;
-          const tags = src.tags, th = Boolean(tags && hasWaitingTag(tags)), hw = op.kind !== 'delete_node' && th;
-          const wd = th || Boolean(op.kind === 'set_tags' && op.delta && hasWaitingTag(op.delta));
+          const hasWt = (ts: readonly string[]): boolean => ts.some((t) => t.startsWith('waiting:'));
+          const tags = src.tags, th = Boolean(tags && hasWt(tags)), hw = op.kind !== 'delete_node' && th;
+          const wd = th || Boolean(op.kind === 'set_tags' && op.delta && hasWt(op.delta));
           const prev = dVers.get(id);
           if (!prev || v >= prev.v) dVers.set(id, { v, hasWait: hw, waitDelta: wd || Boolean(prev?.waitDelta) });
         }

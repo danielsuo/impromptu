@@ -1272,7 +1272,6 @@ export type WaitingSubscribeStoreDelta = (
 
 export const WAIT_EDGES: ReadonlySet<string> = new Set(['awaits', 'derived_from', 'about', 'relates_to', 'origin', 'reply_to', 'replies_to']);
 const isWaitTag = (t: string): boolean => t.startsWith('waiting:') || t.startsWith('attention:');
-export const hasWaitingTag = (tags: readonly string[]): boolean => tags.some((t) => t.startsWith('waiting:'));
 
 /**
  * Returns `true` when a Store delta/resync can change `GET /api/waiting`, ignoring unrelated
@@ -1418,7 +1417,9 @@ export function registerWaitingStoreDelta(
       if (ev.kind === 'resync') slot.buffered.length = 0;
       return;
     }
-    const hit = ev.ops.some((o) => o.kind === 'emit_event' && (o.eventKind === 'wait.opened' || o.eventKind === 'wait.resolved'));
+    const hit = ev.ops.some((o) =>
+      (o.kind === 'emit_event' && (o.eventKind === 'wait.opened' || o.eventKind === 'wait.resolved' || o.eventKind === 'decision.requested' || o.eventKind === 'tool_access.requested'))
+      || (o.kind === 'put_node' && o.node.tags.includes('inbox') && o.node.tags.includes('status:pending')));
     if (!hit && !isWaitingRelevantDelta(ev)) return;
     if (slot.buffered.length >= 64) slot.buffered.shift();
     slot.buffered.push(ev);

@@ -24,7 +24,26 @@ import type { ImpIcon } from '@imp/components/icon.js';
 import type { ToastAction } from '@imp/components/toast.js';
 import type { ActivityPreviewStore, OptimisticWake } from './activity_preview.js';
 import {
-  adoptCssOnce,
+  APPROVAL_SYNC_EVENT as THREAD_TOOL_ACCESS_SYNC_EVENT,
+  OPEN_DECISION_EVENT,
+  THREAD_PROMPTS_CSS,
+  type ResolvedThreadApproval,
+  buildPromptMeta,
+  createApprovalBar,
+  displayAgentHandle,
+  ensureThreadPromptsCss,
+  makePromptIcon as makeIcon,
+  matchResolvedThreadApprovals,
+  mkBtn,
+  mkEl,
+  openApprovalTarget,
+  outcomeFromAction,
+  setBtnBusy,
+  syncBriefApprovalBadge,
+  syncCommandExpand,
+  syncResolvedApprovalCards,
+} from './approval_bar.js';
+import {
   cancelDecisionConfirm,
   chOf,
   emitDocEvent,
@@ -37,56 +56,26 @@ import {
   withStoreParam as withStore,
 } from './brief_sources.js';
 import { type AnyUiState, type SwarmSharedBus, enqueueSwarmMessage, queryNodes } from './bus.js';
-import { swarmFetch } from './channel_mute.js';
+import { isSwarmAuthBlocked, swarmFetch } from './channel_mute.js';
 import type { GraphMessage } from './graph.js';
 import { isAbortError } from './history_cache.js';
 import type { ActiveTurnRef, ThreadActivity, ThreadWaiting } from './message_status.js';
 import { isSwarmOutboxState } from './outbox.js';
-import { cleanStr as str, isRec, makeIcon as mkIc, parseDetailTs, readTagValue as tagVal, setText, stripNodeRef as stripNode } from './task_blocker.js';
+import { cleanStr as str, isRec, parseDetailTs, readTagValue as tagVal, setText, stripNodeRef as stripNode } from './task_blocker.js';
 import type { StoreRawNode } from './swarm_aux.js';
+
+export { THREAD_PROMPTS_CSS };
 
 const DEFAULT_TURN_STALL_MS = 90_000;
 const TURN_STALL_EVENT = 'imp-turn-stall';
-const THREAD_TOOL_ACCESS_SYNC_EVENT = 'imp-tool-access-sync';
 const THREAD_INBOX_QUERY_LIMIT = 100;
+const THREAD_HISTORY_QUERY_LIMIT = 25;
 
-const OPEN_DECISION_EVENT = 'imp:open-decision';
 const JSON_CT = 'application/json';
 const JSON_HEADERS = Object.freeze({ accept: JSON_CT, 'content-type': JSON_CT });
 const TERMINAL_STATUSES = new Set('responded approved denied resolved cancelled canceled expired dropped consumed'.split(' '));
 const CMD_PREVIEW_KEYS = 'command cmd CommandLine command_line commandLine script shell_command'.split(' ');
 const TARGET_PREVIEW_KEYS = 'path file_path url target query'.split(' ');
-
-/**
- * Logical-CSS floating-omnibox clearance (matching quota.css desktop floor) plus
- * inline permission card and 90s stall banner rules, attached once per Document
- * via `adoptedStyleSheets` so cold CSS stays unchanged.
- */
-export const THREAD_PROMPTS_CSS = `@layer widgets{
-.swarm-thread{--_th-rb:var(--imp-reserve-bottom,0px);--_th-gap:var(--imp-space-4);--_th-sgap:var(--imp-space-4);--_th-agap:var(--imp-space-2);
->imp-feed:not(:has(~ :is(.swarm-thread-activity,.swarm-thread-prompts):not([hidden]))){--imp-reserve-bottom:var(--_th-rb);.imp-feed-log{padding-block-end:calc(var(--_th-gap) + var(--_th-rb))}.imp-feed-scroll{scroll-padding-block-end:calc(var(--_th-sgap) + var(--_th-rb))}}
->imp-feed:has(~ .swarm-thread-prompts:not([hidden])){--imp-reserve-bottom:0px}
->.swarm-thread-activity{padding-block-end:calc(var(--_th-agap) + var(--_th-rb));&:has(~ .swarm-thread-prompts:not([hidden])){padding-block-end:var(--imp-space-2)}}
->.swarm-thread-prompts{position:relative;flex:none;display:flex;flex-direction:column;gap:var(--imp-space-2);inline-size:100%;min-inline-size:0;max-block-size:60%;box-sizing:border-box;padding:var(--imp-space-2) var(--imp-space-3) calc(var(--_th-gap) + var(--_th-rb));scroll-padding-block-end:calc(var(--_th-sgap) + var(--_th-rb));border-block-start:var(--imp-border-width) solid var(--imp-border-subtle);background:var(--imp-surface-1);overflow:clip auto;overscroll-behavior-y:contain;font-variant-numeric:tabular-nums lining-nums;&[hidden],& [hidden]{display:none}}}
-@media (width > 768px){.swarm-thread[data-in-shell='true']:not([data-omnibox-docked] *){--_th-rb:max(var(--imp-reserve-bottom,0px),var(--imp-space-16));--_th-gap:var(--imp-space-8);--_th-sgap:var(--imp-space-6);--_th-agap:var(--imp-space-8)}}
-.stp-sr{position:absolute;inline-size:1px;block-size:1px;overflow:hidden;white-space:nowrap;clip-path:inset(50%)}
-.swarm-thread-perm,.swarm-thread-stall{--_c:var(--imp-warn);flex:none;display:flex;flex-direction:column;gap:var(--imp-space-2);padding:var(--imp-space-3);border:var(--imp-border-width) solid color-mix(in oklab,var(--_c) 48%,var(--imp-border));border-inline-start:3px solid var(--_c);border-radius:var(--imp-radius-md);background:var(--imp-surface-2);color:var(--imp-fg);box-sizing:border-box;min-inline-size:0}
-.swarm-thread-perm{&:focus-visible{outline:2px solid var(--imp-focus-ring);outline-offset:-2px}&[data-kind='decision']{--_c:var(--imp-accent);.stp-cmd{font-family:var(--imp-font-sans);line-height:var(--imp-lh-control)}}}
-.swarm-thread-stall{padding-block:var(--imp-space-2);&[data-state='cancelled']{--_c:var(--imp-fg-muted);border-color:var(--imp-border);border-inline-start-color:var(--_c)}}
-.stp-hd,.stp-act{display:flex;align-items:center;gap:var(--imp-space-2);min-inline-size:0}
-.stp-act{flex-wrap:wrap;>imp-button{max-inline-size:100%;white-space:normal;overflow-wrap:anywhere;text-align:start}}
-.stp-ic{flex:none;color:var(--_c)}
-.stp-t,.stp-st{flex:1 1 auto;min-inline-size:0;font-size:var(--imp-fs-xs);font-weight:var(--imp-fw-semibold);line-height:var(--imp-lh-control);overflow-wrap:anywhere}
-.stp-st{font-weight:var(--imp-fw-medium)}
-.stp-tm{flex:none;white-space:nowrap}
-.stp-cmd{display:block;margin:0;padding:calc(var(--imp-space-1) + var(--imp-space-0h)) var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-sm);background:var(--imp-surface-3);font:var(--imp-fs-xs)/var(--imp-lh-code) var(--imp-font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max-block-size:6.5rem;overflow-y:auto;min-inline-size:0}
-.stp-m,.stp-e{margin:0;font-size:var(--imp-fs-2xs);line-height:var(--imp-lh-control);color:var(--imp-fg-muted);overflow-wrap:anywhere}
-.stp-e{padding:var(--imp-space-1) var(--imp-space-2);border-radius:var(--imp-radius-sm);background:var(--imp-danger-soft);color:var(--imp-on-danger-soft)}
-}`;
-
-const styledDocs = new WeakSet<Document>();
-
-const ensureThreadPromptsCss = (doc: Document): void => adoptCssOnce(doc, styledDocs, THREAD_PROMPTS_CSS);
 
 export interface ThreadPromptConfirm {
   readonly title: string;
@@ -118,6 +107,8 @@ export interface ThreadPermissionPrompt {
   readonly agentHandle: string;
   readonly sessionId: string | null;
   readonly turnId: string | null;
+  readonly threadId?: string | null;
+  readonly channel?: string | null;
   readonly tool: string | null;
   readonly command: string;
   readonly meta: string;
@@ -579,14 +570,9 @@ export function buildLinkedDecisionAction(o: {
   };
 }
 
-/**
- * Selects unresolved inline permission / decision prompts scoped to the open Chat thread:
- * (a) explicitly linked to `rootId`, or (b) unbound standing `lead`/`lead-*` permission
- * prompts (no `task_id`, no `thread_id`) while a matching standing lead is active/waiting here.
- */
-export function matchThreadPermissionPrompts(input: MatchThreadPromptsInput): ThreadPermissionPrompt[] {
+function matchPrompts(input: MatchThreadPromptsInput, anyThread: boolean): ThreadPermissionPrompt[] {
   const rootId = input.rootId.trim();
-  if (!rootId || input.nodes.length === 0) return [];
+  if ((!anyThread && !rootId) || input.nodes.length === 0) return [];
   const threadCh = str(input.threadChannel).toLowerCase();
   const taskById = new Map<string, StoreRawNode>();
   for (const t of input.tasks ?? []) {
@@ -615,18 +601,21 @@ export function matchThreadPermissionPrompts(input: MatchThreadPromptsInput): Th
     const isToolReq = ik === 'tool_access_request' || ik === 'agent_permission';
     if (!isDecReq && !isToolReq) continue;
     const isPermission = isToolReq || low(b['blocked_kind']) === 'tool_access_request';
+    if (anyThread && !isPermission) continue;
 
-    const threadLinked = nodeThreadId
-      ? nodeThreadId === rootId
-      : Boolean(originMsgId && isMessageInThread(originMsgId, rootId, input.messagesById));
-    if ((nodeThreadId || originMsgId) && !threadLinked) continue;
+    const om = !nodeThreadId && originMsgId ? input.messagesById?.get(originMsgId) : undefined;
+    const resolvedThreadId = nodeThreadId || (om ? (om.rootId ?? om.replyTo ?? om.id) : originMsgId) || null;
+    const threadLinked = anyThread
+      ? Boolean(resolvedThreadId)
+      : (nodeThreadId ? nodeThreadId === rootId : Boolean(originMsgId && isMessageInThread(originMsgId, rootId, input.messagesById)));
+    if (!anyThread && (nodeThreadId || originMsgId) && !threadLinked) continue;
 
     if (taskId) {
       if (!threadLinked) continue;
       const tn = taskById.get(taskId);
       if (tn) {
         const tThread = stripNode(pick(tn.body, 'origin_thread_id', 'thread_id'));
-        if (isFlywheelTask(tn) || isCosTask(tn) || (tThread && tThread !== rootId)) continue;
+        if (isFlywheelTask(tn) || isCosTask(tn) || (!anyThread && tThread && tThread !== rootId)) continue;
       }
     }
 
@@ -635,15 +624,18 @@ export function matchThreadPermissionPrompts(input: MatchThreadPromptsInput): Th
     const actorRaw = str(b['agent_id']) || str(m?.['agent_id']) || pick(b, 'requested_by', 'requester', 'principal') || raw.owner;
     const sessionId = str(b['session_id']) || str(m?.['session_id']) || null;
     const turnId = str(b['turn_id']) || str(m?.['turn_id']) || null;
-    const handle = bareHandle(actorRaw) || 'agent';
+    const rawHandle = bareHandle(actorRaw) || 'agent';
+    const handle = displayAgentHandle(rawHandle, b, m);
+    const ch = low(chOf(raw));
 
     if (!threadLinked) {
       if (!isPermission || taskId || !isStandingLeadActor(actorRaw)) continue;
-      const ch = low(chOf(raw));
-      if (ch && threadCh && ch !== threadCh) continue;
-      const [ah, as, os, oh] = (presence ??= collectLeadPresence(rootId, input.actors, input.activity, input.messagesById));
-      if (sessionId && os.has(sessionId)) continue;
-      if (!(sessionId && as.has(sessionId)) && !ah.has(handle) && !(ah.has('lead') && !oh.has(handle))) continue;
+      if (!anyThread) {
+        if (ch && threadCh && ch !== threadCh) continue;
+        const [ah, as, os, oh] = (presence ??= collectLeadPresence(rootId, input.actors, input.activity, input.messagesById));
+        if (sessionId && os.has(sessionId)) continue;
+        if (!(sessionId && as.has(sessionId)) && !ah.has(rawHandle) && !ah.has(handle) && !(ah.has('lead') && !oh.has(rawHandle))) continue;
+      }
     }
 
     let actions: ThreadPromptAction[];
@@ -663,20 +655,16 @@ export function matchThreadPermissionPrompts(input: MatchThreadPromptsInput): Th
     const scope = str(payload?.['scope']) || str(b['scope']);
     const headline = dec?.headline || pick(b, 'title', 'prompt') || tool || 'Permission request';
     const rawCmd = isPermission ? (extractCommandPreview(b, payload) || tool || headline) : headline;
-    const reason = isPermission ? (str(payload?.['reason']) || str(b['reason'])) : (dec?.context || str(b['context']));
-    const metaParts: string[] = [];
-    if (isPermission) for (const [k, v] of [['Tool', tool], ['Scope', scope]] as const) if (v && v !== rawCmd) metaParts.push(`${k}: ${escapeApprovalText(v)}`);
-    if (reason && reason !== rawCmd && reason !== headline) metaParts.push(escapeApprovalText(reason));
-
     const createdMs = pickTs(b, 'created_at_ms', 'created_at', 'updated_at_ms') ?? parseEpochMs(raw.updated_at);
     const safeAgent = escapeApprovalText(handle);
     out.push({
       id: raw.id, version: raw.version,
       kind: isPermission ? 'approval' : 'decision',
       protocol: isDecReq ? 'decision' : 'tool_access',
-      agent: safeAgent, agentHandle: handle, sessionId, turnId, tool,
+      agent: safeAgent, agentHandle: handle, sessionId, turnId,
+      threadId: resolvedThreadId, channel: ch || null, tool,
       command: escapeApprovalText(rawCmd),
-      meta: metaParts.join(' · '),
+      meta: buildPromptMeta(isPermission, tool, scope, rawCmd, headline, b, payload, dec?.context),
       heading: `${safeAgent} ${isPermission ? 'wants to run:' : 'needs a decision:'}`,
       createdMs, deadlineMs: extractDeadlineMs(b, createdMs),
       matchReason: threadLinked ? 'thread' : 'standing_lead',
@@ -687,6 +675,19 @@ export function matchThreadPermissionPrompts(input: MatchThreadPromptsInput): Th
   out.sort((a, b) => (a.createdMs ?? 0) - (b.createdMs ?? 0) || a.id.localeCompare(b.id));
   return out;
 }
+
+/**
+ * Selects unresolved inline permission / decision prompts scoped to the open Chat thread:
+ * (a) explicitly linked to `rootId`, or (b) unbound standing `lead`/`lead-*` permission
+ * prompts (no `task_id`, no `thread_id`) while a matching standing lead is active/waiting here.
+ */
+export const matchThreadPermissionPrompts = (input: MatchThreadPromptsInput): ThreadPermissionPrompt[] =>
+  matchPrompts(input, false);
+
+/** Selects all unresolved Chat-eligible permission approvals across threads for the feed bar and badges. */
+export const matchPendingChatApprovals = (
+  input: Pick<MatchThreadPromptsInput, 'nodes' | 'messagesById' | 'tasks' | 'resolvedVersions'>,
+): ThreadPermissionPrompt[] => matchPrompts({ ...input, rootId: '' }, true);
 
 /** Parses an `imp-turn-stall` CustomEvent detail into a normalized signal or clear marker. */
 export function parseTurnStallEvent(
@@ -966,27 +967,6 @@ interface MountedCard {
   prompt: ThreadPermissionPrompt;
 }
 
-const mkEl = <T extends HTMLElement>(doc: Document, tag: string, cls: string, part?: string, role?: string): T => {
-  const e = doc.createElement(tag) as T;
-  e.className = cls;
-  if (part) e.dataset['part'] = part;
-  if (role) e.setAttribute('role', role);
-  return e;
-};
-const mkBtn = (doc: Document, action: string, label: string, variant: ButtonVariant): ImpButton => {
-  const b = Object.assign(doc.createElement('imp-button') as ImpButton, { size: 'sm' as const, variant, textContent: label });
-  b.dataset['action'] = action;
-  return b;
-};
-const setBtnBusy = (b: ImpButton, dis: boolean, loading: boolean, label: string): void => {
-  b.disabled = dis; b.loading = loading; setText(b, label);
-};
-const makeIcon = (doc: Document, name: 'shield-alert' | 'alert-triangle'): ImpIcon => {
-  const ic = mkIc(doc, name);
-  ic.className = 'stp-ic';
-  return ic;
-};
-
 /**
  * Binds the inline permission card stack + 90s turn-stall banner to a `swarm.thread` pane.
  * Opens the bounded `['inbox', 'status:pending']` query lazily only once a thread is open.
@@ -1015,9 +995,24 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
   const retryBtn = mkBtn(doc, 'retry-turn', 'Retry', 'primary');
   const dismissBtn = mkBtn(doc, 'dismiss-stall', 'Dismiss', 'ghost');
   dismissBtn.hidden = true;
+  const inlineEl = mkEl<HTMLDivElement>(doc, 'div', 'swarm-thread-inline-prompts', 'thread-inline-prompts');
+  inlineEl.setAttribute('aria-live', 'off');
+  inlineEl.hidden = true;
+  const bar = createApprovalBar(doc, {
+    signal: sig,
+    onReview: (p, scope) => {
+      if (scope === 'active') {
+        const c = cards.get(p.id);
+        if (c) { c.root.scrollIntoView?.({ block: 'nearest' }); c.root.focus?.({ preventScroll: true }); }
+      } else {
+        openApprovalTarget(doc, bus, ctx, p, opts.getStoreId());
+      }
+    },
+    onAction: (p, act, opener) => submitPromptAction(p, act, opener),
+  });
   stallActions.append(cancelBtn, retryBtn, dismissBtn);
   stallEl.append(stallHead, stallErr, stallActions);
-  el.append(srEl, stallEl);
+  el.append(srEl, bar.el, stallEl);
 
   const activitySig = signal<ThreadActivitySnapshot | null>(null);
   const uiRev = signal(0);
@@ -1025,6 +1020,8 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
   const bump = (): void => { uiRev.value = uiRev.peek() + 1; };
 
   const cards = new Map<string, MountedCard>();
+  const resolvedCards = new Map<string, ImpDecisionCard>();
+  const optimisticResolved = new Map<string, ResolvedThreadApproval>();
   const resolvedVersions = new Map<string, number>();
   const pendingAction = new Map<string, string>();
   const promptErrors = new Map<string, string>();
@@ -1032,22 +1029,28 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
   const observedProgressMs = new Map<string, number>();
   const dismissedStalls = new Set<string>();
   const cancelledStalls = new Map<string, { readonly stall: ThreadTurnStall; readonly mode: 'turn_cancel' | 'stop'; readonly rootId: string }>();
+  const badgeToken = {};
   let stallPending: 'cancel' | 'retry' | null = null;
   let stallError = '';
   let activeStall: ThreadTurnStall | null = null;
   let activeStallCancelled: 'turn_cancel' | 'stop' | null = null;
+  let activeBarPrompt: ThreadPermissionPrompt | null = null;
   let lastStallAnnounced = '';
   let lastPromptIds = '';
   let lastRootId = '';
   let inboxQuery: ReadonlySignal<QueryResult<NodeRecord>> | null = null;
+  let threadInboxQuery: ReadonlySignal<QueryResult<NodeRecord>> | null = null;
+  let threadInboxRoot = '';
+  let threadInboxAc: AbortController | null = null;
   let tickTimer: ReturnType<typeof setTimeout> | null = null;
   let stallTimer: ReturnType<typeof setTimeout> | null = null;
 
   const clearTick = (): void => { if (tickTimer !== null) { clearTimeout(tickTimer); tickTimer = null; } };
   const clearStallTimer = (): void => { if (stallTimer !== null) { clearTimeout(stallTimer); stallTimer = null; } };
   const clearTimers = (): void => { clearTick(); clearStallTimer(); };
+  const dropThreadQuery = (): void => { threadInboxAc?.abort(); threadInboxAc = null; threadInboxQuery = null; threadInboxRoot = ''; };
   const on = (t: EventTarget | undefined, ev: string, fn: (e: Event) => void): void => t?.addEventListener?.(ev, fn, { signal: sig });
-  sig.addEventListener('abort', clearTimers, { once: true });
+  sig.addEventListener('abort', () => { clearTimers(); dropThreadQuery(); inlineEl.remove(); }, { once: true });
 
   const markResolved = (id: string, version: number): void => {
     resolvedVersions.set(id, max(version, resolvedVersions.get(id) ?? 0));
@@ -1065,14 +1068,15 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
 
   const scheduleTick = (): void => {
     clearTick();
-    if (sig.aborted || doc.hidden || el.hidden) return;
-    const needTick = cards.size > 0 || (activeStall !== null && activeStallCancelled === null);
+    if (sig.aborted || doc.hidden || (el.hidden && inlineEl.hidden)) return;
+    const needTick = cards.size > 0 || activeBarPrompt !== null || (activeStall !== null && activeStallCancelled === null);
     if (!needTick) return;
     tickTimer = setTimeout(() => {
       tickTimer = null;
-      if (sig.aborted || doc.hidden || el.hidden) return;
+      if (sig.aborted || doc.hidden || (el.hidden && inlineEl.hidden)) return;
       const t = now();
       for (const c of cards.values()) applyCardTimer(c, t);
+      if (activeBarPrompt) bar.updateTimer(formatPromptTimer(activeBarPrompt, t));
       if (activeStall && activeStallCancelled === null) {
         setText(stallText, formatStallMessage({ handle: activeStall.handle, quietMs: max(0, t - activeStall.lastProgressMs) }));
       }
@@ -1095,7 +1099,7 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
   let pendingFocusId = pendingDecisionFocus(doc, opts.getStoreId())?.decisionId ?? '';
   const focusDecisionCard = (id: string): boolean => {
     const c = id ? cards.get(id) : undefined;
-    if (!c || el.hidden) return false;
+    if (!c || (inlineEl.hidden && el.hidden)) return false;
     pendingFocusId = '';
     pendingDecisionFocus(doc, opts.getStoreId(), id);
     c.root.scrollIntoView?.({ block: 'nearest' });
@@ -1105,7 +1109,7 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
 
   const submitPromptAction = (prompt: ThreadPermissionPrompt, action: ThreadPromptAction, opener?: HTMLElement): void => {
     if (sig.aborted || pendingAction.has(prompt.id) || confirming.has(prompt.id)) return;
-    const storeId = opts.getStoreId(), ep = ctx.state.sync?.peek().storeEpoch;
+    const storeId = opts.getStoreId(), ep = ctx.state.sync?.peek().storeEpoch, rid = opts.viewModel.peek().rootId;
     const send = (): void => {
       if (sig.aborted || pendingAction.has(prompt.id)) return;
       pendingAction.set(prompt.id, action.key);
@@ -1116,6 +1120,13 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
       }).then((res) => {
         if (sig.aborted) return;
         if (res.ok || res.alreadyTerminal) {
+          if (res.ok && prompt.kind === 'approval' && rid) {
+            optimisticResolved.set(prompt.id, {
+              ...outcomeFromAction(action), id: prompt.id, rootId: rid,
+              agent: prompt.agent, command: prompt.command, tool: prompt.tool, createdMs: prompt.createdMs,
+            });
+            if (optimisticResolved.size > 64) optimisticResolved.delete(optimisticResolved.keys().next().value!);
+          }
           markResolved(prompt.id, prompt.version);
           emitResolved(doc, prompt.id, storeId, 'swarm.thread');
         } else {
@@ -1178,6 +1189,7 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
     if (c.icon.name !== iconName) c.icon.name = iconName;
     setText(c.title, prompt.heading);
     setText(c.cmd, prompt.command);
+    syncCommandExpand(doc, c.root, c.cmd, prompt.command, sig);
     const setOpt = (e: HTMLElement, t: string) => { e.hidden = !t; setText(e, t); };
     setOpt(c.meta, prompt.meta);
     setOpt(c.err, promptErrors.get(prompt.id) ?? '');
@@ -1273,8 +1285,8 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
       if (!isRec(d) || str(d['source']) === 'swarm.thread' || str(d['kind']) !== 'resolved' || !sameStore(d)) return;
       const id = str(d['id']), cur = id ? cards.get(id) : undefined;
       if (!id) return;
-      markResolved(id, cur ? cur.prompt.version : 0);
-      if (cur) bump();
+      markResolved(id, cur ? cur.prompt.version : (activeBarPrompt?.id === id ? activeBarPrompt.version : 0));
+      if (cur || activeBarPrompt?.id === id) bump();
     });
     onDoc(OPEN_DECISION_EVENT, (ev) => {
       const d = (ev as CustomEvent<unknown>).detail;
@@ -1298,14 +1310,21 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
 
   const hideAll = (): void => {
     clearTimers();
+    dropThreadQuery();
     activeStall = null;
     activeStallCancelled = null;
+    activeBarPrompt = null;
     lastStallAnnounced = '';
     lastPromptIds = '';
-    if (el.hidden && cards.size === 0 && stallEl.hidden) return;
+    syncBriefApprovalBadge(doc, badgeToken, 0, opts.getStoreId(), ctx.chromeSummary, sig);
+    if (el.hidden && inlineEl.hidden && cards.size === 0 && resolvedCards.size === 0 && stallEl.hidden && bar.el.hidden) return;
     opts.preserveBottom(() => {
       for (const c of cards.values()) c.root.remove();
       cards.clear();
+      for (const r of resolvedCards.values()) r.remove();
+      resolvedCards.clear();
+      inlineEl.hidden = true;
+      bar.update({ prompt: null, scope: 'active', extraCount: 0, busyKey: null, error: '', timer: null });
       stallEl.hidden = true;
       el.hidden = true;
       setText(srEl, '');
@@ -1333,11 +1352,21 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
       stallPending = null;
       lastStallAnnounced = '';
       lastPromptIds = '';
+      emitDocEvent(doc, THREAD_TOOL_ACCESS_SYNC_EVENT, { kind: 'pane', source: 'swarm.thread' });
     }
     if (!inboxQuery) {
       inboxQuery = queryNodes(ctx.state, ['inbox', 'status:pending'], sig, undefined, { limit: THREAD_INBOX_QUERY_LIMIT });
     }
+    const rootTag = vm.rootId.trim().toLowerCase();
+    if (threadInboxRoot !== rootTag) {
+      dropThreadQuery();
+      threadInboxRoot = rootTag;
+      threadInboxAc = new AbortController();
+      threadInboxQuery = queryNodes(ctx.state, ['inbox', `thread:${rootTag}`], threadInboxAc.signal, undefined, { limit: THREAD_HISTORY_QUERY_LIMIT });
+    }
     const inboxNodes = inboxQuery.value.items;
+    const threadInboxNodes = threadInboxQuery ? threadInboxQuery.value.items : [];
+    const sync = ctx.state.sync?.value;
     const actors = opts.actorsQuery.value.items;
     const tasks = inboxNodes.length > 0 ? opts.taskQuery.value.items : [];
     const act = activitySig.value;
@@ -1408,20 +1437,54 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
       }
     }
 
+    const authBlocked = isSwarmAuthBlocked(sync);
+    const allApprovals = authBlocked || !inboxNodes.length
+      ? []
+      : matchPendingChatApprovals({ nodes: inboxNodes, messagesById: vm.messagesById, tasks, resolvedVersions });
+    syncBriefApprovalBadge(doc, badgeToken, allApprovals.length, opts.getStoreId(), ctx.chromeSummary, sig);
+    const activeApprovals = prompts.filter((p) => p.kind === 'approval');
+    const activeIds = new Set(activeApprovals.map((p) => p.id));
+    const otherApprovals = allApprovals.filter((p) => !activeIds.has(p.id));
+    const barPrompt = activeApprovals[0] ?? otherApprovals[0] ?? null;
+    const barScope = activeApprovals.length ? 'active' : 'other';
+    const barExtra = max(0, (activeApprovals.length + otherApprovals.length) - 1);
+    const pendingIds = new Set(prompts.map((p) => p.id));
+    const resolvedItems = matchResolvedThreadApprovals({
+      nodes: threadInboxNodes, rootId: vm.rootId, messagesById: vm.messagesById,
+      optimistic: optimisticResolved, pendingIds, extractCommand: extractCommandPreview,
+    });
+
     const nextIds = prompts.map((p) => p.id).join('\0');
     const prevIdSet = new Set(lastPromptIds ? lastPromptIds.split('\0') : []);
+    const logEl = feed.querySelector<HTMLElement>('.imp-feed-log');
+    const scEl = feed.querySelector<HTMLElement>('.imp-feed-scroll');
+    const nearBottom = !scEl || (scEl.scrollHeight - scEl.clientHeight - scEl.scrollTop <= 160);
+    const showInline = Boolean(prompts.length || resolvedItems.length);
+    const inlineInLog = Boolean(logEl);
     let newestCard: HTMLElement | null = null, layoutChanged = false;
-    const shouldShow = Boolean(prompts.length || shownStall);
-    const wasHidden = el.hidden, wasStallHidden = stallEl.hidden;
+    const shouldShow = Boolean(barPrompt || shownStall || (showInline && !inlineInLog));
+    const wasHidden = el.hidden, wasInlineHidden = inlineEl.hidden, wasStallHidden = stallEl.hidden;
 
     opts.preserveBottom(() => {
-      const keep = new Set(prompts.map((p) => p.id));
-      for (const [id, c] of cards) if (!keep.has(id)) { c.root.remove(); cards.delete(id); layoutChanged = true; }
+      if (showInline) {
+        if (logEl && inlineEl.parentElement !== logEl) { logEl.appendChild(inlineEl); layoutChanged = true; }
+        else if (!logEl && inlineEl.parentElement !== el) { el.insertBefore(inlineEl, bar.el); layoutChanged = true; }
+      }
+      for (const [id, c] of cards) if (!pendingIds.has(id)) { c.root.remove(); cards.delete(id); layoutChanged = true; }
+      const firstPending = inlineEl.querySelector('[data-part="thread-permission-card"]');
+      if (syncResolvedApprovalCards(doc, inlineEl, resolvedCards, resolvedItems, firstPending)) layoutChanged = true;
       for (const p of prompts) {
         const c = syncCard(p, nowMs);
-        if (c.root.parentElement !== el) { el.insertBefore(c.root, stallEl); layoutChanged = true; }
+        if (c.root.parentElement !== inlineEl) { inlineEl.appendChild(c.root); layoutChanged = true; }
         if (!prevIdSet.has(p.id)) newestCard = c.root;
       }
+      inlineEl.hidden = !showInline;
+      if (bar.update({
+        prompt: barPrompt, scope: barScope, extraCount: barExtra,
+        busyKey: barPrompt ? (pendingAction.get(barPrompt.id) ?? null) : null,
+        error: barPrompt ? (promptErrors.get(barPrompt.id) ?? '') : '',
+        timer: barPrompt ? formatPromptTimer(barPrompt, nowMs) : null,
+      })) layoutChanged = true;
       if (shownStall) {
         const isCancelled = shownCancelled !== null;
         stallEl.hidden = false;
@@ -1453,16 +1516,17 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
         setText(srEl, `${latest.heading} ${latest.command}`);
       }
       el.hidden = !shouldShow;
-      if (wasHidden !== el.hidden || wasStallHidden !== stallEl.hidden) layoutChanged = true;
+      if (wasHidden !== el.hidden || wasInlineHidden !== inlineEl.hidden || wasStallHidden !== stallEl.hidden) layoutChanged = true;
       return layoutChanged;
     });
 
     activeStall = shownStall;
     activeStallCancelled = shownCancelled;
+    activeBarPrompt = barPrompt;
     lastPromptIds = nextIds;
     if (pendingFocusId && focusDecisionCard(pendingFocusId)) {
       // Focused explicitly requested decision card.
-    } else if (newestCard) {
+    } else if (newestCard && nearBottom) {
       (newestCard as HTMLElement).scrollIntoView?.({ block: 'nearest' });
     }
     scheduleStallCheck(shownStall ? null : stallRes.nextCheckMs, nowMs);

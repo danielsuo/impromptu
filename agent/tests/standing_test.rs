@@ -1887,11 +1887,29 @@ async fn standing_stall_watchdog_pauses_on_permission_clears_on_progress_and_can
         "watchdog must not fire while waiting on permission: {:?}",
         actor_waiting.body["meta"]
     );
+    assert_eq!(
+        actor_waiting.body["meta"].get("active_phase"),
+        Some(&json!("waiting")),
+        "standing actor must surface active_phase=waiting while blocked on permission: {:?}",
+        actor_waiting.body["meta"]
+    );
     let p1 = coord.inbox_broker().list_pending().pop().unwrap();
+    let p1_node = store.node_get(&p1.inbox_node_id).unwrap().unwrap();
+    assert!(
+        p1_node.has_tag("thread:msg-wd"),
+        "permission inbox node must carry thread:<id> tag for thread history: {:?}",
+        p1_node.tags
+    );
     coord
         .inbox_broker()
         .resolve_as(&human, &p1.interaction_id, InteractionDecision::allow_once(&p1.interaction_id))
         .unwrap();
+    let p1_resolved = store.node_get(&p1.inbox_node_id).unwrap().unwrap();
+    assert!(
+        p1_resolved.has_tag("thread:msg-wd"),
+        "resolved permission inbox node must retain thread:<id> tag: {:?}",
+        p1_resolved.tags
+    );
     wait_until("w1 done", || {
         store.node_get("agent:lead").unwrap().is_some_and(|n| {
             n.body["meta"]["consumed_wake_seq"].as_u64().unwrap_or(0) >= w1.seq
@@ -1961,6 +1979,44 @@ async fn standing_stall_watchdog_pauses_on_permission_clears_on_progress_and_can
             .unwrap()
             .iter()
             .any(|e| e.kind == EVENT_TURN_STALLED && e.payload["stalled"] == json!(false))
+    })
+    .await;
+
+    // Mid-turn permission request transitions active_phase thinking -> waiting -> thinking.
+    open.sink
+        .emit(
+            Some(&w2_turn_id),
+            AgentEvent::InteractionRequested {
+                request: InteractionRequest {
+                    interaction_id: "ix-w2-mid".into(),
+                    title: "Run echo mid".into(),
+                    timeout_ms: Some(10_000),
+                    payload: InteractionPayload::Permission {
+                        tool_name: "Bash".into(),
+                        door: DoorClass::OneWay,
+                        scope: None,
+                        input_preview: json!({ "command": "echo mid" }),
+                        reason: Some("mid-turn check".into()),
+                    },
+                },
+            },
+        )
+        .await
+        .unwrap();
+    wait_until("w2 active_phase=waiting", || {
+        store.node_get("agent:lead").unwrap().is_some_and(|n| {
+            n.body["meta"].get("active_phase") == Some(&json!("waiting"))
+        })
+    })
+    .await;
+    coord
+        .inbox_broker()
+        .resolve_as(&human, "ix-w2-mid", InteractionDecision::deny("ix-w2-mid", "nope"))
+        .unwrap();
+    wait_until("w2 active_phase=thinking after resolve", || {
+        store.node_get("agent:lead").unwrap().is_some_and(|n| {
+            n.body["meta"].get("active_phase") == Some(&json!("thinking"))
+        })
     })
     .await;
 

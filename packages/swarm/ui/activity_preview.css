@@ -13,7 +13,7 @@
     .swarm-entry-status {
       flex: 1;
       min-inline-size: 0;
-      max-inline-size: 28ch;
+      max-inline-size: 32ch;
       margin-inline-start: auto;
       color: var(--imp-accent);
       font-weight: var(--imp-fw-medium);
@@ -22,6 +22,9 @@
       &[data-phase='looking'] {
         color: var(--imp-fg-muted);
         font-weight: var(--imp-fw-regular);
+      }
+      &[data-phase='waiting'] {
+        color: var(--imp-warn);
       }
       &:not([hidden])+imp-button {
         border-inline-start: var(--imp-border-width) solid var(--imp-border-subtle);

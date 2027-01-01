@@ -1860,3 +1860,138 @@ workspace_mode = "none"
     assert_eq!(rec3.consecutive_failures, 1);
     assert!(!rec3.role_slots.values().next().unwrap().awaiting_tool_access);
 }
+
+#[test]
+fn brokered_inbox_decision_request_does_not_wake_as_human_post_or_mention() {
+    let st = setup_swarm_store(Vec::new(), 0);
+    register_human(&st, "owner");
+    register_agent(&st, "lead", &["lead"]);
+    register_agent(&st, "worker2", &["worker"]);
+    st.node_put(
+        &store_caller(),
+        NodePutReq {
+            id: Some("channel:main".into()),
+            tags: vec!["channel".into()],
+            body: json!({
+                "name": "main",
+                "wake_on_human_posts": true,
+                "lead": "agent:lead",
+            }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+
+    let inbox_id = "inbox-sess-lead-1-ix-1";
+    let before_open = st.head_seq().unwrap();
+    let open_body = json!({
+        "inbox_kind": "decision_request",
+        "blocked_kind": "tool_access_request",
+        "status": "pending",
+        "decision_status": "open",
+        "interaction_id": "ix-1",
+        "session_id": "sess-lead-1",
+        "agent_id": "lead-claude",
+        "runtime_id": "claude",
+        "principal": "agent:lead",
+        "requested_by": "agent:lead",
+        "thread_id": "msg-1",
+        "channel": "main",
+        "title": "Run shell command",
+        "prompt": "echo hi @lead @worker2",
+        "context": "Agent 'lead-claude' requested permission for @lead and @worker2",
+        "payload": {
+            "tool_name": "Bash",
+            "input_preview": { "command": "echo hi @lead @worker2" }
+        }
+    });
+    st.node_put(
+        &agent("lead"),
+        NodePutReq {
+            id: Some(inbox_id.into()),
+            tags: vec![
+                "inbox".into(),
+                "decision:v1".into(),
+                "inbox_kind:decision_request".into(),
+                "status:pending".into(),
+                "attention:decision".into(),
+                "thread:msg-1".into(),
+            ],
+            body: open_body.clone(),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    let open_wakes = wake_pairs(&st.events_since(before_open, None).unwrap());
+    assert!(
+        open_wakes.iter().all(|(t, _)| t != "agent:lead" && t != "agent:worker2"),
+        "opening brokered permission decision must not wake agents via prose mentions: {open_wakes:?}"
+    );
+
+    // Human clicks Allow once (PatchNode / PutNode transitioning to responded).
+    let before_resolve = st.head_seq().unwrap();
+    let mut resolved_body = open_body;
+    resolved_body["status"] = json!("responded");
+    resolved_body["decision_status"] = json!("answered");
+    resolved_body["chosen_option_id"] = json!("allow_once");
+    resolved_body["answered_by"] = json!("human:owner");
+    resolved_body["text"] = json!("allow_once @worker2");
+    st.node_put(
+        &human_caller(),
+        NodePutReq {
+            id: Some(inbox_id.into()),
+            tags: vec![
+                "inbox".into(),
+                "decision:v1".into(),
+                "inbox_kind:decision_request".into(),
+                "status:responded".into(),
+                "thread:msg-1".into(),
+            ],
+            body: resolved_body,
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    let resolve_wakes = wake_pairs(&st.events_since(before_resolve, None).unwrap());
+    assert!(
+        resolve_wakes
+            .iter()
+            .all(|(t, r)| (t != "agent:lead" && t != "agent:worker2") || (r != "human_post" && r != "mention")),
+        "resolving brokered permission decision must not emit spurious human_post/mention wake: {resolve_wakes:?}"
+    );
+
+    // Also cover non-permission brokered interaction (question with interaction_id + session_id).
+    let q_id = "inbox-sess-lead-1-ix-q";
+    let before_q = st.head_seq().unwrap();
+    st.node_put(
+        &human_caller(),
+        NodePutReq {
+            id: Some(q_id.into()),
+            tags: vec![
+                "inbox".into(),
+                "decision:v1".into(),
+                "inbox_kind:decision_request".into(),
+                "status:responded".into(),
+            ],
+            body: json!({
+                "inbox_kind": "decision_request",
+                "blocked_kind": "input_request",
+                "status": "responded",
+                "decision_status": "answered",
+                "interaction_id": "ix-q",
+                "session_id": "sess-lead-1",
+                "channel": "main",
+                "text": "yes @lead",
+            }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    let q_wakes = wake_pairs(&st.events_since(before_q, None).unwrap());
+    assert!(
+        q_wakes
+            .iter()
+            .all(|(t, r)| t != "agent:lead" || (r != "human_post" && r != "mention")),
+        "resolving brokered interaction question must not emit spurious human_post/mention wake: {q_wakes:?}"
+    );
+}

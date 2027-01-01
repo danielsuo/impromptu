@@ -112,16 +112,19 @@ pub enum ActivityPhase {
     Working,
     /// Reviewer agent is actively executing a review turn on the thread or a linked task.
     Reviewing,
+    /// Agent turn is paused waiting on a human permission/interaction approval.
+    Waiting,
 }
 
 impl ActivityPhase {
-    /// Canonical lowercase wire label (`"looking"`, `"thinking"`, `"working"`, or `"reviewing"`).
+    /// Canonical lowercase wire label (`"looking"`, `"thinking"`, `"working"`, `"reviewing"`, or `"waiting"`).
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Looking => "looking",
             Self::Thinking => "thinking",
             Self::Working => "working",
             Self::Reviewing => "reviewing",
+            Self::Waiting => "waiting",
         }
     }
 
@@ -132,6 +135,7 @@ impl ActivityPhase {
             "thinking" => Some(Self::Thinking),
             "working" => Some(Self::Working),
             "reviewing" => Some(Self::Reviewing),
+            "waiting" => Some(Self::Waiting),
             _ => None,
         }
     }
@@ -139,10 +143,11 @@ impl ActivityPhase {
     /// Precedence rank when merging multiple signals for the same agent (lower is stronger).
     const fn tie_rank(self) -> u8 {
         match self {
-            Self::Working => 0,
-            Self::Reviewing => 1,
-            Self::Thinking => 2,
-            Self::Looking => 3,
+            Self::Waiting => 0,
+            Self::Working => 1,
+            Self::Reviewing => 2,
+            Self::Thinking => 3,
+            Self::Looking => 4,
         }
     }
 }

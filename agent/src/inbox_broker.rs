@@ -714,11 +714,18 @@ impl InboxBroker {
                     ]),
                 );
             }
+            let attempt_tags = if let Some(ref th) = attempt_thread_id {
+                let mut with_thread = inbox_tags.clone();
+                with_thread.push(format!("thread:{th}"));
+                normalize_tags(&with_thread).unwrap_or_else(|_| inbox_tags.clone())
+            } else {
+                inbox_tags.clone()
+            };
             let mut ops = vec![
                 CommitOp::PutNode {
                     id: Some(inbox_node_id.clone()),
                     owner: self.caller.principal.clone(),
-                    tags: inbox_tags.clone(),
+                    tags: attempt_tags,
                     body: inbox_body,
                 },
                 CommitOp::PutEdge {

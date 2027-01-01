@@ -16,7 +16,7 @@ use crate::conversation::{
 use crate::edges::{is_non_post_node, is_valid_plugin_channel_name};
 use crate::store_util::{has_tag, read_node};
 use crate::task_shepherd::{is_scoped_pm_shepherd_node, ROLE_PM};
-use crate::tool_access_wait::is_tool_access_request_node;
+use crate::tool_access_wait::{is_brokered_inbox_interaction_node, is_tool_access_request_node};
 use impromptu_core::StateFn;
 use impromptu_core::state::owned_agent_namespace_owner;
 use impromptu_core::state::{
@@ -270,6 +270,7 @@ fn is_human_authored_post_base(node: &Node, text: &str) -> bool {
     if node.deleted
         || is_non_post_node(node)
         || is_tool_access_request_node(node)
+        || is_brokered_inbox_interaction_node(node)
         || node.id.starts_with("channel:")
         || NON_HUMAN_POST_TAGS.iter().any(|t| has_tag(&node.tags, t))
         || is_auto_audit_feedback(node)

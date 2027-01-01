@@ -622,6 +622,15 @@ describe('Swarm Chat Thread inline permission card, 90s stall banner & omnibox c
       await setVp(w, h, mob, scheme);
       const ov = await checkOverflow();
       for (const [sel, px] of Object.entries(ov)) assert.equal(px, 0, `${w}x${h} ${scheme} perm overflow on ${sel}: ${px}px`);
+      if (mob) {
+        const smallBar = await ev<Array<{ action: string; w: number; h: number }>>(`
+          return [...document.querySelectorAll('.swarm-approval-bar imp-button:not([hidden])')].map((b) => {
+            const r = b.getBoundingClientRect();
+            return { action: b.dataset.action || '', w: Math.round(r.width), h: Math.round(r.height) };
+          }).filter((x) => x.w < 44 || x.h < 44);
+        `);
+        assert.deepEqual(smallBar, [], `${w}x${h} ${scheme} approval bar hit targets < 44px`);
+      }
       await shot(`${w}x${h}_${scheme}_perm`);
     }
 
@@ -712,6 +721,85 @@ describe('Swarm Chat Thread inline permission card, 90s stall banner & omnibox c
     assert.equal(denyRes.calls[1]!.url, '/api/inbox/inb-2/respond');
     assert.equal(denyRes.calls[1]!.body['option_id'], 'deny');
     assert.equal(denyRes.remaining, 0);
+
+    // 3b. Verify resolved Allowed/Denied receipts, long-command expand toggle, sticky bar Review/44px,
+    //     other-thread scope (no blind Allow), and persisted Expired card (then restore inb-2-cleared state).
+    const uxRes = await ev<{
+      resolvedAfterDeny: Array<[string, string, string]>;
+      barHiddenAfterDeny: boolean;
+      longBarTitle: string;
+      longBarScope: string;
+      expBefore: string | null;
+      expAfter: string | null;
+      expCollapsed: string | null;
+      focusedAfterReview: string | null;
+      otherScope: string | null;
+      otherAllowHidden: boolean;
+      otherDenyHidden: boolean;
+      otherReviewHidden: boolean;
+      expiredLabel: string | null;
+      barHiddenAfterExpire: boolean;
+    }>(`
+      const T = window.__tp;
+      const readRes = () => [...document.querySelectorAll('[data-part="thread-permission-resolved"]')].map((e) => [
+        e.dataset.inboxId, e.dataset.state, e.querySelector('[data-part="thread-permission-status"]')?.textContent?.trim() ?? '',
+      ]);
+      const bar = document.querySelector('.swarm-thread-prompts [data-part="approval-bar"]');
+      const resolvedAfterDeny = readRes();
+      const barHiddenAfterDeny = Boolean(bar?.hidden);
+
+      const longCmd = 'echo ' + 'a'.repeat(200);
+      const stalledLead = T.mkLead({ active_turn: true, active_phase: 'thinking', active_thread: 'th-root', active_turn_started_ms: T.now() - 92_000, session_id: 'sess-lead-1' });
+      T.nodesSig.value = [...T.msgs, stalledLead, T.mkPerm('inb-long', longCmd, { thread_id: 'th-root' }, false)];
+      await T.settle(60);
+      const longBarTitle = bar.querySelector('[data-part="approval-bar-title"]').textContent.trim();
+      const longBarScope = bar.dataset.scope;
+      const expBtn = document.querySelector('[data-decision-id="inb-long"] [data-action="toggle-command"]');
+      const expBefore = expBtn?.getAttribute('aria-expanded') ?? null;
+      expBtn?.click();
+      await T.settle(20);
+      const expAfter = expBtn?.getAttribute('aria-expanded') ?? null;
+      expBtn?.click();
+      await T.settle(20);
+      const expCollapsed = expBtn?.getAttribute('aria-expanded') ?? null;
+      bar.querySelector('[data-action="review-approval"]').click();
+      await T.settle(20);
+      const focusedAfterReview = document.activeElement?.getAttribute('data-decision-id') ?? null;
+
+      // Other-thread approval shows indicator with Review only (never blind Allow/Deny).
+      T.nodesSig.value = [...T.msgs, stalledLead, T.mkPerm('inb-other', 'rm -rf /tmp/x', { thread_id: 'th-other', channel: 'infra' }, false)];
+      await T.settle(60);
+      const otherScope = bar.hidden ? null : bar.dataset.scope;
+      const otherAllowHidden = Boolean(bar.querySelector('[data-action="bar-allow-once"]')?.hidden);
+      const otherDenyHidden = Boolean(bar.querySelector('[data-action="bar-deny"]')?.hidden);
+      const otherReviewHidden = Boolean(bar.querySelector('[data-action="review-approval"]')?.hidden);
+
+      // Expired thread-tagged approval persists as Expired with sticky bar cleared.
+      const expNode = T.mkPerm('inb-exp', 'sleep 60', { thread_id: 'th-root', status: 'cancelled', decision_status: 'cancelled', timed_out: true }, false);
+      expNode.tags = ['inbox', 'decision:v1', 'inbox_kind:decision_request', 'status:cancelled', 'thread:th-root'];
+      T.nodesSig.value = [...T.msgs, stalledLead, expNode];
+      await T.settle(60);
+      const expiredLabel = document.querySelector('[data-part="thread-permission-resolved"][data-inbox-id="inb-exp"] [data-part="thread-permission-status"]')?.textContent?.trim() ?? null;
+      const barHiddenAfterExpire = Boolean(bar.hidden);
+      T.nodesSig.value = [...T.msgs, stalledLead];
+      await T.settle(40);
+      return {
+        resolvedAfterDeny, barHiddenAfterDeny, longBarTitle, longBarScope,
+        expBefore, expAfter, expCollapsed, focusedAfterReview,
+        otherScope, otherAllowHidden, otherDenyHidden, otherReviewHidden,
+        expiredLabel, barHiddenAfterExpire,
+      };
+    `);
+    assert.deepEqual(uxRes.resolvedAfterDeny, [['inb-1', 'allowed', 'Allowed'], ['inb-2', 'denied', 'Denied']]);
+    assert.equal(uxRes.barHiddenAfterDeny, true);
+    assert.equal(uxRes.longBarTitle, '@lead needs permission to run shell');
+    assert.equal(uxRes.longBarScope, 'active');
+    assert.deepEqual([uxRes.expBefore, uxRes.expAfter, uxRes.expCollapsed], ['false', 'true', 'false']);
+    assert.equal(uxRes.focusedAfterReview, 'inb-long');
+    assert.equal(uxRes.otherScope, 'other');
+    assert.deepEqual([uxRes.otherAllowHidden, uxRes.otherDenyHidden, uxRes.otherReviewHidden], [true, true, false]);
+    assert.equal(uxRes.expiredLabel, 'Expired');
+    assert.equal(uxRes.barHiddenAfterExpire, true);
 
     // 4. With permission card resolved and lead thinking > 90s, stall banner appears with Cancel & Retry.
     const stallText = await ev<string>(`

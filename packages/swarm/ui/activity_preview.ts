@@ -40,8 +40,8 @@ import {
   setMentionText,
 } from './tokens.js';
 
-export const TRACE_PROGRESS_EVENT = 'imp-trace-progress' as const;
-export const TRACE_RESET_EVENT = 'imp-trace-reset' as const;
+const TRACE_PROGRESS_EVENT = 'imp-trace-progress' as const;
+const TRACE_RESET_EVENT = 'imp-trace-reset' as const;
 export const DEFAULT_OPTIMISTIC_WAKE_TTL_MS = 8_000;
 
 const MAX_TRACKED_AGENTS = 32;
@@ -492,7 +492,7 @@ export function matchTraceForTurn(turn: ActiveTurnRef, trace: AgentTraceState | 
 }
 
 function upgradePhase(base: ActivityPhase, turn: ActiveTurnRef, trace: AgentTraceState | null): ActivityPhase {
-  if (!trace) return base;
+  if (!trace || base === ACTIVITY_PHASE.waiting) return base;
   if (trace.activeTool) {
     return turn.isReviewer ? ACTIVITY_PHASE.reviewing : ACTIVITY_PHASE.working;
   }

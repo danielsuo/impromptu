@@ -216,6 +216,19 @@ fn turn_start_dedups_wake_resolves_reply_chain_and_promotes_once_per_turn() {
     let act = collect_thread_activity(&st, clk.load(Ordering::SeqCst), Default::default()).unwrap();
     assert_activity(&act, "msg-root", ActivityPhase::Working, &["lead"]);
 
+    // Blocking on a permission prompt (`active_phase = "waiting"`) projects as Waiting.
+    impromptu_swarm::actor_patch_meta(
+        &st,
+        &agent("lead"),
+        "agent:lead",
+        vec![(META_ACTIVE_PHASE.into(), Some(json!("waiting")))],
+        None,
+    )
+    .unwrap();
+    let act_wait =
+        collect_thread_activity(&st, clk.load(Ordering::SeqCst), Default::default()).unwrap();
+    assert_activity(&act_wait, "msg-root", ActivityPhase::Waiting, &["lead"]);
+
     // End lead's turn; promoting while idle is a no-op.
     record_turn_end(&st, "lead", None).unwrap();
     assert!(promote_turn_activity(&st, "lead").unwrap().is_none());
@@ -3693,5 +3706,17 @@ async fn attention_cap_backlog_sweep_reclaims_expired_empty_cooldowns_with_cap_p
     assert!(
         st_race.hooks().unwrap().after_errors().is_empty(),
         "benign CAS conflict on concurrent on_wake must record 0 after_errors"
+    );
+}
+
+#[test]
+fn activity_phase_waiting_round_trips_and_projects_on_active_turn() {
+    assert_eq!(ActivityPhase::Waiting.as_str(), "waiting");
+    assert_eq!(ActivityPhase::parse("waiting"), Some(ActivityPhase::Waiting));
+    assert_eq!(ActivityPhase::parse(" waiting "), Some(ActivityPhase::Waiting));
+    assert_eq!(serde_json::to_value(ActivityPhase::Waiting).unwrap(), json!("waiting"));
+    assert_eq!(
+        serde_json::from_value::<ActivityPhase>(json!("waiting")).unwrap(),
+        ActivityPhase::Waiting
     );
 }

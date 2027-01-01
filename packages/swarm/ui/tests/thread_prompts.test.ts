@@ -924,4 +924,134 @@ describe('thread_prompts: inline permission matching, timers, RPCs, and 90s stal
     });
     assert.deepEqual(netRes, { ok: false, status: 0, alreadyTerminal: false, error: 'Failed to fetch' });
   });
+
+  it('normalizes runtime-suffixed lead handle, surfaces input_preview.description, dedupes exact: scope, and formats waiting phase', async () => {
+    const ms = await import('../message_status.ts');
+    const ap = await import('../activity_preview.ts');
+    const cm = await import('../channel_mute.ts');
+    assert.equal(ms.parseActivityPhase('waiting'), 'waiting');
+    assert.equal(ms.formatThreadActivity({ phase: 'waiting', agents: ['agent:lead'] })?.text, '@lead waiting for approval…');
+    assert.equal(ms.formatThreadActivity({ phase: 'waiting', agents: ['lead', 'worker1'] })?.label, '@lead, @worker1 waiting for approval…');
+    // Active tool trace must not downgrade 'waiting' back to 'working'.
+    const merged = ap.mergeLiveActivity(
+      new Map([['th-1', { phase: 'waiting', agents: ['lead'] }]]),
+      {
+        activeTurnsByThread: new Map([['th-1', [{ actorId: 'agent:lead', handle: 'lead', phase: 'waiting', startedMs: NOW - 1000, turnStartedMs: NOW - 1000, isReviewer: false, exclusiveThread: true }]]]),
+        getTrace: () => ({ agentId: 'agent:lead', startedAt: NOW - 500, updatedAt: NOW - 100, done: false, activeTool: 'Bash', sawThought: true, sawStep: true, thought: '', steps: [] }) as never,
+      },
+    );
+    assert.equal(merged.get('th-1')?.phase, 'waiting');
+
+    // Waiting activity hint fires on decision.requested, tool_access.requested, and pending inbox put_node.
+    for (const op of [
+      { kind: 'emit_event', eventKind: 'decision.requested', payload: { node_id: 'inb-1' } },
+      { kind: 'emit_event', eventKind: 'tool_access.requested', payload: { node_id: 'inb-2' } },
+      { kind: 'put_node', node: { id: 'inb-3', tags: ['inbox', 'status:pending', 'attention:decision'], body: {} } },
+    ]) {
+      const bus = {};
+      const ac = new AbortController();
+      let hints = 0;
+      let emit: ((ev: unknown) => void) | null = null;
+      cm.onWaitingActivityHint(bus, () => { hints += 1; }, ac.signal);
+      cm.registerWaitingStoreDelta(bus, ((fn: (ev: unknown) => void) => { emit = fn; return () => {}; }) as never, ac.signal);
+      emit!({ kind: 'delta', lastSeq: 1, ops: [op] });
+      assert.equal(hints, 1, `expected waiting hint for ${JSON.stringify(op)}`);
+      ac.abort();
+    }
+
+    // Card clarity: lead-claude + principal agent:lead -> lead; exact:<cmd> scope suppressed; description shown.
+    const [card] = tp.matchThreadPermissionPrompts({
+      rootId: 'th-1',
+      nodes: [
+        mkAcpPerm('p-claude', {
+          thread_id: 'th-1',
+          channel: 'main',
+          principal: 'agent:lead',
+          requested_by: 'agent:lead',
+          agent_id: 'lead-claude',
+          runtime_id: 'claude',
+          payload: {
+            tool_name: 'Bash',
+            scope: 'exact:ls -la /tmp',
+            input_preview: { command: 'ls -la /tmp', description: 'List temporary directory contents' },
+          },
+        }),
+      ],
+    });
+    assert.equal(card!.agentHandle, 'lead');
+    assert.equal(card!.heading, 'lead wants to run:');
+    assert.equal(card!.command, 'ls -la /tmp');
+    assert.equal(card!.meta, 'Tool: Bash · List temporary directory contents');
+    assert.equal(card!.threadId, 'th-1');
+    assert.equal(card!.channel, 'main');
+
+    // Cross-thread pending approval projection (excludes plain decisions & Flywheel, keeps thread-linked & standing lead).
+    const all = tp.matchPendingChatApprovals({
+      nodes: [
+        mkAcpPerm('p-th1', { thread_id: 'th-1', channel: 'main', created_at_ms: NOW - 3000 }),
+        mkAcpPerm('p-th2', { thread_id: 'th-2', channel: 'infra', agent_id: 'worker1', created_at_ms: NOW - 2000 }),
+        mkAcpPerm('p-fw', { thread_id: 'th-1', agent_id: 'lead-flywheel', created_at_ms: NOW - 1000 }),
+        mkNode('p-dec', ['inbox', 'decision:v1', 'inbox_kind:decision_request', 'status:pending'], {
+          inbox_kind: 'decision_request', status: 'pending', decision_status: 'open', thread_id: 'th-1', agent_id: 'lead',
+          decision_packet: { headline: 'Pick one', context: 'c', options: [{ id: 'a', label: 'A', door: 'two_way' }] },
+        }),
+      ],
+    });
+    assert.deepEqual(all.map((p: { id: string; threadId?: string | null }) => [p.id, p.threadId]), [['p-th1', 'th-1'], ['p-th2', 'th-2']]);
+
+    // Resolved/expired approval projection (Allowed, Allowed for session, Denied, Expired, Cancelled; Store overrides optimistic).
+    const ab = await import('../approval_bar.ts');
+    const resolved = ab.matchResolvedThreadApprovals({
+      rootId: 'th-1',
+      extractCommand: (b: Record<string, unknown>, p: Record<string, unknown> | null) => {
+        const pv = p?.['input_preview'] as Record<string, unknown> | undefined;
+        return String(pv?.['command'] ?? b['command'] ?? '');
+      },
+      optimistic: new Map([
+        ['r-exp', { id: 'r-exp', rootId: 'th-1', agent: 'lead', command: 'sleep 99', tool: 'Bash', createdMs: NOW - 2000, state: 'allowed', label: 'Allowed', tone: 'ok', icon: 'check-circle' }],
+      ]),
+      nodes: [
+        mkAcpPerm('r-ok', { thread_id: 'th-1', status: 'responded', decision_status: 'answered', chosen_option_id: 'allow_once', created_at_ms: NOW - 5000 }, { tags: ['inbox', 'decision:v1', 'status:responded', 'thread:th-1'] }),
+        mkAcpPerm('r-sess', { thread_id: 'th-1', status: 'responded', decision_status: 'answered', chosen_option_id: 'always_allow', created_at_ms: NOW - 4000 }, { tags: ['inbox', 'decision:v1', 'status:responded', 'thread:th-1'] }),
+        mkAcpPerm('r-deny', { thread_id: 'th-1', status: 'responded', decision_status: 'answered', chosen_option_id: 'deny', created_at_ms: NOW - 3000 }, { tags: ['inbox', 'decision:v1', 'status:responded', 'thread:th-1'] }),
+        mkAcpPerm('r-exp', { thread_id: 'th-1', status: 'cancelled', decision_status: 'cancelled', timed_out: true, created_at_ms: NOW - 2000 }, { tags: ['inbox', 'decision:v1', 'status:cancelled', 'thread:th-1'] }),
+        mkAcpPerm('r-can', { thread_id: 'th-1', status: 'cancelled', decision_status: 'cancelled', close_reason: 'user cancelled', created_at_ms: NOW - 1000 }, { tags: ['inbox', 'decision:v1', 'status:cancelled', 'thread:th-1'] }),
+        mkAcpPerm('r-other', { thread_id: 'TH-1', status: 'cancelled', decision_status: 'cancelled', timed_out: true }, { tags: ['inbox', 'decision:v1', 'status:cancelled', 'thread:th-1'] }),
+      ],
+    });
+    assert.deepEqual(
+      resolved.map((r: { id: string; state: string; label: string }) => [r.id, r.state, r.label]),
+      [
+        ['r-ok', 'allowed', 'Allowed'],
+        ['r-sess', 'allowed_session', 'Allowed for session'],
+        ['r-deny', 'denied', 'Denied'],
+        ['r-exp', 'expired', 'Expired'],
+        ['r-can', 'cancelled', 'Cancelled'],
+      ],
+    );
+
+    // Brief badge coordinator yields to active Brief pane and restores floor when Brief releases.
+    const { BRIEF_DECIDE_EVENT } = await import('../mention_mask.ts');
+    const fakeDoc = new EventTarget() as unknown as Document;
+    const seen: Array<{ count: unknown; source: unknown }> = [];
+    fakeDoc.addEventListener(BRIEF_DECIDE_EVENT, (ev) => {
+      const d = (ev as CustomEvent<Record<string, unknown>>).detail;
+      seen.push({ count: d['count'], source: d['source'] ?? null });
+    });
+    const bac = new AbortController();
+    const tok = {};
+    ab.syncBriefApprovalBadge(fakeDoc, tok, 2, 'default', undefined, bac.signal);
+    fakeDoc.dispatchEvent(new CustomEvent(BRIEF_DECIDE_EVENT, { detail: { count: 5, storeId: 'default' } }));
+    ab.syncBriefApprovalBadge(fakeDoc, tok, 1, 'default', undefined, bac.signal);
+    fakeDoc.dispatchEvent(new CustomEvent(BRIEF_DECIDE_EVENT, { detail: { count: null, storeId: 'default' } }));
+    ab.syncBriefApprovalBadge(fakeDoc, tok, 0, 'default', undefined, bac.signal);
+    assert.deepEqual(seen, [
+      { count: 2, source: 'swarm.approvals' },
+      { count: 5, source: null },
+      { count: null, source: null },
+      { count: 1, source: 'swarm.approvals' },
+      { count: null, source: 'swarm.approvals' },
+    ]);
+    bac.abort();
+  });
 });

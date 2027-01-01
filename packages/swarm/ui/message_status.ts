@@ -12,7 +12,7 @@ export const TAG_SWARM_WAKE = 'swarm_wake' as const;
 export const DEFAULT_ACTIVITY_STALE_AFTER_SECS = 120;
 
 /** Default pending-wake TTL (ms). */
-export const DEFAULT_PENDING_WAKE_TTL_MS = 30_000;
+const DEFAULT_PENDING_WAKE_TTL_MS = 30_000;
 
 const MAX_THREAD_ROOT_HOPS = 16;
 const TAG_PREFIX_EPHEMERAL_FOR = 'ephemeral_for:';
@@ -26,6 +26,7 @@ export const ACTIVITY_PHASE = Object.freeze({
   thinking: 'thinking',
   working: 'working',
   reviewing: 'reviewing',
+  waiting: 'waiting',
 } as const);
 
 /** Typed live activity phase matching Rust `ActivityPhase`. */
@@ -161,157 +162,73 @@ const PARENT_BODY_KEYS = ['reply_to', 'replyTo', 'parent_id', 'parentId'] as con
 
 type PlainObj = Readonly<Record<string, unknown>>;
 
-function asObj(v: unknown): PlainObj | null {
-  return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as PlainObj) : null;
-}
-
-function asStr(v: unknown): string | null {
-  if (typeof v !== 'string') return null;
-  const s = v.trim();
-  return s.length > 0 ? s : null;
-}
-
-function asNum(v: unknown): number | null {
-  return typeof v === 'number' && Number.isFinite(v) ? v : null;
-}
-
-function asSeq(v: unknown): number {
-  const n = asNum(v);
-  return n !== null && n > 0 ? Math.floor(n) : 0;
-}
-
-function pickField(body: PlainObj, meta: PlainObj | null, key: string): unknown {
-  if (meta && key in meta && meta[key] !== undefined && meta[key] !== null) return meta[key];
-  return body[key];
-}
+const asObj = (v: unknown): PlainObj | null => (v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as PlainObj) : null);
+const asStr = (v: unknown): string | null => (typeof v === 'string' && v.trim()) || null;
+const asNum = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const asSeq = (v: unknown): number => { const n = asNum(v); return n !== null && n > 0 ? Math.floor(n) : 0; };
+const pickField = (body: PlainObj, meta: PlainObj | null, key: string): unknown => meta?.[key] ?? body[key];
 
 /** Strips a leading `agent:` prefix and returns the canonical bare handle. */
-export function stripAgentHandle(raw: string): string {
-  return stripAgentPrincipal(raw);
-}
+export const stripAgentHandle = (raw: string): string => stripAgentPrincipal(raw);
 
 /** Parses a serialized phase string into a typed `ActivityPhase`, or `null` when unknown. */
 export function parseActivityPhase(raw: unknown): ActivityPhase | null {
-  if (typeof raw !== 'string') return null;
-  switch (raw.trim()) {
-    case ACTIVITY_PHASE.looking:
-      return ACTIVITY_PHASE.looking;
-    case ACTIVITY_PHASE.thinking:
-      return ACTIVITY_PHASE.thinking;
-    case ACTIVITY_PHASE.working:
-      return ACTIVITY_PHASE.working;
-    case ACTIVITY_PHASE.reviewing:
-      return ACTIVITY_PHASE.reviewing;
-    default:
-      return null;
-  }
+  const s = asStr(raw) ?? '';
+  return Object.hasOwn(ACTIVITY_PHASE, s) ? (s as ActivityPhase) : null;
 }
+
+const NON_NODE_REF_RE = /^(?:human$|(?:human|agent|role|supervisor|state|trace|channel):)/;
 
 /** Normalizes a candidate node/thread reference, rejecting empty and non-node principals. */
 export function normalizeNodeRef(raw: unknown): string | null {
   const s = asStr(raw);
   if (!s) return null;
-  const id = (s.startsWith('node:') ? s.slice('node:'.length) : s).trim();
-  if (
-    !id
-    || id === 'human'
-    || id.startsWith('human:')
-    || id.startsWith('agent:')
-    || id.startsWith('role:')
-    || id.startsWith('supervisor:')
-    || id.startsWith('state:')
-    || id.startsWith('trace:')
-    || id.startsWith('channel:')
-  ) {
-    return null;
-  }
-  return id;
+  const id = s.replace(/^node:/, '').trim();
+  return !id || NON_NODE_REF_RE.test(id) ? null : id;
 }
 
 function hasRole(node: NodeRecord, body: PlainObj, meta: PlainObj | null, spec: PlainObj | null, handle: string, role: string): boolean {
   const roleTag = `role:${role}`;
-  for (const t of node.tags) {
-    if (t.trim().toLowerCase() === roleTag) return true;
-  }
-  for (const slot of [meta?.['role'], spec?.['role'], body['role']]) {
-    const r = asStr(slot);
-    if (r && r.toLowerCase() === role) return true;
-  }
+  if (node.tags.some((t) => t.trim().toLowerCase() === roleTag)) return true;
+  if ([meta?.['role'], spec?.['role'], body['role']].some((s) => asStr(s)?.toLowerCase() === role)) return true;
   const low = handle.toLowerCase();
   return low === role || low.startsWith(`${role}-`);
 }
 
+const addRef = (s: Set<string>, raw: unknown): void => { const id = normalizeNodeRef(raw); if (id) s.add(id); };
+
 function collectEphemeralForTasks(node: NodeRecord, body: PlainObj, meta: PlainObj | null, spec: PlainObj | null): string[] {
-  const out: string[] = [];
   const seen = new Set<string>();
-  const add = (raw: unknown): void => {
-    const id = normalizeNodeRef(raw);
-    if (id && !seen.has(id)) {
-      seen.add(id);
-      out.push(id);
-    }
-  };
-  const scanTags = (tags: unknown): void => {
-    if (!Array.isArray(tags)) return;
+  for (const tags of [node.tags, meta?.['tags'], spec?.['tags']]) {
+    if (!Array.isArray(tags)) continue;
     for (const item of tags) {
-      if (typeof item === 'string') {
-        const trimmed = item.trim();
-        if (trimmed.startsWith(TAG_PREFIX_EPHEMERAL_FOR)) {
-          add(trimmed.slice(TAG_PREFIX_EPHEMERAL_FOR.length));
-        }
-      }
+      const t = typeof item === 'string' ? item.trim() : '';
+      if (t.startsWith(TAG_PREFIX_EPHEMERAL_FOR)) addRef(seen, t.slice(TAG_PREFIX_EPHEMERAL_FOR.length));
     }
-  };
-  scanTags(node.tags);
-  scanTags(meta?.['tags']);
-  scanTags(spec?.['tags']);
-  add(pickField(body, meta, 'ephemeral_for'));
-  return out;
+  }
+  addRef(seen, pickField(body, meta, 'ephemeral_for'));
+  return [...seen];
 }
 
 function collectActiveNodeRefs(body: PlainObj, meta: PlainObj | null): string[] {
-  const out: string[] = [];
   const seen = new Set<string>();
-  const add = (raw: unknown): void => {
-    const id = normalizeNodeRef(raw);
-    if (id && !seen.has(id)) {
-      seen.add(id);
-      out.push(id);
-    }
-  };
   const list = pickField(body, meta, ACTIVITY_META_KEYS.activeNodes);
-  if (Array.isArray(list)) {
-    for (const item of list) add(item);
-  }
-  add(pickField(body, meta, ACTIVITY_META_KEYS.activeNode));
-  return out;
+  if (Array.isArray(list)) for (const item of list) addRef(seen, item);
+  addRef(seen, pickField(body, meta, ACTIVITY_META_KEYS.activeNode));
+  return [...seen];
 }
 
-function isHumanWakeItem(w: PlainObj): boolean {
-  if (typeof w['human'] === 'boolean') return w['human'];
-  const reason = asStr(w['reason']);
-  return reason !== null && reason.toLowerCase() === 'human_post';
-}
+const isHumanWakeItem = (w: PlainObj): boolean =>
+  typeof w['human'] === 'boolean' ? w['human'] : asStr(w['reason'])?.toLowerCase() === 'human_post';
 
 /** Returns `true` when a projected `swarm_wake` node contains at least one human-authored wake entry. */
 export function wakeNodeHasHumanWakes(node: NodeRecord | null | undefined): boolean {
-  if (!node || node.deleted) return false;
-  const body = asObj(node.body);
-  const wakes = body?.['wakes'];
-  if (!Array.isArray(wakes)) return false;
-  for (const item of wakes) {
-    const w = asObj(item);
-    if (w && isHumanWakeItem(w)) return true;
-  }
-  return false;
+  const wakes = node && !node.deleted ? asObj(node.body)?.['wakes'] : null;
+  return Array.isArray(wakes) && wakes.some((it) => { const w = asObj(it); return Boolean(w && isHumanWakeItem(w)); });
 }
 
-function phaseTieRank(phase: ActivityPhase): number {
-  if (phase === ACTIVITY_PHASE.working) return 0;
-  if (phase === ACTIVITY_PHASE.reviewing) return 1;
-  if (phase === ACTIVITY_PHASE.thinking) return 2;
-  return 3;
-}
+const PHASE_RANK: Record<ActivityPhase, number> = { waiting: 0, working: 1, reviewing: 2, thinking: 3, looking: 4 };
+const phaseTieRank = (phase: ActivityPhase): number => PHASE_RANK[phase];
 
 /** Extracts the owning trunk bare handle for a prefix-fork actor (`fork_of:<trunk>`), if any. */
 export function readForkParentHandle(node: NodeRecord): string | null {
@@ -995,33 +912,22 @@ export function hasAnyActiveTurn(actors: readonly NodeRecord[]): boolean {
 
 /** Structural equality check for two optional `ThreadActivity` values. */
 export function threadActivityEquals(a: ThreadActivity | null | undefined, b: ThreadActivity | null | undefined): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  if (a.phase !== b.phase || a.agents.length !== b.agents.length) return false;
-  for (let i = 0; i < a.agents.length; i++) {
-    if (a.agents[i] !== b.agents[i]) return false;
-  }
-  return true;
+  return a === b || Boolean(a && b && a.phase === b.phase && a.agents.length === b.agents.length && a.agents.every((x, i) => x === b.agents[i]));
 }
 
 /** Formats a `ThreadActivity` into ultra-brief inline text plus a full accessible label/tooltip. */
 export function formatThreadActivity(activity: ThreadActivity | null | undefined): FormattedThreadActivity | null {
-  if (!activity || activity.agents.length === 0) return null;
-  const handles: string[] = [];
-  const seen = new Set<string>();
-  for (const raw of activity.agents) {
-    const h = stripAgentHandle(raw);
-    if (h && !seen.has(h)) {
-      seen.add(h);
-      handles.push(h);
-    }
-  }
+  if (!activity?.agents.length) return null;
+  const handles = [...new Set(activity.agents.map(stripAgentHandle).filter(Boolean))];
   const primary = handles[0];
   if (!primary) return null;
-  const extra = handles.length - 1;
-  const text = extra > 0 ? `@${primary} +${extra} ${activity.phase}…` : `@${primary} ${activity.phase}…`;
-  const label = `${handles.map((h) => `@${h}`).join(', ')} ${activity.phase}…`;
-  return { text, label, phase: activity.phase, count: handles.length };
+  const extra = handles.length - 1, verb = activity.phase === 'waiting' ? 'waiting for approval' : activity.phase;
+  return {
+    text: `@${primary}${extra ? ` +${extra}` : ''} ${verb}…`,
+    label: `${handles.map((h) => `@${h}`).join(', ')} ${verb}…`,
+    phase: activity.phase,
+    count: handles.length,
+  };
 }
 
 /** Formats a `ThreadWaiting` queue entry into compact chip text plus accessible label naming `@<agent>`. */

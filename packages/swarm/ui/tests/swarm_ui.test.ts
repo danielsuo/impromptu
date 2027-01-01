@@ -19535,7 +19535,7 @@ describe('M1.3b: swarm/ui eager barrel elimination & lazy subview boundaries (ta
     }
     const mustBeLazy = [
       'agent_crud.js', 'agent_detail.js', 'agent_detail_rows.js', 'agent_lifecycle.js',
-      'agent_pane.js', 'agent_sync.js', 'agents.js', 'agents_pet.js',
+      'agent_pane.js', 'agent_sync.js', 'agents.js', 'agents_pet.js', 'approval_bar.js',
       'brief.js', 'brief_detail.js',
       'channel_crud.js', 'embed_pool.js', 'emoji_catalog.js',
       'provenance.js', 'provenance_detail.js', 'reactions.js', 'role_pool.js',

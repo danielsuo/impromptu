@@ -265,13 +265,14 @@ mod tests {
         );
 
         let swarm_keys: Vec<&str> = SWARM_PACK.iter().map(|(k, _)| *k).collect();
-        assert_eq!(swarm_keys.len(), 53, "expected plugin.toml + 52 swarm UI assets");
+        assert_eq!(swarm_keys.len(), 54, "expected plugin.toml + 53 swarm UI assets");
         for required in [
             "plugin.toml",
             "ui/dist/activity_preview.css",
             "ui/dist/agents.css",
             "ui/dist/agents.js",
             "ui/dist/agents_pet.css",
+            "ui/dist/approval_bar.js",
             "ui/dist/brief.js",
             "ui/dist/brief_detail.js",
             "ui/dist/brief_sources.js",
