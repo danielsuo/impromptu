@@ -166,7 +166,8 @@ const BWRAP_CANDIDATE_PATHS: &[&str] = &[
 const TRUE_CANDIDATE_PATHS: &[&str] = &["/usr/bin/true", "/bin/true"];
 
 /// Kernel-enforced execution boundary requested for a shell command.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SandboxProfile {
     /// Denies all filesystem writes except `/dev/null`, allows read/execute on
     /// standard system roots and canonicalized `allowed_read_roots`, and denies
@@ -197,6 +198,12 @@ impl SandboxProfile {
             deny_read_paths: sensitive_home_denylist(),
             allow_network,
         }
+    }
+
+    /// Returns `true` when this profile requires kernel-enforced confinement
+    /// (`ReadOnly` or `WriteScoped`).
+    pub const fn is_restricted(&self) -> bool {
+        !matches!(self, Self::Unsandboxed)
     }
 }
 
@@ -312,6 +319,62 @@ impl SandboxAvailability {
                 network_isolation, ..
             } => *network_isolation,
             Self::Unavailable { .. } => NetworkIsolation::None,
+        }
+    }
+}
+
+/// Wire-serializable snapshot of [`SandboxAvailability`] exposed by
+/// `permissions.sandbox_status` and `agents/sandbox_status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ShellSandboxStatus {
+    pub available: bool,
+    pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landlock_abi: Option<u32>,
+    pub network_isolation: NetworkIsolation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl From<SandboxAvailability> for ShellSandboxStatus {
+    fn from(availability: SandboxAvailability) -> Self {
+        match availability {
+            SandboxAvailability::Available {
+                backend,
+                fallback,
+                network_isolation,
+            } => {
+                let landlock_abi = match &backend {
+                    SandboxBackend::Landlock { abi } => Some(*abi),
+                    _ => None,
+                };
+                Self {
+                    available: true,
+                    backend: backend.label().to_string(),
+                    fallback: fallback.as_ref().map(|fb| fb.label().to_string()),
+                    landlock_abi,
+                    network_isolation,
+                    reason: None,
+                }
+            }
+            SandboxAvailability::Unavailable { reason } => {
+                let backend = SandboxBackend::Unavailable {
+                    reason: String::new(),
+                }
+                .label()
+                .to_string();
+                Self {
+                    available: false,
+                    backend,
+                    fallback: None,
+                    landlock_abi: None,
+                    network_isolation: NetworkIsolation::None,
+                    reason: Some(reason),
+                }
+            }
         }
     }
 }
@@ -1217,10 +1280,54 @@ struct LinuxSystemMounts {
     symlinks: Vec<(PathBuf, PathBuf)>,
 }
 
+/// Direct `/usr` subdirectories excluded from automatic read-only system-mount
+/// discovery so user home trees (for example beneath `/usr/local` or `/usr/home`)
+/// and scratch directories are never implicitly exposed. Standard `/usr/local/*`
+/// FHS directories remain explicitly enumerated in [`LINUX_SYSTEM_READ_ROOTS`].
+#[cfg(target_os = "linux")]
+const LINUX_EXCLUDED_USR_SUBDIRS: &[&str] = &["local", "home", "tmp"];
+
+#[cfg(target_os = "linux")]
+fn is_eligible_extra_usr_dir(
+    entry_name: &OsStr,
+    canonical: &Path,
+    mode: u32,
+    canonical_home: Option<&Path>,
+) -> bool {
+    let Some(name) = entry_name.to_str() else {
+        return false;
+    };
+    if name.starts_with('.') || LINUX_EXCLUDED_USR_SUBDIRS.contains(&name) {
+        return false;
+    }
+    let Ok(rel) = canonical.strip_prefix(Path::new("/usr")) else {
+        return false;
+    };
+    let Some(first) = rel.components().next().and_then(|c| c.as_os_str().to_str()) else {
+        return false;
+    };
+    if first.starts_with('.') || LINUX_EXCLUDED_USR_SUBDIRS.contains(&first) {
+        return false;
+    }
+    // Only admit world-readable, traversable, non-world-writable system trees
+    // (such as alternate runtime/toolchain prefixes hosting coreutils or ld.so).
+    if (mode & 0o005) != 0o005 || (mode & 0o002) != 0 {
+        return false;
+    }
+    if let Some(home) = canonical_home {
+        if canonical.starts_with(home) || home.starts_with(canonical) {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(target_os = "linux")]
 fn collect_linux_system_mounts() -> LinuxSystemMounts {
+    use std::os::unix::fs::PermissionsExt;
+
     let mut dirs = BTreeSet::new();
-    let mut symlinks = Vec::new();
+    let mut symlinks = BTreeSet::new();
     for raw in LINUX_SYSTEM_READ_ROOTS {
         let path = Path::new(raw);
         let Ok(meta) = fs::symlink_metadata(path) else {
@@ -1234,12 +1341,54 @@ fn collect_linux_system_mounts() -> LinuxSystemMounts {
         }
         dirs.insert(canonical.clone());
         if meta.file_type().is_symlink() && canonical != path {
-            symlinks.push((path.to_path_buf(), canonical));
+            symlinks.insert((path.to_path_buf(), canonical));
         }
     }
+
+    // Also include other direct, public, read-only subdirectories of `/usr`
+    // (excluding `local`, `home`, `tmp`, and anything overlapping `$HOME`) so
+    // distributions and hermetic containers whose `/bin/*` utilities or ELF
+    // dynamic linkers live under a sibling `/usr/<runtime>` prefix can execute
+    // without ever exposing `/usr/local` home trees.
+    let canonical_home = std::env::var_os("HOME").and_then(|raw| {
+        let p = PathBuf::from(raw);
+        if !p.is_absolute() {
+            return None;
+        }
+        fs::canonicalize(&p).ok().or(Some(p))
+    });
+    if let Ok(entries) = fs::read_dir("/usr") {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let Ok(canonical) = fs::canonicalize(&path) else {
+                continue;
+            };
+            let Ok(target_meta) = fs::metadata(&canonical) else {
+                continue;
+            };
+            if !target_meta.is_dir()
+                || !is_eligible_extra_usr_dir(
+                    &entry.file_name(),
+                    &canonical,
+                    target_meta.permissions().mode(),
+                    canonical_home.as_deref(),
+                )
+            {
+                continue;
+            }
+            dirs.insert(canonical.clone());
+            if meta.file_type().is_symlink() && canonical != path {
+                symlinks.insert((path, canonical));
+            }
+        }
+    }
+
     LinuxSystemMounts {
         dirs: collapse_nested_roots(dirs),
-        symlinks,
+        symlinks: symlinks.into_iter().collect(),
     }
 }
 
@@ -2036,5 +2185,48 @@ mod tests {
         // Writable roots never grant MAKE_CHAR, MAKE_BLOCK, IOCTL_DEV, or RESOLVE_UNIX.
         let rw = landlock_sys::read_write_access(v10_deny.handled_access_fs);
         assert_eq!(rw & ((1 << 6) | (1 << 11) | (1 << 15) | (1 << 16)), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn extra_usr_system_mounts_exclude_local_home_tmp_and_escapes() {
+        let custom_home = Path::new("/usr/custom/alice");
+        assert!(is_eligible_extra_usr_dir(
+            OsStr::new("runtime"),
+            Path::new("/usr/runtime"),
+            0o755,
+            Some(custom_home),
+        ));
+        for (name, canon, mode) in [
+            ("local", "/usr/local", 0o755),
+            ("home", "/usr/home", 0o755),
+            ("tmp", "/usr/tmp", 0o755),
+            (".hidden", "/usr/.hidden", 0o755),
+            ("hidden_alias", "/usr/.hidden", 0o755),
+            ("alias", "/usr/local/users", 0o755),
+            ("escape", "/home", 0o755),
+            ("root", "/usr", 0o755),
+            ("private", "/usr/private", 0o700),
+            ("writable", "/usr/writable", 0o777),
+            ("custom", "/usr/custom", 0o755),
+            ("inside", "/usr/custom/alice/bin", 0o755),
+        ] {
+            assert!(
+                !is_eligible_extra_usr_dir(
+                    OsStr::new(name),
+                    Path::new(canon),
+                    mode,
+                    Some(custom_home),
+                ),
+                "expected ({name}, {canon}, {mode:#o}) to be excluded"
+            );
+        }
+        let mounts = collect_linux_system_mounts();
+        for forbidden in ["/usr", "/usr/local", "/usr/home", "/usr/tmp"] {
+            assert!(
+                !mounts.dirs.contains(&PathBuf::from(forbidden)),
+                "system mounts must not contain {forbidden}"
+            );
+        }
     }
 }

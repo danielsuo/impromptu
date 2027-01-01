@@ -400,7 +400,7 @@ mod tests {
             let seeds = load_seed_corpus(&root.join(name)).expect("non-empty corpus");
             assert!(!seeds.is_empty());
         }
-        assert_eq!(targets::TARGETS.len(), 29);
+        assert_eq!(targets::TARGETS.len(), 30);
     }
 
     macro_rules! smoke_test {
@@ -431,6 +431,7 @@ mod tests {
     smoke_test!(fuzz_mcp);
     smoke_test!(fuzz_media);
     smoke_test!(fuzz_net);
+    smoke_test!(fuzz_permissions);
     smoke_test!(fuzz_postgres_store);
     smoke_test!(fuzz_services);
     smoke_test!(fuzz_shell);

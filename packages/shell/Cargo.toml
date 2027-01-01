@@ -39,10 +39,15 @@ path = "tests/net_grants_test.rs"
 name = "scope_policy_test"
 path = "tests/scope_policy_test.rs"
 
+[[test]]
+name = "os_sandbox_test"
+path = "tests/os_sandbox_test.rs"
+
 [dependencies]
 async-trait.workspace = true
 dirs.workspace = true
 impromptu_core.workspace = true
+impromptu_permissions.workspace = true
 json5.workspace = true
 nix.workspace = true
 process-wrap.workspace = true

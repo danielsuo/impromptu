@@ -647,6 +647,7 @@ fn imp_links_builtin_plugins_only_through_builtins_module() {
         "impromptu_knowledge",
         "impromptu_mcp",
         "impromptu_net",
+        "impromptu_permissions",
         "impromptu_shell",
         "impromptu_skills",
         "impromptu_slack",

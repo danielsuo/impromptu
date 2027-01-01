@@ -736,6 +736,7 @@ _W0_UNBUNDLING_DEFAULTS: dict[str, int] = {
     "oss_plugin_edges_to_store": 21,
     "oss_plugin_edges_to_agents": 10,
     "oss_plugin_edges_to_models": 4,
+    "oss_plugin_edges_to_permissions": 2,
     "oss_plugin_edges_to_shell": 2,
     "oss_plugin_edges_to_knowledge": 1,
     "oss_plugin_ui_include_macros": 147,
@@ -2142,7 +2143,7 @@ if not ui_only:
     STORE_FORBIDDEN = frozenset({
         "impromptu", "impromptu_agents", "impromptu_gemini", "impromptu_grok", "impromptu_host", "impromptu_ui", "impromptu_eval", "impromptu_models", "impromptu_knowledge", "impromptu_feedback", "impromptu_flywheel", "impromptu_tasks", "impromptu_skills", "impromptu_speech2text",
         "impromptu_codemode", "impromptu_shell", "impromptu_fs", "impromptu_github", "impromptu_compaction", "impromptu_automations",
-        "impromptu_mcp", "impromptu_net", "impromptu_services", "impromptu_swarm", "impromptu_tape",
+        "impromptu_mcp", "impromptu_net", "impromptu_permissions", "impromptu_services", "impromptu_swarm", "impromptu_tape",
         "impromptu_telemetry", "impromptu_workbench", "impromptu_workspace",
     })
     store_deps = parse_cargo_deps(store_dir / "Cargo.toml")
@@ -2217,7 +2218,7 @@ if not ui_only:
     imp_builtins_only_crates = (
         "impromptu_agents", "impromptu_codemode", "impromptu_compaction", "impromptu_automations", "impromptu_feedback", "impromptu_flywheel", "impromptu_fs", "impromptu_gemini", "impromptu_github", "impromptu_grok",
         "impromptu_tasks", "impromptu_knowledge", "impromptu_mcp",
-        "impromptu_net", "impromptu_shell", "impromptu_skills", "impromptu_speech2text", "impromptu_store_sqlite",
+        "impromptu_net", "impromptu_permissions", "impromptu_shell", "impromptu_skills", "impromptu_speech2text", "impromptu_store_sqlite",
         "SqliteStoreOpener", "SqliteBackend", "DefaultStoreOpener", "open_sqlite_store",
         "open_sqlite_in_memory", "compact_sqlite_store", "temp_sqlite",
         "impromptu_tape", "impromptu_telemetry", "impromptu_workbench", "impromptu_workspace",
@@ -2273,6 +2274,7 @@ if not ui_only:
         "impromptu_store",
         "impromptu_store_http",
         "impromptu_workspace",
+        "impromptu_permissions",
         "impromptu_models",
         "impromptu_agents",
     })
@@ -2327,7 +2329,7 @@ if not ui_only:
                 continue
             if high in pdeps:
                 add_finding("boundary-plugin-coupling", f"{_prel}/Cargo.toml", f"lower-layer plugin depends on higher-layer `{high}`")
-        if pdir.name in ("turn", "store", "workspace") and "impromptu_models" in pdeps:
+        if pdir.name in ("turn", "store", "workspace", "permissions") and "impromptu_models" in pdeps:
             add_finding(
                 "boundary-plugin-coupling",
                 f"{_prel}/Cargo.toml",
@@ -2403,9 +2405,17 @@ if not ui_only:
                 "packages/models/Cargo.toml",
                 f"L1 substrate `impromptu_models` may only depend on core/turn/store among workspace crates, got {models_ws_deps}",
             )
+    if "impromptu_permissions" in crate_graph:
+        perm_deps = crate_graph["impromptu_permissions"][1]
+        perm_ws_deps = sorted((perm_deps & crate_names) - {"impromptu_core"})
+        if perm_ws_deps:
+            add_finding("boundary-permissions-l1", "packages/permissions/Cargo.toml", f"impromptu_permissions (L1 substrate) may only depend on impromptu_core among workspace crates, got {perm_ws_deps}")
+        perm_bad_ext = sorted(perm_deps & {"reqwest", "rusqlite", "hyper", "curl"})
+        if perm_bad_ext:
+            add_finding("boundary-permissions-l1", "packages/permissions/Cargo.toml", f"impromptu_permissions (L1 substrate) must stay reqwest/rusqlite-free, got {perm_bad_ext}")
     if "impromptu_agents" in crate_graph:
         agents_deps = crate_graph["impromptu_agents"][1]
-        agents_allowed_ws = {"impromptu_core", "impromptu_store", "impromptu_turn", "impromptu_models"}
+        agents_allowed_ws = {"impromptu_core", "impromptu_store", "impromptu_turn", "impromptu_permissions", "impromptu_models"}
         agents_ws_deps = sorted((agents_deps & crate_names) - agents_allowed_ws)
         if agents_ws_deps:
             add_finding("boundary-agents-l1", "agent/Cargo.toml", f"impromptu_agents (L1 substrate) may only depend on impromptu_core + L1 substrate crates, got {agents_ws_deps}")
@@ -2455,13 +2465,17 @@ if not ui_only:
     _oss_l2_sibling_edges_count = 1 if (root / "contracts").exists() else 0
     if models_cargo.is_file() and "reqwest" in parse_cargo_deps(models_cargo):
         _oss_l2_sibling_edges_count += 1
+    permissions_cargo = root / "packages/permissions/Cargo.toml"
+    if permissions_cargo.is_file() and "reqwest" in parse_cargo_deps(permissions_cargo):
+        _oss_l2_sibling_edges_count += 1
     _l1_allowed_ws_deps: dict[str, frozenset[str]] = {
         "impromptu_turn": frozenset({"impromptu_core"}),
         "impromptu_workspace": frozenset({"impromptu_core"}),
+        "impromptu_permissions": frozenset({"impromptu_core"}),
         "impromptu_store": frozenset({"impromptu_core", "impromptu_turn"}),
         "impromptu_store_http": frozenset({"impromptu_core", "impromptu_store"}),
         "impromptu_models": frozenset({"impromptu_core", "impromptu_turn", "impromptu_store"}),
-        "impromptu_agents": frozenset({"impromptu_core", "impromptu_store", "impromptu_turn", "impromptu_models"}),
+        "impromptu_agents": frozenset({"impromptu_core", "impromptu_store", "impromptu_turn", "impromptu_permissions", "impromptu_models"}),
     }
     _ws_check_crates = plugin_pkg_names | {"impromptu_core", "impromptu", "impromptu_ui", "impromptu_eval"}
     for name, (mp, deps) in sorted(crate_graph.items()):
@@ -2512,7 +2526,7 @@ if not ui_only:
             "packages/*/Cargo.toml",
             f"OSS l2_sibling_dep_edges ({_oss_l2_sibling_edges_count}) exceeds W0 monotonic ceiling ({_UNBUNDLING_RATCHETS['oss_l2_sibling_dep_edges']})",
         )
-    _expected_edge_targets = ("turn", "store", "agents", "models", "shell", "knowledge")
+    _expected_edge_targets = ("turn", "store", "agents", "models", "permissions", "shell", "knowledge")
     for _etgt in _expected_edge_targets:
         _ecnt = _oss_plugin_edges_by_target.get(_etgt, 0)
         _eceil = _UNBUNDLING_RATCHETS[f"oss_plugin_edges_to_{_etgt}"]

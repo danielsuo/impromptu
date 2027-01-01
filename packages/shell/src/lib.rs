@@ -152,6 +152,8 @@ pub struct Shell {
     pub workspace_jail: bool,
     pub sandbox: SandboxConfig,
     pub shell_sandbox: Option<Arc<dyn ShellSandbox>>,
+    pub sandbox_profile: Option<SandboxProfile>,
+    sandbox_profile_error: Option<String>,
     pub backend: Option<Arc<dyn BashOperations>>,
     pub net_grants: NetGrantResolver,
     pub scope_policy: ShellScopePolicyResolver,
@@ -168,6 +170,8 @@ impl Default for Shell {
             workspace_jail: false,
             sandbox: SandboxConfig::unconfined(),
             shell_sandbox: None,
+            sandbox_profile: None,
+            sandbox_profile_error: None,
             backend: None,
             net_grants: NetGrantResolver::default(),
             scope_policy: ShellScopePolicyResolver::default(),
@@ -185,6 +189,8 @@ impl std::fmt::Debug for Shell {
             .field("spill_dir", &self.spill_dir)
             .field("workspace_jail", &self.workspace_jail)
             .field("sandbox", &self.sandbox)
+            .field("sandbox_profile", &self.sandbox_profile)
+            .field("sandbox_profile_error", &self.sandbox_profile_error)
             .field("custom_backend", &self.backend.is_some())
             .field("scope_policy", &self.scope_policy)
             .finish()
@@ -212,6 +218,14 @@ impl Shell {
     }
     pub fn with_shell_sandbox(mut self, hook: Arc<dyn ShellSandbox>) -> Self {
         self.shell_sandbox = Some(hook);
+        self
+    }
+    /// Sets a kernel-enforced OS [`SandboxProfile`] (`ReadOnly`, `WriteScoped`,
+    /// or `Unsandboxed`) applied to shell commands via
+    /// `impromptu_permissions::sandbox::wrap_shell_command`.
+    pub fn with_sandbox_profile(mut self, profile: SandboxProfile) -> Self {
+        self.sandbox_profile = Some(profile);
+        self.sandbox_profile_error = None;
         self
     }
     pub fn with_backend(mut self, backend: Arc<dyn BashOperations>) -> Self {
@@ -361,6 +375,16 @@ impl Shell {
                 out.push(("IMP_SHELL_SANDBOX_JSON".into(), raw));
             }
         }
+        if let Some(profile) = &self.sandbox_profile {
+            let raw = serde_json::to_string(profile)
+                .unwrap_or_else(|_| "invalid-non-utf8-sandbox-profile".into());
+            out.push(("IMP_SHELL_OS_SANDBOX_JSON".into(), raw));
+        } else if self.sandbox_profile_error.is_some() {
+            out.push((
+                "IMP_SHELL_OS_SANDBOX_JSON".into(),
+                "invalid-sandbox-profile".into(),
+            ));
+        }
         out
     }
 
@@ -399,6 +423,18 @@ impl Shell {
                 cfg.sandbox = sb;
             }
         }
+        if let Some(raw) = env_or_process(env, "IMP_SHELL_OS_SANDBOX_JSON") {
+            let t = raw.trim();
+            if !t.is_empty() {
+                match serde_json::from_str::<SandboxProfile>(t) {
+                    Ok(profile) => cfg.sandbox_profile = Some(profile),
+                    Err(err) => {
+                        cfg.sandbox_profile_error =
+                            Some(format!("invalid IMP_SHELL_OS_SANDBOX_JSON: {err}"));
+                    }
+                }
+            }
+        }
         cfg
     }
 
@@ -422,6 +458,8 @@ impl Shell {
             host_workspace_jail: self.workspace_jail,
             host_sandbox: (!self.sandbox.is_empty()).then(|| self.sandbox.clone()),
             sandbox_hook,
+            sandbox_profile: self.sandbox_profile.clone(),
+            sandbox_profile_error: self.sandbox_profile_error.clone(),
             attached_policy: policy,
             backend: self.backend.clone(),
             max_timeout_secs,
@@ -630,6 +668,8 @@ pub(crate) struct ShellExecCfg {
     host_workspace_jail: bool,
     host_sandbox: Option<SandboxConfig>,
     sandbox_hook: Option<Arc<dyn ShellSandbox>>,
+    sandbox_profile: Option<SandboxProfile>,
+    sandbox_profile_error: Option<String>,
     attached_policy: Option<SafeShell>,
     backend: Option<Arc<dyn BashOperations>>,
     max_timeout_secs: Option<u64>,
@@ -736,6 +776,52 @@ fn merge_scope_eval_into_refusal(
 struct CmdSpawnCtx<'a> {
     cwd: Option<&'a Path>,
     env: &'a BTreeMap<String, String>,
+    sandbox_profile: Option<&'a SandboxProfile>,
+    sandbox_backend: Option<&'a SandboxBackend>,
+}
+
+async fn resolve_os_sandbox_profile(
+    exec_cfg: &ShellExecCfg,
+    inp: &Input,
+    cwd: Option<&Path>,
+) -> Result<Option<SandboxProfile>, String> {
+    if let Some(ref err) = exec_cfg.sandbox_profile_error {
+        return Err(crate::sandbox::format_os_sandbox_error(
+            SandboxError::InvalidArgument {
+                reason: err.clone(),
+            },
+        ));
+    }
+    let ctx_profile = inp
+        .ctx()
+        .and_then(|c| c.extensions.get::<SandboxProfile>().map(|p| (*p).clone()));
+    let host_profile = exec_cfg.sandbox_profile.clone();
+    match (&host_profile, &ctx_profile) {
+        (None, None) => Ok(None),
+        (Some(p), None) | (None, Some(p)) => Ok(Some(p.clone())),
+        (Some(SandboxProfile::Unsandboxed), Some(p))
+        | (Some(p), Some(SandboxProfile::Unsandboxed)) => Ok(Some(p.clone())),
+        (Some(_), Some(_)) => {
+            let base = cwd
+                .map(Path::to_path_buf)
+                .or_else(|| exec_cfg.root.clone())
+                .map_or_else(std::env::current_dir, Ok)
+                .map_err(|e| {
+                    crate::sandbox::format_os_sandbox_error(SandboxError::SetupFailed {
+                        reason: format!("cannot resolve working directory: {e}"),
+                    })
+                })?;
+            run_shell_policy_check(POLICY_CHECK_TIMEOUT, move || {
+                crate::sandbox::tighten_os_sandbox_profiles(
+                    host_profile.as_ref(),
+                    ctx_profile.as_ref(),
+                    &base,
+                )
+                .map_err(crate::sandbox::format_os_sandbox_error)
+            })
+            .await?
+        }
+    }
 }
 
 /// Rebinds `SafeShell::root_dir` ONLY for a `Spawn`-provisioned `workspace_cwd` (never for an
@@ -793,27 +879,83 @@ fn ctx_spawn_env(inp: &Input) -> BTreeMap<String, String> {
 pub(crate) async fn run_exec_request(
     req: &BashExecRequest,
     sandbox_hook: Option<&dyn ShellSandbox>,
+    sandbox_backend: Option<&SandboxBackend>,
 ) -> Result<(i32, String, String), String> {
     let empty = BTreeMap::new();
-    run_exec_request_with_env(req, sandbox_hook, &empty).await
+    run_exec_request_with_env(req, sandbox_hook, &empty, sandbox_backend).await
+}
+
+async fn prepare_wrapped_with_os_sandbox(
+    command: &str,
+    sandbox: &SandboxConfig,
+    sandbox_hook: Option<&dyn ShellSandbox>,
+    sandbox_profile: Option<&SandboxProfile>,
+    sandbox_backend: Option<&SandboxBackend>,
+) -> Result<((String, Vec<String>, Vec<String>), Option<SandboxProfile>), String> {
+    let Some(profile) = sandbox_profile.filter(|p| p.is_restricted()) else {
+        let wrapped = match sandbox_hook {
+            Some(hook) => hook.wrap("bash", &["-c", command])?,
+            None => wrap_command_in_sandbox_auto("bash", &["-c", command], sandbox)?,
+        };
+        return Ok((wrapped, sandbox_profile.cloned()));
+    };
+    let foldable_cfg = match sandbox_hook {
+        None => Some(sandbox.clone()),
+        Some(hook) => hook.sandbox_config(),
+    };
+    if let Some(cfg) = foldable_cfg {
+        let prof = profile.clone();
+        let backend = sandbox_backend.cloned();
+        let (folded_cfg, folded_prof) = if cfg.network_namespace {
+            run_shell_policy_check(POLICY_CHECK_TIMEOUT, move || {
+                crate::sandbox::fold_network_namespace_into_os_profile(
+                    &cfg,
+                    &prof,
+                    backend.as_ref(),
+                )
+                .map_err(crate::sandbox::format_os_sandbox_error)
+            })
+            .await??
+        } else {
+            (cfg, prof)
+        };
+        let wrapped = wrap_command_in_sandbox_auto("bash", &["-c", command], &folded_cfg)?;
+        Ok((wrapped, Some(folded_prof)))
+    } else if let Some(hook) = sandbox_hook {
+        let wrapped = hook.wrap("bash", &["-c", command])?;
+        Ok((wrapped, Some(profile.clone())))
+    } else {
+        let wrapped = wrap_command_in_sandbox_auto("bash", &["-c", command], sandbox)?;
+        Ok((wrapped, Some(profile.clone())))
+    }
 }
 
 async fn run_exec_request_with_env(
     req: &BashExecRequest,
     sandbox_hook: Option<&dyn ShellSandbox>,
     extra_env: &BTreeMap<String, String>,
+    sandbox_backend: Option<&SandboxBackend>,
 ) -> Result<(i32, String, String), String> {
-    let wrapped = match sandbox_hook {
-        Some(hook) => hook.wrap("bash", &["-c", &req.command])?,
-        None => wrap_command_in_sandbox_auto("bash", &["-c", &req.command], &req.sandbox)?,
-    };
+    let (wrapped, eff_profile) = prepare_wrapped_with_os_sandbox(
+        &req.command,
+        &req.sandbox,
+        sandbox_hook,
+        req.sandbox_profile.as_ref(),
+        sandbox_backend,
+    )
+    .await?;
     run_wrapped(
         wrapped,
         None,
         req.timeout_secs,
         req.cancel.as_ref(),
         Some(&req.env_passthrough),
-        CmdSpawnCtx { cwd: req.cwd.as_deref(), env: extra_env },
+        CmdSpawnCtx {
+            cwd: req.cwd.as_deref(),
+            env: extra_env,
+            sandbox_profile: eff_profile.as_ref(),
+            sandbox_backend,
+        },
     )
     .await
 }
@@ -827,8 +969,26 @@ async fn run_cmd(
     sandbox: &SandboxConfig,
     spawn_ctx: CmdSpawnCtx<'_>,
 ) -> Result<(i32, String, String), String> {
-    let wrapped = wrap_command_in_sandbox_auto("bash", &["-c", c], sandbox)?;
-    run_wrapped(wrapped, in_, s, cancel, scrub_passthrough, spawn_ctx).await
+    let (wrapped, eff_profile) = prepare_wrapped_with_os_sandbox(
+        c,
+        sandbox,
+        None,
+        spawn_ctx.sandbox_profile,
+        spawn_ctx.sandbox_backend,
+    )
+    .await?;
+    run_wrapped(
+        wrapped,
+        in_,
+        s,
+        cancel,
+        scrub_passthrough,
+        CmdSpawnCtx {
+            sandbox_profile: eff_profile.as_ref(),
+            ..spawn_ctx
+        },
+    )
+    .await
 }
 
 async fn run_wrapped(
@@ -839,11 +999,31 @@ async fn run_wrapped(
     scrub_passthrough: Option<&[String]>,
     spawn_ctx: CmdSpawnCtx<'_>,
 ) -> Result<(i32, String, String), String> {
-    let mut pc = Command::new(&prog);
-    pc.args(&argv);
-    if let Some(dir) = spawn_ctx.cwd {
-        pc.current_dir(dir);
-    }
+    let mut pc = if let Some(profile) = spawn_ctx
+        .sandbox_profile
+        .filter(|p| p.is_restricted())
+    {
+        let prof = profile.clone();
+        let backend = spawn_ctx.sandbox_backend.cloned();
+        let cwd_opt = spawn_ctx.cwd.map(Path::to_path_buf);
+        run_shell_policy_check(POLICY_CHECK_TIMEOUT, move || {
+            let cwd = cwd_opt
+                .map_or_else(std::env::current_dir, Ok)
+                .map_err(|e| SandboxError::SetupFailed {
+                    reason: format!("cannot resolve working directory: {e}"),
+                })?;
+            crate::sandbox::build_os_sandboxed_command(&prof, backend.as_ref(), &prog, &argv, &cwd)
+        })
+        .await?
+        .map_err(crate::sandbox::format_os_sandbox_error)?
+    } else {
+        let mut cmd = Command::new(&prog);
+        cmd.args(&argv);
+        if let Some(dir) = spawn_ctx.cwd {
+            cmd.current_dir(dir);
+        }
+        cmd
+    };
     if let Some(passthrough) = scrub_passthrough {
         scrub_std_child_env(&mut pc, passthrough);
     } else {
@@ -1061,6 +1241,23 @@ async fn run_bash(a: BashArgs, inp: Input, exec_cfg: ShellExecCfg) -> Result<Out
             }
         }
     }
+    let sandbox_profile = resolve_os_sandbox_profile(&exec_cfg, &inp, cwd.as_deref()).await?;
+    if sandbox_profile
+        .as_ref()
+        .is_some_and(SandboxProfile::is_restricted)
+    {
+        if cwd.is_none() {
+            cwd = exec_cfg.root.clone();
+        }
+        if let Some(backend) = &exec_cfg.backend {
+            if !backend.supports_os_sandbox_profile() {
+                crate::sandbox::reject_unsupported_os_sandbox(
+                    sandbox_profile.as_ref(),
+                    "custom_backend",
+                )?;
+            }
+        }
+    }
     // Evaluate live `net:<domain>` grants strictly after all `SafeShell`, backend, and `spawn_cwd`
     // jail checks pass so a refused command never consumes a single-use `allow_once` grant.
     let net_ctx = if sandbox.network_namespace {
@@ -1071,7 +1268,19 @@ async fn run_bash(a: BashArgs, inp: Input, exec_cfg: ShellExecCfg) -> Result<Out
             .unwrap_or_else(|| exec_cfg.net_grants.clone());
         let principal = ctx_trusted_str(&inp, "principal")
             .or_else(|| resolver.host_principal().map(str::to_string));
-        let decision = if sandbox.require_network_namespace {
+        let os_denies_network = matches!(
+            sandbox_profile,
+            Some(
+                SandboxProfile::ReadOnly {
+                    allow_network: false,
+                    ..
+                } | SandboxProfile::WriteScoped {
+                    allow_network: false,
+                    ..
+                }
+            )
+        );
+        let decision = if sandbox.require_network_namespace || os_denies_network {
             NetGrantDecision::mandatory(targets.ambiguous)
         } else {
             resolver
@@ -1101,13 +1310,14 @@ async fn run_bash(a: BashArgs, inp: Input, exec_cfg: ShellExecCfg) -> Result<Out
         cwd,
         env_passthrough: exec_cfg.env_passthrough,
         sandbox,
+        sandbox_profile,
         cancel,
     };
     let mut out = match &exec_cfg.backend {
         Some(backend) => backend.exec(req).await?,
         None => {
             let (exit_code, stdout, stderr) =
-                run_exec_request_with_env(&req, sandbox_hook.as_deref(), &spawn_env).await?;
+                run_exec_request_with_env(&req, sandbox_hook.as_deref(), &spawn_env, None).await?;
             BashExecOutput {
                 exit_code,
                 stdout,
@@ -1339,6 +1549,15 @@ pub(crate) fn exec_tool_in(
                     max_output_bytes = approved.max_output_bytes;
                 }
             }
+            let sandbox_profile =
+                resolve_os_sandbox_profile(&exec_cfg, &inp, cwd.as_deref()).await?;
+            if cwd.is_none()
+                && sandbox_profile
+                    .as_ref()
+                    .is_some_and(SandboxProfile::is_restricted)
+            {
+                cwd = exec_cfg.root.clone();
+            }
             let spawn_env = ctx_spawn_env(&inp);
             let res = sh_text(
                 &cfg.cmd,
@@ -1347,7 +1566,12 @@ pub(crate) fn exec_tool_in(
                 cancel.as_ref(),
                 pass.as_deref(),
                 &sb,
-                CmdSpawnCtx { cwd: cwd.as_deref(), env: &spawn_env },
+                CmdSpawnCtx {
+                    cwd: cwd.as_deref(),
+                    env: &spawn_env,
+                    sandbox_profile: sandbox_profile.as_ref(),
+                    sandbox_backend: None,
+                },
             )
             .await;
             let truncate = |mut text: String| {

@@ -391,6 +391,21 @@ l2_ui = "na"
 l3_e2e = "na"
 
 [[feature]]
+id = "pkg.permissions"
+title = "Unified (What, Where, When) permission policy, OS sandbox, and v2 Protocol"
+surface = "plugin"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/permissions", "packages/permissions/plugin.toml", "packages/permissions/package.toml"]
+owner_ref = "packages/permissions"
+[feature.test_layers]
+l1_unit = ["packages/permissions/tests/policy_test.rs", "packages/permissions/tests/sandbox_test.rs", "packages/permissions/tests/protocol_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
 id = "pkg.postgres_store"
 title = "PostgreSQL Store backend and backup"
 surface = "plugin"

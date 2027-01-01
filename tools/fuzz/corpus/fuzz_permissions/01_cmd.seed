@@ -1,0 +1,1 @@
+git status --short | head -n 20 2>/dev/null

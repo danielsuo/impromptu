@@ -59,6 +59,24 @@ pub(super) fn check_g1_dag(
                 },
             );
         }
+        if pkg == "impromptu_permissions" && p.cargo_deps.iter().any(|d| d == "reqwest") {
+            let cargo_rel = format!("{}/Cargo.toml", p.rel_dir);
+            let line =
+                fs::read_to_string(root.join(&cargo_rel)).ok().and_then(|raw| find_line_of(&raw, "reqwest"));
+            inc(counts, "l2_sibling_dep_edges");
+            push_violation(
+                violations,
+                ViolationInput {
+                    gate_id: "G1",
+                    severity: HealthSeverity::Error,
+                    path: cargo_rel,
+                    line,
+                    subject: "impromptu_permissions->reqwest",
+                    summary: "L1 substrate `impromptu_permissions` must not depend on `reqwest`".into(),
+                    detail: "Keep the L1 permissions policy/sandbox/protocol substrate reqwest-free.",
+                },
+            );
+        }
         for dep in &p.cargo_deps {
             let is_workspace_crate = plugin_pkgs.contains(dep)
                 || matches!(
@@ -70,7 +88,9 @@ pub(super) fn check_g1_dag(
             }
             let allowed = if is_l1 {
                 match pkg.as_str() {
-                    "impromptu_turn" | "impromptu_workspace" => dep == "impromptu_core",
+                    "impromptu_turn" | "impromptu_workspace" | "impromptu_permissions" => {
+                        dep == "impromptu_core"
+                    }
                     "impromptu_store" => {
                         matches!(dep.as_str(), "impromptu_core" | "impromptu_turn")
                     }
@@ -86,6 +106,7 @@ pub(super) fn check_g1_dag(
                         "impromptu_core"
                             | "impromptu_store"
                             | "impromptu_turn"
+                            | "impromptu_permissions"
                             | "impromptu_models"
                     ),
                     _ => false,
@@ -201,6 +222,18 @@ pub(super) fn check_g2_manifests(
     violations: &mut Vec<HealthViolation>,
 ) {
     let store_http_linked = imp_links_default_dep(root, "impromptu_store_http");
+    let permissions_linked = imp_links_default_dep(root, "impromptu_permissions")
+        || plugins.iter().any(|other| {
+            other.layer == "oss"
+                && other
+                    .cargo_name
+                    .as_deref()
+                    .is_some_and(|pkg| imp_links_default_dep(root, pkg))
+                && other
+                    .cargo_deps
+                    .iter()
+                    .any(|d| d == "impromptu_permissions")
+        });
     for p in plugins {
         if p.layer != "oss" {
             continue;
@@ -233,8 +266,16 @@ pub(super) fn check_g2_manifests(
             && manifest_name == "store_http"
             && p.cargo_name.as_deref() == Some("impromptu_store_http")
             && p.manifest.as_ref().is_some_and(|m| m.cmd.is_none());
+        // `permissions` is the in-process L1 policy/sandbox/protocol substrate
+        // (no OOP `cmd`, linked directly or via a default-linked OSS crate such
+        // as `impromptu_agents` or `impromptu_shell`).
+        let inproc_permissions = permissions_linked
+            && manifest_name == "permissions"
+            && p.cargo_name.as_deref() == Some("impromptu_permissions")
+            && p.manifest.as_ref().is_some_and(|m| m.cmd.is_none());
         if !ext_only
             && !inproc_store_http
+            && !inproc_permissions
             && !builtins.contains(manifest_name)
             && !builtins.contains(&p.dir_name)
         {

@@ -1,7 +1,7 @@
 //! Pluggable async [`BashOperations`] backend interface and local default implementation.
 
 use crate::dry_run::DryRunRefusal;
-use crate::sandbox::SandboxConfig;
+use crate::sandbox::{SandboxBackend, SandboxConfig, SandboxProfile};
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,9 @@ pub struct BashExecRequest {
     pub cwd: Option<PathBuf>,
     pub env_passthrough: Vec<String>,
     pub sandbox: SandboxConfig,
+    /// Optional kernel-enforced OS sandbox profile (`ReadOnly` / `WriteScoped` /
+    /// `Unsandboxed`) applied via `impromptu_permissions::sandbox`.
+    pub sandbox_profile: Option<SandboxProfile>,
     pub cancel: Option<CancellationToken>,
 }
 
@@ -27,6 +30,7 @@ impl Default for BashExecRequest {
             cwd: None,
             env_passthrough: Vec::new(),
             sandbox: SandboxConfig::unconfined(),
+            sandbox_profile: None,
             cancel: None,
         }
     }
@@ -59,21 +63,48 @@ pub trait BashOperations: Send + Sync {
             crate::sandbox::cached_sandbox_capabilities(),
         )
     }
+
+    /// Returns `true` when this backend enforces restricted kernel OS
+    /// [`SandboxProfile`] values (`ReadOnly` / `WriteScoped`). Defaults to
+    /// `false` so custom/remote backends fail closed instead of running
+    /// unsandboxed.
+    fn supports_os_sandbox_profile(&self) -> bool {
+        false
+    }
 }
 
-/// Default local `bash -c` backend backed by `core::process::run_command_pgid` and
-/// [`crate::sandbox::wrap_command_in_sandbox_auto`].
+/// Default local `bash -c` backend backed by `core::process::run_command_pgid`,
+/// [`crate::sandbox::wrap_command_in_sandbox_auto`], and
+/// `impromptu_permissions::sandbox::wrap_shell_command`.
 #[derive(Debug, Clone, Default)]
-pub struct LocalShellBackend;
+pub struct LocalShellBackend {
+    sandbox_backend: Option<SandboxBackend>,
+}
+
+impl LocalShellBackend {
+    /// Pins a specific [`SandboxBackend`] (without fallback) for restricted
+    /// [`SandboxProfile`] executions (for example a pre-probed backend or
+    /// [`SandboxBackend::Unavailable`] in fail-closed tests).
+    pub fn with_sandbox_backend(backend: SandboxBackend) -> Self {
+        Self {
+            sandbox_backend: Some(backend),
+        }
+    }
+}
 
 #[async_trait]
 impl BashOperations for LocalShellBackend {
     async fn exec(&self, req: BashExecRequest) -> Result<BashExecOutput, String> {
-        let (exit_code, stdout, stderr) = crate::run_exec_request(&req, None).await?;
+        let (exit_code, stdout, stderr) =
+            crate::run_exec_request(&req, None, self.sandbox_backend.as_ref()).await?;
         Ok(BashExecOutput {
             exit_code,
             stdout,
             stderr,
         })
+    }
+
+    fn supports_os_sandbox_profile(&self) -> bool {
+        true
     }
 }

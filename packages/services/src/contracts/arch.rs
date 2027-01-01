@@ -283,6 +283,7 @@ pub const L1_SUBSTRATE_CRATES: &[&str] = &[
     "impromptu_store",
     "impromptu_store_http",
     "impromptu_workspace",
+    "impromptu_permissions",
     "impromptu_models",
     "impromptu_agents",
 ];

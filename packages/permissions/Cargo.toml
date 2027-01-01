@@ -1,0 +1,36 @@
+[package]
+name = "impromptu_permissions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[test]]
+name = "policy_test"
+path = "tests/policy_test.rs"
+
+[[test]]
+name = "sandbox_test"
+path = "tests/sandbox_test.rs"
+
+[[test]]
+name = "protocol_test"
+path = "tests/protocol_test.rs"
+
+[dependencies]
+impromptu_core.workspace = true
+nix.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+impromptu_store.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

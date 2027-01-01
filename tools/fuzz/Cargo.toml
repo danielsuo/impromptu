@@ -12,7 +12,7 @@ autotests = false
 cargo-fuzz = true
 
 # Standalone Cargo workspace outside root Cargo.toml (matching clients/mobile/push-relay and
-# standard cargo-fuzz layout) so root workspace builds/tests never link 29 fuzz binaries or pull
+# standard cargo-fuzz layout) so root workspace builds/tests never link 30 fuzz binaries or pull
 # in libfuzzer-sys, and cargo-mutants stays scoped to production crates.
 [workspace]
 resolver = "2"
@@ -74,6 +74,7 @@ impromptu_grok = { path = "../../packages/grok" }
 impromptu_mcp = { path = "../../packages/mcp" }
 impromptu_media = { path = "../../packages/media" }
 impromptu_net = { path = "../../packages/net" }
+impromptu_permissions = { path = "../../packages/permissions" }
 impromptu_postgres_store = { path = "../../state/postgres" }
 impromptu_services = { path = "../../packages/services" }
 impromptu_shell = { path = "../../packages/shell" }
@@ -186,6 +187,12 @@ doc = false
 [[bin]]
 name = "fuzz_net"
 path = "fuzz_targets/fuzz_net.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_permissions"
+path = "fuzz_targets/fuzz_permissions.rs"
 test = false
 doc = false
 

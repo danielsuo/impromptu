@@ -1390,6 +1390,7 @@ fn g1_promotes_reqwest_free_models_to_l1_and_rejects_reqwest_telemetry_or_contra
             "impromptu_store",
             "impromptu_store_http",
             "impromptu_workspace",
+            "impromptu_permissions",
             "impromptu_models",
             "impromptu_agents",
         ]
@@ -1716,4 +1717,79 @@ fn g4_supersedes_alias_is_banned_and_lifecycle_edges_are_canonical() {
             .collect();
         assert_eq!(parsed, expected, "{rel} INBOX_SUBJECT_NODE_KINDS drifted");
     }
+}
+
+#[test]
+fn g1_g2_enforces_l1_permissions_substrate_purity_and_linking() {
+    let dir = build_clean_fixture();
+    let root = dir.path();
+    let perm_manifest =
+        "name = \"permissions\"\n[[groups]]\nname = \"permissions\"\nkind = \"capability\"\n";
+    write(
+        &root.join("packages/permissions/Cargo.toml"),
+        "[package]\nname = \"impromptu_permissions\"\nversion = \"0.1.0\"\n[dependencies]\nimpromptu_core = \"0.1\"\n",
+    );
+    write(&root.join("packages/permissions/plugin.toml"), perm_manifest);
+
+    // Unlinked `impromptu_permissions` fails closed on G2.
+    let unlinked = check(root);
+    assert_eq!(
+        metric(&unlinked, "missing_manifests_or_unbundled"),
+        1,
+        "unlinked permissions must fail closed on G2: {:?}",
+        unlinked.violations
+    );
+
+    // Linked via a default-linked OSS crate (`impromptu_alpha`) passes G1 and G2.
+    let imp_cargo_base = fs::read_to_string(root.join("imp/Cargo.toml")).unwrap();
+    if !imp_cargo_base.contains("impromptu_alpha") {
+        write(
+            &root.join("imp/Cargo.toml"),
+            &format!("{imp_cargo_base}impromptu_alpha = {{ path = \"../packages/alpha\" }}\n"),
+        );
+    }
+    write(
+        &root.join("packages/alpha/Cargo.toml"),
+        "[package]\nname = \"impromptu_alpha\"\nversion = \"0.1.0\"\n[dependencies]\nimpromptu_core = \"0.1\"\nimpromptu_permissions = \"0.1\"\n",
+    );
+    let linked = check(root);
+    assert_eq!(
+        metric(&linked, "missing_manifests_or_unbundled"),
+        0,
+        "linked cmd-less permissions must pass G2: {:?}",
+        linked.violations
+    );
+    assert_eq!(
+        metric(&linked, "l2_sibling_dep_edges"),
+        0,
+        "alpha -> permissions L1 edge must pass G1: {:?}",
+        linked.violations
+    );
+
+    // Adding an OOP `cmd` without registering in builtins.rs fails G2.
+    write(
+        &root.join("packages/permissions/plugin.toml"),
+        &format!("cmd = [\"impromptu-permissions\"]\n{perm_manifest}"),
+    );
+    let with_cmd = check(root);
+    assert_eq!(
+        metric(&with_cmd, "missing_manifests_or_unbundled"),
+        1,
+        "permissions with cmd must require builtins registration: {:?}",
+        with_cmd.violations
+    );
+
+    // Adding `reqwest` or a non-core workspace crate fails G1.
+    write(&root.join("packages/permissions/plugin.toml"), perm_manifest);
+    write(
+        &root.join("packages/permissions/Cargo.toml"),
+        "[package]\nname = \"impromptu_permissions\"\nversion = \"0.1.0\"\n[dependencies]\nimpromptu_core = \"0.1\"\nimpromptu_alpha = \"0.1\"\nreqwest = \"0.13\"\n",
+    );
+    let bad = check(root);
+    assert_eq!(
+        metric(&bad, "l2_sibling_dep_edges"),
+        2,
+        "permissions -> reqwest and -> alpha must both fail G1: {:?}",
+        bad.violations
+    );
 }

@@ -85,6 +85,7 @@ const ALL_18_BUILTIN_PLUGIN_DIRS: &[&str] = &[
     "mcp",
     "models",
     "net",
+    "permissions",
     "services",
     "shell",
     "skills",
@@ -544,6 +545,9 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
 
     // ── 3. `automations` (preserves `[[groups]] name = "cron"` toggle) ──
     check_default(&mut errs, &catalog, "plugins.cron.enabled", json!(true));
+
+    // ── 3a. `permissions` (in-process L1 substrate + `protocol:permissions@1`) ──
+    check_default(&mut errs, &catalog, "plugins.permissions.enabled", json!(true));
 
     // ── 3b. `plugins.diff` (`distribution = "external-only"`) ──
     check_default(&mut errs, &catalog, "plugins.diff.enabled", json!(true));

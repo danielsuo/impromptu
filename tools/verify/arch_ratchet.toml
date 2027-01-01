@@ -20,14 +20,16 @@ arch_doc_drift = 0
 # W0 Core/Packages unbundling monotonic boundary ceilings (enforced by tools/verify/doctor.sh).
 # Values may only decrease toward 0 as W1-W5 land; never raise above these W0 ceilings.
 [unbundling_ratchets]
-# Counts the 34 relocated `plugin.toml` crates in `packages/*`, `state/*`, and `agent/` (sole edge: `store_http -> store`);
+# Counts `plugin.toml` crates in `packages/*`, `state/*`, and `agent/`
+# (L1 edges: `store_http -> store`, `agents -> permissions`, `shell -> permissions`);
 # v2 `package.toml` crates `packages/{insights,media}` (`-> store`) are still L2-sibling-gated.
-oss_plugin_edges_total = 1
+oss_plugin_edges_total = 3
 oss_l2_sibling_dep_edges = 0
 oss_plugin_edges_to_turn = 0
 oss_plugin_edges_to_store = 1
 oss_plugin_edges_to_agents = 0
 oss_plugin_edges_to_models = 0
+oss_plugin_edges_to_permissions = 2
 oss_plugin_edges_to_shell = 0
 oss_plugin_edges_to_knowledge = 0
 oss_plugin_ui_include_macros = 0

@@ -46,6 +46,7 @@ pub const TARGETS: &[FuzzTarget] = &[
     ("fuzz_mcp", "impromptu_mcp", fuzz_mcp),
     ("fuzz_media", "impromptu_media", fuzz_media),
     ("fuzz_net", "impromptu_net", fuzz_net),
+    ("fuzz_permissions", "impromptu_permissions", fuzz_permissions),
     ("fuzz_postgres_store", "impromptu_postgres_store", fuzz_postgres_store),
     ("fuzz_services", "impromptu_services", fuzz_services),
     ("fuzz_shell", "impromptu_shell", fuzz_shell),
@@ -897,6 +898,89 @@ pub fn fuzz_net(data: &[u8]) {
         }
         if let Ok(p) = serde_json::from_value::<impromptu_net::contract::NetProbeParams>(val) {
             let _ = p.validate();
+        }
+    }
+}
+
+/// `impromptu_permissions` (`packages/permissions/`): shell permission classifier, strict
+/// `PermissionRulesDoc` decoding, `SandboxProfile` / Seatbelt SBPL rendering, and pure
+/// `PermissionsProtocol::on` fail-closed sender invariants.
+pub fn fuzz_permissions(data: &[u8]) {
+    use impromptu_core::protocol::{Event, Protocol};
+    use impromptu_core::state::is_human_principal;
+    use impromptu_permissions::policy::{
+        is_known_shell_tool_name, is_provably_read_only_shell_command,
+        is_workspace_scoped_non_destructive_shell_command, PermissionRulesDoc,
+    };
+    use impromptu_permissions::protocol::{
+        PermissionsProtocol, EVENT_DECISION_ANSWERED, EVENT_PERMISSION_REQUESTED,
+        EVENT_PERMISSION_RULE_REVOKED, TOPIC_DECISIONS,
+    };
+    use impromptu_permissions::sandbox::{render_seatbelt_profile, SandboxProfile};
+
+    if data.len() > MAX_INPUT_BYTES {
+        return;
+    }
+    let text = String::from_utf8_lossy(data);
+    let (raw_a, raw_b) = split_two(data);
+    let a = String::from_utf8_lossy(raw_a);
+    let b = String::from_utf8_lossy(raw_b);
+
+    let _ = is_known_shell_tool_name(&text);
+    let ro = is_provably_read_only_shell_command(&text);
+    let ws = SCRATCH_DIR.with(|dir| dir.path().join("nonexistent-ws"));
+    let ws_ok = is_workspace_scoped_non_destructive_shell_command(&text, None, &ws);
+    if ro {
+        assert!(!text.is_empty() && text.len() <= 4096);
+        assert!(ws_ok, "read-only command must also be workspace-scoped");
+    }
+
+    if let Ok(sbpl) = render_seatbelt_profile(&SandboxProfile::ReadOnly {
+        allowed_read_roots: vec![Path::new(&*a).to_path_buf()],
+        allow_network: false,
+    }) {
+        assert!(!sbpl.contains('\0'));
+        assert!(sbpl.contains("(deny default)"));
+        assert!(sbpl.contains("(deny network*)"));
+    }
+
+    if let Ok(val) = serde_json::from_slice::<Value>(data) {
+        if let Ok(doc) = PermissionRulesDoc::from_value(&val) {
+            let re = serde_json::to_value(&doc).expect("serialize validated rules doc");
+            assert_eq!(PermissionRulesDoc::from_value(&re).ok(), Some(doc));
+        }
+        if let Ok(profile) = serde_json::from_value::<SandboxProfile>(val.clone()) {
+            if !profile.is_restricted() {
+                assert!(render_seatbelt_profile(&profile).is_err());
+            } else if let Ok(sbpl) = render_seatbelt_profile(&profile) {
+                assert!(!sbpl.contains('\0'));
+                assert!(sbpl.contains("(deny default)"));
+            }
+        }
+        let proto = PermissionsProtocol::default();
+        for kind in [
+            EVENT_PERMISSION_REQUESTED,
+            EVENT_DECISION_ANSWERED,
+            EVENT_PERMISSION_RULE_REVOKED,
+            &*b,
+        ] {
+            for sender in [None, Some("agent:worker"), Some("human:owner"), Some(&*a)] {
+                let actions = proto.on(&Event {
+                    topic: TOPIC_DECISIONS.to_string(),
+                    kind: kind.to_string(),
+                    seq: 1,
+                    sender: sender.map(str::to_string),
+                    payload: val.clone(),
+                });
+                if matches!(kind, EVENT_DECISION_ANSWERED | EVENT_PERMISSION_RULE_REVOKED)
+                    && !sender.is_some_and(|s| is_human_principal(s.trim()))
+                {
+                    assert!(
+                        actions.is_empty(),
+                        "non-human sender must never emit actions for {kind}"
+                    );
+                }
+            }
         }
     }
 }

@@ -1,0 +1,28 @@
+# First-party default-enabled `packages/permissions` v2 Protocol package.
+# `[slots.protocol].coordinator` stays omitted because `PermissionsProtocol`
+# and the L1 policy/sandbox substrate run in-process (matching `packages/cos`
+# and `packages/automations`). `[slots.ui]` will be added in a follow-up slice.
+schema_version = 2
+name = "permissions"
+version = "0.1.0"
+kind = "package"
+namespace = "permissions"
+description = "Unified (What, Where, When) permission policy engine, kernel-enforced OS shell sandbox, and pure event-driven permissions protocol."
+license = "Apache-2.0"
+min_imp_version = "0.0.1"
+default_enabled = true
+
+[provides]
+items = [
+  "protocol:permissions@1",
+]
+
+[[requires.entries]]
+target = "contract:store@1"
+optional = false
+for_slots = ["protocol"]
+
+[slots.protocol]
+instructions = "protocol/PROTOCOL.md"
+protocol_version = 1
+default_enabled = true

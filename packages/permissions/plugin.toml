@@ -1,0 +1,146 @@
+name = "permissions"
+version = "0.1.0"
+rpc_version = 1
+default_enabled = true
+description = "L1 permission policy engine, kernel-enforced OS shell sandbox, and pure permissions@1 protocol substrate."
+emit_schemes = ["permissions"]
+lifecycle_emits = [
+  "permissions.decision_open",
+  "permissions.rule_persist",
+  "permissions.granted",
+  "permissions.denied",
+  "permissions.grants_invalidated",
+]
+
+[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.permissions"
+"x-category" = "plugins"
+"x-title" = "Permissions"
+"x-description" = "Unified (What, Where, When) permission rules, kernel OS shell sandbox, and permissions protocol."
+
+[capabilities]
+allow = ["tools", "events.observe", "events.emit"]
+emit_allow = [
+  "permissions.decision_open",
+  "permissions.rule_persist",
+  "permissions.granted",
+  "permissions.denied",
+  "permissions.grants_invalidated",
+]
+
+[[groups]]
+name = "permissions"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+description = "Permission rule inspection, policy evaluation, revocation, and OS sandbox status."
+tools = [
+  "permissions.list",
+  "permissions.check",
+  "permissions.revoke",
+  "permissions.sandbox_status",
+]
+lifecycle_emits = [
+  "permissions.decision_open",
+  "permissions.rule_persist",
+  "permissions.granted",
+  "permissions.denied",
+  "permissions.grants_invalidated",
+]
+emit_schemes = ["permissions"]
+
+[[tools]]
+name = "permissions.list"
+description = "List persisted (What, Where, When) permission rules and any default policy override."
+door = "read"
+
+[tools.parameters]
+type = "object"
+title = "PermissionsListReq"
+additionalProperties = false
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.session_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.include_expired]
+type = "boolean"
+default = false
+
+[[tools]]
+name = "permissions.check"
+description = "Evaluate a permission request against active rules and report its effective class and sandbox profile."
+door = "read"
+
+[tools.parameters]
+type = "object"
+title = "PermissionsCheckReq"
+required = ["tool_name", "door"]
+additionalProperties = false
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.tool_name]
+type = "string"
+
+[tools.parameters.properties.door]
+type = "string"
+enum = ["read", "two_way", "one_way"]
+
+[tools.parameters.properties.command]
+type = ["string", "null"]
+
+[tools.parameters.properties.cwd]
+type = ["string", "null"]
+
+[tools.parameters.properties.scope]
+type = ["string", "null"]
+
+[tools.parameters.properties.session_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.workspace_root]
+type = ["string", "null"]
+
+[tools.parameters.properties.channel]
+type = ["string", "null"]
+
+[tools.parameters.properties.thread_id]
+type = ["string", "null"]
+
+[[tools]]
+name = "permissions.revoke"
+description = "Revoke a persisted permission rule by ID (human-only) and invalidate matching active session grants."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+title = "PermissionsRevokeReq"
+required = ["rule_id"]
+additionalProperties = false
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.rule_id]
+type = "string"
+
+[tools.parameters.properties.session_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.reason]
+type = ["string", "null"]
+
+[[tools]]
+name = "permissions.sandbox_status"
+description = "Probe and report the host kernel OS shell sandbox backend, fallback, and network isolation level."
+door = "read"
+
+[tools.parameters]
+type = "object"
+title = "PermissionsSandboxStatusReq"
+additionalProperties = false
+
+[tools.parameters.properties]

@@ -38,6 +38,7 @@ fn container_and_ssh_argv_hygiene_blocks_option_injection_secrets_and_traversal(
         cwd: Some(PathBuf::from("/local/different/root")),
         env_passthrough: vec!["RUST_LOG".into()],
         sandbox: SandboxConfig::default(),
+        sandbox_profile: None,
         cancel: None,
     };
     let (bin, argv, keys) = exec_b.build_command(&req).unwrap();
@@ -95,6 +96,7 @@ fn container_and_ssh_argv_hygiene_blocks_option_injection_secrets_and_traversal(
             cwd: Some(PathBuf::from("/tmp/host_ws/sub")),
             env_passthrough: vec![],
             sandbox: SandboxConfig::default(),
+            sandbox_profile: None,
             cancel: None,
         })
         .unwrap();

@@ -138,6 +138,10 @@ impl ContainerBashExt for ContainerBackend {
 #[async_trait]
 impl BashOperations for ContainerBackend {
     async fn exec(&self, req: BashExecRequest) -> Result<BashExecOutput, String> {
+        crate::sandbox::reject_unsupported_os_sandbox(
+            req.sandbox_profile.as_ref(),
+            "container_backend",
+        )?;
         let (bin, args, env_keys) = self.build_command(&req)?;
         run_remote_shell_cmd(bin, args, &env_keys, &req, "container runtime").await
     }
@@ -197,6 +201,10 @@ impl RemoteSshBackend {
 #[async_trait]
 impl BashOperations for RemoteSshBackend {
     async fn exec(&self, req: BashExecRequest) -> Result<BashExecOutput, String> {
+        crate::sandbox::reject_unsupported_os_sandbox(
+            req.sandbox_profile.as_ref(),
+            "remote_ssh_backend",
+        )?;
         let (bin, args) = self.build_command(&req)?;
         let auth = ["SSH_AUTH_SOCK".to_string()];
         run_remote_shell_cmd(bin, args, &auth, &req, "ssh binary").await

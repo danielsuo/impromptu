@@ -124,6 +124,11 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
         `remote`, `spill`, and `guard`.
     -   `packages/net/` (`impromptu_net`): `Net` (`http(s)://` and `unix://`
         `/events` + `/spawn` transport) and `SafeNet` policy.
+    -   `packages/permissions/` (`impromptu_permissions`): L1-pure,
+        `reqwest`-free v2 `Protocol` package (`protocol:permissions@1`) owning
+        the unified `(What, Where, When)` permission policy engine,
+        kernel-enforced OS shell sandbox (Linux Landlock/`bwrap` and macOS
+        Seatbelt), and pure `PermissionsProtocol` (`bind` + `on`).
     -   `packages/speech2text/` (`impromptu_speech2text`): Streaming voice
         dictation plugin and pluggable `TranscribeBackend` contract.
     -   `state/store/` (`impromptu_store`, `default = []` zero-SQLite leaf
