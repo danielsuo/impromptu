@@ -239,6 +239,14 @@ kept synchronized with disk via `tools/verify/doctor.sh` (`#10f`, `#11i`).
     `0 ms` optimistic pause/resume, `<imp-confirm-gate>` tombstone delete,
     `automation.run_now` dispatch, edge-backed `automation_run` history with
     nested `CallTraceEntry` trees, and live Store SSE sync.
+-   `packages/permissions/ui/` (`plugin.toml`, `index.ts`, `policy.ts`,
+    `decision_card.ts`, `settings_panel.ts`, `permissions.css`,
+    `types.gen.d.ts`) — On-demand `[slots.ui]` contribution for `permissions@1`
+    (zero primary-nav slots, `permissions.scope` + `permissions.settings`):
+    registers the Document-scoped `PermissionsUiProvider` for the compact
+    inline Decision Card `(What, Where, When)` scope picker, CAS-guarded
+    `policy:tool_access.rules` commit builder, and lazy Settings → Permissions
+    default-autonomy + rule-manager panel.
 -   `packages/speech2text/ui/` (`index.ts`, `dictation.ts`, `speech2text.css`) —
     Shared streaming voice dictation controller, mic toggle (Omnibox and
     registered dictation targets such as Feedback), and `/api/transcribe`

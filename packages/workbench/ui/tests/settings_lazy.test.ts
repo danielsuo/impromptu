@@ -2267,9 +2267,10 @@ describe('Workbench Settings lazy mounting & containment (task-329)', () => {
       when: { kind: 'until', value: nowMs - 1 },
       created_at_ms: nowMs - 9_000, created_by: 'human:owner',
     };
-    assert.equal(settings.formatPermissionRuleRow(rAlways, nowMs).summary, 'two-way · #main · always');
-    assert.equal(settings.formatPermissionRuleRow(rUntil, nowMs).summary, 'cargo * · impromptu · 42m left');
-    assert.equal(settings.formatPermissionRuleRow(rExpired, nowMs).expired, true);
+    const permUi = await import('../../../permissions/ui/index.ts');
+    assert.equal(permUi.formatPermissionRuleRow(rAlways, nowMs).summary, 'two-way · #main · always');
+    assert.equal(permUi.formatPermissionRuleRow(rUntil, nowMs).summary, 'cargo * · impromptu · 42m left');
+    assert.equal(permUi.formatPermissionRuleRow(rExpired, nowMs).expired, true);
 
     let loads = 0;
     let storeVer = 1;
@@ -2282,6 +2283,8 @@ describe('Workbench Settings lazy mounting & containment (task-329)', () => {
     const root = doc.createElement('div');
     doc.body.append(root);
     const ac = new AbortController();
+    permUi.registerPermissionsUi(doc as unknown as Document, ac.signal);
+    const permEnabled = signal(true);
     const snap = signal<SettingsSnapshot | null>(baseSnap);
     const query = signal('');
     const modifiedOnly = signal(false);
@@ -2299,6 +2302,7 @@ describe('Workbench Settings lazy mounting & containment (task-329)', () => {
       modifiedOnly,
       section,
       permissions: {
+        enabled: permEnabled,
         now: () => nowMs,
         api: {
           load: async () => {
@@ -2374,6 +2378,12 @@ describe('Workbench Settings lazy mounting & containment (task-329)', () => {
     await flush();
     assert.equal(storePolicy, null);
     assert.equal(saves[3]!.defaultPolicy, null);
+
+    // Disabling the permissions plugin hides cat:permissions and disposes its mounted panel.
+    permEnabled.value = false;
+    await flush();
+    assert.equal(permSec.hidden, true);
+    assert.equal(findAll(permSec, (el) => el.dataset['part'] === 'permissions-panel').length, 0);
     ac.abort();
 
     // Load error clears permDirty (no spin-retry on re-render) and retries on collapse -> re-open.
@@ -2383,6 +2393,7 @@ describe('Workbench Settings lazy mounting & containment (task-329)', () => {
     const root2 = doc2.createElement('div');
     doc2.body.append(root2);
     const ac2 = new AbortController();
+    permUi.registerPermissionsUi(doc2 as unknown as Document, ac2.signal);
     const q2 = signal('');
     settings.mountWorkbenchSettings(root2 as unknown as HTMLElement, {
       api: {

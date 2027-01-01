@@ -15,8 +15,13 @@ import { type ConfirmGateOptions, type ConfirmGateTone, confirmGate } from '@imp
 import {
   type CanonicalDecisionData,
   type ImpDecisionCard,
+  type PermissionRule,
+  type PermissionScopePicker,
+  type PermissionScopeSelection,
+  type PermissionsUiProvider,
   buildCanonicalDecisionAction,
   isCosDraftLinkedDecision,
+  observePermissionsUiProvider,
   projectCanonicalDecisionNode,
   projectLegacyDecisionNode,
 } from '@imp/components/decision_card.js';
@@ -27,16 +32,11 @@ import {
   APPROVAL_SYNC_EVENT as THREAD_TOOL_ACCESS_SYNC_EVENT,
   OPEN_DECISION_EVENT,
   THREAD_PROMPTS_CSS,
-  type PermissionRule,
-  type PermissionScopePicker,
-  type PermissionScopeSelection,
   type ResolvedThreadApproval,
   applyTimerBadge,
-  buildPermissionRule,
   buildPromptMeta,
   commitPermissionRespondWithRule,
   createApprovalBar,
-  createPermissionScopePicker,
   displayAgentHandle,
   ensureThreadPromptsCss,
   fmtCompactSecs,
@@ -49,9 +49,11 @@ import {
   mkEl,
   openApprovalTarget,
   outcomeFromAction,
+  resolvePermissionScopeRule,
   setBtnBusy,
   syncBriefApprovalBadge,
   syncCommandExpand,
+  syncPromptCardHeader,
   syncResolvedApprovalCards,
 } from './approval_bar.js';
 import {
@@ -842,6 +844,8 @@ export async function respondThreadPrompt(opts: {
   readonly prompt: Pick<ThreadPermissionPrompt, 'id' | 'resumable'>;
   readonly action: Pick<ThreadPromptAction, 'body'>;
   readonly rule?: PermissionRule | null | undefined;
+  readonly permissions?: PermissionsUiProvider | null | undefined;
+  readonly doc?: Document | undefined;
   readonly storeId?: string | undefined;
   readonly client?: Pick<ImpClient, 'fetch'> | undefined;
   readonly fetchFn?: typeof fetch | undefined;
@@ -857,7 +861,7 @@ export async function respondThreadPrompt(opts: {
     const maxRetry = opts.rule ? 2 : 1;
     for (let i = 0; ; i++) {
       const res = opts.rule
-        ? await commitPermissionRespondWithRule({ client: cl, path: url, body, rule: opts.rule, clientOpId, nowMs, storeId: opts.storeId, signal: opts.signal, fetchFn: opts.fetchFn })
+        ? await commitPermissionRespondWithRule({ client: cl, path: url, body, rule: opts.rule, permissions: opts.permissions, doc: opts.doc, clientOpId, nowMs, storeId: opts.storeId, signal: opts.signal, fetchFn: opts.fetchFn })
         : await postJson(cl, url, opts.storeId ?? '', body, opts.signal, opts.fetchFn);
       if (res.ok) return { ok: true, status: res.status };
       const { error, statusField, code } = await readErrorBody(res);
@@ -970,7 +974,8 @@ interface MountedCard {
   readonly meta: HTMLParagraphElement;
   readonly err: HTMLParagraphElement;
   readonly actionsEl: HTMLDivElement;
-  readonly picker: PermissionScopePicker;
+  picker: PermissionScopePicker | null;
+  pickerProvider: PermissionsUiProvider | null;
   readonly buttons: Map<string, ImpButton>;
   actionsSig: string;
   prompt: ThreadPermissionPrompt;
@@ -990,6 +995,12 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
   el.hidden = true;
   const srEl = mkEl<HTMLSpanElement>(doc, 'span', 'stp-sr', undefined, 'status');
   srEl.setAttribute('aria-live', 'polite');
+  // Keep the live region outside auto-hidden `.swarm-thread-prompts` so announcements fire when `el.hidden === true`.
+  const mountSr = (): void => {
+    const host = el.parentElement ?? feed.parentElement;
+    if (host && srEl.parentElement !== host) host.appendChild(srEl);
+  };
+  mountSr();
 
   const stallEl = mkEl<HTMLDivElement>(doc, 'div', 'swarm-thread-stall', 'thread-stall-banner', 'region');
   stallEl.setAttribute('aria-label', 'Turn status');
@@ -1022,12 +1033,13 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
   });
   stallActions.append(cancelBtn, retryBtn, dismissBtn);
   stallEl.append(stallHead, stallErr, stallActions);
-  el.append(srEl, bar.el, stallEl);
+  el.append(bar.el, stallEl);
 
   const activitySig = signal<ThreadActivitySnapshot | null>(null);
   const uiRev = signal(0);
   const stallEventSig = signal<TurnStallSignal | null>(null);
   const bump = (): void => { uiRev.value = uiRev.peek() + 1; };
+  observePermissionsUiProvider(doc, bump, sig);
 
   const cards = new Map<string, MountedCard>();
   const resolvedCards = new Map<string, ImpDecisionCard>();
@@ -1060,7 +1072,7 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
   const clearTimers = (): void => { clearTick(); clearStallTimer(); };
   const dropThreadQuery = (): void => { threadInboxAc?.abort(); threadInboxAc = null; threadInboxQuery = null; threadInboxRoot = ''; };
   const on = (t: EventTarget | undefined, ev: string, fn: (e: Event) => void): void => t?.addEventListener?.(ev, fn, { signal: sig });
-  sig.addEventListener('abort', () => { clearTimers(); dropThreadQuery(); inlineEl.remove(); }, { once: true });
+  sig.addEventListener('abort', () => { clearTimers(); dropThreadQuery(); inlineEl.remove(); srEl.remove(); }, { once: true });
 
   const markResolved = (id: string, version: number): void => {
     resolvedVersions.set(id, max(version, resolvedVersions.get(id) ?? 0));
@@ -1120,16 +1132,18 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
       if (sig.aborted || pendingAction.has(prompt.id)) return;
       const ts = now();
       let rule: PermissionRule | null = null;
+      let permissions: PermissionsUiProvider | null = null;
       if (scope && action.actionAttr === 'allow-once' && scope.when !== 'once') {
-        const built = buildPermissionRule(prompt, scope, ts, mintClientOpId(ts));
+        const built = resolvePermissionScopeRule(doc, prompt, scope, ts, mintClientOpId(ts));
         if (!built.ok) { promptErrors.set(prompt.id, built.error); bump(); return; }
         rule = built.rule;
+        permissions = built.permissions;
       }
       pendingAction.set(prompt.id, action.key);
       promptErrors.delete(prompt.id);
       bump();
       void respondThreadPrompt({
-        prompt, action, rule, storeId, client: opts.client, fetchFn: opts.fetchFn, signal: sig, nowMs: ts,
+        prompt, action, rule, permissions, doc, storeId, client: opts.client, fetchFn: opts.fetchFn, signal: sig, nowMs: ts,
       }).then((res) => {
         if (sig.aborted) return;
         if (res.ok || res.alreadyTerminal) {
@@ -1187,12 +1201,8 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
       const err = mkEl<HTMLParagraphElement>(doc, 'p', 'stp-e', undefined, 'alert');
       meta.hidden = err.hidden = true;
       const actionsEl = mkEl<HTMLDivElement>(doc, 'div', 'stp-act');
-      const picker = createPermissionScopePicker(doc, sig, () => {
-        bump();
-        if (!picker.panel.hidden) root.scrollIntoView?.({ block: 'nearest' });
-      });
-      root.append(head, cmd, meta, err, actionsEl, picker.panel);
-      c = { root, icon, title, timer, cmd, meta, err, actionsEl, picker, buttons: new Map(), actionsSig: '', prompt };
+      root.append(head, cmd, meta, err, actionsEl);
+      c = { root, icon, title, timer, cmd, meta, err, actionsEl, picker: null, pickerProvider: null, buttons: new Map(), actionsSig: '', prompt };
       cards.set(prompt.id, c);
     }
     c.prompt = prompt;
@@ -1200,16 +1210,7 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
     c.root.dataset['kind'] = prompt.kind;
     c.root.dataset['match'] = prompt.matchReason;
     c.root.setAttribute('aria-label', `${prompt.heading} ${prompt.command}`);
-    const isAppr = prompt.kind === 'approval';
-    c.icon.hidden = isAppr;
-    const iconName = isAppr ? 'shield-alert' : 'hourglass';
-    if (c.icon.name !== iconName) c.icon.name = iconName;
-    if (!isAppr) setText(c.title, prompt.heading);
-    else if (c.title.textContent !== prompt.heading || c.title.firstElementChild?.tagName !== 'STRONG') {
-      const who = doc.createElement('strong');
-      who.textContent = prompt.agent;
-      c.title.replaceChildren(who, ` · ${formatApprovalTool(prompt.tool)}`);
-    }
+    syncPromptCardHeader(doc, c.icon, c.title, prompt);
     setText(c.cmd, prompt.command);
     syncCommandExpand(doc, c.root, c.cmd, prompt.command, sig);
     const setOpt = (e: HTMLElement, t: string) => { e.hidden = !t; setText(e, t); };
@@ -1217,7 +1218,7 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
     setOpt(c.err, promptErrors.get(prompt.id) ?? '');
     applyCardTimer(c, nowMs);
 
-    syncPermissionCardActions(doc, sig, c, pendingAction.get(prompt.id) ?? null, c.timer.dataset['timerMode'] === 'resuming', submitPromptAction);
+    syncPermissionCardActions(doc, sig, c, pendingAction.get(prompt.id) ?? null, c.timer.dataset['timerMode'] === 'resuming', submitPromptAction, bump);
     return c;
   };
 
@@ -1333,6 +1334,7 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
 
   effect(() => {
     void uiRev.value;
+    mountSr();
     const tid = opts.threadIdSig.value;
     if (!tid) {
       lastRootId = '';

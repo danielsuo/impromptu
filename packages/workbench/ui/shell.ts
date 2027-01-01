@@ -5714,6 +5714,7 @@ type LazyConstructHostModule = typeof import('./construct_host');
 const TOOL_ACCESS_REQUESTED_EVENT = 'tool_access.requested' as const;
 const TOOL_ACCESS_RESOLVED_EVENT = 'tool_access.resolved' as const;
 const WORKBENCH_TOOL_ACCESS_EVENT = 'imp-tool-access-sync' as const;
+const PERMISSIONS_UI_REQUEST_EVENT = 'imp:request-permissions-ui' as const;
 const UI_CONSTRUCT_EVENT_KIND = 'ui.construct';
 const UI_CONSTRUCT_SSE_EVENT = 'ui_construct';
 const UI_CONSTRUCT_NODE_KIND = 'ui_construction';
@@ -20306,6 +20307,10 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             emptyWorkbench,
             pluginShortcuts,
             platform,
+            permissions: {
+              enabled: computed(() => !disabledPlugins.value.includes('permissions')),
+              ensureLoaded: () => ensurePluginLoadedRef?.('permissions'),
+            },
           initialLoad,
           offline: settingsOffline,
           versions: {
@@ -21579,11 +21584,14 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const markPluginSettled = (n: string): void => setSettled(n, true);
     const isEligibleFirstPartyModule = (e: WorkbenchPluginEntry, dis: ReadonlySet<string>): e is EligibleFirstPartyEntry =>
       isEligibleDeferredModule(e, dis, isPluginAssetUrl);
-    const isRouteOwned = (e: EligibleFirstPartyEntry): boolean => Boolean(e.pages?.some((p) => p.mode === 'module'));
+    // Route-owned modules and the on-demand `permissions` UI stay off ambient P2-idle
+    // so cold `/` never pulls `ui/components-extra.css` until an approval or Settings opens.
+    const isOnDemand = (e: EligibleFirstPartyEntry): boolean =>
+      e.name === 'permissions' || Boolean(e.pages?.some((p) => p.mode === 'module'));
     const listPending = (entries: readonly WorkbenchPluginEntry[], dis: readonly string[], amb = false): EligibleFirstPartyEntry[] => {
       const ds = new Set(dis);
       return entries
-        .filter((e): e is EligibleFirstPartyEntry => isEligibleFirstPartyModule(e, ds) && !loadedPlugins.has(e.name) && (!amb || !isRouteOwned(e)))
+        .filter((e): e is EligibleFirstPartyEntry => isEligibleFirstPartyModule(e, ds) && !loadedPlugins.has(e.name) && (!amb || !isOnDemand(e)))
         .sort((a, b) => a.name.localeCompare(b.name));
     };
     const resolveActiveBootPluginName = (entries: readonly WorkbenchPluginEntry[], dis: readonly string[], view: string): string | null => {
@@ -21759,7 +21767,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       const activeName = resolveActiveBootPluginName(entries, disabledPlugins.peek(), params.peek().view);
       for (const e of entries) {
         if (!isEligibleFirstPartyModule(e, disabledSet)) continue;
-        if (isRouteOwned(e) && e.name !== activeName) continue;
+        if (isOnDemand(e) && e.name !== activeName) continue;
         if (!loadedPlugins.has(e.name) && !settled.has(e.name)) return;
       }
       cancelDeferredSiblings?.();
@@ -21887,6 +21895,10 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         ? Promise.resolve(false)
         : Promise.all(names.map(promotePluginByName)).then((r) => !r.includes(false));
     ensurePluginLoadedRef = promotePluginByName;
+    doc.addEventListener?.(PERMISSIONS_UI_REQUEST_EVENT, () => {
+      if (manifestHydrated.peek()) void promotePluginByName('permissions');
+      else void manifestReady.then(() => promotePluginByName('permissions'));
+    }, { signal: ac.signal });
     ensureComposerRef = (): Promise<boolean> => {
       const run = (): Promise<boolean> => {
         if (ac.signal.aborted) return Promise.resolve(false);

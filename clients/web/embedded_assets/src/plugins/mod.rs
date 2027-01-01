@@ -6,6 +6,7 @@ mod computer;
 mod diff;
 mod flywheel;
 mod models;
+mod permissions;
 mod speech2text;
 mod swarm;
 mod tasks;
@@ -38,6 +39,10 @@ pub const PLUGIN_UI_PACKS: &[EmbeddedPluginUiPack] = &[
     EmbeddedPluginUiPack {
         plugin: "models",
         assets: models::ASSETS,
+    },
+    EmbeddedPluginUiPack {
+        plugin: "permissions",
+        assets: permissions::ASSETS,
     },
     EmbeddedPluginUiPack {
         plugin: "speech2text",

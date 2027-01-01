@@ -30,10 +30,13 @@ invalid identifiers, non-human decision/revocation senders, sender mismatches,
 or invalid rules fail closed by returning no actions (`[]`) — never emitting a
 grant or persisting a rule.
 
--   **`permission.requested`**: Validates `request_id`, `requester`
-    (`AgentId`), `session_id`, `tool_name`, `door`, and optional context
-    fields (`command`, `scope`, `workspace_root`, `channel`, `thread_id`,
-    `reason`, `expires_at_ms`). Emits:
+-   **`permission.requested`**: Requires `event.sender` to be either the
+    canonical host/broker `store` principal or the exact matching
+    `agent:<requester>` principal (rejecting missing senders, humans, and
+    cross-agent spoofing so a peer cannot suspend another agent). Validates
+    `request_id`, `requester` (`AgentId`), `session_id`, `tool_name`, `door`,
+    and optional context fields (`command`, `scope`, `workspace_root`,
+    `channel`, `thread_id`, `reason`, `expires_at_ms`). Emits:
     1.  `Action::Emit` on topic `permissions.decisions` with kind
         `permissions.decision_open` to open a durable Decision Card.
     2.  `Action::Send` to `requester` with kind `permissions.suspend` to

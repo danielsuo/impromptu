@@ -1250,7 +1250,8 @@ describe('thread_prompts: inline permission matching, timers, RPCs, and 90s stal
   });
 
   it('builds calm v2 What/Where/When rules, rejects redacted exact rules, and atomically bundles policy:tool_access.rules into one /api/v1/commit', async () => {
-    const ab = await import('../dist/approval_bar.js') as typeof import('../approval_bar.js');
+    const ab = await import('../../../permissions/ui/dist/index.js') as typeof import('../../../permissions/ui/index.js');
+    const permissions = ab.createPermissionsUiProvider();
     const inboxNode = mkAcpPerm('inb-rule-1', {
       thread_id: 'th-rule',
       channel: 'main',
@@ -1293,13 +1294,24 @@ describe('thread_prompts: inline permission matching, timers, RPCs, and 90s stal
     assert.equal(built.ok, true);
     const rule = built.ok ? built.rule! : null!;
 
+    // Disabled / missing permissions provider fails closed with 503 before touching the Store.
+    const noProv = await tp.respondThreadPrompt({
+      prompt,
+      action: prompt.actions[0]!,
+      rule,
+      client: { fetch: async () => { throw new Error('must not fetch when permissions provider is absent'); } },
+      nowMs: NOW,
+    });
+    assert.equal(noProv.ok, false);
+    assert.equal(noProv.status, 503);
+
     // Non-human principal is rejected client-side with 403 before issuing any commit.
     const agentClient = {
       directStore: { mode: 'direct', principal: 'agent:lead' },
       fetch: async () => { throw new Error('must not fetch for non-human principal'); },
     };
     const denied = await tp.respondThreadPrompt({
-      prompt, action: prompt.actions[0]!, rule, client: agentClient, nowMs: NOW,
+      prompt, action: prompt.actions[0]!, rule, permissions, client: agentClient, nowMs: NOW,
     });
     assert.equal(denied.ok, false);
     assert.equal(denied.status, 403);
@@ -1348,7 +1360,7 @@ describe('thread_prompts: inline permission matching, timers, RPCs, and 90s stal
       },
     };
     const okRes = await tp.respondThreadPrompt({
-      prompt, action: prompt.actions[0]!, rule, client: humanClient, nowMs: NOW,
+      prompt, action: prompt.actions[0]!, rule, permissions, client: humanClient, nowMs: NOW,
     });
     assert.equal(okRes.ok, true, JSON.stringify(okRes));
     assert.equal(commits.length, 2, 'retries once on E_CAS_CONFLICT');
@@ -1384,7 +1396,7 @@ describe('thread_prompts: inline permission matching, timers, RPCs, and 90s stal
       },
     };
     const truncRes = await tp.respondThreadPrompt({
-      prompt, action: prompt.actions[0]!, rule, client: truncClient, nowMs: NOW,
+      prompt, action: prompt.actions[0]!, rule, permissions, client: truncClient, nowMs: NOW,
     });
     assert.equal(truncRes.ok, false);
     assert.equal(truncRes.status, 409);
@@ -1422,20 +1434,20 @@ describe('thread_prompts: inline permission matching, timers, RPCs, and 90s stal
         return mkJson(200, { head_seq: 43 });
       },
     };
-    assert.equal((await tp.respondThreadPrompt({ prompt, action: prompt.actions[0]!, rule, client: dedupClient, nowMs: NOW })).ok, true);
+    assert.equal((await tp.respondThreadPrompt({ prompt, action: prompt.actions[0]!, rule, permissions, client: dedupClient, nowMs: NOW })).ok, true);
     const dedupOps = dedupCommits[0]!['ops'] as Array<{ PutNode?: { id: string; body: { rules: unknown[] } } }>;
     assert.equal(dedupOps.find((o) => o.PutNode?.id === ab.PERMISSION_RULES_NODE_ID)?.PutNode?.body.rules.length, 1);
   });
 
-  it('keeps SHELL_TOOLS in parity with Rust is_known_shell_tool_name, never escalates shell/ACP exact rules to Tool, and normalizes workspace paths', async () => {
+  it('keeps KNOWN_SHELL_TOOL_NAMES in parity with packages/permissions/src/policy.rs, never escalates shell/ACP exact rules to Tool, and normalizes workspace paths', async () => {
     const { readFileSync } = await import('node:fs');
     const { resolve } = await import('node:path');
-    const ab = await import('../dist/approval_bar.js') as typeof import('../approval_bar.js');
+    const ab = await import('../../../permissions/ui/dist/index.js') as typeof import('../../../permissions/ui/index.js');
 
-    // Parse all known shell tool literals straight from agent/src/permission_policy.rs.
-    const rs = readFileSync(resolve(HERE, '../../../../agent/src/permission_policy.rs'), 'utf8');
-    const fnMatch = /pub fn is_known_shell_tool_name\([^)]*\)[^{]*\{([\s\S]*?)\n\}/.exec(rs);
-    assert.ok(fnMatch, 'expected is_known_shell_tool_name in permission_policy.rs');
+    // Parse all known shell tool literals straight from packages/permissions/src/policy.rs.
+    const rs = readFileSync(resolve(HERE, '../../../../packages/permissions/src/policy.rs'), 'utf8');
+    const fnMatch = /pub const KNOWN_SHELL_TOOL_NAMES:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/.exec(rs);
+    assert.ok(fnMatch, 'expected KNOWN_SHELL_TOOL_NAMES in packages/permissions/src/policy.rs');
     const rustShellNames = [...fnMatch[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!);
     assert.ok(rustShellNames.length >= 16, `expected >= 16 Rust shell names, got ${rustShellNames.length}`);
 
@@ -1484,5 +1496,180 @@ describe('thread_prompts: inline permission matching, timers, RPCs, and 90s stal
     const normWs = ab.buildPermissionRule({ ...nonShell, workspace: '/tmp/a/./b/../repo/' }, { what: 'read', where: 'workspace', when: 'always' }, NOW, 'op-ws-ok');
     assert.equal(normWs.ok, true);
     if (normWs.ok) assert.deepEqual(normWs.rule?.where, [{ kind: 'workspace', value: '/tmp/a/repo' }]);
+  });
+
+  it('keeps srEl aria-live region outside auto-hidden .swarm-thread-prompts and falls back cleanly when permissions UI is disabled', async () => {
+    const { signal } = await import('../../../../clients/web/core/reactive.ts');
+    const permUi = await import('../../../permissions/ui/index.ts');
+
+    class NodeEl extends EventTarget {
+      tagName: string;
+      ownerDocument: DocEl;
+      className = '';
+      dataset: Record<string, string> = {};
+      attrs = new Map<string, string>();
+      children: NodeEl[] = [];
+      parentElement: NodeEl | null = null;
+      hidden = false;
+      disabled = false;
+      loading = false;
+      tabIndex = 0;
+      scrollHeight = 400;
+      clientHeight = 400;
+      scrollTop = 0;
+      clientWidth = 300;
+      scrollWidth = 100;
+      textContent = '';
+      constructor(tag: string, doc: DocEl) { super(); this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
+      get firstElementChild(): NodeEl | null { return this.children[0] ?? null; }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      appendChild(c: NodeEl): NodeEl { c.remove(); c.parentElement = this; this.children.push(c); return c; }
+      insertBefore(c: NodeEl, ref: NodeEl | null): NodeEl {
+        c.remove();
+        c.parentElement = this;
+        const i = ref ? this.children.indexOf(ref) : -1;
+        if (i >= 0) this.children.splice(i, 0, c);
+        else this.children.push(c);
+        return c;
+      }
+      append(...ns: Array<NodeEl | string>): void {
+        for (const n of ns) { if (typeof n === 'string') this.textContent += n; else this.appendChild(n); }
+      }
+      replaceChildren(...ns: Array<NodeEl | string>): void {
+        for (const c of this.children) c.parentElement = null;
+        this.children = [];
+        this.textContent = '';
+        for (const n of ns) {
+          if (typeof n === 'string') this.textContent += n;
+          else { this.appendChild(n); this.textContent += n.textContent; }
+        }
+      }
+      remove(): void {
+        if (!this.parentElement) return;
+        const i = this.parentElement.children.indexOf(this);
+        if (i >= 0) this.parentElement.children.splice(i, 1);
+        this.parentElement = null;
+      }
+      contains(target: NodeEl | null): boolean {
+        let cur = target;
+        while (cur) { if (cur === this) return true; cur = cur.parentElement; }
+        return false;
+      }
+      querySelector(sel: string): NodeEl | null {
+        const match = (e: NodeEl): boolean => {
+          if (sel.startsWith('.')) return e.className.split(/\s+/).includes(sel.slice(1));
+          const m = /^\[data-part="([^"]+)"\]$/.exec(sel);
+          if (m) return e.dataset['part'] === m[1];
+          const a = /^\[data-action="([^"]+)"\]$/.exec(sel);
+          if (a) return e.dataset['action'] === a[1];
+          return false;
+        };
+        for (const c of this.children) {
+          if (match(c)) return c;
+          const hit = c.querySelector(sel);
+          if (hit) return hit;
+        }
+        return null;
+      }
+    }
+    class FakeIo { observe() {} unobserve() {} disconnect() {} }
+    class DocEl extends EventTarget {
+      hidden = false;
+      defaultView = { IntersectionObserver: FakeIo };
+      createElement(tag: string): NodeEl { return new NodeEl(tag, this); }
+    }
+
+    const doc = new DocEl();
+    const wrap = doc.createElement('div');
+    wrap.className = 'swarm-thread';
+    const feed = doc.createElement('imp-feed');
+    const sc = doc.createElement('div');
+    sc.className = 'imp-feed-scroll';
+    const log = doc.createElement('div');
+    log.className = 'imp-feed-log';
+    sc.appendChild(log);
+    feed.appendChild(sc);
+    wrap.appendChild(feed);
+
+    const ac = new AbortController();
+    const prevIo = (globalThis as Record<string, unknown>)['IntersectionObserver'];
+    (globalThis as Record<string, unknown>)['IntersectionObserver'] = FakeIo;
+    try {
+      const inboxSig = signal({ items: [] as NodeRecord[], loading: false, error: null });
+      const emptySig = signal({ items: [] as NodeRecord[], loading: false, error: null });
+      const threadIdSig = signal('th-sr');
+      const viewModel = signal({
+        open: true, missing: false, hydrating: false, rootId: 'th-sr', rootChannel: 'main',
+        selfId: 'human:owner', replies: [], messagesById: new Map(),
+      });
+      const ctx = {
+        signal: ac.signal,
+        owner: undefined,
+        state: {
+          sync: signal({ phase: 'live', storeEpoch: 1 }),
+          query: (spec: { tags?: string[] }) => (spec.tags?.includes('status:pending') ? inboxSig : emptySig),
+        },
+      };
+      const ctrl = tp.bindThreadPrompts({
+        doc: doc as unknown as Document,
+        ctx: ctx as unknown as Parameters<typeof tp.bindThreadPrompts>[0]['ctx'],
+        bus: { route: signal({}) } as unknown as Parameters<typeof tp.bindThreadPrompts>[0]['bus'],
+        feed: feed as unknown as HTMLElement,
+        getStoreId: () => 'default',
+        now: () => NOW,
+        previewStore: { version: signal(0) } as unknown as Parameters<typeof tp.bindThreadPrompts>[0]['previewStore'],
+        actorsQuery: emptySig as unknown as Parameters<typeof tp.bindThreadPrompts>[0]['actorsQuery'],
+        taskQuery: emptySig as unknown as Parameters<typeof tp.bindThreadPrompts>[0]['taskQuery'],
+        threadIdSig,
+        viewModel,
+        preserveBottom: (fn) => { fn(); },
+      });
+      const el = ctrl.el as unknown as NodeEl;
+      wrap.appendChild(el);
+      const flush = async () => { for (let i = 0; i < 4; i++) await Promise.resolve(); };
+      await flush();
+
+      // Emit a new approval while pinned near bottom (sticky bar auto-hides, el.hidden === true).
+      const node = mkAcpPerm('inb-sr-1', { thread_id: 'th-sr', channel: 'main', session_id: 's-sr' }, {
+        withSessionOpt: 'always_allow', command: 'cargo test', version: 1,
+      });
+      inboxSig.value = { items: [node], loading: false, error: null };
+      await flush();
+
+      const sr = wrap.querySelector('.stp-sr');
+      assert.ok(sr, 'expected .stp-sr mounted on thread wrapper');
+      assert.equal(el.hidden, true, 'sticky .swarm-thread-prompts container auto-hides while inline card is visible');
+      assert.equal(el.contains(sr), false, 'srEl must live outside .swarm-thread-prompts');
+      assert.equal(sr.parentElement, wrap);
+      assert.equal(sr.hidden, false);
+      assert.equal(wrap.hidden, false);
+      assert.equal(sr.getAttribute('role'), 'status');
+      assert.equal(sr.getAttribute('aria-live'), 'polite');
+      assert.equal(sr.textContent, 'lead · shell cargo test');
+
+      // Without permissions UI provider: plain fallback buttons (no scope picker, allow-session visible).
+      const card = log.querySelector('[data-part="thread-permission-card"]')!;
+      assert.ok(card);
+      assert.equal(card.querySelector('[data-action="toggle-scope"]'), null);
+      assert.ok(card.querySelector('[data-action="allow-session"]'));
+
+      // Registering permissions UI attaches the scope picker in place; disposing removes it cleanly.
+      const disposePerm = permUi.registerPermissionsUi(doc as unknown as Document, ac.signal);
+      await flush();
+      assert.ok(card.querySelector('[data-action="toggle-scope"]'));
+      assert.equal(card.querySelector('[data-action="allow-session"]'), null);
+      disposePerm();
+      await flush();
+      assert.equal(card.querySelector('[data-action="toggle-scope"]'), null);
+      assert.ok(card.querySelector('[data-action="allow-session"]'));
+
+      ac.abort();
+      assert.equal(sr.parentElement, null, 'srEl is removed on abort');
+    } finally {
+      ac.abort();
+      if (prevIo === undefined) delete (globalThis as Record<string, unknown>)['IntersectionObserver'];
+      else (globalThis as Record<string, unknown>)['IntersectionObserver'] = prevIo;
+    }
   });
 });

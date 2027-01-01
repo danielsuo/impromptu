@@ -1,0 +1,19 @@
+{
+  "extends": "../../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitOverride": true,
+    "paths": {
+      "@imp/theme": ["../../../clients/web/theme/index.ts"],
+      "@imp/theme/*": ["../../../clients/web/theme/*"],
+      "@imp/core/*": ["../../../clients/web/core/*"],
+      "@imp/components/*": ["../../../clients/web/components/*"]
+    },
+    "removeComments": true,
+    "noEmit": true
+  },
+  "include": ["./*.ts"],
+  "exclude": ["./dist/**", "./tests/**"]
+}

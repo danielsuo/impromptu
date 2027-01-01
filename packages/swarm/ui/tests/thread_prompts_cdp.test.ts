@@ -26,6 +26,8 @@ const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_DIR = resolve(TEST_DIR, '..');
 const SWARM_DIST_DIR = join(SWARM_UI_DIR, 'dist');
 const REPO_ROOT = resolve(SWARM_UI_DIR, '../../..');
+const PERM_UI_DIR = resolve(REPO_ROOT, 'packages', 'permissions', 'ui');
+const PERM_DIST_DIR = join(PERM_UI_DIR, 'dist');
 const UI_DIR = join(REPO_ROOT, 'clients', 'web');
 const CHROME = findChromeBin();
 const REQUIRE = process.env['IMP_REQUIRE_CDP'] === '1';
@@ -74,6 +76,7 @@ function buildImportMap(origin: string): string {
     '@imp/core/': `${base}/core/`,
     '@imp/components/': `${base}/components/`,
     '@plugin/swarm/': `${origin}/plugin-assets/swarm/`,
+    '@plugin/permissions/': `${origin}/plugin-assets/permissions/`,
   };
   for (const key of Object.keys(MANIFEST.assets)) {
     if (key.startsWith('ui/core/') && key.endsWith('.js')) {
@@ -112,6 +115,7 @@ function buildHtml(origin: string): string {
   <link rel="stylesheet" href="${uiBase}/boot.css">
 ${compCss}
 ${swCss}
+  <link rel="stylesheet" href="${origin}/plugin-assets/permissions/permissions.css">
   <style>
     html, body { margin: 0; padding: 0; block-size: 100%; background: var(--imp-surface-1); color: var(--imp-fg); font-family: var(--imp-font-sans); overflow: hidden; }
     #shell {
@@ -319,6 +323,11 @@ describe('Swarm Chat Thread inline permission card, 90s stall banner & omnibox c
         const rel = u.slice('/plugin-assets/swarm/'.length);
         const cand = resolve(SWARM_DIST_DIR, rel);
         if (cand.startsWith(`${SWARM_DIST_DIR}/`) && existsSync(cand)) fp = cand;
+      } else if (u.startsWith('/plugin-assets/permissions/')) {
+        const rel = u.slice('/plugin-assets/permissions/'.length);
+        const base = rel.endsWith('.css') ? PERM_UI_DIR : PERM_DIST_DIR;
+        const cand = resolve(base, rel);
+        if (cand.startsWith(`${base}/`) && existsSync(cand)) fp = cand;
       }
       if (fp && existsSync(fp)) {
         res.writeHead(200, { 'content-type': MIME[extname(fp)] ?? 'application/octet-stream' });
@@ -384,13 +393,15 @@ describe('Swarm Chat Thread inline permission card, 90s stall banner & omnibox c
 
     // Mount real swarm.thread widget inside #shell[data-widget="workbench.shell"].
     await ev(`
-      const [reactive, dispatch, widgets, theme, swarm] = await Promise.all([
+      const [reactive, dispatch, widgets, theme, swarm, permissions] = await Promise.all([
         import('@imp/core/reactive.js'),
         import('@imp/core/dispatch.js'),
         import('@imp/core/widgets.js'),
         import('@imp/theme'),
         import('@plugin/swarm/index.js'),
+        import('@plugin/permissions/index.js'),
       ]);
+      permissions.registerPermissionsUi(document);
       const base = Date.now();
       let clockOffset = 0;
       const now = () => Date.now() + clockOffset;
@@ -624,6 +635,13 @@ describe('Swarm Chat Thread inline permission card, 90s stall banner & omnibox c
       if (mob) {
         const barCheck = await ev<{
           hiddenWhenVisible: boolean;
+          promptsHiddenWhenVisible: boolean;
+          srOutsidePrompts: boolean;
+          srUnhidden: boolean;
+          srDisplay: string;
+          srRole: string | null;
+          srLive: string | null;
+          srText: string;
           shownWhenScrolledAway: boolean;
           hiddenAfterReturn: boolean;
           small: Array<{ action: string; w: number; h: number }>;
@@ -632,13 +650,22 @@ describe('Swarm Chat Thread inline permission card, 90s stall banner & omnibox c
           scrolledFeedLogPadB: number;
         }>(`
           const T = window.__tp;
+          const promptsEl = document.querySelector('.swarm-thread-prompts');
           const bar = document.querySelector('.swarm-thread-prompts [data-part="approval-bar"]');
+          const sr = document.querySelector('.swarm-thread > .stp-sr');
           const card = document.querySelector('.swarm-thread-perm');
           const sc = document.querySelector('.swarm-thread .imp-feed-scroll');
           const log = document.querySelector('.swarm-thread .imp-feed-log');
           card.scrollIntoView({ block: 'nearest' });
           await T.settle(60);
           const hiddenWhenVisible = Boolean(bar?.hidden);
+          const promptsHiddenWhenVisible = Boolean(promptsEl?.hidden);
+          const srOutsidePrompts = Boolean(sr && promptsEl && !promptsEl.contains(sr));
+          const srUnhidden = Boolean(sr && !sr.hidden && !sr.closest('[hidden]'));
+          const srDisplay = sr ? getComputedStyle(sr).display : 'missing';
+          const srRole = sr?.getAttribute('role') ?? null;
+          const srLive = sr?.getAttribute('aria-live') ?? null;
+          const srText = sr?.textContent?.trim() ?? '';
           const small = [...document.querySelectorAll('.swarm-thread-perm imp-button:not([hidden]), .swarm-thread-perm .stp-sc-tog:not([hidden])')].map((b) => {
             const r = b.getBoundingClientRect();
             return { action: b.dataset.action || '', w: Math.round(r.width), h: Math.round(r.height) };
@@ -661,11 +688,20 @@ describe('Swarm Chat Thread inline permission card, 90s stall banner & omnibox c
           card.scrollIntoView({ block: 'nearest' });
           await T.settle(80);
           return {
-            hiddenWhenVisible, shownWhenScrolledAway, hiddenAfterReturn: Boolean(bar?.hidden),
+            hiddenWhenVisible, promptsHiddenWhenVisible,
+            srOutsidePrompts, srUnhidden, srDisplay, srRole, srLive, srText,
+            shownWhenScrolledAway, hiddenAfterReturn: Boolean(bar?.hidden),
             small, smallBar, barBtnCount: barBtns.length, scrolledFeedLogPadB,
           };
         `);
         assert.equal(barCheck.hiddenWhenVisible, true, `${w}x${h} ${scheme} sticky bar auto-hides while inline card is visible`);
+        assert.equal(barCheck.promptsHiddenWhenVisible, true, `${w}x${h} ${scheme} .swarm-thread-prompts hides while inline card is visible`);
+        assert.equal(barCheck.srOutsidePrompts, true, `${w}x${h} ${scheme} .stp-sr must live outside auto-hidden .swarm-thread-prompts`);
+        assert.equal(barCheck.srUnhidden, true, `${w}x${h} ${scheme} .stp-sr must stay unhidden when .swarm-thread-prompts[hidden]`);
+        assert.notEqual(barCheck.srDisplay, 'none', `${w}x${h} ${scheme} .stp-sr must not be display:none`);
+        assert.equal(barCheck.srRole, 'status');
+        assert.equal(barCheck.srLive, 'polite');
+        assert.equal(barCheck.srText, 'lead · shell which imp gcloud');
         assert.equal(barCheck.shownWhenScrolledAway, true, `${w}x${h} ${scheme} sticky bar reappears when inline card scrolls away`);
         assert.equal(barCheck.hiddenAfterReturn, true, `${w}x${h} ${scheme} sticky bar re-hides when inline card returns`);
         assert.ok(barCheck.barBtnCount >= 3, `${w}x${h} ${scheme} expected Review/Allow/Deny on revealed sticky bar`);

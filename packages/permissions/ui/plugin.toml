@@ -1,0 +1,72 @@
+# UI slot sub-manifest for `packages/permissions` (`[slots.ui]`).
+# Declares zero `cmd`, tools, callbacks, or events; mirrors the `[ui]` section
+# of `packages/permissions/plugin.toml` for the inline Decision Card scope
+# picker and Settings Permissions rule-manager panel.
+name = "permissions"
+version = "0.1.0"
+rpc_version = 1
+description = "Inline (What, Where, When) permission scope picker and Settings rule-manager panel."
+
+[capabilities]
+allow = ["widgets"]
+
+[ui]
+entry = "ui/dist/index.js"
+styles = ["ui/permissions.css"]
+
+[ui.capabilities]
+capabilities = [
+  "ui.read",
+  "state.read:policy",
+  "state.write:policy",
+]
+reads = ["policy"]
+writes = ["permissions"]
+
+[[ui.blocks]]
+kind = "permissions.scope"
+title = "Permission Scope"
+description = "Inline (What, Where, When) approval scope picker and durable rule builder for Decision Cards."
+icon = "shield-alert"
+cardinality = "multi"
+
+[ui.blocks.capabilities]
+capabilities = [
+  "ui.read",
+  "state.read:policy",
+  "state.write:policy",
+]
+reads = ["policy"]
+writes = ["permissions"]
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["inline"]
+offline = "online_only"
+entry = "ui/dist/index.js"
+
+[[ui.blocks]]
+kind = "permissions.settings"
+title = "Permissions Settings"
+description = "Default autonomy selector and saved (What, Where, When) permission rule manager."
+icon = "shield-alert"
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = [
+  "ui.read",
+  "state.read:policy",
+  "state.write:policy",
+]
+reads = ["policy"]
+writes = ["permissions"]
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["inline"]
+offline = "online_only"
+entry = "ui/dist/index.js"

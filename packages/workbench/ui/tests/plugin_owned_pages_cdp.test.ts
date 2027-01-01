@@ -1481,7 +1481,7 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
   });
 
   it('4. workbench-only boot (settings + empty-workbench notice, feedback iff enabled, stale links, 3-viewport audit)', async () => {
-    const disabledAll = ['swarm', 'tasks', 'flywheel', ...MODELS_DISABLE_GROUPS, ...AUTOMATIONS_DISABLE_GROUPS, 'gemini', 'agents', 'diff', 'views', 'speech2text', 'feedback'];
+    const disabledAll = ['swarm', 'tasks', 'flywheel', ...MODELS_DISABLE_GROUPS, ...AUTOMATIONS_DISABLE_GROUPS, 'gemini', 'agents', 'diff', 'views', 'permissions', 'speech2text', 'feedback'];
     await withServer({ hotReload: true, extraToml: disableToml(disabledAll) }, async (srv) => {
       await setVp(1440, 900, false);
       clearTelemetry();

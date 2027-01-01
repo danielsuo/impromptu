@@ -498,6 +498,8 @@ pub fn compiled_features(has_ui_backend: bool) -> Vec<String> {
         "pkg-models",
         #[cfg(feature = "pkg-net")]
         "pkg-net",
+        #[cfg(feature = "pkg-permissions")]
+        "pkg-permissions",
         #[cfg(feature = "pkg-postgres-store")]
         "pkg-postgres-store",
         #[cfg(feature = "pkg-services")]

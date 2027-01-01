@@ -234,8 +234,10 @@ Runtimes UI, and built-in role profiles live under top-level `agent/`; see
     `protocol:permissions@1`, no OOP `cmd`) owning the synchronous
     `(What, Where, When)` policy engine (`packages/permissions/src/policy.rs`),
     kernel-enforced OS shell sandbox (`packages/permissions/src/sandbox.rs`,
-    Linux Landlock/`bwrap` + macOS Seatbelt), `sandbox_profile_for_rule`, and
-    pure `PermissionsProtocol` (`packages/permissions/src/protocol.rs`).
+    Linux Landlock/`bwrap` + macOS Seatbelt), `sandbox_profile_for_rule`,
+    pure `PermissionsProtocol` (`packages/permissions/src/protocol.rs`), and
+    the `[slots.ui]` inline Decision Card scope picker and Settings rule-manager
+    panel (`packages/permissions/ui/`, `packages/permissions/ui/plugin.toml`).
 -   **`services`** (`packages/services/`): Shared headless runtime bootstrap
     (`AgentServices`, `StartupDiagnostic`), `PluginHost`, `plugin_config`,
     `ToolPolicy` (`packages/services/src/policy/mod.rs`), `get_input`

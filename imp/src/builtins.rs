@@ -686,14 +686,22 @@ const AUTOMATIONS_MANIFEST_ONLY_ASSETS: EmbeddedUiAssetList = &[
     ("plugin.toml", include_bytes!("../../packages/automations/plugin.toml")),
 ];
 
+/// Manifest-only placeholder for `permissions` (full UI pack lives in `impromptu_ui_assets`; keeps
+/// `impromptu_permissions` free of a direct `impromptu` dependency edge).
+#[cfg(feature = "pkg-permissions")]
+const PERMISSIONS_MANIFEST_ONLY_ASSETS: EmbeddedUiAssetList = &[
+    ("plugin.toml", include_bytes!("../../packages/permissions/plugin.toml")),
+];
+
 /// Returns compile-time embedded UI asset entries `(plugin_name, &[(rel_path, bytes)])` for OSS
 /// built-in plugins that ship v2 `/plugin-assets/<plugin>/<sha16>/*` modules.
 ///
-/// All first-party OSS UI plugins (`agents`, `automations`, `flywheel`, `models`, `speech2text`, `swarm`,
-/// `tasks`, `workbench`) live in the zero-dependency `impromptu_ui_assets` leaf crate and carry
-/// only `plugin.toml` here so `impromptu` stays free of compiled frontend assets while
-/// [`resolve_oss_static_plugin_packs`] still evaluates manifest policy; UI hosts hydrate the full
-/// compiled pack at the binary boundary via `impromptu_ui_assets::lookup_plugin_pack` or
+/// All first-party OSS UI plugins (`agents`, `automations`, `flywheel`, `models`, `permissions`,
+/// `speech2text`, `swarm`, `tasks`, `workbench`) live in the zero-dependency `impromptu_ui_assets`
+/// leaf crate and carry only `plugin.toml` here so `impromptu` stays free of compiled frontend
+/// assets while [`resolve_oss_static_plugin_packs`] still evaluates manifest policy; UI hosts
+/// hydrate the full compiled pack at the binary boundary via
+/// `impromptu_ui_assets::lookup_plugin_pack` or
 /// `impromptu_ui::EmbeddedPluginAssetPack::lookup_registered_assets`.
 pub const fn oss_embedded_plugin_ui_assets() -> EmbeddedPluginUiAssetTable {
     const ASSETS: EmbeddedPluginUiAssetTable = &[
@@ -713,6 +721,8 @@ pub const fn oss_embedded_plugin_ui_assets() -> EmbeddedPluginUiAssetTable {
         (impromptu_agents::PLUGIN_NAME, AGENTS_MANIFEST_ONLY_ASSETS),
         #[cfg(feature = "pkg-automations")]
         ("automations", AUTOMATIONS_MANIFEST_ONLY_ASSETS),
+        #[cfg(feature = "pkg-permissions")]
+        ("permissions", PERMISSIONS_MANIFEST_ONLY_ASSETS),
     ];
     ASSETS
 }

@@ -31,6 +31,7 @@ default = [
     "pkg-mcp",
     "pkg-models",
     "pkg-net",
+    "pkg-permissions",
     "pkg-postgres-store",
     "pkg-services",
     "pkg-shell",
@@ -69,6 +70,8 @@ pkg-knowledge = ["dep:impromptu_knowledge"]
 pkg-mcp = ["dep:impromptu_mcp"]
 pkg-models = ["dep:impromptu_models"]
 pkg-net = ["dep:impromptu_net"]
+# Asset-only embedded UI bundle for packages/permissions (L1 crate stays linked via agent/shell).
+pkg-permissions = []
 pkg-postgres-store = ["dep:impromptu_postgres_store"]
 pkg-services = ["dep:impromptu_services"]
 pkg-shell = ["dep:impromptu_shell"]

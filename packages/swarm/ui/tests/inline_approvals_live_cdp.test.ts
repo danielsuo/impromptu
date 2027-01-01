@@ -544,11 +544,11 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
       };
       const mobTh = await waitFor('mobile thread inline card (sticky bar auto-hidden)', 10_000, async () => {
         const r = await mob.ev<Record<string, unknown> | null>(readThreadPending);
-        return r && r['barHidden'] === true ? r : null;
+        return r && r['barHidden'] === true && r['scopeToggleEnabled'] === true ? r : null;
       });
       const dskTh = await waitFor('desktop thread inline card (sticky bar auto-hidden)', 10_000, async () => {
         const r = await dsk.ev<Record<string, unknown> | null>(readThreadPending);
-        return r && r['feedBarHidden'] && r['barHidden'] === true ? r : null;
+        return r && r['feedBarHidden'] && r['barHidden'] === true && r['scopeToggleEnabled'] === true ? r : null;
       });
       assert.equal(mobTh['title'], 'lead · shell');
       assert.equal(mobTh['cmd'], CMD_TEXT);
@@ -590,7 +590,7 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
       const waitPaused = (tab: typeof mob, label: string) =>
         waitFor(label, 20_000, async () => {
           const r = await tab.ev<Record<string, unknown> | null>(readThreadPending);
-          return r && r['timer'] === 'paused' && r['timerMode'] === 'paused' ? r : null;
+          return r && r['timer'] === 'paused' && r['timerMode'] === 'paused' && r['scopeToggleEnabled'] === true ? r : null;
         });
       const assertNoTimeoutReply = async (tab: typeof mob) => {
         const txt = await tab.ev<string>(`return document.querySelector('.swarm-thread')?.textContent || '';`);
@@ -736,8 +736,14 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
       ));
       await mob.sendMsg('RULE_SAVE_1');
       await Promise.all([
-        waitFor('mobile rule-save card', 15_000, () => mob.ev<Record<string, unknown> | null>(readThreadPending)),
-        waitFor('desktop rule-save card', 15_000, () => dsk.ev<Record<string, unknown> | null>(readThreadPending)),
+        waitFor('mobile rule-save card', 15_000, async () => {
+          const r = await mob.ev<Record<string, unknown> | null>(readThreadPending);
+          return r && r['scopeToggleEnabled'] === true ? r : null;
+        }),
+        waitFor('desktop rule-save card', 15_000, async () => {
+          const r = await dsk.ev<Record<string, unknown> | null>(readThreadPending);
+          return r && r['scopeToggleEnabled'] === true ? r : null;
+        }),
       ]);
       const expandAndPick = async (tab: typeof mob) => {
         await tab.click('.swarm-thread [data-part="thread-permission-card"] [data-action="toggle-scope"]');
@@ -847,7 +853,7 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
       await mob.sendMsg('RULE_AFTER_REVOKE');
       const postRevoke = await waitFor('prompt restored after revoke', 15_000, async () => {
         const r = await mob.ev<Record<string, unknown> | null>(readThreadPending);
-        return r && r['cmd'] === CMD_TW_2 ? r : null;
+        return r && r['cmd'] === CMD_TW_2 && r['scopeToggleEnabled'] === true ? r : null;
       });
       assert.equal(postRevoke['allowText'], 'Allow');
       assert.equal(postRevoke['scopeToggleText'], 'once ▾');

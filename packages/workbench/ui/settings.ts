@@ -41,6 +41,18 @@ import { type ImpButton, defineButton } from '@imp/components/button';
 import { type ImpCallout, defineCallout } from '@imp/components/callout';
 import { type ImpCodeBlock, defineCodeBlock } from '@imp/components/code_block';
 import { type ConfirmGateTone, type ImpConfirmGate, defineConfirmGate } from '@imp/components/confirm_gate';
+import {
+  type AgentPermissionPolicyId,
+  type PermissionRulesApi,
+  type PermissionRulesSnapshot,
+  type PermissionRulesStoreIo,
+  type PermissionsSettingsPanelHandle,
+  type PermissionsUiProvider,
+  type SavedPermissionRule,
+  getPermissionsUiProvider,
+  observePermissionsUiProvider,
+  requestPermissionsUiProvider,
+} from '@imp/components/decision_commit';
 import '@imp/components/dialog';
 import type { ImpDialog } from '@imp/components/dialog';
 import { type ImpInput, defineInput } from '@imp/components/input';
@@ -2520,51 +2532,18 @@ const PERMISSIONS_SECTION_ALIASES: ReadonlySet<string> = new Set([
   'approvals',
   'autonomy',
 ]);
-const PERMISSION_RULES_NODE_ID = 'policy:tool_access.rules';
-const PERMISSION_RULES_TAGS = ['kind:policy', 'policy:permission_rules'] as const;
-const PERMISSION_RULES_SCHEMA_VERSION = 1;
-const PERMISSION_POLICY_OPTIONS: readonly { readonly value: AgentPermissionPolicyId; readonly label: string }[] = [
-  { value: 'always_ask', label: 'Always ask' },
-  { value: 'auto_allow_read_only', label: 'Read-only' },
-  { value: 'auto_allow_in_workspace', label: 'In workspace' },
-  { value: 'auto_allow_all', label: 'Turbo (all)' },
-];
-const PERMISSION_POLICY_SET: ReadonlySet<string> = new Set(PERMISSION_POLICY_OPTIONS.map((o) => o.value));
-
-export type AgentPermissionPolicyId =
-  | 'always_ask'
-  | 'auto_allow_read_only'
-  | 'auto_allow_in_workspace'
-  | 'auto_allow_all';
-
-export interface SavedPermissionRule {
-  readonly id: string;
-  readonly effect: 'allow' | 'deny';
-  readonly what: readonly Readonly<Record<string, unknown>>[];
-  readonly where: readonly Readonly<Record<string, unknown>>[];
-  readonly when: Readonly<Record<string, unknown>>;
-  readonly created_at_ms: number;
-  readonly created_by: string;
-}
-
-export interface PermissionRulesSnapshot {
-  readonly version: number;
-  readonly defaultPolicy: AgentPermissionPolicyId | null;
-  readonly rules: readonly SavedPermissionRule[];
-}
-
-export interface PermissionRulesApi {
-  load(signal?: AbortSignal): Promise<PermissionRulesSnapshot>;
-  save(
-    expectedVersion: number,
-    next: { readonly defaultPolicy: AgentPermissionPolicyId | null; readonly rules: readonly SavedPermissionRule[] },
-    signal?: AbortSignal,
-  ): Promise<{ readonly ok: true; readonly version?: number } | { readonly ok: false; readonly conflict?: boolean; readonly error: string }>;
-}
+export type {
+  AgentPermissionPolicyId,
+  PermissionRulesApi,
+  PermissionRulesSnapshot,
+  SavedPermissionRule,
+};
 
 export interface WorkbenchPermissionsOptions {
   readonly api?: PermissionRulesApi;
   readonly now?: () => number;
+  readonly enabled?: ReadonlySignal<boolean>;
+  readonly ensureLoaded?: () => Promise<boolean> | void;
 }
 
 export function matchesPermissionsFilter(query: string, modifiedOnly: boolean, sectionFilter = ''): boolean {
@@ -2578,66 +2557,7 @@ export function matchesPermissionsFilter(query: string, modifiedOnly: boolean, s
   return 'permissions permission rules approvals autonomy allow deny revoke turbo read-only in workspace always ask two-way shell'.includes(q);
 }
 
-const isPermObj = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v);
-const isPermPolicy = (v: unknown): v is AgentPermissionPolicyId =>
-  typeof v === 'string' && PERMISSION_POLICY_SET.has(v);
-
-function fmtPermRemaining(remMs: number): string {
-  const s = Math.max(1, Math.ceil(remMs / 1000));
-  if (s < 60) return `${s}s left`;
-  const m = Math.ceil(s / 60);
-  if (m < 60) return `${m}m left`;
-  const h = Math.floor(m / 60), rm = m % 60;
-  if (h < 48) return rm ? `${h}h ${rm}m left` : `${h}h left`;
-  return `${Math.ceil(h / 24)}d left`;
-}
-
-/** Formats a saved `PermissionRule` into calm flat `What · Where · When` labels. */
-export function formatPermissionRuleRow(
-  rule: SavedPermissionRule,
-  nowMs: number,
-): { readonly what: string; readonly where: string; readonly when: string; readonly expired: boolean; readonly summary: string; readonly title: string } {
-  const whatParts = rule.what.length === 0
-    ? ['all']
-    : rule.what.map((m) => {
-        const k = String(m['kind'] ?? ''), v = String(m['value'] ?? '');
-        if (k === 'any') return 'all';
-        if (k === 'class') return v === 'two_way' ? 'two-way' : (v === 'one_way' ? 'one-way' : 'read');
-        if (k === 'shell_prefix') return `${v} *`;
-        return v || k;
-      });
-  const what = `${rule.effect === 'deny' ? 'deny ' : ''}${whatParts.join(', ')}`;
-  const whereTitles: string[] = [];
-  const whereParts = rule.where.length === 0
-    ? ['everywhere']
-    : rule.where.map((s) => {
-        const k = String(s['kind'] ?? ''), v = String(s['value'] ?? '');
-        if (k === 'workspace') {
-          whereTitles.push(v);
-          return v.split('/').filter(Boolean).pop() || v;
-        }
-        if (k === 'path_prefix') { whereTitles.push(v); return v; }
-        if (k === 'channel') return `#${v.replace(/^#+/, '')}`;
-        if (k === 'thread') { whereTitles.push(v); return `thread ${v.slice(0, 12)}`; }
-        return v || k;
-      });
-  const where = whereParts.join(' + ');
-  const wk = String(rule.when['kind'] ?? '');
-  let when = 'always';
-  let expired = false;
-  if (wk === 'session') {
-    when = 'session';
-  } else if (wk === 'until') {
-    const exp = typeof rule.when['value'] === 'number' && Number.isFinite(rule.when['value']) ? rule.when['value'] : 0;
-    if (nowMs >= exp) { expired = true; when = 'expired'; }
-    else when = fmtPermRemaining(exp - nowMs);
-  }
-  const summary = `${what} · ${where} · ${when}`;
-  return { what, where, when, expired, summary, title: whereTitles.length ? `${summary} (${whereTitles.join(', ')})` : summary };
-}
-
-function createDirectPermissionRulesApi(client: ImpClient): PermissionRulesApi {
+function createDirectPermissionRulesStoreIo(client: ImpClient): PermissionRulesStoreIo {
   const resolve = async (signal?: AbortSignal) => {
     const ds = await import('./direct_store.js');
     const binding = ds.getDirectStoreBinding(client)
@@ -2646,64 +2566,29 @@ function createDirectPermissionRulesApi(client: ImpClient): PermissionRulesApi {
     return { ds, binding };
   };
   return {
-    async load(signal) {
+    async readNode(id, signal) {
       const { ds, binding } = await resolve(signal);
       const { result, bodyTruncated } = await ds.directStoreRead<Record<string, unknown>>(
         client,
         binding,
-        { Node: { id: PERMISSION_RULES_NODE_ID } },
+        { Node: { id } },
         { max_body_bytes: 1_048_576, ...(signal ? { signal } : {}) },
       );
-      const wrap = isPermObj(result) && isPermObj(result['Node']) ? result['Node'] : null;
-      const nr = wrap && isPermObj(wrap['node']) ? wrap['node'] : wrap;
-      if (!nr || typeof nr['id'] !== 'string') return { version: 0, defaultPolicy: null, rules: [] };
-      const version = typeof nr['version'] === 'number' && Number.isFinite(nr['version']) ? nr['version'] : 0;
-      if (nr['deleted'] === true) return { version, defaultPolicy: null, rules: [] };
-      const body = nr['body'];
-      if (bodyTruncated || (isPermObj(body) && body['body_truncated'] === true)) {
-        throw new Error('Saved permission rules node is truncated.');
-      }
-      if (!isPermObj(body) || body['schema_version'] !== PERMISSION_RULES_SCHEMA_VERSION || !Array.isArray(body['rules'])) {
-        throw new Error('Saved permission rules node is malformed.');
-      }
-      const dp = body['default_policy'];
-      if (dp !== undefined && dp !== null && !isPermPolicy(dp)) {
-        throw new Error('Saved permission rules node has an unknown default policy.');
-      }
-      const rules: SavedPermissionRule[] = [];
-      for (const r of body['rules']) {
-        if (!isPermObj(r) || typeof r['id'] !== 'string' || (r['effect'] !== 'allow' && r['effect'] !== 'deny')
-          || !Array.isArray(r['what']) || !Array.isArray(r['where']) || !isPermObj(r['when'])) {
-          throw new Error('Saved permission rules node contains a malformed rule.');
-        }
-        rules.push(r as unknown as SavedPermissionRule);
-      }
-      return { version, defaultPolicy: isPermPolicy(dp) ? dp : null, rules };
+      return { result, bodyTruncated };
     },
-    async save(expectedVersion, next, signal) {
+    async commit(payload, signal) {
       const { ds, binding } = await resolve(signal);
-      const body: Record<string, unknown> = {
-        schema_version: PERMISSION_RULES_SCHEMA_VERSION,
-        ...(next.defaultPolicy ? { default_policy: next.defaultPolicy } : {}),
-        rules: next.rules,
-      };
       const resp = await ds.storeFetch(client, binding, undefined, '/api/v1/commit', {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
         body: JSON.stringify({
-          preconditions: [{ NodeVersion: { id: PERMISSION_RULES_NODE_ID, expected: expectedVersion } }],
-          ops: [{ PutNode: { id: PERMISSION_RULES_NODE_ID, tags: [...PERMISSION_RULES_TAGS], body } }],
+          ...payload,
           client_op_id: mintClientOpId(Date.now()),
         }),
         ...(signal ? { signal } : {}),
       });
       const data: unknown = await resp.json().catch(() => null);
-      if (resp.ok) return { ok: true, version: expectedVersion + 1 };
-      const code = isPermObj(data) && typeof data['code'] === 'string' ? data['code'] : '';
-      const error = isPermObj(data) && typeof data['error'] === 'string' && data['error'].trim()
-        ? data['error'].trim()
-        : `Could not update permission rules (${resp.status}).`;
-      return { ok: false, conflict: resp.status === 409 && code === 'E_CAS_CONFLICT', error };
+      return { ok: resp.ok, status: resp.status, data };
     },
   };
 }
@@ -4452,113 +4337,10 @@ const SETTINGS_EDITOR_CSS = `@layer widgets {
     .imp-wb-sc-gh {
       min-block-size: var(--imp-touch-min);
     }
-
-    .imp-wb-perm-row imp-button {
-      min-inline-size: var(--imp-touch-min);
-      min-block-size: var(--imp-touch-min);
-    }
-
-    .imp-wb-perm-list > .imp-wb-perm-row {
-      padding-block: 0;
-    }
   }
 
   .imp-wb-settings-cat[data-part='permissions'] > .imp-wb-disc-panel {
     padding-block-end: 0;
-  }
-
-  .imp-wb-perm {
-    display: flex;
-    flex-direction: column;
-    gap: var(--imp-space-1);
-    padding-block-start: var(--imp-space-0h);
-    min-inline-size: 0;
-  }
-
-  .imp-wb-perm-def {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--imp-space-1) var(--imp-space-2);
-    min-inline-size: 0;
-  }
-
-  .imp-wb-perm-def-meta {
-    display: flex;
-    flex-direction: column;
-    gap: 0;
-    flex: 1 1 12rem;
-    min-inline-size: 0;
-  }
-
-  .imp-wb-perm-lbl {
-    font-size: var(--imp-fs-sm);
-    font-weight: var(--imp-fw-medium);
-    line-height: var(--imp-lh-control);
-    color: var(--imp-fg);
-  }
-
-  .imp-wb-perm-sub,
-  .imp-wb-perm-empty {
-    margin: 0;
-    font-size: var(--imp-fs-2xs);
-    line-height: 1.3;
-    color: var(--imp-fg-muted);
-    overflow-wrap: anywhere;
-  }
-
-  .imp-wb-perm-empty {
-    padding-block-end: var(--imp-space-1);
-  }
-
-  .imp-wb-perm-list {
-    display: flex;
-    flex-direction: column;
-    border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
-    min-inline-size: 0;
-  }
-
-  .imp-wb-perm-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--imp-space-2);
-    padding-block: var(--imp-space-0h);
-    border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
-    min-inline-size: 0;
-    font-variant-numeric: tabular-nums lining-nums;
-  }
-
-  .imp-wb-perm-row:last-child {
-    border-block-end: 0;
-  }
-
-  .imp-wb-perm-txt {
-    flex: 1 1 auto;
-    min-inline-size: 0;
-    font-size: var(--imp-fs-xs);
-    line-height: var(--imp-lh-control);
-    color: var(--imp-fg-muted);
-    overflow-wrap: anywhere;
-  }
-
-  .imp-wb-perm-txt > strong {
-    font-weight: var(--imp-fw-semibold);
-    color: var(--imp-fg);
-  }
-
-  .imp-wb-perm-err {
-    margin: 0;
-    padding: var(--imp-space-1) var(--imp-space-2);
-    border-radius: var(--imp-radius-sm);
-    background: var(--imp-danger-soft);
-    color: var(--imp-on-danger-soft);
-    font-size: var(--imp-fs-xs);
-  }
-
-  .imp-wb-perm [hidden] {
-    display: none;
   }
 }`;
 
@@ -6172,15 +5954,16 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   let spacesLoading: Promise<MountedSpacesSettings | null> | null = null;
 
   const permCfg = opts.permissions === false ? null : (opts.permissions ?? (boundClient ? {} : null));
-  const permApi: PermissionRulesApi | null = permCfg
-    ? (permCfg.api ?? (boundClient ? createDirectPermissionRulesApi(boundClient) : null))
+  const permIo: PermissionRulesStoreIo | null = permCfg && !permCfg.api && boundClient
+    ? createDirectPermissionRulesStoreIo(boundClient)
     : null;
-  const hasPermissions = Boolean(permApi);
+  const hasPermissions = Boolean(permCfg && (permCfg.api || permIo));
+  const isPermissionsEnabled = (): boolean => hasPermissions && (permCfg?.enabled ? permCfg.enabled.peek() : true);
   const permNow = permCfg?.now ?? (() => Date.now());
   const permissionsSection = doc.createElement('section');
   permissionsSection.id = PERMISSIONS_SECTION_ID;
   permissionsSection.className = 'imp-wb-settings-cat';
-  permissionsSection.hidden = !hasPermissions;
+  permissionsSection.hidden = !isPermissionsEnabled();
   permissionsSection.dataset['part'] = 'permissions';
   permissionsSection.dataset['sectionId'] = PERMISSIONS_SECTION_ID;
   const permissionsDisc = hasPermissions
@@ -6192,34 +5975,31 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         onBeforeCollapse: anchorStickyCollapse,
         onToggle: (next) => {
           setDiscOpen(DISC_KEY_PERMISSIONS, next);
-          if (next && permError) permDirty = true;
+          if (next) {
+            permLoadAttempted = false;
+            permPanel?.markDirtyOnError();
+          }
           syncPermissions();
           measureSticky();
         },
         signal: opts.signal,
       })
     : null;
-  let permSnap: PermissionRulesSnapshot | null = null;
-  let permDirty = true;
-  let permLoading = false;
-  let permBusy = false;
-  let permRevokingId: string | null = null;
-  let permError = '';
-  let permLoadGen = 0;
-  let permDom: {
-    readonly wrap: HTMLDivElement;
-    readonly select: ImpSelect;
-    readonly err: HTMLParagraphElement;
-    readonly list: HTMLDivElement;
-    readonly empty: HTMLParagraphElement;
-  } | null = null;
+  let permPanel: PermissionsSettingsPanelHandle | null = null;
+  let permPanelProvider: PermissionsUiProvider | null = null;
+  let permLoadAttempted = false;
   if (hasPermissions) {
-    doc.addEventListener?.('imp-tool-access-sync', (ev) => {
-      const d = (ev as CustomEvent<unknown>).detail;
-      if (!isPermObj(d) || d['kind'] !== 'resolved') return;
-      permDirty = true;
-      if (permissionsDisc?.isOpen()) void refreshPermissions();
-    }, { signal: opts.signal });
+    observePermissionsUiProvider(doc, (prov) => {
+      if (opts.signal.aborted) return;
+      if (permPanelProvider !== prov) {
+        permPanel?.dispose();
+        permPanel = null;
+        permPanelProvider = null;
+        if (!prov) permissionsDisc?.setCues({});
+      }
+      if (prov) permLoadAttempted = false;
+      syncPermissions();
+    }, opts.signal);
   }
 
   const cloudCfg = opts.cloud === false ? null : (opts.cloud ?? (boundClient ? {} : null));
@@ -12717,235 +12497,68 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     return cloudLoading;
   }
 
-  function readConfiguredPermissionPolicy(): AgentPermissionPolicyId {
+  function readConfiguredPermissionPolicy(): unknown {
     const snap = opts.snapshot.peek();
     const raw = snap?.values?.['plugins.agents.permission_policy'];
-    if (isPermPolicy(raw)) return raw;
+    if (typeof raw === 'string' && raw) return raw;
     for (const sec of snap?.sections ?? []) {
       for (const f of sec.fields ?? []) {
-        if (f.path === 'plugins.agents.permission_policy' && isPermPolicy(f.effectiveValue)) {
+        if (f.path === 'plugins.agents.permission_policy' && typeof f.effectiveValue === 'string' && f.effectiveValue) {
           return f.effectiveValue;
         }
       }
     }
-    return 'auto_allow_read_only';
-  }
-
-  function ensurePermissionsDom() {
-    if (permDom || !permissionsDisc) return permDom;
-    const wrap = doc.createElement('div');
-    wrap.className = 'imp-wb-perm';
-    wrap.dataset['part'] = 'permissions-panel';
-
-    const defRow = doc.createElement('div');
-    defRow.className = 'imp-wb-perm-def';
-    const defMeta = doc.createElement('div');
-    defMeta.className = 'imp-wb-perm-def-meta';
-    const defLbl = doc.createElement('span');
-    defLbl.className = 'imp-wb-perm-lbl';
-    defLbl.textContent = 'Default autonomy';
-    const defSub = doc.createElement('p');
-    defSub.className = 'imp-wb-perm-sub';
-    defSub.textContent = 'Fallback when no rule matches. Deny rules always win.';
-    defMeta.append(defLbl, defSub);
-
-    const select = doc.createElement('imp-select') as ImpSelect;
-    select.size = 'sm';
-    select.dataset['part'] = 'permissions-default-select';
-    select.setAttribute('aria-label', 'Default autonomy');
-    select.options = PERMISSION_POLICY_OPTIONS.map((o) => ({ value: o.value, label: o.label }));
-    select.value = readConfiguredPermissionPolicy();
-    select.addEventListener('imp-change', () => {
-      const next = select.value;
-      if (!isPermPolicy(next) || permBusy) return;
-      const stored = next === readConfiguredPermissionPolicy() ? null : next;
-      void mutatePermissions((cur) => ({ defaultPolicy: stored, rules: cur.rules }), null);
-    }, { signal: opts.signal });
-    defRow.append(defMeta, select);
-
-    const err = doc.createElement('p');
-    err.className = 'imp-wb-perm-err';
-    err.dataset['part'] = 'permissions-error';
-    err.setAttribute('role', 'alert');
-    err.hidden = true;
-
-    const list = doc.createElement('div');
-    list.className = 'imp-wb-perm-list';
-    list.dataset['part'] = 'permissions-rules-list';
-    list.setAttribute('role', 'list');
-    list.hidden = true;
-
-    const empty = doc.createElement('p');
-    empty.className = 'imp-wb-perm-empty';
-    empty.dataset['part'] = 'permissions-empty';
-
-    wrap.append(defRow, err, list, empty);
-    permissionsDisc.panel.replaceChildren(wrap);
-    permDom = { wrap, select, err, list, empty };
-    return permDom;
-  }
-
-  function paintPermissions(): void {
-    if (!permissionsDisc || opts.signal.aborted) return;
-    const nowMs = permNow();
-    const active = (permSnap?.rules ?? [])
-      .map((rule) => ({ rule, fmt: formatPermissionRuleRow(rule, nowMs) }))
-      .filter((x) => !x.fmt.expired);
-    if (permSnap) {
-      permissionsDisc.setCues(active.length ? { status: `${active.length} ${active.length === 1 ? 'rule' : 'rules'}` } : {});
-    }
-    const dom = permDom;
-    if (!dom) return;
-    const effPolicy = permSnap?.defaultPolicy ?? readConfiguredPermissionPolicy();
-    if (dom.select.value !== effPolicy) dom.select.value = effPolicy;
-    dom.select.disabled = permBusy || !permSnap;
-    dom.err.hidden = !permError;
-    dom.err.textContent = permError;
-
-    if (!permSnap) {
-      dom.list.hidden = true;
-      dom.list.replaceChildren();
-      dom.empty.hidden = Boolean(permError);
-      dom.empty.textContent = permLoading ? 'Loading saved rules…' : 'No saved permission rules.';
-      return;
-    }
-    if (active.length === 0) {
-      dom.list.hidden = true;
-      dom.list.replaceChildren();
-      dom.empty.hidden = false;
-      dom.empty.textContent = 'No saved permission rules.';
-      return;
-    }
-    dom.empty.hidden = true;
-    dom.list.hidden = false;
-    const rows = active.map(({ rule, fmt }) => {
-      const row = doc.createElement('div');
-      row.className = 'imp-wb-perm-row';
-      row.dataset['part'] = 'permission-rule-row';
-      row.dataset['ruleId'] = rule.id;
-      row.setAttribute('role', 'listitem');
-      const txt = doc.createElement('span');
-      txt.className = 'imp-wb-perm-txt';
-      txt.dataset['part'] = 'permission-rule-summary';
-      txt.title = fmt.title;
-      const whatEl = doc.createElement('strong');
-      whatEl.textContent = fmt.what;
-      txt.replaceChildren(whatEl, ` · ${fmt.where} · ${fmt.when}`);
-      const btn = doc.createElement('imp-button') as ImpButton;
-      btn.size = 'sm';
-      btn.variant = 'ghost';
-      btn.dataset['action'] = 'revoke-permission-rule';
-      btn.dataset['ruleId'] = rule.id;
-      const revoking = permBusy && permRevokingId === rule.id;
-      btn.disabled = permBusy;
-      btn.loading = revoking;
-      btn.textContent = revoking ? 'Revoking…' : 'Revoke';
-      btn.setAttribute('aria-label', `Revoke rule ${fmt.summary}`);
-      btn.addEventListener('imp-action', () => {
-        if (permBusy) return;
-        void mutatePermissions(
-          (cur) => ({ defaultPolicy: cur.defaultPolicy, rules: cur.rules.filter((r) => r.id !== rule.id) }),
-          rule.id,
-        );
-      }, { signal: opts.signal });
-      row.append(txt, btn);
-      return row;
-    });
-    dom.list.replaceChildren(...rows);
-  }
-
-  async function refreshPermissions(): Promise<void> {
-    if (!permApi || opts.signal.aborted) return;
-    const gen = ++permLoadGen;
-    const rGen = remoteResetGen;
-    permLoading = true;
-    permError = '';
-    paintPermissions();
-    try {
-      const loaded = await permApi.load(opts.signal);
-      if (opts.signal.aborted || gen !== permLoadGen || rGen !== remoteResetGen) return;
-      permSnap = loaded;
-      permDirty = false;
-      permLoading = false;
-      paintPermissions();
-      schedStickyMeasure();
-    } catch (err) {
-      if (opts.signal.aborted || gen !== permLoadGen || rGen !== remoteResetGen) return;
-      permDirty = false;
-      permLoading = false;
-      permError = err instanceof Error ? err.message : String(err);
-      paintPermissions();
-    }
-  }
-
-  async function mutatePermissions(
-    fn: (cur: PermissionRulesSnapshot) => { readonly defaultPolicy: AgentPermissionPolicyId | null; readonly rules: readonly SavedPermissionRule[] },
-    revokingId: string | null,
-  ): Promise<void> {
-    if (!permApi || permBusy || opts.signal.aborted) return;
-    const rGen = remoteResetGen;
-    permBusy = true;
-    permRevokingId = revokingId;
-    permError = '';
-    paintPermissions();
-    try {
-      let cur = permSnap ?? await permApi.load(opts.signal);
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const next = fn(cur);
-        const res = await permApi.save(cur.version, next, opts.signal);
-        if (opts.signal.aborted || rGen !== remoteResetGen) return;
-        if (res.ok) {
-          permSnap = { version: res.version ?? cur.version + 1, defaultPolicy: next.defaultPolicy, rules: next.rules };
-          permDirty = false;
-          permError = '';
-          break;
-        }
-        if (res.conflict && attempt === 0) {
-          cur = await permApi.load(opts.signal);
-          if (opts.signal.aborted || rGen !== remoteResetGen) return;
-          continue;
-        }
-        permError = res.error;
-        break;
-      }
-    } catch (err) {
-      if (opts.signal.aborted || rGen !== remoteResetGen) return;
-      permError = err instanceof Error ? err.message : String(err);
-    } finally {
-      if (!opts.signal.aborted && rGen === remoteResetGen) {
-        permBusy = false;
-        permRevokingId = null;
-        paintPermissions();
-        schedStickyMeasure();
-      }
-    }
+    return null;
   }
 
   function resetPermissions(): void {
-    permLoadGen++;
-    permSnap = null;
-    permDirty = true;
-    permLoading = false;
-    permBusy = false;
-    permRevokingId = null;
-    permError = '';
-    permissionsDisc?.setCues({});
-    if (permDom) paintPermissions();
+    permLoadAttempted = false;
+    if (permPanel) permPanel.reset();
+    else permissionsDisc?.setCues({});
   }
 
   function syncPermissions(): void {
-    if (!hasPermissions || !permissionsDisc || opts.signal.aborted) {
+    if (!isPermissionsEnabled() || !permissionsDisc || opts.signal.aborted) {
       permissionsSection.hidden = true;
+      if (permPanel) {
+        permPanel.dispose();
+        permPanel = null;
+        permPanelProvider = null;
+        permissionsDisc?.setCues({});
+      }
       return;
     }
     const visible = matchesPermissionsFilter(opts.query.peek(), opts.modifiedOnly.peek(), opts.section.peek());
     permissionsSection.hidden = !visible;
     const open = visible && isDiscOpen(DISC_KEY_PERMISSIONS);
     permissionsDisc.setOpen(open);
-    if (open) {
-      ensurePermissionsDom();
-      paintPermissions();
-      if (permDirty && !permLoading) void refreshPermissions();
+    if (!open) {
+      permPanel?.sync(false);
+      return;
+    }
+    const prov = getPermissionsUiProvider(doc);
+    if (prov && permPanelProvider !== prov) {
+      permPanel?.dispose();
+      const api = permCfg?.api ?? (permIo ? prov.createRulesApi(permIo) : null);
+      if (!api) return;
+      permPanel = prov.mountSettingsPanel(permissionsDisc.panel, {
+        api,
+        now: permNow,
+        getConfiguredPolicy: readConfiguredPermissionPolicy,
+        onCues: (cues) => permissionsDisc.setCues(cues),
+        onLayout: schedStickyMeasure,
+        signal: opts.signal,
+      });
+      permPanelProvider = prov;
+    }
+    if (permPanel) {
+      permPanel.sync(true);
+      return;
+    }
+    if (!permLoadAttempted) {
+      permLoadAttempted = true;
+      requestPermissionsUiProvider(doc);
+      void Promise.resolve(permCfg?.ensureLoaded?.()).catch(() => undefined);
     }
   }
 
@@ -13051,7 +12664,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     if (devicesPromise) await devicesPromise;
     if (versionsPromise) await versionsPromise;
     if (providersPromise) await providersPromise;
-    if (rGen === remoteResetGen && permissionsDisc?.isOpen()) await refreshPermissions();
+    if (rGen === remoteResetGen && permissionsDisc?.isOpen() && permPanel) await permPanel.refresh();
     if (rGen === remoteResetGen && notificationsDomAttached) await refreshNotifications();
     if (rGen === remoteResetGen && offlineDomAttached) await refreshOfflineStorage();
   };
@@ -13067,6 +12680,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       void opts.defaultViewOptions?.value;
       void opts.emptyWorkbench?.value;
       void opts.pluginShortcuts?.value;
+      void permCfg?.enabled?.value;
       void opts.spaces?.spaces.value;
       void opts.spaces?.linkedWorkbenches.value;
       const offNow = opts.offline?.value === true;

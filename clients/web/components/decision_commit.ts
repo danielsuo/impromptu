@@ -2,6 +2,7 @@
 // Mirrors `packages/services/src/decision.rs` (zero I/O, zero DOM, re-exported by `decision_card.ts`).
 
 import { type DispatchProtocolVerbRequest, type ProtocolVerbBuilt, registerProtocolVerbBuilder } from '../core/commands';
+import type { ButtonVariant, ImpButton } from './button';
 import type { CanonicalDecisionData, CanonicalDecisionOption, DecisionOptionDoor } from './decision_card';
 
 /** Input Store node snapshot accepted by `buildCanonicalDecisionRespondCommit`. */
@@ -894,3 +895,300 @@ export function registerDecisionProtocolVerbs(): () => void {
   return () => { for (const off of offs) off(); };
 }
 registerDecisionProtocolVerbs();
+
+// ---------------------------------------------------------------------------
+// Document-scoped Permissions UI provider contract (zero cross-plugin imports)
+// ---------------------------------------------------------------------------
+
+/**
+ * Canonical lowercase shell-execution tool identifiers and titles.
+ * Kept in exact parity with `KNOWN_SHELL_TOOL_NAMES` in
+ * `packages/permissions/src/policy.rs` (verified by unit tests).
+ */
+export const KNOWN_SHELL_TOOL_NAMES: readonly string[] = Object.freeze([
+  'bash',
+  'sh',
+  'zsh',
+  'shell',
+  'run_shell',
+  'run_command',
+  'run_shell_command',
+  'execute_command',
+  'execute',
+  'exec_command',
+  'command_execution',
+  'shell_command',
+  'terminal',
+  'run command',
+  'run shell command',
+  'execute command',
+]);
+
+const KNOWN_SHELL_TOOL_SET: ReadonlySet<string> = new Set(KNOWN_SHELL_TOOL_NAMES);
+
+/** Returns `true` when `tool` is a recognized shell-execution tool identifier or title. */
+export const isShellToolName = (tool: string | null | undefined): boolean =>
+  typeof tool === 'string' && KNOWN_SHELL_TOOL_SET.has(tool.trim().toLowerCase());
+
+/** Document event dispatched when a host surface wants the `permissions` UI plugin loaded on demand. */
+export const PERMISSIONS_UI_REQUEST_EVENT = 'imp:request-permissions-ui' as const;
+
+export type AgentPermissionPolicyId =
+  | 'always_ask'
+  | 'auto_allow_read_only'
+  | 'auto_allow_in_workspace'
+  | 'auto_allow_all';
+
+export type PermissionActionMatcher =
+  | { readonly kind: 'tool'; readonly value: string }
+  | { readonly kind: 'shell_exact'; readonly value: string }
+  | { readonly kind: 'shell_prefix'; readonly value: string }
+  | { readonly kind: 'class'; readonly value: 'read' | 'two_way' | 'one_way' }
+  | { readonly kind: 'any' };
+
+export type PermissionScopeMatcher =
+  | { readonly kind: 'path_prefix'; readonly value: string }
+  | { readonly kind: 'workspace'; readonly value: string }
+  | { readonly kind: 'channel'; readonly value: string }
+  | { readonly kind: 'thread'; readonly value: string };
+
+export type PermissionRuleLifetime =
+  | { readonly kind: 'session'; readonly value: string }
+  | { readonly kind: 'until'; readonly value: number }
+  | { readonly kind: 'always' };
+
+export interface PermissionRule {
+  readonly id: string;
+  readonly effect: 'allow' | 'deny';
+  readonly what: readonly PermissionActionMatcher[];
+  readonly where: readonly PermissionScopeMatcher[];
+  readonly when: PermissionRuleLifetime;
+  readonly created_at_ms: number;
+  readonly created_by: string;
+}
+
+export type PermissionWhatKey = 'exact' | 'prefix' | 'read' | 'two_way' | 'all';
+export type PermissionWhereKey = 'workspace' | 'channel' | 'thread' | 'everywhere';
+export type PermissionWhenKey = 'once' | '1h' | 'session' | 'always';
+
+export interface PermissionScopeSelection {
+  readonly what: PermissionWhatKey;
+  readonly where: PermissionWhereKey;
+  readonly when: PermissionWhenKey;
+}
+
+export interface PermissionScopeOption<K extends string> {
+  readonly key: K;
+  readonly label: string;
+  readonly title?: string;
+}
+
+export interface PermissionScopePrompt {
+  readonly tool: string | null;
+  readonly command: string;
+  readonly rawCommand?: string | undefined;
+  readonly workspace?: string | null | undefined;
+  readonly channel?: string | null | undefined;
+  readonly threadId?: string | null | undefined;
+  readonly sessionId: string | null;
+}
+
+export interface PermissionScopePicker {
+  readonly toggle: HTMLButtonElement;
+  readonly panel: HTMLDivElement;
+  sync(prompt: PermissionScopePrompt, disabled: boolean): void;
+  selection(): PermissionScopeSelection;
+  willSave(): boolean;
+  setVisible(visible: boolean): void;
+}
+
+export interface PermissionCardActionLike {
+  readonly key: string;
+  readonly label: string;
+  readonly pendingLabel: string;
+  readonly variant: ButtonVariant;
+  readonly actionAttr: string;
+  readonly optionId: string;
+  readonly title?: string | undefined;
+  readonly confirm?: unknown;
+}
+
+export interface PermissionCardPromptLike<A extends PermissionCardActionLike = PermissionCardActionLike>
+  extends PermissionScopePrompt {
+  readonly kind: 'approval' | 'decision';
+  readonly actions: readonly A[];
+}
+
+export interface PermissionCardActionsHost<
+  A extends PermissionCardActionLike = PermissionCardActionLike,
+  P extends PermissionCardPromptLike<A> = PermissionCardPromptLike<A>,
+> {
+  readonly root: HTMLElement;
+  readonly actionsEl: HTMLDivElement;
+  readonly picker: PermissionScopePicker;
+  readonly buttons: Map<string, ImpButton>;
+  actionsSig: string;
+  prompt: P;
+}
+
+export interface PermissionRuleCommitInput {
+  readonly node: { readonly version: number; readonly body: Readonly<Record<string, unknown>> } | null;
+  readonly readData: Readonly<Record<string, unknown>>;
+  readonly rule: PermissionRule;
+  readonly principal: string;
+  readonly nowMs: number;
+}
+
+export type PermissionRuleCommitResult =
+  | {
+      readonly ok: true;
+      readonly precondition: Readonly<Record<string, unknown>>;
+      readonly op: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly ok: false;
+      readonly status: number;
+      readonly code: string;
+      readonly error: string;
+    };
+
+export interface SavedPermissionRule {
+  readonly id: string;
+  readonly effect: 'allow' | 'deny';
+  readonly what: readonly Readonly<Record<string, unknown>>[];
+  readonly where: readonly Readonly<Record<string, unknown>>[];
+  readonly when: Readonly<Record<string, unknown>>;
+  readonly created_at_ms: number;
+  readonly created_by: string;
+}
+
+export interface PermissionRulesSnapshot {
+  readonly version: number;
+  readonly defaultPolicy: AgentPermissionPolicyId | null;
+  readonly rules: readonly SavedPermissionRule[];
+}
+
+export interface PermissionRulesApi {
+  load(signal?: AbortSignal): Promise<PermissionRulesSnapshot>;
+  save(
+    expectedVersion: number,
+    next: { readonly defaultPolicy: AgentPermissionPolicyId | null; readonly rules: readonly SavedPermissionRule[] },
+    signal?: AbortSignal,
+  ): Promise<{ readonly ok: true; readonly version?: number } | { readonly ok: false; readonly conflict?: boolean; readonly error: string }>;
+}
+
+export interface PermissionRulesStoreIo {
+  readNode(
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<{ readonly result: unknown; readonly bodyTruncated?: boolean | undefined }>;
+  commit(
+    payload: {
+      readonly preconditions: readonly Readonly<Record<string, unknown>>[];
+      readonly ops: readonly Readonly<Record<string, unknown>>[];
+    },
+    signal?: AbortSignal,
+  ): Promise<{ readonly ok: boolean; readonly status: number; readonly data: unknown }>;
+}
+
+export interface PermissionsSettingsPanelOptions {
+  readonly api: PermissionRulesApi;
+  readonly now: () => number;
+  readonly getConfiguredPolicy: () => unknown;
+  readonly onCues: (cues: { readonly status?: string }) => void;
+  readonly onLayout: () => void;
+  readonly signal: AbortSignal;
+}
+
+export interface PermissionsSettingsPanelHandle {
+  sync(open: boolean): void;
+  refresh(): Promise<void>;
+  reset(): void;
+  markDirtyOnError(): void;
+  dispose(): void;
+}
+
+export interface PermissionsUiProvider {
+  readonly rulesNodeId: string;
+  createScopePicker(doc: Document, signal: AbortSignal, onChange: () => void): PermissionScopePicker;
+  syncCardActions<A extends PermissionCardActionLike, P extends PermissionCardPromptLike<A>>(
+    doc: Document,
+    signal: AbortSignal,
+    host: PermissionCardActionsHost<A, P>,
+    busyKey: string | null,
+    resuming: boolean,
+    onSubmit: (prompt: P, action: A, btn: ImpButton, scope?: PermissionScopeSelection) => void,
+  ): void;
+  buildRule(
+    prompt: PermissionScopePrompt,
+    sel: PermissionScopeSelection,
+    nowMs: number,
+    clientOpId: string,
+    createdBy?: string,
+  ): { readonly ok: true; readonly rule: PermissionRule | null } | { readonly ok: false; readonly error: string };
+  prepareRuleCommit(input: PermissionRuleCommitInput): PermissionRuleCommitResult;
+  createRulesApi(io: PermissionRulesStoreIo): PermissionRulesApi;
+  mountSettingsPanel(panel: HTMLElement, opts: PermissionsSettingsPanelOptions): PermissionsSettingsPanelHandle;
+}
+
+type PermUiListener = (provider: PermissionsUiProvider | null) => void;
+interface PermUiSlot {
+  provider: PermissionsUiProvider | null;
+  readonly listeners: Set<PermUiListener>;
+}
+
+const permUiSlots = new WeakMap<object, PermUiSlot>();
+const permUiSlot = (doc: object): PermUiSlot => {
+  let s = permUiSlots.get(doc);
+  if (!s) {
+    s = { provider: null, listeners: new Set() };
+    permUiSlots.set(doc, s);
+  }
+  return s;
+};
+const notifyPermUi = (s: PermUiSlot): void => {
+  for (const fn of Array.from(s.listeners)) fn(s.provider);
+};
+
+/** Registers the active {@link PermissionsUiProvider} for `doc` until disposed or `signal` aborts. */
+export function registerPermissionsUiProvider(
+  doc: object,
+  provider: PermissionsUiProvider,
+  signal?: AbortSignal,
+): () => void {
+  if (signal?.aborted) return () => {};
+  const s = permUiSlot(doc);
+  s.provider = provider;
+  notifyPermUi(s);
+  const dispose = (): void => {
+    if (s.provider !== provider) return;
+    s.provider = null;
+    notifyPermUi(s);
+  };
+  signal?.addEventListener('abort', dispose, { once: true });
+  return dispose;
+}
+
+/** Returns the currently registered {@link PermissionsUiProvider} for `doc`, or `null`. */
+export const getPermissionsUiProvider = (doc: object | null | undefined): PermissionsUiProvider | null =>
+  doc ? (permUiSlots.get(doc)?.provider ?? null) : null;
+
+/** Subscribes to {@link PermissionsUiProvider} registration/disposal changes on `doc`. */
+export function observePermissionsUiProvider(
+  doc: object,
+  onChange: PermUiListener,
+  signal?: AbortSignal,
+): () => void {
+  if (signal?.aborted) return () => {};
+  const s = permUiSlot(doc);
+  s.listeners.add(onChange);
+  const dispose = (): void => { s.listeners.delete(onChange); };
+  signal?.addEventListener('abort', dispose, { once: true });
+  return dispose;
+}
+
+/** Requests on-demand loading of the `permissions` UI plugin when none is registered on `doc`. */
+export function requestPermissionsUiProvider(doc: EventTarget | null | undefined): void {
+  if (!doc || getPermissionsUiProvider(doc) || typeof doc.dispatchEvent !== 'function') return;
+  if (typeof CustomEvent === 'function') doc.dispatchEvent(new CustomEvent(PERMISSIONS_UI_REQUEST_EVENT));
+}

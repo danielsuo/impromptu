@@ -5,7 +5,7 @@ use crate::policy::{
     is_valid_rule_id, PermissionRule, RuleEffect, RuleLifetime, PERMISSION_RULES_NODE_ID,
 };
 use impromptu_core::protocol::{Action, Binding, Event, Protocol};
-use impromptu_core::state::is_human_principal;
+use impromptu_core::state::{is_agent_principal, is_human_principal, is_store_principal};
 use impromptu_core::tool::{DoorClass, ToolSpec};
 use impromptu_core::types::AgentId;
 use schemars::{schema_for, JsonSchema};
@@ -275,6 +275,16 @@ fn verified_human_sender<'a>(event: &'a Event, claimed: Option<&str>) -> Option<
     Some(sender)
 }
 
+fn is_authorized_request_sender(event: &Event, requester: &AgentId) -> bool {
+    let Some(sender) = event.sender.as_deref().map(str::trim) else {
+        return false;
+    };
+    if is_store_principal(sender) {
+        return true;
+    }
+    is_agent_principal(sender) && sender.strip_prefix("agent:") == Some(requester.as_str())
+}
+
 fn handle_permission_requested(event: &Event) -> Vec<Action> {
     let Ok(req) = serde_json::from_value::<PermissionRequestedPayload>(event.payload.clone())
     else {
@@ -284,6 +294,7 @@ fn handle_permission_requested(event: &Event) -> Vec<Action> {
         || !is_valid_token(&req.session_id, MAX_ID_BYTES)
         || !is_valid_token(&req.tool_name, MAX_ID_BYTES)
         || !AgentId::is_valid_str(req.requester.as_str())
+        || !is_authorized_request_sender(event, &req.requester)
         || !is_valid_optional_text(req.command.as_deref(), MAX_TEXT_BYTES)
         || !is_valid_optional_token(req.scope.as_deref(), MAX_ID_BYTES)
         || !is_valid_optional_token(req.workspace_root.as_deref(), MAX_TEXT_BYTES)

@@ -434,6 +434,7 @@ fn loopback_client() -> reqwest::Client {
         feature = "pkg-tasks",
         feature = "pkg-swarm",
         feature = "pkg-agents",
+        feature = "pkg-permissions",
     ))
 ))]
 #[tokio::test]

@@ -1,7 +1,7 @@
 # First-party default-enabled `packages/permissions` v2 Protocol package.
 # `[slots.protocol].coordinator` stays omitted because `PermissionsProtocol`
 # and the L1 policy/sandbox substrate run in-process (matching `packages/cos`
-# and `packages/automations`). `[slots.ui]` will be added in a follow-up slice.
+# and `packages/automations`).
 schema_version = 2
 name = "permissions"
 version = "0.1.0"
@@ -21,6 +21,13 @@ items = [
 target = "contract:store@1"
 optional = false
 for_slots = ["protocol"]
+
+[slots.ui]
+manifest = "ui/plugin.toml"
+protocol_refs = ["permissions@1"]
+types_out = "ui/types.gen.d.ts"
+default_enabled = true
+requires_tier1_fallback = false
 
 [slots.protocol]
 instructions = "protocol/PROTOCOL.md"

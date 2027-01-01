@@ -2374,6 +2374,7 @@ async fn oss_speech2text_ring1a_ui_pack_serves_and_disables_on_imp_ui_and_static
         "automations",
         "flywheel",
         "models",
+        "permissions",
         "speech2text",
         "swarm",
         "tasks",

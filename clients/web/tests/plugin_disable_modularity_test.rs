@@ -468,7 +468,7 @@ async fn centralized_ui_assets_plugin_packs_parity_disk_first_and_external_only_
     // 1. Shift-left parity for every pack in `impromptu_ui_assets::PLUGIN_UI_PACKS`: sorted/unique
     //    keys, byte-for-byte disk match (including `plugin.toml` + non-`dist/` CSS/specs), complete
     //    `ui/dist/*.{js,css}` + manifest-declared UI paths + relative ESM imports, and exact lookup.
-    assert_eq!(impromptu_ui_assets::plugin_pack_count(), 11);
+    assert_eq!(impromptu_ui_assets::plugin_pack_count(), 12);
     let expected_packs = [
         "agents",
         "automations",
@@ -476,6 +476,7 @@ async fn centralized_ui_assets_plugin_packs_parity_disk_first_and_external_only_
         "diff",
         "flywheel",
         "models",
+        "permissions",
         "speech2text",
         "swarm",
         "tasks",
@@ -662,7 +663,7 @@ async fn centralized_ui_assets_plugin_packs_parity_disk_first_and_external_only_
         );
     }
     let mut entry_urls = std::collections::BTreeMap::new();
-    for name in ["agents", "automations", "diff", "models", "speech2text", "tasks", "views", "workbench"] {
+    for name in ["agents", "automations", "diff", "models", "permissions", "speech2text", "tasks", "views", "workbench"] {
         let entry = enabled_on
             .iter()
             .find(|p| p["name"] == name)
@@ -694,7 +695,7 @@ async fn centralized_ui_assets_plugin_packs_parity_disk_first_and_external_only_
     assert!(mvp_fw["disabled"].as_array().expect("disabled").iter().any(|v| v == "computer"));
     ui_fw.end().await;
 
-    let to_disable = ["diff", "models", "workbench"];
+    let to_disable = ["diff", "models", "permissions", "workbench"];
     let mut disabled_list: Vec<String> = to_disable.iter().map(|s| (*s).to_string()).collect();
     disabled_list.push("flywheel".to_string());
     let ui_off = StaticUi::start_with_enabled(
@@ -745,8 +746,8 @@ async fn static_ui_host_mvp_plugins_emits_pages_shortcuts_layouts_and_attachment
     let def_names: Vec<&str> = mvp_def["enabled"].as_array().expect("enabled array").iter().filter_map(|p| p["name"].as_str()).collect();
     assert_eq!(
         def_names,
-        vec!["agents", "automations", "diff", "models", "speech2text", "swarm", "tasks", "views", "workbench"],
-        "expected exact 9 default-enabled first-party UI packs (computer & flywheel default-off, fs manifest-only): {mvp_def}"
+        vec!["agents", "automations", "diff", "models", "permissions", "speech2text", "swarm", "tasks", "views", "workbench"],
+        "expected exact 10 default-enabled first-party UI packs (computer & flywheel default-off, fs manifest-only): {mvp_def}"
     );
     let def_dis = mvp_def["disabled"].as_array().expect("disabled array");
     assert!(def_dis.iter().any(|v| v == "computer") && def_dis.iter().any(|v| v == "flywheel"));
@@ -777,13 +778,14 @@ async fn static_ui_host_mvp_plugins_emits_pages_shortcuts_layouts_and_attachment
             "diff",
             "flywheel",
             "models",
+            "permissions",
             "speech2text",
             "swarm",
             "tasks",
             "views",
             "workbench",
         ],
-        "expected exact 10 enabled first-party UI packs (computer default-off, fs manifest-only): {mvp}"
+        "expected exact 11 enabled first-party UI packs (computer default-off, fs manifest-only): {mvp}"
     );
     assert!(disabled.iter().any(|v| v == "computer"));
     assert!(mvp.get("user_name").is_none());

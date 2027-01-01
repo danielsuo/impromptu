@@ -25,6 +25,7 @@ use std::collections::BTreeSet;
 
 const PACKAGE_TOML: &str = include_str!("../package.toml");
 const PLUGIN_TOML: &str = include_str!("../plugin.toml");
+const UI_PLUGIN_TOML: &str = include_str!("../ui/plugin.toml");
 const RAW_PROTOCOL_MD: &str = include_str!("../protocol/PROTOCOL.md");
 const NOW_MS: i64 = 1_700_000_000_000;
 
@@ -86,6 +87,14 @@ fn bind_pins_protocol_md_and_matches_package_and_plugin_manifests() {
     assert_eq!(manifest.name.as_deref(), Some(PROTOCOL_NAMESPACE));
     assert!(manifest.cmd.is_none(), "L1 permissions substrate has no OOP cmd");
 
+    let ui_manifest: PluginManifest = toml::from_str(UI_PLUGIN_TOML).expect("parse ui/plugin.toml");
+    assert_eq!(ui_manifest.name.as_deref(), Some(PROTOCOL_NAMESPACE));
+    assert!(ui_manifest.cmd.is_none(), "[slots.ui] sub-manifest must omit cmd");
+    assert!(ui_manifest.tools.is_empty(), "[slots.ui] sub-manifest must omit tools");
+    let root_toml: toml::Value = toml::from_str(PLUGIN_TOML).expect("parse plugin.toml value");
+    let ui_toml: toml::Value = toml::from_str(UI_PLUGIN_TOML).expect("parse ui/plugin.toml value");
+    assert_eq!(root_toml.get("ui"), ui_toml.get("ui"), "ui/plugin.toml [ui] must mirror plugin.toml [ui]");
+
     let proto = PermissionsProtocol::default();
     let binding = proto.bind();
     assert_eq!(binding.agent_id.as_str(), PROTOCOL_NAMESPACE);
@@ -136,6 +145,61 @@ fn bind_pins_protocol_md_and_matches_package_and_plugin_manifests() {
 
     let custom = PermissionsProtocol::new(AgentId::new("perm_worker").unwrap());
     assert_eq!(custom.bind().agent_id.as_str(), "perm_worker");
+}
+
+#[test]
+fn permission_requested_enforces_sender_authority_and_rejects_spoofing() {
+    let proto = PermissionsProtocol::default();
+    let payload = json!({
+        "request_id": "req-auth",
+        "requester": "target",
+        "session_id": "sess-1",
+        "tool_name": "run_shell_command",
+        "door": "two_way",
+        "command": "cargo test",
+    });
+
+    // Matching `agent:<requester>` and canonical host/broker `store` principal are accepted.
+    for allowed in ["agent:target", "  agent:target  ", "store", " store "] {
+        let actions = proto.on(&mk_event(
+            EVENT_PERMISSION_REQUESTED,
+            Some(allowed),
+            10,
+            payload.clone(),
+        ));
+        assert_eq!(actions.len(), 2, "expected sender {allowed:?} to be authorized");
+        assert!(matches!(&actions[1], Action::Send { to, kind, .. } if to.as_str() == "target" && kind == ACTION_SUSPEND));
+    }
+
+    // Missing, peer-agent, human, malformed, and uncanonical senders fail closed.
+    for rejected in [
+        None,
+        Some(""),
+        Some("   "),
+        Some("agent:other"),
+        Some("agent:TARGET"),
+        Some("agent:target:extra"),
+        Some("agent: target"),
+        Some("agent:store"),
+        Some("target"),
+        Some("human:alice"),
+        Some("human:target"),
+        Some("host"),
+        Some("broker"),
+        Some("swarm:target"),
+        Some("STORE"),
+    ] {
+        let actions = proto.on(&mk_event(
+            EVENT_PERMISSION_REQUESTED,
+            rejected,
+            11,
+            payload.clone(),
+        ));
+        assert!(
+            actions.is_empty(),
+            "unauthorized sender {rejected:?} must not emit decision_open or suspend: {actions:?}"
+        );
+    }
 }
 
 #[test]

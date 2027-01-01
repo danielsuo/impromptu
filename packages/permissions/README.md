@@ -27,6 +27,13 @@ shell sandbox, and pure event-driven permission handshake. It depends only on
     revoke,sandbox_status}` `ToolSpec`s in parity with `plugin.toml`.
 -   **`src/lib.rs`**: Re-exports plus `EvalContext` and
     `sandbox_profile_for_rule(&PermissionRule, &EvalContext) -> SandboxProfile`.
+-   **`ui/`** (`[slots.ui]`, `ui/plugin.toml`, `imp.module@1`): Inline Decision
+    Card `(What, Where, When)` approval scope picker and `Allow & save` action
+    reconciler (`ui/decision_card.ts`), Settings Permissions rule-manager panel
+    (`ui/settings_panel.ts`), shared `policy:tool_access.rules` model/CAS
+    helpers (`ui/policy.ts`), and `ui/permissions.css`, registered via the
+    Document-scoped `PermissionsUiProvider` seam in
+    `@imp/components/decision_commit` (`ui/index.ts`).
 
 ## Safety & Verification
 
