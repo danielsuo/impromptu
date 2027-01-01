@@ -170,6 +170,7 @@ the top-level `## Index` bijection (filenames match
 |---|---|---|---|
 | [`adr/0001-unified-actors-and-tenancy.md`](adr/0001-unified-actors-and-tenancy.md) | `active` | Collapse single/multi-user Store tenancy (`N=1 == N>1`) and unify humans and agents as `Actor`s while keeping `agent/` a package. | 2027-01-01 |
 | [`adr/0002-remove-oop-plugins.md`](adr/0002-remove-oop-plugins.md) | `active` | Remove out-of-process (OOP) plugin runtime, binaries, and stdio RPC. | 2027-01-01 |
+| [`adr/0003-ui-feature-map-100-coverage.md`](adr/0003-ui-feature-map-100-coverage.md) | `active` | Fractal Application Spec, 100% UI coverage ratchet, and media engine. | 2027-01-01 |
 
 <!-- mdformat on -->
 
