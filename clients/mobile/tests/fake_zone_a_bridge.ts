@@ -19,7 +19,6 @@ import {
   type PairExchangeResult,
   type ReportIssueArgs,
   type StorageLike,
-  type UiBundleCheckArgs,
   ZONE_A_REGISTRY_STORAGE_KEY,
   ZoneABridgeError,
   type ZoneAHostBridge,
@@ -85,7 +84,7 @@ export interface FakeZoneABridgeOptions {
   readonly onReportIssue?: (args: ReportIssueArgs) => Promise<boolean>;
   readonly onBiometricUnlock?: (reason: string) => Promise<boolean>;
   readonly onUiBundleStatus?: () => Promise<UiBundleStatus>;
-  readonly onUiBundleCheck?: (args: UiBundleCheckArgs) => Promise<UiBundleCheckResult>;
+  readonly onUiBundleCheck?: () => Promise<UiBundleCheckResult>;
   readonly onUiBundleApply?: () => Promise<UiBundleStatus>;
   readonly onUiBundleSetPinned?: (pinned: boolean) => Promise<UiBundleStatus>;
   readonly onUiBundleReset?: () => Promise<UiBundleStatus>;
@@ -414,8 +413,7 @@ export function createFakeZoneABridge(opts: FakeZoneABridgeOptions = {}): ZoneAH
         } satisfies UiBundleStatus;
       }
       case 'uiBundle.check': {
-        const args = envelope.args as UiBundleCheckArgs;
-        if (opts.onUiBundleCheck) return opts.onUiBundleCheck(args);
+        if (opts.onUiBundleCheck) return opts.onUiBundleCheck();
         return {
           outcome: pinnedBundle ? 'pinned' : 'up_to_date',
           status: {

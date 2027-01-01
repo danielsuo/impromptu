@@ -2149,13 +2149,17 @@ describe('Atomic offline-safe Disconnect & Revoke and ephemeral Try Demo', () =>
     );
   });
 
-  it('enforces fail-closed live UI hot-reload (Guideline 2.5.2 allowlist, SHA-256, Ed25519, 5s boot watchdog, rollback, quarantine, pin/reset)', async () => {
+  it('enforces fail-closed live UI hot-reload (Guideline 2.5.2 allowlist, SHA-256, Ed25519, 4s boot watchdog, rollback, quarantine, pin/reset)', async () => {
     // Interpreted-asset allowlist (Apple Guideline 2.5.2) + traversal guard.
     assert.equal(isAllowedUiBundlePath('ui/dist/theme.css'), true);
+    assert.equal(isAllowedUiBundlePath('www/index.html'), true);
+    assert.equal(isAllowedUiBundlePath('www/zone-a/app.js'), true);
     assert.equal(isAllowedUiBundlePath('plugins/swarm/ui/dist/feed.js'), true);
     assert.equal(isAllowedUiBundlePath('plugins/tasks/plugin.toml'), true);
     for (const bad of [
       '../ui/dist/theme.css',
+      'www/../evil.js',
+      'www/zone-a/module.wasm',
       'ui/dist/.env',
       'ui/dist/module.wasm',
       'ui/dist/libnative.dylib',
@@ -2301,21 +2305,22 @@ describe('Atomic offline-safe Disconnect & Revoke and ephemeral Try Demo', () =>
     assert.equal(loader.reset().activeVersion, 'v1-bundled');
 
     const bridge = createFakeZoneABridge({
-      onUiBundleCheck: async (args) => ({
+      onUiBundleCheck: async () => ({
         outcome: 'updated',
         status: {
           activeSource: 'hot_reload',
           activeVersion: 'v2-live',
           bundledVersion: 'v1-bundled',
           pinnedToBundled: false,
-          ...(args.manifestUrl ? { manifestUrl: args.manifestUrl } : {}),
         },
       }),
     });
-    await assert.rejects(() => bridge.checkUiBundle({ manifestUrl: 'http://insecure.example/ui-bundle-manifest.json' }));
+    const rawCheck = bridge.checkUiBundle as unknown as (args: unknown) => Promise<unknown>;
+    await assert.rejects(() => rawCheck({ manifestUrl: 'http://insecure.example/ui-bundle-manifest.json' }));
+    await assert.rejects(() => rawCheck({ manifestUrl: 'https://paired.example.com/ui-bundle-manifest.json' }));
     const ctrl = new ZoneAController({ bridge, now: () => NOW });
     await ctrl.boot();
-    const checked = await ctrl.checkUiBundle('https://imp.example.com/ui-bundle-manifest.json');
+    const checked = await ctrl.checkUiBundle();
     assert.equal(checked?.outcome, 'updated');
     assert.equal(ctrl.state.uiBundle?.activeVersion, 'v2-live');
     await ctrl.setUiBundlePinned(true);
@@ -2519,7 +2524,7 @@ describe('Atomic offline-safe Disconnect & Revoke and ephemeral Try Demo', () =>
 });
 
 describe('sync_web.sh determinism & clients/mobile/src token/primitive purity', () => {
-  it('stages index.html, hashed assets, plugin dist, and optional clients/web/dist/shell.html deterministically', () => {
+  it('stages index.html, hashed assets, and optional clients/web/dist/shell.html deterministically without plugin-assets', () => {
     const tmp = mkdtempSync(join(tmpdir(), 'imp-mobile-sync-'));
     try {
       const sha = (s: string): string => createHash('sha256').update(s).digest('hex');
@@ -2560,9 +2565,18 @@ describe('sync_web.sh determinism & clients/mobile/src token/primitive purity', 
       const run1 = spawnSync('bash', [script, '--root', tmp, '--skip-build'], { encoding: 'utf8' });
       assert.equal(run1.status, 0, run1.stderr);
       const manifest1 = readFileSync(join(tmp, 'clients/mobile/www/sync_manifest.json'), 'utf8');
-      const parsed = JSON.parse(manifest1) as { has_shell_html: boolean; plugins: Record<string, { sha16: string }> };
+      const parsed = JSON.parse(manifest1) as {
+        has_shell_html: boolean;
+        files: Record<string, unknown>;
+        plugins?: unknown;
+      };
       assert.equal(parsed.has_shell_html, true);
-      assert.ok(parsed.plugins['workbench']?.sha16);
+      assert.equal(parsed.plugins, undefined);
+      assert.equal(
+        Object.keys(parsed.files).some((k) => k.startsWith('plugin-assets/')),
+        false,
+        'Zone A www/ must not bundle unused plugin-assets/*',
+      );
       assert.equal(
         readFileSync(join(tmp, 'clients/mobile/www/shell.html'), 'utf8'),
         '<!doctype html><title>Static Shell</title>\n',
@@ -2733,27 +2747,45 @@ describe('sync_web.sh determinism & clients/mobile/src token/primitive purity', 
   });
 
   it('resolves OTA release-channel Info.plist config and single-origin GitHub Pages URLs fail-closed', async () => {
+    const uiBundleMod = await import('../src/ui_bundle.ts');
     const {
       DEFAULT_UI_BUNDLE_MANIFEST_URL,
-      pairedHostUiBundleManifestUrl,
+      UI_BUNDLE_BOOT_TIMEOUT_MS,
       resolveUiBundleAssetUrl,
       resolveUiBundleChannelConfig,
-    } = await import('../src/ui_bundle.ts');
+    } = uiBundleMod;
+    const expectedDefaultPub = '4e6c295d804eb771587d8c71366f4c627a9428dffdea19aa9abd433b223abb15';
+    assert.equal(UI_BUNDLE_BOOT_TIMEOUT_MS, 4_000);
+    assert.equal(
+      (uiBundleMod as Record<string, unknown>)['DEFAULT_UI_BUNDLE_PUBLIC_KEY_HEX'],
+      expectedDefaultPub,
+    );
+    assert.equal('pairedHostUiBundleManifestUrl' in uiBundleMod, false);
     const validPub = '047a07368b0740275e3c107582829c556834e44b57236b23e1988525729866be';
 
-    // Unpinned or unexpanded $(...) build settings never enable unsigned public release-feed fetches.
+    // Absent or unexpanded $(...) build settings default to the pinned release-feed Ed25519 key.
     assert.deepEqual(resolveUiBundleChannelConfig({}), {
-      defaultManifestUrl: null,
-      requiredPublicKeyHex: null,
-      autoCheckEnabled: false,
+      defaultManifestUrl: DEFAULT_UI_BUNDLE_MANIFEST_URL,
+      requiredPublicKeyHex: expectedDefaultPub,
+      autoCheckEnabled: true,
     });
     assert.deepEqual(
       resolveUiBundleChannelConfig({
         IMPUIBundleManifestURL: '$(IMP_UI_BUNDLE_MANIFEST_URL)',
         IMPUIBundlePublicKeyHex: '$(IMP_UI_BUNDLE_PUBLIC_KEY_HEX)',
       }),
-      { defaultManifestUrl: null, requiredPublicKeyHex: null, autoCheckEnabled: false },
+      {
+        defaultManifestUrl: DEFAULT_UI_BUNDLE_MANIFEST_URL,
+        requiredPublicKeyHex: expectedDefaultPub,
+        autoCheckEnabled: true,
+      },
     );
+    // Explicit empty key pin disables OTA and fails closed (never enables unsigned fetches).
+    assert.deepEqual(resolveUiBundleChannelConfig({ IMPUIBundlePublicKeyHex: '' }), {
+      defaultManifestUrl: null,
+      requiredPublicKeyHex: null,
+      autoCheckEnabled: false,
+    });
 
     // Pinned 64-hex Ed25519 key (case-normalized) enables default and custom HTTPS GitHub Pages feeds.
     assert.deepEqual(
@@ -2793,12 +2825,11 @@ describe('sync_web.sh determinism & clients/mobile/src token/primitive purity', 
       { defaultManifestUrl: null, requiredPublicKeyHex: 'bad-key', autoCheckEnabled: false },
     );
 
-    // Paired host URL + subdirectory GitHub Pages relative asset resolution (1:1 with Swift).
+    // Subdirectory GitHub Pages relative asset resolution (1:1 with Swift).
     assert.equal(
-      pairedHostUiBundleManifestUrl('https://imp.example.com/sub/'),
-      'https://imp.example.com/sub/ui-bundle/ui-bundle-manifest.json',
+      resolveUiBundleAssetUrl('www/index.html', DEFAULT_UI_BUNDLE_MANIFEST_URL),
+      'https://www.danielsuo.com/impromptu/ui-bundle/www/index.html',
     );
-    assert.equal(pairedHostUiBundleManifestUrl('http://imp.example.com'), null);
     assert.equal(
       resolveUiBundleAssetUrl('ui/dist/theme.css', DEFAULT_UI_BUNDLE_MANIFEST_URL),
       'https://www.danielsuo.com/impromptu/ui-bundle/ui/dist/theme.css',

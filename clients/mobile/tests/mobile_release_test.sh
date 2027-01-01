@@ -310,14 +310,16 @@ for case_spec in \
   "clients/mobile/ios/App/Main.swift|true|native-ios|ios" \
   "clients/mobile/ios/Tests/ImpromptuIOSCoreTests/SampleTests.swift|true|native-ios|ios" \
   ".github/workflows/ios.yml|true|native-ios|ios" \
-  "clients/mobile/src/app.ts|true|native-ios|ios" \
+  "clients/mobile/src/app.ts|true|ui-only|" \
+  "clients/mobile/src/zone_a.css|true|ui-only|" \
+  "clients/mobile/src/app.test.ts|false|none|" \
   "clients/mobile/rust/src/lib.rs|true|native-ios|ios" \
   "clients/mobile/rust/tests/mobile_demo_test.rs|true|native-ios|ios" \
   "clients/mobile/scripts/sync_web.sh|true|native-ios|ios" \
   "clients/mobile/scripts/sync_bundle.sh|true|native-ios|ios" \
   "clients/mobile/scripts/publish_ota_bundle.sh|true|ui-only|" \
   "clients/mobile/scripts/sync_theme.py|true|native-ios|ios" \
-  "clients/mobile/tsconfig.json|true|native-ios|ios" \
+  "clients/mobile/tsconfig.json|true|ui-only|" \
   "clients/web/theme/theme.ts|true|ui-only|" \
   "clients/web/theme/themes/terminal-one-dark.css|true|ui-only|" \
   "clients/web/components/button.ts|true|ui-only|" \
@@ -380,6 +382,16 @@ assert_eq "ui-only 1 keeps ota_min_app_version at last native version" "${nat1_v
 assert_eq "ota-min-version CLI matches detect-changes" "${nat1_ver}" \
   "$("${PYTHON_BIN}" "${RELEASE_META}" ota-min-version --root "${STAMP_DIR}" --rev "${c_ui1}")"
 
+printf 'zone a ota edit\n' > "${STAMP_DIR}/clients/mobile/src/app.ts"
+res_za1="$("${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${STAMP_DIR}" --base HEAD)"
+assert_eq "zone-a edit skips ios TestFlight rebuild" "" "$(json_get "${res_za1}" mobile_targets)"
+assert_eq "zone-a edit flags ui_bundle_touched=true" "true" "$(json_get "${res_za1}" ui_bundle_touched)"
+assert_eq "zone-a edit sets ios_delivery=ui-only" "ui-only" "$(json_get "${res_za1}" ios_delivery)"
+git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "zone a ota 1"
+c_za1="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
+det_za1="$("${PYTHON_BIN}" "${RELEASE_META}" detect-changes --root "${STAMP_DIR}" --before "${c_ui1}" --after "${c_za1}")"
+assert_eq "zone-a edit keeps ota_min_app_version at last native version" "${nat1_ver}" "$(json_get "${det_za1}" ota_min_app_version)"
+
 printf 'store schema change\n' > "${STAMP_DIR}/state/store/src/lib.rs"
 res_nat2="$("${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${STAMP_DIR}" --base HEAD)"
 nat2_ver="$(json_get "${res_nat2}" version)"
@@ -387,14 +399,31 @@ assert_eq "store change triggers both ios TestFlight + OTA" "ios" "$(json_get "$
 assert_eq "store change sets ios_delivery=native-ios" "native-ios" "$(json_get "${res_nat2}" ios_delivery)"
 git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "store ${nat2_ver}"
 c_nat2="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
-det_nat2="$("${PYTHON_BIN}" "${RELEASE_META}" detect-changes --root "${STAMP_DIR}" --before "${c_ui1}" --after "${c_nat2}")"
-assert_eq "store change advances ota_min_app_version fail-closed" "${nat2_ver}" "$(json_get "${det_nat2}" ota_min_app_version)"
+det_nat2="$("${PYTHON_BIN}" "${RELEASE_META}" detect-changes --root "${STAMP_DIR}" --before "${c_za1}" --after "${c_nat2}")"
+assert_eq "store change does not advance ota_min_app_version" "${nat1_ver}" "$(json_get "${det_nat2}" ota_min_app_version)"
+assert_eq "ota-min-version CLI ignores embedded Rust store change" "${nat1_ver}" \
+  "$("${PYTHON_BIN}" "${RELEASE_META}" ota-min-version --root "${STAMP_DIR}" --rev "${c_nat2}")"
+
+printf 'ios test only\n' > "${STAMP_DIR}/clients/mobile/ios/Tests/ImpromptuIOSCoreTests/SampleTests.swift"
+"${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${STAMP_DIR}" --base HEAD >/dev/null
+git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "ios test only"
+c_iostest="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
+det_iostest="$("${PYTHON_BIN}" "${RELEASE_META}" detect-changes --root "${STAMP_DIR}" --before "${c_nat2}" --after "${c_iostest}")"
+assert_eq "ios test-only change does not advance ota_min_app_version" "${nat1_ver}" "$(json_get "${det_iostest}" ota_min_app_version)"
+
+printf 'native swift change\n' > "${STAMP_DIR}/clients/mobile/ios/App/Main.swift"
+res_nat3="$("${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${STAMP_DIR}" --base HEAD)"
+nat3_ver="$(json_get "${res_nat3}" version)"
+git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "native swift ${nat3_ver}"
+c_nat3="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
+det_nat3="$("${PYTHON_BIN}" "${RELEASE_META}" detect-changes --root "${STAMP_DIR}" --before "${c_iostest}" --after "${c_nat3}")"
+assert_eq "native Swift change advances ota_min_app_version fail-closed" "${nat3_ver}" "$(json_get "${det_nat3}" ota_min_app_version)"
 
 printf 'plugin ui only 2\n' > "${STAMP_DIR}/packages/workbench/ui/topbar.ts"
 "${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${STAMP_DIR}" --base HEAD >/dev/null
 git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "plugin ui only 2"
 c_ui2="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
-assert_eq "subsequent plugin ui-only keeps ota_min_app_version at store native version" "${nat2_ver}" \
+assert_eq "subsequent plugin ui-only keeps ota_min_app_version at native Swift version" "${nat3_ver}" \
   "$("${PYTHON_BIN}" "${RELEASE_META}" ota-min-version --root "${STAMP_DIR}" --rev "${c_ui2}")"
 prev="${c_ui2}"
 
@@ -701,8 +730,16 @@ assert m_sw and m_sw.group(1) == expected, m_sw
 ts = (root / "clients/mobile/src/ui_bundle.ts").read_text(encoding="utf-8")
 m_ts = re.search(r"DEFAULT_UI_BUNDLE_MANIFEST_URL\s*=\s*'([^']+)'", ts)
 assert m_ts and m_ts.group(1) == expected, m_ts
+
+expected_pub = "4e6c295d804eb771587d8c71366f4c627a9428dffdea19aa9abd433b223abb15"
+m_xc_pub = re.search(r"^IMP_UI_BUNDLE_PUBLIC_KEY_HEX\s*=\s*([0-9a-f]{64})\s*$", xcconfig, re.M)
+assert m_xc_pub and m_xc_pub.group(1) == expected_pub, m_xc_pub
+m_sw_pub = re.search(r'defaultUIBundlePublicKeyHex\s*=\s*"([0-9a-f]{64})"', swift)
+assert m_sw_pub and m_sw_pub.group(1) == expected_pub, m_sw_pub
+m_ts_pub = re.search(r"DEFAULT_UI_BUNDLE_PUBLIC_KEY_HEX\s*=\s*'([0-9a-f]{64})'", ts)
+assert m_ts_pub and m_ts_pub.group(1) == expected_pub, m_ts_pub
 PY
-pass "default OTA manifest URL matches across Signing.xcconfig, Constants.swift, and ui_bundle.ts (no 301 github.io origin)"
+pass "default OTA manifest URL and pinned Ed25519 public key match across Signing.xcconfig, Constants.swift, and ui_bundle.ts"
 
 # Zone A OTA workflow contract + cross-language asset_manifest_hash & www/ allowlist parity.
 "${PYTHON_BIN}" - "${REPO_ROOT}" <<'PY'

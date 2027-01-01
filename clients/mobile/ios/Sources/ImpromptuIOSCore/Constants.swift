@@ -8,7 +8,7 @@ import CoreFoundation
 public enum ImpromptuConstants {
     public static let defaultBundleIdentifier = "is.suo.impromptu"
     public static let defaultAppGroupIdentifier = "group.is.suo.impromptu"
-    public static let defaultAppVersion = "0.0.2718"
+    public static let defaultAppVersion = "0.0.2719"
     public static let platformName = "ios"
     public static let serviceName = "impromptu"
     public static let urlScheme = "impromptu"
@@ -173,15 +173,19 @@ public enum ImpromptuConstants {
     public static let uiBundleZoneAEntryPointPath = "www/index.html"
     public static let uiBundleManifestFile = "ui-bundle-manifest.json"
     public static let uiBundleSchemaVersion = 1
-    public static let uiBundleBootTimeoutSeconds: TimeInterval = 5.0
+    public static let uiBundleBootTimeoutSeconds: TimeInterval = 4.0
     public static let uiBundleFetchTimeoutSeconds: TimeInterval = 15.0
     public static let maxUIBundleFiles = 2_048
     public static let maxUIBundleFileBytes: UInt64 = 4 * 1024 * 1024
     public static let maxUIBundleTotalBytes: UInt64 = 64 * 1024 * 1024
     public static let maxUIVersionLength = 64
     public static let maxUIBundleETagBytes = 512
-    /// Optional hex-encoded 32-byte Ed25519 verifying key in `Info.plist` for signed OTA UI bundles.
+    /// Hex-encoded 32-byte Ed25519 verifying key in `Info.plist` for signed OTA UI bundles.
     public static let uiBundlePublicKeyInfoPlistKey = "IMPUIBundlePublicKeyHex"
+    /// Default pinned 32-byte Ed25519 public verifying key (64 lowercase hex chars) matching
+    /// `vars.IMP_UI_BUNDLE_PUBLIC_KEY_HEX` for the signed GitHub Pages OTA release feed.
+    public static let defaultUIBundlePublicKeyHex =
+        "4e6c295d804eb771587d8c71366f4c627a9428dffdea19aa9abd433b223abb15"
     /// Optional default HTTPS `ui-bundle-manifest.json` URL in `Info.plist`.
     public static let uiBundleManifestURLInfoPlistKey = "IMPUIBundleManifestURL"
     /// Default single-origin HTTPS OTA `ui-bundle-manifest.json` endpoint published via GitHub Pages

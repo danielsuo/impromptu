@@ -226,14 +226,16 @@ else
   fail "OTA ui-bundle layout" "unexpected file layout in ${SITE_1}"
 fi
 
-# Disallowed native/executable extensions (.wasm, .sh, .dylib) fail closed (Guideline 2.5.2).
+# Disallowed native/executable extensions (.wasm, .sh, .dylib) fail closed (Guideline 2.5.2)
+# in full sync_bundle.sh plugin packing.
 for bad_ext in wasm sh dylib; do
   bad_file="${FIXTURE}/packages/feed/ui/dist/forbidden.${bad_ext}"
   printf 'forbidden\n' > "${bad_file}"
   rc=0
-  err="$(env IMP_UI_BUNDLE_ED25519_PRIVATE_KEY="${SEED_A}" IMP_UI_BUNDLE_PUBLIC_KEY_HEX="${PUB_A}" \
-    bash "${PUBLISH_OTA}" --root "${FIXTURE}" --site-dir "${WORK_DIR}/bad_${bad_ext}" \
-      --demo-tool "${DEMO_TOOL}" --skip-frontend-build --skip-zone-a --skip-store 2>&1)" || rc=$?
+  err="$(env IMP_UI_BUNDLE_ED25519_PRIVATE_KEY="${SEED_A}" \
+    bash "${SYNC_BUNDLE}" --root "${FIXTURE}" --out "${WORK_DIR}/bad_${bad_ext}" \
+      --demo-tool "${DEMO_TOOL}" --expected-public-key-hex "${PUB_A}" \
+      --skip-frontend-build --skip-zone-a --skip-store 2>&1)" || rc=$?
   rm -f "${bad_file}"
   assert_ne "disallowed .${bad_ext} rejected fail-closed" "0" "${rc}"
   assert_contains "disallowed .${bad_ext} cites Guideline 2.5.2" "2.5.2" "${err}"
@@ -315,10 +317,17 @@ rc=0
 "${DEMO_TOOL}" verify-bundle --dir "${SITE_UNSIGNED}/ui-bundle" --app-version "0.1.0" --public-key-hex "${PUB_A}" >/dev/null 2>&1 || rc=$?
 assert_ne "verify-bundle rejects unsigned bundle when public key is pinned" "0" "${rc}"
 
-# 4. Plugin-only UI push + monotonic patch bump (0.1.0 -> 0.1.1) advances ui_version while
-#    preserving min_app_version=0.1.0 so already-installed v0.1.0 TestFlight apps hot-reload live!
+# 4. Plugin-only UI push + monotonic patch bump (0.1.0 -> 0.1.1) stays ui-only, preserves
+#    min_app_version=0.1.0, and is excluded from the Zone A-only OTA bundle (while advancing
+#    full sync_bundle.sh ui_version when no Zone A www/ is packed).
 v1_ui="$(json_get "${out1}" ui_version)"
 v1_am="$(json_get "${out1}" asset_manifest_hash)"
+assert_eq "Zone A-only OTA omits plugins" "0" "$(json_get "${out1}" plugins)"
+assert_eq "Zone A-only OTA without www/ keeps only 2 schema-v1 anchor files" "2" "$(json_get "${out1}" files)"
+env -u IMP_UI_BUNDLE_ED25519_PRIVATE_KEY bash "${SYNC_BUNDLE}" \
+  --root "${FIXTURE}" --out "${WORK_DIR}/full_v1" --demo-tool "${DEMO_TOOL}" \
+  --skip-frontend-build --skip-zone-a --skip-store >/dev/null
+full_v1_ui="$(json_get "$(cat "${WORK_DIR}/full_v1/ui-bundle/ui-bundle-manifest.json")" ui_version)"
 printf 'export const renderFeed = () => "feed-v2-live-ota";\n' > "${FIXTURE}/packages/feed/ui/dist/index.js"
 stamp_json="$("${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${FIXTURE}" --base-ref HEAD)"
 assert_eq "plugin-only stamp version is 0.1.1" "0.1.1" "$(json_get "${stamp_json}" version)"
@@ -327,6 +336,12 @@ assert_eq "plugin-only stamp ui_bundle_touched is true" "true" "$(json_get "${st
 assert_eq "plugin-only stamp skips native mobile_targets" "" "$(json_get "${stamp_json}" mobile_targets)"
 git -C "${FIXTURE}" add -A
 git -C "${FIXTURE}" commit -q -m "plugin-only ui push v0.1.1"
+
+env -u IMP_UI_BUNDLE_ED25519_PRIVATE_KEY bash "${SYNC_BUNDLE}" \
+  --root "${FIXTURE}" --out "${WORK_DIR}/full_v2" --demo-tool "${DEMO_TOOL}" \
+  --skip-frontend-build --skip-zone-a --skip-store >/dev/null
+full_v2_ui="$(json_get "$(cat "${WORK_DIR}/full_v2/ui-bundle/ui-bundle-manifest.json")" ui_version)"
+assert_ne "full sync_bundle (no www/) advances ui_version on plugin-only edit" "${full_v1_ui}" "${full_v2_ui}"
 
 SITE_V2="${WORK_DIR}/site_v2"
 out_v2="$(env \
@@ -340,7 +355,7 @@ out_v2="$(env \
     --skip-zone-a \
     --skip-store)"
 assert_eq "plugin-only OTA keeps core asset_manifest_hash" "${v1_am}" "$(json_get "${out_v2}" asset_manifest_hash)"
-assert_ne "plugin-only OTA advances ui_version" "${v1_ui}" "$(json_get "${out_v2}" ui_version)"
+assert_eq "plugin-only edit does not churn Zone A-only OTA ui_version" "${v1_ui}" "$(json_get "${out_v2}" ui_version)"
 assert_eq "plugin-only OTA keeps min_app_version at last native 0.1.0" "0.1.0" "$(json_get "${out_v2}" min_app_version)"
 assert_eq "plugin-only OTA records repo app_version 0.1.1" "0.1.1" "$(json_get "${out_v2}" app_version)"
 "${DEMO_TOOL}" verify-bundle --dir "${SITE_V2}/ui-bundle" --app-version "0.1.0" --public-key-hex "${PUB_A}" >/dev/null
@@ -417,20 +432,28 @@ out_za2="$(env \
     --skip-zone-a \
     --skip-store)"
 assert_ne "Zone A-only edit advances ui_version" "${v_za1}" "$(json_get "${out_za2}" ui_version)"
+env -u IMP_UI_BUNDLE_ED25519_PRIVATE_KEY bash "${SYNC_BUNDLE}" \
+  --root "${FIXTURE}" --out "${WORK_DIR}/full_za2" --demo-tool "${DEMO_TOOL}" \
+  --skip-frontend-build --skip-zone-a --skip-store >/dev/null
+full_za2_ui="$(json_get "$(cat "${WORK_DIR}/full_za2/ui-bundle/ui-bundle-manifest.json")" ui_version)"
+assert_eq "full sync_bundle ui_version matches Zone A-only OTA ui_version" \
+  "$(json_get "${out_za2}" ui_version)" "${full_za2_ui}"
 
 printf 'tampered\n' > "${SITE_ZA2}/ui-bundle/www/zone-a/app.js"
 rc=0
 "${DEMO_TOOL}" verify-bundle --dir "${SITE_ZA2}/ui-bundle" --app-version "0.1.0" --public-key-hex "${PUB_A}" >/dev/null 2>&1 || rc=$?
 assert_ne "verify-bundle rejects tampered www/zone-a/app.js" "0" "${rc}"
 
-printf 'forbidden\n' > "${FIXTURE}/clients/mobile/www/zone-a/forbidden.wasm"
-rc=0
-err="$(env IMP_UI_BUNDLE_ED25519_PRIVATE_KEY="${SEED_A}" IMP_UI_BUNDLE_PUBLIC_KEY_HEX="${PUB_A}" \
-  bash "${PUBLISH_OTA}" --root "${FIXTURE}" --site-dir "${WORK_DIR}/bad_www_wasm" \
-    --demo-tool "${DEMO_TOOL}" --skip-frontend-build --skip-zone-a --skip-store 2>&1)" || rc=$?
-rm -f "${FIXTURE}/clients/mobile/www/zone-a/forbidden.wasm"
-assert_ne "disallowed www/*.wasm rejected fail-closed" "0" "${rc}"
-assert_contains "disallowed www/*.wasm cites Guideline 2.5.2" "2.5.2" "${err}"
+for bad_ext in wasm sh dylib; do
+  printf 'forbidden\n' > "${FIXTURE}/clients/mobile/www/zone-a/forbidden.${bad_ext}"
+  rc=0
+  err="$(env IMP_UI_BUNDLE_ED25519_PRIVATE_KEY="${SEED_A}" IMP_UI_BUNDLE_PUBLIC_KEY_HEX="${PUB_A}" \
+    bash "${PUBLISH_OTA}" --root "${FIXTURE}" --site-dir "${WORK_DIR}/bad_www_${bad_ext}" \
+      --demo-tool "${DEMO_TOOL}" --skip-frontend-build --skip-zone-a --skip-store 2>&1)" || rc=$?
+  rm -f "${FIXTURE}/clients/mobile/www/zone-a/forbidden.${bad_ext}"
+  assert_ne "disallowed www/*.${bad_ext} rejected fail-closed" "0" "${rc}"
+  assert_contains "disallowed www/*.${bad_ext} cites Guideline 2.5.2" "2.5.2" "${err}"
+done
 
 ln -s "${FIXTURE}/clients/web/theme.css" "${FIXTURE}/clients/mobile/www/zone-a/link.css"
 rc=0
@@ -491,15 +514,14 @@ for rel in (
     data = (bundle / rel).read_bytes()
     assert files[rel]["bytes"] == len(data), rel
     assert files[rel]["sha256"] == hashlib.sha256(data).hexdigest(), rel
-for rel in (
-    "plugins/flywheel/ui/glance.view.json",
-    "plugins/flywheel/ui/views/flywheel.view.json",
-    "plugins/views/ui/summary.view.json",
-):
-    if (root / rel).is_file():
-        assert rel in files, f"missing declarative spec_ref in ui-bundle: {rel}"
+assert manifest["plugins"] == {}, f"expected empty plugins map in Zone A-only OTA: {manifest['plugins']}"
+non_www = sorted(k for k in files if not k.startswith("www/"))
+assert non_www == ["ui/dist/asset_manifest.json", "ui/dist/theme.css"], f"unexpected non-www OTA files: {non_www[:10]}"
+assert not any(k.startswith("www/plugin-assets/") for k in files), "unexpected www/plugin-assets/* in Zone A OTA"
+total_bytes = sum(v["bytes"] for v in files.values())
+print(f"[ota_bundle_publish_test] real-repo OTA: {len(files)} files, {total_bytes} bytes")
 PY
-  pass "real-repo signed OTA site + Zone A www/** + declarative *.view.json specs + seeded demo.sqlite pass imp-mobile-demo verification"
+  pass "real-repo signed Zone A-only OTA site (www/** + 2 schema-v1 anchors, 0 plugins/plugin-assets) + seeded demo.sqlite pass imp-mobile-demo verification"
 
   # 5b. Fast ui-only path (--skip-frontend-build --skip-store, matching ui-bundle.yml):
   #     must invoke ONLY bundle-tool subcommands (public-key/sign-bundle/verify-bundle),

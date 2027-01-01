@@ -37,7 +37,6 @@ import {
 import {
   type UiBundleCheckResult,
   type UiBundleStatus,
-  isAllowedUiBundleManifestUrl,
   isValidUiVersion,
 } from './ui_bundle.js';
 
@@ -124,11 +123,6 @@ export interface ReportIssueArgs {
   readonly summary: string;
 }
 
-/** Optional manifest endpoint override passed to `uiBundle.check`. */
-export interface UiBundleCheckArgs {
-  readonly manifestUrl?: string;
-}
-
 export type { UiBundleCheckResult, UiBundleStatus };
 
 export interface ZoneAOpMap {
@@ -189,7 +183,7 @@ export interface ZoneAOpMap {
     readonly result: UiBundleStatus;
   };
   readonly 'uiBundle.check': {
-    readonly args: UiBundleCheckArgs;
+    readonly args: Record<string, never>;
     readonly result: UiBundleCheckResult;
   };
   readonly 'uiBundle.apply': {
@@ -304,7 +298,7 @@ export interface ZoneAHostBridge {
   reportIssue(args: ReportIssueArgs): Promise<{ readonly submitted: boolean }>;
   unlockBiometric(reason: string): Promise<{ readonly unlocked: boolean }>;
   getUiBundleStatus(): Promise<UiBundleStatus>;
-  checkUiBundle(args?: UiBundleCheckArgs): Promise<UiBundleCheckResult>;
+  checkUiBundle(args?: Record<string, never>): Promise<UiBundleCheckResult>;
   applyUiBundle(): Promise<UiBundleStatus>;
   setUiBundlePinned(pinned: boolean): Promise<UiBundleStatus>;
   resetUiBundle(): Promise<UiBundleStatus>;
@@ -579,13 +573,11 @@ function validateRequestArgs<K extends ZoneAOp>(op: K, args: ZoneAOpMap[K]['args
       throw new ZoneABridgeError('invalid_envelope', 'biometric.unlock requires a non-empty reason.');
     }
   } else if (op === 'uiBundle.check') {
-    if (rec['manifestUrl'] !== undefined) {
-      if (typeof rec['manifestUrl'] !== 'string' || !isAllowedUiBundleManifestUrl(rec['manifestUrl'])) {
-        throw new ZoneABridgeError(
-          'invalid_url',
-          'uiBundle.check manifestUrl must use https:// (or 127.0.0.1 loopback).',
-        );
-      }
+    if (rec['manifestUrl'] !== undefined && rec['manifestUrl'] !== null) {
+      throw new ZoneABridgeError(
+        'invalid_envelope',
+        'uiBundle.check does not accept manifestUrl overrides.',
+      );
     }
   } else if (op === 'uiBundle.setPinned') {
     if (typeof rec['pinned'] !== 'boolean') {

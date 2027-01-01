@@ -42,15 +42,15 @@ VERSION_FILES = frozenset(
     {CARGO_TOML_REL, *(rel for rel, _ in OPTIONAL_VERSION_SPECS)}
 )
 
-# Native/Zone-A paths bundled into the iOS app binary.
+# Native/packaging paths bundled into or governing the iOS app binary.
+# Zone A web sources (`clients/mobile/src/` + `tsconfig.json`) live in
+# `UI_BUNDLE_PREFIXES` / `UI_BUNDLE_FILES` so they ship via signed OTA without
+# triggering a TestFlight rebuild or advancing `min_app_version`.
 SHARED_MOBILE_PREFIXES = (
-    "clients/mobile/src/",
     "clients/mobile/scripts/",
     "clients/mobile/rust/",
 )
-SHARED_MOBILE_FILES = frozenset({
-    "clients/mobile/tsconfig.json",
-})
+SHARED_MOBILE_FILES: frozenset[str] = frozenset()
 # Embedded Rust library paths compiled into `libimpromptu_mobile.a` (`core`)
 # and its opt-in `demo` seeder/runtime verified in `ios.yml`, requiring a full
 # iOS TestFlight rebuild + matching OTA bundle. Scoped strictly to `src/`
@@ -82,10 +82,12 @@ OTA_CONTRACT_FILES = frozenset({
     "clients/mobile/scripts/publish_ota_bundle.sh",
 })
 
-# Interpreted Web UI paths (Apple Guideline 2.5.2 allowlist + frontend compiler)
-# delivered live to installed iOS builds via atomic OTA `ui-bundle` hot-reload
-# with zero TestFlight rebuild when no native/Rust/Zone-A paths changed.
+# Interpreted Web UI & Zone A shell paths (Apple Guideline 2.5.2 allowlist +
+# frontend compiler) delivered live to installed iOS builds via atomic signed
+# OTA `ui-bundle` hot-reload with zero TestFlight rebuild when no native iOS
+# paths changed.
 UI_BUNDLE_PREFIXES = (
+    "clients/mobile/src/",
     "clients/web/theme/",
     "clients/web/components/",
     "clients/web/core/",
@@ -99,6 +101,7 @@ UI_BUNDLE_PREFIXES = (
 )
 UI_BUNDLE_FILES = frozenset({
     *OTA_CONTRACT_FILES,
+    "clients/mobile/tsconfig.json",
     "clients/web/scripts/build_frontend.sh",
 })
 _UI_ROOT_EXTS = frozenset({
@@ -484,6 +487,37 @@ def classify_paths_detail(
   return (targets, matched_ios, matched_ui, delivery)
 
 
+def _advances_ota_min_app_version(rel: str) -> bool:
+  """Return whether `rel` changes the native iOS host/bundle contract for OTA.
+
+  Excludes `IOS_EMBEDDED_RUST_PREFIXES` (unused by the iOS app at runtime;
+  still kept in `classify_path_detail` for `ios.yml` CI while
+  `libimpromptu_mobile.a` stays linked), iOS test-only files, and
+  `.github/workflows/ios.yml` so unrelated commits do not lock out installed
+  TestFlight builds from signed Zone A OTA updates.
+
+  Args:
+    rel: Repository-relative file path to classify.
+  """
+  clean = _normalize_rel_path(rel)
+  if clean is None or clean in OTA_CONTRACT_FILES:
+    return False
+  segs = clean.split("/")
+  if clean.startswith("clients/mobile/") and _is_doc_or_meta_leaf(segs[-1]):
+    return False
+  if clean.startswith("clients/mobile/scripts/") and _is_doc_or_test_subpath(
+      segs[3:]
+  ):
+    return False
+  if clean.startswith("clients/mobile/ios/Tests/"):
+    return False
+  return (
+      clean.startswith(SHARED_MOBILE_PREFIXES)
+      or clean in SHARED_MOBILE_FILES
+      or clean.startswith(IOS_PREFIXES)
+  )
+
+
 def classify_paths(
     paths: Iterable[str],
 ) -> tuple[list[str], list[str]]:
@@ -790,11 +824,12 @@ def compute_ota_min_app_version(
   """Compute the minimum compatible iOS app semver for an OTA `ui-bundle`.
 
   Walks first-parent git history from `after_commit` to find the most recent
-  commit with substantive native-iOS changes and returns its lockstep
-  `Cargo.toml` version (clamped <= `after_commit`'s version). Thus `ui-only`
-  pushes that monotonically bump the patch version remain loadable by the
-  already-installed TestFlight build without a native rebuild, while any
-  native/Rust/store/UI-backend commit advances `min_app_version` fail-closed.
+  commit with substantive native iOS host/bundle-contract changes and returns
+  its lockstep `Cargo.toml` version (clamped <= `after_commit`'s version). Thus
+  `ui-only` (including Zone A `clients/mobile/src/`), iOS test-only, and
+  embedded-Rust-only pushes remain loadable by the already-installed TestFlight
+  build without a native rebuild, while any native Swift/config/packaging commit
+  advances `min_app_version` fail-closed.
 
   Args:
     root: Git repository root directory.
@@ -818,8 +853,9 @@ def compute_ota_min_app_version(
     parent = _first_parent_commit(root, cur)
     if parent is None:
       root_files = _list_tree_files(root, cur_tree)
-      _, root_ios = classify_paths(root_files)
-      if root_ios and cur_ver is not None:
+      if cur_ver is not None and any(
+          _advances_ota_min_app_version(rel) for rel in root_files
+      ):
         candidate = cur_ver
       break
     parent_tree = _resolve_rev(root, parent, "tree")
@@ -828,8 +864,7 @@ def compute_ota_min_app_version(
     substantive, _ = diff_trees_substantive(
         root, parent_tree, cur_tree, require_lockstep=True
     )
-    _, step_ios = classify_paths(substantive)
-    if step_ios:
+    if any(_advances_ota_min_app_version(rel) for rel in substantive):
       candidate = cur_ver if cur_ver is not None else current_ver
       break
     cur = parent
@@ -1137,8 +1172,11 @@ def cmd_detect_changes(args: argparse.Namespace) -> int:
       rel in OTA_CONTRACT_FILES or rel.startswith("clients/mobile/tests/")
       for rel in substantive
   )
+  ota_native_touched = any(
+      _advances_ota_min_app_version(rel) for rel in substantive
+  )
   after_ver = _read_tree_cargo_version(root, after_tree)
-  if ios_touched or mode.startswith("fallback-"):
+  if ota_native_touched or mode.startswith("fallback-"):
     ota_min_ver = after_ver
   else:
     ota_min_ver = compute_ota_min_app_version(root, after_commit)

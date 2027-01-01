@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 pub const UI_BUNDLE_MANIFEST_FILE: &str = "ui-bundle-manifest.json";
 pub const UI_BUNDLE_SCHEMA_VERSION: u32 = 1;
-pub const UI_BUNDLE_BOOT_TIMEOUT_MS: u64 = 5_000;
+pub const UI_BUNDLE_BOOT_TIMEOUT_MS: u64 = 4_000;
 pub const MAX_UI_BUNDLE_FILES: usize = 2_048;
 pub const MAX_UI_BUNDLE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_UI_BUNDLE_TOTAL_BYTES: u64 = 64 * 1024 * 1024;

@@ -15,17 +15,17 @@ IMP_APS_ENVIRONMENT = development
 // Default single-origin HTTPS OTA UI bundle channel (`specs/mobile-native.md` §2.6).
 // Uses the GitHub Pages custom domain directly so requests avoid `danielsuo.github.io`'s
 // cross-origin 301 redirect. `IMP_URL_SCHEME_SEP` avoids xcconfig treating `//` as a comment.
-// Override in CI via `vars.IMP_UI_BUNDLE_MANIFEST_URL` and pin Ed25519 signature
-// verification via `vars.IMP_UI_BUNDLE_PUBLIC_KEY_HEX` (64 lowercase hex chars).
+// Override in CI or Local.xcconfig via `vars.IMP_UI_BUNDLE_MANIFEST_URL` and
+// `vars.IMP_UI_BUNDLE_PUBLIC_KEY_HEX` (64 lowercase hex chars; public verifying key only).
 IMP_URL_SCHEME_SEP = :/
 IMP_UI_BUNDLE_MANIFEST_URL = https$(IMP_URL_SCHEME_SEP)/www.danielsuo.com/impromptu/ui-bundle/ui-bundle-manifest.json
-IMP_UI_BUNDLE_PUBLIC_KEY_HEX =
+IMP_UI_BUNDLE_PUBLIC_KEY_HEX = 4e6c295d804eb771587d8c71366f4c627a9428dffdea19aa9abd433b223abb15
 
 // Default stateless E2EE push relay base URL (specs/mobile-native.md).
 // Override via Config/Local.xcconfig or IMP_PUSH_RELAY_URL for self-hosted forks.
 IMP_PUSH_RELAY_URL = https$(IMP_URL_SCHEME_SEP)/push.impromptu.suo.is
 
-MARKETING_VERSION = 0.0.2718
+MARKETING_VERSION = 0.0.2719
 CURRENT_PROJECT_VERSION = 1
 
 IPHONEOS_DEPLOYMENT_TARGET = 17.5

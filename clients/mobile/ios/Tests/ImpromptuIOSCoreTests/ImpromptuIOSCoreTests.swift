@@ -1593,11 +1593,9 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         XCTAssertThrowsError(try decode("demo.reset", [:]))
         XCTAssertThrowsError(try decode("demo.exit", [:]))
         XCTAssertEqual(try decode("uiBundle.status", [:]), .uiBundleStatus)
-        XCTAssertEqual(try decode("uiBundle.check", [:]), .uiBundleCheck(manifestURL: nil))
-        XCTAssertEqual(
-            try decode("uiBundle.check", ["manifestUrl": "https://imp.example.com/ui-bundle-manifest.json"]),
-            .uiBundleCheck(manifestURL: "https://imp.example.com/ui-bundle-manifest.json")
-        )
+        XCTAssertEqual(try decode("uiBundle.check", [:]), .uiBundleCheck)
+        XCTAssertEqual(try decode("uiBundle.check", ["manifestUrl": NSNull()]), .uiBundleCheck)
+        XCTAssertThrowsError(try decode("uiBundle.check", ["manifestUrl": "https://imp.example.com/ui-bundle-manifest.json"]))
         XCTAssertThrowsError(try decode("uiBundle.check", ["manifestUrl": "http://imp.example.com/ui-bundle-manifest.json"]))
         XCTAssertEqual(try decode("uiBundle.apply", [:]), .uiBundleApply)
         XCTAssertEqual(try decode("uiBundle.setPinned", ["pinned": true]), .uiBundleSetPinned(pinned: true))
@@ -1737,6 +1735,7 @@ final class ImpromptuIOSCoreTests: XCTestCase {
             bundledURL: bundled,
             appVersion: "0.0.1",
             requiredPublicKeyHex: pubHex,
+            defaultManifestURL: "https://imp.example.com/ui-bundle-manifest.json",
             fetcher: MockUIBundleFetcher(files: routes)
         )
         let initStatus = try await mgr.prepare()
@@ -1784,6 +1783,7 @@ final class ImpromptuIOSCoreTests: XCTestCase {
             bundledURL: bundled,
             appVersion: "0.0.1",
             requiredPublicKeyHex: pubHex,
+            defaultManifestURL: "https://imp.example.com/ui-bundle-manifest.json",
             fetcher: MockUIBundleFetcher(files: lkgRoutes)
         )
         let rV6 = await mgrLkg.checkAndApply(manifestURL: "https://imp.example.com/v6/ui-bundle-manifest.json")
@@ -1826,6 +1826,7 @@ final class ImpromptuIOSCoreTests: XCTestCase {
             bundledURL: bundled,
             appVersion: "0.0.1",
             requiredPublicKeyHex: pubHex,
+            defaultManifestURL: "https://imp.example.com/ui-bundle-manifest.json",
             fetcher: MockUIBundleFetcher(files: routes)
         )
         let stillStaged = try await restartedBeforeDemo.prepare()
@@ -1842,6 +1843,7 @@ final class ImpromptuIOSCoreTests: XCTestCase {
             bundledURL: bundled,
             appVersion: "0.0.1",
             requiredPublicKeyHex: pubHex,
+            defaultManifestURL: "https://imp.example.com/ui-bundle-manifest.json",
             fetcher: MockUIBundleFetcher(files: routes)
         )
         let recovered = try await restarted.prepare()
@@ -2102,7 +2104,7 @@ final class ImpromptuIOSCoreTests: XCTestCase {
 
         let baseURL = "https://imp.example.com/ui-bundle"
         let feedURL = "\(baseURL)/ui-bundle-manifest.json"
-        let otherBaseURL = "https://other.example.com/ui-bundle"
+        let otherBaseURL = "https://imp.example.com/ui-bundle-alt"
         let otherFeedURL = "\(otherBaseURL)/ui-bundle-manifest.json"
         let fetcher = ConditionalMockUIBundleFetcher()
 
@@ -3768,19 +3770,25 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         let validPub = "047a07368b0740275e3c107582829c556834e44b57236b23e1988525729866be"
         let upperPub = validPub.uppercased()
 
-        // Default unpinned Info.plist (no IMPUIBundlePublicKeyHex): never enables unsigned public release feed.
-        let unpinned = UIBundleManager.resolveChannelConfig(infoDictionary: nil)
-        XCTAssertNil(unpinned.defaultManifestURL)
-        XCTAssertNil(unpinned.requiredPublicKeyHex)
-        XCTAssertFalse(unpinned.autoCheckEnabled)
+        // Absent or unexpanded Info.plist falls back to the pinned release-feed Ed25519 key.
+        let defaulted = UIBundleManager.resolveChannelConfig(infoDictionary: nil)
+        XCTAssertEqual(defaulted.defaultManifestURL, ImpromptuConstants.defaultUIBundleManifestURL)
+        XCTAssertEqual(defaulted.requiredPublicKeyHex, ImpromptuConstants.defaultUIBundlePublicKeyHex)
+        XCTAssertTrue(defaulted.autoCheckEnabled)
 
         let unexpanded = UIBundleManager.resolveChannelConfig(infoDictionary: [
             ImpromptuConstants.uiBundleManifestURLInfoPlistKey: "$(IMP_UI_BUNDLE_MANIFEST_URL)",
             ImpromptuConstants.uiBundlePublicKeyInfoPlistKey: "$(IMP_UI_BUNDLE_PUBLIC_KEY_HEX)",
         ])
-        XCTAssertNil(unexpanded.defaultManifestURL)
-        XCTAssertNil(unexpanded.requiredPublicKeyHex)
-        XCTAssertFalse(unexpanded.autoCheckEnabled)
+        XCTAssertEqual(unexpanded.defaultManifestURL, ImpromptuConstants.defaultUIBundleManifestURL)
+        XCTAssertEqual(unexpanded.requiredPublicKeyHex, ImpromptuConstants.defaultUIBundlePublicKeyHex)
+        XCTAssertTrue(unexpanded.autoCheckEnabled)
+
+        // Explicit empty key pin or empty injected default disables OTA (never unsigned).
+        let unpinned = UIBundleManager.resolveChannelConfig(infoDictionary: nil, defaultPublicKeyHex: "")
+        XCTAssertNil(unpinned.defaultManifestURL)
+        XCTAssertNil(unpinned.requiredPublicKeyHex)
+        XCTAssertFalse(unpinned.autoCheckEnabled)
 
         // Pinned release key + default or custom HTTPS GitHub Pages manifest enables signed auto-check.
         let pinnedDefault = UIBundleManager.resolveChannelConfig(infoDictionary: [
@@ -3824,17 +3832,6 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         XCTAssertEqual(badKey.requiredPublicKeyHex, "not-a-valid-ed25519-key")
         XCTAssertFalse(badKey.autoCheckEnabled)
 
-        // Paired-host canonical HTTPS manifest URL derivation.
-        XCTAssertEqual(
-            UIBundleManager.pairedHostManifestURL(serverBaseURL: "https://imp.example.com"),
-            "https://imp.example.com/ui-bundle/ui-bundle-manifest.json"
-        )
-        XCTAssertEqual(
-            UIBundleManager.pairedHostManifestURL(serverBaseURL: "https://imp.example.com/sub/"),
-            "https://imp.example.com/sub/ui-bundle/ui-bundle-manifest.json"
-        )
-        XCTAssertNil(UIBundleManager.pairedHostManifestURL(serverBaseURL: "http://imp.example.com"))
-
         // Subdirectory GitHub Pages single-origin relative asset resolution & traversal rejection.
         let pagesManifest = try XCTUnwrap(URL(string: ImpromptuConstants.defaultUIBundleManifestURL))
         XCTAssertEqual(
@@ -3856,6 +3853,161 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         XCTAssertTrue(vOld < vCur)
         XCTAssertTrue(vCur < vFuture)
         XCTAssertNil(UIBundleManifest.parseSemver("0.0.01420"))
+    }
+
+    func testUIBundleUnpinnedAndCrossOriginOverridesFailClosed() async throws {
+        XCTAssertLessThanOrEqual(ImpromptuConstants.uiBundleBootTimeoutSeconds, 4.0)
+
+        let expectedPinnedKey = "4e6c295d804eb771587d8c71366f4c627a9428dffdea19aa9abd433b223abb15"
+        let defaultCfg = UIBundleManager.resolveChannelConfig(infoDictionary: nil)
+        XCTAssertEqual(defaultCfg.requiredPublicKeyHex, expectedPinnedKey)
+        XCTAssertEqual(defaultCfg.defaultManifestURL, ImpromptuConstants.defaultUIBundleManifestURL)
+        XCTAssertTrue(defaultCfg.autoCheckEnabled)
+
+        let explicitEmptyKey = UIBundleManager.resolveChannelConfig(infoDictionary: [
+            ImpromptuConstants.uiBundlePublicKeyInfoPlistKey: "",
+        ])
+        XCTAssertNil(explicitEmptyKey.requiredPublicKeyHex)
+        XCTAssertNil(explicitEmptyKey.defaultManifestURL)
+        XCTAssertFalse(explicitEmptyKey.autoCheckEnabled)
+
+        // Bridge rejects any manifestUrl override on uiBundle.check (even HTTPS).
+        let overrideEnv = try BridgeEnvelope.parse(body: [
+            "v": 1,
+            "id": "1",
+            "op": "uiBundle.check",
+            "args": ["manifestUrl": "https://paired.example.com/ui-bundle/ui-bundle-manifest.json"],
+        ])
+        XCTAssertThrowsError(try ZoneARequest.decode(overrideEnv))
+
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let pubHex = signingKey.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("imp-ios-ota-sec-\(UUID().uuidString)")
+        let bundled = tmp.appendingPathComponent("bundled", isDirectory: true)
+        let bundledWWW = tmp.appendingPathComponent("bundled-www", isDirectory: true)
+        let support = tmp.appendingPathComponent("support", isDirectory: true)
+        try FileManager.default.createDirectory(at: bundled.appendingPathComponent("ui/dist"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: bundledWWW, withIntermediateDirectories: true)
+        try Data("<!doctype html>bundled".utf8).write(to: bundledWWW.appendingPathComponent("index.html"))
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let (bMan, bFiles) = try Self.makeTestUIBundlePack(version: "v1-bundled", css: ":root{--v:1;}", signingKey: nil)
+        try bMan.write(to: bundled.appendingPathComponent("ui-bundle-manifest.json"))
+        for (rel, data) in bFiles { try data.write(to: bundled.appendingPathComponent(rel)) }
+
+        let zoneA = ["www/index.html": Data("<!doctype html>ota".utf8)]
+        let (unsignedMan, unsignedFiles) = try Self.makeTestUIBundlePack(
+            version: "v2-unsigned",
+            css: ":root{--v:2;}",
+            signingKey: nil,
+            extraFiles: zoneA
+        )
+        let (signedMan, signedFiles) = try Self.makeTestUIBundlePack(
+            version: "v2-signed",
+            css: ":root{--v:2;}",
+            signingKey: signingKey,
+            extraFiles: zoneA
+        )
+        let baseURL = "https://releases.example.com/ui-bundle"
+        let feedURL = "\(baseURL)/ui-bundle-manifest.json"
+        let pairedURL = "https://paired.example.com/ui-bundle/ui-bundle-manifest.json"
+        let fetcher = ConditionalMockUIBundleFetcher()
+        await fetcher.setManifest(url: feedURL, stub: .response(data: unsignedMan, etag: nil))
+        await fetcher.setAssets(baseURL: baseURL, files: unsignedFiles)
+        await fetcher.setManifest(url: pairedURL, stub: .response(data: signedMan, etag: nil))
+        await fetcher.setAssets(baseURL: "https://paired.example.com/ui-bundle", files: signedFiles)
+
+        // Unpinned manager (requiredPublicKeyHex == nil) must fail closed with zero network fetches.
+        let unpinnedMgr = UIBundleManager(
+            appSupportURL: support,
+            bundledURL: bundled,
+            bundledZoneAURL: bundledWWW,
+            appVersion: "0.0.1",
+            requiredPublicKeyHex: nil,
+            defaultManifestURL: feedURL,
+            fetcher: fetcher
+        )
+        let unpinnedRes = await unpinnedMgr.checkAndApply(armBootWatchdog: false)
+        XCTAssertEqual(unpinnedRes.outcome, .rejected)
+        let unpinnedReqs = await fetcher.manifestRequests()
+        XCTAssertEqual(unpinnedReqs.count, 0)
+        let unpinnedRoot = await unpinnedMgr.resolveZoneARoot(bundledFallback: bundledWWW)
+        XCTAssertEqual(unpinnedRoot.source, .bundled)
+        XCTAssertEqual(unpinnedRoot.rootURL, bundledWWW.standardizedFileURL)
+
+        // Pinned manager rejects cross-origin paired-host manifestUrl override with zero fetches.
+        let pinnedSupport = tmp.appendingPathComponent("support-pinned", isDirectory: true)
+        let pinnedFetcher = ConditionalMockUIBundleFetcher()
+        await pinnedFetcher.setManifest(url: feedURL, stub: .response(data: signedMan, etag: "\"e1\""))
+        await pinnedFetcher.setAssets(baseURL: baseURL, files: signedFiles)
+        await pinnedFetcher.setManifest(url: pairedURL, stub: .response(data: signedMan, etag: "\"e2\""))
+        await pinnedFetcher.setAssets(baseURL: "https://paired.example.com/ui-bundle", files: signedFiles)
+
+        let pinnedMgr = UIBundleManager(
+            appSupportURL: pinnedSupport,
+            bundledURL: bundled,
+            bundledZoneAURL: bundledWWW,
+            appVersion: "0.0.1",
+            requiredPublicKeyHex: pubHex,
+            defaultManifestURL: feedURL,
+            fetcher: pinnedFetcher
+        )
+        let crossOriginRes = await pinnedMgr.checkAndApply(manifestURL: pairedURL, armBootWatchdog: false)
+        XCTAssertEqual(crossOriginRes.outcome, .rejected)
+        let crossOriginReqs = await pinnedFetcher.manifestRequests()
+        XCTAssertEqual(crossOriginReqs.count, 0)
+
+        // Manager with no configured defaultManifestURL rejects arbitrary override with zero fetches.
+        let noFeedMgr = UIBundleManager(
+            appSupportURL: tmp.appendingPathComponent("support-nofeed", isDirectory: true),
+            bundledURL: bundled,
+            bundledZoneAURL: bundledWWW,
+            appVersion: "0.0.1",
+            requiredPublicKeyHex: pubHex,
+            defaultManifestURL: nil,
+            fetcher: pinnedFetcher
+        )
+        let noFeedOverride = await noFeedMgr.checkAndApply(manifestURL: pairedURL, armBootWatchdog: false)
+        XCTAssertEqual(noFeedOverride.outcome, .rejected)
+        let noFeedReqs = await pinnedFetcher.manifestRequests()
+        XCTAssertEqual(noFeedReqs.count, 0)
+
+        // Legacy persisted paired-host manifest_url is reset to defaultManifestURL on bootstrap,
+        // and reopening an active OTA release without a pinned key falls back to Bundle.main/www.
+        let okRes = await pinnedMgr.checkAndApply(armBootWatchdog: false)
+        XCTAssertEqual(okRes.outcome, .updated)
+        let stateURL = pinnedSupport.appendingPathComponent("ui-bundles/state.json")
+        var stateObj = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: stateURL)) as? [String: Any]
+        )
+        stateObj["manifest_url"] = pairedURL
+        stateObj.removeValue(forKey: "last_default_manifest_url")
+        try JSONSerialization.data(withJSONObject: stateObj, options: [.sortedKeys]).write(to: stateURL)
+
+        let migratedMgr = UIBundleManager(
+            appSupportURL: pinnedSupport,
+            bundledURL: bundled,
+            bundledZoneAURL: bundledWWW,
+            appVersion: "0.0.1",
+            requiredPublicKeyHex: pubHex,
+            defaultManifestURL: feedURL,
+            fetcher: pinnedFetcher
+        )
+        let migratedStatus = try await migratedMgr.prepare()
+        XCTAssertEqual(migratedStatus.manifestURL, feedURL)
+
+        let reopenedUnpinned = UIBundleManager(
+            appSupportURL: pinnedSupport,
+            bundledURL: bundled,
+            bundledZoneAURL: bundledWWW,
+            appVersion: "0.0.1",
+            requiredPublicKeyHex: nil,
+            defaultManifestURL: feedURL,
+            fetcher: pinnedFetcher
+        )
+        let reopenedRoot = await reopenedUnpinned.resolveZoneARoot(bundledFallback: bundledWWW)
+        XCTAssertEqual(reopenedRoot.source, .bundled)
+        XCTAssertEqual(reopenedRoot.rootURL, bundledWWW.standardizedFileURL)
     }
 
     // MARK: - W4d Direct-Store v2 Discovery, Hash-Only Pairing & Feedback

@@ -32,7 +32,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         .appendingPathComponent(ImpromptuConstants.bundledZoneADirectory, isDirectory: true)
         .standardizedFileURL
     private var zoneASchemeHandler: ZoneASchemeHandler!
-    private var zoneAWebView: WKWebView!
+    private(set) var zoneAWebView: WKWebView!
     private var zoneAReady = false
     private var zoneANativeIntakeReady = false
     private var zoneAResolveGeneration: UInt64 = 0
@@ -70,7 +70,9 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     init(
         configuration: AppConfiguration,
         liveActivityManager: LiveActivityManager? = nil,
-        backgroundEngine: BackgroundEngineController? = nil
+        backgroundEngine: BackgroundEngineController? = nil,
+        uiBundleManager: UIBundleManager? = nil,
+        uiBundleChannelConfig: UIBundleChannelConfig? = nil
     ) {
         let engine = backgroundEngine ?? .shared
         let liveManager = liveActivityManager ?? .shared
@@ -90,11 +92,13 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         )
         let appSupportURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory.appendingPathComponent("impromptu-support", isDirectory: true)
-        self.uiBundleChannelConfig = engine.uiBundleChannelConfig
-        self.uiBundleManager = engine.uiBundleManager
+        let resolvedChannelConfig = uiBundleChannelConfig ?? engine.uiBundleChannelConfig
+        let resolvedBundleManager = uiBundleManager ?? engine.uiBundleManager
+        self.uiBundleChannelConfig = resolvedChannelConfig
+        self.uiBundleManager = resolvedBundleManager
         self.uiBundleUpdateCoordinator = UIBundleUpdateCoordinator(
-            manager: engine.uiBundleManager,
-            channelConfig: engine.uiBundleChannelConfig
+            manager: resolvedBundleManager,
+            channelConfig: resolvedChannelConfig
         )
         self.directStoreCoordinator = DirectStoreAppCoordinator(appSupportURL: appSupportURL)
         let intake = NativeIntakeController(
@@ -1159,7 +1163,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     private func performManualUIBundleCheck(
-        manifestURL: String?,
         showBannerFeedback: Bool
     ) async -> UIBundleCheckResult {
         if showBannerFeedback {
@@ -1176,7 +1179,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         }
         let decision = await uiBundleUpdateCoordinator.triggerCheck(
             .manual,
-            manifestURL: manifestURL,
             isOnline: networkMonitor.snapshot().isSatisfied,
             isWebViewActive: { false },
             loadedVersion: { nil }
@@ -1581,7 +1583,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                !instanceManager.hasAnotherActiveSlot(forInstanceId: priorInstanceId, excludingPairingId: pairingId) {
                 await liveActivityManager.endForDisconnect(instanceId: priorInstanceId)
             }
-            await clearStalePairedHostUIBundleManifest(remaining: result.registry)
             await clearStaleDirectStoreSessions(remaining: result.registry)
             if resumablePairingId == pairingId.lowercased() {
                 resumablePairingId = nil
@@ -1631,8 +1632,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         case .uiBundleStatus:
             return (await uiBundleManager.status()).toJSONValue()
 
-        case let .uiBundleCheck(manifestURL):
-            return (await performManualUIBundleCheck(manifestURL: manifestURL, showBannerFeedback: false)).toJSONValue()
+        case .uiBundleCheck:
+            return (await performManualUIBundleCheck(showBannerFeedback: false)).toJSONValue()
 
         case .uiBundleApply:
             let updated = try await applyPendingUIBundleUpdate(
@@ -1744,10 +1745,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             }
             switch plan {
             case let .openOnline(instance, serverURL, entryURL, session, registry):
-                await recordDefaultUIBundleManifest(for: serverURL)
-                guard openToken == currentOpenToken else {
-                    return await cancelledOpenReply()
-                }
                 await instanceManager.openOnline(
                     instance: instance,
                     serverURL: serverURL,
@@ -1788,7 +1785,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                     await liveActivityManager.endForDisconnect(instanceId: priorInstanceId)
                 }
                 if revoked {
-                    await clearStalePairedHostUIBundleManifest(remaining: registry)
                     await clearStaleDirectStoreSessions(remaining: registry)
                     await emitRegistryUpdated(registry)
                 }
@@ -1804,7 +1800,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                 await liveActivityManager.endForDisconnect(instanceId: priorInstanceId)
             }
             if revoked {
-                await clearStalePairedHostUIBundleManifest(remaining: registry)
                 await clearStaleDirectStoreSessions(remaining: registry)
                 await emitRegistryUpdated(registry)
             }
@@ -1868,7 +1863,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             if case .stale = promotion {
                 return await cancelledOpenReply()
             }
-            await recordDefaultUIBundleManifest(for: srv)
             guard openToken == currentOpenToken else {
                 return await cancelledOpenReply()
             }
@@ -1965,7 +1959,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             instanceManager.destroySlot(pairingId: pairingId)
             showZoneA()
             if revoked {
-                await clearStalePairedHostUIBundleManifest(remaining: updatedRegistry)
                 await clearStaleDirectStoreSessions(remaining: updatedRegistry)
                 await emitRegistryUpdated(updatedRegistry)
             }
@@ -2090,27 +2083,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             return (fallbackReply(reason: reason, registry: updatedRegistry), false)
         case .cancelled:
             return await cancelledOpenReply()
-        }
-    }
-
-    private func recordDefaultUIBundleManifest(for serverURL: NormalizedServerURL) async {
-        if !uiBundleChannelConfig.autoCheckEnabled,
-           let hostManifest = UIBundleManager.pairedHostManifestURL(serverBaseURL: serverURL.baseURLString) {
-            try? await uiBundleManager.setDefaultManifestURL(hostManifest)
-        }
-    }
-
-    private func clearStalePairedHostUIBundleManifest(remaining registry: InstanceRegistry) async {
-        guard !uiBundleChannelConfig.autoCheckEnabled,
-              let current = (await uiBundleManager.status()).manifestURL else {
-            return
-        }
-        let stillPaired = registry.instances.contains {
-            UIBundleManager.pairedHostManifestURL(serverBaseURL: $0.baseURL) == current
-        }
-        if !stillPaired {
-            try? await uiBundleManager.setDefaultManifestURL(nil)
-            emitZoneAEvent(.uiBundleUpdated(status: await uiBundleManager.status()))
         }
     }
 
@@ -2512,7 +2484,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         if revoked {
             nativeIntakeController.revokeSurface(.normalizedZoneB(key))
             Task { @MainActor in
-                await clearStalePairedHostUIBundleManifest(remaining: registry)
                 await clearStaleDirectStoreSessions(remaining: registry)
                 await emitRegistryUpdated(registry)
             }
@@ -2533,7 +2504,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         nativeIntakeController.revokeSurface(.normalizedZoneB(pairingId))
         showZoneA()
         Task { @MainActor in
-            await clearStalePairedHostUIBundleManifest(remaining: result.registry)
             await clearStaleDirectStoreSessions(remaining: result.registry)
             await emitRegistryUpdated(result.registry)
         }
@@ -2593,7 +2563,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                !self.instanceManager.hasAnotherActiveSlot(forInstanceId: priorInstanceId, excludingPairingId: pairingId) {
                 await self.liveActivityManager.endForDisconnect(instanceId: priorInstanceId)
             }
-            await self.clearStalePairedHostUIBundleManifest(remaining: result.registry)
             await self.clearStaleDirectStoreSessions(remaining: result.registry)
             await self.emitRegistryUpdated(result.registry)
             if self.instanceManager.activePairingId == nil && !self.instanceManager.hasActiveEphemeralHost {
@@ -2603,6 +2572,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     func backgroundEngine(_ engine: BackgroundEngineController, didUpdateUIBundle status: UIBundleStatus) {
+        guard uiBundleManager === engine.uiBundleManager else { return }
         emitZoneAEvent(.uiBundleUpdated(status: status))
         uiBundleUpdateCoordinator.recordExternalStatus(
             status,

@@ -4,7 +4,7 @@
 // Enforces Apple App Store Guideline 2.5.2 (interpreted HTML/JS/CSS/JSON/SVG/image/font
 // assets only; zero native binaries, scripts, or WASM), semantic min_app_version gating,
 // per-file SHA-256 verification, optional Ed25519 signature verification, atomic active-
-// pointer activation, a 5s boot-ready handshake timeout, instant rollback with bad-version
+// pointer activation, a 4s boot-ready handshake timeout, instant rollback with bad-version
 // quarantine, and a clean pin/reset-to-bundled override.
 
 /** Canonical subdirectory hosting `ui-bundle-manifest.json` + relative assets. */
@@ -14,12 +14,15 @@ export const UI_BUNDLE_MANIFEST_FILE = 'ui-bundle-manifest.json';
 /** Default single-origin HTTPS OTA `ui-bundle-manifest.json` URL (GitHub Pages custom domain). */
 export const DEFAULT_UI_BUNDLE_MANIFEST_URL =
   'https://www.danielsuo.com/impromptu/ui-bundle/ui-bundle-manifest.json';
+/** Default pinned 32-byte Ed25519 public verifying key (64 lowercase hex chars) for the OTA release feed. */
+export const DEFAULT_UI_BUNDLE_PUBLIC_KEY_HEX =
+  '4e6c295d804eb771587d8c71366f4c627a9428dffdea19aa9abd433b223abb15';
 /** Minimum cooldown between unattended launch/foreground OTA UI bundle checks (30 s). */
 export const UI_BUNDLE_AUTO_CHECK_MIN_INTERVAL_MS = 30_000;
 /** Supported `ui-bundle-manifest.json` schema version. */
 export const UI_BUNDLE_SCHEMA_VERSION = 1;
 /** Bounded `WKWebView` boot-ready handshake timeout before auto-rollback. */
-export const UI_BUNDLE_BOOT_TIMEOUT_MS = 5_000;
+export const UI_BUNDLE_BOOT_TIMEOUT_MS = 4_000;
 /** Hard upper bound on file entries per `ui-bundle-manifest.json`. */
 export const MAX_UI_BUNDLE_FILES = 2_048;
 /** Hard upper bound on any single file inside a UI bundle (4 MiB). */
@@ -165,7 +168,7 @@ export function isAllowedUiBundlePath(rel: string): boolean {
   const ext = leaf.slice(dot + 1).toLowerCase();
   if (!ALLOWED_EXTENSIONS.has(ext)) return false;
 
-  if (segs[0] === 'ui') return true;
+  if (segs[0] === 'ui' || segs[0] === 'www') return true;
   if (
     segs[0] === 'plugins' &&
     segs.length >= 4 &&
@@ -210,17 +213,30 @@ export function resolveUiBundleChannelConfig(
     readonly IMPUIBundleManifestURL?: string;
     readonly IMPUIBundlePublicKeyHex?: string;
   } = {},
+  defaultPublicKeyHex: string = DEFAULT_UI_BUNDLE_PUBLIC_KEY_HEX,
 ): UiBundleChannelConfig {
-  const rawKey = info.IMPUIBundlePublicKeyHex?.trim() ?? '';
+  let candidateKey: string | null;
+  if (info.IMPUIBundlePublicKeyHex !== undefined) {
+    const trimmed = info.IMPUIBundlePublicKeyHex.trim();
+    if (trimmed.length === 0) {
+      candidateKey = null;
+    } else if (isUnexpandedBuildSetting(trimmed)) {
+      candidateKey = defaultPublicKeyHex.trim() || null;
+    } else {
+      candidateKey = trimmed;
+    }
+  } else {
+    candidateKey = defaultPublicKeyHex.trim() || null;
+  }
   let requiredPublicKeyHex: string | null = null;
   let hasValidKeyPin = false;
-  if (rawKey.length > 0 && !isUnexpandedBuildSetting(rawKey)) {
-    const lowered = rawKey.toLowerCase();
+  if (candidateKey !== null) {
+    const lowered = candidateKey.toLowerCase();
     if (/^[0-9a-f]{64}$/.test(lowered)) {
       requiredPublicKeyHex = lowered;
       hasValidKeyPin = true;
     } else {
-      requiredPublicKeyHex = rawKey;
+      requiredPublicKeyHex = candidateKey;
     }
   }
 
@@ -248,21 +264,8 @@ export function resolveUiBundleChannelConfig(
   };
 }
 
-/** Resolve a paired host's same-origin HTTPS OTA manifest URL (`<host>/ui-bundle/ui-bundle-manifest.json`). */
-export function pairedHostUiBundleManifestUrl(serverBaseUrl: string): string | null {
-  const trimmed = serverBaseUrl.trim();
-  if (!isAllowedUiBundleManifestUrl(trimmed)) return null;
-  const parsed = new URL(trimmed);
-  parsed.search = '';
-  parsed.hash = '';
-  const basePath = parsed.pathname.replace(/\/+$/, '');
-  parsed.pathname = `${basePath}/${UI_BUNDLE_SUBDIR}/${UI_BUNDLE_MANIFEST_FILE}`;
-  const candidate = parsed.toString();
-  return isAllowedUiBundleManifestUrl(candidate) ? candidate : null;
-}
-
 /**
- * Resolve a validated relative bundle file path (`ui/...` or `plugins/...`)
+ * Resolve a validated relative bundle file path (`ui/...`, `plugins/...`, or `www/...`)
  * strictly under the same origin and parent directory of `manifestUrl` (1:1 with
  * Swift `UIBundleManager.resolveAssetURL`).
  */

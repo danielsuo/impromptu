@@ -2325,14 +2325,13 @@ export class ZoneAController {
     }
   }
 
-  async checkUiBundle(manifestUrl?: string): Promise<UiBundleCheckResult | null> {
+  async checkUiBundle(): Promise<UiBundleCheckResult | null> {
     if (this.#disposed || this.#uiBundleBusy) return null;
     this.#uiBundleBusy = true;
     this.#notice = null;
     this.#emit();
     try {
-      const trimmed = manifestUrl?.trim();
-      const res = await this.#bridge.checkUiBundle(trimmed ? { manifestUrl: trimmed } : {});
+      const res = await this.#bridge.checkUiBundle();
       if (this.#disposed) return res;
       this.#uiBundle = res.status;
       this.#uiBundleBusy = false;

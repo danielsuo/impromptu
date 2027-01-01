@@ -19,6 +19,7 @@ REQUIRE_SIGNATURE=0
 SKIP_FRONTEND_BUILD=0
 SKIP_ZONE_A=0
 SKIP_STORE=0
+ZONE_A_ONLY=0
 CHECK_ONLY=0
 
 usage() {
@@ -50,6 +51,9 @@ Options:
   --skip-frontend-build     Reuse existing clients/web/dist/ + packages/*/ui/dist/ without rebuilding
   --skip-zone-a             Skip running sync_web.sh (still packs pre-staged --www/index.html if present)
   --skip-store              Skip generating/verifying demo.sqlite (UI bundle only)
+  --zone-a-only             Pack only www/** plus the two schema_version=1 anchor files
+                            (ui/dist/asset_manifest.json and ui/dist/theme.css), omitting
+                            unused ui/* and plugins/* assets (used for OTA publishing)
   --check                   Verify existing <OUT_DIR> matches deterministic output without mutating
   -h, --help                Show this help
 EOF
@@ -119,6 +123,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-store)
       SKIP_STORE=1
+      shift
+      ;;
+    --zone-a-only)
+      ZONE_A_ONLY=1
       shift
       ;;
     --check)
@@ -203,7 +211,7 @@ mkdir -p "${STAGE_UI}"
 # 1. Deterministically assemble ui-bundle/ and ui-bundle-manifest.json (zero symlinks,
 #    strictly interpreted HTML/JS/CSS/JSON/SVG/image/font/TOML assets per Guideline 2.5.2).
 #    Redirect outside $(...) because macOS Bash 3.2 mis-parses quotes in heredocs inside $(...).
-"${PYTHON_BIN}" - "${ROOT}" "${STAGE_UI}" "${UI_VERSION_OVERRIDE}" "${MIN_APP_VERSION}" "${WWW_DIR}" "${REQUIRE_ZONE_A}" > "${UI_VERSION_FILE}" <<'PY'
+"${PYTHON_BIN}" - "${ROOT}" "${STAGE_UI}" "${UI_VERSION_OVERRIDE}" "${MIN_APP_VERSION}" "${WWW_DIR}" "${REQUIRE_ZONE_A}" "${ZONE_A_ONLY}" > "${UI_VERSION_FILE}" <<'PY'
 from __future__ import annotations
 
 import hashlib
@@ -219,6 +227,9 @@ ui_version_override = sys.argv[3].strip()
 min_app_version = sys.argv[4].strip()
 www_raw = Path(sys.argv[5])
 require_zone_a = sys.argv[6] == "1"
+zone_a_only = sys.argv[7] == "1"
+
+SCHEMA_V1_ANCHOR_FILES = frozenset({"ui/dist/asset_manifest.json", "ui/dist/theme.css"})
 
 ALLOWED_EXTS = {
     "html", "js", "mjs", "css", "json", "svg", "png", "jpg", "jpeg",
@@ -302,9 +313,12 @@ def add_file(rel: str, data: bytes) -> None:
 
 
 # Canonical asset_manifest.json + static shell.html + all hashed ui/* assets.
+# Under --zone-a-only, retain only the two schema_version=1 anchor files
+# (ui/dist/asset_manifest.json and ui/dist/theme.css) required by Swift, Rust,
+# and TS verifiers (including already-installed TestFlight builds).
 add_file("ui/dist/asset_manifest.json", asset_manifest_bytes)
 shell_src = ui_dist / "shell.html"
-if shell_src.is_file() and not shell_src.is_symlink():
+if not zone_a_only and shell_src.is_file() and not shell_src.is_symlink():
     add_file("ui/dist/shell.html", shell_src.read_bytes())
 
 for logical in sorted(assets_meta.keys()):
@@ -313,22 +327,31 @@ for logical in sorted(assets_meta.keys()):
     src = embedded_map[logical]
     if not src.is_file() or src.is_symlink():
         raise SystemExit(f"  ✗ Missing or symlinked UI asset: {src}")
+    rel = "ui/" + src.relative_to((root / "clients" / "web").resolve()).as_posix()
+    if zone_a_only and rel not in SCHEMA_V1_ANCHOR_FILES:
+        continue
     data = src.read_bytes()
     actual = sha256_hex(data)
     expected = str(assets_meta[logical].get("sha256", ""))
     if actual != expected:
         raise SystemExit(f"  ✗ SHA-256 mismatch for {logical}: expected {expected}, got {actual}")
-    add_file("ui/" + src.relative_to((root / "clients" / "web").resolve()).as_posix(), data)
+    add_file(rel, data)
+
+if "ui/dist/theme.css" not in files:
+    raise SystemExit("  ✗ Missing required schema_version=1 anchor ui/dist/theme.css")
 
 # Canonical built-in packages/*/ui/dist/* bundles (+ plugin.toml when present).
+# Omitted under --zone-a-only because the iOS app loads Zone B live from paired
+# servers and only serves www/** from OTA bundles.
 plugins: dict[str, dict[str, object]] = {}
 plugin_cands: list[tuple[str, Path]] = []
-agent_root = root / "agent"
-if agent_root.is_dir() and not agent_root.is_symlink():
-    plugin_cands.append(("agents", agent_root))
-plugins_root = root / "packages"
-if plugins_root.is_dir():
-    plugin_cands.extend((p.name, p) for p in plugins_root.iterdir())
+if not zone_a_only:
+    agent_root = root / "agent"
+    if agent_root.is_dir() and not agent_root.is_symlink():
+        plugin_cands.append(("agents", agent_root))
+    plugins_root = root / "packages"
+    if plugins_root.is_dir():
+        plugin_cands.extend((p.name, p) for p in plugins_root.iterdir())
 if plugin_cands:
     for pname, pdir in sorted(plugin_cands, key=lambda item: item[0]):
         if not pdir.is_dir() or pdir.is_symlink() or not PLUGIN_RE.fullmatch(pname):
@@ -433,9 +456,12 @@ if pack_zone_a:
         add_file(rel, fp.read_bytes())
         zone_a_count += 1
 
-# Derive the default 16-hex ui_version across ui/* (asset_manifest_hash), every
-# bundled plugins/*/ui/* + plugin.toml file, and every bundled www/* file so
-# plugin-only and Zone A-only UI changes always advance ui_version.
+# Derive the default 16-hex ui_version. When Zone A www/** is packed, hash the
+# exact Zone A OTA subset (schema_version=1 anchors + www/**) so a full in-app
+# bundle (retaining ui/* + plugins/* for Simulator test fixtures) and a
+# --zone-a-only OTA bundle share the exact same ui_version on the same commit,
+# avoiding spurious OTA update prompts on fresh installs. When www/** is absent,
+# hash all packed files so plugin-only demo packs still advance ui_version.
 if ui_version_override:
     ui_version = ui_version_override
 elif not plugins and zone_a_count == 0:
@@ -443,7 +469,16 @@ elif not plugins and zone_a_count == 0:
 else:
     bundle_digest = hashlib.sha256()
     bundle_digest.update(f"asset_manifest_hash={manifest_hash}\n".encode("utf-8"))
-    for rel in sorted(files):
+    version_keys = (
+        sorted(
+            rel
+            for rel in files
+            if rel in SCHEMA_V1_ANCHOR_FILES or rel.startswith("www/")
+        )
+        if zone_a_count > 0
+        else sorted(files)
+    )
+    for rel in version_keys:
         entry = files[rel]
         bundle_digest.update(f"{rel}\0{entry['bytes']}\0{entry['sha256']}\n".encode("utf-8"))
     ui_version = bundle_digest.hexdigest()[:16]

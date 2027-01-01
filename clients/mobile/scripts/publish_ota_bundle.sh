@@ -30,16 +30,16 @@ usage() {
   cat <<'EOF'
 Usage: clients/mobile/scripts/publish_ota_bundle.sh --site-dir <DIR> [options]
 
-Packs the exact full Impromptu Web UI (clients/web/ + packages/*/ui/dist/) and Zone A
-web shell (www/) via clients/mobile/scripts/sync_bundle.sh, enforces fail-closed Ed25519
+Packs the Zone A web shell (www/) plus the two schema_version=1 anchor files
+(ui/dist/asset_manifest.json and ui/dist/theme.css) via
+clients/mobile/scripts/sync_bundle.sh --zone-a-only, enforces fail-closed Ed25519
 signing and imp-mobile-demo verify-bundle validation (Apple Guideline 2.5.2
 interpreted-asset allowlist, exact per-file SHA-256 + byte lengths, canonical
 asset_manifest_hash, and min_app_version <= app_version), and atomically stages
 a single-origin static HTTPS site at <SITE_DIR>:
   - <SITE_DIR>/index.html
   - <SITE_DIR>/ui-bundle/ui-bundle-manifest.json
-  - <SITE_DIR>/ui-bundle/ui/**
-  - <SITE_DIR>/ui-bundle/plugins/**
+  - <SITE_DIR>/ui-bundle/ui/dist/{asset_manifest.json,theme.css}
   - <SITE_DIR>/ui-bundle/www/**
 
 Options:
@@ -253,6 +253,7 @@ SYNC_ARGS=(
   --demo-tool "${DEMO_TOOL}"
   --min-app-version "${MIN_APP_VERSION}"
   --signing-key-env "${SIGNING_KEY_ENV}"
+  --zone-a-only
 )
 if [[ -n "${UI_VERSION_OVERRIDE}" ]]; then
   SYNC_ARGS+=(--ui-version "${UI_VERSION_OVERRIDE}")
@@ -374,11 +375,12 @@ for dirpath, dirnames, filenames in os.walk(stage_ui, followlinks=False):
         if rel == "ui-bundle-manifest.json":
             continue
         parts = rel.split("/")
-        if len(parts) < 2 or parts[0] not in ("ui", "plugins", "www"):
-            raise SystemExit(f"error: disallowed root directory in OTA ui-bundle: {rel}")
-        is_plugin_toml = len(parts) == 3 and parts[0] == "plugins" and parts[2] == "plugin.toml"
+        if rel not in ("ui/dist/asset_manifest.json", "ui/dist/theme.css") and (
+            len(parts) < 2 or parts[0] != "www"
+        ):
+            raise SystemExit(f"error: disallowed non-Zone-A file in OTA ui-bundle: {rel}")
         ext = name.rsplit(".", 1)[1].lower() if "." in name else ""
-        if not is_plugin_toml and ext not in ALLOWED_EXTS:
+        if ext not in ALLOWED_EXTS:
             raise SystemExit(f"error: disallowed file in OTA ui-bundle: {rel}")
         actual.add(rel)
         total_bytes += fp.stat().st_size

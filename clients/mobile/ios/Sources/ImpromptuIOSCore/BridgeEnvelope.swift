@@ -446,7 +446,7 @@ public enum ZoneARequest: Equatable, Sendable {
     case systemReportIssue(pairingId: String?, baseURL: String?, summary: String)
     case biometricUnlock(reason: String)
     case uiBundleStatus
-    case uiBundleCheck(manifestURL: String?)
+    case uiBundleCheck
     case uiBundleApply
     case uiBundleSetPinned(pinned: Bool)
     case uiBundleReset
@@ -611,14 +611,10 @@ public enum ZoneARequest: Equatable, Sendable {
             return .uiBundleStatus
 
         case "uiBundle.check":
-            var manifestURL: String?
             if let raw = args["manifestUrl"], !raw.isNull {
-                guard let str = raw.stringValue, UIBundleManifest.isAllowedManifestURL(str) else {
-                    throw BridgeError.invalidURL
-                }
-                manifestURL = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                throw BridgeError.invalidArguments("uiBundle.check does not accept manifestUrl overrides")
             }
-            return .uiBundleCheck(manifestURL: manifestURL)
+            return .uiBundleCheck
 
         case "uiBundle.apply":
             return .uiBundleApply

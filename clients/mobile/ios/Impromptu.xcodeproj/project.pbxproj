@@ -59,6 +59,7 @@
     A10000000000000000000062 /* VisualMatrixTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000062 /* VisualMatrixTests.swift */; };
     A10000000000000000000063 /* OmniboxTypingRegressionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000063 /* OmniboxTypingRegressionTests.swift */; };
     A10000000000000000000064 /* ServersNavigationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000064 /* ServersNavigationTests.swift */; };
+    A10000000000000000000065 /* ZoneAOTATests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000065 /* ZoneAOTATests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -189,6 +190,7 @@
     B10000000000000000000062 /* VisualMatrixTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VisualMatrixTests.swift; sourceTree = "<group>"; };
     B10000000000000000000063 /* OmniboxTypingRegressionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniboxTypingRegressionTests.swift; sourceTree = "<group>"; };
     B10000000000000000000064 /* ServersNavigationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServersNavigationTests.swift; sourceTree = "<group>"; };
+    B10000000000000000000065 /* ZoneAOTATests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoneAOTATests.swift; sourceTree = "<group>"; };
     B10000000000000000000091 /* libImpromptuIOSCore.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libImpromptuIOSCore.a; sourceTree = BUILT_PRODUCTS_DIR; };
     B10000000000000000000092 /* Impromptu.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Impromptu.app; sourceTree = BUILT_PRODUCTS_DIR; };
     B10000000000000000000093 /* ImpromptuLiveActivityExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ImpromptuLiveActivityExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -372,6 +374,7 @@
         B10000000000000000000062 /* VisualMatrixTests.swift */,
         B10000000000000000000063 /* OmniboxTypingRegressionTests.swift */,
         B10000000000000000000064 /* ServersNavigationTests.swift */,
+        B10000000000000000000065 /* ZoneAOTATests.swift */,
       );
       name = ImpromptuTests;
       path = Tests/ImpromptuTests;
@@ -726,6 +729,7 @@
         A10000000000000000000062 /* VisualMatrixTests.swift in Sources */,
         A10000000000000000000063 /* OmniboxTypingRegressionTests.swift in Sources */,
         A10000000000000000000064 /* ServersNavigationTests.swift in Sources */,
+        A10000000000000000000065 /* ZoneAOTATests.swift in Sources */,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };

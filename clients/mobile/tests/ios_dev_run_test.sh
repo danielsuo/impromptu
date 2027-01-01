@@ -590,6 +590,22 @@ else:
     if swift_ms != 30_000 or ts_ms != 30_000:
         errors.append(f"OTA cooldown mismatch: Swift={swift_ms}ms, TS={ts_ms}ms (expected 30000ms)")
 
+# Verify 4s (<= 4s) OTA boot-ready watchdog timeout parity across Swift, TypeScript, and Rust.
+bundle_rs = (root / "clients/mobile/rust/src/bundle.rs").read_text(encoding="utf-8")
+m_sw_boot = re.search(r"uiBundleBootTimeoutSeconds:\s*TimeInterval\s*=\s*([0-9]+(?:\.[0-9]+)?)", constants_swift)
+m_ts_boot = re.search(r"UI_BUNDLE_BOOT_TIMEOUT_MS\s*=\s*([0-9_]+)", ui_bundle_ts)
+m_rs_boot = re.search(r"UI_BUNDLE_BOOT_TIMEOUT_MS:\s*u64\s*=\s*([0-9_]+)", bundle_rs)
+if not m_sw_boot or not m_ts_boot or not m_rs_boot:
+    errors.append("missing OTA boot timeout constant in Constants.swift, ui_bundle.ts, or bundle.rs")
+else:
+    sw_boot_ms = int(round(float(m_sw_boot.group(1)) * 1000))
+    ts_boot_ms = int(m_ts_boot.group(1).replace("_", ""))
+    rs_boot_ms = int(m_rs_boot.group(1).replace("_", ""))
+    if not (sw_boot_ms == ts_boot_ms == rs_boot_ms == 4_000):
+        errors.append(
+            f"OTA boot timeout mismatch: Swift={sw_boot_ms}ms, TS={ts_boot_ms}ms, Rust={rs_boot_ms}ms (expected 4000ms)"
+        )
+
 # Verify uiBundle.apply parity across Swift bridge/host and TS bridge/UI.
 for rel, needle in (
     ("clients/mobile/ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift", 'case "uiBundle.apply":'),

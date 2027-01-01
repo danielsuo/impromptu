@@ -18,7 +18,6 @@ Deterministically stages clients/mobile/www/ for the trusted Zone A shell (capac
   - index.html (relative @imp/* importmap + build-time SHA-256 CSP hashes, zero CDN refs)
   - zone-a/* (compiled clients/mobile/dist/ JS and CSS)
   - assets/<asset_manifest_hash>/ui/* (SHA-256-verified from clients/web/dist/asset_manifest.json)
-  - plugin-assets/<plugin>/<sha16>/* (built-in packages/*/ui/dist/ bundles)
   - shell.html (copied from clients/web/dist/shell.html when present)
   - sync_manifest.json (sorted deterministic file digest index, zero timestamps)
 EOF
@@ -204,48 +203,9 @@ try:
             sys.exit(1)
         write_staged(stage_dir, f"assets/{manifest_hash}/{logical}", data, file_records)
 
-    # 2. Stage built-in packages/*/ui/dist/ bundles with deterministic per-plugin sha16.
-    plugin_cands: list[tuple[str, Path]] = []
-    agent_dir = root / "agent"
-    if agent_dir.is_dir() and not agent_dir.is_symlink():
-        plugin_cands.append(("agents", agent_dir))
-    plugins_dir = root / "packages"
-    if plugins_dir.is_dir():
-        plugin_cands.extend((p.name, p) for p in plugins_dir.iterdir())
-    plugins_index: dict[str, dict[str, object]] = {}
-    if plugin_cands:
-        for pname, pdir in sorted(plugin_cands, key=lambda item: item[0]):
-            if not pdir.is_dir() or pdir.is_symlink() or not re.fullmatch(r"[a-z0-9_-]+", pname):
-                continue
-            pdist = pdir / "ui" / "dist"
-            if not pdist.is_dir():
-                continue
-            pfiles = sorted(
-                (p for p in pdist.rglob("*") if p.is_file() and not p.is_symlink()),
-                key=lambda p: p.relative_to(pdist).as_posix(),
-            )
-            if not pfiles:
-                continue
-            h = hashlib.sha256()
-            payloads: list[tuple[str, bytes]] = []
-            for pf in pfiles:
-                prel = pf.relative_to(pdist).as_posix()
-                pdata = pf.read_bytes()
-                h.update(prel.encode("utf-8"))
-                h.update(b"\0")
-                h.update(str(len(pdata)).encode("ascii"))
-                h.update(b"\0")
-                h.update(pdata)
-                payloads.append((prel, pdata))
-            psha16 = h.hexdigest()[:16]
-            for prel, pdata in payloads:
-                write_staged(stage_dir, f"plugin-assets/{pname}/{psha16}/{prel}", pdata, file_records)
-            plugins_index[pname] = {
-                "files": [prel for prel, _ in payloads],
-                "sha16": psha16,
-            }
-
-    # 3. Stage compiled Zone A bundle (clients/mobile/dist/ -> zone-a/).
+    # 2. Stage compiled Zone A bundle (clients/mobile/dist/ -> zone-a/).
+    # Zone B plugin bundles are served live by paired servers and never imported
+    # by Zone A, so they are intentionally omitted from www/.
     zone_a_files = sorted(
         (p for p in dist_dir.rglob("*") if p.is_file() and not p.is_symlink()),
         key=lambda p: p.relative_to(dist_dir).as_posix(),
@@ -357,7 +317,6 @@ try:
         "files": {k: file_records[k] for k in sorted(file_records)},
         "has_shell_html": has_shell_html,
         "origin": "capacitor://localhost",
-        "plugins": plugins_index,
         "schema_version": 1,
         "ui_version": safe_ui_version,
     }
@@ -387,7 +346,7 @@ try:
             sys.exit(1)
         print(
             f"  ✓ {out_dir} matches deterministic stage "
-            f"({len(expected_files)} files, hash={manifest_hash}, plugins={len(plugins_index)}, shell_html={has_shell_html})"
+            f"({len(expected_files)} files, hash={manifest_hash}, shell_html={has_shell_html})"
         )
         sys.exit(0)
 
@@ -401,7 +360,7 @@ try:
         backup_dir = None
     print(
         f"  ✓ Staged Zone A bundle -> {out_dir} "
-        f"({len(expected_files)} files, hash={manifest_hash}, plugins={len(plugins_index)}, shell_html={has_shell_html})"
+        f"({len(expected_files)} files, hash={manifest_hash}, shell_html={has_shell_html})"
     )
 finally:
     if backup_dir is not None and backup_dir.exists() and not out_dir.exists():

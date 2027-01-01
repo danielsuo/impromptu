@@ -854,25 +854,43 @@ public actor UIBundleManager {
     }
 
     /// Resolves the OTA UI bundle channel configuration from `Info.plist`.
+    /// - Falls back to `defaultPublicKeyHex` (`ImpromptuConstants.defaultUIBundlePublicKeyHex`)
+    ///   when `IMPUIBundlePublicKeyHex` is absent or an unexpanded `$(...)` placeholder; honors an
+    ///   explicit empty string to disable OTA (failing closed with `requiredPublicKeyHex = nil`).
     /// - Falls back to `ImpromptuConstants.defaultUIBundleManifestURL` when `IMPUIBundleManifestURL`
     ///   is absent or an unexpanded `$(...)` placeholder; honors an explicit empty string to disable
     ///   the default feed; rejects insecure non-HTTPS overrides.
     /// - Activates the public release-feed `defaultManifestURL` and unattended `autoCheckEnabled`
-    ///   only when `IMPUIBundlePublicKeyHex` is a valid 64-char hex Ed25519 verifying key (never
-    ///   fetches an unsigned public release feed), while preserving any non-empty malformed key pin
-    ///   in `requiredPublicKeyHex` so explicit checks fail closed.
-    public static func resolveChannelConfig(infoDictionary: [String: Any]?) -> UIBundleChannelConfig {
-        let rawKey = (infoDictionary?[ImpromptuConstants.uiBundlePublicKeyInfoPlistKey] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+    ///   only when the resolved key is a valid 64-char hex Ed25519 verifying key (never fetches an
+    ///   unsigned release feed), while preserving any non-empty malformed key pin in
+    ///   `requiredPublicKeyHex` so explicit checks fail closed.
+    public static func resolveChannelConfig(
+        infoDictionary: [String: Any]?,
+        defaultPublicKeyHex: String = ImpromptuConstants.defaultUIBundlePublicKeyHex
+    ) -> UIBundleChannelConfig {
+        let fallbackKey = defaultPublicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidateKey: String?
+        if let rawKey = infoDictionary?[ImpromptuConstants.uiBundlePublicKeyInfoPlistKey] as? String {
+            let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                candidateKey = nil
+            } else if isUnexpandedBuildSetting(trimmed) {
+                candidateKey = fallbackKey.isEmpty ? nil : fallbackKey
+            } else {
+                candidateKey = trimmed
+            }
+        } else {
+            candidateKey = fallbackKey.isEmpty ? nil : fallbackKey
+        }
         let resolvedKey: String?
         let hasValidKeyPin: Bool
-        if let rawKey, !rawKey.isEmpty, !isUnexpandedBuildSetting(rawKey) {
-            let lowered = rawKey.lowercased()
+        if let candidateKey {
+            let lowered = candidateKey.lowercased()
             if UIBundleManifest.isLowerHex(lowered, length: 64) {
                 resolvedKey = lowered
                 hasValidKeyPin = true
             } else {
-                resolvedKey = rawKey
+                resolvedKey = candidateKey
                 hasValidKeyPin = false
             }
         } else {
@@ -902,29 +920,6 @@ public actor UIBundleManager {
             requiredPublicKeyHex: resolvedKey,
             autoCheckEnabled: effectiveDefaultManifest != nil
         )
-    }
-
-    /// Resolves a paired host's canonical HTTPS OTA manifest URL
-    /// (`<origin>[/<basePath>]/ui-bundle/ui-bundle-manifest.json`), returning nil for insecure origins.
-    public static func pairedHostManifestURL(serverBaseURL: String) -> String? {
-        let trimmed = serverBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard UIBundleManifest.isAllowedManifestURL(trimmed),
-              var comps = URLComponents(string: trimmed) else {
-            return nil
-        }
-        comps.query = nil
-        comps.fragment = nil
-        var path = comps.path
-        while path.count > 1 && path.hasSuffix("/") {
-            path.removeLast()
-        }
-        let suffix = "/\(ImpromptuConstants.bundledUIBundleDirectory)/\(ImpromptuConstants.uiBundleManifestFile)"
-        comps.path = (path == "/" || path.isEmpty) ? suffix : (path + suffix)
-        guard let candidate = comps.url?.absoluteString,
-              UIBundleManifest.isAllowedManifestURL(candidate) else {
-            return nil
-        }
-        return candidate
     }
 
     /// Resolves a validated relative bundle file path (`ui/...`, `plugins/...`, or `www/...`) strictly
@@ -1087,6 +1082,7 @@ public actor UIBundleManager {
         )
         guard initialized,
               !state.pinnedToBundled,
+              let pinnedPublicKeyHex = try? requirePinnedPublicKey(),
               state.activeSource == .hotReload,
               UIBundleManifest.isValidUIVersion(state.activeVersion),
               !state.quarantinedVersions.contains(state.activeVersion) else {
@@ -1096,7 +1092,7 @@ public actor UIBundleManager {
         guard let verified = try? Self.verifyBundleDirectory(
             activeDir,
             currentAppVersion: appVersion,
-            requiredPublicKeyHex: requiredPublicKeyHex
+            requiredPublicKeyHex: pinnedPublicKeyHex
         ),
               verified.uiVersion == state.activeVersion,
               verified.hasZoneAEntryPoint else {
@@ -1137,27 +1133,13 @@ public actor UIBundleManager {
         return state.manifestETag
     }
 
-    /// Updates the default OTA manifest endpoint (e.g. `<connectedHost>/ui-bundle-manifest.json`).
-    public func setDefaultManifestURL(_ rawURL: String?) throws {
-        _ = try prepare()
-        if let rawURL, !rawURL.isEmpty {
-            guard UIBundleManifest.isAllowedManifestURL(rawURL) else {
-                throw UIBundleError.insecureManifestURL("manifest URL must use https:// (or 127.0.0.1 loopback)")
-            }
-            state.manifestURL = rawURL
-        } else {
-            state.manifestURL = nil
-        }
-        if state.manifestETagURL != state.manifestURL {
-            clearManifestETag()
-        }
-        try persistState()
-    }
-
-    /// Fetches `ui-bundle-manifest.json` from `manifestURL` (or configured host URL) using
-    /// conditional `If-None-Match` when a verified `ETag` is persisted for the same URL and app
-    /// version, verifies every file's SHA-256 + optional Ed25519 signature in a staging dir,
-    /// and atomically activates `<Application Support>/ui-bundles/releases/<ui_version>/`.
+    /// Fetches `ui-bundle-manifest.json` from the configured signed release feed (or a
+    /// same-origin `manifestURL` path for tests) using conditional `If-None-Match` when a
+    /// verified `ETag` is persisted for the same URL and app version, verifies the required
+    /// pinned Ed25519 signature + every file's SHA-256 in a staging dir, and atomically
+    /// stages/activates `<Application Support>/ui-bundles/releases/<ui_version>/`.
+    /// Fails closed before any network request when no valid Ed25519 public key is pinned
+    /// or when `manifestURL` points outside the configured `defaultManifestURL` origin.
     /// Concurrent calls for the same manifest URL coalesce onto the single in-flight check;
     /// calls for a different URL wait for the active check to finish so state never interleaves.
     /// Pass `activateImmediately: false` to stage the verified release on disk under
@@ -1180,17 +1162,33 @@ public actor UIBundleManager {
             if state.pinnedToBundled {
                 return UIBundleCheckResult(outcome: .pinned, status: currentStatus())
             }
-            let targetRaw = (rawOverride?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-                ?? state.manifestURL
-            guard let targetRaw else {
+            do {
+                _ = try requirePinnedPublicKey()
+            } catch {
+                return reject("\(error)")
+            }
+            let overrideRaw = (rawOverride?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+                $0.isEmpty ? nil : $0
+            }
+            guard let defaultRaw = defaultManifestURL else {
+                if overrideRaw != nil {
+                    return reject("Rejected UI bundle manifest URL override: no signed OTA release feed is configured.")
+                }
                 return UIBundleCheckResult(
                     outcome: .upToDate,
                     status: currentStatus(),
-                    reason: "Using app-bundled Impromptu UI (pair a server for live UI updates)."
+                    reason: "Using app-bundled Impromptu UI (no signed OTA release feed configured)."
                 )
             }
+            guard UIBundleManifest.isAllowedManifestURL(defaultRaw), let defaultURL = URL(string: defaultRaw) else {
+                return reject("Rejected insecure UI bundle manifest URL.")
+            }
+            let targetRaw = overrideRaw ?? state.manifestURL ?? defaultRaw
             guard UIBundleManifest.isAllowedManifestURL(targetRaw), let manifestURL = URL(string: targetRaw) else {
                 return reject("Rejected insecure UI bundle manifest URL.")
+            }
+            guard URLSessionUIBundleFetcher.isSameAllowedOrigin(manifestURL, as: defaultURL) else {
+                return reject("Rejected cross-origin UI bundle manifest URL override.")
             }
             if let existing = inFlightCheck {
                 if existing.targetURL == targetRaw,
@@ -1284,9 +1282,7 @@ public actor UIBundleManager {
                 return reject("Malformed UI bundle manifest JSON.")
             }
             try manifest.validate(currentAppVersion: appVersion)
-            if let requiredPublicKeyHex {
-                try manifest.verifySignature(publicKeyHex: requiredPublicKeyHex)
-            }
+            try manifest.verifySignature(publicKeyHex: try requirePinnedPublicKey())
             if state.quarantinedVersions.contains(manifest.uiVersion) {
                 throw UIBundleError.quarantinedVersion(manifest.uiVersion)
             }
@@ -1463,7 +1459,7 @@ public actor UIBundleManager {
 
     /// Re-verifies and atomically activates the user-opted-in `stagedVersion`, persisting it as
     /// the active bundle in `state.json` so every subsequent launch boots it automatically
-    /// (falling back only if the 5 s boot watchdog fails). Returns `nil` when nothing is staged.
+    /// (falling back only if the 4 s boot watchdog fails). Returns `nil` when nothing is staged.
     public func activateStagedUpdate(armBootWatchdog: Bool = false) throws -> UIBundleStatus? {
         _ = try prepare()
         if state.pinnedToBundled {
@@ -1496,10 +1492,11 @@ public actor UIBundleManager {
         let stagedDir = releaseURL(for: staged)
         let verifiedManifest: UIBundleManifest
         do {
+            let pinnedPublicKeyHex = try requirePinnedPublicKey()
             let verified = try Self.verifyBundleDirectory(
                 stagedDir,
                 currentAppVersion: appVersion,
-                requiredPublicKeyHex: requiredPublicKeyHex
+                requiredPublicKeyHex: pinnedPublicKeyHex
             )
             guard verified.uiVersion == staged else {
                 throw UIBundleError.integrityFailure(
@@ -1534,10 +1531,9 @@ public actor UIBundleManager {
         if state.pinnedToBundled {
             throw UIBundleError.invalidManifest("UI bundle is pinned to bundled version")
         }
+        let pinnedPublicKeyHex = try requirePinnedPublicKey()
         try manifest.validate(currentAppVersion: appVersion)
-        if let requiredPublicKeyHex {
-            try manifest.verifySignature(publicKeyHex: requiredPublicKeyHex)
-        }
+        try manifest.verifySignature(publicKeyHex: pinnedPublicKeyHex)
         if state.quarantinedVersions.contains(manifest.uiVersion) {
             throw UIBundleError.quarantinedVersion(manifest.uiVersion)
         }
@@ -1571,7 +1567,7 @@ public actor UIBundleManager {
         _ = try Self.verifyBundleDirectory(
             stagingURL,
             currentAppVersion: appVersion,
-            requiredPublicKeyHex: requiredPublicKeyHex
+            requiredPublicKeyHex: pinnedPublicKeyHex
         )
 
         let destRelease = releaseURL(for: manifest.uiVersion)
@@ -1643,7 +1639,7 @@ public actor UIBundleManager {
     }
 
     /// Marks the active hot-reload bundle as boot-verified for `surface` once `WKWebView`
-    /// completes its boot-ready handshake within `uiBundleBootTimeoutSeconds` (5.0s).
+    /// completes its boot-ready handshake within `uiBundleBootTimeoutSeconds` (4.0s).
     public func confirmBootReady(
         uiVersion: String,
         surface: UIBundleBootSurface = .workbench
@@ -1697,6 +1693,7 @@ public actor UIBundleManager {
         clearManifestETag()
 
         if !state.pinnedToBundled,
+           let pinnedPublicKeyHex = try? requirePinnedPublicKey(),
            let prev = state.previousVersion,
            prev != bad,
            !state.quarantinedVersions.contains(prev) {
@@ -1704,7 +1701,7 @@ public actor UIBundleManager {
             if (try? Self.verifyBundleDirectory(
                 prevDir,
                 currentAppVersion: appVersion,
-                requiredPublicKeyHex: requiredPublicKeyHex
+                requiredPublicKeyHex: pinnedPublicKeyHex
             )) != nil {
                 try atomicSwapSymlink(link: currentLinkURL, target: prevDir)
                 state.activeSource = .hotReload
@@ -1769,6 +1766,16 @@ public actor UIBundleManager {
 
     // MARK: - Internal helpers
 
+    private func requirePinnedPublicKey() throws -> String {
+        guard let key = requiredPublicKeyHex else {
+            throw UIBundleError.signatureInvalid("missing pinned Ed25519 public key")
+        }
+        guard UIBundleManifest.isLowerHex(key, length: 64) else {
+            throw UIBundleError.signatureInvalid("public key must be 64 lowercase hex chars")
+        }
+        return key
+    }
+
     private func bootstrap() throws {
         let fm = FileManager.default
         let releasesDir = bundlesRootURL.appendingPathComponent("releases", isDirectory: true)
@@ -1793,11 +1800,9 @@ public actor UIBundleManager {
             let appUpgradedBundled = loaded.bundledVersion != bundledVersion && bundledVersion != "bundled"
             state = loaded
             state.bundledVersion = bundledVersion
-            // Adopt an updated `Info.plist` default manifest URL when no custom/paired-host
-            // override was persisted (preserving explicit overrides across app updates).
-            if state.manifestURL == loaded.lastDefaultManifestURL {
-                state.manifestURL = defaultManifestURL
-            }
+            // Always pin to the configured release-feed manifest URL so any legacy
+            // persisted paired-host override is discarded on launch.
+            state.manifestURL = defaultManifestURL
             state.lastDefaultManifestURL = defaultManifestURL
             if appUpgradedBundled {
                 // App bundle shipped a new built-in UI version: promote it cleanly so a
@@ -1848,11 +1853,12 @@ public actor UIBundleManager {
             return
         }
         let activeDir = releaseURL(for: state.activeVersion)
-        if !state.quarantinedVersions.contains(state.activeVersion),
+        if let pinnedPublicKeyHex = try? requirePinnedPublicKey(),
+           !state.quarantinedVersions.contains(state.activeVersion),
            (try? Self.verifyBundleDirectory(
                activeDir,
                currentAppVersion: appVersion,
-               requiredPublicKeyHex: requiredPublicKeyHex
+               requiredPublicKeyHex: pinnedPublicKeyHex
            )) != nil {
             try atomicSwapSymlink(link: currentLinkURL, target: activeDir)
             try persistState()
@@ -1903,11 +1909,12 @@ public actor UIBundleManager {
         guard UIBundleManifest.isValidUIVersion(staged) else {
             return false
         }
-        guard let verified = try? Self.verifyBundleDirectory(
-            releaseURL(for: staged),
-            currentAppVersion: appVersion,
-            requiredPublicKeyHex: requiredPublicKeyHex
-        ) else {
+        guard let pinnedPublicKeyHex = try? requirePinnedPublicKey(),
+              let verified = try? Self.verifyBundleDirectory(
+                  releaseURL(for: staged),
+                  currentAppVersion: appVersion,
+                  requiredPublicKeyHex: pinnedPublicKeyHex
+              ) else {
             return false
         }
         return verified.uiVersion == staged
