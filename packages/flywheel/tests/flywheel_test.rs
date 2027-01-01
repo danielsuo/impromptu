@@ -21387,6 +21387,329 @@ async fn promote_train_serving_rev_drift_clamping_caching_and_no_probe_fallback(
 }
 
 #[tokio::test]
+async fn promote_train_reconciles_external_serving_rev_advance_and_closes_tasks_immediately() {
+    use impromptu_flywheel::promote_train::{
+        ACTION_SERVING_REV_ADVANCED, ServingRevProbe, evaluate_serving_rev_advance,
+    };
+
+    // 1. Pure unit edge cases for `evaluate_serving_rev_advance`.
+    let base_state = PromoteTrainState {
+        last_promoted_rev: 100,
+        last_promoted_binary_rev: 100,
+        ..Default::default()
+    };
+    let ready_ahead = ServingRevProbe {
+        ready: true,
+        serving_rev: Some(120),
+        boot_id: Some("boot-ext-120".into()),
+        rolled_back: false,
+        rollback_reason: None,
+    };
+    let adv = evaluate_serving_rev_advance(&base_state, &ready_ahead)
+        .expect("ready, non-rolled-back serving_rev > watermarks must advance");
+    assert_eq!(adv.serving_rev, 120);
+    assert_eq!(adv.previous_promoted_rev, 100);
+    assert_eq!(adv.previous_promoted_binary_rev, 100);
+    assert_eq!(adv.next_promoted_rev, 120);
+    assert_eq!(adv.boot_id.as_deref(), Some("boot-ext-120"));
+
+    // Fail closed on `!ready`, `rolled_back: true`, unstamped/zero, or `serving_rev <= binary_rev`.
+    assert!(evaluate_serving_rev_advance(
+        &base_state,
+        &ServingRevProbe { ready: false, ..ready_ahead.clone() }
+    )
+    .is_none());
+    assert!(evaluate_serving_rev_advance(
+        &base_state,
+        &ServingRevProbe {
+            rolled_back: true,
+            rollback_reason: Some("lkg restored".into()),
+            ..ready_ahead.clone()
+        }
+    )
+    .is_none());
+    assert!(evaluate_serving_rev_advance(
+        &base_state,
+        &ServingRevProbe { serving_rev: None, ..ready_ahead.clone() }
+    )
+    .is_none());
+    assert!(evaluate_serving_rev_advance(
+        &base_state,
+        &ServingRevProbe { serving_rev: Some(0), ..ready_ahead.clone() }
+    )
+    .is_none());
+    assert!(evaluate_serving_rev_advance(
+        &base_state,
+        &ServingRevProbe { serving_rev: Some(100), ..ready_ahead.clone() }
+    )
+    .is_none());
+    assert!(evaluate_serving_rev_advance(
+        &base_state,
+        &ServingRevProbe { serving_rev: Some(95), ..ready_ahead.clone() }
+    )
+    .is_none());
+
+    // Docs/UI fast-path lead: `last_promoted_rev=125`, `last_promoted_binary_rev=100`,
+    // external binary advances `serving_rev` to `120` -> advances `last_promoted_binary_rev`
+    // to `120` while keeping `last_promoted_rev` monotonic at `125` (never regresses!).
+    let fast_state = PromoteTrainState {
+        last_promoted_rev: 125,
+        last_promoted_binary_rev: 100,
+        ..Default::default()
+    };
+    let fast_adv = evaluate_serving_rev_advance(&fast_state, &ready_ahead)
+        .expect("binary catch-up under docs/UI lead must advance binary rev monotonically");
+    assert_eq!(fast_adv.serving_rev, 120);
+    assert_eq!(fast_adv.next_promoted_rev, 125);
+
+    // 2. End-to-end: during an active 1800s binary cooldown, an external verified promoter
+    //    advances live `serving_rev` past a queued task (`cl/110 <= 120`) and a halted culprit
+    //    (`cl/105 <= 120`). PromoteTrain advances watermarks, clears the culprit/failed_revs,
+    //    closes `t-ext-110` immediately with 0 canary/promote calls, and leaves `t-newer-130`
+    //    deferred on cooldown.
+    let mut cfg = train_test_cfg();
+    cfg.promotion.serving_rev_cmd = Some(vec!["mock-serving-rev".into()]);
+    cfg.promotion.binary_promote_cooldown_secs = 1_800;
+    cfg.promotion.lead_turn_drain_grace_secs = 0;
+    let store = store_with_flywheel(cfg.clone());
+    let cfg_arc = Arc::new(std::sync::RwLock::new(cfg.clone()));
+    let runner = Arc::new(RestartVerifyTestRunner::default());
+    runner.set_default_probe(Ok(Some(ServingRevProbe {
+        ready: true,
+        serving_rev: Some(120),
+        boot_id: Some("boot-ext-120".into()),
+        rolled_back: false,
+        rollback_reason: None,
+    })));
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("human:owner"),
+        Arc::clone(&cfg_arc),
+        runner.clone(),
+        runner.clone(),
+    );
+
+    let now_ms = store.now_ms();
+    let (mut st, ver) = train.load_state().unwrap();
+    st.last_promoted_rev = 100;
+    st.last_promoted_binary_rev = 100;
+    st.last_binary_promoted_at_ms = Some(now_ms);
+    st.blocked_culprit_cl = Some(105);
+    st.blocked_batch_tip = Some(115);
+    st.blocked_culprit_tier = Some(BatchTier::Binary);
+    st.blocked_since_ms = Some(now_ms - 60_000);
+    st.consecutive_canary_failures = 2;
+    st.failed_revs.insert(105, "old broken test".into());
+    st.failed_revs.insert(125, "still newer than 120".into());
+    st.last_error = Some("stage_dev exited 1".into());
+    train.save_state(&st, ver).unwrap();
+
+    put_flywheel_task(
+        &store,
+        "t-ext-110",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 110, "file_scopes": ["packages/models/src/lib.rs"] }),
+    );
+    put_flywheel_task(
+        &store,
+        "t-newer-130",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 130, "file_scopes": ["packages/models/src/lib.rs"] }),
+    );
+
+    let out = train.run_promote_once().await.unwrap();
+    assert_eq!(
+        out,
+        PromoteStepOutcome::AlreadyPromotedClosed {
+            closed_tasks: vec!["t-ext-110".into()],
+        },
+        "expected external serving_rev=120 to immediately close t-ext-110 despite binary cooldown"
+    );
+    assert!(
+        runner.canary_calls.lock().unwrap().is_empty(),
+        "external advance must not run redundant stage_dev/canary"
+    );
+    assert!(
+        runner.promote_calls.lock().unwrap().is_empty(),
+        "external advance must not run redundant promote_main"
+    );
+    assert_eq!(
+        store.node_get("t-ext-110").unwrap().unwrap().body["status"],
+        "done"
+    );
+    assert_eq!(
+        store.node_get("t-ext-110").unwrap().unwrap().body["dev_verified_cl"],
+        120
+    );
+    assert_eq!(
+        store.node_get("t-newer-130").unwrap().unwrap().body["status"],
+        "approved"
+    );
+
+    let (st_after, _) = train.load_state().unwrap();
+    assert_eq!(st_after.last_promoted_rev, 120);
+    assert_eq!(st_after.last_promoted_binary_rev, 120);
+    assert_eq!(st_after.last_batch_tier, Some(BatchTier::Binary));
+    assert!(st_after.blocked_culprit_cl.is_none());
+    assert!(st_after.blocked_batch_tip.is_none());
+    assert_eq!(st_after.consecutive_canary_failures, 0);
+    assert!(st_after.last_error.is_none());
+    assert!(!st_after.failed_revs.contains_key(&105));
+    assert!(st_after.failed_revs.contains_key(&125));
+
+    let adv_traces: Vec<_> = store
+        .events_since(0, None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| {
+            e.kind == impromptu_flywheel::EVENT_TRACE_PROMOTE_TRAIN
+                && e.payload["action"] == ACTION_SERVING_REV_ADVANCED
+        })
+        .collect();
+    assert_eq!(adv_traces.len(), 1);
+    assert_eq!(adv_traces[0].payload["serving_rev"], 120);
+    assert_eq!(adv_traces[0].payload["previous_promoted_rev"], 100);
+    assert_eq!(adv_traces[0].payload["next_promoted_rev"], 120);
+
+    // 3. Rolled-back probe with `serving_rev > last_promoted_rev` must fail closed (no advance,
+    //    no false closeout).
+    let store_rb = store_with_flywheel(cfg.clone());
+    let runner_rb = Arc::new(RestartVerifyTestRunner::default());
+    runner_rb.set_default_probe(Ok(Some(ServingRevProbe {
+        ready: true,
+        serving_rev: Some(120),
+        boot_id: Some("boot-rb-120".into()),
+        rolled_back: true,
+        rollback_reason: Some("restored LKG 120 after 130 failed".into()),
+    })));
+    let mut cfg_no_cmds = cfg.clone();
+    cfg_no_cmds.promotion.stage_dev_cmd = None;
+    cfg_no_cmds.promotion.promote_main_cmd = None;
+    cfg_no_cmds.promotion.ui_promote_cmd = None;
+    cfg_no_cmds.promotion.docs_verify_cmd = None;
+    let train_rb = PromoteTrain::with_runners(
+        store_rb.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg_no_cmds)),
+        runner_rb.clone(),
+        runner_rb.clone(),
+    );
+    let (mut st_rb, ver_rb) = train_rb.load_state().unwrap();
+    st_rb.last_promoted_rev = 100;
+    st_rb.last_promoted_binary_rev = 100;
+    train_rb.save_state(&st_rb, ver_rb).unwrap();
+    put_flywheel_task(
+        &store_rb,
+        "t-rb-110",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 110, "file_scopes": ["packages/a/**"] }),
+    );
+    assert_eq!(
+        train_rb.run_promote_once().await.unwrap(),
+        PromoteStepOutcome::Idle
+    );
+    assert_eq!(
+        store_rb.node_get("t-rb-110").unwrap().unwrap().body["status"],
+        "approved"
+    );
+    assert_eq!(train_rb.load_state().unwrap().0.last_promoted_rev, 100);
+
+    // 4. Partial external advance below a still-higher blocked culprit (`serving_rev=110 < culprit=120`)
+    //    advances watermarks to 110, closes `t-below-108`, and preserves `blocked_culprit_cl=120` +
+    //    `last_error`.
+    let store_partial = store_with_flywheel(cfg.clone());
+    let runner_partial = Arc::new(RestartVerifyTestRunner::default());
+    runner_partial.set_default_probe(Ok(Some(ServingRevProbe {
+        ready: true,
+        serving_rev: Some(110),
+        boot_id: Some("boot-ext-110".into()),
+        rolled_back: false,
+        rollback_reason: None,
+    })));
+    let train_partial = PromoteTrain::with_runners(
+        store_partial.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        runner_partial.clone(),
+        runner_partial.clone(),
+    );
+    let (mut st_p, ver_p) = train_partial.load_state().unwrap();
+    st_p.last_promoted_rev = 100;
+    st_p.last_promoted_binary_rev = 100;
+    st_p.blocked_culprit_cl = Some(120);
+    st_p.blocked_batch_tip = Some(120);
+    st_p.blocked_culprit_tier = Some(BatchTier::Binary);
+    st_p.failed_revs.insert(120, "still broken at 120".into());
+    st_p.last_error = Some("stage_dev exited 1 at 120".into());
+    train_partial.save_state(&st_p, ver_p).unwrap();
+    put_flywheel_task(
+        &store_partial,
+        "t-below-108",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 108, "file_scopes": ["packages/a/**"] }),
+    );
+    put_flywheel_task(
+        &store_partial,
+        "t-culprit-120",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 120, "file_scopes": ["packages/a/**"] }),
+    );
+    let out_p = train_partial.run_promote_once().await.unwrap();
+    assert_eq!(
+        out_p,
+        PromoteStepOutcome::AlreadyPromotedClosed {
+            closed_tasks: vec!["t-below-108".into()],
+        }
+    );
+    let (st_p_after, _) = train_partial.load_state().unwrap();
+    assert_eq!(st_p_after.last_promoted_rev, 110);
+    assert_eq!(st_p_after.last_promoted_binary_rev, 110);
+    assert_eq!(st_p_after.blocked_culprit_cl, Some(120));
+    assert_eq!(st_p_after.last_error.as_deref(), Some("stage_dev exited 1 at 120"));
+    assert!(st_p_after.failed_revs.contains_key(&120));
+
+    // 5. Docs/UI fast-path lead (`last_promoted_rev=125`, `last_promoted_binary_rev=100`,
+    //    `last_batch_tier=UiOnly`) with external binary catch-up (`serving_rev=120`) preserves
+    //    `last_promoted_rev=125` and `last_batch_tier=UiOnly`.
+    let store_fast = store_with_flywheel(cfg.clone());
+    let runner_fast = Arc::new(RestartVerifyTestRunner::default());
+    runner_fast.set_default_probe(Ok(Some(ServingRevProbe {
+        ready: true,
+        serving_rev: Some(120),
+        boot_id: Some("boot-ext-120".into()),
+        rolled_back: false,
+        rollback_reason: None,
+    })));
+    let train_fast = PromoteTrain::with_runners(
+        store_fast.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg)),
+        runner_fast.clone(),
+        runner_fast.clone(),
+    );
+    let (mut st_f, ver_f) = train_fast.load_state().unwrap();
+    st_f.last_promoted_rev = 125;
+    st_f.last_promoted_binary_rev = 100;
+    st_f.last_batch_tier = Some(BatchTier::UiOnly);
+    train_fast.save_state(&st_f, ver_f).unwrap();
+    assert_eq!(train_fast.run_promote_once().await.unwrap(), PromoteStepOutcome::Idle);
+    let (st_f_after, _) = train_fast.load_state().unwrap();
+    assert_eq!(st_f_after.last_promoted_rev, 125);
+    assert_eq!(st_f_after.last_promoted_binary_rev, 120);
+    assert_eq!(st_f_after.last_batch_tier, Some(BatchTier::UiOnly));
+}
+
+#[tokio::test]
 async fn promote_train_preserves_pending_restart_across_flywheel_control_and_honors_stop_token() {
     use impromptu_flywheel::control::{ControlAction, ControlReq, TrainLane, handle_control_rpc};
     use impromptu_flywheel::promote_train::ServingRevProbe;

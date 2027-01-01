@@ -1241,12 +1241,18 @@ Paired with [`self-hosting-tiers.md`](self-hosting-tiers.md):
     `pending_restart`, leaving tasks `status:approved`, recording `target_rev`
     in `failed_revs`, holding behind `blocked_culprit_cl`, and emitting a
     rollback trace plus deduplicated `role:lead` alert. When `pending_restart`
-    is `None`, a per-boot cached/throttled `serving_rev_cmd` check clamps
+    is `None`, a per-boot cached/throttled `serving_rev_cmd` check reconciles
+    both directions before task closeout and cooldown checks: it clamps
     `last_promoted_binary_rev` and `last_promoted_rev` (plus trace + deduped
     `role:lead` alert) whenever `ready && 0 < serving_rev <
-    last_promoted_binary_rev`, while ignoring docs/UI fast-path leads where
-    `serving_rev >= last_promoted_binary_rev` and failing closed on malformed or
-    unstamped probe output.
+    last_promoted_binary_rev`, and advances `last_promoted_binary_rev` and
+    `last_promoted_rev = max(last_promoted_rev, serving_rev)` (clearing any
+    superseded culprit/failures and emitting a `serving_rev_advanced` trace)
+    whenever `ready && !rolled_back && serving_rev > last_promoted_binary_rev`
+    so externally promoted batches close immediately without redundant rebuilds
+    or cooldown waits, while preserving docs/UI fast-path leads where
+    `last_promoted_rev > serving_rev >= last_promoted_binary_rev` and failing
+    closed on malformed, rolled-back, or unstamped probe output.
 -   **External Supervisor Watchdog**: An out-of-tree watchdog monitors `:7700`
     task progress/SLAs (ignoring transient `< 90 s` promotion restarts), `:7701`
     feedback/audit reopenings, and `.lkg` rollback events; on repeated rollbacks

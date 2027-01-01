@@ -31,6 +31,7 @@ pub const MIN_SERVING_REV_PROBE_CMD_TIMEOUT_SECS: u64 = 5;
 pub const ACTION_RESTART_VERIFICATION_PENDING: &str = "restart_verification_pending";
 pub const ACTION_RESTART_ROLLBACK_DETECTED: &str = "restart_rollback_detected";
 pub const ACTION_SERVING_REV_DRIFT_CLAMPED: &str = "serving_rev_drift_clamped";
+pub const ACTION_SERVING_REV_ADVANCED: &str = "serving_rev_advanced";
 pub const EVENT_KIND_MESSAGE: &str = "message";
 pub const ALERT_TARGET_ROLE_LEAD: &str = "role:lead";
 
@@ -143,6 +144,18 @@ pub struct ServingRevDrift {
     pub previous_promoted_rev: u64,
     pub previous_promoted_binary_rev: u64,
     pub clamped_promoted_rev: u64,
+    pub boot_id: Option<String>,
+}
+
+/// Detected live serving-revision advance strictly above `last_promoted_binary_rev`
+/// (e.g. an external verified binary promoter updated the live daemon) when no
+/// detached restart is currently pending.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServingRevAdvance {
+    pub serving_rev: u64,
+    pub previous_promoted_rev: u64,
+    pub previous_promoted_binary_rev: u64,
+    pub next_promoted_rev: u64,
     pub boot_id: Option<String>,
 }
 
@@ -434,6 +447,31 @@ pub fn evaluate_serving_rev_drift(
         previous_promoted_rev: state.last_promoted_rev,
         previous_promoted_binary_rev: state.last_promoted_binary_rev,
         clamped_promoted_rev: state.last_promoted_rev.min(serving_rev),
+        boot_id: probe.normalized_boot_id().map(str::to_string),
+    })
+}
+
+/// Evaluates whether a ready, non-rolled-back [`ServingRevProbe`] shows an external binary
+/// promotion strictly ahead of `state.last_promoted_binary_rev`.
+///
+/// Fails closed on `!probe.ready`, `probe.rolled_back`, unstamped/zero `serving_rev`, and
+/// preserves monotonic `last_promoted_rev` when a docs/UI fast-path leads the compiled binary.
+pub fn evaluate_serving_rev_advance(
+    state: &PromoteTrainState,
+    probe: &ServingRevProbe,
+) -> Option<ServingRevAdvance> {
+    if !probe.ready || probe.rolled_back {
+        return None;
+    }
+    let serving_rev = probe.effective_serving_rev()?;
+    if serving_rev <= state.last_promoted_binary_rev {
+        return None;
+    }
+    Some(ServingRevAdvance {
+        serving_rev,
+        previous_promoted_rev: state.last_promoted_rev,
+        previous_promoted_binary_rev: state.last_promoted_binary_rev,
+        next_promoted_rev: state.last_promoted_rev.max(serving_rev),
         boot_id: probe.normalized_boot_id().map(str::to_string),
     })
 }

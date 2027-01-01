@@ -63,12 +63,13 @@ use tokio_util::sync::CancellationToken;
 mod restart_verify;
 pub use restart_verify::{
     ACTION_RESTART_ROLLBACK_DETECTED, ACTION_RESTART_VERIFICATION_PENDING,
-    ACTION_SERVING_REV_DRIFT_CLAMPED, MAX_RESTART_VERIFY_TIMEOUT_SECS,
-    MIN_RESTART_VERIFY_TIMEOUT_SECS, PendingRestartPromotion, RestartRollbackKind,
-    RestartVerifyDecision, SERVING_REV_DRIFT_CACHE_TTL_MS, ServingRevDrift, ServingRevProbe,
-    drift_alert_node_id, evaluate_pending_restart, evaluate_serving_rev_drift,
-    parse_serving_rev_probe, receipt_pre_restart_boot_id, receipt_restart_pending,
-    restart_verify_timeout_ms, rollback_alert_node_id, rollback_culprit_cl,
+    ACTION_SERVING_REV_ADVANCED, ACTION_SERVING_REV_DRIFT_CLAMPED,
+    MAX_RESTART_VERIFY_TIMEOUT_SECS, MIN_RESTART_VERIFY_TIMEOUT_SECS, PendingRestartPromotion,
+    RestartRollbackKind, RestartVerifyDecision, SERVING_REV_DRIFT_CACHE_TTL_MS, ServingRevAdvance,
+    ServingRevDrift, ServingRevProbe, drift_alert_node_id, evaluate_pending_restart,
+    evaluate_serving_rev_advance, evaluate_serving_rev_drift, parse_serving_rev_probe,
+    receipt_pre_restart_boot_id, receipt_restart_pending, restart_verify_timeout_ms,
+    rollback_alert_node_id, rollback_culprit_cl,
 };
 pub(crate) use restart_verify::{emit_deduped_lead_alert, plan_deduped_lead_alert};
 use restart_verify::{
@@ -3858,6 +3859,44 @@ impl PromoteTrain {
         let Some(probe) = probe_opt else {
             return Ok(());
         };
+        if let Some(advance) = evaluate_serving_rev_advance(state, &probe) {
+            state.last_promoted_binary_rev = advance.serving_rev;
+            state.last_promoted_rev = advance.next_promoted_rev;
+            if advance.serving_rev >= advance.previous_promoted_rev {
+                state.last_batch_tier = Some(BatchTier::Binary);
+            }
+            state.consecutive_canary_failures = 0;
+            if state
+                .blocked_culprit_cl
+                .is_some_and(|c| advance.next_promoted_rev >= c)
+            {
+                state.clear_blocked_culprit();
+            }
+            state
+                .failed_revs
+                .retain(|&rev, _| rev > advance.next_promoted_rev);
+            if state.blocked_culprit_cl.is_none() {
+                state.last_error = None;
+            }
+            state.updated_at_ms = now_ms;
+            *state_ver = self.save_state_in_place(state, *state_ver)?;
+            self.set_deferred_binary_cache(None);
+
+            let _ = self.emit_flywheel_event_pub(
+                EVENT_TRACE_PROMOTE_TRAIN,
+                &format!("rev:{}", advance.serving_rev),
+                json!({
+                    "action": ACTION_SERVING_REV_ADVANCED,
+                    "rollback": false,
+                    "serving_rev": advance.serving_rev,
+                    "previous_promoted_rev": advance.previous_promoted_rev,
+                    "previous_promoted_binary_rev": advance.previous_promoted_binary_rev,
+                    "next_promoted_rev": advance.next_promoted_rev,
+                    "boot_id": advance.boot_id,
+                }),
+            );
+            return Ok(());
+        }
         let Some(drift) = evaluate_serving_rev_drift(state, &probe) else {
             return Ok(());
         };
