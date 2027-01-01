@@ -1001,9 +1001,18 @@ async fn imp_frame_sandbox_esm_and_penetration_cdp() {
     let u = StaticUi::start().await;
     let base = format!("http://{}", u.addr);
     let py = r#"
-import asyncio, json, os, subprocess, sys, tempfile, time, urllib.request, websockets
+import asyncio, json, os, socket, subprocess, sys, tempfile, time, urllib.request, websockets
 base = sys.argv[1]
 chrome = os.environ["IMP_CHROME_BIN"]
+tcp_probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+tcp_probe.bind(("127.0.0.1", 0))
+tcp_probe.listen(16)
+tcp_probe.setblocking(False)
+tcp_port = tcp_probe.getsockname()[1]
+udp_probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+udp_probe.bind(("127.0.0.1", 0))
+udp_probe.setblocking(False)
+udp_port = udp_probe.getsockname()[1]
 with tempfile.TemporaryDirectory() as prof:
     proc = subprocess.Popen(
         [chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
@@ -1032,35 +1041,91 @@ with tempfile.TemporaryDirectory() as prof:
                 await call("Page.enable")
                 await call("Page.navigate", {"url": base + "/"})
                 await asyncio.sleep(0.3)
+                probe_origin = f"http://127.0.0.1:{tcp_port}"
+                src_html = (
+                    f'<link rel="preconnect" href="{probe_origin}">'
+                    f'<link rel="dns-prefetch" href="//127.0.0.1:{tcp_port}">'
+                    '<link rel="dns-prefetch" href="//evil.example">'
+                    '<LINK REL="Stylesheet Preconnect" HREF="https://evil.example">'
+                    f'<iframe srcdoc="<link rel=preconnect href={probe_origin}>"></iframe>'
+                    '<meta http-equiv="x-dns-prefetch-control" content="on">'
+                    '<p id="ok">isolated</p>'
+                )
+                src_mod = (
+                    "let rtcThrew = false, wkThrew = false, defThrew = false;"
+                    f"try {{ new RTCPeerConnection({{iceServers:[{{urls:'stun:evil.example'}},{{urls:'stun:127.0.0.1:{udp_port}'}}]}}); }} catch (_) {{ rtcThrew = true; }}"
+                    f"try {{ new webkitRTCPeerConnection({{iceServers:[{{urls:'stun:127.0.0.1:{udp_port}'}}]}}); }} catch (_) {{ wkThrew = true; }}"
+                    "try { Object.defineProperty(window, 'RTCPeerConnection', {value: 1}); } catch (_) { defThrew = true; }"
+                    "const sub = document.createElement('iframe'); document.body.appendChild(sub);"
+                    "const hrefs = Array.from(document.querySelectorAll('link')).map((l) => l.getAttribute('href') || '');"
+                    "const metas = Array.from(document.querySelectorAll('meta[http-equiv=\"x-dns-prefetch-control\" i]')).map((m) => m.getAttribute('content'));"
+                    "window.parent.postMessage({penProbe: true, rtcThrew, wkThrew, defThrew, "
+                    "subBlocked: !sub.isConnected && sub.contentWindow === null && window.length === 0, "
+                    "hrefs, metas, iframes: document.querySelectorAll('iframe').length, "
+                    "okText: document.getElementById('ok')?.textContent}, '*');"
+                )
+                expr = f"""(async () => {{
+                    const r = await fetch('/api/frame', {{
+                        method: 'POST',
+                        headers: {{'Content-Type': 'application/json'}},
+                        body: JSON.stringify({{title: 'Pen', srcHtml: {json.dumps(src_html)}, srcModule: {json.dumps(src_mod)}}})
+                    }});
+                    if (r.status !== 201) return {{err: 'mint ' + r.status}};
+                    const {{url}} = await r.json();
+                    const f = document.createElement('iframe');
+                    f.sandbox = 'allow-scripts';
+                    const probeP = new Promise((ok, no) => {{
+                        const tm = setTimeout(() => no(new Error('probe timeout')), 8000);
+                        window.addEventListener('message', function onM(ev) {{
+                            if (ev.source === f.contentWindow && ev.data && ev.data.penProbe) {{
+                                clearTimeout(tm); window.removeEventListener('message', onM); ok(ev.data);
+                            }}
+                        }});
+                    }});
+                    const loaded = new Promise((ok) => {{ f.onload = ok; }});
+                    f.src = url;
+                    document.body.appendChild(f);
+                    const [, probe] = await Promise.all([loaded, probeP]);
+                    let blocked = false;
+                    try {{ void f.contentDocument.body; }} catch (_) {{ blocked = true; }}
+                    if (f.contentDocument === null) blocked = true;
+                    const replay = await fetch(url);
+                    return {{blocked, replayStatus: replay.status, probe}};
+                }})()"""
                 res = await call("Runtime.evaluate", {
-                    "awaitPromise": True, "returnByValue": True,
-                    "expression": """(async () => {
-                        const r = await fetch('/api/frame', {
-                            method: 'POST',
-                            headers: {'Content-Type': 'application/json'},
-                            body: JSON.stringify({title: 'Pen', srcHtml: '<p>isolated</p>'})
-                        });
-                        if (r.status !== 201) return {err: 'mint ' + r.status};
-                        const {url} = await r.json();
-                        const f = document.createElement('iframe');
-                        f.sandbox = 'allow-scripts';
-                        const loaded = new Promise((ok) => { f.onload = ok; });
-                        f.src = url;
-                        document.body.appendChild(f);
-                        await loaded;
-                        let blocked = false;
-                        try { void f.contentDocument.body; } catch (_) { blocked = true; }
-                        if (f.contentDocument === null) blocked = true;
-                        const replay = await fetch(url);
-                        return {blocked, replayStatus: replay.status};
-                    })()"""
+                    "awaitPromise": True, "returnByValue": True, "expression": expr,
                 })
+                assert "exceptionDetails" not in res, res
                 val = res["result"]["value"]
                 assert val.get("blocked") is True, val
                 assert val.get("replayStatus") in (403, 404), val
-                print(json.dumps(val))
+                pr = val["probe"]
+                assert pr["rtcThrew"] and pr["wkThrew"] and pr["defThrew"] and pr["subBlocked"], pr
+                assert pr["iframes"] == 0 and pr["metas"] == ["off"] and pr["okText"] == "isolated", pr
+                assert any("ui/theme.css" in h for h in pr["hrefs"]), pr
+                assert not any("evil.example" in h or f":{tcp_port}" in h for h in pr["hrefs"]), pr
+                await asyncio.sleep(0.15)
+                tcp_conns = 0
+                while True:
+                    try:
+                        conn, _ = tcp_probe.accept()
+                        conn.close()
+                        tcp_conns += 1
+                    except BlockingIOError:
+                        break
+                udp_pkts = 0
+                while True:
+                    try:
+                        udp_probe.recvfrom(4096)
+                        udp_pkts += 1
+                    except BlockingIOError:
+                        break
+                assert tcp_conns == 0 and udp_pkts == 0, (tcp_conns, udp_pkts)
+                print(json.dumps({**val, "tcpConns": tcp_conns, "udpPkts": udp_pkts}))
         asyncio.run(main())
     finally:
+        tcp_probe.close()
+        udp_probe.close()
         proc.terminate()
         try: proc.wait(timeout=5)
         except subprocess.TimeoutExpired: proc.kill()

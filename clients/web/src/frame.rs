@@ -42,6 +42,14 @@ const FRAME_CAP_TTL: Duration = Duration::from_secs(60);
 const MAX_ASSET_CAPS: usize = 512;
 const FRAME_ASSET_CAP_TTL: Duration = Duration::from_secs(15 * 60);
 const PERMISSIONS_POLICY: &str = "camera=(), microphone=(), geolocation=(), payment=(), usb=()";
+const DNS_PREFETCH_CONTROL_OFF: &str = "off";
+const RESOURCE_HINT_RELS: &[&str] =
+    &["preconnect", "dns-prefetch", "prefetch", "preload", "modulepreload", "prerender"];
+const BLOCKED_SUBFRAME_TAGS: &[&str] = &["iframe", "frame", "fencedframe", "object", "embed"];
+const RAWTEXT_TAGS: &[&str] =
+    &["script", "style", "textarea", "title", "xmp", "noembed", "noframes", "noscript"];
+const _: () = assert!(RAWTEXT_TAGS.len() < 16);
+const CDATA_NO_CLOSE_BIT: u16 = 1u16 << RAWTEXT_TAGS.len();
 
 /// Path prefix for host-only `@imp/core` modules structurally withheld from sandboxed frames
 /// (direct network, native bridge, SharedWorker/SSE, and Service Worker facade).
@@ -783,13 +791,705 @@ fn escape_inline_script(src: &str) -> String {
     out
 }
 
+/// Decodes HTML numeric character references (with or without trailing `;`) and the named
+/// character references relevant to `rel`/`href` tokenization. Returns `(decoded, had_unknown)`
+/// where `had_unknown` is `true` when an unrecognized semicolon-terminated named entity appears,
+/// letting callers fail closed instead of guessing.
+fn decode_html_attr(raw: &str) -> (String, bool) {
+    if !raw.contains('&') {
+        return (raw.to_string(), false);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut had_unknown = false;
+    let mut i = 0;
+    let mut copy_from = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'&' {
+            i += 1;
+            continue;
+        }
+        out.push_str(&raw[copy_from..i]);
+        let rest = &bytes[i + 1..];
+        if let Some(after_hash) = rest.strip_prefix(b"#") {
+            let (is_hex, digits_slice) =
+                if after_hash.first().is_some_and(|b| matches!(b, b'x' | b'X')) {
+                    (true, &after_hash[1..])
+                } else {
+                    (false, after_hash)
+                };
+            let radix = if is_hex { 16u32 } else { 10u32 };
+            let mut n = 0;
+            let mut val: u32 = 0;
+            let mut overflow = false;
+            while n < digits_slice.len() {
+                let Some(d) = (digits_slice[n] as char).to_digit(radix) else {
+                    break;
+                };
+                if let Some(next) = val.checked_mul(radix).and_then(|v| v.checked_add(d)) {
+                    val = next;
+                } else {
+                    overflow = true;
+                }
+                n += 1;
+            }
+            if n > 0 {
+                let semi = usize::from(digits_slice.get(n) == Some(&b';'));
+                let ch = if overflow || val == 0 {
+                    '\u{fffd}'
+                } else {
+                    char::from_u32(val).unwrap_or('\u{fffd}')
+                };
+                out.push(ch);
+                i += 2 + usize::from(is_hex) + n + semi;
+                copy_from = i;
+                continue;
+            }
+        } else if rest.first().is_some_and(u8::is_ascii_alphabetic) {
+            let mut n = 1;
+            while n < rest.len() && rest[n].is_ascii_alphanumeric() {
+                n += 1;
+            }
+            let name = &raw[i + 1..i + 1 + n];
+            if rest.get(n) == Some(&b';') {
+                let mapped = match name {
+                    "amp" | "AMP" => Some('&'),
+                    "quot" | "QUOT" => Some('"'),
+                    "apos" => Some('\''),
+                    "lt" | "LT" => Some('<'),
+                    "gt" | "GT" => Some('>'),
+                    "colon" => Some(':'),
+                    "sol" => Some('/'),
+                    "bsol" => Some('\\'),
+                    "Tab" => Some('\t'),
+                    "NewLine" => Some('\n'),
+                    "period" => Some('.'),
+                    "commat" => Some('@'),
+                    "quest" => Some('?'),
+                    "num" => Some('#'),
+                    "equals" => Some('='),
+                    "nbsp" | "NBSP" => Some('\u{00a0}'),
+                    _ => None,
+                };
+                if let Some(ch) = mapped {
+                    out.push(ch);
+                } else {
+                    had_unknown = true;
+                    out.push_str(&raw[i..i + 1 + n + 1]);
+                }
+                i += 1 + n + 1;
+                copy_from = i;
+                continue;
+            }
+        }
+        out.push('&');
+        i += 1;
+        copy_from = i;
+    }
+    out.push_str(&raw[copy_from..]);
+    (out, had_unknown)
+}
+
+fn has_resource_hint_rel(raw_rel: &str) -> bool {
+    let (decoded, had_unknown) = decode_html_attr(raw_rel);
+    if had_unknown {
+        return true;
+    }
+    decoded
+        .split(|c: char| c.is_ascii_whitespace())
+        .any(|tok| RESOURCE_HINT_RELS.iter().any(|hint| tok.eq_ignore_ascii_case(hint)))
+}
+
+fn strip_default_port<'a>(auth: &'a str, scheme: &str) -> &'a str {
+    if let Some(stripped) = auth.strip_suffix(':') {
+        // Only strip an empty port (`example.com:`, `[::1]:`), never a second colon (`host:7700:`).
+        let after_bracket = stripped.rfind(']').map_or(0, |idx| idx + 1);
+        return if stripped[after_bracket..].contains(':') { auth } else { stripped };
+    }
+    if scheme.eq_ignore_ascii_case("http") {
+        auth.strip_suffix(":80").unwrap_or(auth)
+    } else if scheme.eq_ignore_ascii_case("https") {
+        auth.strip_suffix(":443").unwrap_or(auth)
+    } else {
+        auth
+    }
+}
+
+fn authority_matches_origin(auth_rest: &str, self_origin: &str, scheme: Option<&str>) -> bool {
+    let Some((orig_scheme, orig_auth)) = self_origin.split_once("://") else {
+        return false;
+    };
+    if let Some(s) = scheme {
+        if !s.eq_ignore_ascii_case(orig_scheme) {
+            return false;
+        }
+    }
+    let auth_end = auth_rest.find(['/', '?', '#']).unwrap_or(auth_rest.len());
+    let auth = &auth_rest[..auth_end];
+    if auth.is_empty()
+        || auth.bytes().any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'@' | b'%' | b'\\'))
+    {
+        return false;
+    }
+    strip_default_port(auth, orig_scheme)
+        .eq_ignore_ascii_case(strip_default_port(orig_auth, orig_scheme))
+}
+
+fn is_self_origin_href_decoded(decoded: &str, self_origin: Option<&str>) -> bool {
+    // Match WHATWG URL preprocessing: trim leading/trailing C0 controls + space, then drop
+    // embedded ASCII tab/LF/CR anywhere in the input.
+    let trimmed = decoded.trim_matches(|c: char| c <= ' ');
+    let cleaned: String =
+        trimmed.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
+    if cleaned.is_empty() {
+        return true;
+    }
+    // Special-scheme URL parsers fold `\` to `/` (e.g. `/\evil.example`); fail closed on `\`.
+    if cleaned.contains('\\') {
+        return false;
+    }
+    if cleaned.starts_with('#') || cleaned.starts_with('?') {
+        return true;
+    }
+    if let Some(rest) = cleaned.strip_prefix("//") {
+        let auth_rest = rest.trim_start_matches('/');
+        return self_origin.is_some_and(|orig| authority_matches_origin(auth_rest, orig, None));
+    }
+    if cleaned.starts_with('/') || cleaned.starts_with("./") || cleaned.starts_with("../") {
+        return true;
+    }
+    if let Some(pos) = cleaned.find([':', '/', '?', '#']) {
+        if cleaned.as_bytes()[pos] == b':' {
+            let scheme = &cleaned[..pos];
+            let after = &cleaned[pos + 1..];
+            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+                if let Some(rest) = after.strip_prefix("//") {
+                    let auth_rest = rest.trim_start_matches('/');
+                    return self_origin
+                        .is_some_and(|orig| authority_matches_origin(auth_rest, orig, Some(scheme)));
+                }
+            }
+            return false;
+        }
+    }
+    true
+}
+
+fn is_self_origin_href(raw_href: &str, self_origin: Option<&str>) -> bool {
+    let (decoded, had_unknown) = decode_html_attr(raw_href);
+    !had_unknown && is_self_origin_href_decoded(&decoded, self_origin)
+}
+
+fn is_self_origin_srcset(raw_srcset: &str, self_origin: Option<&str>) -> bool {
+    let (decoded, had_unknown) = decode_html_attr(raw_srcset);
+    if had_unknown {
+        return false;
+    }
+    let bytes = decoded.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let url_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut url_end = i;
+        let trailing_comma = bytes[url_end - 1] == b',';
+        if trailing_comma {
+            while url_end > url_start && bytes[url_end - 1] == b',' {
+                url_end -= 1;
+            }
+        }
+        if url_end > url_start
+            && !is_self_origin_href_decoded(&decoded[url_start..url_end], self_origin)
+        {
+            return false;
+        }
+        if !trailing_comma {
+            let mut in_paren = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                i += 1;
+                match b {
+                    b'(' => in_paren = true,
+                    b')' => in_paren = false,
+                    b',' if !in_paren => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    true
+}
+
+struct HtmlAttrSpan {
+    full_start: usize,
+    full_end: usize,
+    name_start: usize,
+    name_end: usize,
+    value: Option<(usize, usize)>,
+}
+
+struct ParsedHtmlTag {
+    name_start: usize,
+    name_end: usize,
+    attrs: Vec<HtmlAttrSpan>,
+    end: usize,
+    closed: bool,
+}
+
+fn parse_html_tag(html: &str, name_start: usize, collect_attrs: bool) -> ParsedHtmlTag {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut i = name_start;
+    while i < len && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'/' | b'>') {
+        i += 1;
+    }
+    let name_end = i;
+    let mut attrs = Vec::new();
+    let mut closed = false;
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        if bytes[i] == b'>' {
+            i += 1;
+            closed = true;
+            break;
+        }
+        let attr_start = i;
+        // HTML5 treats a leading `=` as part of the attribute name; always advance at least once.
+        i += 1;
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'/' | b'>' | b'=')
+        {
+            i += 1;
+        }
+        let attr_name_end = i;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut value = None;
+        let mut attr_end = attr_name_end;
+        if i < len && bytes[i] == b'=' {
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < len && matches!(bytes[i], b'"' | b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let vs = i;
+                while i < len && bytes[i] != q {
+                    i += 1;
+                }
+                let ve = i;
+                if i < len {
+                    i += 1;
+                }
+                value = Some((vs, ve));
+            } else {
+                let vs = i;
+                while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                value = Some((vs, i));
+            }
+            attr_end = i;
+        }
+        if collect_attrs {
+            attrs.push(HtmlAttrSpan {
+                full_start: attr_start,
+                full_end: attr_end,
+                name_start: attr_start,
+                name_end: attr_name_end,
+                value,
+            });
+        }
+    }
+    ParsedHtmlTag { name_start, name_end, attrs, end: i, closed }
+}
+
+fn skip_html_comment(bytes: &[u8], start: usize) -> usize {
+    // Handle HTML5 abrupt comment closes (`<!-->`, `<!--->`) as well as `-->` and `--!>`.
+    if bytes[start..].starts_with(b"<!-->") {
+        return start + 5;
+    }
+    if bytes[start..].starts_with(b"<!--->") {
+        return start + 6;
+    }
+    let mut i = start + 4;
+    while i < bytes.len() {
+        if bytes[i] == b'-' {
+            if bytes[i..].starts_with(b"-->") {
+                return i + 3;
+            }
+            if bytes[i..].starts_with(b"--!>") {
+                return i + 4;
+            }
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn is_tag_name_boundary(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'/' | b'>')
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScriptDataState {
+    Normal,
+    Escaped,
+    DoubleEscaped,
+}
+
+/// Finds the closing `</script>` tag honoring HTML5 script-data escaped (`<!--`) and
+/// double-escaped (`<script` inside `<!-- ... -->`) states so an embedded `</script>` cannot
+/// prematurely end rawtext scanning and desynchronize subsequent attribute quotes.
+fn find_script_end(html: &str, from: usize) -> Option<(usize, usize)> {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut state = ScriptDataState::Normal;
+    let mut i = from;
+    while i < len {
+        match state {
+            ScriptDataState::Normal => {
+                if bytes[i] == b'<' {
+                    if bytes[i..].starts_with(b"<!--") {
+                        state = ScriptDataState::Escaped;
+                        // Advance only past `<!` so `<!-->` and `<!--->` immediately match `-->`
+                        // and exit escaped state, matching HTML5 script-data-escaped-dash-dash.
+                        i += 2;
+                        continue;
+                    }
+                    if i + 8 < len
+                        && bytes[i + 1] == b'/'
+                        && bytes[i + 2..i + 8].eq_ignore_ascii_case(b"script")
+                        && is_tag_name_boundary(bytes[i + 8])
+                    {
+                        let end_tag = parse_html_tag(html, i + 2, false);
+                        return Some((i, end_tag.end));
+                    }
+                }
+            }
+            ScriptDataState::Escaped => {
+                if bytes[i] == b'-' && bytes[i..].starts_with(b"-->") {
+                    state = ScriptDataState::Normal;
+                    i += 3;
+                    continue;
+                }
+                if bytes[i] == b'<' {
+                    if i + 7 < len
+                        && bytes[i + 1..i + 7].eq_ignore_ascii_case(b"script")
+                        && is_tag_name_boundary(bytes[i + 7])
+                    {
+                        state = ScriptDataState::DoubleEscaped;
+                        i += 8;
+                        continue;
+                    }
+                    if i + 8 < len
+                        && bytes[i + 1] == b'/'
+                        && bytes[i + 2..i + 8].eq_ignore_ascii_case(b"script")
+                        && is_tag_name_boundary(bytes[i + 8])
+                    {
+                        let end_tag = parse_html_tag(html, i + 2, false);
+                        return Some((i, end_tag.end));
+                    }
+                }
+            }
+            ScriptDataState::DoubleEscaped => {
+                if bytes[i] == b'-' && bytes[i..].starts_with(b"-->") {
+                    state = ScriptDataState::Normal;
+                    i += 3;
+                    continue;
+                }
+                if bytes[i] == b'<'
+                    && i + 8 < len
+                    && bytes[i + 1] == b'/'
+                    && bytes[i + 2..i + 8].eq_ignore_ascii_case(b"script")
+                    && is_tag_name_boundary(bytes[i + 8])
+                {
+                    state = ScriptDataState::Escaped;
+                    i += 9;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_rawtext_end(html: &str, from: usize, tag_name: &str) -> Option<(usize, usize)> {
+    if tag_name.eq_ignore_ascii_case("script") {
+        return find_script_end(html, from);
+    }
+    let bytes = html.as_bytes();
+    let tlen = tag_name.len();
+    let mut i = from;
+    while i + 2 + tlen < bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2..i + 2 + tlen].eq_ignore_ascii_case(tag_name.as_bytes())
+            && is_tag_name_boundary(bytes[i + 2 + tlen])
+        {
+            let end_tag = parse_html_tag(html, i + 2, false);
+            return Some((i, end_tag.end));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn should_strip_link_tag(html: &str, tag: &ParsedHtmlTag, self_origin: Option<&str>) -> bool {
+    let mut has_hint = false;
+    let mut has_external = false;
+    for attr in &tag.attrs {
+        let name = &html[attr.name_start..attr.name_end];
+        let val = attr.value.map_or("", |(s, e)| &html[s..e]);
+        if name.eq_ignore_ascii_case("rel") {
+            has_hint |= has_resource_hint_rel(val);
+        } else if name.eq_ignore_ascii_case("href") {
+            has_external |= !is_self_origin_href(val, self_origin);
+        } else if name.eq_ignore_ascii_case("imagesrcset") {
+            has_external |= !is_self_origin_srcset(val, self_origin);
+        }
+    }
+    has_hint && (has_external || !tag.closed)
+}
+
+fn should_strip_meta_tag(html: &str, tag: &ParsedHtmlTag) -> bool {
+    let mut is_dns_prefetch = false;
+    let mut saw_content = false;
+    let mut all_off = true;
+    for attr in &tag.attrs {
+        let name = &html[attr.name_start..attr.name_end];
+        let val = attr.value.map_or("", |(s, e)| &html[s..e]);
+        if name.eq_ignore_ascii_case("http-equiv") {
+            let (dec, unknown) = decode_html_attr(val);
+            if unknown || dec.trim_ascii().eq_ignore_ascii_case("x-dns-prefetch-control") {
+                is_dns_prefetch = true;
+            }
+        } else if name.eq_ignore_ascii_case("content") {
+            saw_content = true;
+            let (dec, unknown) = decode_html_attr(val);
+            if unknown || !dec.trim_ascii().eq_ignore_ascii_case("off") {
+                all_off = false;
+            }
+        }
+    }
+    is_dns_prefetch && (!tag.closed || !saw_content || !all_off)
+}
+
+fn escape_trailing_lt(out: &mut String) {
+    // Prevent `<<link ...>link ...>` from reassembling into a new `<link` tag after stripping.
+    if out.ends_with('<') {
+        out.pop();
+        out.push_str("&lt;");
+    }
+}
+
+fn push_tag_without_ping(out: &mut String, html: &str, tag_start: usize, tag: &ParsedHtmlTag) {
+    let bytes = html.as_bytes();
+    let mut cursor = tag_start;
+    for attr in &tag.attrs {
+        if !html[attr.name_start..attr.name_end].eq_ignore_ascii_case("ping") {
+            continue;
+        }
+        let mut drop_start = attr.full_start;
+        while drop_start > cursor && bytes[drop_start - 1].is_ascii_whitespace() {
+            drop_start -= 1;
+        }
+        out.push_str(&html[cursor..drop_start]);
+        if drop_start < attr.full_start
+            && attr.full_end < tag.end
+            && !bytes[attr.full_end].is_ascii_whitespace()
+            && !matches!(bytes[attr.full_end], b'/' | b'>')
+        {
+            out.push(' ');
+        }
+        cursor = attr.full_end;
+    }
+    out.push_str(&html[cursor..tag.end]);
+}
+
+/// Strips external/non-self `<link>` resource hints (`preconnect`, `dns-prefetch`, `prefetch`,
+/// `preload`, `modulepreload`, `prerender`), non-`off` `<meta http-equiv="x-dns-prefetch-control">`,
+/// nested browsing-context tags (`iframe`, `frame`, `fencedframe`, `object`, `embed`), and
+/// `<a|area ping>` attributes before the browser's speculative HTML preload scanner sees them.
+fn sanitize_frame_html(html: &str, self_origin: Option<&str>) -> String {
+    if !html.contains('<') {
+        return html.to_string();
+    }
+    let out = sanitize_frame_html_inner(html, self_origin, 0, false);
+    // `<![CDATA[...]]>` is a bogus comment in HTML mode (closing at `>`) but character data in
+    // `<svg>`/`<math>` foreign content (closing at `]]>`). When present, run a second pass that
+    // isolates CDATA through `]]>` so neither interpretation can desynchronize trailing quotes.
+    if out.contains("<![CDATA[") {
+        sanitize_frame_html_inner(&out, self_origin, 0, true)
+    } else {
+        out
+    }
+}
+
+fn sanitize_frame_html_inner(
+    html: &str,
+    self_origin: Option<&str>,
+    depth: usize,
+    isolate_cdata: bool,
+) -> String {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    let mut copy_from = 0;
+    let mut no_close_mask: u16 = 0;
+    while i < len {
+        if bytes[i] != b'<' || i + 1 >= len {
+            i += 1;
+            continue;
+        }
+        let next = bytes[i + 1];
+        if bytes[i..].starts_with(b"<!--") {
+            i = skip_html_comment(bytes, i);
+            continue;
+        }
+        if isolate_cdata
+            && depth < 16
+            && (no_close_mask & CDATA_NO_CLOSE_BIT) == 0
+            && bytes[i..].starts_with(b"<![CDATA[")
+        {
+            if let Some(rel) = bytes[i + 9..].windows(3).position(|w| w == b"]]>") {
+                let cdata_end = i + 9 + rel;
+                if let Some(gt_rel) = bytes[i + 9..cdata_end].iter().position(|&b| b == b'>') {
+                    let after_gt = i + 9 + gt_rel + 1;
+                    out.push_str(&html[copy_from..after_gt]);
+                    out.push_str(&sanitize_frame_html_inner(
+                        &html[after_gt..cdata_end],
+                        self_origin,
+                        depth + 1,
+                        false,
+                    ));
+                    out.push_str("]]>");
+                    copy_from = cdata_end + 3;
+                }
+                i = cdata_end + 3;
+                continue;
+            }
+            no_close_mask |= CDATA_NO_CLOSE_BIT;
+        }
+        if matches!(next, b'!' | b'?') {
+            i = bytes[i + 2..].iter().position(|&b| b == b'>').map_or(len, |p| i + 3 + p);
+            continue;
+        }
+        if next == b'/' {
+            if bytes.get(i + 2).is_some_and(u8::is_ascii_alphabetic) {
+                let tag = parse_html_tag(html, i + 2, false);
+                let name = &html[tag.name_start..tag.name_end];
+                if BLOCKED_SUBFRAME_TAGS.iter().any(|t| name.eq_ignore_ascii_case(t)) {
+                    out.push_str(&html[copy_from..i]);
+                    escape_trailing_lt(&mut out);
+                    copy_from = tag.end;
+                }
+                i = tag.end;
+            } else {
+                i = bytes[i + 2..].iter().position(|&b| b == b'>').map_or(len, |p| i + 3 + p);
+            }
+            continue;
+        }
+        if !next.is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let mut ne = i + 1;
+        while ne < len && !bytes[ne].is_ascii_whitespace() && !matches!(bytes[ne], b'/' | b'>') {
+            ne += 1;
+        }
+        let name = &html[i + 1..ne];
+        let needs_attrs = name.eq_ignore_ascii_case("link")
+            || name.eq_ignore_ascii_case("meta")
+            || name.eq_ignore_ascii_case("a")
+            || name.eq_ignore_ascii_case("area");
+        let tag = parse_html_tag(html, i + 1, needs_attrs);
+        if name.eq_ignore_ascii_case("iframe") {
+            out.push_str(&html[copy_from..i]);
+            escape_trailing_lt(&mut out);
+            let drop_end = if tag.closed {
+                find_rawtext_end(html, tag.end, "iframe").map_or(len, |(_, e)| e)
+            } else {
+                tag.end
+            };
+            i = drop_end;
+            copy_from = drop_end;
+            continue;
+        }
+        if BLOCKED_SUBFRAME_TAGS.iter().any(|t| name.eq_ignore_ascii_case(t))
+            || (name.eq_ignore_ascii_case("link") && should_strip_link_tag(html, &tag, self_origin))
+            || (name.eq_ignore_ascii_case("meta") && should_strip_meta_tag(html, &tag))
+        {
+            out.push_str(&html[copy_from..i]);
+            escape_trailing_lt(&mut out);
+            i = tag.end;
+            copy_from = tag.end;
+            continue;
+        }
+        if (name.eq_ignore_ascii_case("a") || name.eq_ignore_ascii_case("area"))
+            && tag.attrs.iter().any(|a| html[a.name_start..a.name_end].eq_ignore_ascii_case("ping"))
+        {
+            out.push_str(&html[copy_from..i]);
+            push_tag_without_ping(&mut out, html, i, &tag);
+            i = tag.end;
+            copy_from = tag.end;
+            continue;
+        }
+        if tag.closed && depth < 16 {
+            if let Some(raw_idx) = RAWTEXT_TAGS.iter().position(|t| name.eq_ignore_ascii_case(t)) {
+                let bit = 1u16 << raw_idx;
+                if no_close_mask & bit == 0 {
+                    // Isolate rawtext bodies so an unclosed quote inside `<script>`/`<style>`
+                    // cannot hide a trailing `<link>`, while still sanitizing inside in case of
+                    // `<svg>`/`<math>` foreign-content parsing where these are not rawtext.
+                    if let Some((close_start, close_end)) = find_rawtext_end(html, tag.end, name) {
+                        out.push_str(&html[copy_from..tag.end]);
+                        out.push_str(&sanitize_frame_html_inner(
+                            &html[tag.end..close_start],
+                            self_origin,
+                            depth + 1,
+                            isolate_cdata,
+                        ));
+                        out.push_str(&html[close_start..close_end]);
+                        i = close_end;
+                        copy_from = close_end;
+                        continue;
+                    }
+                    no_close_mask |= bit;
+                }
+            }
+        }
+        i = tag.end;
+    }
+    out.push_str(&html[copy_from..]);
+    out
+}
+
 /// Self-contained nonced `<head>` bootstrap: scrubs all script nonces before guest evaluation,
-/// completes the single 128-bit `frame.hello` -> `MessageChannel` `port2` handshake (keeping
-/// `port2` inside its private closure), applies 44-token live theme updates via a private
-/// `CSSStyleSheet` (zero `style-src-attr` usage), forwards trusted non-IME
-/// `F6`/`Shift+F6`/`Mod+Period`/platform-gated host escape chords (default `Mod+Comma`,
-/// `Mod+Shift+p`, `Mod+Shift+f`, `Mod+p`, `Mod+1..9`)/unhandled `Escape` via `frame.escape_focus`,
-/// and exposes the typed `impFrame` + SEP-1865 MCP Apps JSON-RPC bridge.
+/// neutralizes WebRTC/worker globals, nested browsing contexts, and external `<link>` resource
+/// hints before guest modules execute, completes the single 128-bit `frame.hello` ->
+/// `MessageChannel` `port2` handshake (keeping `port2` inside its private closure), applies
+/// 44-token live theme updates via a private `CSSStyleSheet` (zero `style-src-attr` usage),
+/// forwards trusted non-IME `F6`/`Shift+F6`/`Mod+Period`/platform-gated host escape chords
+/// (default `Mod+Comma`, `Mod+Shift+p`, `Mod+Shift+f`, `Mod+p`, `Mod+1..9`)/unhandled `Escape`
+/// via `frame.escape_focus`, and exposes the typed `impFrame` + SEP-1865 MCP Apps JSON-RPC bridge.
 fn render_bootstrap_js(origin: &str, init_nonce: &str, protocol: FrameProtocol) -> String {
     let safe_origin: String = origin
         .chars()
@@ -807,6 +1507,465 @@ const bindGet=(P,k)=>{{const g=P&&Object.getOwnPropertyDescriptor(P,k)?.get;retu
 const meData=bindGet(win.MessageEvent?.prototype,'data'),mePorts=bindGet(win.MessageEvent?.prototype,'ports');
 for(const s of doc.querySelectorAll('script')){{s.nonce='';s.removeAttribute('nonce');}}
 doc.currentScript?.remove();
+{{
+  const defProp=Object.defineProperty,getDesc=Object.getOwnPropertyDescriptor,getProto=Object.getPrototypeOf,hasOwn=fnCall.bind(Object.prototype.hasOwnProperty),callFn=fnCall.bind(fnCall),applyFn=Reflect.apply;
+  const bindSet=(P,k)=>{{const s=P&&getDesc(P,k)?.set;return s?fnCall.bind(s):null;}};
+  const bindFn=(P,k)=>{{const f=P&&P[k];return typeof f==='function'?fnCall.bind(f):null;}};
+  const defFn=(P,k,fn)=>{{if(!P)return;try{{defProp(P,k,{{value:fn,writable:false,enumerable:true,configurable:false}});}}catch{{}}}};
+  const lockUndef=(obj,k)=>{{try{{delete obj[k];}}catch{{}}try{{defProp(obj,k,{{value:undefined,writable:false,enumerable:false,configurable:false}});}}catch{{try{{obj[k]=undefined;}}catch{{}}}}}};
+  const gt=typeof globalThis!=='undefined'?globalThis:win;
+  for(const k of ['RTCPeerConnection','webkitRTCPeerConnection','mozRTCPeerConnection','RTCIceCandidate','RTCSessionDescription','RTCIceTransport','Worker','SharedWorker']){{
+    lockUndef(win,k);
+    if(gt!==win)lockUndef(gt,k);
+    for(let p=getProto(win);p&&p!==Object.prototype;p=getProto(p)){{if(hasOwn(p,k))lockUndef(p,k);}}
+  }}
+  const retNull=()=>null;
+  for(const C of [win.HTMLIFrameElement,win.HTMLFrameElement,win.HTMLObjectElement,win.HTMLEmbedElement]){{
+    const P=C?.prototype;if(!P)continue;
+    for(const k of ['contentWindow','contentDocument']){{if(hasOwn(P,k))try{{defProp(P,k,{{get:retNull,enumerable:true,configurable:false}});}}catch{{}}}}
+    if(hasOwn(P,'getSVGDocument'))defFn(P,'getSVGDocument',retNull);
+  }}
+  const objCreate=Object.create,NStr=String,NURL=win.URL,NSet=Set,setHas=fnCall.bind(NSet.prototype.has),NWM=WeakMap,wmGet=fnCall.bind(NWM.prototype.get),wmSet=fnCall.bind(NWM.prototype.set);
+  const strLower=fnCall.bind(NStr.prototype.toLowerCase),strTrim=fnCall.bind(NStr.prototype.trim),strSlice=fnCall.bind(NStr.prototype.slice),reExec=fnCall.bind(RegExp.prototype.exec);
+  const reTest=(re,s)=>reExec(re,s)!==null;
+  const HINT_RELS=new NSet(['preconnect','dns-prefetch','prefetch','preload','modulepreload','prerender']);
+  const FRAME_TAGS=new NSet(['iframe','frame','fencedframe','object','embed']);
+  const GUARD_TAGS=new NSet(['link','meta','a','area','iframe','frame','fencedframe','object','embed']);
+  const HTML_NS='http://www.w3.org/1999/xhtml',OPEN_TAG_RE=/<[^>]*$/;
+  const HTML_SINK_RE=/<(?:[a-z_][\w.-]*:)?(?:link|iframe|frame|fencedframe|object|embed|meta)(?=[\t\n\f\r />]|$)|\bping[\t\n\f\r ]*=/i;
+  const SCRUB_SEL='link,iframe,frame,fencedframe,object,embed,meta,a[ping],area[ping],template';
+  const EP=win.Element?.prototype,NP=win.Node?.prototype,DP=win.Document?.prototype,DFP=win.DocumentFragment?.prototype,SRP=win.ShadowRoot?.prototype,LP=win.HTMLLinkElement?.prototype,AP=win.Attr?.prototype;
+  const NLP=win.NodeList?.prototype,MRP=win.MutationRecord?.prototype;
+  const nlLen=bindGet(NLP,'length'),nlItem=bindFn(NLP,'item');
+  const mrType=bindGet(MRP,'type'),mrTarget=bindGet(MRP,'target'),mrAdded=bindGet(MRP,'addedNodes');
+  const getNodeType=bindGet(NP,'nodeType'),getParent=bindGet(NP,'parentNode'),getOwnerDoc=bindGet(NP,'ownerDocument'),origRemChild=bindFn(NP,'removeChild');
+  const getLocalName=bindGet(EP,'localName'),getNs=bindGet(EP,'namespaceURI'),getShadow=bindGet(EP,'shadowRoot');
+  const getAttr=bindFn(EP,'getAttribute'),setAttr=bindFn(EP,'setAttribute'),remAttr=bindFn(EP,'removeAttribute'),elRemove=bindFn(EP,'remove');
+  const elQsa=bindFn(EP,'querySelectorAll'),dfQsa=bindFn(DFP,'querySelectorAll'),docQsa=bindFn(DP,'querySelectorAll');
+  const getTplContent=bindGet(win.HTMLTemplateElement?.prototype,'content');
+  const origInnerGet=bindGet(EP,'innerHTML'),origInnerSet=bindSet(EP,'innerHTML');
+  const getAttrName=bindGet(AP,'name'),getAttrVal=bindGet(AP,'value'),getAttrOwner=bindGet(AP,'ownerElement');
+  const origDocImpl=doc.implementation,origCreateHtmlDoc=bindFn(win.DOMImplementation?.prototype,'createHTMLDocument'),origCreateElNs=bindFn(DP,'createElementNS');
+  const urlOriginGet=bindGet(NURL?.prototype,'origin'),BASE_URL=ORIGIN+'/';
+  const NORM_ORIGIN=(()=>{{try{{const u=new NURL(BASE_URL);return urlOriginGet?urlOriginGet(u):u.origin;}}catch{{return ORIGIN;}}}})();
+  const isWs=(c)=>c===' '||c==='\t'||c==='\n'||c==='\r'||c==='\f';
+  const isExtHref=(raw)=>{{
+    if(raw===null||raw===undefined)return false;
+    const s=strTrim(NStr(raw));
+    if(!s)return false;
+    try{{const u=new NURL(s,BASE_URL);return (urlOriginGet?urlOriginGet(u):u.origin)!==NORM_ORIGIN;}}catch{{return true;}}
+  }};
+  const isExtSrcset=(raw)=>{{
+    if(raw===null||raw===undefined)return false;
+    const s=NStr(raw),n=s.length;let i=0;
+    while(i<n){{
+      while(i<n&&(isWs(s[i])||s[i]===','))i++;
+      if(i>=n)break;
+      const us=i;while(i<n&&!isWs(s[i]))i++;
+      let ue=i;const trail=s[ue-1]===',';
+      if(trail){{while(ue>us&&s[ue-1]===',')ue--;}}
+      if(ue>us&&isExtHref(strSlice(s,us,ue)))return true;
+      if(!trail){{let p=false;while(i<n){{const c=s[i++];if(c==='(')p=true;else if(c===')')p=false;else if(c===','&&!p)break;}}}}
+    }}
+    return false;
+  }};
+  const hasHintRel=(raw)=>{{
+    if(raw===null||raw===undefined)return false;
+    const s=strLower(NStr(raw)),n=s.length;let i=0;
+    while(i<n){{
+      while(i<n&&isWs(s[i]))i++;
+      const ts=i;while(i<n&&!isWs(s[i]))i++;
+      if(i>ts&&setHas(HINT_RELS,strSlice(s,ts,i)))return true;
+    }}
+    return false;
+  }};
+  const isBlockedLink=(r,h,ss)=>hasHintRel(r)&&(isExtHref(h)||isExtSrcset(ss));
+  const isBlockedMeta=(he,ct)=>he!==null&&strLower(strTrim(NStr(he)))==='x-dns-prefetch-control'&&(ct===null||strLower(strTrim(NStr(ct)))!=='off');
+  const nodeTypeOf=(n)=>{{if(!n||typeof n!=='object'||!getNodeType)return 0;try{{return getNodeType(n);}}catch{{return 0;}}}};
+  const tagOf=(el)=>{{
+    if(nodeTypeOf(el)!==1)return '';
+    const ns=getNs?getNs(el):null;
+    if(ns!==null&&ns!==HTML_NS)return '';
+    return getLocalName?strLower(getLocalName(el)):'';
+  }};
+  const neutralizeLink=(el)=>{{
+    if(getAttr(el,'rel')!==null)remAttr(el,'rel');
+    if(getAttr(el,'href')!==null)remAttr(el,'href');
+    if(getAttr(el,'imagesrcset')!==null)remAttr(el,'imagesrcset');
+    if(getParent(el))elRemove(el);
+  }};
+  const neutralizeFrame=(el)=>{{
+    if(getAttr(el,'srcdoc')!==null)remAttr(el,'srcdoc');
+    if(getAttr(el,'src')!==null)remAttr(el,'src');
+    if(getAttr(el,'data')!==null)remAttr(el,'data');
+    if(getAttr(el,'sandbox')!=='')try{{setAttr(el,'sandbox','');}}catch{{}}
+    if(getParent(el))elRemove(el);
+  }};
+  const neutralizeMeta=(el)=>{{
+    if(getAttr(el,'http-equiv')!==null)remAttr(el,'http-equiv');
+    if(getAttr(el,'content')!==null)remAttr(el,'content');
+    if(getParent(el))elRemove(el);
+  }};
+  const scrubEl=(el)=>{{
+    const t=tagOf(el);if(!t)return false;
+    if(setHas(FRAME_TAGS,t)){{neutralizeFrame(el);return true;}}
+    if(t==='link'&&isBlockedLink(getAttr(el,'rel'),getAttr(el,'href'),getAttr(el,'imagesrcset'))){{neutralizeLink(el);return true;}}
+    if(t==='meta'&&isBlockedMeta(getAttr(el,'http-equiv'),getAttr(el,'content'))){{neutralizeMeta(el);return true;}}
+    if((t==='a'||t==='area')&&getAttr(el,'ping')!==null)remAttr(el,'ping');
+    return false;
+  }};
+  const shadows=new NWM(),relOwners=new NWM(),sbOwners=new NWM(),attrMapOwners=new NWM();
+  const scrubList=(list)=>{{
+    if(!list||!nlLen||!nlItem)return;
+    const n=nlLen(list);
+    for(let i=0;i<n;i++){{
+      const c=nlItem(list,i);
+      if(c&&!scrubEl(c)&&tagOf(c)==='template'&&getTplContent){{const tc=getTplContent(c);if(tc)scrubTree(tc);}}
+    }}
+  }};
+  const scrubTree=(node)=>{{
+    const nt=nodeTypeOf(node);
+    if(nt===1){{
+      if(scrubEl(node))return true;
+      if(tagOf(node)==='template'&&getTplContent){{const tc=getTplContent(node);if(tc)scrubTree(tc);}}
+      const sr=(getShadow&&getShadow(node))||wmGet(shadows,node);
+      if(sr)scrubTree(sr);
+      if(elQsa)scrubList(elQsa(node,SCRUB_SEL));
+    }}else if(nt===11&&dfQsa){{scrubList(dfQsa(node,SCRUB_SEL));}}
+    else if(nt===9&&docQsa){{scrubList(docQsa(node,SCRUB_SEL));}}
+    return false;
+  }};
+  const shouldBlockAttr=(el,sk,sv)=>{{
+    const t=tagOf(el);if(!t||!setHas(GUARD_TAGS,t))return false;
+    const k=strLower(sk);
+    if(setHas(FRAME_TAGS,t)){{
+      if(k==='srcdoc'||k==='src'||k==='data'||(k==='sandbox'&&sv!=='')){{neutralizeFrame(el);return true;}}
+      return false;
+    }}
+    if(t==='link'&&(k==='rel'||k==='href'||k==='imagesrcset')){{
+      const r=k==='rel'?sv:getAttr(el,'rel'),h=k==='href'?sv:getAttr(el,'href'),ss=k==='imagesrcset'?sv:getAttr(el,'imagesrcset');
+      if(isBlockedLink(r,h,ss)){{neutralizeLink(el);return true;}}
+      return false;
+    }}
+    if(t==='meta'&&(k==='http-equiv'||k==='content')){{
+      const he=k==='http-equiv'?sv:getAttr(el,'http-equiv'),ct=k==='content'?sv:getAttr(el,'content');
+      if(isBlockedMeta(he,ct)){{if(k==='content'&&getAttr(el,'content')!==null&&strLower(strTrim(getAttr(el,'content')))==='off')return true;neutralizeMeta(el);return true;}}
+      return false;
+    }}
+    if((t==='a'||t==='area')&&k==='ping'){{remAttr(el,'ping');return true;}}
+    return false;
+  }};
+  const wrapSet=(P,prop,attr)=>{{
+    const d=P&&getDesc(P,prop);if(!d?.set)return;const orig=d.set;
+    try{{defProp(P,prop,{{get:d.get,set:function(v){{const sv=NStr(v);if(shouldBlockAttr(this,attr,sv))return;return callFn(orig,this,sv);}},enumerable:d.enumerable,configurable:false}});}}catch{{}}
+  }};
+  const wrapTokenProp=(P,prop,attr,map)=>{{
+    const d=P&&getDesc(P,prop);if(!d?.get)return;const og=d.get,os=d.set;
+    try{{defProp(P,prop,{{
+      get:function(){{const l=callFn(og,this);if(l)wmSet(map,l,this);return l;}},
+      set:os?function(v){{const sv=NStr(v);if(shouldBlockAttr(this,attr,sv))return;return callFn(os,this,sv);}}:undefined,
+      enumerable:d.enumerable,configurable:false,
+    }});}}catch{{}}
+  }};
+  wrapSet(LP,'rel','rel');wrapSet(LP,'href','href');wrapSet(LP,'imageSrcset','imagesrcset');
+  wrapTokenProp(LP,'relList','rel',relOwners);
+  wrapSet(win.HTMLIFrameElement?.prototype,'srcdoc','srcdoc');
+  wrapSet(win.HTMLIFrameElement?.prototype,'src','src');
+  wrapTokenProp(win.HTMLIFrameElement?.prototype,'sandbox','sandbox',sbOwners);
+  wrapSet(win.HTMLFrameElement?.prototype,'src','src');
+  wrapSet(win.HTMLObjectElement?.prototype,'data','data');
+  wrapSet(win.HTMLEmbedElement?.prototype,'src','src');
+  wrapSet(win.HTMLMetaElement?.prototype,'httpEquiv','http-equiv');
+  wrapSet(win.HTMLMetaElement?.prototype,'content','content');
+  wrapSet(win.HTMLAnchorElement?.prototype,'ping','ping');
+  wrapSet(win.HTMLAreaElement?.prototype,'ping','ping');
+  const DTP=win.DOMTokenList?.prototype;
+  if(DTP){{
+    for(const k of ['add','toggle','replace']){{
+      const orig=DTP[k];if(typeof orig!=='function')continue;
+      defFn(DTP,k,function(...args){{
+        const sb=wmGet(sbOwners,this);if(sb){{neutralizeFrame(sb);return k==='add'?undefined:false;}}
+        const el=wmGet(relOwners,this);
+        if(el){{
+          const ss=objCreate(null);let cand='';
+          for(let i=0;i<args.length;i++){{
+            const v=k==='toggle'&&i===1?args[i]:NStr(args[i]);
+            ss[i]=v;
+            if(k==='add')cand+=i?' '+v:v;
+          }}
+          ss.length=args.length;
+          if(k==='replace')cand=args.length>1?ss[1]:'';
+          else if(k==='toggle')cand=args.length>0?ss[0]:'';
+          if(isBlockedLink(cand,getAttr(el,'href'),getAttr(el,'imagesrcset'))){{neutralizeLink(el);return k==='add'?undefined:false;}}
+          return applyFn(orig,this,ss);
+        }}
+        return applyFn(orig,this,args);
+      }});
+    }}
+    const vd=getDesc(DTP,'value');
+    if(vd?.set){{const os=vd.set;try{{defProp(DTP,'value',{{get:vd.get,set:function(v){{
+      const sb=wmGet(sbOwners,this);if(sb){{neutralizeFrame(sb);return;}}
+      const el=wmGet(relOwners,this);if(el){{const sv=NStr(v);if(shouldBlockAttr(el,'rel',sv))return;return callFn(os,this,sv);}}
+      return callFn(os,this,v);
+    }},enumerable:vd.enumerable,configurable:false}});}}catch{{}}}}
+  }}
+  if(EP){{
+    const oSet=EP.setAttribute,oSetNs=EP.setAttributeNS,oRem=EP.removeAttribute,oRemNs=EP.removeAttributeNS;
+    if(typeof oSet==='function')defFn(EP,'setAttribute',function(n,v){{
+      if(setHas(GUARD_TAGS,tagOf(this))){{const sk=NStr(n),sv=NStr(v);if(shouldBlockAttr(this,sk,sv))return;return callFn(oSet,this,sk,sv);}}
+      return callFn(oSet,this,n,v);
+    }});
+    if(typeof oSetNs==='function')defFn(EP,'setAttributeNS',function(ns,n,v){{
+      if(setHas(GUARD_TAGS,tagOf(this))){{const sk=NStr(n),sv=NStr(v);if(shouldBlockAttr(this,sk,sv))return;return callFn(oSetNs,this,ns,sk,sv);}}
+      return callFn(oSetNs,this,ns,n,v);
+    }});
+    if(typeof oRem==='function')defFn(EP,'removeAttribute',function(n){{
+      const t=tagOf(this);
+      if(setHas(FRAME_TAGS,t)){{const sk=NStr(n);if(strLower(sk)==='sandbox'){{neutralizeFrame(this);return;}}return callFn(oRem,this,sk);}}
+      return callFn(oRem,this,n);
+    }});
+    if(typeof oRemNs==='function')defFn(EP,'removeAttributeNS',function(ns,n){{
+      const t=tagOf(this);
+      if(setHas(FRAME_TAGS,t)){{const sk=NStr(n);if(strLower(sk)==='sandbox'){{neutralizeFrame(this);return;}}return callFn(oRemNs,this,ns,sk);}}
+      return callFn(oRemNs,this,ns,n);
+    }});
+    const oRemNode=EP.removeAttributeNode,oTog=EP.toggleAttribute;
+    if(typeof oRemNode==='function')defFn(EP,'removeAttributeNode',function(a){{
+      if(a&&getAttrName&&setHas(FRAME_TAGS,tagOf(this))&&strLower(getAttrName(a))==='sandbox'){{neutralizeFrame(this);return a;}}
+      return callFn(oRemNode,this,a);
+    }});
+    if(typeof oTog==='function')defFn(EP,'toggleAttribute',function(n,force){{
+      const t=tagOf(this);
+      if(setHas(FRAME_TAGS,t)){{
+        const sk=NStr(n),kl=strLower(sk);
+        if(kl==='sandbox'){{neutralizeFrame(this);return true;}}
+        if(kl==='srcdoc'||kl==='src'||kl==='data'){{neutralizeFrame(this);return false;}}
+        return arguments.length>1?callFn(oTog,this,sk,force):callFn(oTog,this,sk);
+      }}
+      if(t==='a'||t==='area'){{
+        const sk=NStr(n);
+        if(strLower(sk)==='ping'){{remAttr(this,'ping');return false;}}
+        return arguments.length>1?callFn(oTog,this,sk,force):callFn(oTog,this,sk);
+      }}
+      return arguments.length>1?callFn(oTog,this,n,force):callFn(oTog,this,n);
+    }});
+    for(const k of ['setAttributeNode','setAttributeNodeNS']){{
+      const orig=EP[k];if(typeof orig!=='function')continue;
+      defFn(EP,k,function(a){{
+        if(a&&getAttrName&&getAttrVal&&setHas(GUARD_TAGS,tagOf(this))&&shouldBlockAttr(this,getAttrName(a),getAttrVal(a)))return null;
+        return callFn(orig,this,a);
+      }});
+    }}
+    const ad=getDesc(EP,'attributes');
+    if(ad?.get){{const og=ad.get;try{{defProp(EP,'attributes',{{get:function(){{const m=callFn(og,this);if(m&&setHas(GUARD_TAGS,tagOf(this)))wmSet(attrMapOwners,m,this);return m;}},enumerable:ad.enumerable,configurable:false}});}}catch{{}}}}
+  }}
+  const NMP=win.NamedNodeMap?.prototype;
+  if(NMP){{
+    for(const k of ['setNamedItem','setNamedItemNS']){{
+      const orig=NMP[k];if(typeof orig!=='function')continue;
+      defFn(NMP,k,function(a){{
+        const el=wmGet(attrMapOwners,this);
+        if(el&&a&&getAttrName&&getAttrVal&&shouldBlockAttr(el,getAttrName(a),getAttrVal(a)))return null;
+        return callFn(orig,this,a);
+      }});
+    }}
+    const oRni=NMP.removeNamedItem,oRniNs=NMP.removeNamedItemNS;
+    if(typeof oRni==='function')defFn(NMP,'removeNamedItem',function(n){{
+      const el=wmGet(attrMapOwners,this);
+      if(el&&setHas(FRAME_TAGS,tagOf(el))){{const sk=NStr(n);if(strLower(sk)==='sandbox'){{neutralizeFrame(el);return null;}}return callFn(oRni,this,sk);}}
+      return callFn(oRni,this,n);
+    }});
+    if(typeof oRniNs==='function')defFn(NMP,'removeNamedItemNS',function(ns,n){{
+      const el=wmGet(attrMapOwners,this);
+      if(el&&setHas(FRAME_TAGS,tagOf(el))){{const sk=NStr(n);if(strLower(sk)==='sandbox'){{neutralizeFrame(el);return null;}}return callFn(oRniNs,this,ns,sk);}}
+      return callFn(oRniNs,this,ns,n);
+    }});
+  }}
+  if(AP&&getAttrOwner&&getAttrName){{
+    const wrapAttrVal=(k,P)=>{{
+      const d=P&&getDesc(P,k);if(!d?.set)return;const os=d.set;
+      try{{defProp(P,k,{{get:d.get,set:function(v){{
+        if(P===AP||nodeTypeOf(this)===2){{
+          const el=getAttrOwner(this);
+          if(el&&setHas(GUARD_TAGS,tagOf(el))){{const sv=v===null&&k!=='value'?'':NStr(v);if(shouldBlockAttr(el,getAttrName(this),sv))return;return callFn(os,this,sv);}}
+        }}
+        return callFn(os,this,v);
+      }},enumerable:d.enumerable,configurable:false}});}}catch{{}}
+    }};
+    wrapAttrVal('value',AP);
+    wrapAttrVal('nodeValue',NP);
+    wrapAttrVal('textContent',NP);
+  }}
+  if(NP){{
+    for(const k of ['appendChild','insertBefore']){{
+      const orig=NP[k];if(typeof orig!=='function')continue;
+      defFn(NP,k,function(ch,ref){{if(scrubTree(ch))return ch;return k==='appendChild'?callFn(orig,this,ch):callFn(orig,this,ch,ref);}});
+    }}
+    const oRep=NP.replaceChild;
+    if(typeof oRep==='function')defFn(NP,'replaceChild',function(ch,old){{
+      if(scrubTree(ch)){{if(old&&origRemChild&&getParent(old)===this)origRemChild(this,old);return old;}}
+      return callFn(oRep,this,ch,old);
+    }});
+  }}
+  const prependArg=(first,rest)=>{{
+    const a=objCreate(null);a[0]=first;
+    for(let i=0;i<rest.length;i++)a[i+1]=rest[i];
+    a.length=rest.length+1;
+    return a;
+  }};
+  const wrapNodeSet=(P,prop)=>{{
+    const d=P&&getDesc(P,prop);if(!d?.set)return;const os=d.set;
+    try{{defProp(P,prop,{{get:d.get,set:function(v){{if(v&&scrubTree(v))return;return callFn(os,this,v);}},enumerable:d.enumerable,configurable:false}});}}catch{{}}
+  }};
+  for(const P of [EP,DP,DFP,SRP,win.CharacterData?.prototype,win.DocumentType?.prototype]){{
+    if(!P)continue;
+    for(const k of ['append','prepend','before','after','replaceWith','replaceChildren']){{
+      if(!hasOwn(P,k))continue;const orig=P[k];if(typeof orig!=='function')continue;
+      defFn(P,k,function(...nodes){{
+        const kept=objCreate(null);let kn=0;
+        for(let i=0;i<nodes.length;i++){{if(!scrubTree(nodes[i]))kept[kn++]=nodes[i];}}
+        kept.length=kn;
+        return applyFn(orig,this,kept);
+      }});
+    }}
+    if(hasOwn(P,'moveBefore')&&typeof P.moveBefore==='function'){{
+      const orig=P.moveBefore;defFn(P,'moveBefore',function(ch,ref){{if(scrubTree(ch))return;return callFn(orig,this,ch,ref);}});
+    }}
+  }}
+  if(EP&&typeof EP.insertAdjacentElement==='function'){{
+    const orig=EP.insertAdjacentElement;defFn(EP,'insertAdjacentElement',function(pos,el){{if(scrubTree(el))return null;return callFn(orig,this,pos,el);}});
+  }}
+  for(const P of [win.HTMLSelectElement?.prototype,win.HTMLOptionsCollection?.prototype]){{
+    if(P&&typeof P.add==='function'){{
+      const orig=P.add;defFn(P,'add',function(el,before){{if(scrubTree(el))return;return arguments.length>1?callFn(orig,this,el,before):callFn(orig,this,el);}});
+    }}
+  }}
+  for(const k of ['caption','tHead','tFoot'])wrapNodeSet(win.HTMLTableElement?.prototype,k);
+  wrapNodeSet(DP,'body');
+  const RP=win.Range?.prototype;
+  if(RP){{
+    for(const k of ['insertNode','surroundContents']){{
+      const orig=RP[k];if(typeof orig==='function')defFn(RP,k,function(n){{if(scrubTree(n))return;return callFn(orig,this,n);}});
+    }}
+    if(typeof RP.createContextualFragment==='function'){{
+      const orig=RP.createContextualFragment;defFn(RP,'createContextualFragment',function(v){{const f=callFn(orig,this,v);if(f)scrubTree(f);return f;}});
+    }}
+  }}
+  const DPP=win.DOMParser?.prototype;
+  if(DPP&&typeof DPP.parseFromString==='function'){{
+    const orig=DPP.parseFromString;defFn(DPP,'parseFromString',function(s,type){{const d=callFn(orig,this,NStr(s),type);if(d)scrubTree(d);return d;}});
+  }}
+  const XP=win.XSLTProcessor?.prototype;
+  if(XP){{
+    for(const k of ['transformToDocument','transformToFragment']){{
+      const orig=XP[k];if(typeof orig==='function')defFn(XP,k,function(...args){{const r=applyFn(orig,this,args);if(r)scrubTree(r);return r;}});
+    }}
+  }}
+  let inertDoc=null;
+  const cleanHtml=(ctx,raw,forceOpen)=>{{
+    const s=raw===null?'':NStr(raw);
+    if(!reTest(HTML_SINK_RE,s)&&!(forceOpen&&reTest(OPEN_TAG_RE,s)))return s;
+    if(!origCreateHtmlDoc||!origCreateElNs||!origInnerSet||!origInnerGet||!origDocImpl)return '';
+    if(!inertDoc)inertDoc=origCreateHtmlDoc(origDocImpl,'');
+    const isEl=nodeTypeOf(ctx)===1,ns=(isEl&&getNs&&getNs(ctx))||HTML_NS,ln=(isEl&&getLocalName&&getLocalName(ctx))||'div';
+    let cur=s;
+    for(let pass=0;pass<2;pass++){{
+      const host=origCreateElNs(inertDoc,ns,ln);
+      origInnerSet(host,cur);
+      scrubTree(host);
+      const next=origInnerGet(host);
+      if(next===cur||!reTest(HTML_SINK_RE,next))return next;
+      cur=next;
+    }}
+    return cur;
+  }};
+  const scrubIfForeignDoc=(t)=>{{if(t&&t!==doc&&getOwnerDoc&&getOwnerDoc(t)!==doc)scrubTree(t);}};
+  for(const P of [EP,SRP]){{
+    if(!P)continue;
+    const id=getDesc(P,'innerHTML');
+    if(id?.set){{const os=id.set;try{{defProp(P,'innerHTML',{{get:id.get,set:function(v){{const r=callFn(os,this,cleanHtml(this,v,false));scrubIfForeignDoc(this);return r;}},enumerable:id.enumerable,configurable:false}});}}catch{{}}}}
+    for(const k of ['setHTMLUnsafe','setHTML']){{
+      if(hasOwn(P,k)&&typeof P[k]==='function'){{
+        const orig=P[k];defFn(P,k,function(v,...rest){{const r=applyFn(orig,this,prependArg(cleanHtml(this,v,false),rest));scrubIfForeignDoc(this);return r;}});
+      }}
+    }}
+  }}
+  if(EP){{
+    const od=getDesc(EP,'outerHTML');
+    if(od?.set){{const os=od.set;try{{defProp(EP,'outerHTML',{{get:od.get,set:function(v){{const p=getParent(this),r=callFn(os,this,cleanHtml(p,v,false));scrubIfForeignDoc(p);return r;}},enumerable:od.enumerable,configurable:false}});}}catch{{}}}}
+    if(typeof EP.insertAdjacentHTML==='function'){{
+      const orig=EP.insertAdjacentHTML;defFn(EP,'insertAdjacentHTML',function(pos,v){{
+        const ps=NStr(pos),pl=strLower(ps),ctx=(pl==='beforebegin'||pl==='afterend')?getParent(this):this;
+        const r=callFn(orig,this,ps,cleanHtml(ctx,v,false));
+        scrubIfForeignDoc(ctx);
+        return r;
+      }});
+    }}
+  }}
+  const NMO=win.MutationObserver,MO_OPTS=objCreate(null);
+  MO_OPTS.childList=true;MO_OPTS.subtree=true;MO_OPTS.attributes=true;
+  Object.freeze(MO_OPTS);
+  const obs=typeof NMO==='function'&&mrType&&mrTarget&&mrAdded&&nlLen&&nlItem?new NMO((recs)=>{{
+    for(let i=0;i<recs.length;i++){{
+      const r=recs[i];
+      if(mrType(r)==='attributes')scrubEl(mrTarget(r));
+      else{{const an=mrAdded(r),m=nlLen(an);for(let j=0;j<m;j++)scrubTree(nlItem(an,j));}}
+    }}
+  }}):null;
+  const moObserve=obs?bindFn(NMO.prototype,'observe'):null;
+  const observeRoot=(t)=>{{if(obs&&moObserve&&t)try{{moObserve(obs,t,MO_OPTS);}}catch{{}}}};
+  if(EP&&typeof EP.attachShadow==='function'){{
+    const orig=EP.attachShadow;defFn(EP,'attachShadow',function(init){{
+      const sr=callFn(orig,this,init);wmSet(shadows,this,sr);observeRoot(sr);return sr;
+    }});
+  }}
+  if(win.Document){{
+    for(const k of ['parseHTMLUnsafe','parseHTML']){{
+      if(typeof win.Document[k]==='function'){{
+        const orig=win.Document[k];defFn(win.Document,k,function(v,...rest){{
+          const d=applyFn(orig,this,prependArg(cleanHtml(null,v,false),rest));
+          if(d)scrubTree(d);
+          return d;
+        }});
+      }}
+    }}
+  }}
+  if(DP){{
+    for(const k of ['setHTMLUnsafe','setHTML']){{
+      if(hasOwn(DP,k)&&typeof DP[k]==='function'){{
+        const orig=DP[k];defFn(DP,k,function(v,...rest){{
+          const r=applyFn(orig,this,prependArg(cleanHtml(null,v,false),rest));
+          try{{scrubTree(this);observeRoot(this);}}catch{{}}
+          return r;
+        }});
+      }}
+    }}
+    if(typeof DP.execCommand==='function'){{
+      const orig=DP.execCommand;defFn(DP,'execCommand',function(cmd,ui,val){{
+        const sc=NStr(cmd);
+        if(strLower(sc)==='inserthtml')return callFn(orig,this,sc,ui,cleanHtml(null,val===undefined?'':val,false));
+        return arguments.length>=3?callFn(orig,this,sc,ui,val):arguments.length===2?callFn(orig,this,sc,ui):callFn(orig,this,sc);
+      }});
+    }}
+    if(typeof DP.open==='function'){{
+      const orig=DP.open;defFn(DP,'open',function(...args){{
+        const r=applyFn(orig,this,args);observeRoot(this);return r;
+      }});
+    }}
+    for(const k of ['write','writeln']){{
+      const orig=DP[k];if(typeof orig!=='function')continue;
+      defFn(DP,k,function(...args){{
+        let s='';for(let i=0;i<args.length;i++)s+=NStr(args[i]);
+        const r=callFn(orig,this,cleanHtml(null,s,true));
+        try{{scrubTree(this);observeRoot(this);}}catch{{}}
+        return r;
+      }});
+    }}
+  }}
+  scrubTree(doc);
+  observeRoot(doc);
+  win.addEventListener('DOMContentLoaded',()=>{{scrubTree(doc);}},{{once:true}});
+}}
 let port=null,fid='',caps=Object.freeze({{capabilities:Object.freeze([]),tainted:true}}),curTheme=null,curParams=null,curAvail=null,rseq=0,mseq=0,readySent=false,manualReady=false,resReady;
 let IS_MAC=/mac|iphone|ipad|ipod/i.test((win.navigator?.platform??'')+' '+(win.navigator?.userAgent??''));
 const DEF_CHORDS='F6 Shift+F6 Escape Mod+Period Mod+Comma Mod+Shift+p Mod+Shift+f Mod+p Mod+1 Mod+2 Mod+3 Mod+4 Mod+5 Mod+6 Mod+7 Mod+8 Mod+9'.split(' ');
@@ -1012,7 +2171,7 @@ pub(crate) fn render_frame_document_with_base_path(spec: &FrameDocumentSpec<'_>,
         }
     }
     let csp_nonce = spec.csp_nonce;
-    let src_html = spec.src_html;
+    let src_html = sanitize_frame_html(spec.src_html, Some(spec.origin));
     let mut module_tags = String::new();
     if let Some(url) = spec.src_url {
         module_tags.push_str(&format!(
@@ -1035,6 +2194,7 @@ pub(crate) fn render_frame_document_with_base_path(spec: &FrameDocumentSpec<'_>,
 <head>\n\
   <meta charset=\"utf-8\">\n\
   <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+  <meta http-equiv=\"x-dns-prefetch-control\" content=\"off\">\n\
   <title>{safe_title}</title>\n\
 {theme_links}\
   <script type=\"importmap\" nonce=\"{csp_nonce}\">{importmap}</script>\n\
@@ -1184,6 +2344,10 @@ fn render_frame_cap_response(entry: PendingFrame, base_path: &str, manifest: &As
     h.insert(header::CONTENT_SECURITY_POLICY, csp_hdr);
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(
+        HeaderName::from_static("x-dns-prefetch-control"),
+        HeaderValue::from_static(DNS_PREFETCH_CONTROL_OFF),
+    );
     h.insert(HeaderName::from_static("permissions-policy"), HeaderValue::from_static(PERMISSIONS_POLICY));
     resp
 }
@@ -1223,12 +2387,17 @@ pub(crate) fn render_static_frame_template(raw: &[u8]) -> Result<Response, Statu
     let csp = HeaderValue::from_str(&format!(
         "default-src 'none'; script-src 'self' 'nonce-{ns}'; style-src 'self' 'nonce-{ns}'; img-src data:; font-src data:; connect-src 'none'; worker-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; sandbox allow-scripts; frame-ancestors 'self'"
     )).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mut resp = Response::new(Body::from(tpl.replace("__IMP_CSP_NONCE__", &ns)));
+    let body = sanitize_frame_html(&tpl.replace("__IMP_CSP_NONCE__", &ns), None);
+    let mut resp = Response::new(Body::from(body));
     let h = resp.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
     h.insert(header::CONTENT_SECURITY_POLICY, csp);
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(
+        HeaderName::from_static("x-dns-prefetch-control"),
+        HeaderValue::from_static(DNS_PREFETCH_CONTROL_OFF),
+    );
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     h.insert(HeaderName::from_static("permissions-policy"), HeaderValue::from_static(PERMISSIONS_POLICY));
     h.insert(HeaderName::from_static("cross-origin-resource-policy"), HeaderValue::from_static("same-origin"));
@@ -3203,6 +4372,10 @@ mod tests {
         assert!(csp.contains("default-src 'none'"), "csp={csp}");
         assert!(csp.contains("sandbox allow-scripts"), "csp={csp}");
         assert!(!csp.contains("blob:"), "csp={csp}");
+        assert!(!csp.contains("prefetch-src"), "csp={csp}");
+        assert_eq!(hdr_val(&ok.headers, "x-dns-prefetch-control"), Some("off"));
+        assert_eq!(hdr_val(&ok.headers, "referrer-policy"), Some("no-referrer"));
+        assert_eq!(hdr_val(&ok.headers, "permissions-policy"), Some(PERMISSIONS_POLICY));
 
         let replay = raw_http(
             addr,
@@ -3697,5 +4870,368 @@ mod tests {
         );
         assert_eq!(resolve_frame_confirm_target(&TestFrameStore(&store), &bob, &mk_req("race:pub")), opaque("race:pub"));
         assert_eq!(resolve_frame_confirm_target(&TestFrameStore(&store), &alice, &mk_req("race:err")), opaque("race:err"));
+    }
+
+    #[tokio::test]
+    async fn frame_egress_hardening_strips_external_hints_subframes_and_locks_webrtc() {
+        let origin = "http://127.0.0.1:7700";
+        let ext_hrefs = [
+            "https://evil.example",
+            "http://evil.example/a.css",
+            "//evil.example",
+            "///evil.example/x",
+            "/\\evil.example",
+            "\\\\evil.example",
+            "http://127.0.0.1:7700.evil.example",
+            "http://127.0.0.1:7700@evil.example",
+            "http://127.0.0.1:7700\\evil.example",
+            "http://127.0.0.1%2eevil.example",
+            "http://127.0.0.1:7701/a.css",
+            "https://127.0.0.1:7700/a.css",
+            "http:evil.example",
+            "http:/evil.example",
+            "data:text/css,body{}",
+            "&#x2f;&#x2f;evil.example",
+            "&#47;&#47;evil.example",
+            "https&colon;//evil.example",
+            "ht&#10;tps://evil.example",
+            "&#x09;https://evil.example",
+            "/&bsol;evil.example",
+            "https&unknown;//evil.example",
+        ];
+        for rel in RESOURCE_HINT_RELS {
+            for href in ext_hrefs {
+                let tag = format!("<link rel=\"{rel}\" href=\"{href}\">");
+                assert_eq!(
+                    sanitize_frame_html(&tag, Some(origin)),
+                    "",
+                    "expected external resource hint stripped: {tag}"
+                );
+            }
+        }
+
+        // Case-insensitive, multi-token, slash-separated, unquoted, entity-encoded, duplicate,
+        // imagesrcset, and unclosed <link> resource hints.
+        for hostile in [
+            "<LINK REL=\"Stylesheet Preconnect\" HREF=\"https://evil.example\">",
+            "<link/rel='dns-prefetch'/href='//evil.example'/>",
+            "<link rel=modulepreload href=https://evil.example/m.js>",
+            "<link rel=\"stylesheet\n\t\x0cprefetch\" href=\"https://evil.example/s.css\">",
+            "<link rel=\"stylesheet\" rel=\"preconnect\" href=\"https://evil.example\">",
+            "<link rel=\"preconnect\" href=\"/ok\" href=\"https://evil.example\">",
+            "<link rel=\"pre&#x63;onnect\" href=\"https://evil.example\">",
+            "<link rel=\"pre&#x63onnect\" href=\"https://evil.example\">",
+            "<link rel=\"dns&#45;prefetch\" href=\"//evil.example\">",
+            "<link rel=\"stylesheet&Tab;preconnect\" href=\"https://evil.example\">",
+            "<link rel=\"stylesheet&NewLine;preload\" href=\"https://evil.example\">",
+            "<link rel=\"stylesheet&unknown;\" href=\"https://evil.example\">",
+            "<link rel=\"preload\" as=\"image\" imagesrcset=\"/ok.png 1x, https://evil.example/b.png 2x\">",
+            "<link rel=\"preload\" as=\"image\" imagesrcset=\"//evil.example/a.png, /ok.png\">",
+            "<link rel=\"preconnect\" href=\"https://evil.example",
+            "<meta http-equiv=\"x-dns-prefetch-control\" content=\"on\">",
+            "<META HTTP-EQUIV=\"X-DNS-Prefetch-Control\" CONTENT=\" ON \">",
+            "<meta http-equiv=\"x-dns-prefetch-control\">",
+            "<meta http-equiv=\"x-dns-prefetch-control\" content=\"off\" content=\"on\">",
+            "<iframe srcdoc=\"<script type=module src='/x.js'></script>\">fallback</iframe>",
+            "<iframe src=\"about:blank\"></iframe>",
+            "<iframe srcdoc=\"x\"><link rel=\"preconnect\" href=\"https://evil.example\">",
+            "<frame src=\"about:blank\">",
+            "<fencedframe></fencedframe>",
+            "<embed src=\"about:blank\">",
+        ] {
+            assert_eq!(
+                sanitize_frame_html(hostile, Some(origin)),
+                "",
+                "expected stripped: {hostile}"
+            );
+        }
+
+        // Re-assembly prevention, HTML5 abrupt comment closes, rawtext isolation, foreign content,
+        // <object> fallback, and <a|area ping> stripping.
+        let reasm = sanitize_frame_html(
+            "<<link rel=\"preconnect\" href=\"https://evil.example\">link rel=\"preconnect\" href=\"https://evil.example\">",
+            Some(origin),
+        );
+        assert!(reasm.starts_with("&lt;link"), "got {reasm}");
+        assert!(!reasm.contains("<link"), "got {reasm}");
+        assert_eq!(
+            sanitize_frame_html(
+                "<!--><link rel=\"preconnect\" href=\"https://evil.example\">",
+                Some(origin)
+            ),
+            "<!-->"
+        );
+        assert_eq!(
+            sanitize_frame_html(
+                "<!---><link rel=\"dns-prefetch\" href=\"//evil.example\">",
+                Some(origin)
+            ),
+            "<!--->"
+        );
+        assert_eq!(
+            sanitize_frame_html(
+                "<!--x--!><link rel=\"prefetch\" href=\"https://evil.example\">",
+                Some(origin)
+            ),
+            "<!--x--!>"
+        );
+        assert_eq!(
+            sanitize_frame_html(
+                "<script>const x = \"<div title='\";</script><link rel=\"preconnect\" href=\"https://evil.example\"><p>ok</p>",
+                Some(origin)
+            ),
+            "<script>const x = \"<div title='\";</script><p>ok</p>"
+        );
+        assert_eq!(
+            sanitize_frame_html(
+                "<svg><style><link rel=\"preconnect\" href=\"https://evil.example\"></style></svg>",
+                Some(origin)
+            ),
+            "<svg><style></style></svg>"
+        );
+        assert_eq!(
+            sanitize_frame_html(
+                "<noscript><link rel=\"preconnect\" href=\"https://evil.example\"></noscript>",
+                Some(origin)
+            ),
+            "<noscript></noscript>"
+        );
+        assert_eq!(
+            sanitize_frame_html(
+                "<template><link rel=\"preconnect\" href=\"https://evil.example\"></template>",
+                Some(origin)
+            ),
+            "<template></template>"
+        );
+        assert_eq!(
+            sanitize_frame_html(
+                "<object data=\"about:blank\"><span>ok</span><link rel=\"preconnect\" href=\"https://evil.example\"></object>",
+                Some(origin)
+            ),
+            "<span>ok</span>"
+        );
+        assert_eq!(
+            sanitize_frame_html(
+                "<a href=\"/x\" ping=\"https://evil.example\" class=\"c\">go</a>",
+                Some(origin)
+            ),
+            "<a href=\"/x\" class=\"c\">go</a>"
+        );
+        assert_eq!(
+            sanitize_frame_html(
+                "<a ping=\"https://evil.example\"href=\"/x\">go</a>",
+                Some(origin)
+            ),
+            "<a href=\"/x\">go</a>"
+        );
+        assert_eq!(
+            sanitize_frame_html(
+                "<area href=\"/x\" PING=\"https://evil.example\">",
+                Some(origin)
+            ),
+            "<area href=\"/x\">"
+        );
+
+        // Self-origin links, benign markup, JSON data islands, and multi-byte UTF-8 stay verbatim.
+        for benign in [
+            "<link rel=\"stylesheet\" href=\"/assets/0123456789abcdef/ui/theme.css\" crossorigin>",
+            "<link rel=\"stylesheet\" href=\"./style.css\">",
+            "<link rel=\"stylesheet\" href=\"../style.css\">",
+            "<link rel=\"stylesheet\" href=\"style.css\">",
+            "<link rel=\"preload\" as=\"style\" href=\"/assets/a.css?x=1&amp;y=2\">",
+            "<link rel=\"preload\" as=\"style\" href=\"/assets/a.css?x=1&y=2\">",
+            "<link rel=\"preload\" as=\"style\" href=\"http://127.0.0.1:7700/assets/a.css\">",
+            "<link rel=\"modulepreload\" href=\"//127.0.0.1:7700/assets/m.js\">",
+            "<link rel=\"preload\" as=\"image\" imagesrcset=\"/ok.png 1x, /ok2.png 2x\">",
+            "<link rel=\"preconnect\" href=\"#top\">",
+            "<link rel=\"prefetch\" href=\"?v=1\">",
+            "<meta http-equiv=\"x-dns-prefetch-control\" content=\"off\">",
+            "<meta name=\"description\" content=\"hi\">",
+            "<script type=\"application/json\">{\"k\":\"v\",\"n\":1}</script>",
+            "<p data-note=\"café — 日本語\">hello</p>",
+            "<div title=\"<link rel='preconnect' href='https://evil.example'>\">t</div>",
+        ] {
+            assert_eq!(
+                sanitize_frame_html(benign, Some(origin)),
+                benign,
+                "expected preserved: {benign}"
+            );
+        }
+
+        // Default-port normalization (and malformed trailing colon rejection).
+        let http80 = "<link rel=\"preconnect\" href=\"http://Example.COM:80/a.css\">";
+        assert_eq!(sanitize_frame_html(http80, Some("http://example.com")), http80);
+        let https443 = "<link rel=\"preconnect\" href=\"https://example.com:443/a.css\">";
+        assert_eq!(sanitize_frame_html(https443, Some("https://example.com")), https443);
+        let empty_port = "<link rel=\"preconnect\" href=\"http://example.com:/a.css\">";
+        assert_eq!(sanitize_frame_html(empty_port, Some("http://example.com")), empty_port);
+        let ipv6_empty = "<link rel=\"preconnect\" href=\"http://[::1]:/a.css\">";
+        assert_eq!(sanitize_frame_html(ipv6_empty, Some("http://[::1]")), ipv6_empty);
+        assert_eq!(
+            sanitize_frame_html(
+                "<link rel=\"preconnect\" href=\"http://example.com:80:/a.css\">",
+                Some("http://example.com")
+            ),
+            ""
+        );
+        assert_eq!(
+            sanitize_frame_html(
+                "<link rel=\"preconnect\" href=\"http://127.0.0.1:7700:/a.css\">",
+                Some(origin)
+            ),
+            ""
+        );
+        assert_eq!(
+            sanitize_frame_html(
+                "<link rel=\"preconnect\" href=\"http://[::1]:7700:/a.css\">",
+                Some("http://[::1]:7700")
+            ),
+            ""
+        );
+
+        // Foreign-content <![CDATA[...]]> and HTML5 <script> double-escaped state cannot
+        // desynchronize trailing attribute quotes to hide <link> or <iframe>.
+        assert_eq!(
+            sanitize_frame_html(
+                "<svg><![CDATA[><a title=\"]]></svg><link rel=preconnect href=https://evil.example>\">",
+                Some(origin)
+            ),
+            "<svg><![CDATA[><a title=\"]]></svg>\">"
+        );
+        assert_eq!(
+            sanitize_frame_html(
+                "<svg><![CDATA[><a title=\"]]></svg><iframe srcdoc='x'></iframe>\">",
+                Some(origin)
+            ),
+            "<svg><![CDATA[><a title=\"]]></svg>\">"
+        );
+        assert_eq!(
+            sanitize_frame_html(
+                "<![CDATA[><link rel=preconnect href=https://evil.example>]]>",
+                Some(origin)
+            ),
+            "<![CDATA[>]]>"
+        );
+        assert_eq!(
+            sanitize_frame_html(
+                "<![CDATA[<a title=\"><link rel=preconnect href=https://evil.example>\"]]>",
+                Some(origin)
+            ),
+            "<![CDATA[<a title=\">\"]]>"
+        );
+        assert_eq!(
+            sanitize_frame_html(
+                "<![CDATA[><a title=\"]]><a title=\"><link rel=preconnect href=https://evil.example>",
+                Some(origin)
+            ),
+            "<![CDATA[><a title=\"]]><a title=\">"
+        );
+        assert_eq!(
+            sanitize_frame_html(
+                "<svg><![CDATA[><a title=\"]]></svg><![CDATA[><link rel=preconnect href=https://evil.example>]]>\">",
+                Some(origin)
+            ),
+            "<svg><![CDATA[><a title=\"]]></svg><![CDATA[>]]>\">"
+        );
+        assert_eq!(
+            sanitize_frame_html(
+                "<script><!--<script></script><a title=\"</script><link rel=preconnect href=https://evil.example>\">",
+                Some(origin)
+            ),
+            "<script><!--<script></script><a title=\"</script>\">"
+        );
+        assert_eq!(
+            sanitize_frame_html(
+                "<script><!--<script></script><a title=\"</script><iframe srcdoc='x'></iframe>\">",
+                Some(origin)
+            ),
+            "<script><!--<script></script><a title=\"</script>\">"
+        );
+        assert_eq!(
+            sanitize_frame_html(
+                "<script><!--<script>--></script><link rel=preconnect href=https://evil.example>",
+                Some(origin)
+            ),
+            "<script><!--<script>--></script>"
+        );
+        assert_eq!(
+            sanitize_frame_html(
+                "<script><!--><script></script><link rel=preconnect href=https://evil.example>",
+                Some(origin)
+            ),
+            "<script><!--><script></script>"
+        );
+        assert_eq!(
+            sanitize_frame_html(
+                "<script><!---><script></script><link rel=preconnect href=https://evil.example>",
+                Some(origin)
+            ),
+            "<script><!---><script></script>"
+        );
+
+        // Many unclosed rawtext/CDATA tags stay linear-time and still strip a trailing hint.
+        let mut many = "<script>".repeat(5_000);
+        let expected = many.clone();
+        many.push_str("<link rel=\"preconnect\" href=\"https://evil.example\">");
+        assert_eq!(sanitize_frame_html(&many, Some(origin)), expected);
+        let mut many_cdata = "<![CDATA[>".repeat(5_000);
+        let expected_cdata = many_cdata.clone();
+        many_cdata.push_str("<link rel=\"preconnect\" href=\"https://evil.example\">");
+        assert_eq!(sanitize_frame_html(&many_cdata, Some(origin)), expected_cdata);
+
+        // Rendered document: <meta> off, bootstrap strictly precedes guest modules & <body>,
+        // locks all WebRTC/worker globals, and strips external <link> while keeping theme.css.
+        let m = embedded_asset_manifest();
+        let html = render_frame_document(&FrameDocumentSpec {
+            origin,
+            manifest: m,
+            csp_nonce: "AAAAAAAAAAAAAAAAAAAAAA==",
+            init_nonce: &"d".repeat(32),
+            protocol: FrameProtocol::Imp,
+            title: "Egress",
+            src_html: "<link rel=\"preconnect\" href=\"https://evil.example\"><link rel=\"dns-prefetch\" href=\"//evil.example\"><LINK REL=\"Stylesheet Preconnect\" HREF=\"https://evil.example\"><iframe srcdoc=\"x\"></iframe><p id=\"ok\">hi</p>",
+            src_module: Some("window.__guest = 1;"),
+            src_url: Some("http://127.0.0.1:7700/assets/0123456789abcdef/ui/core/reactive.js"),
+        });
+        assert!(html.contains("<meta http-equiv=\"x-dns-prefetch-control\" content=\"off\">"));
+        assert!(html.contains("ui/theme.css\" crossorigin>"));
+        assert!(!html.contains("evil.example"), "external hint leaked: {html}");
+        assert!(!html.contains("<iframe"), "iframe leaked: {html}");
+        assert!(html.contains("<body><p id=\"ok\">hi</p></body>"));
+        let boot_pos = html.find("'RTCPeerConnection'").expect("bootstrap WebRTC lock");
+        let mod_pos = html.find("<script type=\"module\"").expect("guest module tag");
+        let body_pos = html.find("<body>").expect("body tag");
+        assert!(boot_pos < mod_pos && mod_pos < body_pos);
+        let js = render_bootstrap_js(origin, &"d".repeat(32), FrameProtocol::Imp);
+        for sym in [
+            "RTCPeerConnection",
+            "webkitRTCPeerConnection",
+            "mozRTCPeerConnection",
+            "RTCIceCandidate",
+            "RTCSessionDescription",
+            "RTCIceTransport",
+            "Worker",
+            "SharedWorker",
+            "contentWindow",
+            "contentDocument",
+            "configurable:false",
+        ] {
+            assert!(js.contains(sym), "bootstrap missing {sym}");
+        }
+        assert!(!js.contains("<!--"));
+        assert!(!js.to_ascii_lowercase().contains("</script"));
+
+        // Static frame template also stamps x-dns-prefetch-control: off and strips external hints.
+        let tpl = b"<!doctype html><link rel=\"stylesheet\" href=\"/local.css\"><link rel=\"preconnect\" href=\"https://evil.example\"><iframe srcdoc=\"x\"></iframe><script nonce=\"__IMP_CSP_NONCE__\">/*ok*/</script>";
+        let resp = render_static_frame_template(tpl).expect("render static frame template");
+        assert_eq!(resp.headers()["x-dns-prefetch-control"], "off");
+        assert_eq!(resp.headers()["referrer-policy"], "no-referrer");
+        assert_eq!(resp.headers()["permissions-policy"], PERMISSIONS_POLICY);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let body_str = String::from_utf8(body_bytes.to_vec()).unwrap();
+        assert!(body_str.contains("href=\"/local.css\""));
+        assert!(!body_str.contains("evil.example"));
+        assert!(!body_str.contains("<iframe"));
+        assert!(!body_str.contains("__IMP_CSP_NONCE__"));
     }
 }

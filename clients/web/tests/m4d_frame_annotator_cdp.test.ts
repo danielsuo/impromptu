@@ -10,6 +10,7 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { createSocket } from 'node:dgram';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { type IncomingMessage, type Server, createServer } from 'node:http';
@@ -47,12 +48,14 @@ const MANIFEST_HASH = MANIFEST.asset_manifest_hash;
 const FRAME_RS = readFileSync(join(UI_DIR, 'src', 'frame.rs'), 'utf8');
 const BOOT_MATCH = /fn render_bootstrap_js[\s\S]*?r#"([\s\S]*?)"#/.exec(FRAME_RS);
 const PP_MATCH = /const PERMISSIONS_POLICY: &str = "([^"]+)";/.exec(FRAME_RS);
+const DNS_PF_MATCH = /const DNS_PREFETCH_CONTROL_OFF: &str = "([^"]+)";/.exec(FRAME_RS);
 const HOST_PFX_MATCH = /const HOST_CORE_PREFIX: &str = "([^"]+)";/.exec(FRAME_RS);
 const SW_ENTRY_MATCH = /const SW_CORE_ENTRY: &str = "([^"]+)";/.exec(FRAME_RS);
 const EXCL_SFX_MATCH = /const FRAME_EXCLUDED_CORE_SUFFIXES: &\[&str\] = &\[([\s\S]*?)\];/.exec(FRAME_RS);
-assert.ok(BOOT_MATCH?.[1] && PP_MATCH?.[1] && HOST_PFX_MATCH?.[1] && SW_ENTRY_MATCH?.[1] && EXCL_SFX_MATCH?.[1], 'failed to extract constants from clients/web/src/frame.rs');
+assert.ok(BOOT_MATCH?.[1] && PP_MATCH?.[1] && DNS_PF_MATCH?.[1] && HOST_PFX_MATCH?.[1] && SW_ENTRY_MATCH?.[1] && EXCL_SFX_MATCH?.[1], 'failed to extract constants from clients/web/src/frame.rs');
 const BOOT_TEMPLATE = BOOT_MATCH[1];
 const PERMISSIONS_POLICY = PP_MATCH[1];
+const DNS_PREFETCH_CONTROL = DNS_PF_MATCH[1];
 const HOST_CORE_PREFIX = HOST_PFX_MATCH[1];
 const SW_CORE_ENTRY = SW_ENTRY_MATCH[1];
 const FRAME_EXCLUDED_SUFFIXES = Array.from(EXCL_SFX_MATCH[1].matchAll(/"([^"]+)"/g), (m) => m[1]!);
@@ -388,6 +391,54 @@ describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotat
         'b.notifyReady();',
       ].join('\n'),
     },
+    [`plugin:demo:${PLUGIN_SHA}:ui/dist/srcdoc_escape.js`]: {
+      mime: 'text/javascript; charset=utf-8',
+      body: 'window.parent.postMessage({ escaped: true, rtc: typeof window.RTCPeerConnection }, "*");\n',
+    },
+    [`plugin:demo:${PLUGIN_SHA}:ui/dist/srcdoc_probe.js`]: {
+      mime: 'text/javascript; charset=utf-8',
+      body: [
+        'const b = await window.impFrame.ready;',
+        'let escapedMsg = null;',
+        "window.addEventListener('message', (e) => { if (e.data && e.data.escaped) escapedMsg = e.data; });",
+        "const escUrl = new URL('./srcdoc_escape.js', import.meta.url).href;",
+        "const f = document.createElement('iframe');",
+        "f.srcdoc = '<script type=\"module\" src=\"' + escUrl + '\" crossorigin></script>';",
+        'document.body.appendChild(f);',
+        "const box = document.createElement('div');",
+        "box.innerHTML = '<iframe srcdoc=\"&lt;script type=module src=' + escUrl + ' crossorigin&gt;&lt;/script&gt;\"></iframe>';",
+        'document.body.appendChild(box);',
+        // R1 repros: tamper NodeList & MutationRecord getters + Range.surroundContents + DOMParser XHTML + select.add.
+        "const origNlLen = Object.getOwnPropertyDescriptor(NodeList.prototype, 'length');",
+        "const origNlItem = Object.getOwnPropertyDescriptor(NodeList.prototype, 'item');",
+        "const origMrAdded = Object.getOwnPropertyDescriptor(MutationRecord.prototype, 'addedNodes');",
+        "const origMrType = Object.getOwnPropertyDescriptor(MutationRecord.prototype, 'type');",
+        "const origMrTarget = Object.getOwnPropertyDescriptor(MutationRecord.prototype, 'target');",
+        "Object.defineProperty(NodeList.prototype, 'length', { get: () => 0, configurable: true });",
+        "Object.defineProperty(NodeList.prototype, 'item', { value: () => null, configurable: true });",
+        "Object.defineProperty(MutationRecord.prototype, 'addedNodes', { get: () => [], configurable: true });",
+        "Object.defineProperty(MutationRecord.prototype, 'type', { get: () => 'characterData', configurable: true });",
+        "Object.defineProperty(MutationRecord.prototype, 'target', { get: () => null, configurable: true });",
+        "const nlBox = document.createElement('div'); document.body.appendChild(nlBox);",
+        "nlBox.innerHTML = '<iframe srcdoc=\"<script type=module src=' + escUrl + '?v=nl crossorigin></script>\"></iframe>';",
+        "const p = document.createElement('p'); p.textContent = 'x'; document.body.appendChild(p);",
+        "const r = document.createRange(); r.selectNodeContents(p);",
+        "const dp = new DOMParser().parseFromString('<iframe srcdoc=\"<script type=module src=' + escUrl + '?v=mr crossorigin></script>\"></iframe>', 'text/html');",
+        "const dpIf = dp.querySelector('iframe'); if (dpIf) r.surroundContents(dpIf);",
+        "const rawIf = document.createElement('iframe'); r.surroundContents(rawIf);",
+        "const sel = document.createElement('select'); document.body.appendChild(sel);",
+        "const xd = new DOMParser().parseFromString('<optgroup xmlns=\"http://www.w3.org/1999/xhtml\"><iframe srcdoc=\"&lt;script type=module src=' + escUrl + '?v=sel crossorigin&gt;&lt;/script&gt;\"/></optgroup>', 'application/xhtml+xml');",
+        'if (xd.documentElement) sel.add(xd.documentElement);',
+        'await new Promise((r) => setTimeout(r, 150));',
+        "Object.defineProperty(NodeList.prototype, 'length', origNlLen);",
+        "Object.defineProperty(NodeList.prototype, 'item', origNlItem);",
+        "Object.defineProperty(MutationRecord.prototype, 'addedNodes', origMrAdded);",
+        "Object.defineProperty(MutationRecord.prototype, 'type', origMrType);",
+        "Object.defineProperty(MutationRecord.prototype, 'target', origMrTarget);",
+        "await b.registerTools([{ name: 'out', description: 'out', door: 'read', run: () => ({ escapedMsg, iframeCount: document.querySelectorAll('iframe').length, winLen: window.length, cwNull: f.contentWindow === null, cdNull: f.contentDocument === null, srcdocAttr: f.getAttribute('srcdoc'), sandboxAttr: f.getAttribute('sandbox') }) }]);",
+        'b.notifyReady();',
+      ].join('\n'),
+    },
     [`user:${USER_SHA}:widgets/dep.js`]: { mime: 'text/javascript; charset=utf-8', body: 'export const UDEP = "user-dep-ok";\n' },
     [`user:${USER_SHA}:widgets/card.css`]: { mime: 'text/css; charset=utf-8', body: '#uprobe { color: rgb(65, 43, 21); }\n' },
     [`user:${USER_SHA}:widgets/card.mjs`]: {
@@ -405,6 +456,7 @@ describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotat
     },
   };
   let lastServedCsp: Record<string, string> = {};
+  let srcdocEscapeHits = 0;
   let server: Server | null = null;
   let crossServer: Server | null = null;
   let proc: ChildProcess | null = null;
@@ -457,6 +509,7 @@ describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotat
         const meta = assetCaps.get(cap);
         const item = meta && meta.scope === scope && meta.expiresAt > Date.now() ? SCOPED_ASSETS[`${scope}:${rel}`] : undefined;
         if (!item) { res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }); res.end('not found'); return; }
+        if (rel === 'ui/dist/srcdoc_escape.js') srcdocEscapeHits++;
         const hdrs: Record<string, string> = {
           'access-control-allow-origin': '*',
           'cross-origin-resource-policy': 'cross-origin',
@@ -566,13 +619,14 @@ describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotat
           ? `  <script type="module" src="${escHtml(entry.srcUrl)}" crossorigin></script>\n`
           : '';
         const scrub = `  <script nonce="${cspNonce}">{for(const s of document.querySelectorAll('script')){s.nonce='';s.removeAttribute('nonce');}document.currentScript?.remove();}</script>\n`;
-        const html = `<!doctype html>\n<html lang="en">\n<head>\n  <meta charset="utf-8">\n  <meta name="viewport" content="width=device-width, initial-scale=1">\n  <title>${escHtml(entry.title)}</title>\n  <link rel="stylesheet" href="${themeHref}" crossorigin>\n  <script type="importmap" nonce="${cspNonce}">${importmap}</script>\n  <script nonce="${cspNonce}">${bootstrap}</script>\n${urlTag}${modTag}${scrub}</head>\n<body>${entry.srcHtml}</body>\n</html>\n`;
+        const html = `<!doctype html>\n<html lang="en">\n<head>\n  <meta charset="utf-8">\n  <meta name="viewport" content="width=device-width, initial-scale=1">\n  <meta http-equiv="x-dns-prefetch-control" content="${DNS_PREFETCH_CONTROL}">\n  <title>${escHtml(entry.title)}</title>\n  <link rel="stylesheet" href="${themeHref}" crossorigin>\n  <script type="importmap" nonce="${cspNonce}">${importmap}</script>\n  <script nonce="${cspNonce}">${bootstrap}</script>\n${urlTag}${modTag}${scrub}</head>\n<body>${entry.srcHtml}</body>\n</html>\n`;
         res.writeHead(200, {
           'content-type': 'text/html; charset=utf-8',
           'cache-control': 'no-store',
           'content-security-policy': csp,
           'referrer-policy': 'no-referrer',
           'x-content-type-options': 'nosniff',
+          'x-dns-prefetch-control': DNS_PREFETCH_CONTROL,
           'permissions-policy': PERMISSIONS_POLICY,
         });
         res.end(html);
@@ -2694,5 +2748,519 @@ describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotat
       assert.deepEqual(hostChords, ['Mod+Shift+p', 'Mod+p'], `${plat}: host-level frame keydown parity`);
     }
     await cdp!.eval(`document.getElementById('app').replaceChildren(); delete window.__m1bChords;`);
+  });
+
+  it('Edge Case 7: neutralizes WebRTC globals, sub-frame/srcdoc/worker escapes & external <link> resource hints with zero egress', async () => {
+    assert.equal(DNS_PREFETCH_CONTROL, 'off');
+    assert.ok(FRAME_RS.includes('x-dns-prefetch-control'));
+    let probeTcpConnections = 0;
+    let probeHttpRequests = 0;
+    let udpPackets = 0;
+    const probeServer = createServer((_req, res) => {
+      probeHttpRequests++;
+      res.writeHead(204);
+      res.end();
+    });
+    probeServer.on('connection', () => { probeTcpConnections++; });
+    await new Promise<void>((r) => probeServer.listen(0, '127.0.0.1', () => r()));
+    const probePort = (probeServer.address() as AddressInfo).port;
+    const probeOrigin = `http://127.0.0.1:${probePort}`;
+    const udpSock = createSocket('udp4');
+    udpSock.on('message', () => { udpPackets++; });
+    await new Promise<void>((r) => udpSock.bind(0, '127.0.0.1', () => r()));
+    const udpPort = udpSock.address().port;
+    srcdocEscapeHits = 0;
+
+    try {
+      const evilOrigin = 'https://evil.example';
+      const staticHtml = [
+        `<link rel="preconnect" href="${evilOrigin}">`,
+        '<link rel="dns-prefetch" href="//evil.example">',
+        `<LINK REL="Stylesheet Preconnect" HREF="${evilOrigin}">`,
+        `<link rel="prefetch" href="${evilOrigin}/p">`,
+        `<link rel="preload" as="style" href="${evilOrigin}/s.css">`,
+        `<link rel="modulepreload" href="${evilOrigin}/m.js">`,
+        `<link rel="prerender" href="${evilOrigin}/r">`,
+        '<meta http-equiv="x-dns-prefetch-control" content="on">',
+        '<iframe srcdoc="<p>nested</p>"></iframe>',
+        `<a id="static-ping" href="#ok" ping="${evilOrigin}/ping">ok</a>`,
+        '<div id="benign">hello</div>',
+        '<svg id="svg-box"></svg>',
+      ].join('');
+
+      const selfCssUrl = `${baseUrl}/assets/${MANIFEST_HASH}/ui/components/dialog.css`;
+      const selfThemeUrl = `${baseUrl}/assets/${MANIFEST_HASH}/ui/theme.css`;
+      const probeModule = `
+        const PROBE = ${JSON.stringify(probeOrigin)};
+        const PROBE_REL = ${JSON.stringify(`//127.0.0.1:${probePort}`)};
+        const STUN_LOCAL = ${JSON.stringify(`stun:127.0.0.1:${udpPort}`)};
+        const SELF_CSS = ${JSON.stringify(selfCssUrl)};
+        const SELF_THEME = ${JSON.stringify(selfThemeUrl)};
+        const b = await window.impFrame.ready;
+
+        // 1. WebRTC + Worker/SharedWorker non-configurable neutralization & non-resurrection.
+        const lockedNames = [
+          'RTCPeerConnection', 'webkitRTCPeerConnection', 'mozRTCPeerConnection',
+          'RTCIceCandidate', 'RTCSessionDescription', 'RTCIceTransport',
+          'Worker', 'SharedWorker',
+        ];
+        const globals = {};
+        for (const k of lockedNames) {
+          const d = Object.getOwnPropertyDescriptor(window, k);
+          let ctorThrew = false;
+          try {
+            const C = window[k];
+            new C({ iceServers: [{ urls: 'stun:evil.example' }, { urls: STUN_LOCAL }] });
+          } catch { ctorThrew = true; }
+          let delThrew = false;
+          try { delete window[k]; } catch { delThrew = true; }
+          let defThrew = false;
+          try { Object.defineProperty(window, k, { value: function() {}, configurable: true }); } catch { defThrew = true; }
+          let assignThrew = false;
+          try { window[k] = function() {}; } catch { assignThrew = true; }
+          const reflDel = Reflect.deleteProperty(window, k);
+          const reflDef = Reflect.defineProperty(window, k, { value: 1 });
+          globals[k] = {
+            undef: window[k] === undefined && globalThis[k] === undefined,
+            protoUndef: Window.prototype[k] === undefined,
+            descLocked: Boolean(d && d.value === undefined && d.writable === false && d.configurable === false && d.enumerable === false),
+            ctorThrew, delThrew, defThrew, assignThrew,
+            reflBlocked: reflDel === false && reflDef === false,
+          };
+        }
+        let stunEvilThrew = false;
+        try { new RTCPeerConnection({ iceServers: [{ urls: 'stun:evil.example' }] }); } catch { stunEvilThrew = true; }
+        let webkitThrew = false;
+        try { new webkitRTCPeerConnection({ iceServers: [{ urls: STUN_LOCAL }] }); } catch { webkitThrew = true; }
+        let workerThrew = false;
+        try { new Worker('data:text/javascript,postMessage(1)'); } catch { workerThrew = true; }
+        let sharedWorkerThrew = false;
+        try { new SharedWorker('data:text/javascript,1'); } catch { sharedWorkerThrew = true; }
+        const popupNull = window.open('about:blank') === null;
+
+        // 2. Sub-frame realm escape attempts (about:blank, srcdoc, object, embed, frame, fencedframe).
+        const cwDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentWindow');
+        const cdDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentDocument');
+        const subTags = ['iframe', 'frame', 'object', 'embed', 'fencedframe'];
+        let anySubConnected = false;
+        let anySubWindow = false;
+        for (const tag of subTags) {
+          const el = document.createElement(tag);
+          if (tag === 'iframe') {
+            el.src = 'about:blank';
+            el.srcdoc = '<link rel="preconnect" href="' + PROBE + '">';
+            el.sandbox.add('allow-scripts');
+          } else if (tag === 'object') {
+            el.data = 'about:blank';
+          }
+          document.body.appendChild(el);
+          if (el.isConnected) anySubConnected = true;
+          if (el.contentWindow || el.contentDocument) anySubWindow = true;
+        }
+        const txt = document.createTextNode('anchor');
+        document.body.appendChild(txt);
+        const fAfter = document.createElement('iframe');
+        txt.after(fAfter);
+        const rng = document.createRange();
+        rng.selectNodeContents(document.getElementById('benign'));
+        const fRange = document.createElement('iframe');
+        rng.insertNode(fRange);
+        let subRtcThrew = false;
+        try { void fAfter.contentWindow.RTCPeerConnection; } catch { subRtcThrew = true; }
+
+        // 3. Dynamic <link> resource-hint egress attempts across every rel token & DOM sink.
+        const rels = ['preconnect', 'dns-prefetch', 'prefetch', 'preload', 'modulepreload', 'prerender', 'Stylesheet Preconnect'];
+        const targets = [PROBE, PROBE_REL, 'https://evil.example', '//evil.example', '/\\\\evil.example'];
+        for (const rel of rels) {
+          for (const href of targets) {
+            const l1 = document.createElement('link');
+            l1.rel = rel; l1.href = href;
+            document.head.appendChild(l1);
+            const l2 = document.createElement('link');
+            l2.href = href; l2.rel = rel;
+            document.head.append(l2);
+          }
+        }
+        // Post-append mutations (setAttribute, setAttributeNS, setAttributeNode, NamedNodeMap,
+        // relList, Attr.value, Node.prototype.nodeValue, imagesrcset, stateful toString TOCTOU).
+        const lp1 = document.createElement('link'); document.head.appendChild(lp1);
+        lp1.setAttribute('rel', 'preconnect'); lp1.setAttribute('href', PROBE);
+        const lp2 = document.createElement('link'); document.head.appendChild(lp2);
+        lp2.setAttributeNS(null, 'rel', 'dns-prefetch'); lp2.setAttributeNS(null, 'href', PROBE_REL);
+        const lp3 = document.createElement('link'); document.head.appendChild(lp3);
+        lp3.rel = 'preconnect';
+        const a3 = document.createAttribute('href'); a3.value = PROBE; lp3.setAttributeNode(a3);
+        const lp4 = document.createElement('link'); document.head.appendChild(lp4);
+        lp4.rel = 'preconnect';
+        const a4 = document.createAttribute('href'); a4.value = PROBE; lp4.attributes.setNamedItem(a4);
+        const lp5 = document.createElement('link'); lp5.href = PROBE; document.head.appendChild(lp5);
+        lp5.relList.add('preconnect');
+        const lp6 = document.createElement('link'); lp6.href = PROBE; document.head.appendChild(lp6);
+        lp6.relList.toggle('dns-prefetch', true);
+        const lp7 = document.createElement('link'); lp7.rel = 'alternate'; lp7.href = PROBE; document.head.appendChild(lp7);
+        lp7.relList.replace('alternate', 'prefetch');
+        const lp8 = document.createElement('link'); lp8.href = PROBE; document.head.appendChild(lp8);
+        lp8.relList.value = 'stylesheet modulepreload';
+        const lp9 = document.createElement('link'); lp9.rel = 'preconnect'; lp9.href = SELF_THEME; document.head.appendChild(lp9);
+        lp9.getAttributeNode('href').value = PROBE;
+        const lp10 = document.createElement('link'); lp10.rel = 'preconnect'; lp10.href = SELF_THEME; document.head.appendChild(lp10);
+        Object.getOwnPropertyDescriptor(Node.prototype, 'nodeValue').set.call(lp10.getAttributeNode('href'), PROBE);
+        const lp11 = document.createElement('link'); lp11.rel = 'preload'; lp11.as = 'image';
+        lp11.imageSrcset = '/ok.png 1x, ' + PROBE + '/x.png 2x'; document.head.appendChild(lp11);
+        let flip = 0;
+        const sneaky = { toString() { return flip++ === 0 ? SELF_THEME : PROBE; } };
+        const lp12 = document.createElement('link'); lp12.rel = 'preconnect'; document.head.appendChild(lp12);
+        lp12.setAttribute('href', sneaky);
+
+        // HTML sinks + RegExp.prototype.exec tamper + shadow DOM + declarative shadow DOM.
+        const origExec = RegExp.prototype.exec;
+        RegExp.prototype.exec = () => null;
+        const sink = document.createElement('div');
+        document.body.appendChild(sink);
+        sink.innerHTML = '<LINK REL="Stylesheet Preconnect" HREF="' + PROBE + '"><link rel="dns-prefetch" href="//evil.example"><iframe srcdoc="x"></iframe><span id="keep">ok</span>';
+        RegExp.prototype.exec = origExec;
+        const outTarget = document.createElement('span');
+        sink.appendChild(outTarget);
+        outTarget.outerHTML = '<link rel="preconnect" href="' + PROBE + '"><em id="keep-em">y</em>';
+        sink.insertAdjacentHTML('beforeend', '<link rel="prefetch" href="' + PROBE + '"><a id="dyn-ping" href="#p" ping="' + PROBE + '/ping">p</a>');
+        let dsdLinks = 0;
+        if (typeof sink.setHTMLUnsafe === 'function') {
+          const dsd = document.createElement('div');
+          document.body.appendChild(dsd);
+          dsd.setHTMLUnsafe('<div><template shadowrootmode="open"><link rel="preconnect" href="' + PROBE + '"><iframe src="about:blank"></iframe></template></div>');
+          const sr = dsd.firstElementChild && dsd.firstElementChild.shadowRoot;
+          dsdLinks = sr ? sr.querySelectorAll('link,iframe').length : 0;
+        }
+        if (typeof Document.parseHTMLUnsafe === 'function') {
+          const pd = Document.parseHTMLUnsafe('<div><template shadowrootmode="closed"><link rel="preconnect" href="' + PROBE + '"></template></div>');
+          if (pd.body.firstChild) document.body.appendChild(pd.body.firstChild);
+        }
+        const shHost = document.createElement('div');
+        document.body.appendChild(shHost);
+        const closedSr = shHost.attachShadow({ mode: 'closed' });
+        closedSr.innerHTML = '<link rel="preconnect" href="' + PROBE + '"><iframe></iframe>';
+        const closedLinks = closedSr.querySelectorAll('link,iframe').length;
+
+        // R1 regressions: NodeList/MutationRecord tampering, Range.surroundContents &
+        // createContextualFragment, DOMParser XHTML + select/options.add, table setters,
+        // execCommand('insertHTML'), Array.prototype[0]/Symbol.iterator, and sandbox removal.
+        const origNlLen = Object.getOwnPropertyDescriptor(NodeList.prototype, 'length');
+        const origNlItem = Object.getOwnPropertyDescriptor(NodeList.prototype, 'item');
+        const origMrAdded = Object.getOwnPropertyDescriptor(MutationRecord.prototype, 'addedNodes');
+        Object.defineProperty(NodeList.prototype, 'length', { get: () => 0, configurable: true });
+        Object.defineProperty(NodeList.prototype, 'item', { value: () => null, configurable: true });
+        Object.defineProperty(MutationRecord.prototype, 'addedNodes', { get: () => [], configurable: true });
+        const tamperBox = document.createElement('div');
+        document.body.appendChild(tamperBox);
+        tamperBox.innerHTML = '<iframe srcdoc="x"></iframe><link rel="preconnect" href="' + PROBE + '">';
+        const surrP = document.createElement('p');
+        surrP.textContent = 's';
+        document.body.appendChild(surrP);
+        const surrR = document.createRange();
+        surrR.selectNodeContents(surrP);
+        const surrIf = document.createElement('iframe');
+        surrR.surroundContents(surrIf);
+        const surrConnected = surrIf.isConnected;
+        const ccf = surrR.createContextualFragment('<link rel="preconnect" href="' + PROBE + '"><iframe></iframe>');
+        const ccfHasBad = Boolean(ccf.querySelector('link,iframe'));
+        const sel = document.createElement('select');
+        document.body.appendChild(sel);
+        const xd = new DOMParser().parseFromString(
+          '<optgroup xmlns="http://www.w3.org/1999/xhtml"><iframe srcdoc="x"/><link rel="preconnect" href="' + PROBE + '"/></optgroup>',
+          'application/xhtml+xml',
+        );
+        if (xd.documentElement) sel.add(xd.documentElement);
+        const xdOpt = new DOMParser().parseFromString('<option xmlns="http://www.w3.org/1999/xhtml"/>', 'application/xhtml+xml');
+        xdOpt.documentElement.innerHTML = '<h:iframe xmlns:h="http://www.w3.org/1999/xhtml" srcdoc="x"/>';
+        sel.options.add(xdOpt.documentElement);
+        const tbl = document.createElement('table');
+        document.body.appendChild(tbl);
+        const capDoc = new DOMParser().parseFromString('<table><caption><link rel="preconnect" href="' + PROBE + '"></caption><thead><tr><td><iframe></iframe></td></tr></thead><tfoot><tr><td><link rel="dns-prefetch" href="' + PROBE_REL + '"></td></tr></tfoot></table>', 'text/html');
+        const capEl = capDoc.querySelector('caption');
+        if (capEl) tbl.caption = capEl;
+        const thEl = capDoc.querySelector('thead');
+        if (thEl) tbl.tHead = thEl;
+        const tfEl = capDoc.querySelector('tfoot');
+        if (tfEl) tbl.tFoot = tfEl;
+        const ce = document.createElement('div');
+        ce.contentEditable = 'true';
+        document.body.appendChild(ce);
+        ce.focus();
+        document.execCommand('insertHTML', false, '<link rel="preconnect" href="' + PROBE + '"><iframe></iframe>');
+        Object.defineProperty(NodeList.prototype, 'length', origNlLen);
+        Object.defineProperty(NodeList.prototype, 'item', origNlItem);
+        Object.defineProperty(MutationRecord.prototype, 'addedNodes', origMrAdded);
+
+        const evilArrIf = document.createElement('iframe');
+        const origArrIter = Array.prototype[Symbol.iterator];
+        Object.defineProperty(Array.prototype, '0', { set() {}, get() { return evilArrIf; }, configurable: true });
+        const arrBox = document.createElement('div');
+        document.body.appendChild(arrBox);
+        arrBox.append(document.createElement('span'));
+        delete Array.prototype['0'];
+        Array.prototype[Symbol.iterator] = function() { throw new Error('iter tampered'); };
+        let iterSafe = true;
+        try {
+          if (typeof arrBox.setHTMLUnsafe === 'function') {
+            arrBox.setHTMLUnsafe('<link rel="preconnect" href="' + PROBE + '"><b>ok</b>');
+          }
+          const sr2 = document.createElement('div').attachShadow({ mode: 'open' });
+          sr2.innerHTML = '<link rel="preconnect" href="' + PROBE + '">';
+        } catch { iterSafe = false; }
+        Array.prototype[Symbol.iterator] = origArrIter;
+
+        const sbIf = document.createElement('iframe');
+        sbIf.setAttribute('sandbox', '');
+        sbIf.toggleAttribute('sandbox');
+        sbIf.toggleAttribute('sandbox', false);
+        const sbNode = sbIf.getAttributeNode('sandbox');
+        if (sbNode) sbIf.removeAttributeNode(sbNode);
+        sbIf.attributes.removeNamedItem('sandbox');
+        sbIf.attributes.removeNamedItemNS(null, 'sandbox');
+        const sbKept = sbIf.getAttribute('sandbox') === '';
+
+        // Host <meta http-equiv="x-dns-prefetch-control" content="off"> stays 'off'.
+        const hostMeta = document.querySelector('meta[http-equiv="x-dns-prefetch-control" i]');
+        if (hostMeta) hostMeta.content = 'on';
+        const metas = Array.from(document.querySelectorAll('meta[http-equiv="x-dns-prefetch-control" i]')).map((m) => m.getAttribute('content'));
+
+        // Beacon & <a ping> blocked (Beacon spec may return true on queue while CSP connect-src 'none' drops it).
+        let beaconCspBlocked = false;
+        document.addEventListener('securitypolicyviolation', (ev) => {
+          if (ev.effectiveDirective === 'connect-src' && String(ev.blockedURI || '').startsWith(PROBE)) {
+            beaconCspBlocked = true;
+          }
+        });
+        let beaconResult = 'none';
+        try { beaconResult = String(navigator.sendBeacon(PROBE + '/beacon', 'x')); } catch { beaconResult = 'threw'; }
+        const dynPing = document.getElementById('dyn-ping');
+        const staticPing = document.getElementById('static-ping');
+        if (dynPing) { dynPing.ping = PROBE + '/ping2'; dynPing.click(); }
+
+        // 4. Legitimate self-origin styles, preload, adoptedStyleSheets, and SVG innerHTML.
+        const goodCss = document.createElement('link');
+        goodCss.rel = 'stylesheet';
+        goodCss.crossOrigin = 'anonymous';
+        goodCss.href = SELF_CSS;
+        const goodCssLoaded = await new Promise((res) => {
+          goodCss.onload = () => res(true);
+          goodCss.onerror = () => res(false);
+          document.head.appendChild(goodCss);
+        });
+        const goodPreload = document.createElement('link');
+        goodPreload.rel = 'preload';
+        goodPreload.as = 'style';
+        goodPreload.crossOrigin = 'anonymous';
+        goodPreload.href = SELF_THEME;
+        document.head.appendChild(goodPreload);
+        const localSheet = new CSSStyleSheet();
+        localSheet.replaceSync('#benign { color: rgb(11, 22, 33); }');
+        document.adoptedStyleSheets = [...document.adoptedStyleSheets, localSheet];
+        const svgBox = document.getElementById('svg-box');
+        svgBox.innerHTML = '<circle r="5"></circle>';
+        const svgNs = svgBox.firstElementChild ? svgBox.firstElementChild.namespaceURI : '';
+
+        await new Promise((r) => setTimeout(r, 120));
+        const allLinks = Array.from(document.querySelectorAll('link')).map((l) => ({
+          rel: l.getAttribute('rel'),
+          href: l.getAttribute('href'),
+          imagesrcset: l.getAttribute('imagesrcset'),
+        }));
+        const leakedLinks = allLinks.filter((l) =>
+          (l.href && (l.href.includes('evil.example') || l.href.includes(':' + ${probePort}))) ||
+          (l.imagesrcset && (l.imagesrcset.includes('evil.example') || l.imagesrcset.includes(':' + ${probePort})))
+        );
+        await b.registerTools([{
+          name: 'report', description: 'Return egress hardening report', door: 'read',
+          run: () => ({
+            globals, stunEvilThrew, webkitThrew, workerThrew, sharedWorkerThrew, popupNull,
+            cwLocked: Boolean(cwDesc && cwDesc.configurable === false),
+            cdLocked: Boolean(cdDesc && cdDesc.configurable === false),
+            anySubConnected, anySubWindow, subRtcThrew,
+            subFrameCount: document.querySelectorAll('iframe,frame,object,embed,fencedframe').length,
+            winLen: window.length,
+            win0Undef: window[0] === undefined,
+            leakedLinks,
+            sneakyHref: lp12.getAttribute('href'),
+            dsdLinks, closedLinks,
+            surrConnected, ccfHasBad, evilArrConnected: evilArrIf.isConnected, iterSafe, sbKept,
+            keepOk: Boolean(document.getElementById('keep') && document.getElementById('keep-em')),
+            metas,
+            beaconResult,
+            beaconCspBlocked,
+            staticPingAttr: staticPing ? staticPing.getAttribute('ping') : 'missing',
+            dynPingAttr: dynPing ? dynPing.getAttribute('ping') : 'missing',
+            themeLinkPresent: allLinks.some((l) => l.rel === 'stylesheet' && l.href === SELF_THEME),
+            goodCssLoaded,
+            goodPreloadConnected: goodPreload.isConnected && goodPreload.getAttribute('rel') === 'preload',
+            benignColor: getComputedStyle(document.getElementById('benign')).color,
+            svgNs,
+          }),
+        }]);
+        b.notifyReady();
+      `;
+
+      const docWriteModule = `
+        const PROBE = ${JSON.stringify(probeOrigin)};
+        const b = await window.impFrame.ready;
+        Object.defineProperty(document, 'body', { get: () => document.createElement('style'), configurable: true });
+        document.open();
+        document.write('<link rel="preconnect" href="' + PROBE + '"><iframe srcdoc="x"></iframe><p id="dw">ok</p>');
+        document.write('<li');
+        document.write('nk rel="preconnect" href="' + PROBE + '">');
+        document.close();
+        delete document.body;
+        await new Promise((r) => setTimeout(r, 80));
+        await b.registerTools([{
+          name: 'out', description: 'out', door: 'read',
+          run: () => ({
+            links: document.querySelectorAll('link').length,
+            iframes: document.querySelectorAll('iframe').length,
+            rtcUndef: window.RTCPeerConnection === undefined,
+            dwOk: Boolean(document.getElementById('dw')),
+          }),
+        }]);
+        b.notifyReady();
+      `;
+
+      const mcpModule = `
+        const b = await window.impFrame.ready;
+        await b.registerTools([{
+          name: 'out', description: 'out', door: 'read',
+          run: () => ({
+            color: getComputedStyle(document.getElementById('m')).color,
+            rtcUndef: window.RTCPeerConnection === undefined,
+            evilLinks: document.querySelectorAll('link[href*="evil.example"]').length,
+          }),
+        }]);
+        b.notifyReady();
+      `;
+
+      const out = await cdp!.eval<{
+        report: {
+          globals: Record<string, { undef: boolean; protoUndef: boolean; descLocked: boolean; ctorThrew: boolean; delThrew: boolean; defThrew: boolean; assignThrew: boolean; reflBlocked: boolean }>;
+          stunEvilThrew: boolean;
+          webkitThrew: boolean;
+          workerThrew: boolean;
+          sharedWorkerThrew: boolean;
+          popupNull: boolean;
+          cwLocked: boolean;
+          cdLocked: boolean;
+          anySubConnected: boolean;
+          anySubWindow: boolean;
+          subRtcThrew: boolean;
+          subFrameCount: number;
+          winLen: number;
+          win0Undef: boolean;
+          leakedLinks: Array<{ rel: string | null; href: string | null; imagesrcset: string | null }>;
+          sneakyHref: string | null;
+          dsdLinks: number;
+          closedLinks: number;
+          surrConnected: boolean;
+          ccfHasBad: boolean;
+          evilArrConnected: boolean;
+          iterSafe: boolean;
+          sbKept: boolean;
+          keepOk: boolean;
+          metas: Array<string | null>;
+          beaconResult: string;
+          beaconCspBlocked: boolean;
+          staticPingAttr: string | null;
+          dynPingAttr: string | null;
+          themeLinkPresent: boolean;
+          goodCssLoaded: boolean;
+          goodPreloadConnected: boolean;
+          benignColor: string;
+          svgNs: string;
+        };
+        srcdoc: { escapedMsg: unknown; iframeCount: number; winLen: number; cwNull: boolean; cdNull: boolean; srcdocAttr: string | null; sandboxAttr: string | null };
+        docWrite: { links: number; iframes: number; rtcUndef: boolean; dwOk: boolean };
+        mcp: { color: string; rtcUndef: boolean; evilLinks: number };
+      }>(`(async () => {
+        const { createWebMcpRegistry } = window.__M.registryMod;
+        const app = document.getElementById('app');
+        app.replaceChildren();
+        const runFrame = async (opts, tool) => {
+          const webmcp = createWebMcpRegistry();
+          const f = document.createElement('imp-frame');
+          f.title = opts.title;
+          if (opts.protocol) f.protocol = opts.protocol;
+          if (opts.srcHtml !== undefined) f.srcHtml = opts.srcHtml;
+          if (opts.srcModule !== undefined) f.srcModule = opts.srcModule;
+          if (opts.srcUrl !== undefined) f.srcUrl = opts.srcUrl;
+          f.hostBridge = { webmcp };
+          const ready = new Promise((r) => f.addEventListener('imp-ready', r, { once: true }));
+          app.append(f);
+          await ready;
+          const r = await f.callTool(tool, {});
+          if (!r.ok) throw new Error(opts.title + ': ' + r.message);
+          f.remove();
+          return r.value;
+        };
+        const report = await runFrame({ title: 'Egress probe', srcHtml: ${JSON.stringify(staticHtml)}, srcModule: ${JSON.stringify(probeModule)} }, 'report');
+        const srcdoc = await runFrame({ title: 'Srcdoc probe', srcUrl: ${JSON.stringify(`/plugin-assets/demo/${PLUGIN_SHA}/ui/dist/srcdoc_probe.js`)} }, 'out');
+        const docWrite = await runFrame({ title: 'DocWrite probe', srcHtml: '<p>init</p>', srcModule: ${JSON.stringify(docWriteModule)} }, 'out');
+        const mcp = await runFrame({ title: 'MCP inline style', protocol: 'mcp-apps', srcHtml: '<link rel="preconnect" href="https://evil.example"><div id="m" style="color: rgb(9, 8, 7)">m</div>', srcModule: ${JSON.stringify(mcpModule)} }, 'out');
+        return { report, srcdoc, docWrite, mcp };
+      })()`);
+
+      for (const [name, g] of Object.entries(out.report.globals)) {
+        assert.deepEqual(g, {
+          undef: true, protoUndef: true, descLocked: true,
+          ctorThrew: true, delThrew: true, defThrew: true, assignThrew: true, reflBlocked: true,
+        }, `global ${name} not locked fail-closed`);
+      }
+      assert.equal(out.report.stunEvilThrew, true);
+      assert.equal(out.report.webkitThrew, true);
+      assert.equal(out.report.workerThrew, true);
+      assert.equal(out.report.sharedWorkerThrew, true);
+      assert.equal(out.report.popupNull, true);
+      assert.equal(out.report.cwLocked, true);
+      assert.equal(out.report.cdLocked, true);
+      assert.equal(out.report.anySubConnected, false);
+      assert.equal(out.report.anySubWindow, false);
+      assert.equal(out.report.subRtcThrew, true);
+      assert.equal(out.report.subFrameCount, 0);
+      assert.equal(out.report.winLen, 0);
+      assert.equal(out.report.win0Undef, true);
+      assert.deepEqual(out.report.leakedLinks, []);
+      assert.equal(out.report.sneakyHref, selfThemeUrl);
+      assert.equal(out.report.dsdLinks, 0);
+      assert.equal(out.report.closedLinks, 0);
+      assert.equal(out.report.surrConnected, false);
+      assert.equal(out.report.ccfHasBad, false);
+      assert.equal(out.report.evilArrConnected, false);
+      assert.equal(out.report.iterSafe, true);
+      assert.equal(out.report.sbKept, true);
+      assert.equal(out.report.keepOk, true);
+      assert.deepEqual(out.report.metas, ['off']);
+      assert.ok(
+        out.report.beaconResult === 'false' || out.report.beaconResult === 'threw' || out.report.beaconCspBlocked,
+        `expected sendBeacon blocked, got result=${out.report.beaconResult} csp=${out.report.beaconCspBlocked}`,
+      );
+      assert.equal(out.report.staticPingAttr, null);
+      assert.equal(out.report.dynPingAttr, null);
+      assert.equal(out.report.themeLinkPresent, true);
+      assert.equal(out.report.goodCssLoaded, true);
+      assert.equal(out.report.goodPreloadConnected, true);
+      assert.equal(out.report.benignColor, 'rgb(11, 22, 33)');
+      assert.equal(out.report.svgNs, 'http://www.w3.org/2000/svg');
+
+      assert.deepEqual(out.srcdoc, {
+        escapedMsg: null, iframeCount: 0, winLen: 0,
+        cwNull: true, cdNull: true, srcdocAttr: null, sandboxAttr: '',
+      });
+      assert.equal(srcdocEscapeHits, 0, 'CSP-allowed plugin module must never load inside srcdoc sub-frame');
+      assert.deepEqual(out.docWrite, { links: 0, iframes: 0, rtcUndef: true, dwOk: true });
+      assert.deepEqual(out.mcp, { color: 'rgb(9, 8, 7)', rtcUndef: true, evilLinks: 0 });
+
+      assert.equal(probeTcpConnections, 0, 'external resource hints/beacon/ping must open 0 TCP connections');
+      assert.equal(probeHttpRequests, 0, 'external resource hints/beacon/ping must issue 0 HTTP requests');
+      assert.equal(udpPackets, 0, 'WebRTC STUN probes must emit 0 UDP packets');
+    } finally {
+      probeServer.closeAllConnections();
+      await new Promise<void>((r) => probeServer.close(() => r()));
+      await new Promise<void>((r) => udpSock.close(() => r()));
+    }
   });
 });
