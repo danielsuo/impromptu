@@ -1598,3 +1598,482 @@ async fn plugin_builder_event_observe_trusted_schema_and_malformed_envelope() {
     peer2.close();
     let _ = tokio::time::timeout(Duration::from_secs(5), srv2).await;
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oop_multi_plugin_tools_invoke_allows_siblings_and_blocks_self_and_ancestor_cycles() {
+    use impromptu_core::rpc::RpcErrorCode;
+    use impromptu_core::{Context, EventQueue, Func, Output};
+    use impromptu_services::{ContextPolicyExt, ToolPolicy};
+    use impromptu_turn::{DoorClass, ToolCall};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::{Barrier, Notify};
+    use tokio_util::sync::CancellationToken;
+
+    let dir = TempDir::new().unwrap();
+    let script = dir.path().join("relay.sh");
+    // Minimal POSIX NDJSON relay supporting:
+    //   ok | fail | list | call:<target>:<rest> | seq:<step1>;<step2>[;...]
+    // Buffers any inbound request arriving while awaiting a reverse-RPC reply so
+    // post-cancellation follow-up calls are never dropped.
+    write_exec_script(
+        &script,
+        r#"#!/bin/sh
+pname="$1"
+extra_tools="$2"
+qfile="$3"
+: > "$qfile"
+next_id=1000
+
+extract_id() {
+  printf '%s\n' "$1" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p'
+}
+extract_str() {
+  printf '%s\n' "$1" | sed -n "s/.*\"$2\":\"\([^\"]*\)\".*/\1/p"
+}
+extract_code() {
+  printf '%s\n' "$1" | sed -n 's/.*"code"[[:space:]]*:[[:space:]]*\(-*[0-9][0-9]*\).*/\1/p'
+}
+json_esc() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+await_reply() {
+  want="$1"
+  REPLY_LINE=""
+  while IFS= read -r rline; do
+    case "$rline" in
+      *'"method":'*)
+        printf '%s\n' "$rline" >> "$qfile"
+        continue
+        ;;
+    esac
+    if [ "$(extract_id "$rline")" = "$want" ]; then
+      REPLY_LINE="$rline"
+      return 0
+    fi
+  done
+  return 1
+}
+
+run_step() {
+  step="$1"
+  tname="$2"
+  STEP_OUT=""
+  case "$step" in
+    ""|ok)
+      STEP_OUT="ok:${pname}:${tname}"
+      ;;
+    list)
+      rid="$next_id"
+      next_id=$((next_id + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"method":"tools/list","params":{}}\n' "$rid"
+      await_reply "$rid" || { STEP_OUT="ERR:eof"; return 0; }
+      case "$REPLY_LINE" in
+        *'"error":'*)
+          STEP_OUT="ERR:$(extract_code "$REPLY_LINE"):$(extract_str "$REPLY_LINE" message)"
+          ;;
+        *)
+          STEP_OUT="$(printf '%s\n' "$REPLY_LINE" | grep -oE '"name":"[^"]+"' | sed 's/"name":"//;s/"$//' | LC_ALL=C sort | paste -sd, -)"
+          ;;
+      esac
+      ;;
+    call:*)
+      after="${step#call:}"
+      target="${after%%:*}"
+      rest="${after#*:}"
+      rid="$next_id"
+      next_id=$((next_id + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"method":"tools/call","params":{"name":"%s","args":{"plan":"%s"},"turn":1}}\n' "$rid" "$target" "$rest"
+      await_reply "$rid" || { STEP_OUT="ERR:eof"; return 0; }
+      case "$REPLY_LINE" in
+        *'"error":'*)
+          STEP_OUT="ERR:$(extract_code "$REPLY_LINE"):$(extract_str "$REPLY_LINE" message)"
+          ;;
+        *)
+          STEP_OUT="OK:$(extract_str "$REPLY_LINE" text)"
+          ;;
+      esac
+      ;;
+    *)
+      STEP_OUT="ERR:bad_step:${step}"
+      ;;
+  esac
+}
+
+handle_line() {
+  line="$1"
+  id="$(extract_id "$line")"
+  case "$line" in
+    *'"plugin/hello"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"name":"%s","version":"1","rpc_version":1,"tools":%s}}\n' "$id" "$pname" "$extra_tools"
+      ;;
+    *'"rpc/methods"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"methods":[{"name":"plugin/hello"},{"name":"plugin/shutdown"},{"name":"tools/call"},{"name":"rpc/methods"},{"name":"rpc/cancel"}]}}\n' "$id"
+      ;;
+    *'"tools/call"'*)
+      tname="$(extract_str "$line" name)"
+      plan="$(extract_str "$line" plan)"
+      case "$plan" in
+        fail)
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"boom:%s:%s"}}\n' "$id" "$pname" "$tname"
+          ;;
+        seq:*)
+          rem="${plan#seq:}"
+          acc=""
+          while [ -n "$rem" ]; do
+            case "$rem" in
+              *';'*)
+                cur="${rem%%;*}"
+                rem="${rem#*;}"
+                ;;
+              *)
+                cur="$rem"
+                rem=""
+                ;;
+            esac
+            run_step "$cur" "$tname"
+            if [ -z "$acc" ]; then
+              acc="$STEP_OUT"
+            else
+              acc="${acc}|${STEP_OUT}"
+            fi
+          done
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"text":"%s"}}\n' "$id" "$(json_esc "$acc")"
+          ;;
+        *)
+          run_step "$plan" "$tname"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"text":"%s"}}\n' "$id" "$(json_esc "$STEP_OUT")"
+          ;;
+      esac
+      ;;
+    *'"plugin/shutdown"'*)
+      exit 0
+      ;;
+  esac
+}
+
+while :; do
+  if [ -s "$qfile" ]; then
+    line="$(sed -n '1p' "$qfile")"
+    sed '1d' "$qfile" > "${qfile}.tmp" && mv "${qfile}.tmp" "$qfile"
+  else
+    IFS= read -r line || break
+  fi
+  handle_line "$line"
+done
+"#,
+    );
+
+    let make_plugin = |name: &str, extra_tools: &str, tools: &[(&str, &str)]| -> PluginSpec {
+        let pdir = dir.path().join(name);
+        let qfile = dir.path().join(format!("{name}.queue"));
+        let mut toml = format!(
+            "name = \"{name}\"\nversion = \"1\"\nrpc_version = 1\nhandshake = true\ncmd = [\"/bin/sh\", \"{}\", \"{name}\", '{extra_tools}', \"{}\"]\n[capabilities]\nallow = [\"tools\", \"tools.invoke\"]\n",
+            script.display(),
+            qfile.display(),
+        );
+        for (tname, door) in tools {
+            toml.push_str(&format!(
+                "\n[[tools]]\nname = \"{tname}\"\ndescription = \"{tname}\"\ndoor = \"{door}\"\n"
+            ));
+        }
+        write_fixture_file(&pdir.join("plugin.toml"), &toml);
+        load_manifest_spec_granted(&pdir).unwrap()
+    };
+
+    let codemode = make_plugin(
+        "codemode",
+        "[]",
+        &[("tool_search", "read"), ("tool_execute", "two_way")],
+    );
+    let automations = make_plugin(
+        "automations",
+        r#"[{"name":"automation.dynamic","description":"dyn","door":"read"}]"#,
+        &[
+            ("automation.create", "two_way"),
+            ("automation.list", "read"),
+            ("cron_trigger_list", "read"),
+            ("cron_trigger_upsert", "two_way"),
+        ],
+    );
+    let flywheel = make_plugin(
+        "flywheel",
+        "[]",
+        &[("flywheel_status", "read"), ("flywheel_pause", "two_way")],
+    );
+
+    let mut exec = ExecPlugins::from_specs(vec![codemode, automations, flywheel]);
+    exec.prepare().await.unwrap();
+
+    let barrier_1 = Arc::new(Barrier::new(2));
+    let barrier_2 = Arc::new(Barrier::new(2));
+    let hang_entered = Arc::new(Notify::new());
+    let host_spec = |name: &str| {
+        json!({"name": name, "description": name, "parameters": {"type": "object", "properties": {}}})
+    };
+
+    let mut ctx = Context::default();
+    ctx.tool(
+        Func::tool(host_spec("host_echo"), |_| async { Ok(Output::text("ok:host:host_echo")) })
+            .with_door(DoorClass::Read),
+    );
+    {
+        let b = barrier_1.clone();
+        ctx.tool(
+            Func::tool(host_spec("host_barrier_1"), move |_| {
+                let b = b.clone();
+                async move {
+                    b.wait().await;
+                    Ok(Output::text("b1"))
+                }
+            })
+            .with_door(DoorClass::Read),
+        );
+    }
+    {
+        let b = barrier_2.clone();
+        ctx.tool(
+            Func::tool(host_spec("host_barrier_2"), move |_| {
+                let b = b.clone();
+                async move {
+                    b.wait().await;
+                    Ok(Output::text("b2"))
+                }
+            })
+            .with_door(DoorClass::Read),
+        );
+    }
+    {
+        let entered = hang_entered.clone();
+        ctx.tool(
+            Func::tool(host_spec("host_hang"), move |_| {
+                let entered = entered.clone();
+                async move {
+                    entered.notify_one();
+                    std::future::pending::<Result<Output, String>>().await
+                }
+            })
+            .with_door(DoorClass::Read),
+        );
+    }
+    ctx.install(&exec).unwrap();
+    ctx.set_tool_policy(ToolPolicy::default());
+
+    // 0. Default ToolPolicy defers automation.*, cron_trigger_*, and flywheel_* out of
+    //    top-level visible_tool_names while keeping codemode and host tools visible.
+    let visible = ctx.visible_tool_names().expect("default ToolPolicy defers when codemode active");
+    assert_eq!(
+        visible,
+        vec![
+            "host_barrier_1",
+            "host_barrier_2",
+            "host_echo",
+            "host_hang",
+            "tool_execute",
+            "tool_search",
+        ]
+    );
+
+    async fn invoke(ctx: &mut Context, step: u64, name: &str, plan: &str) -> String {
+        let q = EventQueue::default();
+        let stop = CancellationToken::new();
+        let res = tokio::time::timeout(
+            Duration::from_secs(10),
+            ctx.invoke_tool_checked(
+                ToolCall {
+                    id: format!("c-{step}"),
+                    name: name.into(),
+                    args: json!({ "plan": plan }),
+                    signature: None,
+                },
+                1,
+                step,
+                &q,
+                &stop,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("timed out calling {name} ({plan})"))
+        .unwrap_or_else(|_| panic!("preempted calling {name} ({plan})"));
+        res.output.unwrap_or_else(|e| panic!("unexpected error calling {name} ({plan}): {e}"))
+    }
+
+    let forbidden = format!("ERR:{}:", RpcErrorCode::Forbidden.code());
+    let expected_codemode_list = "automation.create,automation.dynamic,automation.list,cron_trigger_list,cron_trigger_upsert,flywheel_pause,flywheel_status,host_barrier_1,host_barrier_2,host_echo,host_hang";
+
+    // 1. Cross-plugin discovery and invocation from codemode (including dynamic handshake tool).
+    assert_eq!(invoke(&mut ctx, 1, "tool_search", "list").await, expected_codemode_list);
+    for (step, tool, owner) in [
+        (2, "automation.create", "automations"),
+        (3, "automation.list", "automations"),
+        (4, "automation.dynamic", "automations"),
+        (5, "cron_trigger_list", "automations"),
+        (6, "flywheel_status", "flywheel"),
+    ] {
+        assert_eq!(
+            invoke(&mut ctx, step, "tool_execute", &format!("call:{tool}:ok")).await,
+            format!("OK:ok:{owner}:{tool}")
+        );
+    }
+
+    // 2. Direct self-calls fail closed (both manifest-declared and dynamic handshake tools).
+    for (step, caller, target) in [
+        (10, "tool_execute", "tool_execute"),
+        (11, "tool_execute", "tool_search"),
+        (12, "automation.list", "automation.create"),
+        (13, "automation.list", "automation.dynamic"),
+        (14, "flywheel_status", "flywheel_pause"),
+    ] {
+        let out = invoke(&mut ctx, step, caller, &format!("call:{target}:ok")).await;
+        assert!(
+            out.starts_with(&forbidden),
+            "expected Forbidden self-call for {caller} -> {target}, got {out}"
+        );
+    }
+    let dyn_self = invoke(&mut ctx, 15, "automation.list", "call:automation.dynamic:ok").await;
+    assert!(
+        dyn_self.contains("forbidden") && dyn_self.contains("automations -> automations"),
+        "expected cycle message for dynamic self-call, got {dyn_self}"
+    );
+
+    // 3. Active ancestors are hidden from nested tools/list and indirect cycles fail closed.
+    assert_eq!(
+        invoke(&mut ctx, 20, "tool_execute", "call:automation.list:list").await,
+        "OK:flywheel_pause,flywheel_status,host_barrier_1,host_barrier_2,host_echo,host_hang"
+    );
+    assert_eq!(
+        invoke(
+            &mut ctx,
+            21,
+            "tool_execute",
+            "call:automation.create:call:flywheel_status:list"
+        )
+        .await,
+        "OK:OK:host_barrier_1,host_barrier_2,host_echo,host_hang"
+    );
+    for (step, plan, expected_prefix, expected_cycle) in [
+        (
+            22,
+            "call:automation.create:call:tool_execute:ok",
+            format!("OK:{forbidden}"),
+            "codemode -> automations -> codemode",
+        ),
+        (
+            23,
+            "call:automation.create:call:tool_search:ok",
+            format!("OK:{forbidden}"),
+            "codemode -> automations -> codemode",
+        ),
+        (
+            24,
+            "call:automation.create:call:flywheel_status:call:tool_execute:ok",
+            format!("OK:OK:{forbidden}"),
+            "codemode -> automations -> flywheel -> codemode",
+        ),
+        (
+            25,
+            "call:automation.create:call:flywheel_status:call:automation.dynamic:ok",
+            format!("OK:OK:{forbidden}"),
+            "codemode -> automations -> flywheel -> automations",
+        ),
+    ] {
+        let out = invoke(&mut ctx, step, "tool_execute", plan).await;
+        assert!(
+            out.starts_with(&expected_prefix)
+                && out.contains("forbidden")
+                && out.contains(expected_cycle),
+            "expected Forbidden ancestor cycle ({expected_cycle}) for {plan}, got {out}"
+        );
+    }
+
+    // 4. Sibling non-cycle calls (A -> B, then A -> C -> B) after B succeeds or errors,
+    //    plus automations calling non-ancestor tools (host + codemode) once codemode returns.
+    assert_eq!(
+        invoke(
+            &mut ctx,
+            30,
+            "tool_execute",
+            "seq:call:automation.create:ok;call:flywheel_status:call:automation.list:ok"
+        )
+        .await,
+        "OK:ok:automations:automation.create|OK:OK:ok:automations:automation.list"
+    );
+    let after_err = invoke(
+        &mut ctx,
+        31,
+        "tool_execute",
+        "seq:call:automation.create:fail;call:flywheel_status:call:automation.list:ok",
+    )
+    .await;
+    let (first, second) = after_err.split_once('|').expect("two seq outputs");
+    assert!(first.starts_with("ERR:") && first.contains("boom:automations:automation.create"), "{first}");
+    assert_eq!(second, "OK:OK:ok:automations:automation.list");
+    assert_eq!(
+        invoke(&mut ctx, 32, "automation.list", "seq:call:host_echo:ok;call:tool_search:ok").await,
+        "OK:ok:host:host_echo|OK:ok:codemode:tool_search"
+    );
+
+    // 5. Cancellation unwinds active sessions and ancestor state cleanly.
+    {
+        let mut cancel_ctx = ctx.clone();
+        let cancel_q = EventQueue::default();
+        let cancel_stop = CancellationToken::new();
+        let stop_trigger = cancel_stop.clone();
+        let entered_fut = hang_entered.notified();
+        let handle = tokio::spawn(async move {
+            cancel_ctx
+                .invoke_tool_checked(
+                    ToolCall {
+                        id: "c-cancel".into(),
+                        name: "tool_execute".into(),
+                        args: json!({ "plan": "call:automation.create:call:host_hang:ok" }),
+                        signature: None,
+                    },
+                    1,
+                    40,
+                    &cancel_q,
+                    &cancel_stop,
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), entered_fut)
+            .await
+            .expect("nested host_hang entered");
+        stop_trigger.cancel();
+        let cancelled = tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("cancelled call returned")
+            .expect("task did not panic");
+        assert!(cancelled.is_err(), "expected preemption on cancel");
+    }
+    assert_eq!(
+        invoke(&mut ctx, 41, "tool_execute", "call:flywheel_status:call:automation.list:ok").await,
+        "OK:OK:ok:automations:automation.list"
+    );
+    assert_eq!(
+        invoke(&mut ctx, 42, "automation.list", "call:tool_search:ok").await,
+        "OK:ok:codemode:tool_search"
+    );
+
+    // 6. Concurrent non-cyclic sessions do not cross-contaminate ancestor stacks.
+    let mut ctx_a = ctx.clone();
+    let mut ctx_b = ctx.clone();
+    let plan = "seq:call:host_barrier_1:ok;list;call:host_barrier_2:ok";
+    let (out_a, out_b) = tokio::join!(
+        invoke(&mut ctx_a, 50, "tool_search", plan),
+        invoke(&mut ctx_b, 51, "flywheel_status", plan),
+    );
+    assert_eq!(out_a, format!("OK:b1|{expected_codemode_list}|OK:b2"));
+    assert_eq!(
+        out_b,
+        "OK:b1|automation.create,automation.dynamic,automation.list,cron_trigger_list,cron_trigger_upsert,host_barrier_1,host_barrier_2,host_echo,host_hang,tool_execute,tool_search|OK:b2"
+    );
+
+    let q = EventQueue::default();
+    let stop = CancellationToken::new();
+    let _ = ctx
+        .dispatch_turn_event(Event::new("app.shutdown", json!({})), 0, &q, &stop)
+        .await;
+}

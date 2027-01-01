@@ -28,6 +28,11 @@ fn register_tool_bridge_ops(
     spec: &PluginSpec,
     tool_bridge: Option<Arc<ContextToolBridge>>,
 ) -> Result<(), String> {
+    if spec.allowed.allows(Capability::ToolsInvoke) {
+        if let Some(ref bridge) = tool_bridge {
+            bridge.register_plugin_tools(&spec.name, spec.tools.iter().map(|t| t.name.clone()));
+        }
+    }
     let spec_tl = spec.clone();
     let tb_list = tool_bridge.clone();
     reg.register_rpc(METHOD_TOOLS_LIST, move |_params: ToolsListParams| {
@@ -154,6 +159,8 @@ impl RuntimeBridge for TurnRuntimeBridge {
     }
 
     fn block_self_tools(&self, names: &[String]) {
+        // `core` reports names without the owning plugin; keep them blocked fail-closed until
+        // `register_tool_bridge_ops` or `install_prepared_plugin` attributes their owner.
         self.tool_bridge.block_tools(names.iter().cloned());
     }
 
@@ -166,6 +173,10 @@ impl RuntimeBridge for TurnRuntimeBridge {
         register_lazy_skill_hook(ctx, p);
 
         let tb = if p.spec.allowed.allows(Capability::ToolsInvoke) {
+            self.tool_bridge.register_plugin_tools(
+                &p.spec.name,
+                p.spec.tools.iter().chain(p.tools.iter()).map(|t| t.name.clone()),
+            );
             Some(self.tool_bridge.clone())
         } else {
             None

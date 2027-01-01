@@ -17,12 +17,12 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
 /// Host-owned `Context::trusted()` keys forwarded out-of-band (never inside model-writable `args`)
@@ -764,6 +764,128 @@ async fn invoke_oneshot_tool(
     Ok(Output::text(trimmed))
 }
 
+static NEXT_TOOL_BRIDGE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Per-bridge active `tools.invoke` plugin call chain carried in the Copy-on-Write
+/// [`Context::extensions`] of nested tool sessions. Keying by bridge ID keeps a fresh
+/// subagent `TurnRuntimeBridge` isolated from a parent bridge's active gates while
+/// blocking re-entry into the same bridge across `JoinSet::spawn` and host tools.
+#[derive(Clone, Default)]
+struct ActivePluginAncestors {
+    by_bridge: BTreeMap<u64, Vec<String>>,
+}
+
+#[derive(Default)]
+struct ToolOwnership {
+    /// Tools owned by each `tools.invoke`-capable plugin (manifest + handshake-registered).
+    by_plugin: BTreeMap<String, BTreeSet<String>>,
+    /// Tools reported via `RuntimeBridge::block_self_tools` whose owning plugin has not yet
+    /// been attributed via `register_plugin_tools`; blocked fail-closed until attributed.
+    unattributed: BTreeSet<String>,
+}
+
+impl ToolOwnership {
+    fn is_attributed(&self, name: &str) -> bool {
+        self.by_plugin.values().any(|tools| tools.contains(name))
+    }
+
+    fn block_unattributed(&mut self, names: impl IntoIterator<Item = String>) {
+        for name in names {
+            if !self.is_attributed(&name) {
+                self.unattributed.insert(name);
+            }
+        }
+    }
+
+    fn register_plugin_tools(&mut self, plugin: &str, names: impl IntoIterator<Item = String>) {
+        let owned = self.by_plugin.entry(plugin.to_string()).or_default();
+        for name in names {
+            self.unattributed.remove(&name);
+            owned.insert(name);
+        }
+    }
+
+    fn blocked_for(&self, chain: &[String]) -> BTreeSet<String> {
+        let mut blocked = self.unattributed.clone();
+        for plugin in chain {
+            if let Some(owned) = self.by_plugin.get(plugin) {
+                blocked.extend(owned.iter().cloned());
+            }
+        }
+        blocked
+    }
+
+    fn forbidden_reason(&self, chain: &[String], tool: &str) -> Option<String> {
+        if let Some(owner) = chain
+            .iter()
+            .find(|p| self.by_plugin.get(p.as_str()).is_some_and(|tools| tools.contains(tool)))
+        {
+            return Some(format_cycle_error(tool, chain, owner));
+        }
+        if self.unattributed.contains(tool) {
+            return Some(format!("nested tools.invoke tool call '{tool}' is forbidden"));
+        }
+        None
+    }
+}
+
+fn format_cycle_error(tool: &str, chain: &[String], target: &str) -> String {
+    let mut cycle = chain.join(" -> ");
+    cycle.push_str(" -> ");
+    cycle.push_str(target);
+    format!("nested tools.invoke tool call '{tool}' is forbidden (cycle: {cycle})")
+}
+
+struct GateWaitEdge {
+    holders: Vec<String>,
+    target: String,
+}
+
+struct GateWaitGuard {
+    wait_for: Arc<Mutex<BTreeMap<u64, GateWaitEdge>>>,
+    id: u64,
+}
+
+impl Drop for GateWaitGuard {
+    fn drop(&mut self) {
+        lock_or_recover(&self.wait_for).remove(&self.id);
+    }
+}
+
+/// Returns a cycle path `holder -> target -> ... -> holder` when `target` transitively
+/// waits on any plugin gate already held in `holders`.
+fn find_wait_cycle(
+    edges: &BTreeMap<u64, GateWaitEdge>,
+    holders: &[String],
+    target: &str,
+) -> Option<Vec<String>> {
+    let mut visited = BTreeSet::new();
+    visited.insert(target.to_string());
+    let mut queue = VecDeque::new();
+    queue.push_back(vec![target.to_string()]);
+    while let Some(path) = queue.pop_front() {
+        let Some(cur) = path.last() else { continue };
+        for edge in edges.values() {
+            if !edge.holders.iter().any(|h| h == cur) {
+                continue;
+            }
+            if holders.iter().any(|h| h == &edge.target) {
+                let mut cycle = Vec::with_capacity(path.len() + 2);
+                cycle.push(edge.target.clone());
+                cycle.extend(path);
+                cycle.push(edge.target.clone());
+                return Some(cycle);
+            }
+            if visited.insert(edge.target.clone()) {
+                let mut next = path.clone();
+                next.push(edge.target.clone());
+                queue.push_back(next);
+            }
+        }
+    }
+    None
+}
+
 struct ActiveToolSession {
     ctx: AsyncMutex<Context>,
     queue: EventQueue,
@@ -772,6 +894,7 @@ struct ActiveToolSession {
     next_step: AtomicU64,
     initial_plugin_state: Mutex<BTreeMap<String, Value>>,
     parent_effects: Option<Arc<NestedSideEffects>>,
+    ancestors: Vec<String>,
 }
 
 impl ActiveToolSession {
@@ -820,28 +943,59 @@ impl ActiveToolSession {
 struct ActiveSessionGuard {
     active: Arc<Mutex<BTreeMap<String, Arc<ActiveToolSession>>>>,
     plugin: String,
+    session: Arc<ActiveToolSession>,
+    // Dropped strictly after `Drop::drop` removes `session` from `active` so a
+    // waiting caller cannot install a new session before this one is cleared.
+    _gate_guard: OwnedMutexGuard<()>,
 }
 
 impl Drop for ActiveSessionGuard {
     fn drop(&mut self) {
-        lock_or_recover(&self.active).remove(&self.plugin);
+        self.session.stop.cancel();
+        let mut active = lock_or_recover(&self.active);
+        if active.get(&self.plugin).is_some_and(|cur| Arc::ptr_eq(cur, &self.session)) {
+            active.remove(&self.plugin);
+        }
     }
 }
 
 /// Deferred tool bridge wired by [`super::ExecPlugins`] so `tools.invoke`-capable OOP
 /// plugins invoke host tools exclusively through [`Context::invoke_tool_checked`], enforcing
 /// `ToolPolicy`, `DoorClass`, `tainted` clamping, and `tool.call`/`tool.done` hooks with zero
-/// self-recursion.
-#[derive(Default)]
+/// self-recursion or active-ancestor cycles.
 pub(crate) struct ContextToolBridge {
+    id: u64,
     active: Arc<Mutex<BTreeMap<String, Arc<ActiveToolSession>>>>,
     gates: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
-    blocked_tools: Mutex<BTreeSet<String>>,
+    wait_for: Arc<Mutex<BTreeMap<u64, GateWaitEdge>>>,
+    next_wait_id: AtomicU64,
+    ownership: Mutex<ToolOwnership>,
+}
+
+impl Default for ContextToolBridge {
+    fn default() -> Self {
+        Self {
+            id: NEXT_TOOL_BRIDGE_ID.fetch_add(1, Ordering::Relaxed),
+            active: Arc::default(),
+            gates: Mutex::default(),
+            wait_for: Arc::default(),
+            next_wait_id: AtomicU64::new(1),
+            ownership: Mutex::default(),
+        }
+    }
 }
 
 impl ContextToolBridge {
     pub(crate) fn block_tools(&self, names: impl IntoIterator<Item = String>) {
-        lock_or_recover(&self.blocked_tools).extend(names);
+        lock_or_recover(&self.ownership).block_unattributed(names);
+    }
+
+    pub(crate) fn register_plugin_tools(
+        &self,
+        plugin: &str,
+        names: impl IntoIterator<Item = String>,
+    ) {
+        lock_or_recover(&self.ownership).register_plugin_tools(plugin, names);
     }
 
     fn plugin_gate(&self, plugin: &str) -> Arc<AsyncMutex<()>> {
@@ -851,19 +1005,87 @@ impl ContextToolBridge {
             .clone()
     }
 
-    fn blocked_snapshot(&self) -> BTreeSet<String> {
-        lock_or_recover(&self.blocked_tools).clone()
+    fn ancestors_from(&self, ctx: &Context) -> Vec<String> {
+        ctx.extensions
+            .get::<ActivePluginAncestors>()
+            .and_then(|a| a.by_bridge.get(&self.id).cloned())
+            .unwrap_or_default()
+    }
+
+    fn reject_if_ancestor(&self, parent: &Context, plugin: &str, tool: &str) -> Result<(), String> {
+        let ancestors = self.ancestors_from(parent);
+        if ancestors.iter().any(|a| a == plugin) {
+            return Err(format_cycle_error(tool, &ancestors, plugin));
+        }
+        Ok(())
+    }
+
+    fn register_gate_wait(
+        &self,
+        holders: &[String],
+        target: &str,
+        tool: &str,
+    ) -> Result<Option<GateWaitGuard>, String> {
+        if holders.is_empty() {
+            return Ok(None);
+        }
+        let mut edges = lock_or_recover(&self.wait_for);
+        if let Some(cycle) = find_wait_cycle(&edges, holders, target) {
+            return Err(format!(
+                "nested tools.invoke tool call '{tool}' is forbidden (concurrent wait cycle: {})",
+                cycle.join(" -> ")
+            ));
+        }
+        let id = self.next_wait_id.fetch_add(1, Ordering::Relaxed);
+        edges.insert(id, GateWaitEdge { holders: holders.to_vec(), target: target.to_string() });
+        Ok(Some(GateWaitGuard { wait_for: self.wait_for.clone(), id }))
+    }
+
+    fn blocked_for(&self, chain: &[String]) -> BTreeSet<String> {
+        lock_or_recover(&self.ownership).blocked_for(chain)
+    }
+
+    fn forbidden_reason(&self, chain: &[String], tool: &str) -> Option<String> {
+        lock_or_recover(&self.ownership).forbidden_reason(chain, tool)
+    }
+
+    async fn enter_session(
+        &self,
+        plugin: &str,
+        tool: &str,
+        parent: &Context,
+        turn: u64,
+    ) -> Result<(Arc<ActiveToolSession>, ActiveSessionGuard, bool), String> {
+        let parent_ancestors = self.ancestors_from(parent);
+        if parent_ancestors.iter().any(|a| a == plugin) {
+            return Err(format_cycle_error(tool, &parent_ancestors, plugin));
+        }
+        let gate = self.plugin_gate(plugin);
+        let wait_guard = self.register_gate_wait(&parent_ancestors, plugin, tool)?;
+        let gate_guard = gate.lock_owned().await;
+        drop(wait_guard);
+        Ok(self.install_session(plugin, parent, parent_ancestors, turn, gate_guard))
     }
 
     fn install_session(
         &self,
         plugin: &str,
         parent: &Context,
+        mut ancestors: Vec<String>,
         turn: u64,
+        gate_guard: OwnedMutexGuard<()>,
     ) -> (Arc<ActiveToolSession>, ActiveSessionGuard, bool) {
-        let blocked = self.blocked_snapshot();
+        ancestors.push(plugin.to_string());
+        let blocked = self.blocked_for(&ancestors);
         let mut child = parent.clone();
         let parent_effects = child.take_nested_effects();
+        let mut all_ancestors = child
+            .extensions
+            .get::<ActivePluginAncestors>()
+            .map(|a| (*a).clone())
+            .unwrap_or_default();
+        all_ancestors.by_bridge.insert(self.id, ancestors.clone());
+        child.extensions.insert(all_ancestors);
         child.funcs.retain(|f| !f.is_tool() || !blocked.contains(&f.name));
         let mut child_state = child.turn_state();
         child_state
@@ -881,21 +1103,27 @@ impl ContextToolBridge {
             next_step: AtomicU64::new(0),
             initial_plugin_state: Mutex::new(initial_plugin_state),
             parent_effects,
+            ancestors,
         });
         lock_or_recover(&self.active).insert(plugin.to_string(), session.clone());
-        let guard = ActiveSessionGuard { active: self.active.clone(), plugin: plugin.to_string() };
+        let guard = ActiveSessionGuard {
+            active: self.active.clone(),
+            plugin: plugin.to_string(),
+            session: session.clone(),
+            _gate_guard: gate_guard,
+        };
         (session, guard, was_tainted)
     }
 
     pub(crate) async fn list_tools(&self, plugin: &str) -> Result<ToolsListResult, RpcError> {
         let session = lock_or_recover(&self.active).get(plugin).cloned();
-        let blocked = self.blocked_snapshot();
         let Some(sess) = session else {
             return Err(RpcError::new(
                 RpcErrorCode::InternalError,
                 format!("no active tool session for plugin '{plugin}'"),
             ));
         };
+        let blocked = self.blocked_for(&sess.ancestors);
         let ctx = sess.ctx.lock().await;
         let allowed = ctx.authorized_tool_names();
         let ordered: BTreeMap<String, ToolDecl> = ctx
@@ -916,13 +1144,13 @@ impl ContextToolBridge {
         params: ToolCallParams,
     ) -> Result<ToolCallResult, RpcError> {
         let session = lock_or_recover(&self.active).get(plugin).cloned();
-        let blocked = self.blocked_snapshot();
         let tname = params.name.trim().to_string();
-        if blocked.contains(&tname) {
-            return Err(RpcError::new(
-                RpcErrorCode::Forbidden,
-                format!("nested tools.invoke tool call '{tname}' is forbidden"),
-            ));
+        let forbidden = match session.as_deref() {
+            Some(sess) => self.forbidden_reason(&sess.ancestors, &tname),
+            None => self.forbidden_reason(&[plugin.to_string()], &tname),
+        };
+        if let Some(msg) = forbidden {
+            return Err(RpcError::new(RpcErrorCode::Forbidden, msg));
         }
         let Some(sess) = session else {
             return Err(RpcError::new(
@@ -961,7 +1189,8 @@ impl ContextToolBridge {
                     || err.contains("not allowed")
                     || err.contains("max_door")
                     || err.contains("one-way")
-                    || err.contains("denied");
+                    || err.contains("denied")
+                    || err.contains("forbidden");
                 let code =
                     if is_policy { RpcErrorCode::Forbidden } else { RpcErrorCode::InternalError };
                 Err(RpcError::new(code, err))
@@ -1029,6 +1258,11 @@ pub(crate) fn register_tool_proxy(
                 trusted: extract_forwarded_trusted(inp.ctx()),
             };
             if let Some(ref cmd) = oneshot_cmd {
+                if can_invoke_tools {
+                    if let (Some(cb), Some(parent)) = (tool_bridge.as_ref(), inp.ctx()) {
+                        cb.reject_if_ancestor(parent, &p_spec.name, &tname)?;
+                    }
+                }
                 return invoke_oneshot_tool(cmd, &p_spec, &call, timeout, cancel).await;
             }
             let Some(ref h) = handle else {
@@ -1037,11 +1271,7 @@ pub(crate) fn register_tool_proxy(
             let active_session = if can_invoke_tools {
                 match (tool_bridge.as_ref(), inp.ctx()) {
                     (Some(cb), Some(parent)) => {
-                        let gate = cb.plugin_gate(&p_spec.name);
-                        let gate_guard = gate.lock_owned().await;
-                        let (sess, guard, was_tainted) =
-                            cb.install_session(&p_spec.name, parent, turn);
-                        Some((gate_guard, sess, guard, was_tainted))
+                        Some(cb.enter_session(&p_spec.name, &tname, parent, turn).await?)
                     }
                     _ => None,
                 }
@@ -1052,7 +1282,12 @@ pub(crate) fn register_tool_proxy(
                 let _state_guard = h.enter_state(state, false);
                 invoke_tool_call_envelope(h, Some(&p_spec), call, timeout, cancel).await
             };
-            if let Some((_gate_guard, sess, _guard, was_tainted)) = active_session {
+            if let Some((sess, _guard, was_tainted)) = active_session {
+                if call_res.is_err() {
+                    // Abort any orphaned in-flight reverse-RPC `call_tool` (e.g. after a
+                    // plugin RPC timeout) so `sess.ctx.lock()` cannot block indefinitely.
+                    sess.stop.cancel();
+                }
                 let child = sess.ctx.lock().await;
                 if sess.parent_effects.is_some() {
                     sess.flush_to_parent(&child);
@@ -1087,4 +1322,300 @@ pub(crate) fn register_tool_proxy(
     }
     ctx.tool(func);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_ctx_with_tools(names: &[&str]) -> Context {
+        let mut ctx = Context::default();
+        let mut specs = Vec::new();
+        for &name in names {
+            let spec = json!({
+                "name": name,
+                "description": name,
+                "parameters": {"type": "object", "properties": {}},
+            });
+            specs.push(spec.clone());
+            let label = name.to_string();
+            ctx.tool(
+                Func::tool(spec, move |_| {
+                    let label = label.clone();
+                    async move { Ok(Output::text(format!("ran:{label}"))) }
+                })
+                .with_door(DoorClass::Read),
+            );
+        }
+        ctx.update_turn_state(|st| st.tool_specs = specs);
+        ctx
+    }
+
+    fn call_params(name: &str) -> ToolCallParams {
+        ToolCallParams { name: name.to_string(), args: json!({}), turn: 1 }
+    }
+
+    async fn listed_names(bridge: &ContextToolBridge, plugin: &str) -> Vec<String> {
+        bridge
+            .list_tools(plugin)
+            .await
+            .expect("list_tools succeeds")
+            .tools
+            .into_iter()
+            .map(|t| t.name)
+            .collect()
+    }
+
+    async fn wait_until_waiting(bridge: &ContextToolBridge, target: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lock_or_recover(&bridge.wait_for).values().any(|e| e.target == target) {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for gate wait edge -> {target}"));
+    }
+
+    #[tokio::test]
+    async fn unattributed_block_tools_fail_closed_until_attributed() {
+        let bridge = ContextToolBridge::default();
+        bridge.block_tools(
+            ["tool_execute", "automation.create", "mystery"].into_iter().map(String::from),
+        );
+        let mut ctx = test_ctx_with_tools(&["tool_execute", "automation.create", "mystery", "host"]);
+        ctx.tool(
+            Func::tool(
+                json!({"name": "forbid_me", "description": "f", "parameters": {"type": "object"}}),
+                |_| async { Err("nested tools.invoke tool call 'x' is forbidden".to_string()) },
+            )
+            .with_door(DoorClass::Read),
+        );
+
+        // Before attribution, every block_self_tools entry stays blocked fail-closed.
+        {
+            let (_sess, _guard, _) =
+                bridge.enter_session("codemode", "tool_execute", &ctx, 1).await.unwrap();
+            assert_eq!(listed_names(&bridge, "codemode").await, vec!["forbid_me", "host"]);
+            let err =
+                bridge.call_tool("codemode", call_params("automation.create")).await.unwrap_err();
+            assert_eq!(err.code, RpcErrorCode::Forbidden.code());
+            assert_eq!(err.message, "nested tools.invoke tool call 'automation.create' is forbidden");
+        }
+
+        // Attribute codemode and automations; leave `mystery` unattributed.
+        bridge.register_plugin_tools("codemode", ["tool_execute".to_string()]);
+        bridge.register_plugin_tools("automations", ["automation.create".to_string()]);
+        // Mirrors core::plugin::exec calling block_self_tools a second time post-handshake.
+        bridge.block_tools(["tool_execute", "automation.create"].into_iter().map(String::from));
+
+        // Without an active session, own and unattributed tools return Forbidden while sibling
+        // tools report no active session.
+        let own_err =
+            bridge.call_tool("automations", call_params("automation.create")).await.unwrap_err();
+        assert_eq!(own_err.code, RpcErrorCode::Forbidden.code());
+        let sib_err =
+            bridge.call_tool("codemode", call_params("automation.create")).await.unwrap_err();
+        assert_eq!(sib_err.code, RpcErrorCode::InternalError.code());
+        assert!(sib_err.message.contains("no active tool session"), "{}", sib_err.message);
+        let unattr_err = bridge.call_tool("codemode", call_params("mystery")).await.unwrap_err();
+        assert_eq!(unattr_err.code, RpcErrorCode::Forbidden.code());
+
+        // Inside codemode, automation.create is visible and callable; tool_execute and mystery are
+        // stripped from both list_tools and child tool_specs.
+        let (sess, _guard, _) =
+            bridge.enter_session("codemode", "tool_execute", &ctx, 1).await.unwrap();
+        assert_eq!(
+            listed_names(&bridge, "codemode").await,
+            vec!["automation.create", "forbid_me", "host"]
+        );
+        let child_specs: Vec<String> = sess
+            .ctx
+            .lock()
+            .await
+            .turn_state()
+            .tool_specs
+            .iter()
+            .filter_map(|v| v["name"].as_str().map(String::from))
+            .collect();
+        assert_eq!(child_specs, vec!["automation.create", "forbid_me", "host"]);
+        let ok = bridge.call_tool("codemode", call_params("automation.create")).await.unwrap();
+        assert_eq!(ok.text.as_deref(), Some("ran:automation.create"));
+        let mapped = bridge.call_tool("codemode", call_params("forbid_me")).await.unwrap_err();
+        assert_eq!(mapped.code, RpcErrorCode::Forbidden.code());
+    }
+
+    #[tokio::test]
+    async fn panic_and_drop_unwind_session_and_gate_without_poisoning() {
+        let bridge = Arc::new(ContextToolBridge::default());
+        bridge.register_plugin_tools("codemode", ["tool_execute".to_string()]);
+        bridge.register_plugin_tools("automations", ["automation.create".to_string()]);
+        bridge.register_plugin_tools("flywheel", ["flywheel_status".to_string()]);
+        let root = test_ctx_with_tools(&["tool_execute", "automation.create", "flywheel_status"]);
+
+        let (a_sess, _a_guard, _) =
+            bridge.enter_session("codemode", "tool_execute", &root, 1).await.unwrap();
+        let a_ctx = a_sess.ctx.lock().await.clone();
+
+        // Enter B from A, record its stop token, and panic while holding ActiveSessionGuard.
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let b_bridge = bridge.clone();
+        let b_parent = a_ctx.clone();
+        let panicked = tokio::spawn(async move {
+            let (b_sess, _b_guard, _) = b_bridge
+                .enter_session("automations", "automation.create", &b_parent, 1)
+                .await
+                .unwrap();
+            let _ = stop_tx.send(b_sess.stop.clone());
+            panic!("simulated plugin task panic");
+        })
+        .await
+        .expect_err("task should panic");
+        assert!(panicked.is_panic());
+        let b_stop = stop_rx.await.unwrap();
+        assert!(b_stop.is_cancelled(), "dropped session guard must cancel child stop token");
+        assert!(!a_sess.stop.is_cancelled(), "parent stop token must remain active");
+        assert!(!root.cancel.is_cancelled(), "root cancel token must remain active");
+        assert!(!lock_or_recover(&bridge.active).contains_key("automations"));
+        assert_eq!(bridge.ancestors_from(&a_ctx), vec!["codemode"]);
+
+        // Sibling A -> C -> B succeeds without B leaked into A or C.
+        let (c_sess, _c_guard, _) =
+            bridge.enter_session("flywheel", "flywheel_status", &a_ctx, 1).await.unwrap();
+        assert_eq!(listed_names(&bridge, "flywheel").await, vec!["automation.create"]);
+        let c_ctx = c_sess.ctx.lock().await.clone();
+        let (b_sess, b_guard, _) =
+            bridge.enter_session("automations", "automation.create", &c_ctx, 1).await.unwrap();
+        assert_eq!(b_sess.ancestors, vec!["codemode", "flywheel", "automations"]);
+
+        // A queued waiter for B must keep its newly installed session after b_guard drops.
+        let w_bridge = bridge.clone();
+        let w_root = root.clone();
+        let waiter = tokio::spawn(async move {
+            let (_s, _g, _) = w_bridge
+                .enter_session("automations", "automation.create", &w_root, 2)
+                .await
+                .unwrap();
+            listed_names(&w_bridge, "automations").await
+        });
+        tokio::task::yield_now().await;
+        drop(b_guard);
+        let waiter_tools = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("waiter unblocked")
+            .expect("waiter succeeded");
+        assert_eq!(waiter_tools, vec!["flywheel_status", "tool_execute"]);
+    }
+
+    #[tokio::test]
+    async fn direct_ancestor_reentry_rejected_before_gate_lock_and_fresh_bridge_isolated() {
+        let bridge1 = ContextToolBridge::default();
+        bridge1.register_plugin_tools("codemode", ["tool_execute".to_string()]);
+        bridge1.register_plugin_tools("automations", ["automation.create".to_string()]);
+        let root = test_ctx_with_tools(&["tool_execute", "automation.create"]);
+
+        let (a_sess, _a_guard, _) =
+            bridge1.enter_session("codemode", "tool_execute", &root, 1).await.unwrap();
+        let a_ctx = a_sess.ctx.lock().await.clone();
+        let (b_sess, _b_guard, _) =
+            bridge1.enter_session("automations", "automation.create", &a_ctx, 1).await.unwrap();
+        let b_ctx = b_sess.ctx.lock().await.clone();
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(1),
+            bridge1.enter_session("codemode", "tool_execute", &b_ctx, 1),
+        )
+        .await
+        .expect("must reject immediately without waiting on gate")
+        .err()
+        .expect("ancestor re-entry must fail");
+        assert!(err.contains("forbidden") && err.contains("codemode -> automations -> codemode"), "{err}");
+
+        let oneshot_err =
+            bridge1.reject_if_ancestor(&b_ctx, "codemode", "tool_execute").unwrap_err();
+        assert_eq!(oneshot_err, err);
+
+        // A fresh subagent bridge has its own bridge ID and gates, so it is not blocked by bridge1.
+        let bridge2 = ContextToolBridge::default();
+        bridge2.register_plugin_tools("codemode", ["tool_execute".to_string()]);
+        let (sub_sess, _sub_guard, _) =
+            bridge2.enter_session("codemode", "tool_execute", &b_ctx, 1).await.unwrap();
+        assert_eq!(sub_sess.ancestors, vec!["codemode"]);
+        let sub_ctx = sub_sess.ctx.lock().await.clone();
+        assert!(bridge1.reject_if_ancestor(&sub_ctx, "codemode", "tool_execute").is_err());
+    }
+
+    #[tokio::test]
+    async fn concurrent_wait_cycles_fail_closed_and_clean_up_on_abort() {
+        let bridge = Arc::new(ContextToolBridge::default());
+        let root = Context::default();
+
+        // 2-way AB-BA: A waits on B, then B trying A fails closed immediately.
+        let (a_sess, a_guard, _) = bridge.enter_session("a", "a_tool", &root, 1).await.unwrap();
+        let (b_sess, b_guard, _) = bridge.enter_session("b", "b_tool", &root, 1).await.unwrap();
+        let a_ctx = a_sess.ctx.lock().await.clone();
+        let b_ctx = b_sess.ctx.lock().await.clone();
+
+        let br = bridge.clone();
+        let a_ctx_wait = a_ctx.clone();
+        let a_wants_b = tokio::spawn(async move {
+            br.enter_session("b", "b_tool", &a_ctx_wait, 1).await
+        });
+        wait_until_waiting(&bridge, "b").await;
+
+        let cycle_err = bridge
+            .enter_session("a", "a_tool", &b_ctx, 1)
+            .await
+            .err()
+            .expect("AB-BA wait cycle must fail closed");
+        assert!(
+            cycle_err.contains("forbidden") && cycle_err.contains("concurrent wait cycle: b -> a -> b"),
+            "{cycle_err}"
+        );
+
+        // Aborting A's waiter drops GateWaitGuard so B -> A is no longer rejected as a cycle.
+        a_wants_b.abort();
+        let _ = a_wants_b.await;
+        assert!(lock_or_recover(&bridge.wait_for).is_empty());
+        drop(a_guard);
+        let (_ba_sess, ba_guard, _) = bridge.enter_session("a", "a_tool", &b_ctx, 1).await.unwrap();
+        drop(ba_guard);
+        drop(b_guard);
+
+        // 3-way with nested holder: A -> B waits on C, then C trying A fails closed; releasing C
+        // lets A -> B acquire C cleanly.
+        let (a_sess, _a_guard, _) = bridge.enter_session("a", "a_tool", &root, 2).await.unwrap();
+        let a_ctx = a_sess.ctx.lock().await.clone();
+        let (ab_sess, _ab_guard, _) = bridge.enter_session("b", "b_tool", &a_ctx, 2).await.unwrap();
+        let ab_ctx = ab_sess.ctx.lock().await.clone();
+        let (c_sess, c_guard, _) = bridge.enter_session("c", "c_tool", &root, 2).await.unwrap();
+        let c_ctx = c_sess.ctx.lock().await.clone();
+
+        let br = bridge.clone();
+        let ab_wants_c = tokio::spawn(async move {
+            br.enter_session("c", "c_tool", &ab_ctx, 2).await.map(|(s, _g, _)| s.ancestors.clone())
+        });
+        wait_until_waiting(&bridge, "c").await;
+
+        let err3 = bridge
+            .enter_session("a", "a_tool", &c_ctx, 2)
+            .await
+            .err()
+            .expect("nested wait cycle must fail closed");
+        assert!(
+            err3.contains("forbidden") && err3.contains("concurrent wait cycle: c -> a -> c"),
+            "{err3}"
+        );
+
+        drop(c_guard);
+        let acquired = tokio::time::timeout(Duration::from_secs(5), ab_wants_c)
+            .await
+            .expect("A -> B -> C unblocked")
+            .expect("task succeeded")
+            .expect("enter_session succeeded");
+        assert_eq!(acquired, vec!["a", "b", "c"]);
+        assert!(lock_or_recover(&bridge.wait_for).is_empty());
+    }
 }
