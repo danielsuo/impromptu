@@ -10,6 +10,9 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..', '..', '..', '..');
 
 let approvalsResolveCount = 0;
+let directStoreOpsResolveCount = 0;
+let hostStoreResolveCount = 0;
+let confirmGateResolveCount = 0;
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme') {
@@ -17,10 +20,12 @@ registerHooks({
     }
     if (specifier.startsWith('@imp/core/')) {
       const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
+      if (sub === 'host/store') hostStoreResolveCount += 1;
       return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/core', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('@imp/components/')) {
       const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
+      if (sub === 'confirm_gate') confirmGateResolveCount += 1;
       return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'clients/web/components', `${sub}.ts`)).href, context);
     }
     if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
@@ -29,6 +34,7 @@ registerHooks({
         const candidate = resolve(dirname(fileURLToPath(context.parentURL)), `${base}.ts`);
         if (existsSync(candidate)) {
           if (candidate === resolve(HERE, '..', 'approvals.ts')) approvalsResolveCount += 1;
+          if (candidate === resolve(HERE, '..', 'direct_store_ops.ts')) directStoreOpsResolveCount += 1;
           return nextResolve(pathToFileURL(candidate).href, context);
         }
       }
@@ -57,7 +63,12 @@ const {
   runComputerDirect,
   storeFetch,
 } = await import('../direct_store.ts');
-const { createHttpWorkbenchBackend } = await import('../shell.ts');
+const { clearSwCachesAndReload, createHttpWorkbenchBackend } = await import('../shell.ts');
+const coldBootResolves = {
+  directStoreOps: directStoreOpsResolveCount,
+  hostStore: hostStoreResolveCount,
+  confirmGate: confirmGateResolveCount,
+};
 const { createHttpProviderSetupApi } = await import('../provider_onboarding.ts');
 const { createHttpVersionsApi } = await import('../versions.ts');
 
@@ -69,6 +80,94 @@ function jsonRes(body: unknown, status = 200, headers: Record<string, string> = 
 }
 
 describe('workbench Direct-Store adapter (Option B)', () => {
+  it('keeps direct_store_ops, host/store, and confirm_gate off cold shell + Direct-Store boot reads', async () => {
+    assert.deepEqual(coldBootResolves, { directStoreOps: 0, hostStore: 0, confirmGate: 0 });
+    assert.equal(existsSync(resolve(HERE, '..', 'direct_store_ops.ts')), true, 'direct_store_ops.ts must exist');
+    const { fetchSettingsValuesDirect, syncShellNavRail } = await import('../direct_store.ts');
+    const client = createImpClient({
+      fetch: async () => jsonRes({
+        result: {
+          Snapshot: {
+            results: [
+              { Node: { id: 'policy:store.settings', version: 1, body: {} } },
+              { Nodes: [] },
+              { Node: null },
+              { Nodes: [] },
+            ],
+          },
+        },
+      }, 200, { 'x-imp-store-seq': '5' }),
+    });
+    const binding = bindDirectStoreConfig(client, { stores: [{ id: 'main', url: '/stores/main' }] });
+    const vals = await fetchSettingsValuesDirect(client, binding);
+    const ac = new AbortController();
+    await syncShellNavRail(
+      client,
+      binding,
+      ac.signal,
+      () => false,
+      null,
+      { hintKey: 'imp.nav', layout: { peek: () => null }, applyConfigured: () => false },
+      { desktopCollapsed: { peek: () => false }, setDesktopCollapsed: () => {} },
+      { peek: () => null, value: null },
+      () => {},
+      (fn) => fn(),
+      Promise.resolve(),
+      { s: (vals.values['ui'] as Record<string, unknown> | undefined)?.['nav_rail'] },
+    );
+    let offlineHits = 0;
+    await clearSwCachesAndReload({ offline: true, onOffline: () => { offlineHits += 1; }, reload: () => { throw new Error('unexpected reload'); } });
+    assert.equal(offlineHits, 1);
+    assert.equal(directStoreOpsResolveCount, 0, 'cold settings + no-op nav sync + offline reload must not load direct_store_ops');
+    assert.equal(hostStoreResolveCount, 0, 'cold Direct-Store boot must not load @imp/core/host/store');
+
+    // First non-boot commit lazily resolves direct_store_ops.ts once (still without host/store).
+    const bad = await directStoreCommit(client, binding, { ops: [], clientOpId: '..' });
+    assert.equal(bad.ok, false);
+    assert.equal(bad.kind, 'validation');
+    assert.equal(directStoreOpsResolveCount, 1);
+    assert.equal(hostStoreResolveCount, 0);
+
+    // ui_construct SSE frames parse lastEventId synchronously via @imp/core/host/client
+    // without pulling @imp/core/host/store.
+    const sseListeners = new Map<string, Array<(ev: MessageEvent) => void>>();
+    const sseClient = {
+      ...client,
+      openSse: () => ({
+        onopen: null,
+        onerror: null,
+        addEventListener: (t: string, fn: (ev: MessageEvent) => void) => {
+          const list = sseListeners.get(t) ?? [];
+          list.push(fn);
+          sseListeners.set(t, list);
+        },
+        removeEventListener: () => {},
+        close: () => {},
+      }) as never,
+    };
+    const backend = createHttpWorkbenchBackend(sseClient, false);
+    const seen: Array<{ id: unknown; seq: number | undefined }> = [];
+    backend.subscribeEvents({
+      onOpen: () => {},
+      onError: () => {},
+      onEvent: (ev) => {
+        if (ev.kind === 'ui_construct') seen.push({ id: ev.payload?.['id'], seq: ev.seq });
+      },
+    }, ac.signal);
+    for (const fn of sseListeners.get('ui_construct') ?? []) {
+      fn({ data: JSON.stringify({ id: 'first', store_id: 'alpha' }), lastEventId: 'alpha.ua.4' } as MessageEvent);
+      fn({ data: JSON.stringify({ id: 'second' }), lastEventId: '' } as MessageEvent);
+      fn({ data: JSON.stringify({ id: 'third' }), lastEventId: ' 9 ' } as MessageEvent);
+    }
+    assert.deepEqual(seen, [
+      { id: 'first', seq: 4 },
+      { id: 'second', seq: undefined },
+      { id: 'third', seq: 9 },
+    ]);
+    assert.equal(hostStoreResolveCount, 0);
+    ac.abort();
+  });
+
   it('validates /config.json fail-closed and stays inactive on empty stores or 404', async () => {
     assert.equal(parseStoreConfigJson({ stores: [] }), null);
     assert.equal(parseStoreConfigJson({ stores: [{ id: 'bad id!', url: 'http://127.0.0.1:7710' }] }), null);

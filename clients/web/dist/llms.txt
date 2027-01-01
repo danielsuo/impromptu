@@ -23,7 +23,7 @@
 - `ui/core/focus.js`: announce, attachRovingFocus (+25)
 - `ui/core/format.js`: escapeApprovalText, formatBytes (+11)
 - `ui/core/gesture.js`: attachDrag, attachLongPress (+9)
-- `ui/core/host/client.js`: buildReadCoalesceKey, createFetchEventSource (+6)
+- `ui/core/host/client.js`: buildReadCoalesceKey, createFetchEventSource (+7)
 - `ui/core/host/platform.js`: createPlatformAdapter, detectBackgroundCapabilities (+7)
 - `ui/core/host/sse_worker.js`: abErr, buildEventsUrl (+19)
 - `ui/core/host/store.js`: createStoreTransport, isValidClientOpId

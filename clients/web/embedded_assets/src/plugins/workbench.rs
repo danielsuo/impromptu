@@ -40,6 +40,10 @@ pub const ASSETS: EmbeddedPluginAssetSlice = &[
         include_bytes!("../../../../../packages/workbench/ui/dist/direct_store.js"),
     ),
     (
+        "ui/dist/direct_store_ops.js",
+        include_bytes!("../../../../../packages/workbench/ui/dist/direct_store_ops.js"),
+    ),
+    (
         "ui/dist/drafts.js",
         include_bytes!("../../../../../packages/workbench/ui/dist/drafts.js"),
     ),

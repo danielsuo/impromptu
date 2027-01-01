@@ -3989,7 +3989,7 @@ async fn static_host_overlay_extra_ui_js_preamble_under_base_path_and_unbundled_
     assert_eq!(r3_extra.status(), StatusCode::OK);
     assert_eq!(r3_extra.text().await.unwrap(), "imp-tabs{display:block}\n");
 
-    // Also verify all `EXTRA_UI_JS` entries and all 25 `EXTRA_UI_CSS` entries: every
+    // Also verify all `EXTRA_UI_JS` entries and all 26 `EXTRA_UI_CSS` entries: every
     // `EXTRA_UI_CSS` has a companion `ui/components/*.js` in `EXTRA_UI_JS`, every
     // `ui/components/*` entry in `EXTRA_UI_JS` receives the preamble exactly once, and pure
     // `ui/core/*` helpers (e.g. `ui/core/commands.js` loaded on direct-store cold `/`) plus
@@ -4854,6 +4854,30 @@ async fn static_host_packs_ui_and_first_party_plugin_esm_chunks_with_csp_and_fra
             format!("assets/{hash}/ui/core/commands.js"),
             "export const runCmd = () => 'cmd';\n",
         )
+        .embedded_asset(
+            format!("assets/{hash}/ui/core/host/store.js"),
+            "export const createStoreTransport = () => 'store';\n",
+        )
+        .embedded_asset(
+            format!("assets/{hash}/ui/components/button.js"),
+            "export const defineButton = () => 'btn';\n",
+        )
+        .embedded_asset(
+            format!("assets/{hash}/ui/components/badge.js"),
+            "export const defineBadge = () => 'badge';\n",
+        )
+        .embedded_asset(
+            format!("assets/{hash}/ui/components/callout.js"),
+            "export const defineCallout = () => 'callout';\n",
+        )
+        .embedded_asset(
+            format!("assets/{hash}/ui/components/confirm_gate.js"),
+            "export const defineConfirmGate = () => 'confirm-gate';\n",
+        )
+        .embedded_asset(
+            format!("assets/{hash}/ui/components/confirm_gate.css"),
+            ".imp-confirm-gate-extra { display: block; }\n",
+        )
         .embedded_plugin_packs([impromptu_ui::EmbeddedPluginAssetPack {
             plugin: "demo",
             assets: DEMO_PACK,
@@ -4888,6 +4912,54 @@ async fn static_host_packs_ui_and_first_party_plugin_esm_chunks_with_csp_and_fra
         im["imports"].get("@imp/core/commands.js").is_none(),
         "ui/core/commands.js must stay standalone outside components-extra"
     );
+    assert!(
+        im["imports"].get("@imp/core/host/store.js").is_none(),
+        "ui/core/host/store.js must stay standalone outside @imp/core"
+    );
+    let shell_comp_chunk = im["imports"]["@imp/components/button.js"]
+        .as_str()
+        .expect("button.js mapped to components-shell chunk");
+    let extra_comp_chunk = im["imports"]["@imp/components/callout.js"]
+        .as_str()
+        .expect("callout.js mapped to components-extra chunk");
+    assert_ne!(shell_comp_chunk, extra_comp_chunk);
+    assert_eq!(
+        im["imports"]["@imp/components/confirm_gate.js"].as_str(),
+        Some(extra_comp_chunk),
+        "ui/components/confirm_gate.js must pack into components-extra"
+    );
+    let shell_css = client
+        .get(format!("{origin}/imp/assets/{hash}/ui/bundle.css"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let extra_css = client
+        .get(format!("{origin}/imp/assets/{hash}/ui/components-extra.css"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!shell_css.contains("imp-confirm-gate-extra"), "confirm_gate.css leaked into bundle.css");
+    assert!(extra_css.contains("imp-confirm-gate-extra"), "confirm_gate.css missing from components-extra.css");
+    let host_store_url = format!("/imp/assets/{hash}/ui/core/host/store.js");
+    let hs_resp = client.get(format!("{origin}{host_store_url}")).send().await.unwrap();
+    assert_eq!(hs_resp.status(), StatusCode::OK);
+    assert!(hs_resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    assert_eq!(hs_resp.headers()["cross-origin-resource-policy"], "same-origin");
+    let mint_hs = client
+        .post(format!("{origin}/imp/api/frame"))
+        .header(header::ORIGIN, &origin)
+        .header("sec-fetch-site", "same-origin")
+        .json(&serde_json::json!({ "srcUrl": host_store_url }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mint_hs.status(), StatusCode::BAD_REQUEST);
 
     // 2. Packed UI chunk is served immutable, same-origin CORP (no public CORS), and rejected as frame srcUrl.
     let ch_resp = client.get(format!("{origin}{core_chunk}")).send().await.unwrap();
@@ -4971,6 +5043,7 @@ async fn static_host_packs_ui_and_first_party_plugin_esm_chunks_with_csp_and_fra
     );
     assert!(!mvp_ui_assets.iter().any(|u| u.ends_with("/ui/core/reactive.js")), "replaced module omitted from ui_assets: {mvp_ui_assets:?}");
     assert!(mvp_ui_assets.iter().any(|u| u.ends_with("/ui/core/commands.js")), "lazy commands.js retained in ui_assets: {mvp_ui_assets:?}");
+    assert!(mvp_ui_assets.iter().any(|u| u.ends_with("/ui/core/host/store.js")), "lazy host/store.js retained in ui_assets: {mvp_ui_assets:?}");
     assert!(mvp_ui_assets.iter().any(|u| u.ends_with("/ui/bundle.css")), "bundle.css included in ui_assets: {mvp_ui_assets:?}");
     assert!(mvp_ui_assets.iter().any(|u| u.ends_with("/ui/components-extra.css")), "components-extra.css included in ui_assets: {mvp_ui_assets:?}");
 

@@ -38,6 +38,7 @@ const LAZY_VOICE_RECORDER_JS: &str = "ui/components/voice_recorder.js";
 const LAZY_WEBMCP_SERVER_JS: &str = "ui/shell/webmcp_server.js";
 const LAZY_SW_JS: &str = "ui/core/sw.js";
 const LAZY_COMMANDS_JS: &str = "ui/core/commands.js";
+const LAZY_HOST_STORE_JS: &str = "ui/core/host/store.js";
 pub const LAZY_UI_CSS: &[&str] = &[LAZY_ANNOTATOR_CSS, LAZY_DIFF_VIEW_CSS];
 pub const LAZY_UI_JS: &[&str] = &[
     LAZY_ANNOTATOR_JS,
@@ -48,6 +49,7 @@ pub const LAZY_UI_JS: &[&str] = &[
     LAZY_WEBMCP_SERVER_JS,
     LAZY_SW_JS,
     LAZY_COMMANDS_JS,
+    LAZY_HOST_STORE_JS,
 ];
 /// Secondary UI components and core helpers kept off the cold `/` shell path and packed into
 /// `@imp/components-extra` + `ui/components-extra.css` (`skeleton` stays in shell so slow-feed
@@ -56,6 +58,7 @@ pub const EXTRA_UI_CSS: &[&str] = &[
     "ui/components/callout.css",
     "ui/components/checkbox.css",
     "ui/components/composer.css",
+    "ui/components/confirm_gate.css",
     "ui/components/decision_card.css",
     "ui/components/error_boundary.css",
     "ui/components/field.css",
@@ -83,6 +86,7 @@ pub const EXTRA_UI_JS: &[&str] = &[
     "ui/components/callout.js",
     "ui/components/checkbox.js",
     "ui/components/composer.js",
+    "ui/components/confirm_gate.js",
     "ui/components/decision_card.js",
     "ui/components/decision_commit.js",
     "ui/components/error_boundary.js",

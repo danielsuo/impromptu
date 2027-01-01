@@ -1,11 +1,10 @@
 // workbench.shell — Canonical Workbench shell (`/`, `specs/workbench.md`).
-import { type EventSourceLike, type ImpClient, createImpClient, getDefaultImpClient } from '@imp/core/host/client';
-import { type CommandSpec, type Dispatcher, createDispatcher, mintClientOpId } from '@imp/core/dispatch';
+import { type EventSourceLike, type ImpClient, createImpClient, getDefaultImpClient, parseLastEventId } from '@imp/core/host/client';
+import { type CommandSpec, type Dispatcher, createDispatcher } from '@imp/core/dispatch';
 import { type ConfirmIntent, type ConfirmSeal, createConfirmSeal } from '@imp/core/doors';
 import { type DrivableRegistry, createDrivableRegistry } from '@imp/core/drivable';
 import { type FocusLayer, getActiveModalRoot, getTopFocusLayer, hasOpenOverlay, isEditableElement, isElementInert, isElementVisible } from '@imp/core/focus';
 import { type IdbStorage, createIdbStorage, createLeaderLock, formatIdbName, getIdbFactory, getWebStorage, onCrossTabPurge } from '@imp/core/idb';
-import { parseOptionalSourceView } from '@imp/components/omnibox_search';
 import {
   DEFAULT_CHORD_TIMEOUT_MS,
   type KeyBinding,
@@ -90,14 +89,12 @@ import {
   isNativeZoneAOrigin,
   registerServiceWorker,
 } from '@imp/core/host/sw';
-import {
-  type ReadResultFor,
-  type StoreTransport,
-  type SyncTransport as FrameSyncTransport,
-  type TransportReadQuery,
-  type TransportReadResult as FrameTransportReadResult,
-  createStoreTransport,
-  parseLastEventId,
+import type {
+  ReadResultFor,
+  StoreTransport,
+  SyncTransport as FrameSyncTransport,
+  TransportReadQuery,
+  TransportReadResult as FrameTransportReadResult,
 } from '@imp/core/host/store';
 import { type WebMcpRegistry, createWebMcpRegistry } from '@imp/core/webmcp/registry';
 import {
@@ -125,7 +122,7 @@ import {
 } from '@imp/theme';
 import { defineBadge } from '@imp/components/badge';
 import { type ImpButton, defineButton } from '@imp/components/button';
-import { type ImpConfirmGate, defineConfirmGate } from '@imp/components/confirm_gate';
+import type { ImpConfirmGate } from '@imp/components/confirm_gate';
 import type { FeedScrollState } from '@imp/components/feed';
 import { type FrameChordEventDetail, type FrameHostBridge, type ImpFrame } from '@imp/components/frame';
 import { defineIcon } from '@imp/components/icon';
@@ -319,7 +316,6 @@ import {
 import type {
   MountedWorkbenchSettings,
   RawSettingsResponse,
-  SettingDiagnostic,
   SettingFieldView,
   SettingsDefaultViewOption,
   SettingsPatchOp,
@@ -328,7 +324,6 @@ import type {
   SettingsSchemaResponse,
   SettingsSnapshot,
   SettingsValuesResponse,
-  ShortcutDiagnostic,
   ShortcutOverrideValue,
   ShortcutOverrides,
   StructuredShortcutOverride,
@@ -368,7 +363,6 @@ import {
   parseRetryAfterMs,
   performInstanceSignOut,
   readBootSession,
-  SAFE_INLINE_IMAGE_MIMES,
   redactSettingsForCache,
   registerInstanceDb,
   resolveMobileOfflineCacheOptions,
@@ -424,7 +418,6 @@ import {
   pageDetailPaneId,
   pageParamDefault,
   pagePrimaryPaneId,
-  parseOptionalChannelId,
   parseWorkbenchPageDescriptor,
   reorderWorkbenchNav,
   resolveActiveRoutePage,
@@ -1831,12 +1824,6 @@ function toAttachmentSourceError(status: number, obj: Record<string, unknown>, f
   });
 }
 
-function isNetworkError(err: unknown): boolean {
-  return err instanceof TypeError
-    || (err instanceof DOMException && err.name === 'NetworkError')
-    || (isRecord(err) && err['code'] === 'network_error');
-}
-
 const SETTINGS_ONLY_REGISTRY: WorkbenchPageRegistry = buildWorkbenchPageRegistry([SETTINGS_PAGE_DESCRIPTOR]);
 
 function asPageRegistry(
@@ -2972,7 +2959,6 @@ export function createAuthRequiredHandler(opts: AuthRequiredHandlerOptions): () 
 }
 
 export const DISMISSED_UPDATE_STORAGE_KEY = 'imp.ui.dismissedUpdateBuildId';
-const HOT_RELOAD_SW_CACHE_PREFIX = 'imp-sw-v1:';
 const RESUME_VERSION_CHECK_MIN_MS = 1_500;
 
 export interface HotReloadVersionInfo {
@@ -5612,31 +5598,6 @@ const boundedWait = <T>(p: Promise<T>, ms: number, fallback: T): Promise<T> =>
     p.then(done, () => done(fallback));
   });
 
-const sendSwClearCaches = (sw: ServiceWorker | null | undefined, ms = 120): Promise<void> =>
-  new Promise((resolve) => {
-    if (!sw) {
-      resolve();
-      return;
-    }
-    const mc = new MessageChannel();
-    const timer = setTimeout(() => {
-      mc.port1.close();
-      resolve();
-    }, ms);
-    mc.port1.onmessage = () => {
-      clearTimeout(timer);
-      mc.port1.close();
-      resolve();
-    };
-    try {
-      sw.postMessage({ type: 'CLEAR_CACHES' }, [mc.port2]);
-    } catch {
-      clearTimeout(timer);
-      mc.port1.close();
-      resolve();
-    }
-  });
-
 /**
  * Updates any registered ServiceWorkers, clears stale `imp-sw-v1:` runtime caches (if present),
  * and reloads the current URL cleanly. Safe with or without ServiceWorker / CacheStorage support.
@@ -5657,55 +5618,14 @@ export async function clearSwCachesAndReload(opts: {
     else opts.reload();
     return;
   }
-  const swc = opts.serviceWorker;
-  const cs = opts.caches;
-  const staged = opts.stagedVersion?.trim() || '';
-  const clearV2 = !staged && !opts.preserveV2;
-  const v2Prefix = opts.instanceId ? instanceCachePrefix(opts.instanceId) : null;
-  const tasks: Promise<unknown>[] = [];
-  if (staged && opts.activateVersion) {
-    tasks.push(boundedWait(opts.activateVersion(staged).catch(() => undefined), 300, undefined));
+  const ops = await loadDirectStoreOpsModule().catch(() => null);
+  if (!ops) {
+    const staged = opts.stagedVersion?.trim();
+    if (staged && opts.activateVersion) await boundedWait(opts.activateVersion(staged).catch(() => undefined), 300, undefined);
+    opts.reload();
+    return;
   }
-  if (swc) {
-    if (clearV2) tasks.push(sendSwClearCaches(swc.controller, 120));
-    if (typeof swc.getRegistrations === 'function') {
-      tasks.push(
-        boundedWait(swc.getRegistrations(), 250, [] as readonly ServiceWorkerRegistration[]).then(
-          (regs) =>
-            boundedWait(
-              Promise.all(
-                regs.map((r) => {
-                  const updates: Promise<unknown>[] = [r.update().catch(() => undefined)];
-                  if (clearV2 && r.active && r.active !== swc.controller) {
-                    updates.push(sendSwClearCaches(r.active, 100));
-                  }
-                  return Promise.all(updates);
-                }),
-              ),
-              350,
-              undefined,
-            ),
-        ),
-      );
-    }
-  }
-  if (cs && typeof cs.keys === 'function') {
-    tasks.push(
-      boundedWait(cs.keys(), 200, [] as string[]).then((keys) =>
-        boundedWait(
-          Promise.all(
-            keys
-              .filter((k) => k.startsWith(HOT_RELOAD_SW_CACHE_PREFIX) || (clearV2 && v2Prefix !== null && k.startsWith(v2Prefix)))
-              .map((k) => cs.delete(k).catch(() => false)),
-          ),
-          250,
-          undefined,
-        ),
-      ),
-    );
-  }
-  await boundedWait(Promise.all(tasks), 550, undefined);
-  opts.reload();
+  return ops.clearSwCachesAndReloadImpl(opts, boundedWait);
 }
 
 export interface ObserveServiceWorkerUpdatesOptions {
@@ -5841,6 +5761,9 @@ function extractUiConstructionsLocal(raw: unknown): readonly unknown[] | null {
   return null;
 }
 
+const loadHostStoreModule = mkLazy(() => import('@imp/core/host/store'));
+const loadConfirmGateModule = mkLazy(() => import('@imp/components/confirm_gate'), (m) => { m.defineConfirmGate(); });
+
 function attachUiConstructSseListenerLocal(
   es: EventSourceLike,
   onFrame: (payload: Record<string, unknown>, seq: number | undefined) => void,
@@ -5913,6 +5836,7 @@ const loadSettingsModule = mkLazy(
 const loadProviderOnboardingModule = mkLazy(() => import('./provider_onboarding'), (m) => { loadedProviderModule = m; });
 const loadPushClientModule = mkLazy(() => import('./push_client'));
 const loadDirectStoreModule = mkLazy(() => import('./direct_store'));
+const loadDirectStoreOpsModule = mkLazy(() => import('./direct_store_ops'));
 const loadSyncEngineModule = mkLazy(() => import('./sync_engine'));
 
 function createLazyDraftStore(cfg: {
@@ -7294,48 +7218,6 @@ export function createHttpWorkbenchBackend(
     }
     return j;
   };
-  const postIdem = async <T>(
-    url: string,
-    opId: string,
-    body: unknown,
-    pending: string,
-    fail: (s: number) => string,
-    onOk: (obj: Record<string, unknown>, meta: { seq?: number; deduped?: boolean }) => T,
-    sig?: AbortSignal,
-    seqOf: (obj: Record<string, unknown>) => unknown = (o) => o['seq'],
-    extraHeaders?: Record<string, string>,
-  ) => {
-    try {
-      const res = await fetchImpl(url, {
-        method: 'POST',
-        headers: { 'content-type': JSON_CT, 'idempotency-key': opId, ...extraHeaders },
-        body: JSON.stringify(body),
-        ...(sig ? { signal: sig } : {}),
-      });
-      const obj = await readObj(res);
-      const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
-      const ra = retryAfterMs !== undefined ? { retryAfterMs } : {};
-      if (res.status === 202) return { ok: false as const, retryable: true, status: 202, message: pending, ...ra };
-      if (res.ok) {
-        const rs = seqOf(obj);
-        return onOk(obj, {
-          ...(typeof rs === 'number' && Number.isSafeInteger(rs) ? { seq: rs } : {}),
-          ...(typeof obj['deduped'] === 'boolean' ? { deduped: obj['deduped'] } : {}),
-        });
-      }
-      const code = typeof obj['code'] === 'string' ? obj['code'] : undefined;
-      return {
-        ok: false as const,
-        retryable: res.status === 408 || res.status === 429 || res.status >= 500,
-        status: res.status,
-        message: typeof obj['error'] === 'string' ? obj['error'] : fail(res.status),
-        ...(code ? { code } : {}),
-        ...ra,
-      };
-    } catch (err) {
-      return { ok: false as const, retryable: isNetworkError(err), status: 0, message: errStr(err) };
-    }
-  };
   const settings: WorkbenchSettingsApi = {
     ...deviceAuth,
     getSettings: async (): Promise<SettingsSnapshot> => {
@@ -7363,46 +7245,7 @@ export function createHttpWorkbenchBackend(
     async patchSettings(baseHash: string, ops: readonly SettingsPatchOp[], patchOpts?: SettingsPatchOptions): Promise<SettingsPatchOutcome> {
       const ds = await dsReady();
       if (ds) return ds.m.patchSettingsOutcomeDirect(client, ds.b, baseHash, ops, patchOpts) as unknown as SettingsPatchOutcome;
-      const res = await fetchImpl('/api/settings', {
-        method: 'PATCH',
-        headers: { 'content-type': JSON_CT, accept: JSON_CT },
-        body: JSON.stringify({ clientOpId: mintClientOpId(), baseHash, ops, ...(patchOpts?.validateOnly ? { validateOnly: true } : {}) }),
-        ...(patchOpts?.signal ? { signal: patchOpts.signal } : {}),
-      });
-      const obj = await readObj(res);
-      if (res.ok && obj['ok'] !== false) {
-        const snap = isRecord(obj['snapshot']) ? obj['snapshot'] : obj;
-        if (isSnap(snap)) {
-          return {
-            ok: true,
-            changedPaths: Array.isArray(obj['changedPaths'])
-              ? obj['changedPaths'].filter((x): x is string => typeof x === 'string')
-              : [],
-            wrote: Boolean(obj['wrote']),
-            ...(obj['validatedOnly'] === true ? { validatedOnly: true } : {}),
-            snapshot: snap as unknown as SettingsSnapshot,
-          };
-        }
-      }
-      const diagnostics: SettingDiagnostic[] = Array.isArray(obj['diagnostics'])
-        ? obj['diagnostics'].filter(isRecord).map((d) => ({
-            path: typeof d['path'] === 'string' ? d['path'] : '',
-            code: typeof d['code'] === 'string' ? d['code'] : '',
-            message: typeof d['message'] === 'string' ? d['message'] : '',
-            ...(typeof d['lockReason'] === 'string' ? { lockReason: d['lockReason'] } : {}),
-            ...(typeof d['detailCode'] === 'string' ? { detailCode: d['detailCode'] } : {}),
-            ...(isRecord(d['shortcut']) ? { shortcut: d['shortcut'] as unknown as ShortcutDiagnostic } : {}),
-          }))
-        : [];
-      return {
-        ok: false,
-        status: res.status,
-        code: typeof obj['code'] === 'string' ? obj['code'] : `HTTP_${res.status}`,
-        error: typeof obj['error'] === 'string' ? obj['error'] : `Settings update failed (${res.status})`,
-        diagnostics,
-        ...(typeof obj['currentBaseHash'] === 'string' ? { currentBaseHash: obj['currentBaseHash'] } : {}),
-        ...(isRecord(obj['snapshot']) ? { snapshot: obj['snapshot'] as unknown as SettingsSnapshot } : {}),
-      };
+      return (await loadDirectStoreOpsModule()).patchSettingsHttp(fetchImpl, baseHash, ops, patchOpts);
     },
     async requestRestart(): Promise<boolean> {
       try {
@@ -7425,59 +7268,8 @@ export function createHttpWorkbenchBackend(
 
   return {
     settings,
-    async commitReply(input, sig): Promise<CommitReplyOutcome> {
-      let sourceView: string | undefined;
-      try {
-        sourceView = parseOptionalSourceView(input.sourceView);
-      } catch (err) {
-        return { ok: false, retryable: false, status: 400, message: err instanceof Error ? err.message : 'Invalid source_view' };
-      }
-      let channel: string | undefined;
-      try {
-        channel = parseOptionalChannelId(input.channel);
-      } catch (err) {
-        return { ok: false, retryable: false, status: 400, message: err instanceof Error ? err.message : 'Invalid channel' };
-      }
-      const ds = await dsReady();
-      if (ds) {
-        return ds.m.commitReplyDirect(client, ds.b, { ...input, ...(channel !== undefined ? { channel } : {}), ...(sourceView !== undefined ? { sourceView } : {}) }, sig);
-      }
-      const attLines = input.attachments.map((a) => {
-        const url = `/api/blobs/${a.blobId}`;
-        const mime = a.mime.split(';')[0]?.trim().toLowerCase() ?? '';
-        return SAFE_INLINE_IMAGE_MIMES.has(mime) ? `[![${a.name}](${url}?w=640)](${url})` : `[${a.name}](${url})`;
-      });
-      const payload: Record<string, unknown> = {
-        body: [input.body, ...attLines].filter((s) => s.length > 0).join('\n\n'),
-        to: [...input.mentions],
-        client_op_id: input.clientOpId,
-        ...(channel !== undefined ? { channel } : {}),
-        ...(sourceView !== undefined ? { source_view: sourceView } : {}),
-      };
-      if (input.target.kind === 'thread') {
-        payload['thread_id'] = input.target.threadId;
-      } else if (input.target.kind === 'task') {
-        payload['node_id'] = input.target.taskId;
-        if (input.target.threadId) payload['thread_id'] = input.target.threadId;
-      }
-      const sid = normalizeSpaceId(input.storeId);
-      const replyUrl = sid && sid !== PRIMARY_SPACE_ID ? `/api/reply?store_id=${encodeURIComponent(sid)}` : '/api/reply';
-      const extraHdr = input.storeUid ? { 'x-imp-store-uid': input.storeUid } : undefined;
-      return postIdem(
-        replyUrl,
-        input.clientOpId,
-        payload,
-        'Reply pending',
-        (s) => `HTTP ${s}`,
-        (obj, meta) => {
-          const msgObj = isRecord(obj['message']) ? obj['message'] : {};
-          return { ok: true as const, messageId: typeof msgObj['id'] === 'string' ? msgObj['id'] : input.clientOpId, ...meta };
-        },
-        sig,
-        (obj) => (typeof obj['seq'] === 'number' ? obj['seq'] : (isRecord(obj['event']) ? obj['event']['seq'] : undefined)),
-        extraHdr,
-      );
-    },
+    commitReply: async (input, sig): Promise<CommitReplyOutcome> =>
+      (await loadDirectStoreOpsModule()).commitReplyBackend(client, fetchImpl, async () => (await dsReady())?.b ?? null, input, sig),
     uploadBlob: async (f, sig): Promise<OmniboxAttachment> => {
       const ds = await dsReady();
       if (ds) {
@@ -7545,25 +7337,8 @@ export function createHttpWorkbenchBackend(
     },
     submitFeedback: async (req: FeedbackSubmitRequest, sig?: AbortSignal): Promise<FeedbackSubmitOutcome> => {
       const ds = await dsReady();
-      if (ds) return ds.m.submitFeedbackDirect(client, ds.b, req, undefined, sig);
-      return postIdem(
-        '/api/feedback',
-        req.clientOpId,
-        {
-          title: req.title,
-          body: req.body,
-          images: req.images,
-          client_op_id: req.clientOpId,
-          ...(req.context !== null ? { context: req.context } : {}),
-        },
-        'Feedback pending',
-        (s) => `Feedback failed (${s})`,
-        (obj, meta) => {
-          const taskId = typeof obj['task_id'] === 'string' ? obj['task_id'] : undefined;
-          return { ok: true as const, id: typeof obj['id'] === 'string' ? obj['id'] : 'saved', ...(taskId ? { taskId } : {}), ...meta };
-        },
-        sig,
-      );
+      const ops = await loadDirectStoreOpsModule();
+      return ds ? ops.submitFeedbackDirect(client, ds.b, req, undefined, sig) : ops.submitFeedbackHttp(fetchImpl, req, sig);
     },
     async fetchBootstrap(bootOpts) {
       const ds = await dsReady();
@@ -7653,80 +7428,10 @@ export function createHttpWorkbenchBackend(
       if (ds) return ds.m.callPluginWidgetActionDirect(client, ds.b, input);
       return loadConstructHostModule().then((m) => m.callPluginWidgetActionHttp(client, input));
     },
-    async fetchOlderMessages(req): Promise<WorkbenchFeedPage> {
-      const ds = await dsReady();
-      if (ds) {
-        const res = await ds.m.fetchOlderMessagesDirect(client, ds.b, req);
-        const messages: FeedMessageItem[] = [];
-        if (res.root && isRecord(res.root)) {
-          const rm = parseFeedMessage(res.root, req.viewerUserName);
-          if (rm) messages.push(rm);
-        }
-        for (const n of res.items) {
-          const p = parseFeedMessage(n, req.viewerUserName);
-          if (!p) continue;
-          if (req.threadRootId && p.id !== req.threadRootId && (!p.threadId || !p.replyTo)) {
-            const linked = Object.freeze({ ...p, threadId: p.threadId || req.threadRootId, replyTo: p.replyTo || req.threadRootId });
-            if (genericHumanFeedMessages.has(p)) genericHumanFeedMessages.add(linked);
-            messages.push(linked);
-          } else {
-            messages.push(p);
-          }
-        }
-        return {
-          messages,
-          hasMore: res.hasMore,
-          nextCursor: res.nextCursor ? Object.freeze(res.nextCursor) : null,
-        };
-      }
-      const sp = new URLSearchParams();
-      if (req.threadRootId) sp.set('thread_root_id', req.threadRootId);
-      else sp.set('channel', req.channel?.trim() || 'main');
-      sp.set('limit', String(Math.max(1, Math.min(100, Math.trunc(req.limit ?? 75)))));
-      if (req.cursor) {
-        sp.set('before_ts', String(req.cursor.beforeTs));
-        sp.set('before_id', req.cursor.beforeId);
-      }
-      const res = await fetchImpl(`/api/feed?${sp.toString()}`, {
-        method: 'GET',
-        cache: 'no-store',
-        headers: { accept: 'application/json' },
-        ...(req.signal ? { signal: req.signal } : {}),
-      });
-      if (res.status === 404 && req.threadRootId) return { messages: [], hasMore: false, nextCursor: null };
-      if (!res.ok) throw new Error(`GET /api/feed failed (${res.status})`);
-      const data: unknown = await res.json();
-      if (!isRecord(data)) throw new Error('Invalid /api/feed payload');
-      const rawList = req.threadRootId ? data['replies'] : data['posts'];
-      const messages: FeedMessageItem[] = [];
-      if (req.threadRootId && isRecord(data['root'])) {
-        const rootMsg = parseFeedMessage(data['root'], req.viewerUserName);
-        if (rootMsg) messages.push(rootMsg);
-      }
-      if (Array.isArray(rawList)) {
-        for (const n of rawList) {
-          const parsed = parseFeedMessage(n, req.viewerUserName);
-          if (!parsed) continue;
-          if (req.threadRootId && parsed.id !== req.threadRootId && (!parsed.threadId || !parsed.replyTo)) {
-            const linked = Object.freeze({
-              ...parsed,
-              threadId: parsed.threadId || req.threadRootId,
-              replyTo: parsed.replyTo || req.threadRootId,
-            });
-            if (genericHumanFeedMessages.has(parsed)) genericHumanFeedMessages.add(linked);
-            messages.push(linked);
-          } else {
-            messages.push(parsed);
-          }
-        }
-      }
-      const rc = isRecord(data['next_cursor']) ? data['next_cursor'] : null;
-      const bts = rc && typeof rc['before_ts'] === 'number' && Number.isFinite(rc['before_ts']) ? Math.trunc(rc['before_ts']) : null;
-      const bid = rc && trimStr(rc['before_id']);
-      const nextCursor = bts !== null && bid ? Object.freeze({ beforeTs: bts, beforeId: bid }) : null;
-      const hasMore = data['has_more'] === true && nextCursor !== null;
-      return { messages, hasMore, nextCursor: hasMore ? nextCursor : null };
-    },
+    fetchOlderMessages: async (req): Promise<WorkbenchFeedPage> =>
+      (await loadDirectStoreOpsModule()).fetchOlderMessagesBackend(
+        client, fetchImpl, (await dsReady())?.b ?? null, req, parseFeedMessage, genericHumanFeedMessages,
+      ),
     async fetchPluginManifest(): Promise<WorkbenchPluginManifest> {
       try {
         const res = await fetchImpl('/api/mvp/plugins', {
@@ -8126,7 +7831,6 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   defineScroll();
   defineSplit();
   defineStateCard();
-  defineConfirmGate();
   defineButton();
   defineBadge();
   defineIcon();
@@ -9659,35 +9363,51 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const isCu = intent.commandId === 'computer.approve' || intent.commandId === 'computer.stop_session';
     const shown = intent.commandId === 'computer.approve' ? resolveComputerConfirmRef?.(intent) ?? null : intent;
     if (!shown) { resolve(false); return; }
-    confirmGate.reversibility = 'one-way';
-    confirmGate.title = shown.title;
-    confirmGate.description = shown.summary;
-    confirmGate.confirmLabel = shown.actionLabel ?? 'Confirm';
-    confirmGate.cancelLabel = 'Cancel';
-    confirmGate.tone = shown.tone === 'danger' ? 'danger' : 'warn';
-    confirmGate.intent = shown;
+    let done = false;
+    let opened = false;
     const clear = (): void => {
       if (abortComputerConfirm === onAbort) abortComputerConfirm = null;
-      confirmGate.intent = null;
-      confirmGate.title = '';
-      confirmGate.description = '';
+      if (opened) {
+        confirmGate.intent = null;
+        confirmGate.title = '';
+        confirmGate.description = '';
+      }
     };
     const onAbort = (): void => {
+      if (done) return;
+      done = true;
       sig.removeEventListener('abort', onAbort);
-      confirmGate.removeEventListener('imp-close', onClose);
-      confirmGate.open = false;
+      if (opened) {
+        confirmGate.removeEventListener('imp-close', onClose);
+        confirmGate.open = false;
+      }
       clear();
       resolve(false);
     };
     const onClose = (ev: Event): void => {
+      if (done) return;
+      done = true;
       sig.removeEventListener('abort', onAbort);
       clear();
       resolve(Boolean((ev as CustomEvent<{ confirmed?: boolean }>).detail?.confirmed));
     };
     if (isCu) abortComputerConfirm = onAbort;
-    confirmGate.addEventListener('imp-close', onClose, { once: true });
     sig.addEventListener('abort', onAbort, { once: true });
-    confirmGate.open = true;
+    void loadConfirmGateModule().then((m) => {
+      if (done || sig.aborted || ac.signal.aborted) { onAbort(); return; }
+      m.defineConfirmGate();
+      if (typeof customElements !== 'undefined') customElements.upgrade?.(confirmGate);
+      opened = true;
+      confirmGate.reversibility = 'one-way';
+      confirmGate.title = shown.title;
+      confirmGate.description = shown.summary;
+      confirmGate.confirmLabel = shown.actionLabel ?? 'Confirm';
+      confirmGate.cancelLabel = 'Cancel';
+      confirmGate.tone = shown.tone === 'danger' ? 'danger' : 'warn';
+      confirmGate.intent = shown;
+      confirmGate.addEventListener('imp-close', onClose, { once: true });
+      confirmGate.open = true;
+    }, onAbort);
   }));
 
   const settingsVersion = signal<number>(0);
@@ -10536,7 +10256,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       ...(nativeRefreshSession ? { refreshSession: nativeRefreshSession } : {}),
       reload: hasNativeAuth ? null : () => {
         if (isStaticShell || dsActive) {
-          void loadDirectStoreModule().then((m) => { if (!ac.signal.aborted) void m.handleDirectStoreAuthExpired({
+          void loadDirectStoreOpsModule().then((m) => { if (!ac.signal.aborted) void m.handleDirectStoreAuthExpired({
             root, client: rawClient, binding: dsBinding, basePath, win,
             teardown: () => { signedOut = true; destroySelf?.(); },
             navigate: win && !options.url ? (u) => win.location.replace(u) : null,
@@ -10688,7 +10408,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         if (connState === 'reconnecting' || connState === 'offline') sawSseDrop = true;
         else if (connState === 'live' && sawSseDrop) { sawSseDrop = false; void catchupReadCache(activeSid); }
     };
-    const makeHttpTr = (): StoreTransport => createStoreTransport({
+    const makeHttpTr = async (): Promise<StoreTransport> => (await loadHostStoreModule()).createStoreTransport({
       client: transportClient,
       instanceId,
       signal: ac.signal,
@@ -10723,38 +10443,41 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     let pendingClosed = false;
     const ensureTr = (): Promise<StoreTransport> => {
       if (resolvedTr) return Promise.resolve(resolvedTr);
-      ensureTrPromise ??= (async () => {
-        const b = directStoreReady ? await directStoreReady : null;
-        if (resolvedTr) return resolvedTr;
-        const created = b
-          ? (await loadDirectStoreModule()).createDirectStoreSyncTransport({
-              client: transportClient,
-              binding: b,
-              signal: ac.signal,
-              onAuthRequired,
-              onConnectionState: onConnState,
-              chromeSummary: chromeSummary as never,
-              sync: state.sync,
-              onStoreEvent: (sid, ev) => {
-                if (ac.signal.aborted || signedOut || forcedOffline) return;
-                void readCache?.applyStoreEvents([ev], { storeId: sid });
-                syncEng?.onStoreEvent(sid, ev);
-              },
-            })
-          : makeHttpTr();
-        if (pendingPaused) created.pause();
-        if (pendingAuthPaused) created.pauseAuth();
-        if (pendingClosed) created.close();
-        resolvedTr = created;
-        return created;
-      })();
+      if (!ensureTrPromise) {
+        const p = (async () => {
+          const b = directStoreReady ? await directStoreReady : null;
+          if (resolvedTr) return resolvedTr;
+          const created = b
+            ? (await loadDirectStoreModule()).createDirectStoreSyncTransport({
+                client: transportClient,
+                binding: b,
+                signal: ac.signal,
+                onAuthRequired,
+                onConnectionState: onConnState,
+                chromeSummary: chromeSummary as never,
+                sync: state.sync,
+                onStoreEvent: (sid, ev) => {
+                  if (ac.signal.aborted || signedOut || forcedOffline) return;
+                  void readCache?.applyStoreEvents([ev], { storeId: sid });
+                  syncEng?.onStoreEvent(sid, ev);
+                },
+              })
+            : await makeHttpTr();
+          if (pendingPaused) created.pause();
+          if (pendingAuthPaused) created.pauseAuth();
+          if (pendingClosed) created.close();
+          resolvedTr = created;
+          return created;
+        })();
+        p.catch(() => { if (ensureTrPromise === p) ensureTrPromise = null; });
+        ensureTrPromise = p;
+      }
       return ensureTrPromise;
     };
-    const tr: StoreTransport = directStoreReady
-      ? {
-          tabId: `ds-${instanceId}`,
-          mode: 'direct',
-          uiVersion: null,
+    const tr: StoreTransport = {
+          get tabId() { return resolvedTr?.tabId ?? `ds-${instanceId}`; },
+          get mode() { return resolvedTr?.mode ?? 'direct'; },
+          get uiVersion() { return resolvedTr?.uiVersion ?? null; },
           connect: (c, f, s) => {
             void ensureTr().then((t) => {
               if (!s.aborted && !pendingClosed) t.connect(c, f, s);
@@ -10786,8 +10509,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           reopen: () => { pendingPaused = false; resolvedTr?.reopen(); },
           resumeAuth: () => { pendingAuthPaused = false; resolvedTr?.resumeAuth(); },
           close: () => { pendingClosed = true; resolvedTr?.close(); },
-        }
-      : makeHttpTr();
+        };
     applyChromeSummaryRef = (sum) => {
         if (ac.signal.aborted || forcedOffline) return;
         const curSync = state.sync.peek();

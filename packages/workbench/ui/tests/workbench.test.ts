@@ -1626,7 +1626,7 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
   it('7. passes static architectural hygiene gates across packages/workbench/ui/*.{ts,css} & default.layout.json', () => {
     const tsFiles = readdirSync(WB_UI).filter((f) => f.endsWith('.ts')).sort();
     const cssFiles = readdirSync(WB_UI).filter((f) => f.endsWith('.css')).sort();
-    assert.deepEqual(tsFiles, ['approvals.ts', 'aux_views.ts', 'boot.ts', 'bottombar.ts', 'cloud_launcher.ts', 'construct_host.ts', 'direct_store.ts', 'drafts.ts', 'feedback.ts', 'frame_host.ts', 'index.ts', 'ios_shell_warm.ts', 'mentions.ts', 'native_intake.ts', 'offline_cache.ts', 'omnibox.ts', 'omnibox_bar.ts', 'pages.ts', 'provider_onboarding.ts', 'push_client.ts', 'settings.ts', 'shell.ts', 'spaces_settings.ts', 'sync_engine.ts', 'topbar.ts', 'versions.ts']);
+    assert.deepEqual(tsFiles, ['approvals.ts', 'aux_views.ts', 'boot.ts', 'bottombar.ts', 'cloud_launcher.ts', 'construct_host.ts', 'direct_store.ts', 'direct_store_ops.ts', 'drafts.ts', 'feedback.ts', 'frame_host.ts', 'index.ts', 'ios_shell_warm.ts', 'mentions.ts', 'native_intake.ts', 'offline_cache.ts', 'omnibox.ts', 'omnibox_bar.ts', 'pages.ts', 'provider_onboarding.ts', 'push_client.ts', 'settings.ts', 'shell.ts', 'spaces_settings.ts', 'sync_engine.ts', 'topbar.ts', 'versions.ts']);
     assert.deepEqual(cssFiles, ['bottombar.css', 'feedback.css', 'omnibox.css', 'settings.css', 'shell.css', 'topbar.css']);
 
     for (const file of tsFiles) {

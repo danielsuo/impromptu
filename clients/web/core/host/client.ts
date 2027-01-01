@@ -4,10 +4,10 @@ import { isWebViewNavigator } from './platform.js';
 import {
   DEFAULT_MAX_CONCURRENT_READS, type EventSourceLike, type ReadCoalescer, type ReadCoalescerOptions,
   type ReadSnap, type ReadYieldHandler, type SseClientMsg, type SwPortLike, SCH, abErr, buildReadCoalesceKey, createReadCoalescer, isS, noop,
-  normBase, offAb, onAb, openSw, prepR, toResp, try0,
+  normBase, offAb, onAb, openSw, parseLastEventId, prepR, toResp, try0,
 } from './sse_worker.js';
 
-export { DEFAULT_MAX_CONCURRENT_READS, buildReadCoalesceKey, createReadCoalescer, normBase as normalizeBaseUrl };
+export { DEFAULT_MAX_CONCURRENT_READS, buildReadCoalesceKey, createReadCoalescer, normBase as normalizeBaseUrl, parseLastEventId };
 export type { EventSourceLike, ReadCoalescer, ReadCoalescerOptions, ReadSnap };
 
 export type ReadWorkerLike = SwPortLike & { readonly port: { postMessage(msg: SseClientMsg): void } };
