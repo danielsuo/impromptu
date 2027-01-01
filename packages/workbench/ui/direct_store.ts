@@ -1055,21 +1055,18 @@ function trackQuotaTopSnapshot(
   const sid = resolveStoreEntry(binding, storeId).entry.id;
   const hub = getQuotaTopHub(binding);
   const gen = hub.gen;
-  const track = readPromise.then(
-    ({ result, asOfSeq }) => {
-      if (hub.gen !== gen) return;
-      const snap = isObj(result['Snapshot']) ? result['Snapshot'] : {};
-      const results = Array.isArray(snap['results']) ? snap['results'] : [];
-      const slot = results[slotIdx];
-      if (!isObj(slot) || !Array.isArray(slot['Nodes'])) return;
-      const seq = isSafeInt(snap['seq']) ? snap['seq'] : asOfSeq;
-      const prev = hub.seeds.get(sid);
-      if (prev && prev.seq > seq) return;
-      hub.seeds.set(sid, { nodes: slot['Nodes'], seq });
-      for (const fn of hub.listeners) fn(sid, slot['Nodes'], seq);
-    },
-    () => undefined,
-  );
+  const track = readPromise.then(({ result, asOfSeq }) => {
+    if (hub.gen !== gen || !isObj(result)) return;
+    const snap = isObj(result['Snapshot']) ? result['Snapshot'] : {};
+    const results = Array.isArray(snap['results']) ? snap['results'] : [];
+    const slot = results[slotIdx];
+    if (!isObj(slot) || !Array.isArray(slot['Nodes'])) return;
+    const seq = isSafeInt(snap['seq']) ? snap['seq'] : asOfSeq;
+    const prev = hub.seeds.get(sid);
+    if (prev && prev.seq > seq) return;
+    hub.seeds.set(sid, { nodes: slot['Nodes'], seq });
+    for (const fn of hub.listeners) fn(sid, slot['Nodes'], seq);
+  }).catch(() => undefined);
   hub.inflight.set(sid, track);
   void track.then(() => {
     if (hub.inflight.get(sid) === track) hub.inflight.delete(sid);

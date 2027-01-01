@@ -1899,11 +1899,12 @@ describe('Workbench Settings lazy mounting & containment (task-329)', () => {
     assert.deepEqual(cloudSteps, [1], 'Cloud CTA responds to imp-action with step 1');
     ac3.abort();
 
-    // 1-button emptyWorkbenchNotice still wraps Manage plugins cleanly.
+    // 1-button emptyWorkbenchNotice stays unpopulated while hidden, then wraps Manage plugins cleanly.
     const doc1 = new FakeDoc({ width: 1440, withIo: false });
     const root1 = doc1.createElement('div');
     doc1.body.append(root1);
     const ac1 = new AbortController();
+    const empty1 = signal(false);
     settings.mountWorkbenchSettings(root1 as unknown as HTMLElement, {
       api: {
         getSettings: async () => withSecrets,
@@ -1915,7 +1916,7 @@ describe('Workbench Settings lazy mounting & containment (task-329)', () => {
       query: signal(''),
       modifiedOnly: signal(false),
       section: signal(''),
-      emptyWorkbench: signal(true),
+      emptyWorkbench: empty1,
       setQuery: () => {},
       setModifiedOnly: () => {},
       setSection: () => {},
@@ -1923,6 +1924,10 @@ describe('Workbench Settings lazy mounting & containment (task-329)', () => {
       signal: ac1.signal,
     });
     const notice1 = findAll(root1, (el) => el.dataset['part'] === 'empty-workbench-notice')[0]!;
+    assert.equal(notice1.hidden, true);
+    assert.equal(notice1.children.length, 0, 'emptyWorkbenchNotice defers child DOM until shown');
+    empty1.value = true;
+    assert.equal(notice1.hidden, false);
     const actionsWrap1 = notice1.children.find((c) => c.classList.contains('imp-wb-settings-banner-actions'));
     assert.ok(actionsWrap1, '1-button emptyWorkbenchNotice wraps Manage plugins in .imp-wb-settings-banner-actions');
     assert.deepEqual(actionsWrap1.children.map((b) => b.dataset['action']), ['open-plugins-section']);

@@ -6719,10 +6719,24 @@ describe(
       );
       await waitFrames(cdp, 3);
 
-      // Navigate away to Settings so mounted swarm.feed is warm-frozen, then observe hidden Chat DOM & topbar.
+      // Navigate away to Settings so mounted swarm.feed is warm-frozen, wait for lazy Settings
+      // and initial Chat mount chunks to finish loading, then observe hidden Chat DOM & topbar.
       await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'settings' })`);
-      await waitFor(cdp, `window.__t6346.wb.params.peek().view === 'settings'`, 'switched to settings');
-      await waitFrames(cdp, 3);
+      await waitFor(
+        cdp,
+        `window.__t6346.wb.params.peek().view === 'settings' && Boolean(document.querySelector('#settings .imp-wb-settings-body')) && !document.querySelector('.swarm-feed [data-rx-pending]')`,
+        'switched to settings and lazy chunks mounted',
+      );
+      await cdp.eval(`(async () => {
+        let prev = -1;
+        let stable = 0;
+        for (let i = 0; i < 60 && stable < 4; i++) {
+          await new Promise((r) => requestAnimationFrame(r));
+          const n = performance.getEntriesByType('resource').length;
+          if (n === prev) stable++;
+          else { prev = n; stable = 0; }
+        }
+      })()`);
       const settingsCrumb = await cdp.eval<string>(`(() => {
         window.__t619Muts = 0;
         window.__t619CrumbEvs = 0;
@@ -6790,12 +6804,14 @@ describe(
       );
       await waitFrames(cdp, 2);
 
-      const frozenAudit = await cdp.eval<{ muts: number; crumbEvs: number; extraGets: number; crumb: string; view: string }>(`(() => {
+      const frozenAudit = await cdp.eval<{ muts: number; crumbEvs: number; extraGets: number; extraNames: string[]; crumb: string; view: string }>(`(() => {
         window.__t619Stop();
+        const extra = performance.getEntriesByType('resource').slice(window.__t619Gets);
         return {
           muts: window.__t619Muts,
           crumbEvs: window.__t619CrumbEvs,
-          extraGets: performance.getEntriesByType('resource').length - window.__t619Gets,
+          extraGets: extra.length,
+          extraNames: extra.map((e) => e.name),
           crumb: (document.querySelector('#pane-topbar')?.textContent || '').trim(),
           view: window.__t6346.wb.params.peek().view,
         };
@@ -6804,7 +6820,7 @@ describe(
       assert.equal(frozenAudit.muts, 0, '0 hidden feed/drawer DOM mutations while warm-frozen');
       assert.equal(frozenAudit.crumbEvs, 0, '0 Chat breadcrumb events while warm-frozen');
       assert.equal(frozenAudit.crumb, settingsCrumb, 'Settings topbar breadcrumb untouched');
-      assert.equal(frozenAudit.extraGets, 0, '0 extra network requests while warm-frozen');
+      assert.equal(frozenAudit.extraGets, 0, `0 extra network requests while warm-frozen (got ${JSON.stringify(frozenAudit.extraNames)})`);
 
       // Resolve wait and dispatch imp-workbench-mark-read while still warm-frozen; return to Chat keeps them read.
       await cdp.eval(`(() => {

@@ -2886,8 +2886,13 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
           chrome.badHttp.splice(i, 1);
         }
       }
-      await fallbackSrv.stop();
-      await navigateMvp(cdp, `${srv.baseUrl}/`);
+      // Navigate away before stopping fallbackSrv so its Service Worker cannot turn
+      // an in-flight lazy import from the outgoing page into an offline 503 in badHttp.
+      try {
+        await navigateMvp(cdp, `${srv.baseUrl}/`);
+      } finally {
+        await fallbackSrv.stop();
+      }
     }
 
     assert.equal(submitAndOffline.initialComposerMode, 'commands', 'omnibox enters commands mode when swarm is disabled');
@@ -3468,7 +3473,8 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
             const toastsNow = [...document.querySelectorAll('imp-toast, [data-part="toast"], [role="status"]')]
               .map((t) => t.textContent || '')
               .join(' ');
-            if (tap.feedbacks.length > 0 && !dlg.open && /feedback|submitted|saved|sent|report/i.test(toastsNow)) break;
+            const outboxPending = window.__impWorkbench.state.outbox.peek().some((e) => e.status !== 'acked');
+            if (tap.feedbacks.length > 0 && !dlg.open && !outboxPending && /submitted|saved|sent/i.test(toastsNow)) break;
             await new Promise((r) => setTimeout(r, 50));
           }
           const fbPost = tap.feedbacks[0] || { status: 0, body: '' };
@@ -3678,6 +3684,7 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
       retookVisible: boolean;
       submittedStatus: number;
       payloadOk: boolean;
+      payloadDiag: string;
       focusReturnedAfterSubmit: boolean;
     }>(
       cdp,
@@ -3962,6 +3969,18 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
             parsed.context.recent_errors.length === 0 &&
             !post.body.includes(${JSON.stringify(SECRET_SENTINEL)}),
           );
+          const payloadDiag = JSON.stringify({
+            title: parsed?.title,
+            hasModEnter: Boolean(parsed?.body?.includes?.('Mod+Enter')),
+            attCount: Array.isArray(parsed?.attachments) ? parsed.attachments.length : -1,
+            attPngOk,
+            viewport: parsed?.context?.viewport,
+            view: parsed?.context?.view,
+            hasUrl: typeof parsed?.context?.url === 'string',
+            theme: parsed?.context?.theme,
+            recentErrors: parsed?.context?.recent_errors,
+            hasSecret: post.body.includes(${JSON.stringify(SECRET_SENTINEL)}),
+          }).replaceAll(${JSON.stringify(SECRET_SENTINEL)}, '[REDACTED]');
           const focusReturnedAfterSubmit = document.activeElement === opener || fbHost.contains(document.activeElement);
 
           return {
@@ -3995,6 +4014,7 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
             retookVisible,
             submittedStatus: post.status,
             payloadOk,
+            payloadDiag,
             focusReturnedAfterSubmit,
           };
         } finally {
@@ -4032,7 +4052,7 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
     assert.equal(desktop.removedHidden, true, 'Remove screenshot must hide screenshot stage');
     assert.equal(desktop.retookVisible, true, 'Retake screenshot must silently recapture and re-expand stage');
     assert.ok(desktop.submittedStatus >= 200 && desktop.submittedStatus < 300, `expected 2xx Mod+Enter submit, got ${desktop.submittedStatus}`);
-    assert.equal(desktop.payloadOk, true, 'POST /api/feedback payload must carry full context + DPR-2 PNG + 0 secrets');
+    assert.equal(desktop.payloadOk, true, `POST /api/feedback payload must carry full context + DPR-2 PNG + 0 secrets (got ${desktop.payloadDiag})`);
     assert.equal(desktop.focusReturnedAfterSubmit, true, 'focus must return to opener after Mod+Enter submit');
 
     // Mobile 390x844 DPR-2: single-line compact toolbar, ink color cycle button, Escape dismiss & focus return.

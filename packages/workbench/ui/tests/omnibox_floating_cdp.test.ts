@@ -683,16 +683,17 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
       if (p.path) {
         await cdp.send('Page.navigate', { url: `${baseUrl}${p.path}` });
         if (p.name === 'settings') {
+          await waitFor(`Boolean(window.__impWorkbench?.settingsSnapshot && new URLSearchParams(location.search).get('view') === 'settings')`, 'settings snapshot signal ready');
           await ev(`
             const secs = ${JSON.stringify(dsSampleSettingsSections({ 'ui.theme': 'terminal-one-dark' }))};
-            for (let i = 0; i < 80; i++) {
-              const s = window.__impWorkbench?.settingsSnapshot.peek();
-              if (s && Array.isArray(s.sections) && s.sections.length === 0) {
-                window.__impWorkbench.settingsSnapshot.value = { ...s, sections: secs };
-              }
-              if (document.querySelector('#settings [data-disc-key="cat:appearance"]')) break;
-              await new Promise((r) => setTimeout(r, 40));
+            const sig = window.__impWorkbench.settingsSnapshot;
+            const norm = (s) => (s && (!Array.isArray(s.sections) || s.sections.length === 0 || (s.sections.length === 1 && s.sections[0]?.id === '__values__'))) ? { ...s, sections: secs } : s;
+            if (!sig.__dsPinned) {
+              const d = Object.getOwnPropertyDescriptor(sig, 'value');
+              Object.defineProperty(sig, 'value', { get: d.get, set: (x) => d.set.call(sig, norm(x)), configurable: true });
+              sig.__dsPinned = true;
             }
+            sig.value = sig.peek();
           `);
         }
         await waitFor(p.ready, `${p.name} ready`);

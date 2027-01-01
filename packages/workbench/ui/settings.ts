@@ -4841,42 +4841,47 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   emptyWorkbenchNotice.dataset['part'] = 'empty-workbench-notice';
   emptyWorkbenchNotice.setAttribute('role', 'status');
   emptyWorkbenchNotice.hidden = true;
-  const emptyWorkbenchText = doc.createElement('span');
-  emptyWorkbenchText.textContent = 'No workbench pages are enabled.';
-  const emptyWorkbenchLink = doc.createElement('imp-button') as ImpButton;
-  emptyWorkbenchLink.size = 'sm';
-  emptyWorkbenchLink.variant = 'ghost';
-  emptyWorkbenchLink.dataset['action'] = 'open-plugins-section';
-  emptyWorkbenchLink.textContent = 'Manage plugins';
-  emptyWorkbenchLink.addEventListener('imp-action', () => {
-    opts.setQuery('');
-    opts.setModifiedOnly(false);
-    opts.setSection?.('plugins');
-  }, { signal: opts.signal });
-  const emptyWorkbenchActions = doc.createElement('div');
-  emptyWorkbenchActions.className = 'imp-wb-settings-banner-actions';
-  emptyWorkbenchActions.append(emptyWorkbenchLink);
-  if (opts.onboarding?.onTryDemo) {
-    const demoBtn = doc.createElement('imp-button') as ImpButton;
-    demoBtn.size = 'sm';
-    demoBtn.variant = 'secondary';
-    demoBtn.dataset['action'] = 'try-demo';
-    demoBtn.textContent = 'Try Demo';
-    demoBtn.addEventListener('imp-action', () => { opts.onboarding?.onTryDemo?.(); }, { signal: opts.signal });
-    emptyWorkbenchActions.append(demoBtn);
-  }
-  if (opts.cloud && opts.cloud.onOpenLauncher) {
-    const cloudBtn = doc.createElement('imp-button') as ImpButton;
-    cloudBtn.size = 'sm';
-    cloudBtn.variant = 'primary';
-    cloudBtn.dataset['action'] = 'open-cloud-launcher';
-    cloudBtn.textContent = 'Set up on Cloud (Free Tier)';
-    cloudBtn.addEventListener('imp-action', () => {
-      if (opts.cloud) opts.cloud.onOpenLauncher?.(1);
+  let emptyWorkbenchBuilt = false;
+  const ensureEmptyWorkbenchNotice = (): void => {
+    if (emptyWorkbenchBuilt) return;
+    emptyWorkbenchBuilt = true;
+    const emptyWorkbenchText = doc.createElement('span');
+    emptyWorkbenchText.textContent = 'No workbench pages are enabled.';
+    const emptyWorkbenchLink = doc.createElement('imp-button') as ImpButton;
+    emptyWorkbenchLink.size = 'sm';
+    emptyWorkbenchLink.variant = 'ghost';
+    emptyWorkbenchLink.dataset['action'] = 'open-plugins-section';
+    emptyWorkbenchLink.textContent = 'Manage plugins';
+    emptyWorkbenchLink.addEventListener('imp-action', () => {
+      opts.setQuery('');
+      opts.setModifiedOnly(false);
+      opts.setSection?.('plugins');
     }, { signal: opts.signal });
-    emptyWorkbenchActions.append(cloudBtn);
-  }
-  emptyWorkbenchNotice.append(emptyWorkbenchText, emptyWorkbenchActions);
+    const emptyWorkbenchActions = doc.createElement('div');
+    emptyWorkbenchActions.className = 'imp-wb-settings-banner-actions';
+    emptyWorkbenchActions.append(emptyWorkbenchLink);
+    if (opts.onboarding?.onTryDemo) {
+      const demoBtn = doc.createElement('imp-button') as ImpButton;
+      demoBtn.size = 'sm';
+      demoBtn.variant = 'secondary';
+      demoBtn.dataset['action'] = 'try-demo';
+      demoBtn.textContent = 'Try Demo';
+      demoBtn.addEventListener('imp-action', () => { opts.onboarding?.onTryDemo?.(); }, { signal: opts.signal });
+      emptyWorkbenchActions.append(demoBtn);
+    }
+    if (opts.cloud && opts.cloud.onOpenLauncher) {
+      const cloudBtn = doc.createElement('imp-button') as ImpButton;
+      cloudBtn.size = 'sm';
+      cloudBtn.variant = 'primary';
+      cloudBtn.dataset['action'] = 'open-cloud-launcher';
+      cloudBtn.textContent = 'Set up on Cloud (Free Tier)';
+      cloudBtn.addEventListener('imp-action', () => {
+        if (opts.cloud) opts.cloud.onOpenLauncher?.(1);
+      }, { signal: opts.signal });
+      emptyWorkbenchActions.append(cloudBtn);
+    }
+    emptyWorkbenchNotice.append(emptyWorkbenchText, emptyWorkbenchActions);
+  };
 
   const conflictBanner = doc.createElement('imp-callout') as ImpCallout;
   conflictBanner.tone = 'warning';
@@ -11617,6 +11622,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
 
     const showEmptyWorkbench =
       Boolean(opts.emptyWorkbench?.peek()) && !q && !modOnly && !secFilter;
+    if (showEmptyWorkbench) ensureEmptyWorkbenchNotice();
     emptyWorkbenchNotice.hidden = !showEmptyWorkbench;
 
     if (!snap) {

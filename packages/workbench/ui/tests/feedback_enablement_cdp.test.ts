@@ -189,6 +189,9 @@ describe('channel-only feedback button visibility and submit (task-191)', { skip
     assert.ok(wsUrl, 'Chrome DevTools WS URL missing');
     cdp = await openCdp(wsUrl);
     await Promise.all([cdp.send('Page.enable'), cdp.send('Runtime.enable'), cdp.send('Network.enable'), cdp.send('Log.enable')]);
+    // Bypass the Service Worker from the start (matching sibling server-backed CDP suites)
+    // so SW clients.claim() and server restart cannot abort in-flight plugin-asset fetches.
+    await cdp.send('Network.setBypassServiceWorker', { bypass: true });
     cdp.on('Runtime.exceptionThrown', (p) => errors.push(`pageerror: ${JSON.stringify(p['exceptionDetails'])}`));
     cdp.on('Runtime.consoleAPICalled', (p) => { if (p['type'] === 'error') errors.push(`console.error: ${JSON.stringify(p['args'])}`); });
     cdp.on('Log.entryAdded', (p) => {
@@ -377,7 +380,10 @@ describe('channel-only feedback button visibility and submit (task-191)', { skip
       const baselineInert = document.querySelectorAll('[inert]').length;
       const waitClosed = async () => {
         for (let i = 0; i < 80; i++) {
-          if (!document.querySelector('imp-dialog[data-widget="workbench.feedback"]')) break;
+          if (
+            !document.querySelector('imp-dialog[data-widget="workbench.feedback"]') &&
+            !document.querySelector('[data-imp-toast-region] imp-toast[data-state="exiting"]')
+          ) break;
           await new Promise((r) => setTimeout(r, 25));
         }
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
@@ -531,7 +537,24 @@ describe('channel-only feedback button visibility and submit (task-191)', { skip
 
     await reloadFresh();
     await waitSettings();
-    assert.equal(await ev<boolean>(`return !document.querySelector('#imp-wb-feedback-btn');`), true);
+    // Direct-Store reload first seeds the cached empty-sections `policy:store.settings`
+    // snapshot before the live `/api/v1/read` populates `ui.feedback.channel`; wait for
+    // live values hydration, then assert the button stays hidden.
+    const goneAfterReload = await ev<{ hydrated: boolean; gone: boolean }>(`
+      let hydrated = false;
+      for (let i = 0; i < 150; i++) {
+        const s = window.__impWorkbench?.settingsSnapshot.peek();
+        if (s?.sections?.some((sec) => sec.fields?.some((f) => f.path === 'ui.feedback.channel'))) {
+          hydrated = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      await new Promise((r) => requestAnimationFrame(r));
+      return { hydrated, gone: !document.querySelector('#imp-wb-feedback-btn') };
+    `);
+    assert.equal(goneAfterReload.hydrated, true, 'live ui.feedback.channel setting must hydrate after reload');
+    assert.equal(goneAfterReload.gone, true, 'button must stay hidden after reload once ui.feedback.channel is cleared');
 
     // Re-enabling [plugins.feedback].enabled = true (with channel still unset) restores the button & submit path.
     writeFileSync(cfgPath, [
@@ -546,10 +569,17 @@ describe('channel-only feedback button visibility and submit (task-191)', { skip
     ].join('\n'), { mode: 0o600 });
     // Park the tab on about:blank across the restart so background SSE/poll reconnects
     // do not log transient ERR_CONNECTION_REFUSED while the server socket is down.
+    const blankNav = new Promise<void>((res) => {
+      let done = false;
+      cdp.on('Page.frameNavigated', (p) => {
+        const frame = p['frame'] as { parentId?: string; url?: string } | undefined;
+        if (!done && !frame?.parentId && frame?.url === 'about:blank') { done = true; res(); }
+      });
+    });
     await cdp.send('Page.navigate', { url: 'about:blank' });
+    await blankNav;
     await stopSrv();
     await startSrv();
-    await cdp.send('Network.setBypassServiceWorker', { bypass: true });
     await cdp.send('Page.navigate', { url: `${baseUrl}/` });
     await waitSettings();
     const reenabled = await ev<boolean>(`

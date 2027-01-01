@@ -3642,4 +3642,69 @@ describe('workbench Direct-Store adapter (Option B)', () => {
     ac.abort();
     tr.close();
   });
+
+  it('does not emit unhandled rejections or strand quota_top inflight when /api/v1/read omits result', async () => {
+    const { signal } = await import('@imp/core/reactive');
+    const { fetchBootstrapDirect, fetchSettingsValuesDirect } = await import('../direct_store.ts');
+
+    const binding = {
+      config: { stores: [{ id: 'main', url: 'http://127.0.0.1:19994' }], activeStoreId: 'main' },
+      activeStoreId: 'main',
+      basePath: '',
+    };
+    let standaloneReads = 0;
+    const sseHandlers = new Map<string, Array<(ev: MessageEvent<string>) => void>>();
+    const dsClient = createImpClient({
+      fetch: async (input, init) => {
+        const u = String(input);
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+        const read = body?.read ?? body;
+        if (u.endsWith('/api/v1/read') && read?.Snapshot) {
+          return jsonRes({ ok: true, seq: 1, head_seq: 1, results: [] });
+        }
+        if (u.endsWith('/api/v1/read') && read?.Nodes?.tags?.includes('quota_top')) {
+          standaloneReads++;
+          return jsonRes({ head_seq: 1, result: { Nodes: [] } });
+        }
+        return jsonRes({ ok: true, result: {} });
+      },
+      createEventSource: () => ({
+        onopen: null,
+        onerror: null,
+        addEventListener(type, fn) {
+          const arr = sseHandlers.get(type) ?? [];
+          arr.push(fn as (ev: MessageEvent<string>) => void);
+          sseHandlers.set(type, arr);
+        },
+        close() {},
+      }),
+    });
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    const ac = new AbortController();
+    const tr = createDirectStoreSyncTransport({
+      client: dsClient,
+      binding,
+      signal: ac.signal,
+      chromeSummary: signal<Readonly<Record<string, unknown>> | null>(null),
+      sync: signal({ storeId: 'main', phase: 'live', authRequired: false }),
+    });
+    try {
+      await assert.rejects(() => fetchBootstrapDirect(dsClient, binding));
+      await assert.rejects(() => fetchSettingsValuesDirect(dsClient, binding));
+      tr.connect({ storeId: 'main', sinceSeq: 0 }, () => {}, ac.signal);
+      for (const fn of sseHandlers.get('hello') ?? []) {
+        fn({ data: JSON.stringify({ head_seq: 1, store_uid: 'uid-m', schema_version: 1, events_floor_seq: 1 }) } as MessageEvent<string>);
+      }
+      await new Promise((r) => setTimeout(r, 25));
+      assert.deepEqual(unhandled, [], `unexpected unhandled rejections: ${unhandled.map(String).join(', ')}`);
+      assert.equal(standaloneReads, 1, 'cold hello still refreshes quota_top after malformed snapshot read clears inflight');
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      ac.abort();
+      tr.close();
+    }
+  });
 });

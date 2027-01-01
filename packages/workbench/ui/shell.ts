@@ -9398,6 +9398,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     void loadConfirmGateModule().then((m) => {
       if (done || sig.aborted || ac.signal.aborted) { onAbort(); return; }
       m.defineConfirmGate();
+      if (!confirmGate.isConnected) root.append(confirmGate);
       if (typeof customElements !== 'undefined') customElements.upgrade?.(confirmGate);
       opened = true;
       confirmGate.reversibility = 'one-way';
@@ -14146,7 +14147,9 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   bottombarPane.chrome = 'none';
 
   shell.append(topbarPane, railPane, viewsEl, bottombarPane);
-  root.replaceChildren(shell, confirmGate);
+  // Attach `confirmGate` lazily on first sealed confirm so loading `components-extra`
+  // never upgrades an unused closed `<dialog inert>` subtree into `root`.
+  root.replaceChildren(shell);
 
   const uiAssetBase = resolveUiAssetBase(doc, client.baseUrl);
   const feedbackOpenSig = signal(false);

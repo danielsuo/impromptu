@@ -536,6 +536,17 @@ fn sourcemap_v3_vlq_roundtrips_and_extra_reverse_dep_stays_in_shell() {
     assert_eq!(plan.module_map.get("ui/components/extra_b.js"), Some(extra_lp));
     let extra_code = std::str::from_utf8(&plan.chunks[extra_lp].bytes).unwrap();
     assert!(extra_code.contains("data-imp-ui-extra-bundle"));
+    let loading_pos = extra_code
+        .find("l.setAttribute('data-imp-css-state','loading')")
+        .expect("extra CSS preamble must mark link loading for stylesheet recovery");
+    let insert_pos = extra_code
+        .find("b.parentNode.insertBefore(l,b.nextSibling)")
+        .expect("extra CSS preamble must insert link after ui/bundle.css");
+    assert!(
+        loading_pos < insert_pos,
+        "data-imp-css-state=loading must be set before DOM insertion"
+    );
+    assert!(extra_code.contains("l.dataset.impCssState=s"));
     let shell_code = std::str::from_utf8(&plan.chunks[shell_lp].bytes).unwrap();
     assert!(!shell_code.contains("data-imp-ui-extra-bundle"));
     assert!(!plan.chunks[shell_lp].external_imports.contains(extra_lp));
