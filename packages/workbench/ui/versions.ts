@@ -51,6 +51,10 @@ const RESOLVED_TAGS = new Set(['status:resolved', 'status:dismissed', 'status:cl
 const OFFLINE_MSG = 'Unavailable offline';
 const REDACTED = '<redacted>';
 const ROLLBACK_CLI_HINT = 'Manual rollback required: run `imp upgrade rollback`.';
+const HOST_COMMAND_TARGET = 'agent:lead';
+const UPGRADE_APPLY_TIMEOUT_MS = 300_000;
+const UPGRADE_APPLY_WAIT_MS = 310_000;
+const MAX_ERROR_LOG_LINES = 64;
 
 const PEM_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
 const URL_CRED_RE = /\b(https?:\/\/)(?!<redacted>@)([^\s/@:]+:[^\s/@]+)@/gi;
@@ -441,6 +445,7 @@ export interface FilteredVersionsView {
 export interface VersionsApi {
   getVersion(signal?: AbortSignal): Promise<unknown>;
   checkUpdates?(signal?: AbortSignal): Promise<unknown>;
+  getUpdateLogs?(signal?: AbortSignal): Promise<unknown>;
   applyServerUpdate?(req: ApplyServerUpdateRequest, signal?: AbortSignal): Promise<unknown>;
   applyPackageUpdate?(req: ApplyPackageUpdateRequest, signal?: AbortSignal): Promise<unknown>;
   rollbackToLkg?(req: RollbackUpdateRequest, signal?: AbortSignal): Promise<unknown>;
@@ -554,7 +559,8 @@ const STYLES = `@layer widgets{
 .imp-wb-ver-step[data-state='active']{border-color:var(--imp-warn);background:var(--imp-warn-soft);color:var(--imp-on-warn-soft)}
 .imp-wb-ver-step[data-state='done']{border-color:var(--imp-ok);background:var(--imp-ok-soft);color:var(--imp-on-ok-soft)}
 .imp-wb-ver-step[data-state='error']{border-color:var(--imp-danger);background:var(--imp-danger-soft);color:var(--imp-on-danger-soft)}
-.imp-wb-ver-logs{margin:0;padding:var(--imp-space-2) var(--imp-space-3);max-block-size:14rem;overflow:auto;overscroll-behavior:contain;background:var(--imp-surface-1);color:var(--imp-fg);font-family:var(--imp-font-mono);font-size:var(--imp-fs-2xs);line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere;border-block-start:var(--imp-border-width) solid var(--imp-border-subtle)}
+.imp-wb-ver-logs{margin:0;padding:var(--imp-space-2) var(--imp-space-3);max-block-size:14rem;overflow:auto;overscroll-behavior:contain;scroll-margin-block:var(--imp-space-4);background:var(--imp-surface-1);color:var(--imp-fg);font-family:var(--imp-font-mono);font-size:var(--imp-fs-2xs);line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere;border-block-start:var(--imp-border-width) solid var(--imp-border-subtle)}
+.imp-wb-ver-logs:focus-visible{outline:2px solid var(--imp-focus-ring);outline-offset:-2px}
 .imp-wb-ver-cg-link{display:inline-flex;align-items:center;align-self:flex-start;color:var(--imp-accent-text);font-size:var(--imp-fs-xs);text-decoration:underline;text-underline-offset:2px}
 .imp-wb-ver-delta{container-type:inline-size;display:flex;flex-direction:column;gap:var(--imp-space-2);min-inline-size:0;max-inline-size:100%;box-sizing:border-box}
 .imp-wb-ver-delta[data-variant='inline']{padding:var(--imp-space-3) var(--imp-space-3) var(--imp-space-2);background:var(--imp-surface-2);border-block-start:var(--imp-border-width) solid var(--imp-border-subtle)}
@@ -1398,6 +1404,7 @@ export function createUnifiedUpdateController(opts: UnifiedUpdateControllerOptio
   let restartSignal = false;
   let logs: UpdateLogEntry[] = [];
   let lastError: string | null = null;
+  let failedServerRev: string | null = null;
   let rollbackAlert: UpdateRollbackAlert | null = null;
   let currentSlot: string | null = null;
   let lkgSlot: string | null = null;
@@ -1456,7 +1463,9 @@ export function createUnifiedUpdateController(opts: UnifiedUpdateControllerOptio
     const candidate = offline
       ? null
       : buildUnifiedUpdatePrompt({ catalog, uiBuildId: effUi, loadedUiBuildId: loaded, isOwner, readOnly, running });
-    const prompt = candidate && !isDismissed(candidate.revisionKey) ? candidate : null;
+    const suppressServerPrompt = candidate?.actionKind === 'review_server'
+      && (running || (lastError !== null && failedServerRev !== null && failedServerRev === srvRev));
+    const prompt = candidate && !suppressServerPrompt && !isDismissed(candidate.revisionKey) ? candidate : null;
     return {
       catalog,
       uiBuildId: effUi,
@@ -1524,12 +1533,15 @@ export function createUnifiedUpdateController(opts: UnifiedUpdateControllerOptio
       activeRun = null;
       restartSignal = false;
       lastError = null;
+      failedServerRev = null;
     } else if (ev.stage === 'failed') {
       activeRun = null;
       restartSignal = false;
       lastError = ev.message;
+      failedServerRev = serverTargetRev(catalog?.server ?? null);
     } else {
       lastError = null;
+      failedServerRev = null;
       activeRun = {
         runId: ev.runId,
         stage: ev.stage,
@@ -1642,6 +1654,7 @@ export function createUnifiedUpdateController(opts: UnifiedUpdateControllerOptio
         for (const l of payload['logs']) if (typeof l === 'string') pushLog(l, restarting ? 'restarting' : 'complete', activeRun?.runId ?? null, nowFn());
       }
       lastError = null;
+      failedServerRev = null;
       if (restarting) {
         stage = 'restarting';
         restartSignal = true;
@@ -1662,6 +1675,7 @@ export function createUnifiedUpdateController(opts: UnifiedUpdateControllerOptio
       activeRun = null;
       restartSignal = false;
       lastError = msg ?? 'Server update failed. Live processes were left untouched.';
+      failedServerRev = serverTargetRev(catalog?.server ?? null);
       pushLog(`[failed] ${lastError}`, 'failed', null, nowFn());
       commit();
       return;
@@ -1772,6 +1786,7 @@ export function createUnifiedUpdateController(opts: UnifiedUpdateControllerOptio
     },
     setError(message) {
       lastError = message ? redactUpdateText(message, 280) : null;
+      if (!lastError) failedServerRev = null;
       commit();
     },
     dismissPrompt(o) {
@@ -2551,6 +2566,7 @@ export function createHttpVersionsApi(client: ImpClient): VersionsApi {
           op: 'upgrade.status',
           door: 'read',
           params: { probe: true },
+          targetActor: HOST_COMMAND_TARGET,
           ...(sig ? { signal: sig } : {}),
         });
         return out.result;
@@ -2563,6 +2579,19 @@ export function createHttpVersionsApi(client: ImpClient): VersionsApi {
         ...(sig ? { signal: sig } : {}),
       });
     },
+    async getUpdateLogs(sig) {
+      const ctx = await resolveDirectStore(client, sig);
+      if (!ctx) return null;
+      const out = await ctx.ds.dispatchAgentCommand(client, ctx.binding, {
+        op: 'upgrade.status',
+        door: 'read',
+        params: { probe: false },
+        targetActor: HOST_COMMAND_TARGET,
+        waitTimeoutMs: 5_000,
+        ...(sig ? { signal: sig } : {}),
+      });
+      return out.result;
+    },
     async applyServerUpdate(req, sig) {
       const ctx = await resolveDirectStore(client, sig);
       if (ctx) {
@@ -2572,9 +2601,11 @@ export function createHttpVersionsApi(client: ImpClient): VersionsApi {
           op: 'upgrade.apply',
           door: 'one_way',
           params: { ...(targetRev ? { target_rev: targetRev } : {}), force: req.force === true },
+          targetActor: HOST_COMMAND_TARGET,
           approval: { approvedBy },
-          ttlMs: 300_000,
-          waitTimeoutMs: 120_000,
+          timeoutMs: UPGRADE_APPLY_TIMEOUT_MS,
+          ttlMs: UPGRADE_APPLY_TIMEOUT_MS,
+          waitTimeoutMs: UPGRADE_APPLY_WAIT_MS,
           ...(sig ? { signal: sig } : {}),
         });
         return out.result;
@@ -2598,6 +2629,7 @@ export function createHttpVersionsApi(client: ImpClient): VersionsApi {
           op: 'plugin.restart',
           door: 'two_way',
           params: { name },
+          targetActor: HOST_COMMAND_TARGET,
           ...(sig ? { signal: sig } : {}),
         });
         return out.result;
@@ -2622,6 +2654,7 @@ export function createHttpVersionsApi(client: ImpClient): VersionsApi {
           op: 'upgrade.rollback',
           door: 'one_way',
           params: { target_slot: targetSlot },
+          targetActor: HOST_COMMAND_TARGET,
           approval: { approvedBy },
           ttlMs: 120_000,
           waitTimeoutMs: 60_000,
@@ -2635,7 +2668,11 @@ export function createHttpVersionsApi(client: ImpClient): VersionsApi {
 }
 
 /** Formats an action failure into a calm, redacted user-facing title and message. */
-function classifyUpdateError(err: unknown, fallback: string): { readonly status: number | null; readonly title: string; readonly detail: string; readonly tone: 'warn' | 'danger' } {
+function classifyUpdateError(
+  err: unknown,
+  fallback: string,
+  isRollback = false,
+): { readonly status: number | null; readonly title: string; readonly detail: string; readonly tone: 'warn' | 'danger' } {
   const st = errStatus(err);
   const code = errCode(err);
   if (st === 409 || code === 'E_UPDATE_IN_PROGRESS') {
@@ -2644,10 +2681,53 @@ function classifyUpdateError(err: unknown, fallback: string): { readonly status:
   if (st === 403 || code === 'E_APPROVAL_REQUIRED') {
     return { status: 403, title: 'Owner permission required', detail: errMessage(err, 'Only the workspace owner can apply server or package updates.'), tone: 'danger' };
   }
-  if (st === 501 || code === 'E_ROLLBACK_CLI_ONLY' || code === 'E_UNKNOWN_COMMAND') {
+  if (st === 501 || code === 'E_ROLLBACK_CLI_ONLY' || code === 'E_UNKNOWN_COMMAND' || (isRollback && code === 'E_UNKNOWN_OP')) {
     return { status: st ?? 501, title: 'Manual rollback required', detail: ROLLBACK_CLI_HINT, tone: 'warn' };
   }
   return { status: st, title: fallback, detail: errMessage(err, fallback), tone: 'danger' };
+}
+
+/** Extracts bounded, redacted server log lines and command diagnostics from a failed update error. */
+function extractUpdateErrorLogs(err: unknown, op: string, summary: string): string[] {
+  const out: string[] = [];
+  const rec = isRec(err) ? err : null;
+  const details = rec && isRec(rec['details']) ? rec['details'] : null;
+  const rawLogs = Array.isArray(rec?.['logs'])
+    ? rec['logs']
+    : Array.isArray(details?.['logs'])
+      ? details['logs']
+      : null;
+  if (rawLogs) {
+    for (const line of rawLogs.slice(-MAX_ERROR_LOG_LINES)) {
+      if (typeof line !== 'string') continue;
+      const clean = redactUpdateText(line, MAX_LOG_LINE_LEN);
+      if (clean) out.push(clean);
+    }
+  }
+  const rawMsg = err instanceof Error ? err.message : typeof rec?.['message'] === 'string' ? rec['message'] : '';
+  const fullMsg = redactUpdateText(rawMsg, MAX_LOG_LINE_LEN);
+  if (fullMsg && fullMsg !== summary) out.push(`[detail] ${fullMsg}`);
+
+  const code = errCode(err);
+  const st = errStatus(err);
+  const cmdState = str(rec?.['commandStatus'], 32);
+  const target = str(rec?.['targetActor'], 64);
+  const claimedBy = str(rec?.['claimedBy'], 64);
+  const waitMs = nonNegInt(rec?.['waitTimeoutMs']);
+  const cmdId = str(rec?.['commandId'], 128);
+  const parts = [`op=${op}`];
+  if (code) parts.push(`code=${code}`);
+  if (st !== null) parts.push(`status=${st}`);
+  if (cmdState) parts.push(`state=${cmdState}`);
+  if (target) parts.push(`target=${target}`);
+  if (claimedBy) parts.push(`claimed_by=${claimedBy}`);
+  if (waitMs !== null) parts.push(`timeout_ms=${waitMs}`);
+  if (cmdId) parts.push(`command=${cmdId}`);
+  if (parts.length > 1) out.push(`[diag] ${parts.join(' ')}`);
+  if (code === 'E_COMMAND_TIMEOUT' && cmdState === 'queued') {
+    out.push(`[diag] Command stayed unclaimed in status:queued; verify ${target ?? HOST_COMMAND_TARGET} is running or run \`imp upgrade\`.`);
+  }
+  return out;
 }
 
 /** Runs the `<imp-confirm-gate>`-gated Tier 3 server update flow (shared by toast & Settings panel). */
@@ -2702,6 +2782,7 @@ export async function runConfirmedServerUpdate(opts: {
     }, opts.signal);
     if (opts.signal?.aborted) { opts.toasts?.dismiss(wt); return false; }
     const restarting = isRec(res) && res['restarting'] === true;
+    const restartRequired = !restarting && isRec(res) && res['restart_required'] === true;
     if (isRec(res) && res['ok'] === false) {
       const msg = cleanStr(res['error'], 280) ?? 'Server update failed.';
       opts.updates.handleEvent('upgrade_failed', { error: msg, logs: res['logs'] });
@@ -2711,13 +2792,15 @@ export async function runConfirmedServerUpdate(opts: {
     opts.updates.handleEvent('upgrade_done', { restarting, ...(isRec(res) && Array.isArray(res['logs']) ? { logs: res['logs'] } : {}) });
     opts.toasts?.settle(wt, restarting
       ? { title: UPDATE_RECONNECTING_LABEL, tone: 'warn', durationMs: 4000 }
-      : { title: 'Server update complete', tone: 'ok', durationMs: 3000 });
+      : restartRequired
+        ? { title: 'Server update installed', description: 'Restart the server to load the new version.', tone: 'ok', durationMs: 5000 }
+        : { title: 'Server update complete', tone: 'ok', durationMs: 3000 });
     return true;
   } catch (err) {
     if (opts.signal?.aborted) { opts.toasts?.dismiss(wt); return false; }
     const info = classifyUpdateError(err, 'Server update failed');
     if (info.status === 401) {
-      opts.updates.handleEvent('upgrade_failed', { error: 'Authentication required.' });
+      opts.updates.handleEvent('upgrade_failed', { error: 'Authentication required.', logs: extractUpdateErrorLogs(err, 'upgrade.apply', 'Authentication required.') });
       opts.toasts?.dismiss(wt);
       opts.onAuthRequired?.();
       return false;
@@ -2725,7 +2808,7 @@ export async function runConfirmedServerUpdate(opts: {
     if (info.status === 409) {
       opts.updates.appendLog(`[staging] ${info.detail}`, 'staging', runId);
     } else {
-      opts.updates.handleEvent('upgrade_failed', { error: info.detail });
+      opts.updates.handleEvent('upgrade_failed', { error: info.detail, logs: extractUpdateErrorLogs(err, 'upgrade.apply', info.detail) });
     }
     opts.toasts?.settle(wt, { title: info.title, description: info.detail, tone: info.tone, durationMs: 5000 });
     return false;
@@ -2788,6 +2871,9 @@ export async function runConfirmedPackageUpdate(opts: {
     const info = classifyUpdateError(err, `Could not update ${titleName}`);
     if (info.status === 401) { opts.toasts?.dismiss(wt); opts.onAuthRequired?.(); return false; }
     opts.updates.setError(info.detail);
+    for (const line of extractUpdateErrorLogs(err, 'plugin.restart', info.detail)) {
+      opts.updates.appendLog(line, 'failed', null);
+    }
     opts.updates.appendLog(`[failed] ${opts.pkg.name}: ${info.detail}`, 'failed', null);
     opts.toasts?.settle(wt, { title: info.title, description: info.detail, tone: info.tone, durationMs: 5000 });
     return false;
@@ -2931,6 +3017,7 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
   rbActs.className = 'imp-wb-ver-banner-acts';
   const rbRetryBtn = mkBtn('Retry', 'secondary', 'retry-server-update');
   const rbLogsBtn = mkBtn('View Logs', 'ghost', 'view-rollback-logs');
+  rbLogsBtn.setAttribute('aria-expanded', 'false');
   const rbDismissBtn = mkBtn('Dismiss', 'ghost', 'dismiss-rollback-alert');
   rbActs.append(rbRetryBtn, rbLogsBtn, rbDismissBtn);
   rbBody.append(rbMsg, rbActs);
@@ -2952,6 +3039,7 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
   errActs.className = 'imp-wb-ver-banner-acts';
   const errRetryBtn = mkBtn('Retry', 'secondary', 'retry-failed-update');
   const errLogsBtn = mkBtn('View Logs', 'ghost', 'view-error-logs');
+  errLogsBtn.setAttribute('aria-expanded', 'false');
   errActs.append(errRetryBtn, errLogsBtn);
   errBody.append(errMsgEl, errActs);
   errBanner.append(errBody);
@@ -3019,6 +3107,7 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
   logOut.dataset['part'] = 'update-log-output';
   logOut.setAttribute('role', 'log');
   logOut.setAttribute('aria-live', 'polite');
+  logOut.tabIndex = -1;
   const logDisc = doc.createElement('imp-section') as ImpSection;
   logDisc.className = 'imp-wb-ver-log-disc';
   logDisc.dataset['part'] = 'update-log-disclosure';
@@ -3061,6 +3150,7 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
   let userDiscOpen = false;
   let discMounted = false;
   let logsOpen = false;
+  let logsFetchInflight = false;
   let lastHidden = section.hidden;
   let lastOther: readonly PluginVersionEntry[] = [];
   let inflight: Promise<number | null> | null = null;
@@ -3177,12 +3267,20 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
     const open = (ev as CustomEvent<{ open?: boolean }>).detail?.open;
     if (typeof open === 'boolean') userDiscOpen = open;
   }, { signal: opts.signal });
+  const syncLogBtns = (open: boolean): void => {
+    const exp = open ? 'true' : 'false';
+    const label = open ? 'Hide Logs' : 'View Logs';
+    for (const btn of [logsToggleBtn, errLogsBtn, rbLogsBtn]) {
+      btn.setAttribute('aria-expanded', exp);
+      setTxt(btn, label);
+    }
+  };
+
   logDisc.addEventListener('imp-open-change', (ev: Event) => {
     const open = (ev as CustomEvent<{ open?: boolean }>).detail?.open;
     if (typeof open === 'boolean') {
       logsOpen = open;
-      logsToggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
-      setTxt(logsToggleBtn, open ? 'Hide Logs' : 'View Logs');
+      syncLogBtns(open);
     }
   }, { signal: opts.signal });
 
@@ -3275,7 +3373,7 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
       setTxt(rbMsg, parts.join(' '));
       rbRetryBtn.hidden = !canApplySrv;
       rbRetryBtn.disabled = off || applyingServer;
-      rbLogsBtn.hidden = !hasLogs;
+      rbLogsBtn.hidden = false;
     }
 
     // Failure callout (distinct from rollback banner).
@@ -3285,8 +3383,9 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
       setTxt(errMsgEl, us.lastError);
       errRetryBtn.hidden = !canApplySrv;
       errRetryBtn.disabled = off || applyingServer;
-      errLogsBtn.hidden = !hasLogs;
+      errLogsBtn.hidden = false;
     }
+    syncLogBtns(logsOpen);
 
     const srvDeltaScope = f.showServer && !off && su && (su.status === 'update_available' || su.status === 'updating')
       ? buildUpdateChangeScope({
@@ -3352,11 +3451,9 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
       else rollbackBtn.removeAttribute('aria-busy');
 
       logsToggleBtn.hidden = !showLogsBtn;
-      logsToggleBtn.setAttribute('aria-expanded', logsOpen ? 'true' : 'false');
-      setTxt(logsToggleBtn, logsOpen ? 'Hide Logs' : 'View Logs');
     }
 
-    const showProgress = f.showServer && (us.running || logsOpen);
+    const showProgress = (f.showServer && (us.running || logsOpen)) || (logsOpen && (showErr || Boolean(rb)));
     progressDrawer.hidden = !showProgress;
     if (showProgress) {
       const activeIdx = us.phase ? UPDATE_PHASES.findIndex((p) => p.id === us.phase) : -1;
@@ -3364,16 +3461,27 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
         const li = stepEls[i]!;
         let st: 'pending' | 'active' | 'done' | 'error' = 'pending';
         if (us.stage === 'complete') st = 'done';
-        else if (us.stage === 'failed') st = i < activeIdx ? 'done' : (i === activeIdx || (activeIdx < 0 && i === 0)) ? 'error' : 'pending';
+        else if (us.stage === 'failed' || showErr) st = i < activeIdx ? 'done' : (i === activeIdx || (activeIdx < 0 && i === 0)) ? 'error' : 'pending';
         else if (activeIdx >= 0) st = i < activeIdx ? 'done' : i === activeIdx ? 'active' : 'pending';
         li.dataset['state'] = st;
         if (st === 'active') li.setAttribute('aria-current', 'step');
         else li.removeAttribute('aria-current');
       }
-      const logTitle = `Update logs (${us.logs.length})`;
+      const displayLogs = us.logs.map((l) => l.message);
+      if (us.lastError && !displayLogs.some((m) => m.includes(us.lastError!))) {
+        displayLogs.push(`[failed] ${us.lastError}`);
+      } else if (!displayLogs.length && rb) {
+        displayLogs.push(`[rolling_back] ${rb.title}: ${rb.reason}`);
+      }
+      const logTitle = `Update logs (${displayLogs.length})`;
       if (logDisc.title !== logTitle) logDisc.title = logTitle;
-      if (logDisc.open !== logsOpen) logDisc.open = logsOpen;
-      setTxt(logOut, us.logs.length ? us.logs.map((l) => l.message).join('\n') : 'No log output yet.');
+      if (logDisc.open !== logsOpen) {
+        logDisc.open = logsOpen;
+        if (typeof CustomEvent === 'function' && typeof list.dispatchEvent === 'function') {
+          list.dispatchEvent(new CustomEvent('imp-open-change', { bubbles: true, detail: { open: logsOpen } }));
+        }
+      }
+      setTxt(logOut, displayLogs.length ? displayLogs.join('\n') : 'No log output yet.');
     }
 
     ui.row.hidden = !f.showUi;
@@ -3635,14 +3743,14 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
         return true;
       } catch (err) {
         if (opts.signal.aborted) { toasts.dismiss(wt); return false; }
-        const info = classifyUpdateError(err, 'Rollback failed');
+        const info = classifyUpdateError(err, 'Rollback failed', true);
         if (info.status === 401) {
-          updates.handleEvent('upgrade_failed', { error: 'Authentication required.' });
+          updates.handleEvent('upgrade_failed', { error: 'Authentication required.', logs: extractUpdateErrorLogs(err, 'upgrade.rollback', 'Authentication required.') });
           toasts.dismiss(wt);
           opts.config.onAuthRequired?.();
           return false;
         }
-        updates.handleEvent('upgrade_failed', { error: info.detail });
+        updates.handleEvent('upgrade_failed', { error: info.detail, logs: extractUpdateErrorLogs(err, 'upgrade.rollback', info.detail) });
         toasts.settle(wt, { title: info.title, description: info.detail, tone: info.tone, durationMs: 5000 });
         return false;
       }
@@ -3652,9 +3760,58 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
     }
   };
 
+  const revealLogOutput = (): void => {
+    if (opts.signal.aborted || !logsOpen || progressDrawer.hidden) return;
+    logOut.scrollIntoView?.({ block: 'nearest', inline: 'nearest', behavior: 'auto' });
+    logOut.focus?.({ preventScroll: true });
+  };
+
+  const appendServerLogTail = (raw: unknown): boolean => {
+    if (!isRec(raw) || !Array.isArray(raw['logs'])) return false;
+    const seen = new Set(updates.state.peek().logs.map((l) => l.message));
+    let added = false;
+    for (const line of raw['logs'].slice(-MAX_ERROR_LOG_LINES)) {
+      if (typeof line !== 'string') continue;
+      const clean = redactUpdateText(line, MAX_LOG_LINE_LEN);
+      if (!clean || seen.has(clean)) continue;
+      seen.add(clean);
+      updates.appendLog(clean, null, null);
+      added = true;
+    }
+    return added;
+  };
+
   const openLogs = (open = true): void => {
     logsOpen = open;
     sync();
+    if (!open || opts.signal.aborted) return;
+    revealLogOutput();
+    // Re-run once after the <imp-section> panel lays out at 1fr so mobile viewports scroll past the fold.
+    doc.defaultView?.requestAnimationFrame?.(() => { revealLogOutput(); });
+    const us = updates.state.peek();
+    if ((us.lastError || us.rollbackAlert) && opts.api.getUpdateLogs && !logsFetchInflight && !opts.isOffline() && !opts.isReadOnly()) {
+      logsFetchInflight = true;
+      void opts.api.getUpdateLogs(opts.signal).then(
+        (raw) => {
+          if (opts.signal.aborted) return;
+          if (appendServerLogTail(raw) && logsOpen) {
+            doc.defaultView?.requestAnimationFrame?.(() => {
+              if (!opts.signal.aborted && logsOpen && !progressDrawer.hidden) {
+                logOut.scrollIntoView?.({ block: 'nearest', inline: 'nearest', behavior: 'auto' });
+              }
+            });
+          }
+        },
+        () => undefined,
+      ).finally(() => { logsFetchInflight = false; });
+    }
+  };
+
+  const bindLogToggle = (btn: ImpButton): void => {
+    btn.addEventListener('click', () => { openLogs(!logsOpen); }, { signal: opts.signal });
+    btn.addEventListener('imp-action', (ev: Event) => {
+      if ((ev as CustomEvent<{ modality?: string }>).detail?.modality === 'keyboard') openLogs(!logsOpen);
+    }, { signal: opts.signal });
   };
 
   checkBtn.addEventListener('click', () => { void check(); }, { signal: opts.signal });
@@ -3662,9 +3819,9 @@ export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOp
   rbRetryBtn.addEventListener('click', () => { void applyServerUpdate(); }, { signal: opts.signal });
   errRetryBtn.addEventListener('click', () => { void applyServerUpdate(); }, { signal: opts.signal });
   rollbackBtn.addEventListener('click', () => { void rollbackToLkg(); }, { signal: opts.signal });
-  logsToggleBtn.addEventListener('click', () => { openLogs(!logsOpen); }, { signal: opts.signal });
-  rbLogsBtn.addEventListener('click', () => { openLogs(true); }, { signal: opts.signal });
-  errLogsBtn.addEventListener('click', () => { openLogs(true); }, { signal: opts.signal });
+  bindLogToggle(logsToggleBtn);
+  bindLogToggle(rbLogsBtn);
+  bindLogToggle(errLogsBtn);
   rbDismissBtn.addEventListener('click', () => { updates.dismissRollbackAlert(); }, { signal: opts.signal });
   reloadBtn.addEventListener('click', () => {
     if (reloading || opts.signal.aborted || !project().ui.reloadEnabled) return;

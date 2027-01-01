@@ -264,6 +264,7 @@ export async function dispatchAgentCommand<T = Record<string, unknown>>(
     readonly storeId?: string;
     readonly targetActor?: string;
     readonly clientOpId?: string;
+    readonly timeoutMs?: number;
     readonly ttlMs?: number;
     readonly waitTimeoutMs?: number;
     readonly approval?: CommandApprovalInput;
@@ -356,6 +357,7 @@ export async function dispatchAgentCommand<T = Record<string, unknown>>(
     ...(opts.clientOpId !== undefined ? { clientOpId: opts.clientOpId } : {}),
     ...(opts.targetActor ? { assignee: opts.targetActor } : {}),
     ...(opts.approval ? { approval: opts.approval } : {}),
+    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
     extraTags: [`op:${opts.op}`],
     ttlMs,
   }, sig);
@@ -375,9 +377,22 @@ export async function dispatchAgentCommand<T = Record<string, unknown>>(
     outcome = await awaitCommandResult(transport, storeId, dispatched.commandId, sig, { timeoutMs: waitTimeoutMs });
   } catch (err) {
     if ((err as { code?: unknown } | null)?.code === 'E_COMMAND_TIMEOUT') {
+      const tags = Array.isArray(lastNode['tags']) ? lastNode['tags'] : [];
+      const statusTag = tags.find((t): t is string => typeof t === 'string' && t.startsWith('status:'));
+      const commandStatus = statusTag ? statusTag.slice(7) : undefined;
+      const body = isObj(lastNode['body']) ? lastNode['body'] : null;
+      const claimedBy = typeof body?.['claimed_by'] === 'string' && body['claimed_by'] ? body['claimed_by'] : undefined;
       throw Object.assign(
         new Error(`Command ${opts.op} timed out waiting for the host agent.`),
-        { status: 504, code: 'E_COMMAND_TIMEOUT', commandId: dispatched.commandId },
+        {
+          status: 504,
+          code: 'E_COMMAND_TIMEOUT',
+          commandId: dispatched.commandId,
+          waitTimeoutMs,
+          ...(commandStatus ? { commandStatus } : {}),
+          ...(claimedBy ? { claimedBy } : {}),
+          ...(opts.targetActor ? { targetActor: opts.targetActor } : {}),
+        },
       );
     }
     throw err;
@@ -390,7 +405,18 @@ export async function dispatchAgentCommand<T = Record<string, unknown>>(
       || (bodyTruncated ? `Command ${opts.op} ${outcome.status} (response body was truncated)` : `Command ${opts.op} ${outcome.status}`);
     const errCode = (typeof outcome.error?.['code'] === 'string' && outcome.error['code']) || 'E_AGENT_COMMAND_FAILED';
     const errStatus = errCode === 'E_UPDATE_IN_PROGRESS' ? 409 : errCode === 'E_APPROVAL_REQUIRED' ? 403 : 500;
-    throw Object.assign(new Error(errMsg), { status: errStatus, code: errCode });
+    const details = isObj(outcome.error?.['details']) ? outcome.error['details'] : undefined;
+    const logs = Array.isArray(details?.['logs'])
+      ? details['logs'].filter((l): l is string => typeof l === 'string')
+      : undefined;
+    throw Object.assign(new Error(errMsg), {
+      status: errStatus,
+      code: errCode,
+      commandId: dispatched.commandId,
+      commandStatus: outcome.status,
+      ...(details ? { details } : {}),
+      ...(logs?.length ? { logs } : {}),
+    });
   }
   if (bodyTruncated) {
     const bytes = isSafeInt(lastBody?.['body_bytes']) ? ` (${lastBody!['body_bytes']} bytes)` : '';

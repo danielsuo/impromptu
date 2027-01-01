@@ -332,15 +332,76 @@ describe('workbench Direct-Store adapter (Option B)', () => {
         waitTimeoutMs: 500,
       }),
       (e: unknown) => {
-        const err = e as Error & { code?: string; status?: number; commandId?: string };
+        const err = e as Error & {
+          code?: string; status?: number; commandId?: string;
+          commandStatus?: string; targetActor?: string; waitTimeoutMs?: number;
+        };
         return err.code === 'E_COMMAND_TIMEOUT'
           && err.status === 504
           && err.commandId === 'cmd:stall-1'
+          && err.commandStatus === 'queued'
+          && err.targetActor === 'agent:lead'
+          && err.waitTimeoutMs === 500
           && err.message.includes('cloud.health')
           && err.message.includes('timed out')
           && !err.message.includes('cmd:');
       },
     );
+
+    // dispatchAgentCommand forwards timeoutMs and surfaces error.details.logs + commandId on failure.
+    let failCommitBody: Record<string, unknown> | null = null;
+    const failClient = createImpClient({
+      fetch: async (input, init) => {
+        const u = String(input);
+        if (u.endsWith('/api/v1/commit')) {
+          failCommitBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          return jsonRes({ ok: true, head_seq: 31 });
+        }
+        return jsonRes({
+          result: {
+            Node: {
+              id: 'cmd:fail-logs-1',
+              tags: ['agent_command', 'status:failed'],
+              owner: 'human:owner',
+              body: {
+                op: 'upgrade.apply',
+                error: {
+                  code: 'E_HANDLER_FAILED',
+                  message: 'checksum mismatch',
+                  details: { logs: ['[staging] probing v0.0.2716', '[failed] checksum mismatch'] },
+                },
+              },
+              version: 4,
+              updated_at: 2,
+            },
+          },
+        });
+      },
+    });
+    const failBinding = bindDirectStoreConfig(failClient, { stores: [{ id: 'default', url: 'http://127.0.0.1:7710' }] });
+    await assert.rejects(
+      () => dispatchAgentCommand(failClient, failBinding, {
+        op: 'upgrade.apply',
+        door: 'one_way',
+        params: { target_rev: '0.0.2716', force: false },
+        targetActor: 'agent:lead',
+        approval: { approvedBy: 'human:owner' },
+        clientOpId: 'fail-logs-1',
+        timeoutMs: 300_000,
+        ttlMs: 300_000,
+      }),
+      (e: unknown) => {
+        const err = e as Error & { code?: string; status?: number; commandId?: string; logs?: string[] };
+        return err.code === 'E_HANDLER_FAILED'
+          && err.status === 500
+          && err.commandId === 'cmd:fail-logs-1'
+          && Array.isArray(err.logs)
+          && err.logs.length === 2
+          && err.logs[1] === '[failed] checksum mismatch';
+      },
+    );
+    const failOps = (failCommitBody as unknown as { ops: Array<{ PutNode?: { body: Record<string, unknown> } }> }).ops;
+    assert.equal(failOps[1]?.PutNode?.body['timeout_ms'], 300_000);
   });
 
   it('routes createHttpWorkbenchBackend, provider setup (fail-closed secrets), versions, computer, and sync transport', async () => {

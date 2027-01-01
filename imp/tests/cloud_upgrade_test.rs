@@ -2776,16 +2776,48 @@ async fn oss_default_release_apply_sha256_mismatch_fail_closed_and_valid_swap() 
         "#!/bin/sh\nset -eu\nif [ \"$#\" -eq 1 ] && [ \"$1\" = \"--version\" ]; then\n  echo 'imp 0.0.2707'\n  exit 0\nfi\nif [ \"$#\" -eq 1 ] && [ \"$1\" = \"--build-info\" ]; then\n  echo '{{\"name\":\"imp\",\"version\":\"0.0.2707\",\"build_rev\":\"{tag}\"}}'\n  exit 0\nfi\nexec '{}' \"$@\"\n",
         backing.display()
     );
+    let root_dir = format!("{pkg_name}/");
+    let build_info_name = format!("{pkg_name}/BUILD_INFO");
+    let license_name = format!("{pkg_name}/LICENSE");
+    let readme_name = format!("{pkg_name}/README.md");
+    let bin_dir = format!("{pkg_name}/bin/");
     let entry_name = format!("{pkg_name}/bin/imp");
-    let tgz = build_tar_gz(&[TarEntry {
-        name: &entry_name,
-        mode: 0o755,
-        typeflag: b'0',
-        linkname: "",
-        data: wrapper.as_bytes(),
-    }]);
-    let good_sums = format!("{}  {archive_name}\n", sha256_hex(&tgz));
-    let bad_sums = format!("{}  {archive_name}\n", "0".repeat(64));
+    let build_info = format!("version={tag}\ntarget={triple}\n");
+    let tgz = build_tar_gz(&[
+        TarEntry { name: &root_dir, mode: 0o755, typeflag: b'5', linkname: "", data: &[] },
+        TarEntry { name: &build_info_name, mode: 0o644, typeflag: b'0', linkname: "", data: build_info.as_bytes() },
+        TarEntry { name: &license_name, mode: 0o644, typeflag: b'0', linkname: "", data: b"MIT\n" },
+        TarEntry { name: &readme_name, mode: 0o644, typeflag: b'0', linkname: "", data: b"# Impromptu\n" },
+        TarEntry { name: &bin_dir, mode: 0o755, typeflag: b'5', linkname: "", data: &[] },
+        TarEntry { name: &entry_name, mode: 0o755, typeflag: b'0', linkname: "", data: wrapper.as_bytes() },
+    ]);
+    let format_release_sums = |target_sha: &str| {
+        let mut lines = Vec::new();
+        for t in [
+            "aarch64-apple-darwin",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-unknown-linux-gnu",
+        ] {
+            let name = format!("imp-{tag}-{t}.tar.gz");
+            let sha = if name == archive_name { target_sha.to_string() } else { "b".repeat(64) };
+            lines.push(format!("{sha}  {name}"));
+        }
+        if !lines.iter().any(|l| l.ends_with(&archive_name)) {
+            lines.push(format!("{target_sha}  {archive_name}"));
+        }
+        for extra in [
+            "install.sh",
+            "azuredeploy.json",
+            "cloud-init.bundle.json",
+            "cloudformation.yaml",
+            "manifest.json",
+        ] {
+            lines.push(format!("{}  {extra}", "c".repeat(64)));
+        }
+        format!("{}\n", lines.join("\n"))
+    };
+    let good_sums = format_release_sums(&sha256_hex(&tgz));
+    let bad_sums = format_release_sums(&"0".repeat(64));
     let assets = Arc::new(Mutex::new(HashMap::from([
         ("/latest/download/SHA256SUMS".to_string(), good_sums.as_bytes().to_vec()),
         (format!("/download/{tag}/SHA256SUMS"), bad_sums.as_bytes().to_vec()),
@@ -2839,6 +2871,19 @@ async fn oss_default_release_apply_sha256_mismatch_fail_closed_and_valid_swap() 
         .filter(|e| e.file_name().to_string_lossy().starts_with("staging-"))
         .collect();
     assert!(leftover.is_empty(), "leftover staging dirs: {leftover:?}");
+    let fail_tail = impromptu::supervise::read_upgrade_log_tail(&layout, 40);
+    assert!(
+        fail_tail.iter().any(|l| l.contains("[staging] probing release update")),
+        "missing probe log line: {fail_tail:?}"
+    );
+    assert!(
+        fail_tail.iter().any(|l| l.contains(&format!("downloading and verifying {archive_name}"))),
+        "missing download log line: {fail_tail:?}"
+    );
+    assert!(
+        fail_tail.iter().any(|l| l.contains("[failed]") && l.contains("SHA-256 mismatch")),
+        "missing SHA-256 failure log line: {fail_tail:?}"
+    );
 
     // Valid SHA-256 applies v0.0.2707 and atomically links installed CLI binary.
     assets
@@ -3095,6 +3140,160 @@ async fn oss_default_imp_up_version_endpoint_and_upgrade_status_e2e() {
             assert_eq!(vb["server_update"]["can_check"], true, "{vb}");
         }
 
+        // 3b. Exact browser-shaped `upgrade.apply` (approval node + cmd node with timeout_ms=300_000):
+        //     without `assigned_to -> agent:lead` it stays queued; with the edge it passes OneWay
+        //     approval (never E_APPROVAL_REQUIRED), fails deterministically (unstamped dev build on
+        //     0.0.1, HTTP 404 on /download/v99.0.0/SHA256SUMS when stamped), and returns redacted
+        //     `error.details.logs` + `upgrade.status` `logs` (never leaked on GET /api/version).
+        *mode.lock().unwrap() = "ok";
+        let s_apply = store.clone();
+        let (unaddressed_tags, failed_apply_body, status_no_probe) =
+            tokio::task::spawn_blocking(move || {
+                let now_ms = i64::try_from(impromptu::supervise::now_epoch_ms()).unwrap();
+                let params = json!({ "target_rev": "99.0.0", "force": false });
+                let params_sha = sha256_hex(br#"{"force":false,"target_rev":"99.0.0"}"#);
+                let submit_apply = |suffix: &str, with_edge: bool| {
+                    let cmd_id = format!("cmd:{suffix}");
+                    let appr_id = format!("approval:{suffix}");
+                    let mut ops = vec![
+                        CommitOp::PutNode {
+                            id: Some(appr_id.clone()),
+                            tags: vec!["approval".into(), "status:approved".into()],
+                            owner: "human:owner".into(),
+                            body: json!({
+                                "command_id": cmd_id,
+                                "op": "upgrade.apply",
+                                "params_sha256": params_sha,
+                                "approved_by": "human:owner",
+                                "approved_at_ms": now_ms,
+                                "expires_at_ms": now_ms + 300_000,
+                            }),
+                        },
+                        CommitOp::PutNode {
+                            id: Some(cmd_id.clone()),
+                            tags: vec![
+                                "agent_command".into(),
+                                "status:queued".into(),
+                                "op:upgrade.apply".into(),
+                            ],
+                            owner: "human:owner".into(),
+                            body: json!({
+                                "op": "upgrade.apply",
+                                "door": "one_way",
+                                "params": params,
+                                "client_op_id": suffix,
+                                "expires_at_ms": now_ms + 300_000,
+                                "timeout_ms": 300_000,
+                                "approval": {
+                                    "approval_ref": appr_id,
+                                    "approved_by": "human:owner",
+                                    "approved_at_ms": now_ms,
+                                },
+                            }),
+                        },
+                    ];
+                    if with_edge {
+                        ops.push(CommitOp::PutEdge {
+                            actor: "human:owner".into(),
+                            src: cmd_id.clone(),
+                            dst: Handle::Agent("lead".into()),
+                            kind: Some("assigned_to".into()),
+                        });
+                    }
+                    s_apply
+                        .commit_with_meta(
+                            &Caller::new("human:owner"),
+                            &[],
+                            &ops,
+                            CommitMeta::default(),
+                        )
+                        .expect("commit upgrade.apply");
+                    cmd_id
+                };
+                let no_edge_id = submit_apply("oss-apply-no-edge", false);
+                let with_edge_id = submit_apply("oss-apply-with-edge", true);
+                let deadline = std::time::Instant::now() + Duration::from_secs(20);
+                let failed_body = loop {
+                    let node = s_apply.node_get(&with_edge_id).expect("get").expect("node");
+                    if node.has_tag("status:failed") {
+                        break node.body;
+                    }
+                    assert!(
+                        !node.has_tag("status:succeeded"),
+                        "expected deterministic failure without /download archive: {:?}",
+                        node.body
+                    );
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for {with_edge_id}"
+                    );
+                    std::thread::sleep(Duration::from_millis(50));
+                };
+                let no_edge_node = s_apply.node_get(&no_edge_id).expect("get").expect("node");
+
+                let st_id = "cmd:oss-upd-logs";
+                s_apply
+                    .commit_with_meta(
+                        &Caller::new("human:owner"),
+                        &[],
+                        &[
+                            CommitOp::PutNode {
+                                id: Some(st_id.into()),
+                                tags: vec!["agent_command".into(), "status:queued".into()],
+                                owner: "human:owner".into(),
+                                body: json!({
+                                    "op": "upgrade.status",
+                                    "door": "read",
+                                    "params": { "probe": false },
+                                    "expires_at_ms": now_ms + 60_000,
+                                }),
+                            },
+                            CommitOp::PutEdge {
+                                actor: "human:owner".into(),
+                                src: st_id.into(),
+                                dst: Handle::Agent("lead".into()),
+                                kind: Some("assigned_to".into()),
+                            },
+                        ],
+                        CommitMeta::default(),
+                    )
+                    .expect("queue upgrade.status probe=false");
+                let st_res = loop {
+                    let node = s_apply.node_get(st_id).expect("get").expect("node");
+                    if node.has_tag("status:succeeded") {
+                        break node.body["result"].clone();
+                    }
+                    assert!(std::time::Instant::now() < deadline, "timed out waiting for {st_id}");
+                    std::thread::sleep(Duration::from_millis(50));
+                };
+                (no_edge_node.tags, failed_body, st_res)
+            })
+            .await
+            .unwrap();
+        assert!(
+            unaddressed_tags.iter().any(|t| t == "status:queued"),
+            "unaddressed upgrade.apply must remain skipped/queued: {unaddressed_tags:?}"
+        );
+        assert_eq!(
+            failed_apply_body["error"]["code"], "E_HANDLER_FAILED",
+            "{failed_apply_body}"
+        );
+        let err_logs = failed_apply_body["error"]["details"]["logs"]
+            .as_array()
+            .expect("error.details.logs array");
+        assert!(
+            err_logs.iter().any(|v| v.as_str().is_some_and(|s| s.contains("[failed]"))),
+            "expected [failed] line in error.details.logs: {failed_apply_body}"
+        );
+        let st_logs = status_no_probe["logs"].as_array().expect("upgrade.status logs array");
+        assert!(
+            st_logs.iter().any(|v| v.as_str().is_some_and(|s| s.contains("[failed]"))),
+            "expected [failed] line in upgrade.status logs: {status_no_probe}"
+        );
+        let ver_after_fail = common::http::raw_http(ui_addr, "GET", "/api/version", &[], None).await;
+        let vaf: Value = serde_json::from_str(ver_after_fail.body()).unwrap();
+        assert!(vaf.get("logs").is_none(), "GET /api/version must not expose upgrade.log: {vaf}");
+
         // 4. Explicit `[upgrade] enabled = false` cleanly disables GET /api/version server_update.
         fs::write(&cfg_path, "[upgrade]\nenabled = false\n").unwrap();
         let ver_off = common::http::raw_http(ui_addr, "GET", "/api/version", &[], None).await;
@@ -3166,6 +3365,131 @@ async fn oss_default_imp_up_version_endpoint_and_upgrade_status_e2e() {
     .await;
     if let Err(err) = check_res {
         std::panic::resume_unwind(err.into_panic());
+    }
+}
+
+#[tokio::test]
+async fn release_yml_tarball_layout_and_upgrade_log_tail_parity() {
+    use impromptu::supervise::{
+        read_upgrade_log_tail, stage_release_channel_archive, ReleaseChannelDownloadSpec,
+        MAX_UPGRADE_LOG_TAIL_LINES,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("state");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+    let layout = SuperviseLayout::from_dirs(
+        cfg_dir,
+        None,
+        data_dir.clone(),
+        data_dir.join("store.db"),
+        "127.0.0.1".into(),
+        0,
+    );
+
+    // Exact `release.yml` layouts: macOS omits directory entries (0x30 only); Linux includes
+    // root and `bin/` directory entries (0x35) alongside BUILD_INFO, LICENSE, README.md, bin/imp.
+    let tag = "v0.0.2716";
+    let mac_pkg = format!("imp-{tag}-aarch64-apple-darwin");
+    let mac_bi = format!("{mac_pkg}/BUILD_INFO");
+    let mac_lic = format!("{mac_pkg}/LICENSE");
+    let mac_rd = format!("{mac_pkg}/README.md");
+    let mac_bin = format!("{mac_pkg}/bin/imp");
+    let mac_tgz = build_tar_gz(&[
+        TarEntry { name: &mac_bi, mode: 0o644, typeflag: b'0', linkname: "", data: b"version=v0.0.2716\n" },
+        TarEntry { name: &mac_lic, mode: 0o644, typeflag: b'0', linkname: "", data: b"MIT\n" },
+        TarEntry { name: &mac_rd, mode: 0o644, typeflag: b'0', linkname: "", data: b"# Impromptu\n" },
+        TarEntry { name: &mac_bin, mode: 0o755, typeflag: b'0', linkname: "", data: b"#!/bin/sh\necho mac\n" },
+    ]);
+
+    let lin_pkg = format!("imp-{tag}-x86_64-unknown-linux-gnu");
+    let lin_root = format!("{lin_pkg}/");
+    let lin_bi = format!("{lin_pkg}/BUILD_INFO");
+    let lin_lic = format!("{lin_pkg}/LICENSE");
+    let lin_rd = format!("{lin_pkg}/README.md");
+    let lin_bdir = format!("{lin_pkg}/bin/");
+    let lin_bin = format!("{lin_pkg}/bin/imp");
+    let lin_tgz = build_tar_gz(&[
+        TarEntry { name: &lin_root, mode: 0o755, typeflag: b'5', linkname: "", data: &[] },
+        TarEntry { name: &lin_bi, mode: 0o644, typeflag: b'0', linkname: "", data: b"version=v0.0.2716\n" },
+        TarEntry { name: &lin_lic, mode: 0o644, typeflag: b'0', linkname: "", data: b"MIT\n" },
+        TarEntry { name: &lin_rd, mode: 0o644, typeflag: b'0', linkname: "", data: b"# Impromptu\n" },
+        TarEntry { name: &lin_bdir, mode: 0o755, typeflag: b'5', linkname: "", data: &[] },
+        TarEntry { name: &lin_bin, mode: 0o755, typeflag: b'0', linkname: "", data: b"#!/bin/sh\necho linux\n" },
+    ]);
+
+    let dummy = "d".repeat(64);
+    let sums = format!(
+        "{}  {mac_pkg}.tar.gz\n\
+         {dummy}  imp-{tag}-aarch64-unknown-linux-gnu.tar.gz\n\
+         {}  {lin_pkg}.tar.gz\n\
+         {dummy}  install.sh\n\
+         {dummy}  azuredeploy.json\n\
+         {dummy}  cloud-init.bundle.json\n\
+         {dummy}  cloudformation.yaml\n\
+         {dummy}  manifest.json\n",
+        sha256_hex(&mac_tgz),
+        sha256_hex(&lin_tgz),
+    );
+    let assets = Arc::new(Mutex::new(HashMap::from([
+        (format!("/download/{tag}/SHA256SUMS"), sums.into_bytes()),
+        (format!("/download/{tag}/{mac_pkg}.tar.gz"), mac_tgz),
+        (format!("/download/{tag}/{lin_pkg}.tar.gz"), lin_tgz),
+    ])));
+    let (base_url, srv_handle) = start_binary_release_server(assets).await;
+
+    for (idx, triple) in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"].into_iter().enumerate() {
+        let spec = ReleaseChannelDownloadSpec {
+            release_base_url: base_url.clone(),
+            tag: tag.to_string(),
+            target_triple: triple.to_string(),
+            signing_pubkey_path: None,
+            max_archive_bytes: 512 * 1024 * 1024,
+            allow_loopback_http: true,
+            timeout: Duration::from_secs(15),
+        };
+        let (staged, manifest) = stage_release_channel_archive(
+            &layout,
+            &format!("parity-{idx}"),
+            &format!("slot-{tag}-{idx}"),
+            &spec,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("stage {triple} failed: {e}"));
+        assert_eq!(manifest.version.as_deref(), Some("0.0.2716"));
+        assert!(staged.join("bin/imp").is_file());
+        assert!(!staged.join("README.md").exists());
+    }
+    srv_handle.abort();
+
+    // upgrade.log tail: bounds to 40 lines / 8 KiB, strips ANSI, redacts secrets & URI passwords,
+    // and rejects symlinks.
+    fs::create_dir_all(&layout.logs_dir).unwrap();
+    let log_path = layout.logs_dir.join("upgrade.log");
+    let mut content = String::new();
+    for i in 0..80 {
+        content.push_str(&format!("line-{i:02} {}\n", "p".repeat(120)));
+    }
+    content.push_str("\x1b[31m[failed]\x1b[0m Bearer secretTok999 https://user:pass123@example.com/r\n");
+    fs::write(&log_path, &content).unwrap();
+    let tail = read_upgrade_log_tail(&layout, 100);
+    assert_eq!(tail.len(), MAX_UPGRADE_LOG_TAIL_LINES);
+    let last = tail.last().expect("last line");
+    assert!(last.starts_with("[failed]"), "{last}");
+    assert!(!last.contains("\x1b"), "{last}");
+    assert!(!last.contains("secretTok999"), "{last}");
+    assert!(!last.contains("pass123"), "{last}");
+    assert!(tail.iter().all(|l| l.starts_with("line-") || l.starts_with("[failed]")), "{tail:?}");
+
+    #[cfg(unix)]
+    {
+        let secret_target = tmp.path().join("outside.txt");
+        fs::write(&secret_target, "must-not-read\n").unwrap();
+        fs::remove_file(&log_path).unwrap();
+        std::os::unix::fs::symlink(&secret_target, &log_path).unwrap();
+        assert!(read_upgrade_log_tail(&layout, 40).is_empty());
     }
 }
 

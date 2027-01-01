@@ -2591,6 +2591,10 @@ impl impromptu_agents::CommandHandler for BuiltinHostCommandHandler {
         crate::host_commands::host_command_min_door(self.op)
     }
 
+    fn timeout(&self) -> std::time::Duration {
+        crate::host_commands::host_command_timeout(self.op)
+    }
+
     fn execute<'a>(
         &'a self,
         ctx: &'a impromptu_agents::CommandContext,
@@ -2623,7 +2627,11 @@ impl impromptu_agents::CommandHandler for BuiltinHostCommandHandler {
                             impromptu_agents::E_APPROVAL_REQUIRED
                         }
                     };
-                    impromptu_agents::AgentCommandError::new(code, e.message)
+                    let err = impromptu_agents::AgentCommandError::new(code, e.message);
+                    match e.details {
+                        Some(details) => err.with_details(details),
+                        None => err,
+                    }
                 })
         })
     }

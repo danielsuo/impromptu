@@ -106,6 +106,11 @@ ${wbCss}
   #pane-topbar { flex: 0 0 auto; inline-size: 100%; min-inline-size: 0; }
   #host { flex: 1 1 auto; inline-size: 100%; min-inline-size: 0; min-block-size: 0; overflow: hidden; }
   #draft-box { flex: 0 0 auto; inline-size: 100%; box-sizing: border-box; padding: 6px 12px; border: 0; border-block-start: 1px solid var(--imp-border-subtle); background: var(--imp-surface-2); color: var(--imp-fg); font-size: 13px; }
+  .u5-fail-frame { display: flex; flex-direction: column; block-size: 100%; inline-size: 100%; overflow: hidden; }
+  .u5-fail-scroll { flex: 1 1 auto; min-block-size: 0; overflow-y: auto; padding: 16px; box-sizing: border-box; }
+  .u5-fail-spacer { block-size: 260px; flex: 0 0 auto; }
+  .u5-fail-tail { block-size: 240px; flex: 0 0 auto; }
+  .u5-fail-bottom { flex: 0 0 112px; border-block-start: 1px solid var(--imp-border-subtle); background: var(--imp-surface-2); }
 </style>
 <script type="importmap" nonce="${NONCE}">${JSON.stringify({ imports }).replace(/</g, '\\u003c')}</script>
 </head>
@@ -1410,6 +1415,312 @@ describe('Self-Update U5 CDP (T-UPD-08 / T-UPD-09 / T-UPD-10)', { skip: SKIP_CDP
     assert.equal(escRes.focusRestored, true, 'Escape restores focus to Setup guide button');
 
     await cdp.evalJs('window.__u5.ac.abort()');
+    assert.deepEqual(await cdp.evalJs<string[]>('window.__cspViolations'), []);
+    assert.deepEqual(pageErrors, []);
+    assert.deepEqual(consoleErrors, []);
+  });
+
+  it('opens, scrolls, focuses, and toggles View Logs on Update failed and Rollback banners (390x844 & 1280x800)', { timeout: 60_000 }, async () => {
+    await setVp(390, 844, true);
+    await cdp.send('Page.navigate', { url: origin });
+    for (let i = 0; i < 100; i++) {
+      const ok = await cdp.evalJs<boolean>('Boolean(window.__ready)').catch(() => false);
+      if (ok) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(await cdp.evalJs<boolean>('Boolean(window.__ready)'), true);
+
+    await cdp.evalJs(`(async () => {
+      const { versionsMod } = window.__mod;
+      const ac = new AbortController();
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const host = document.getElementById('host');
+      const frame = document.createElement('div');
+      frame.className = 'u5-fail-frame';
+      const scroller = document.createElement('div');
+      scroller.className = 'u5-fail-scroll';
+      const spacer = document.createElement('div');
+      spacer.className = 'u5-fail-spacer';
+      const sec = document.createElement('section');
+      const tail = document.createElement('div');
+      tail.className = 'u5-fail-tail';
+      const bottom = document.createElement('div');
+      bottom.className = 'u5-fail-bottom';
+      scroller.append(spacer, sec, tail);
+      frame.append(scroller, bottom);
+      host.replaceChildren(frame);
+
+      let toastEl = null;
+      let filterSec = '';
+      let logFetches = 0;
+      const updates = versionsMod.createUnifiedUpdateController({
+        getLoadedUiBuildId: () => '1111222233334444',
+        isOwner: () => true,
+        onPrompt: (spec) => {
+          toastEl = versionsMod.showUnifiedUpdateToast({
+            document,
+            spec,
+            existing: toastEl,
+            signal: ac.signal,
+            onAction: () => {},
+            onDismiss: (s, skip) => updates.dismissPrompt({ revisionKey: s.revisionKey, skip }),
+          });
+        },
+        onClearPrompt: () => {
+          if (toastEl && !toastEl.dismissed) toastEl.dismiss('programmatic');
+          toastEl = null;
+        },
+      });
+      const payload = {
+        server_version: '0.0.2715',
+        ui_version: '1111222233334444',
+        current_slot: 'slot-v0.0.2715',
+        lkg_slot: 'slot-v0.0.2714',
+        server_update: {
+          configured: true,
+          status: 'update_available',
+          current_version: '0.0.2715',
+          available_version: '0.0.2716',
+          available_rev: '0.0.2716',
+          channel: 'github',
+          summary: 'Impromptu v0.0.2716',
+          release_url: 'https://github.com/danielsuo/impromptu/releases/tag/v0.0.2716',
+          can_check: true,
+          can_apply: true,
+        },
+        catalog: {
+          schema_version: 1,
+          checked_at_ms: Date.now(),
+          mode: 'release_artifact',
+          read_only: false,
+          build_info: { version: '0.0.2715', schema_version: 3 },
+          highest_tier: 'invasive_server_restart',
+          ui: { status: 'up_to_date', css_only: false, staged: false, can_apply: false, invasiveness: 'seamless_ui_reload' },
+          server: {
+            configured: true,
+            status: 'update_available',
+            current_version: '0.0.2715',
+            available_version: '0.0.2716',
+            available_rev: '0.0.2716',
+            source_kind: 'release_manifest',
+            channel: 'github',
+            summary: 'Impromptu v0.0.2716',
+            release_url: 'https://github.com/danielsuo/impromptu/releases/tag/v0.0.2716',
+            invasiveness: 'invasive_server_restart',
+            active_turns: 0,
+            can_check: true,
+            can_apply: true,
+          },
+          packages: [{ name: 'swarm', enabled: true, version: '0.1.0', status: 'up_to_date', reload_tier: 'package_slot_reload' }],
+        },
+      };
+      const ctrl = versionsMod.mountVersionsSection(sec, {
+        api: {
+          getVersion: async () => structuredClone(payload),
+          applyServerUpdate: async () => {
+            throw Object.assign(new Error('Command upgrade.apply timed out waiting for the host agent.'), {
+              status: 504,
+              code: 'E_COMMAND_TIMEOUT',
+              commandId: 'cmd:cdp-timeout-1',
+              commandStatus: 'queued',
+              targetActor: 'agent:lead',
+              waitTimeoutMs: 310_000,
+              details: { logs: ['[staging] probing v0.0.2716 Bearer hideMe123'] },
+            });
+          },
+          getUpdateLogs: async () => {
+            logFetches++;
+            return { ok: true, logs: ['[upgrade.log] detached apply exited 1: canary timeout'] };
+          },
+          rollbackToLkg: async () => {
+            throw Object.assign(new Error("unknown agent_command op 'upgrade.rollback'"), {
+              status: 500,
+              code: 'E_UNKNOWN_OP',
+              commandId: 'cmd:cdp-rb-1',
+            });
+          },
+        },
+        config: {
+          updates,
+          isOwner: () => true,
+          getApprovedBy: () => 'human:owner',
+          confirm: async () => true,
+        },
+        getFilter: () => ({ query: '', modifiedOnly: false, section: filterSec }),
+        isOffline: () => false,
+        isReadOnly: () => false,
+        signal: ac.signal,
+      });
+      await ctrl.refresh(true);
+      await raf2();
+      window.__u5Fail = { ac, ctrl, updates, scroller, sec, raf2, setFilterSec: (s) => { filterSec = s; ctrl.sync(); }, getLogFetches: () => logFetches };
+    })()`);
+
+    // 1. Even with zero prior log entries, setError shows View Logs and displays the error (never "No log output yet.").
+    const emptyErr = await cdp.evalJs<{ btnHidden: boolean; logText: string }>(`(async () => {
+      const f = window.__u5Fail;
+      f.updates.setError('Direct failure without prior logs.');
+      await f.raf2();
+      const btn = f.sec.querySelector('[data-action="view-error-logs"]');
+      const btnHidden = Boolean(btn?.hidden);
+      f.ctrl.openLogs(true);
+      await f.raf2();
+      const logText = f.sec.querySelector('[data-part="update-log-output"]')?.textContent || '';
+      f.ctrl.openLogs(false);
+      f.updates.setError(null);
+      await f.raf2();
+      return { btnHidden, logText };
+    })()`);
+    assert.equal(emptyErr.btnHidden, false, 'view-error-logs stays visible when lastError is set with 0 logs');
+    assert.match(emptyErr.logText, /Direct failure without prior logs/);
+
+    // 2. Trigger failed apply while sticky prompt toast is shown -> prompt toast clears, banner button is clickable,
+    //    and clicking View Logs on 390x844 mobile and 1280x800 desktop opens, scrolls into view, focuses, and toggles.
+    const hadPrompt = await cdp.evalJs<boolean>(`Boolean(document.querySelector('imp-toast[data-imp-update-toast="true"]'))`);
+    assert.equal(hadPrompt, true);
+    await cdp.evalJs(`(async () => {
+      const f = window.__u5Fail;
+      await f.ctrl.applyServerUpdate();
+      await f.raf2();
+      f.scroller.scrollTop = 0;
+      await f.raf2();
+    })()`);
+
+    for (const vp of [
+      { name: '390x844', w: 390, h: 844, mobile: true },
+      { name: '1280x800', w: 1280, h: 800, mobile: false },
+    ]) {
+      await setVp(vp.w, vp.h, vp.mobile);
+      const before = await cdp.evalJs<{ stickyToast: boolean; hitAction: string; x: number; y: number }>(`(async () => {
+        const f = window.__u5Fail;
+        f.ctrl.openLogs(false);
+        f.scroller.scrollTop = 0;
+        await f.raf2();
+        const btn = f.sec.querySelector('[data-action="view-error-logs"]');
+        const r = btn.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return {
+          stickyToast: Boolean(document.querySelector('imp-toast[data-imp-update-toast="true"]')),
+          hitAction: hit?.closest?.('[data-action]')?.dataset?.action || (hit?.tagName + '.' + hit?.className),
+          x: r.left + r.width / 2,
+          y: r.top + r.height / 2,
+        };
+      })()`);
+      assert.equal(before.stickyToast, false, `${vp.name}: sticky update prompt toast cleared after failure`);
+      assert.equal(before.hitAction, 'view-error-logs', `${vp.name}: view-error-logs not occluded`);
+
+      // 1st click: opens, scrolls log output fully into scroller, focuses log output, syncs labels & aria-expanded.
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: before.x, y: before.y, button: 'left', clickCount: 1 });
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: before.x, y: before.y, button: 'left', clickCount: 1 });
+      await new Promise((r) => setTimeout(r, 150));
+      const opened = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+        const f = window.__u5Fail;
+        await f.raf2();
+        const pd = f.sec.querySelector('[data-part="update-progress-drawer"]');
+        const ld = f.sec.querySelector('[data-part="update-log-disclosure"]');
+        const lo = f.sec.querySelector('[data-part="update-log-output"]');
+        const eb = f.sec.querySelector('[data-action="view-error-logs"]');
+        const tb = f.sec.querySelector('[data-action="toggle-update-logs"]');
+        const sr = f.scroller.getBoundingClientRect();
+        const lr = lo.getBoundingClientRect();
+        return {
+          pdHidden: pd.hidden,
+          ldOpen: ld.open,
+          ebText: eb.textContent?.trim(),
+          ebExpanded: eb.getAttribute('aria-expanded'),
+          tbText: tb.textContent?.trim(),
+          tbExpanded: tb.getAttribute('aria-expanded'),
+          inScroller: lr.height > 0 && lr.top >= sr.top - 1 && lr.bottom <= sr.bottom + 1,
+          scrollTop: f.scroller.scrollTop,
+          lr: { top: Math.round(lr.top), bottom: Math.round(lr.bottom), h: Math.round(lr.height) },
+          sr: { top: Math.round(sr.top), bottom: Math.round(sr.bottom) },
+          focused: document.activeElement === lo,
+          logText: lo.textContent || '',
+          logFetches: f.getLogFetches(),
+          overflow: f.sec.scrollWidth - f.sec.clientWidth,
+        };
+      })()`);
+      assert.equal(opened['pdHidden'], false, `${vp.name}: drawer visible`);
+      assert.equal(opened['ldOpen'], true, `${vp.name}: disclosure open`);
+      assert.equal(opened['ebText'], 'Hide Logs', `${vp.name}: banner button synced to Hide Logs`);
+      assert.equal(opened['ebExpanded'], 'true', `${vp.name}: banner aria-expanded=true`);
+      assert.equal(opened['tbText'], 'Hide Logs', `${vp.name}: bar button synced to Hide Logs`);
+      assert.equal(opened['tbExpanded'], 'true', `${vp.name}: bar aria-expanded=true`);
+      assert.equal(opened['inScroller'], true, `${vp.name}: log output scrolled into view (${JSON.stringify(opened)})`);
+      assert.equal(opened['focused'], true, `${vp.name}: log output focused`);
+      assert.ok((opened['overflow'] as number) <= 1, `${vp.name}: overflow ${opened['overflow']}`);
+      const txt = String(opened['logText']);
+      assert.match(txt, /E_COMMAND_TIMEOUT/);
+      assert.match(txt, /cmd:cdp-timeout-1/);
+      assert.match(txt, /Bearer <redacted>/);
+      assert.equal(txt.includes('hideMe123'), false);
+      assert.match(txt, /detached apply exited 1: canary timeout/);
+      assert.ok((opened['logFetches'] as number) >= 1);
+      await shot(`u5_failed_logs_${vp.name}`);
+
+      // 2nd click closes symmetrically; 3rd keyboard Enter reopens.
+      await cdp.trustedClick('[data-action="view-error-logs"]');
+      const closed = await cdp.evalJs<{ pdHidden: boolean; ebText: string; ebExpanded: string | null }>(`(async () => {
+        const f = window.__u5Fail;
+        await f.raf2();
+        const eb = f.sec.querySelector('[data-action="view-error-logs"]');
+        eb.focus();
+        return {
+          pdHidden: f.sec.querySelector('[data-part="update-progress-drawer"]').hidden,
+          ebText: eb.textContent?.trim() || '',
+          ebExpanded: eb.getAttribute('aria-expanded'),
+        };
+      })()`);
+      assert.deepEqual(closed, { pdHidden: true, ebText: 'View Logs', ebExpanded: 'false' }, `${vp.name}: 2nd click closes`);
+
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+      const reopened = await cdp.evalJs<{ pdHidden: boolean; ldOpen: boolean; ebExpanded: string | null }>(`(async () => {
+        const f = window.__u5Fail;
+        await f.raf2();
+        return {
+          pdHidden: f.sec.querySelector('[data-part="update-progress-drawer"]').hidden,
+          ldOpen: f.sec.querySelector('[data-part="update-log-disclosure"]').open,
+          ebExpanded: f.sec.querySelector('[data-action="view-error-logs"]').getAttribute('aria-expanded'),
+        };
+      })()`);
+      assert.deepEqual(reopened, { pdHidden: false, ldOpen: true, ebExpanded: 'true' }, `${vp.name}: Enter reopens`);
+    }
+
+    // 3. Filtered (?section=plugins) still reveals drawer on error; E_UNKNOWN_OP rollback shows CLI hint;
+    //    view-rollback-logs syncs and toggles cleanly.
+    const extra = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+      const f = window.__u5Fail;
+      f.setFilterSec('plugins');
+      await f.raf2();
+      const filteredPdHidden = f.sec.querySelector('[data-part="update-progress-drawer"]').hidden;
+      f.setFilterSec('');
+      await f.ctrl.rollbackToLkg();
+      await f.raf2();
+      const rbHint = f.sec.querySelector('[data-part="update-error-message"]')?.textContent || '';
+      f.ctrl.openLogs(false);
+      f.updates.handleRollbackAlert({
+        id: 'rb-1',
+        title: 'Rolled back to slot-v0.0.2714',
+        failed_slot: 'slot-v0.0.2716',
+        restored_slot: 'slot-v0.0.2714',
+        reason: 'canary probe failed',
+      }, 'rb-1', ['attention:update_rolled_back', 'update_rolled_back']);
+      await f.raf2();
+      const rbBtn = f.sec.querySelector('[data-action="view-rollback-logs"]');
+      rbBtn.click();
+      await f.raf2();
+      const rbOpen = {
+        text: rbBtn.textContent?.trim(),
+        expanded: rbBtn.getAttribute('aria-expanded'),
+        pdHidden: f.sec.querySelector('[data-part="update-progress-drawer"]').hidden,
+      };
+      f.ac.abort();
+      return { filteredPdHidden, rbHint, rbOpen };
+    })()`);
+    assert.equal(extra['filteredPdHidden'], false);
+    assert.match(String(extra['rbHint']), /imp upgrade rollback/);
+    assert.deepEqual(extra['rbOpen'], { text: 'Hide Logs', expanded: 'true', pdHidden: false });
     assert.deepEqual(await cdp.evalJs<string[]>('window.__cspViolations'), []);
     assert.deepEqual(pageErrors, []);
     assert.deepEqual(consoleErrors, []);

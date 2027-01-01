@@ -896,7 +896,7 @@ fn model_scheme(model: &str) -> &str {
     }
 }
 
-fn read_log_tail_bounded(path: &Path, max_bytes: u64) -> String {
+pub(super) fn read_log_tail_bounded(path: &Path, max_bytes: u64) -> String {
     let Ok(mut file) = fs::File::open(path) else {
         return String::new();
     };

@@ -3368,10 +3368,95 @@ fn spawn_detached_supervisor_apply(
     Ok(())
 }
 
+/// Maximum lines returned by [`read_upgrade_log_tail`].
+pub const MAX_UPGRADE_LOG_TAIL_LINES: usize = 40;
+const MAX_UPGRADE_LOG_TAIL_BYTES: u64 = 8 * 1024;
+const MAX_UPGRADE_LOG_LINE_CHARS: usize = 512;
+
+fn scrub_upgrade_log_entry(raw: &str) -> String {
+    let scrubbed = scrub_update_log_line(&impromptu_store::redact_uri_passwords_in_text(raw));
+    if scrubbed.chars().count() <= MAX_UPGRADE_LOG_LINE_CHARS {
+        scrubbed
+    } else {
+        let mut out: String = scrubbed.chars().take(MAX_UPGRADE_LOG_LINE_CHARS - 1).collect();
+        out.push('\u{2026}');
+        out
+    }
+}
+
+fn append_upgrade_log_line(layout: &SuperviseLayout, raw: &str) {
+    use std::io::Write as _;
+
+    let clean = scrub_upgrade_log_entry(raw);
+    if clean.is_empty() {
+        return;
+    }
+    let path = layout.logs_dir.join("upgrade.log");
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return;
+        }
+    }
+    if let Ok(mut file) = super::open_log_file_0600(&path) {
+        let _ = writeln!(file, "{clean}");
+    }
+}
+
+/// Reads a bounded, symlink-rejected, secret- and ANSI-redacted tail of `<logs_dir>/upgrade.log`.
+pub fn read_upgrade_log_tail(layout: &SuperviseLayout, max_lines: usize) -> Vec<String> {
+    let cap = max_lines.min(MAX_UPGRADE_LOG_TAIL_LINES);
+    if cap == 0 {
+        return Vec::new();
+    }
+    let path = layout.logs_dir.join("upgrade.log");
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return Vec::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+        return Vec::new();
+    }
+    let raw = super::triad::read_log_tail_bounded(&path, MAX_UPGRADE_LOG_TAIL_BYTES);
+    let mut lines = raw.lines();
+    if meta.len() > MAX_UPGRADE_LOG_TAIL_BYTES {
+        let _ = lines.next();
+    }
+    let cleaned: Vec<String> = lines
+        .map(scrub_upgrade_log_entry)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let max_bytes = usize::try_from(MAX_UPGRADE_LOG_TAIL_BYTES).unwrap_or(8192);
+    let mut used = 0usize;
+    let mut out = Vec::new();
+    for line in cleaned.into_iter().rev().take(cap) {
+        let next = used.saturating_add(line.len()).saturating_add(1);
+        if next > max_bytes && !out.is_empty() {
+            break;
+        }
+        used = next;
+        out.push(line);
+    }
+    out.reverse();
+    out
+}
+
 /// Checks readiness, probes, downloads and SHA-256-verifies a release archive into an isolated
 /// staging slot, then hands it off to a live `imp up` supervisor (detached so the calling
 /// `imp agent` can return `restarting: true` before the triad drains) or applies standalone.
 pub async fn apply_oss_release_update(
+    req: OssReleaseApplyRequest<'_>,
+) -> Result<OssReleaseApplyResult, OssReleaseApplyError> {
+    let layout = req.layout;
+    let res = apply_oss_release_update_inner(req).await;
+    if let Err(ref err) = res {
+        let msg = match err {
+            OssReleaseApplyError::InvalidTarget(m) | OssReleaseApplyError::Failed(m) => m.as_str(),
+        };
+        append_upgrade_log_line(layout, &format!("[failed] {msg}"));
+    }
+    res
+}
+
+async fn apply_oss_release_update_inner(
     req: OssReleaseApplyRequest<'_>,
 ) -> Result<OssReleaseApplyResult, OssReleaseApplyError> {
     let readiness = evaluate_release_apply_readiness(
@@ -3399,6 +3484,14 @@ pub async fn apply_oss_release_update(
         ));
     }
     let triple = current_release_archive_triple().map_err(OssReleaseApplyError::Failed)?;
+    append_upgrade_log_line(
+        req.layout,
+        &format!(
+            "[staging] probing release update (current={}, target={}, triple={triple})",
+            req.current_version,
+            req.target_rev.unwrap_or("latest"),
+        ),
+    );
     let (base_url, allow_loopback_http) = match req.release_base_url_override {
         Some(b) => (b.to_string(), true),
         None => (resolve_release_base_url(req.cfg), false),
@@ -3478,6 +3571,10 @@ pub async fn apply_oss_release_update(
         allow_loopback_http,
         timeout: super::DEFAULT_BUILD_TIMEOUT,
     };
+    append_upgrade_log_line(
+        req.layout,
+        &format!("[staging] downloading and verifying imp-{tag}-{triple}.tar.gz into {slot_id}"),
+    );
     let (staging_dir, _) = stage_release_channel_archive(req.layout, &run_id, &slot_id, &spec)
         .await
         .map_err(|err| {
@@ -3490,6 +3587,10 @@ pub async fn apply_oss_release_update(
             .await
             .is_ok_and(|r| r.ok);
     if supervisor_live {
+        append_upgrade_log_line(
+            req.layout,
+            &format!("[restarting] verified {tag}; launching detached `imp upgrade apply` for {slot_id}"),
+        );
         if let Err(err) = spawn_detached_supervisor_apply(exe, &req, &slot_id, &staging_dir, &tag) {
             cleanup_staging_slot_dir(&staging_dir);
             return Err(OssReleaseApplyError::Failed(err));
@@ -3503,6 +3604,11 @@ pub async fn apply_oss_release_update(
             logs: vec![format!("Downloaded and verified {tag}; applying via live supervisor")],
         });
     }
+
+    append_upgrade_log_line(
+        req.layout,
+        &format!("[staging] verified {tag}; running standalone self-update for {slot_id}"),
+    );
 
     // Use an ephemeral UI port for the standalone verification triad so it does not collide with
     // a running colocated `imp ui` server.

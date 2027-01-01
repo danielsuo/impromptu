@@ -470,40 +470,57 @@ describe('Self-Update U5 behavioral contracts', () => {
     const binding = ds.bindDirectStoreConfig(client, { stores: [{ id: 'main', url: 'http://127.0.0.1:7710' }] });
     (globalThis as Record<string, unknown>)['__impDirectStoreConfig'] = binding.config;
     try {
+      interface CommitOpWire {
+        PutNode?: { id: string; tags: string[]; body: Record<string, unknown> };
+        PutEdge?: { src: string; dst: string; kind: string };
+      }
       const api = ver.createHttpVersionsApi(client);
       await api.checkUpdates!();
-      const checkOps = commits[0]!['ops'] as Array<{ PutNode: { body: Record<string, unknown> } }>;
-      assert.equal(checkOps[0]!.PutNode.body['op'], 'upgrade.status');
-      assert.equal(checkOps[0]!.PutNode.body['door'], 'read');
-      assert.deepEqual(checkOps[0]!.PutNode.body['params'], { probe: true });
+      const checkOps = commits[0]!['ops'] as CommitOpWire[];
+      assert.equal(checkOps.length, 2, 'upgrade.status emits agent_command + assigned_to edge');
+      assert.equal(checkOps[0]!.PutNode!.body['op'], 'upgrade.status');
+      assert.equal(checkOps[0]!.PutNode!.body['door'], 'read');
+      assert.deepEqual(checkOps[0]!.PutNode!.body['params'], { probe: true });
+      assert.deepEqual(checkOps[1]!.PutEdge, { src: checkOps[0]!.PutNode!.id, dst: 'agent:lead', kind: 'assigned_to' });
 
       // Fail closed when approvedBy is missing or an agent principal.
       await assert.rejects(() => api.applyServerUpdate!({ targetRev: 'def5678' }), /approval/i);
       await assert.rejects(() => api.applyServerUpdate!({ targetRev: 'def5678', approvedBy: 'agent:worker1' }), /approval/i);
 
       await api.applyServerUpdate!({ targetRev: 'def5678', force: false, approvedBy: 'human:alice' });
-      const applyOps = commits[1]!['ops'] as Array<{ PutNode: { id: string; tags: string[]; body: Record<string, unknown> } }>;
-      assert.equal(applyOps.length, 2, 'co-commits approval node + agent_command');
-      const approvalNode = applyOps[0]!.PutNode;
-      const cmdNode = applyOps[1]!.PutNode;
+      const applyOps = commits[1]!['ops'] as CommitOpWire[];
+      assert.equal(applyOps.length, 3, 'co-commits approval node + agent_command + assigned_to edge');
+      const approvalNode = applyOps[0]!.PutNode!;
+      const cmdNode = applyOps[1]!.PutNode!;
       assert.deepEqual(approvalNode.tags, ['approval', 'status:approved']);
       assert.equal(approvalNode.body['approved_by'], 'human:alice');
       assert.equal(approvalNode.body['params_sha256'], await sha256HexCanonicalJson({ target_rev: 'def5678', force: false }));
       assert.equal(cmdNode.body['op'], 'upgrade.apply');
       assert.equal(cmdNode.body['door'], 'one_way');
+      assert.equal(cmdNode.body['timeout_ms'], 300_000, 'upgrade.apply overrides 60s default handler timeout');
       // Strictly matches UpgradeApplyParams (deny_unknown_fields).
       assert.deepEqual(cmdNode.body['params'], { target_rev: 'def5678', force: false });
+      assert.deepEqual(applyOps[2]!.PutEdge, { src: cmdNode.id, dst: 'agent:lead', kind: 'assigned_to' });
 
       await api.applyPackageUpdate!({ name: 'swarm' });
-      const pkgOps = commits[2]!['ops'] as Array<{ PutNode: { body: Record<string, unknown> } }>;
-      assert.equal(pkgOps[0]!.PutNode.body['op'], 'plugin.restart');
-      assert.deepEqual(pkgOps[0]!.PutNode.body['params'], { name: 'swarm' });
+      const pkgOps = commits[2]!['ops'] as CommitOpWire[];
+      assert.equal(pkgOps[0]!.PutNode!.body['op'], 'plugin.restart');
+      assert.deepEqual(pkgOps[0]!.PutNode!.body['params'], { name: 'swarm' });
+      assert.deepEqual(pkgOps[1]!.PutEdge, { src: pkgOps[0]!.PutNode!.id, dst: 'agent:lead', kind: 'assigned_to' });
       await assert.rejects(() => api.applyPackageUpdate!({ name: '../evil' }), /Invalid package/i);
 
       await api.rollbackToLkg!({ targetSlot: 'slot-v1', approvedBy: 'alice' });
-      const rbOps = commits[3]!['ops'] as Array<{ PutNode: { body: Record<string, unknown> } }>;
-      assert.equal(rbOps[1]!.PutNode.body['op'], 'upgrade.rollback');
-      assert.deepEqual(rbOps[1]!.PutNode.body['params'], { target_slot: 'slot-v1' });
+      const rbOps = commits[3]!['ops'] as CommitOpWire[];
+      assert.equal(rbOps[1]!.PutNode!.body['op'], 'upgrade.rollback');
+      assert.deepEqual(rbOps[1]!.PutNode!.body['params'], { target_slot: 'slot-v1' });
+      assert.deepEqual(rbOps[2]!.PutEdge, { src: rbOps[1]!.PutNode!.id, dst: 'agent:lead', kind: 'assigned_to' });
+
+      assert.equal(typeof api.getUpdateLogs, 'function');
+      await api.getUpdateLogs!();
+      const logOps = commits[4]!['ops'] as CommitOpWire[];
+      assert.equal(logOps[0]!.PutNode!.body['op'], 'upgrade.status');
+      assert.deepEqual(logOps[0]!.PutNode!.body['params'], { probe: false });
+      assert.deepEqual(logOps[1]!.PutEdge, { src: logOps[0]!.PutNode!.id, dst: 'agent:lead', kind: 'assigned_to' });
     } finally {
       delete (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
     }
@@ -619,6 +636,124 @@ describe('Self-Update U5 behavioral contracts', () => {
     assert.equal(unauth, false);
     assert.equal(authHits, 1);
     assert.equal(updates.state.peek().running, false);
+
+    // Timeout and handler failures record redacted server logs + [diag] metadata and suppress
+    // the sticky review_server prompt while running and for the failed revision (until a newer rev).
+    const promptEvents: string[] = [];
+    const failCtrl = ver.createUnifiedUpdateController({
+      isOwner: () => true,
+      onPrompt: (p) => promptEvents.push(`show:${p.revisionKey}`),
+      onClearPrompt: () => promptEvents.push('clear'),
+    });
+    failCtrl.applyCatalog(makeCatalog({
+      mode: 'release_artifact',
+      server: {
+        configured: true,
+        status: 'update_available',
+        current_version: '0.0.2715',
+        available_version: '0.0.2716',
+        available_rev: '0.0.2716',
+        channel: 'github',
+        invasiveness: 'invasive_server_restart',
+        can_check: true,
+        can_apply: true,
+      },
+    }));
+    assert.equal(failCtrl.state.peek().prompt?.actionKind, 'review_server');
+
+    const timedOut = await ver.runConfirmedServerUpdate({
+      api: {
+        applyServerUpdate: async () => {
+          assert.equal(failCtrl.state.peek().prompt, null, 'prompt cleared while update runs');
+          throw Object.assign(new Error('Command upgrade.apply timed out waiting for the host agent.'), {
+            status: 504,
+            code: 'E_COMMAND_TIMEOUT',
+            commandId: 'cmd:timeout-42',
+            commandStatus: 'queued',
+            targetActor: 'agent:lead',
+            waitTimeoutMs: 310_000,
+          });
+        },
+      },
+      updates: failCtrl,
+      mode: 'release_artifact',
+      server: { currentVersion: '0.0.2715', availableVersion: '0.0.2716', availableRev: '0.0.2716' },
+      confirm: async () => true,
+    });
+    assert.equal(timedOut, false);
+    assert.equal(failCtrl.state.peek().prompt, null, 'sticky prompt stays suppressed for failed revision');
+    assert.equal(promptEvents.at(-1), 'clear');
+    const timeoutLogs = failCtrl.state.peek().logs.map((l) => l.message).join('\n');
+    assert.match(timeoutLogs, /\[diag\].*op=upgrade\.apply.*code=E_COMMAND_TIMEOUT.*status=504.*state=queued.*target=agent:lead.*timeout_ms=310000.*command=cmd:timeout-42/);
+    assert.match(timeoutLogs, /unclaimed/i);
+
+    const longMsg = `SHA-256 mismatch on archive ${'x'.repeat(290)} token=secretLeak123`;
+    const handlerFailed = await ver.runConfirmedServerUpdate({
+      api: {
+        applyServerUpdate: async () => {
+          throw Object.assign(new Error(longMsg), {
+            status: 500,
+            code: 'E_HANDLER_FAILED',
+            commandId: 'cmd:fail-99',
+            details: {
+              logs: [
+                '[staging] downloading imp-v0.0.2716-aarch64-apple-darwin.tar.gz',
+                '[failed] checksum mismatch Bearer topSecretXYZ99',
+              ],
+            },
+          });
+        },
+      },
+      updates: failCtrl,
+      mode: 'release_artifact',
+      server: { currentVersion: '0.0.2715', availableVersion: '0.0.2716', availableRev: '0.0.2716' },
+      confirm: async () => true,
+    });
+    assert.equal(handlerFailed, false);
+    const handlerLogs = failCtrl.state.peek().logs.map((l) => l.message).join('\n');
+    assert.match(handlerLogs, /downloading imp-v0\.0\.2716-aarch64-apple-darwin\.tar\.gz/);
+    assert.match(handlerLogs, /checksum mismatch Bearer <redacted>/);
+    assert.equal(handlerLogs.includes('topSecretXYZ99'), false);
+    assert.equal(handlerLogs.includes('secretLeak123'), false);
+    assert.match(handlerLogs, /\[detail\].*token=<redacted>/);
+    assert.match(handlerLogs, /code=E_HANDLER_FAILED.*command=cmd:fail-99/);
+
+    // A newer release still prompts even after a prior revision failed.
+    failCtrl.applyCatalog(makeCatalog({
+      mode: 'release_artifact',
+      server: {
+        configured: true,
+        status: 'update_available',
+        current_version: '0.0.2715',
+        available_version: '0.0.2717',
+        available_rev: '0.0.2717',
+        channel: 'github',
+        invasiveness: 'invasive_server_restart',
+        can_check: true,
+        can_apply: true,
+      },
+    }));
+    assert.equal(failCtrl.state.peek().prompt?.actionKind, 'review_server');
+
+    // Standalone restart_required reports install + restart guidance instead of "complete".
+    const settled: Array<{ title: string; description?: string }> = [];
+    const standaloneOk = await ver.runConfirmedServerUpdate({
+      api: { applyServerUpdate: async () => ({ ok: true, restarting: false, restart_required: true, logs: ['installed v0.0.2717'] }) },
+      updates: failCtrl,
+      mode: 'release_artifact',
+      server: { currentVersion: '0.0.2715', availableVersion: '0.0.2717' },
+      confirm: async () => true,
+      toasts: {
+        open: () => null,
+        settle: (_h, o) => { settled.push({ title: o.title ?? '', ...(o.description ? { description: o.description } : {}) }); },
+        dismiss: () => {},
+        emit: () => null,
+        clear: () => {},
+      },
+    });
+    assert.equal(standaloneOk, true);
+    assert.equal(settled[0]?.title, 'Server update installed');
+    assert.match(settled[0]?.description ?? '', /Restart/i);
   });
 
   it('7. [T-UPD-10] maps 3-step onboarding update policies and shouldShowFirstRunOnboarding accurately', () => {

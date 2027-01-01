@@ -11901,12 +11901,14 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     const getVersion = versionsCfg.getVersion ?? httpApi?.getVersion;
     if (!getVersion) return null;
     const checkUpdates = versionsCfg.checkUpdates ?? httpApi?.checkUpdates;
+    const getUpdateLogs = versionsCfg.getUpdateLogs ?? httpApi?.getUpdateLogs;
     const applyServerUpdate = versionsCfg.applyServerUpdate ?? httpApi?.applyServerUpdate;
     const applyPackageUpdate = versionsCfg.applyPackageUpdate ?? httpApi?.applyPackageUpdate;
     const rollbackToLkg = versionsCfg.rollbackToLkg ?? httpApi?.rollbackToLkg;
     const api: VersionsApi = {
       getVersion,
       ...(checkUpdates ? { checkUpdates } : {}),
+      ...(getUpdateLogs ? { getUpdateLogs } : {}),
       ...(applyServerUpdate ? { applyServerUpdate } : {}),
       ...(applyPackageUpdate ? { applyPackageUpdate } : {}),
       ...(rollbackToLkg ? { rollbackToLkg } : {}),

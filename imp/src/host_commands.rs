@@ -13,10 +13,11 @@ use crate::supervise::{
     apply_oss_release_update, detect_postgres_pre_migrate_backup, ensure_private_dir_strict,
     env_release_base_url, evaluate_server_apply_readiness, is_oss_release_apply_channel,
     is_release_channel_without_custom_updater, load_server_upgrade_config, now_epoch_ms,
-    probe_release_base_url_for_version, resolve_active_imp_binary, resolve_release_base_url,
-    resolve_runtime_cli_sync_target, resolve_runtime_supervise_layout, resolve_server_pg_bin_dir,
-    run_postgres_pre_migrate_backup, run_sqlite_backup, scrub_update_probe_error,
-    write_cached_update_catalog, OssReleaseApplyError, OssReleaseApplyRequest, SuperviseLayout,
+    probe_release_base_url_for_version, read_upgrade_log_tail, resolve_active_imp_binary,
+    resolve_release_base_url, resolve_runtime_cli_sync_target, resolve_runtime_supervise_layout,
+    resolve_server_pg_bin_dir, run_postgres_pre_migrate_backup, run_sqlite_backup,
+    scrub_update_log_line, scrub_update_probe_error, write_cached_update_catalog,
+    OssReleaseApplyError, OssReleaseApplyRequest, SuperviseLayout, MAX_UPGRADE_LOG_TAIL_LINES,
 };
 use impromptu_core::plugin::PluginManifest;
 use impromptu_core::redact::redact_secrets;
@@ -80,6 +81,14 @@ pub(crate) enum HostCommandErrKind {
 pub(crate) struct HostCommandError {
     pub kind: HostCommandErrKind,
     pub message: String,
+    pub details: Option<Value>,
+}
+
+impl HostCommandError {
+    fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
+    }
 }
 
 #[derive(Clone)]
@@ -129,6 +138,7 @@ fn invalid_params(msg: impl Into<String>) -> HostCommandError {
     HostCommandError {
         kind: HostCommandErrKind::InvalidCommand,
         message: msg.into(),
+        details: None,
     }
 }
 
@@ -136,6 +146,7 @@ fn handler_err(msg: impl Into<String>) -> HostCommandError {
     HostCommandError {
         kind: HostCommandErrKind::HandlerFailed,
         message: msg.into(),
+        details: None,
     }
 }
 
@@ -143,6 +154,7 @@ fn approval_err(msg: impl Into<String>) -> HostCommandError {
     HostCommandError {
         kind: HostCommandErrKind::ApprovalRequired,
         message: msg.into(),
+        details: None,
     }
 }
 
@@ -179,6 +191,17 @@ pub(crate) fn host_command_min_door(op: &str) -> DoorClass {
         | "state.migrate_cutover"
         | "state.migrate_rollback" => DoorClass::OneWay,
         _ => DoorClass::OneWay,
+    }
+}
+
+/// Execution timeout for `upgrade.apply` (covers release archive download, two-pass extraction,
+/// canary check, and the 60s standalone post-swap soak; capped by `MAX_COMMAND_TIMEOUT_MS`).
+const UPGRADE_APPLY_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+pub(crate) fn host_command_timeout(op: &str) -> std::time::Duration {
+    match op {
+        "upgrade.apply" => UPGRADE_APPLY_COMMAND_TIMEOUT,
+        _ => std::time::Duration::from_millis(impromptu_core::state::DEFAULT_COMMAND_TIMEOUT_MS),
     }
 }
 
@@ -1261,7 +1284,7 @@ async fn run_upgrade_status(
     let agent_principal = ctx.agent_principal.clone();
     let now_ms = ctx.now_ms;
     let cfg_clone = cfg.clone();
-    let (snapshot, synced) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+    let (snapshot, synced, log_tail) = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let schema_version = store
             .sync_meta()
             .map(|m| m.schema_version)
@@ -1291,7 +1314,10 @@ async fn run_upgrade_status(
         } else {
             false
         };
-        Ok((snapshot, synced))
+        let log_tail = layout.as_ref().map_or_else(Vec::new, |lay| {
+            read_upgrade_log_tail(lay, MAX_UPGRADE_LOG_TAIL_LINES)
+        });
+        Ok((snapshot, synced, log_tail))
     })
     .await
     .map_err(|e| handler_err(format!("upgrade status sync task failed: {e}")))?
@@ -1311,6 +1337,9 @@ async fn run_upgrade_status(
     });
     if let Some(err) = probe_error {
         out["probe_error"] = Value::String(err);
+    }
+    if !log_tail.is_empty() {
+        out["logs"] = json!(log_tail);
     }
     Ok(out)
 }
@@ -1861,9 +1890,27 @@ async fn run_upgrade_apply(ctx: &HostCommandCtx, params: Value) -> Result<Value,
                 force: p.force,
             })
             .await
-            .map_err(|err| match err {
-                OssReleaseApplyError::InvalidTarget(msg) => invalid_params(msg),
-                OssReleaseApplyError::Failed(msg) => handler_err(msg),
+            .map_err(|err| {
+                let (is_invalid, raw_msg) = match err {
+                    OssReleaseApplyError::InvalidTarget(msg) => (true, msg),
+                    OssReleaseApplyError::Failed(msg) => (false, msg),
+                };
+                let clean_msg =
+                    scrub_update_log_line(&impromptu_store::redact_uri_passwords_in_text(&raw_msg));
+                let mut logs = read_upgrade_log_tail(&layout, MAX_UPGRADE_LOG_TAIL_LINES);
+                if logs.is_empty() && !clean_msg.is_empty() {
+                    logs.push(format!("[failed] {clean_msg}"));
+                }
+                let base = if is_invalid {
+                    invalid_params(clean_msg)
+                } else {
+                    handler_err(clean_msg)
+                };
+                if logs.is_empty() {
+                    base
+                } else {
+                    base.with_details(json!({ "logs": logs }))
+                }
             })?;
             return Ok(json!({
                 "ok": true,
@@ -1901,8 +1948,29 @@ async fn run_upgrade_apply(ctx: &HostCommandCtx, params: Value) -> Result<Value,
             }
             logs
         });
-        let report = runner.run_once(p.force, tx).await.map_err(handler_err)?;
-        let logs = drain.await.unwrap_or_default();
+        let run_res = runner.run_once(p.force, tx).await;
+        let logs = drain.await.unwrap_or_else(|_| Vec::new());
+        let report = match run_res {
+            Ok(r) => r,
+            Err(err) => {
+                let clean_err =
+                    scrub_update_log_line(&impromptu_store::redact_uri_passwords_in_text(&err));
+                let mut clean_logs: Vec<String> = logs
+                    .into_iter()
+                    .rev()
+                    .map(|l| scrub_update_log_line(&impromptu_store::redact_uri_passwords_in_text(&l)))
+                    .filter(|l| !l.is_empty())
+                    .take(MAX_UPGRADE_LOG_TAIL_LINES)
+                    .collect();
+                clean_logs.reverse();
+                let base = handler_err(clean_err);
+                return Err(if clean_logs.is_empty() {
+                    base
+                } else {
+                    base.with_details(json!({ "logs": clean_logs }))
+                });
+            }
+        };
         Ok(json!({
             "ok": true,
             "report": report,
@@ -3741,5 +3809,20 @@ mod tests {
                 parsed.command
             );
         }
+    }
+
+    #[test]
+    fn upgrade_apply_timeout_covers_standalone_soak_within_command_cap() {
+        let apply_timeout = host_command_timeout("upgrade.apply");
+        assert_eq!(apply_timeout, std::time::Duration::from_secs(300));
+        assert!(apply_timeout > crate::supervise::DEFAULT_SOAK_DURATION);
+        assert!(
+            apply_timeout
+                <= std::time::Duration::from_millis(impromptu_core::state::MAX_COMMAND_TIMEOUT_MS)
+        );
+        assert_eq!(
+            host_command_timeout("upgrade.status"),
+            std::time::Duration::from_millis(impromptu_core::state::DEFAULT_COMMAND_TIMEOUT_MS)
+        );
     }
 }
