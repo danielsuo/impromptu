@@ -622,13 +622,56 @@ describe('Swarm Chat Thread inline permission card, 90s stall banner & omnibox c
       const ov = await checkOverflow();
       for (const [sel, px] of Object.entries(ov)) assert.equal(px, 0, `${w}x${h} ${scheme} perm overflow on ${sel}: ${px}px`);
       if (mob) {
-        const smallBar = await ev<Array<{ action: string; w: number; h: number }>>(`
-          return [...document.querySelectorAll('.swarm-approval-bar imp-button:not([hidden]), .swarm-thread-perm imp-button:not([hidden]), .swarm-thread-perm .stp-sc-tog:not([hidden])')].map((b) => {
+        const barCheck = await ev<{
+          hiddenWhenVisible: boolean;
+          shownWhenScrolledAway: boolean;
+          hiddenAfterReturn: boolean;
+          small: Array<{ action: string; w: number; h: number }>;
+          smallBar: Array<{ action: string; w: number; h: number }>;
+          barBtnCount: number;
+          scrolledFeedLogPadB: number;
+        }>(`
+          const T = window.__tp;
+          const bar = document.querySelector('.swarm-thread-prompts [data-part="approval-bar"]');
+          const card = document.querySelector('.swarm-thread-perm');
+          const sc = document.querySelector('.swarm-thread .imp-feed-scroll');
+          const log = document.querySelector('.swarm-thread .imp-feed-log');
+          card.scrollIntoView({ block: 'nearest' });
+          await T.settle(60);
+          const hiddenWhenVisible = Boolean(bar?.hidden);
+          const small = [...document.querySelectorAll('.swarm-thread-perm imp-button:not([hidden]), .swarm-thread-perm .stp-sc-tog:not([hidden])')].map((b) => {
             const r = b.getBoundingClientRect();
             return { action: b.dataset.action || '', w: Math.round(r.width), h: Math.round(r.height) };
           }).filter((x) => x.w < 44 || x.h < 44);
+          // Push inline card below the scroll viewport -> sticky bar must reappear with >= 44x44 targets & no double-padding.
+          const spacer = document.createElement('div');
+          spacer.style.blockSize = '1200px';
+          log.prepend(spacer);
+          await T.settle(30);
+          sc.scrollTop = 0;
+          await T.settle(80);
+          const shownWhenScrolledAway = Boolean(bar && !bar.hidden && !bar.closest('[hidden]'));
+          const scrolledFeedLogPadB = parseFloat(getComputedStyle(log).paddingBlockEnd);
+          const barBtns = [...document.querySelectorAll('.swarm-approval-bar imp-button:not([hidden])')];
+          const smallBar = barBtns.map((b) => {
+            const r = b.getBoundingClientRect();
+            return { action: b.dataset.action || '', w: Math.round(r.width), h: Math.round(r.height) };
+          }).filter((x) => x.w < 44 || x.h < 44);
+          spacer.remove();
+          card.scrollIntoView({ block: 'nearest' });
+          await T.settle(80);
+          return {
+            hiddenWhenVisible, shownWhenScrolledAway, hiddenAfterReturn: Boolean(bar?.hidden),
+            small, smallBar, barBtnCount: barBtns.length, scrolledFeedLogPadB,
+          };
         `);
-        assert.deepEqual(smallBar, [], `${w}x${h} ${scheme} approval bar/card hit targets < 44px`);
+        assert.equal(barCheck.hiddenWhenVisible, true, `${w}x${h} ${scheme} sticky bar auto-hides while inline card is visible`);
+        assert.equal(barCheck.shownWhenScrolledAway, true, `${w}x${h} ${scheme} sticky bar reappears when inline card scrolls away`);
+        assert.equal(barCheck.hiddenAfterReturn, true, `${w}x${h} ${scheme} sticky bar re-hides when inline card returns`);
+        assert.ok(barCheck.barBtnCount >= 3, `${w}x${h} ${scheme} expected Review/Allow/Deny on revealed sticky bar`);
+        assert.ok(barCheck.scrolledFeedLogPadB <= 12, `${w}x${h} ${scheme} no double-padding while sticky bar shown (${barCheck.scrolledFeedLogPadB}px)`);
+        assert.deepEqual(barCheck.small, [], `${w}x${h} ${scheme} approval card hit targets < 44px`);
+        assert.deepEqual(barCheck.smallBar, [], `${w}x${h} ${scheme} approval bar hit targets < 44px`);
       }
       await shot(`${w}x${h}_${scheme}_perm`);
     }
@@ -643,6 +686,9 @@ describe('Swarm Chat Thread inline permission card, 90s stall banner & omnibox c
       widenedTog: string;
       widenedAllow: string;
       smallOpts: Array<{ v: string; w: number; h: number }>;
+      badPaintedOpts: Array<{ v: string; ph: number }>;
+      overlaps: string[];
+      panelH: number;
       resetTog: string;
       resetAllow: string;
     }>(`
@@ -661,11 +707,26 @@ describe('Swarm Chat Thread inline permission card, 90s stall banner & omnibox c
       const rows = [...panel.querySelectorAll('.stp-sc-lbl')].map((e) => e.textContent.trim());
       const widenedTog = tog.textContent.trim();
       const widenedAllow = allow.textContent.trim();
-      const smallOpts = [...panel.querySelectorAll('.stp-sc-opt')].map((b) => {
+      const optEls = [...panel.querySelectorAll('.stp-sc-opt')];
+      const smallOpts = optEls.map((b) => {
         const r = b.getBoundingClientRect();
         return { v: b.dataset.value || '', w: Math.round(r.width), h: Math.round(r.height) };
       }).filter((x) => x.w < 44 || x.h < 44);
-      return { initialTog, initialHidden, rows, widenedTog, widenedAllow, smallOpts, resetTog: '', resetAllow: '' };
+      const badPaintedOpts = optEls.map((b) => {
+        const r = b.getBoundingClientRect(), cs = getComputedStyle(b);
+        return { v: b.dataset.value || '', ph: Math.round(r.height - parseFloat(cs.borderTopWidth) - parseFloat(cs.borderBottomWidth)) };
+      }).filter((x) => x.ph < 24 || x.ph > 30);
+      const hits = [...card.querySelectorAll('imp-button:not([hidden]), .stp-sc-tog:not([hidden]), .stp-sc-opt')].map((el) => ({
+        id: el.dataset.action || (el.dataset.scopeAxis + ':' + el.dataset.value), r: el.getBoundingClientRect(),
+      }));
+      const overlaps = [];
+      for (let i = 0; i < hits.length; i++) for (let j = i + 1; j < hits.length; j++) {
+        const a = hits[i].r, b = hits[j].r;
+        if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 0.5 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 0.5) {
+          overlaps.push(hits[i].id + '/' + hits[j].id);
+        }
+      }
+      return { initialTog, initialHidden, rows, widenedTog, widenedAllow, smallOpts, badPaintedOpts, overlaps, panelH: Math.round(panel.getBoundingClientRect().height), resetTog: '', resetAllow: '' };
     `);
     assert.equal(scopeInfo.initialTog, 'once ▾');
     assert.equal(scopeInfo.initialHidden, true);
@@ -673,6 +734,9 @@ describe('Swarm Chat Thread inline permission card, 90s stall banner & omnibox c
     assert.equal(scopeInfo.widenedTog, 'two-way · everywhere · always ▴');
     assert.equal(scopeInfo.widenedAllow, 'Allow & save');
     assert.deepEqual(scopeInfo.smallOpts, [], 'mobile scope option hit targets < 44px');
+    assert.deepEqual(scopeInfo.badPaintedOpts, [], 'mobile scope option painted chips must stay 24..30px');
+    assert.deepEqual(scopeInfo.overlaps, [], 'expanded card hit targets must not overlap');
+    assert.ok(scopeInfo.panelH <= 140, `expected compact 3-row scope drawer <= 140px, got ${scopeInfo.panelH}px`);
     const expOv = await checkOverflow();
     for (const [sel, px] of Object.entries(expOv)) assert.equal(px, 0, `390x844 expanded scope overflow on ${sel}: ${px}px`);
     await shot('390x844_dark_perm_expanded');
@@ -818,12 +882,33 @@ describe('Swarm Chat Thread inline permission card, 90s stall banner & omnibox c
       expBtn?.click();
       await T.settle(20);
       const expCollapsed = expBtn?.getAttribute('aria-expanded') ?? null;
+      // Scroll inline card out of view, verify sticky bar appears, click Review -> scrolls back & focuses card.
+      const sc = document.querySelector('.swarm-thread .imp-feed-scroll');
+      const log = document.querySelector('.swarm-thread .imp-feed-log');
+      const sp = document.createElement('div');
+      sp.style.blockSize = '1400px';
+      log.prepend(sp);
+      await T.settle(30);
+      sc.scrollTop = 0;
+      await T.settle(80);
+      if (bar.hidden) throw new Error('sticky bar stayed hidden when inb-long scrolled out of view');
       bar.querySelector('[data-action="review-approval"]').click();
-      await T.settle(20);
+      await T.settle(80);
       const focusedAfterReview = document.activeElement?.getAttribute('data-decision-id') ?? null;
+      if (!bar.hidden) throw new Error('sticky bar stayed visible after Review scrolled inb-long into view');
+      sp.remove();
+      await T.settle(40);
 
-      // Other-thread approval shows indicator with Review only (never blind Allow/Deny).
-      T.nodesSig.value = [...T.msgs, stalledLead, T.mkPerm('inb-other', 'rm -rf /tmp/x', { thread_id: 'th-other', channel: 'infra' }, false)];
+      // Other-thread approval while active inline card IS visible still shows sticky bar (Review only, no blind Allow/Deny).
+      const otherNode = T.mkPerm('inb-other', 'rm -rf /tmp/x', { thread_id: 'th-other', channel: 'infra' }, false);
+      T.nodesSig.value = [...T.msgs, stalledLead, T.mkPerm('inb-long', longCmd, { thread_id: 'th-root' }, false), otherNode];
+      await T.settle(80);
+      if (bar.hidden || bar.dataset.scope !== 'other' || !bar.querySelector('[data-action="bar-allow-once"]')?.hidden) {
+        throw new Error('expected visible other-thread sticky bar while active card is in viewport: hidden=' + bar.hidden + ' scope=' + bar.dataset.scope);
+      }
+
+      // Other-thread approval alone shows indicator with Review only (never blind Allow/Deny).
+      T.nodesSig.value = [...T.msgs, stalledLead, otherNode];
       await T.settle(60);
       const otherScope = bar.hidden ? null : bar.dataset.scope;
       const otherAllowHidden = Boolean(bar.querySelector('[data-action="bar-allow-once"]')?.hidden);

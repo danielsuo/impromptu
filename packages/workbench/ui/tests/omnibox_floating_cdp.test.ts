@@ -451,7 +451,8 @@ describe('desktop floating omnibox CDP (task-323)', { skip: SKIP }, () => {
     assert.ok(base.feedGap >= 4 && base.feedGap <= 24 && base.feedDist <= 2, `base feed tail ${JSON.stringify(base)}`);
     // thread_prompts.ts pads desktop floating-omnibox thread tails with
     // --imp-space-8 (32px) + max(--imp-reserve-bottom, --imp-space-16 [64px]).
-    assert.ok(base.threadGap >= 4 && base.threadGap <= 40 && base.threadDist <= 2, `base thread tail ${JSON.stringify(base)}`);
+    const expectedBaseThreadGap = Math.max(base.reserve, 64) + 32 - base.reserve;
+    assert.ok(base.threadGap >= 4 && base.threadGap <= expectedBaseThreadGap + 4 && base.threadDist <= 2, `base thread tail ${JSON.stringify(base)}`);
     await shot('split_thread_1440x900_dark.png');
 
     // Also verify split divider flanking the capsule is directly hit-testable at capsule mid-Y when resized past capsule edge.

@@ -680,7 +680,9 @@ describe('Workbench Settings hierarchical sticky sections CDP (task-511)', { ski
       const catHead = document.querySelector('[data-category="plugins"] > .imp-wb-disc-head');
       const secHead = document.querySelector('[data-section-id="plugins.alpha"] > .imp-wb-disc-head');
       // Scroll so select sits just below stuck L2 header and open its popup.
-      page.scrollTop = Math.round(page.scrollTop + sel.getBoundingClientRect().top - secHead.getBoundingClientRect().bottom - 8);
+      const stuckBot = document.querySelector('.imp-wb-settings-head').getBoundingClientRect().bottom
+        + catHead.getBoundingClientRect().height + secHead.getBoundingClientRect().height;
+      page.scrollTop = Math.round(page.scrollTop + sel.getBoundingClientRect().top - stuckBot - 8);
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       sel.querySelector('.imp-select-trigger').click();
       await new Promise((r) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 150));

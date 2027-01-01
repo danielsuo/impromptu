@@ -234,7 +234,7 @@
       position: relative;
       z-index: 1;
       gap: var(--imp-space-0h);
-      padding-block: var(--imp-space-2);
+      padding-block: var(--imp-space-1);
       padding-inline-end: var(--imp-space-2);
       user-select: text;
     }
@@ -344,7 +344,7 @@
       min-block-size: 0;
       min-inline-size: 0;
       overflow: hidden;
-      padding-block: var(--imp-space-2) var(--imp-space-3);
+      padding-block: var(--imp-space-1) var(--imp-space-2);
       padding-inline-start: calc(var(--imp-control-sm) + var(--imp-space-1));
       padding-inline-end: var(--imp-space-3);
       border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);

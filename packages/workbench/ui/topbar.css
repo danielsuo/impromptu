@@ -2,7 +2,7 @@
   #pane-topbar {
     background: var(--imp-surface-1);
     border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
-    min-block-size: calc(var(--imp-control-md) + var(--imp-space-2) + var(--imp-border-width));
+    min-block-size: calc(var(--imp-control-md) + var(--imp-space-1) + var(--imp-border-width));
     box-sizing: border-box;
     overflow: visible;
   }
@@ -13,8 +13,8 @@
     justify-content: space-between;
     gap: var(--imp-space-2);
     inline-size: 100%;
-    min-block-size: calc(var(--imp-control-md) + var(--imp-space-2));
-    padding-block: var(--imp-space-1);
+    min-block-size: calc(var(--imp-control-md) + var(--imp-space-1));
+    padding-block: var(--imp-space-0h);
     padding-inline: var(--imp-space-4);
     box-sizing: border-box;
     min-inline-size: 0;
@@ -773,6 +773,15 @@
   }
 
   @media (any-pointer: coarse), (max-width: 768px) {
+    #pane-topbar {
+      min-block-size: calc(max(var(--imp-control-md), var(--imp-touch-min)) + var(--imp-border-width));
+    }
+
+    .imp-wb-topbar {
+      min-block-size: max(var(--imp-control-md), var(--imp-touch-min));
+      padding-block: 0;
+    }
+
     .imp-wb-back-btn {
       min-inline-size: var(--imp-touch-min);
       min-block-size: var(--imp-touch-min);

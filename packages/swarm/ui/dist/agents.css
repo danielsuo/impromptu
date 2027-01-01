@@ -14,7 +14,7 @@
     }
 
     .swarm-agents-bar {
-      padding: var(--imp-space-2) 0;
+      padding: var(--imp-space-1) 0;
       border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
       overflow-y: hidden;
       scrollbar-gutter: stable;
@@ -52,7 +52,7 @@
     }
 
     .swarm-agents-list {
-      padding: var(--imp-space-1) 0 calc(var(--imp-space-6) + var(--imp-reserve-bottom, 0px));
+      padding: 0 0 calc(var(--imp-space-6) + var(--imp-reserve-bottom, 0px));
     }
 
     imp-state-card {

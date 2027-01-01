@@ -53,45 +53,45 @@ const TIMEOUT_RE = /\btim(?:ed[\s_-]?out|eout)\b/i;
  * banner rules, attached once per Document via `adoptedStyleSheets`.
  */
 export const THREAD_PROMPTS_CSS = `@layer widgets{
-.swarm-thread{--_th-rb:var(--imp-reserve-bottom,0px);--_th-gap:var(--imp-space-4);--_th-sgap:var(--imp-space-4);--_th-agap:var(--imp-space-2);
+.swarm-thread{--_th-rb:var(--imp-reserve-bottom,0px);--_th-gap:var(--imp-space-4);--_th-sgap:var(--imp-space-4);--_th-agap:var(--imp-space-1);
 >imp-feed:not(:has(~ :is(.swarm-thread-activity,.swarm-thread-prompts):not([hidden]))){--imp-reserve-bottom:var(--_th-rb);.imp-feed-log{padding-block-end:calc(var(--_th-gap) + var(--_th-rb))}.imp-feed-scroll{scroll-padding-block-end:calc(var(--_th-sgap) + var(--_th-rb))}}
 >imp-feed:has(~ .swarm-thread-prompts:not([hidden])){--imp-reserve-bottom:0px}
->.swarm-thread-activity{padding-block-end:calc(var(--_th-agap) + var(--_th-rb));&:has(~ .swarm-thread-prompts:not([hidden])){padding-block-end:var(--imp-space-2)}&[data-phase='waiting']{.swarm-activity-dot{background:var(--imp-warn)}.swarm-activity-label{color:var(--imp-warn)}}}
->.swarm-thread-prompts{position:relative;flex:none;display:flex;flex-direction:column;gap:var(--imp-space-2);inline-size:100%;min-inline-size:0;max-block-size:60%;box-sizing:border-box;padding:var(--imp-space-2) var(--imp-space-3) calc(var(--_th-gap) + var(--_th-rb));scroll-padding-block-end:calc(var(--_th-sgap) + var(--_th-rb));border-block-start:var(--imp-border-width) solid var(--imp-border-subtle);background:var(--imp-surface-1);overflow:clip auto;overscroll-behavior-y:contain;font-variant-numeric:tabular-nums lining-nums;&[hidden],& [hidden]{display:none}}}
+>.swarm-thread-activity{padding-block-end:calc(var(--_th-agap) + var(--_th-rb));&:has(~ .swarm-thread-prompts:not([hidden])){padding-block-end:var(--imp-space-1)}&[data-phase='waiting']{.swarm-activity-dot{background:var(--imp-warn)}.swarm-activity-label{color:var(--imp-warn)}}}
+>.swarm-thread-prompts{position:relative;flex:none;display:flex;flex-direction:column;gap:var(--imp-space-1);inline-size:100%;min-inline-size:0;max-block-size:60%;box-sizing:border-box;padding:var(--imp-space-1) var(--imp-space-2) calc(var(--_th-agap) + var(--_th-rb));scroll-padding-block-end:calc(var(--_th-sgap) + var(--_th-rb));border-block-start:var(--imp-border-width) solid var(--imp-border-subtle);background:var(--imp-surface-1);overflow:clip auto;overscroll-behavior-y:contain;font-variant-numeric:tabular-nums lining-nums}}
 .swarm-feed{>imp-feed:has(~ .swarm-feed-approvals:not([hidden])){--imp-reserve-bottom:0px}
->.swarm-feed-approvals{--_fd-rb:var(--imp-reserve-bottom,0px);--_fd-gap:var(--imp-space-3);position:relative;flex:none;display:flex;justify-content:center;inline-size:100%;min-inline-size:0;box-sizing:border-box;padding:var(--imp-space-2) var(--imp-space-3) calc(var(--_fd-gap) + var(--_fd-rb));border-block-start:var(--imp-border-width) solid var(--imp-border-subtle);background:var(--imp-surface-1);font-variant-numeric:tabular-nums lining-nums;&[hidden],& [hidden]{display:none}>.swarm-approval-bar{inline-size:100%;max-inline-size:calc(760px - var(--imp-space-6))}}}
-@media (width > 768px){.swarm-thread[data-in-shell='true']:not([data-omnibox-docked] *){--_th-rb:max(var(--imp-reserve-bottom,0px),var(--imp-space-16));--_th-gap:var(--imp-space-8);--_th-sgap:var(--imp-space-6);--_th-agap:var(--imp-space-8)}.swarm-feed:is([data-in-shell='true'],[data-widget='workbench.shell'] *):not([data-omnibox-docked] *)>.swarm-feed-approvals{--_fd-rb:max(var(--imp-reserve-bottom,0px),var(--imp-space-16));--_fd-gap:var(--imp-space-8)}}
-.swarm-thread-inline-prompts{display:flex;flex-direction:column;gap:var(--imp-space-2);inline-size:100%;min-inline-size:0;margin-block-start:var(--imp-space-2);padding-inline:var(--imp-space-3);box-sizing:border-box;font-variant-numeric:tabular-nums lining-nums;&[hidden],& [hidden]{display:none}}
+>.swarm-feed-approvals{--_fd-rb:var(--imp-reserve-bottom,0px);--_fd-gap:var(--imp-space-1);position:relative;flex:none;display:flex;justify-content:center;inline-size:100%;min-inline-size:0;box-sizing:border-box;padding:var(--imp-space-1) var(--imp-space-2) calc(var(--_fd-gap) + var(--_fd-rb));border-block-start:var(--imp-border-width) solid var(--imp-border-subtle);background:var(--imp-surface-1);font-variant-numeric:tabular-nums lining-nums;>.swarm-approval-bar{inline-size:100%;max-inline-size:calc(760px - var(--imp-space-6))}}}
+@media (width > 768px){.swarm-thread[data-in-shell='true']:not([data-omnibox-docked] *){--_th-rb:max(var(--imp-reserve-bottom,0px),var(--imp-space-16));--_th-gap:var(--imp-space-8);--_th-sgap:var(--imp-space-6);--_th-agap:var(--imp-space-3)}.swarm-feed:is([data-in-shell='true'],[data-widget='workbench.shell'] *):not([data-omnibox-docked] *)>.swarm-feed-approvals{--_fd-rb:max(var(--imp-reserve-bottom,0px),var(--imp-space-16));--_fd-gap:var(--imp-space-3)}}
+.swarm-thread-inline-prompts{display:flex;flex-direction:column;gap:var(--imp-space-1);inline-size:100%;min-inline-size:0;margin-block-start:var(--imp-space-1);padding-inline:var(--imp-space-2);box-sizing:border-box;font-variant-numeric:tabular-nums lining-nums}
 .stp-sr{position:absolute;inline-size:1px;block-size:1px;overflow:hidden;white-space:nowrap;clip-path:inset(50%)}
-.swarm-thread-perm,.swarm-thread-perm-resolved,.swarm-thread-stall,.swarm-approval-bar{--_c:var(--imp-warn);flex:none;display:flex;flex-direction:column;gap:var(--imp-space-2);padding:var(--imp-space-3);border:var(--imp-border-width) solid color-mix(in oklab,var(--_c) 48%,var(--imp-border));border-inline-start:3px solid var(--_c);border-radius:var(--imp-radius-md);background:var(--imp-surface-2);color:var(--imp-fg);box-sizing:border-box;min-inline-size:0}
+.swarm-thread-perm,.swarm-thread-perm-resolved,.swarm-thread-stall,.swarm-approval-bar{--_c:var(--imp-warn);flex:none;display:flex;flex-direction:column;gap:var(--imp-space-1);padding:var(--imp-space-2);border:var(--imp-border-width) solid color-mix(in oklab,var(--_c) 48%,var(--imp-border));border-inline-start:3px solid var(--_c);border-radius:var(--imp-radius-md);background:var(--imp-surface-2);color:var(--imp-fg);box-sizing:border-box;min-inline-size:0}
 .swarm-thread-perm{&:focus-visible{outline:2px solid var(--imp-focus-ring);outline-offset:-2px}&[data-kind='approval']{border:var(--imp-border-width) solid var(--imp-border);border-radius:var(--imp-radius-lg);.stp-t{font-weight:var(--imp-fw-regular);color:var(--imp-fg-muted);>strong{font-weight:var(--imp-fw-semibold);color:var(--imp-fg)}}.stp-cmd{background:var(--imp-surface-1)}}&[data-kind='decision']{--_c:var(--imp-accent);.stp-cmd{font-family:var(--imp-font-sans);line-height:var(--imp-lh-control)}}}
-.swarm-thread-perm-resolved{--_c:var(--imp-fg-muted);gap:var(--imp-space-1);padding:var(--imp-space-2) var(--imp-space-3);border-color:var(--imp-border-subtle);border-inline-start-color:var(--_c);background:var(--imp-surface-1);&:is([data-state='allowed'],[data-state='allowed_session']){--_c:var(--imp-ok)}&[data-state='denied']{--_c:var(--imp-danger)}.stp-t{font-weight:var(--imp-fw-medium);color:var(--imp-fg-muted)}.stp-cmd{max-block-size:3.5rem;color:var(--imp-fg-muted)}}
-.swarm-thread-stall{padding-block:var(--imp-space-2);&[data-state='cancelled']{--_c:var(--imp-fg-muted);border-color:var(--imp-border);border-inline-start-color:var(--_c)}}
-.swarm-approval-bar{flex-direction:row;flex-wrap:wrap;align-items:center;gap:var(--imp-space-1) var(--imp-space-2);padding:var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border);&[hidden],& [hidden]{display:none}}
+.swarm-thread-perm-resolved{--_c:var(--imp-fg-muted);gap:var(--imp-space-0h);padding:var(--imp-space-1) var(--imp-space-2);border-color:var(--imp-border-subtle);border-inline-start-color:var(--_c);background:var(--imp-surface-1);&:is([data-state='allowed'],[data-state='allowed_session']){--_c:var(--imp-ok)}&[data-state='denied']{--_c:var(--imp-danger)}.stp-t{font-weight:var(--imp-fw-medium);color:var(--imp-fg-muted)}.stp-cmd{max-block-size:3rem;color:var(--imp-fg-muted)}}
+.swarm-thread-stall{padding-block:var(--imp-space-1);&[data-state='cancelled']{--_c:var(--imp-fg-muted);border-color:var(--imp-border);border-inline-start-color:var(--_c)}}
+.swarm-approval-bar{flex-direction:row;flex-wrap:wrap;align-items:center;gap:0 var(--imp-space-2);padding:var(--imp-space-1) var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border)}
 .sab-main{display:flex;align-items:center;gap:var(--imp-space-1);flex:1 1 13rem;min-inline-size:0}
 .sab-t{flex:1 1 auto;min-inline-size:0;font-size:var(--imp-fs-xs);font-weight:var(--imp-fw-semibold);line-height:var(--imp-lh-control);overflow-wrap:anywhere}
 .sab-cmd{flex:1 1 100%;min-inline-size:0;margin:0;padding:var(--imp-space-1) var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-sm);background:var(--imp-surface-3);font:var(--imp-fs-2xs)/var(--imp-lh-code) var(--imp-font-mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sab-act{display:flex;flex-wrap:wrap;align-items:center;gap:var(--imp-space-1);flex:none;max-inline-size:100%;margin-inline-start:auto}
 .sab-e{flex:1 1 100%}
-.stp-hd,.stp-act{display:flex;align-items:center;gap:var(--imp-space-2);min-inline-size:0}
-.stp-act{flex-wrap:wrap;>imp-button{max-inline-size:100%;white-space:normal;overflow-wrap:anywhere;text-align:start}}
+.stp-hd,.stp-act{display:flex;align-items:center;gap:var(--imp-space-1);min-inline-size:0}
+.stp-act{flex-wrap:wrap;row-gap:0;>imp-button{max-inline-size:100%;padding-inline:6px;white-space:normal;overflow-wrap:anywhere;text-align:start}}
 .stp-ic{flex:none;color:var(--_c)}
 .stp-t,.stp-st{flex:1 1 auto;min-inline-size:0;font-size:var(--imp-fs-xs);font-weight:var(--imp-fw-semibold);line-height:var(--imp-lh-control);overflow-wrap:anywhere}
 .stp-st{font-weight:var(--imp-fw-medium)}
 .stp-tm{flex:none;white-space:nowrap}
 .stp-tm-txt{font-size:var(--imp-fs-2xs);line-height:var(--imp-lh-control);color:var(--imp-fg-muted);&[data-timer-mode='resuming']{color:var(--imp-accent)}&[data-tone='danger']{color:var(--imp-danger)}}
-.stp-cmd{display:block;margin:0;padding:calc(var(--imp-space-1) + var(--imp-space-0h)) var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-sm);background:var(--imp-surface-3);font:var(--imp-fs-xs)/var(--imp-lh-code) var(--imp-font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max-block-size:6.5rem;overflow-y:auto;min-inline-size:0;&[data-expanded='true']{max-block-size:none}}
+.stp-cmd{display:block;margin:0;padding:var(--imp-space-1) var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-sm);background:var(--imp-surface-3);font:var(--imp-fs-xs)/var(--imp-lh-code) var(--imp-font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max-block-size:6.5rem;overflow-y:auto;min-inline-size:0;&[data-expanded='true']{max-block-size:none}}
 .stp-exp{align-self:flex-start}
 .stp-m,.stp-e{margin:0;font-size:var(--imp-fs-2xs);line-height:var(--imp-lh-control);color:var(--imp-fg-muted);overflow-wrap:anywhere}
 .stp-e{padding:var(--imp-space-1) var(--imp-space-2);border-radius:var(--imp-radius-sm);background:var(--imp-danger-soft);color:var(--imp-on-danger-soft)}
-.stp-sc-tog,.stp-sc-opt{appearance:none;border:0;background:transparent;color:var(--imp-fg-muted);font:var(--imp-fs-xs)/var(--imp-lh-control) var(--imp-font-sans);border-radius:var(--imp-radius-sm);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;max-inline-size:100%;min-inline-size:0;min-block-size:0;overflow-wrap:anywhere;&:hover:not(:disabled){color:var(--imp-fg);background:transparent}&:focus-visible{outline:2px solid var(--imp-focus-ring);outline-offset:1px}&:disabled{opacity:.5;cursor:default}}
-.stp-sc-tog{margin-inline-start:auto;padding:var(--imp-space-1) var(--imp-space-2);text-align:end;justify-content:flex-end}
-.stp-sc{display:flex;flex-direction:column;gap:var(--imp-space-1);padding-block-start:var(--imp-space-2);border-block-start:var(--imp-border-width) solid var(--imp-border-subtle);min-inline-size:0;&[hidden]{display:none}}
-.stp-sc-row{display:flex;align-items:center;gap:var(--imp-space-2);min-inline-size:0}
-.stp-sc-lbl{flex:none;inline-size:3rem;font-size:var(--imp-fs-2xs);line-height:var(--imp-lh-control);color:var(--imp-fg-muted)}
-.stp-sc-seg{display:flex;flex-wrap:wrap;align-items:center;gap:var(--imp-space-0h) var(--imp-space-1);flex:1 1 auto;min-inline-size:0}
-.stp-sc-opt{padding:var(--imp-space-0h) var(--imp-space-2);&[aria-pressed='true'],&[aria-pressed='true']:hover:not(:disabled){background:var(--imp-surface-3);color:var(--imp-fg);font-weight:var(--imp-fw-semibold)}}
-@media (any-pointer: coarse),(width <= 768px){:is(.swarm-approval-bar,.swarm-thread-perm) imp-button,.stp-sc-tog,.stp-sc-opt{min-block-size:44px;min-inline-size:44px}.stp-sc-row{align-items:flex-start}.stp-sc-lbl{padding-block-start:var(--imp-space-3)}.sab-act{margin-inline-start:0}}
+.stp-sc-tog,.stp-sc-opt{appearance:none;border:0;background-color:transparent;color:var(--imp-fg-muted);font:var(--imp-fs-2xs)/1.2 var(--imp-font-sans);border-radius:var(--imp-radius-sm);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;max-inline-size:100%;min-inline-size:0;min-block-size:0;overflow-wrap:anywhere;&:hover:not(:disabled){color:var(--imp-fg);background-color:transparent}&:focus-visible{outline:2px solid var(--imp-focus-ring);outline-offset:1px}&:disabled{opacity:.5;cursor:default}}
+.stp-sc-tog{flex:1 1 5rem;margin-inline-start:auto;padding:var(--imp-space-0h);text-align:end;text-wrap:balance;justify-content:flex-end}
+.stp-sc{display:flex;flex-direction:column;gap:var(--imp-space-0h);padding-block-start:var(--imp-space-1);border-block-start:var(--imp-border-width) solid var(--imp-border-subtle);min-inline-size:0}
+.stp-sc-row{display:flex;align-items:center;gap:var(--imp-space-1);min-inline-size:0}
+.stp-sc-lbl{flex:none;inline-size:2.3rem;font-size:var(--imp-fs-2xs);line-height:1.2;color:var(--imp-fg-muted)}
+.stp-sc-seg{display:flex;flex-wrap:wrap;align-items:center;gap:0 var(--imp-space-0h);flex:1 1 auto;min-inline-size:0}
+.stp-sc-opt{min-block-size:20px;padding:var(--imp-space-0h) var(--imp-space-1);&[aria-pressed='true'],&[aria-pressed='true']:hover:not(:disabled){background-color:var(--imp-surface-3);color:var(--imp-fg);font-weight:var(--imp-fw-semibold)}}
+@media (any-pointer: coarse),(width <= 768px){:is(.swarm-approval-bar,.swarm-thread-perm) imp-button,.stp-sc-tog,.stp-sc-opt{min-block-size:44px;min-inline-size:44px}.stp-sc-seg{gap:0}.stp-sc-opt{padding-inline:6px}.stp-sc-row{align-items:flex-start}.stp-sc-lbl{padding-block-start:15px}.sab-act{margin-inline-start:0}@media (forced-colors:none){.stp-sc{gap:0;padding-block-start:0}.stp-sc-opt{border-block:8px solid transparent;border-radius:var(--imp-radius-sm)/calc(var(--imp-radius-sm) + 8px);background-clip:padding-box;&:focus-visible{outline-offset:-2px}}@media (any-pointer:coarse){.swarm-thread-perm,.swarm-approval-bar{padding-block-end:0}.stp-sc{margin-block-start:calc(0px - var(--imp-space-1))}}}}
 }`;
 
 const styledDocs = new WeakSet<Document>();
@@ -422,10 +422,14 @@ export interface ApprovalBarState {
   readonly busyKey: string | null;
   readonly error: string;
   readonly timer: ThreadPromptTimer | null;
+  readonly hidden?: boolean;
 }
 
 export interface ApprovalBarController {
   readonly el: HTMLElement;
+  readonly visible: Set<string>;
+  readonly canWatch: boolean;
+  watch(root: HTMLElement | null, els: readonly HTMLElement[]): void;
   update(state: ApprovalBarState): boolean;
   updateTimer(timer: ThreadPromptTimer | null): void;
 }
@@ -435,6 +439,7 @@ export function createApprovalBar(doc: Document, opts: {
   readonly signal: AbortSignal;
   readonly onReview: (prompt: ThreadPermissionPrompt, scope: ApprovalBarState['scope']) => void;
   readonly onAction: (prompt: ThreadPermissionPrompt, action: ThreadPromptAction, opener: HTMLElement) => void;
+  readonly onVis?: () => void;
 }): ApprovalBarController {
   const el = mkEl<HTMLDivElement>(doc, 'div', 'swarm-approval-bar', 'approval-bar', 'region');
   el.setAttribute('aria-label', 'Pending permission approval');
@@ -481,8 +486,37 @@ export function createApprovalBar(doc: Document, opts: {
     if (t) applyTimerBadge(timerEl, t);
   };
 
+  const visible = new Set<string>();
+  const canWatch = typeof IntersectionObserver === 'function';
+  let io: IntersectionObserver | null = null;
+  let ioRoot: HTMLElement | null = null;
+  const dropIo = (): void => { io?.disconnect(); io = ioRoot = null; visible.clear(); };
+  opts.signal.addEventListener('abort', dropIo, { once: true });
+
   return {
     el,
+    visible,
+    canWatch,
+    watch(root, els) {
+      if (!root || !els.length || !canWatch) { if (io || visible.size) dropIo(); return; }
+      if (ioRoot !== root) {
+        io?.disconnect(); ioRoot = root;
+        io = new IntersectionObserver((es) => {
+          let ch = false;
+          for (const e of es) {
+            const t = e.target as HTMLElement;
+            const id = t.dataset['inboxId'];
+            const v = e.isIntersecting;
+            if (!t.isConnected) { io?.unobserve(t); continue; }
+            if (id && visible.has(id) !== v) { if (v) visible.add(id); else visible.delete(id); ch = true; }
+          }
+          if (ch) opts.onVis?.();
+        }, { root, threshold: 0.1 });
+      }
+      const keep = new Set(els.map((e) => e.dataset['inboxId'] || ''));
+      for (const id of visible) if (!keep.has(id)) visible.delete(id);
+      for (const e of els) io!.observe(e);
+    },
     updateTimer,
     update(st: ApprovalBarState): boolean {
       const wasHidden = Boolean(el.hidden);
@@ -494,7 +528,7 @@ export function createApprovalBar(doc: Document, opts: {
         delete el.dataset['inboxId'];
         return !wasHidden;
       }
-      el.hidden = false;
+      el.hidden = Boolean(st.hidden);
       el.dataset['inboxId'] = cur.id;
       el.dataset['scope'] = st.scope;
       const toolLabel = formatBarTool(cur.tool);
@@ -521,7 +555,7 @@ export function createApprovalBar(doc: Document, opts: {
       reviewBtn.disabled = busy;
       if (allowAct) setBtnBusy(allowBtn, busy, st.busyKey === allowAct.key, pl(allowAct, st.scope === 'feed' ? 'Allow once' : 'Allow'));
       if (denyAct) setBtnBusy(denyBtn, busy, st.busyKey === denyAct.key, pl(denyAct, 'Deny'));
-      return wasHidden;
+      return wasHidden !== el.hidden;
     },
   };
 }
@@ -894,15 +928,6 @@ export function syncPermissionCardActions(
     const idle = act.actionAttr === 'allow-once' && c.picker.willSave() ? 'Allow & save' : act.label;
     if (btn) setBtnBusy(btn, busyKey !== null, busyKey === act.key, busyKey === act.key ? (resuming ? RESUMING_LABEL : act.pendingLabel) : idle);
   }
-}
-
-/** Renders the calm v2 `<strong>lead</strong> · shell` heading (or plain text for decisions). */
-export function syncApprovalHeading(doc: Document, el: HTMLElement, p: Pick<ThreadPermissionPrompt, 'kind' | 'agent' | 'tool' | 'heading'>): void {
-  if (p.kind !== 'approval') { setText(el, p.heading); return; }
-  if (el.textContent === p.heading && el.firstElementChild?.tagName === 'STRONG') return;
-  const who = doc.createElement('strong');
-  who.textContent = p.agent;
-  el.replaceChildren(who, ` · ${formatApprovalTool(p.tool)}`);
 }
 
 /** Computes the 3 flat `What / Where / When` option rows for a permission prompt. */

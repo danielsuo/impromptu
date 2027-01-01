@@ -737,7 +737,7 @@ describe(
       assert.equal(res.islandScheme, 'dark');
       assert.equal(
         res.proseMargin,
-        12,
+        8,
         '.imp-prose applies block-end rhythm inside scope',
       );
       assert.equal(
@@ -747,7 +747,7 @@ describe(
       );
       assert.deepEqual(
         res.lineHeights,
-        [18, 20],
+        [16, 18],
         'even-integer-px control & virtual-row line-heights',
       );
       assert.equal(res.focusOutlineWidth, '2px');

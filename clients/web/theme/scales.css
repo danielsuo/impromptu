@@ -72,9 +72,9 @@
     --_scale-fw-medium: 500;
     --_scale-fw-semibold: 600;
     --_scale-lh-heading: 1.2;
-    --_scale-lh-control-ratio: 1.35;
-    --_scale-lh-prose: 1.5;
-    --_scale-lh-code: 1.45;
+    --_scale-lh-control-ratio: 1.22;
+    --_scale-lh-prose: 1.4;
+    --_scale-lh-code: 1.4;
     --_scale-track-display: -0.018em;
     --_scale-track-body: -0.005em;
     --_scale-track-caps: 0.05em;
@@ -82,8 +82,8 @@
     /* Control heights, WCAG 2.5.8/2.5.5 hit targets, and optical 1.5px-stroke icon sizes */
     --_scale-control-xs: 24px;
     --_scale-control-sm: 28px;
-    --_scale-control-md: 34px;
-    --_scale-control-lg: 40px;
+    --_scale-control-md: 32px;
+    --_scale-control-lg: 36px;
     --_scale-control-floor: 24px;
     --_scale-touch-min: 44px;
     --_scale-icon-sm: 14px;

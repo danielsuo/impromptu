@@ -7914,7 +7914,7 @@ describe('W4 packages/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP
       // 2. Live SSE update (changes active_form + pill width via status flip) & outer feed scroll preserve scrollTop.
       const afterSseAndOuter = await session.eval<{
         before: number; afterSse: number; sameFirstRow: boolean; open: boolean;
-        popMaxBefore: string; popMaxAfter: string; afterOuter: number;
+        popMaxBefore: string; popMaxAfter: string; afterOuter: number; maxScrollAfter: number;
         popRectMoved: boolean;
       }>(`(async () => {
         const S = window.__t150;
@@ -7944,6 +7944,7 @@ describe('W4 packages/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP
           popMaxBefore,
           popMaxAfter: S.pop.style.maxBlockSize,
           afterOuter: S.body.scrollTop,
+          maxScrollAfter: Math.max(0, S.body.scrollHeight - S.body.clientHeight),
           popRectMoved: Math.abs(rAfter.bottom - rBefore.bottom) >= 10 || Math.abs(rAfter.top - rBefore.top) >= 10,
         };
       })()`);
@@ -7951,7 +7952,8 @@ describe('W4 packages/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP
       assert.equal(afterSseAndOuter.sameFirstRow, true, 'preserveDom keeps first popover card');
       assert.ok(Math.abs(afterSseAndOuter.afterSse - afterSseAndOuter.before) <= 2, `SSE update shifted scrollTop: ${afterSseAndOuter.before} -> ${afterSseAndOuter.afterSse}`);
       assert.equal(afterSseAndOuter.popRectMoved, true, 'outer feed scroll must still reposition popover');
-      assert.ok(Math.abs(afterSseAndOuter.afterOuter - afterSseAndOuter.afterSse) <= 2, `outer feed scroll reset inner scrollTop: ${afterSseAndOuter.afterSse} -> ${afterSseAndOuter.afterOuter}`);
+      const expectedOuter = Math.min(afterSseAndOuter.afterSse, afterSseAndOuter.maxScrollAfter);
+      assert.ok(expectedOuter >= 40 && Math.abs(afterSseAndOuter.afterOuter - expectedOuter) <= 2, `outer feed scroll reset inner scrollTop: ${afterSseAndOuter.afterSse} -> ${afterSseAndOuter.afterOuter} (max=${afterSseAndOuter.maxScrollAfter})`);
 
       // 3. Mobile keyboard scroll (focus inside body -> ArrowDown + PageDown) & dismiss paths (Escape, close, outside tap).
       await session.eval(`(async () => {

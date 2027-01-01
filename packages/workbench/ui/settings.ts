@@ -4457,12 +4457,21 @@ const SETTINGS_EDITOR_CSS = `@layer widgets {
       min-inline-size: var(--imp-touch-min);
       min-block-size: var(--imp-touch-min);
     }
+
+    .imp-wb-perm-list > .imp-wb-perm-row {
+      padding-block: 0;
+    }
+  }
+
+  .imp-wb-settings-cat[data-part='permissions'] > .imp-wb-disc-panel {
+    padding-block-end: 0;
   }
 
   .imp-wb-perm {
     display: flex;
     flex-direction: column;
-    gap: var(--imp-space-3);
+    gap: var(--imp-space-1);
+    padding-block-start: var(--imp-space-0h);
     min-inline-size: 0;
   }
 
@@ -4471,14 +4480,14 @@ const SETTINGS_EDITOR_CSS = `@layer widgets {
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: var(--imp-space-2) var(--imp-space-3);
+    gap: var(--imp-space-1) var(--imp-space-2);
     min-inline-size: 0;
   }
 
   .imp-wb-perm-def-meta {
     display: flex;
     flex-direction: column;
-    gap: var(--imp-space-0h);
+    gap: 0;
     flex: 1 1 12rem;
     min-inline-size: 0;
   }
@@ -4486,15 +4495,21 @@ const SETTINGS_EDITOR_CSS = `@layer widgets {
   .imp-wb-perm-lbl {
     font-size: var(--imp-fs-sm);
     font-weight: var(--imp-fw-medium);
+    line-height: var(--imp-lh-control);
     color: var(--imp-fg);
   }
 
   .imp-wb-perm-sub,
   .imp-wb-perm-empty {
     margin: 0;
-    font-size: var(--imp-fs-xs);
+    font-size: var(--imp-fs-2xs);
+    line-height: 1.3;
     color: var(--imp-fg-muted);
     overflow-wrap: anywhere;
+  }
+
+  .imp-wb-perm-empty {
+    padding-block-end: var(--imp-space-1);
   }
 
   .imp-wb-perm-list {
@@ -4508,11 +4523,15 @@ const SETTINGS_EDITOR_CSS = `@layer widgets {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: var(--imp-space-3);
-    padding-block: var(--imp-space-2);
+    gap: var(--imp-space-2);
+    padding-block: var(--imp-space-0h);
     border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
     min-inline-size: 0;
     font-variant-numeric: tabular-nums lining-nums;
+  }
+
+  .imp-wb-perm-row:last-child {
+    border-block-end: 0;
   }
 
   .imp-wb-perm-txt {
@@ -4788,6 +4807,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
 
   const filterInput = doc.createElement('imp-input') as ImpInput;
   filterInput.className = 'imp-wb-settings-filter';
+  filterInput.size = 'sm';
   filterInput.type = 'search';
   filterInput.clearable = true;
   filterInput.placeholder = 'Filter settings\u2026';
@@ -12726,7 +12746,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     defLbl.textContent = 'Default autonomy';
     const defSub = doc.createElement('p');
     defSub.className = 'imp-wb-perm-sub';
-    defSub.textContent = 'Applies when no saved rule matches; overrides plugin config when changed. Deny rules always win.';
+    defSub.textContent = 'Fallback when no rule matches. Deny rules always win.';
     defMeta.append(defLbl, defSub);
 
     const select = doc.createElement('imp-select') as ImpSelect;

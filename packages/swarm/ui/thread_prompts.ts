@@ -44,7 +44,6 @@ import {
   formatPromptTimer,
   makePromptIcon as makeIcon,
   matchResolvedThreadApprovals,
-  syncApprovalHeading,
   syncPermissionCardActions,
   mkBtn,
   mkEl,
@@ -1019,6 +1018,7 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
       }
     },
     onAction: (p, act, opener) => submitPromptAction(p, act, opener),
+    onVis: () => bump(),
   });
   stallActions.append(cancelBtn, retryBtn, dismissBtn);
   stallEl.append(stallHead, stallErr, stallActions);
@@ -1204,7 +1204,12 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
     c.icon.hidden = isAppr;
     const iconName = isAppr ? 'shield-alert' : 'hourglass';
     if (c.icon.name !== iconName) c.icon.name = iconName;
-    syncApprovalHeading(doc, c.title, prompt);
+    if (!isAppr) setText(c.title, prompt.heading);
+    else if (c.title.textContent !== prompt.heading || c.title.firstElementChild?.tagName !== 'STRONG') {
+      const who = doc.createElement('strong');
+      who.textContent = prompt.agent;
+      c.title.replaceChildren(who, ` · ${formatApprovalTool(prompt.tool)}`);
+    }
     setText(c.cmd, prompt.command);
     syncCommandExpand(doc, c.root, c.cmd, prompt.command, sig);
     const setOpt = (e: HTMLElement, t: string) => { e.hidden = !t; setText(e, t); };
@@ -1303,6 +1308,7 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
   const hideAll = (): void => {
     clearTimers();
     dropThreadQuery();
+    bar.watch(null, []);
     activeStall = null;
     activeStallCancelled = null;
     activeBarPrompt = null;
@@ -1437,24 +1443,30 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
     const activeApprovals = prompts.filter((p) => p.kind === 'approval');
     const activeIds = new Set(activeApprovals.map((p) => p.id));
     const otherApprovals = allApprovals.filter((p) => !activeIds.has(p.id));
-    const barPrompt = activeApprovals[0] ?? otherApprovals[0] ?? null;
-    const barScope = activeApprovals.length ? 'active' : 'other';
-    const barExtra = max(0, (activeApprovals.length + otherApprovals.length) - 1);
+    const logEl = feed.querySelector<HTMLElement>('.imp-feed-log');
+    const scEl = feed.querySelector<HTMLElement>('.imp-feed-scroll');
+    const nextIds = prompts.map((p) => p.id).join('\0');
+    const prevIdSet = new Set(lastPromptIds ? lastPromptIds.split('\0') : []);
+    const nearBottom = !scEl || (scEl.scrollHeight - scEl.clientHeight - scEl.scrollTop <= 160);
+    // Seed newly arriving cards as visible when pinned near bottom to avoid a 1-frame sticky-bar
+    // flash and scroll-shift (IntersectionObserver reconciles on the next frame if off-screen).
+    if (logEl && scEl && nearBottom && bar.canWatch) {
+      for (const p of activeApprovals) if (!prevIdSet.has(p.id)) bar.visible.add(p.id);
+    }
+    const unseen = logEl && scEl ? activeApprovals.filter((p) => !bar.visible.has(p.id)) : activeApprovals;
+    const hideBar = !!(activeApprovals.length && !unseen.length && !otherApprovals.length);
+    const barPrompt = unseen[0] ?? otherApprovals[0] ?? activeApprovals[0] ?? null;
+    const barScope = barPrompt && activeIds.has(barPrompt.id) ? 'active' : 'other';
+    const barExtra = max(0, unseen.length + otherApprovals.length - 1);
     const pendingIds = new Set(prompts.map((p) => p.id));
     const resolvedItems = matchResolvedThreadApprovals({
       nodes: threadInboxNodes, rootId: vm.rootId, messagesById: vm.messagesById,
       optimistic: optimisticResolved, pendingIds, extractCommand: extractCommandPreview,
     });
 
-    const nextIds = prompts.map((p) => p.id).join('\0');
-    const prevIdSet = new Set(lastPromptIds ? lastPromptIds.split('\0') : []);
-    const logEl = feed.querySelector<HTMLElement>('.imp-feed-log');
-    const scEl = feed.querySelector<HTMLElement>('.imp-feed-scroll');
-    const nearBottom = !scEl || (scEl.scrollHeight - scEl.clientHeight - scEl.scrollTop <= 160);
-    const showInline = Boolean(prompts.length || resolvedItems.length);
-    const inlineInLog = Boolean(logEl);
+    const showInline = !!(prompts.length || resolvedItems.length);
     let newestCard: HTMLElement | null = null, layoutChanged = false;
-    const shouldShow = Boolean(barPrompt || shownStall || (showInline && !inlineInLog));
+    const shouldShow = !!((barPrompt && !hideBar) || shownStall || (showInline && !logEl));
     const wasHidden = el.hidden, wasInlineHidden = inlineEl.hidden, wasStallHidden = stallEl.hidden;
 
     opts.preserveBottom(() => {
@@ -1472,7 +1484,7 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
       }
       inlineEl.hidden = !showInline;
       if (bar.update({
-        prompt: barPrompt, scope: barScope, extraCount: barExtra,
+        prompt: barPrompt, scope: barScope, extraCount: barExtra, hidden: hideBar,
         busyKey: barPrompt ? (pendingAction.get(barPrompt.id) ?? null) : null,
         error: barPrompt ? (promptErrors.get(barPrompt.id) ?? '') : '',
         timer: barPrompt ? formatPromptTimer(barPrompt, nowMs, pendingAction.has(barPrompt.id)) : null,
@@ -1516,11 +1528,10 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
     activeStallCancelled = shownCancelled;
     activeBarPrompt = barPrompt;
     lastPromptIds = nextIds;
-    if (pendingFocusId && focusDecisionCard(pendingFocusId)) {
-      // Focused explicitly requested decision card.
-    } else if (newestCard && nearBottom) {
+    if (!(pendingFocusId && focusDecisionCard(pendingFocusId)) && newestCard && nearBottom) {
       (newestCard as HTMLElement).scrollIntoView?.({ block: 'nearest' });
     }
+    bar.watch(logEl ? scEl : null, activeApprovals.map((p) => cards.get(p.id)!.root));
     scheduleStallCheck(shownStall ? null : stallRes.nextCheckMs, nowMs);
     scheduleTick();
     if (layoutChanged) opts.onChange?.();

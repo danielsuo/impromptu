@@ -243,6 +243,19 @@
       :scope[icon-only] {
         inline-size: max(var(--_btn-h), var(--imp-touch-min));
       }
+      @media (forced-colors: none) {
+        /* Paint compact 32px size='sm' buttons while keeping a full 44px non-overlapping hit box. */
+        :scope[size='sm']:not([icon-only]) {
+          border-block: 6px solid transparent;
+          border-inline: 0;
+          border-radius: var(--imp-radius-sm) / calc(var(--imp-radius-sm) + 6px);
+          background-clip: padding-box;
+          box-shadow: inset 0 0 0 var(--imp-border-width) var(--_btn-bd);
+        }
+        :scope[size='sm']:not([icon-only]):focus-visible {
+          outline-offset: -2px;
+        }
+      }
     }
 
     @media (forced-colors: active) {

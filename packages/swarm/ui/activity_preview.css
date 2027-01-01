@@ -86,7 +86,7 @@
       flex: none;
       gap: var(--imp-space-1);
       inline-size: 100%;
-      padding: var(--imp-space-2) var(--imp-space-3) calc(var(--imp-space-2) + var(--imp-reserve-bottom, 0px));
+      padding: var(--imp-space-1) var(--imp-space-3) calc(var(--imp-space-1) + var(--imp-reserve-bottom, 0px));
       border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
       background: var(--imp-surface-2);
       color: var(--imp-fg);
@@ -116,7 +116,7 @@
     }
 
     .swarm-activity-head {
-      min-block-size: 1.5rem;
+      min-block-size: 1.25rem;
     }
 
     .swarm-activity-head-main {

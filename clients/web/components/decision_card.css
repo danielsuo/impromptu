@@ -101,6 +101,7 @@
     :scope .imp-decision-card-main:has(+ :is(.imp-decision-card-actions, .imp-decision-card-body):not([hidden])) {
       border-end-start-radius: 0;
       border-end-end-radius: 0;
+      padding-block-end: var(--imp-space-0h);
     }
 
     :scope[data-canonical='true'] > .imp-decision-card-main:has(+ .imp-decision-card-body:not([hidden])) {
@@ -326,10 +327,10 @@
     display: flex;
     flex-direction: column;
     align-items: stretch;
-    gap: var(--imp-space-1);
+    gap: var(--imp-space-0h);
     inline-size: 100%;
     min-inline-size: 0;
-    padding-block: var(--imp-space-2);
+    padding-block: calc(var(--imp-space-1) + var(--imp-space-0h));
     padding-inline: var(--imp-space-3);
     border: 0;
     border-radius: max(0px, calc(var(--imp-radius-md) - var(--imp-border-width)));
@@ -382,18 +383,18 @@
     min-inline-size: 0;
     font-size: var(--imp-fs-sm);
     font-weight: var(--imp-fw-semibold);
-    line-height: 1.35;
+    line-height: 1.28;
     color: var(--imp-fg);
     overflow-wrap: anywhere;
   }
 
   .imp-decision-card-fields {
     display: grid;
-    grid-template-columns: minmax(calc(4.25rem * var(--imp-text-scale, 1)), max-content) minmax(0, 1fr);
+    grid-template-columns: max-content minmax(0, 1fr);
     column-gap: var(--imp-space-2);
-    row-gap: var(--imp-space-1);
+    row-gap: var(--imp-space-0h);
     min-inline-size: 0;
-    margin-block-start: var(--imp-space-1);
+    margin-block-start: var(--imp-space-0h);
     margin-inline: calc(-1 * var(--imp-space-2));
 
     &[hidden] {
@@ -487,7 +488,7 @@
     align-items: center;
     justify-content: flex-start;
     gap: var(--imp-space-2);
-    padding-block: var(--imp-space-1);
+    padding-block: var(--imp-space-0h) var(--imp-space-1);
     padding-inline: var(--imp-space-3);
     min-inline-size: 0;
     box-sizing: border-box;
@@ -574,9 +575,9 @@
   .imp-decision-card-body {
     display: flex;
     flex-direction: column;
-    gap: calc(var(--imp-space-1) + var(--imp-space-0h));
+    gap: var(--imp-space-1);
     min-inline-size: 0;
-    padding-block: 0 var(--imp-space-2);
+    padding-block: 0 calc(var(--imp-space-1) + var(--imp-space-0h));
     padding-inline: var(--imp-space-3);
     box-sizing: border-box;
     color: var(--imp-fg);

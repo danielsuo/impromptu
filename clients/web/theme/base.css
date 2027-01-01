@@ -222,8 +222,8 @@
       font-weight: var(--imp-fw-semibold);
       line-height: var(--imp-lh-heading);
       text-wrap: balance;
-      margin-block-start: var(--imp-space-5);
-      margin-block-end: var(--imp-space-2);
+      margin-block-start: var(--imp-space-3);
+      margin-block-end: var(--imp-space-1);
     }
 
     :where(h1) { font-size: var(--imp-fs-xl); letter-spacing: var(--imp-track-display); }
@@ -232,7 +232,7 @@
     :where(h4) { font-size: var(--imp-fs-base); }
 
     :where(p, ul, ol, blockquote, pre, table) {
-      margin-block-end: var(--imp-space-3);
+      margin-block-end: var(--imp-space-2);
     }
 
     :where(ul, ol) {

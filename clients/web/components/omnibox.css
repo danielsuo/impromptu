@@ -72,7 +72,7 @@
       column-gap: var(--imp-space-1);
       min-inline-size: 0;
       min-block-size: var(--imp-control-lg);
-      padding-block: var(--imp-space-1);
+      padding-block: var(--imp-space-0h);
       padding-inline: var(--imp-space-3) var(--imp-space-1);
       border: var(--imp-border-width) solid var(--imp-border-strong);
       border-radius: var(--imp-radius-lg);
@@ -652,8 +652,8 @@
 
     @media (any-pointer: coarse) {
       .imp-omnibox-bar {
-        --imp-radius-pad: var(--imp-space-0h);
-        padding-block: var(--imp-space-0h);
+        --imp-radius-pad: 0px;
+        padding-block: 0;
         padding-inline-end: var(--imp-space-0h);
       }
 

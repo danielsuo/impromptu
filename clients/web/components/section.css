@@ -29,7 +29,7 @@
       gap: var(--imp-space-2);
       inline-size: 100%;
       min-block-size: var(--imp-control-md);
-      padding-block: var(--imp-space-1);
+      padding-block: var(--imp-space-0h);
       padding-inline: var(--imp-space-2);
       border: var(--imp-border-width) solid transparent;
       border-radius: var(--imp-radius-sm);
@@ -121,8 +121,8 @@
       overflow: visible;
     }
     :scope > [data-part='panel']:is([data-state='entering'], [data-state='open'], [data-state='exiting']) > [data-part='body'] {
-      padding-block-start: var(--imp-space-1);
-      padding-block-end: var(--imp-space-2);
+      padding-block-start: var(--imp-space-0h);
+      padding-block-end: var(--imp-space-1);
     }
     :scope[sticky][open] > [data-part='header'] {
       position: sticky;

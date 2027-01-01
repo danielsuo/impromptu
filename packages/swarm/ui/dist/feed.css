@@ -161,6 +161,8 @@
          author and chip hit boxes stay disjoint inside the row boundary. */
       :scope:not([data-compact]):is([data-has-provenance], [data-has-waiting], [data-meta-reserve]) {
         --imp-space-1: round(nearest, calc(4px * max(1, var(--imp-density, 1))), 1px);
+        --imp-lh-code: 1.45;
+        --imp-lh-control: round(up, calc(var(--imp-fs-sm) * 1.35), 2px);
       }
     }
 

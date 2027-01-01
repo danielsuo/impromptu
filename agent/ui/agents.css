@@ -55,13 +55,13 @@
     .ag-wrap {
       display: flex;
       flex-direction: column;
-      gap: var(--imp-space-4);
+      gap: var(--imp-space-3);
       inline-size: 100%;
       max-inline-size: 76rem;
       min-inline-size: 0;
       margin-inline: auto;
-      padding-block: var(--imp-space-5) calc(var(--imp-space-8) + var(--imp-reserve-bottom, 0px));
-      padding-inline: var(--imp-space-5);
+      padding-block: var(--imp-space-3) calc(var(--imp-space-6) + var(--imp-reserve-bottom, 0px));
+      padding-inline: var(--imp-space-4);
     }
 
     .ag-header {

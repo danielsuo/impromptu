@@ -2462,7 +2462,7 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
     assert.doesNotMatch(agentsScope, /\bpadding(?:-[a-z-]+)?\s*:/);
     assert.doesNotMatch(agentsScope, /\bgap\s*:/);
     assert.doesNotMatch(agentsCss, /@media\s*\(max-width:\s*47\.99rem\)\s*\{[^}]*:scope\s*\{\s*padding:/);
-    assert.match(agentsCss, /\.swarm-agents-list\s*\{[^}]*padding:\s*var\(--imp-space-1\)\s+0\s+calc\(var\(--imp-space-6\)\s*\+\s*var\(--imp-reserve-bottom,\s*0px\)\);/);
+    assert.match(agentsCss, /\.swarm-agents-list\s*\{[^}]*padding:\s*0\s+0\s+calc\(var\(--imp-space-6\)\s*\+\s*var\(--imp-reserve-bottom,\s*0px\)\);/);
     assert.match(agentsCss, /\.swarm-agent-detail > imp-stack\s*\{[^}]*padding:\s*var\(--imp-space-3\)\s+var\(--imp-space-4\)\s+calc\(var\(--imp-space-6\)\s*\+\s*var\(--imp-reserve-bottom,\s*0px\)\);/);
 
     // Unpadded-parent state cards keep >= 16px inline margin on narrow screens.
@@ -2474,9 +2474,9 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
     const settingsHeadInner = /\.imp-wb-settings-head-inner\s*\{([^}]*)\}/.exec(settingsCss)?.[1] ?? '';
     const settingsBody = /\.imp-wb-settings-body\s*\{([^}]*)\}/.exec(settingsCss)?.[1] ?? '';
     assert.match(settingsHeadInner, /max-inline-size:\s*52rem;/);
-    assert.match(settingsHeadInner, /padding:\s*var\(--imp-space-2\)\s+var\(--imp-space-4\);/);
+    assert.match(settingsHeadInner, /padding:\s*var\(--imp-space-1\)\s+var\(--imp-space-4\);/);
     assert.match(settingsBody, /max-inline-size:\s*52rem;/);
-    assert.match(settingsBody, /padding:\s*var\(--imp-space-3\)\s+var\(--imp-space-4\)\s+calc\(var\(--imp-space-6\)\s*\+\s*var\(--imp-reserve-bottom,\s*0px\)\);/);
+    assert.match(settingsBody, /padding:\s*var\(--imp-space-0h\)\s+var\(--imp-space-4\)\s+calc\(var\(--imp-space-6\)\s*\+\s*var\(--imp-reserve-bottom,\s*0px\)\);/);
 
     assert.match(tasksCss, /\.imp-tasks-scroll\s*\{[^}]*scrollbar-gutter:\s*stable;[^}]*padding:\s*var\(--imp-space-3\)\s+var\(--imp-space-4\)\s+calc\(var\(--imp-space-6\)\s*\+\s*var\(--imp-reserve-bottom,\s*0px\)\);/s);
     assert.match(tasksCss, /\.imp-tasks-empty-state\s*\{[^}]*margin:\s*auto;[^}]*border:\s*var\(--imp-border-width\)\s+solid\s+var\(--imp-border-subtle\);/s);
@@ -2578,7 +2578,7 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
     assert.match(feedTs, /this\._ro\s*=\s*ro;\s*ro\.observe\(this\._scroller!\);\s*ro\.observe\(this\._log!,\s*\{\s*box:\s*'border-box'\s*\}\)/);
     assert.match(compShellCss, /:scope > \[data-slot='drawer'\]\s*\{[^}]*--imp-reserve-bottom:\s*var\(--_shell-drawer-reserve-bottom,\s*0px\);/s);
     assert.match(activityCss, /imp-feed:has\(~\s*\.swarm-thread-activity:not\(\[hidden\]\)\)\s*\{\s*--imp-reserve-bottom:\s*0px;\s*\}/);
-    assert.match(activityCss, /padding:\s*var\(--imp-space-2\)\s+var\(--imp-space-3\)\s+calc\(var\(--imp-space-2\)\s*\+\s*var\(--imp-reserve-bottom,\s*0px\)\);/);
+    assert.match(activityCss, /padding:\s*var\(--imp-space-1\)\s+var\(--imp-space-3\)\s+calc\(var\(--imp-space-1\)\s*\+\s*var\(--imp-reserve-bottom,\s*0px\)\);/);
   });
 
   it('13. builds accessible clickable breadcrumbs for all detail & list routes with stale-override rejection (task-6326)', async () => {
@@ -6839,7 +6839,7 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
     // Settings reserves scrollbar gutter, single-line meta row, first category visibility, and opacity-only reveal.
     const baseCss = readFileSync(resolve(REPO_ROOT, 'clients/web/theme/base.css'), 'utf8');
     assert.match(settingsCss, /scrollbar-gutter:\s*stable;/);
-    assert.match(settingsCss, /flex-wrap:\s*nowrap;[^}]*min-block-size:\s*calc\(var\(--imp-fs-xs\) \* var\(--imp-lh-control\)\);/s);
+    assert.match(settingsCss, /flex-wrap:\s*nowrap;[^}]*min-block-size:\s*calc\(var\(--imp-fs-2xs\) \* 1\.25\);/s);
     assert.match(settingsCss, /section\.imp-wb-settings-cat:first-of-type\s*\{\s*content-visibility:\s*visible;/);
     assert.match(baseCss, /\[hidden\]:not\(\[hidden='until-found'\]\)\s*\{\s*display:\s*none;\s*\}/);
     assert.match(

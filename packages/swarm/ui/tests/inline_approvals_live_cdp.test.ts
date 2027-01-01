@@ -349,8 +349,16 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
                 const y = r2.top + r2.height / 2;
                 const top = document.elementFromPoint(x, y);
                 if (!top || !el.contains(top)) return null;
-                const st = { el, hit: false, left: r2.left, top: r2.top, fn: () => { st.hit = true; } };
-                el.addEventListener('click', st.fn, { capture: true, once: true });
+                // <imp-button> uses attachPress, which suppresses imp-action on a mid-press scroll
+                // even when a small shift keeps the pointer inside the button and native click fires.
+                const evt = el.tagName === 'IMP-BUTTON' ? 'imp-action' : 'click';
+                const st = {
+                  el, evt, hit: false, scrolled: false, left: r2.left, top: r2.top,
+                  fn: () => { st.hit = true; },
+                  sfn: (v) => { if (v.target === document || v.target === window || (v.target instanceof Node && v.target.contains(el))) st.scrolled = true; },
+                };
+                el.addEventListener(evt, st.fn, { capture: true, once: true });
+                window.addEventListener('scroll', st.sfn, { capture: true, passive: true });
                 window.__cdpClickGuard = st;
                 return { x, y };
               })();
@@ -363,11 +371,12 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
               const st = window.__cdpClickGuard;
               delete window.__cdpClickGuard;
               if (!st) return { hit: true, moved: false };
-              st.el.removeEventListener('click', st.fn, { capture: true });
+              st.el.removeEventListener(st.evt, st.fn, { capture: true });
+              window.removeEventListener('scroll', st.sfn, { capture: true });
               if (st.hit) return { hit: true, moved: false };
               if (!st.el.isConnected) return { hit: false, moved: true };
               const r = st.el.getBoundingClientRect();
-              const moved = !(r.width > 0 && r.height > 0) || Math.abs(r.left - st.left) > 1 || Math.abs(r.top - st.top) > 1;
+              const moved = st.scrolled || !(r.width > 0 && r.height > 0) || Math.abs(r.left - st.left) > 1 || Math.abs(r.top - st.top) > 1;
               return { hit: false, moved };
             `);
             if (res.hit) return;
@@ -468,17 +477,22 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
       await mob.shot('01_mobile_feed_pending.png');
       await dsk.shot('01_desktop_feed_pending.png');
 
-      // Click Review on both tabs -> verify inline Decision Card + sticky thread bar (and hidden duplicate feed bar on desktop).
+      // Click Review on both tabs -> verify inline Decision Card, auto-hidden duplicate sticky bar while visible,
+      // and sticky bar reveal on scroll-away (plus hidden duplicate feed bar on desktop).
       await mob.click('.swarm-feed-approvals [data-action="review-approval"]');
       await dsk.click('.swarm-feed-approvals [data-action="review-approval"]');
       const readThreadPending = `
         const card = document.querySelector('.swarm-thread [data-part="thread-permission-card"]');
         const bar = document.querySelector('.swarm-thread-prompts [data-part="approval-bar"]');
-        if (!card || !bar || bar.hidden) return null;
+        if (!card || !bar) return null;
         const ob = document.querySelector('#workbench-omnibox [data-part="bar"]') || document.querySelector('imp-omnibox');
+        const barVis = !bar.hidden && !bar.closest('[hidden]');
         const br = bar.getBoundingClientRect(), or = ob ? ob.getBoundingClientRect() : null;
         const feedWrap = document.querySelector('.swarm-feed-approvals');
-        const small = [...card.querySelectorAll('imp-button:not([hidden]), .stp-sc-tog:not([hidden])'), ...bar.querySelectorAll('imp-button:not([hidden])')].map((b) => {
+        const small = [
+          ...card.querySelectorAll('imp-button:not([hidden]), .stp-sc-tog:not([hidden])'),
+          ...(barVis ? bar.querySelectorAll('imp-button:not([hidden])') : []),
+        ].map((b) => {
           const r = b.getBoundingClientRect();
           return { a: b.dataset.action, w: Math.round(r.width), h: Math.round(r.height) };
         }).filter((x) => x.w < 44 || x.h < 44);
@@ -493,6 +507,7 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
           timer: timerEl?.textContent?.trim() || '',
           timerMode: timerEl?.getAttribute('data-timer-mode') || '',
           barTimer: bar.querySelector('[data-part="approval-bar-timer"]')?.textContent?.trim() || '',
+          barHidden: !barVis,
           allowText: allowBtn?.textContent?.trim() || '',
           allowEnabled: Boolean(allowBtn && !allowBtn.disabled && !allowBtn.hidden),
           scopeToggleText: scopeTog?.textContent?.trim() || '',
@@ -501,17 +516,39 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
           pendingCount: document.querySelectorAll('.swarm-thread [data-part="thread-permission-card"]').length,
           inLog: Boolean(card.closest('.imp-feed-log')),
           barTitle: bar.querySelector('[data-part="approval-bar-title"]')?.textContent?.trim() || '',
-          barOverlapsOmni: Boolean(or && br.bottom > or.top + 1),
+          barOverlapsOmni: Boolean(barVis && or && br.bottom > or.top + 1),
           feedBarHidden: !feedWrap || Boolean(feedWrap.hidden),
           overflowX: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
           small,
           actText: document.querySelector('.swarm-thread-activity .swarm-activity-label')?.textContent?.trim() || '',
         };
       `;
-      const mobTh = await waitFor('mobile thread inline card + sticky bar', 10_000, () => mob.ev<Record<string, unknown> | null>(readThreadPending));
-      const dskTh = await waitFor('desktop thread inline card + sticky bar', 10_000, async () => {
+      const scrollCardAway = async (tab: typeof mob, label: string) => {
+        await tab.ev<void>(`
+          const log = document.querySelector('.swarm-thread .imp-feed-log');
+          const sc = document.querySelector('.swarm-thread .imp-feed-scroll');
+          let sp = document.getElementById('__ia_scroll_spacer');
+          if (!sp) { sp = document.createElement('div'); sp.id = '__ia_scroll_spacer'; sp.style.blockSize = '1400px'; log.prepend(sp); }
+          return new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => { sc.scrollTop = 0; r(); })));
+        `);
+        return waitFor(`${label} sticky bar revealed on scroll-away`, 5_000, async () => {
+          const r = await tab.ev<Record<string, unknown> | null>(readThreadPending);
+          return r && r['barHidden'] === false ? r : null;
+        });
+      };
+      const restoreCardInView = async (tab: typeof mob) => {
+        await tab.ev<void>(`
+          document.getElementById('__ia_scroll_spacer')?.remove();
+          document.querySelector('.swarm-thread [data-part="thread-permission-card"]')?.scrollIntoView({ block: 'nearest' });
+        `);
+      };
+      const mobTh = await waitFor('mobile thread inline card (sticky bar auto-hidden)', 10_000, async () => {
+        const r = await mob.ev<Record<string, unknown> | null>(readThreadPending);
+        return r && r['barHidden'] === true ? r : null;
+      });
+      const dskTh = await waitFor('desktop thread inline card (sticky bar auto-hidden)', 10_000, async () => {
         const r = await dsk.ev<Record<string, unknown> | null>(readThreadPending);
-        return r && r['feedBarHidden'] ? r : null;
+        return r && r['feedBarHidden'] && r['barHidden'] === true ? r : null;
       });
       assert.equal(mobTh['title'], 'lead · shell');
       assert.equal(mobTh['cmd'], CMD_TEXT);
@@ -528,6 +565,12 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
       assert.equal(dskTh['overflowX'], 0);
       await mob.shot('02_mobile_thread_pending.png');
       await dsk.shot('02_desktop_thread_pending.png');
+      // Verify sticky bar reappears on scroll-away with >= 44x44 mobile buttons and zero omnibox overlap, then re-hides.
+      const mobBarShown = await scrollCardAway(mob, 'mobile');
+      assert.equal(mobBarShown['barOverlapsOmni'], false);
+      assert.deepEqual(mobBarShown['small'], [], 'mobile revealed sticky bar buttons must be >= 44x44');
+      await restoreCardInView(mob);
+      await waitFor('mobile sticky bar re-hidden', 5_000, async () => (await mob.ev<Record<string, unknown> | null>(readThreadPending))?.['barHidden'] === true);
 
       // 2. Live fast path: double-click Allow once on mobile -> resolves on SAME pid1, 0 spurious re-wake.
       const userTurns = () => readFakeLog().filter((e) => e['event'] === 'user_turn');
@@ -611,7 +654,10 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
         return r && r['cmd'] === CMD_B ? r : null;
       });
       assert.equal(cmdBCard['pendingCount'], 1);
+      const dskBarShown = await scrollCardAway(dsk, 'desktop cmdB');
+      assert.equal(dskBarShown['barOverlapsOmni'], false);
       await dsk.click('.swarm-thread-prompts [data-action="bar-deny"]');
+      await restoreCardInView(dsk);
       await Promise.all([
         waitResolved(mob, 'denied', `FAKE_REPLY pid=${pid2} mode=resumed_allow a=allow b=deny`),
         waitResolved(dsk, 'denied', `FAKE_REPLY pid=${pid2} mode=resumed_allow a=allow b=deny`),

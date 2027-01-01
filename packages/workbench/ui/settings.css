@@ -1,6 +1,6 @@
 @layer widgets {
   .imp-wb-settings {
-    --_disc-h: var(--imp-control-md);
+    --_disc-h: calc(var(--imp-control-sm) + var(--imp-space-0h));
     display: flex;
     flex-direction: column;
     inline-size: 100%;
@@ -35,11 +35,11 @@
   .imp-wb-settings-head-inner {
     display: flex;
     flex-direction: column;
-    gap: var(--imp-space-2);
+    gap: var(--imp-space-0h);
     inline-size: 100%;
     max-inline-size: 52rem;
     margin-inline: auto;
-    padding: var(--imp-space-2) var(--imp-space-4);
+    padding: var(--imp-space-1) var(--imp-space-4);
     box-sizing: border-box;
     min-inline-size: 0;
   }
@@ -63,9 +63,9 @@
     justify-content: space-between;
     flex-wrap: nowrap;
     gap: var(--imp-space-2);
-    font-size: var(--imp-fs-xs);
-    line-height: var(--imp-lh-control);
-    min-block-size: calc(var(--imp-fs-xs) * var(--imp-lh-control));
+    font-size: var(--imp-fs-2xs);
+    line-height: 1.25;
+    min-block-size: calc(var(--imp-fs-2xs) * 1.25);
     color: var(--imp-fg-muted);
     font-variant-numeric: tabular-nums lining-nums;
     min-inline-size: 0;
@@ -98,6 +98,7 @@
     .imp-wb-settings-head-inner {
       flex-direction: row;
       align-items: center;
+      gap: var(--imp-space-2);
     }
 
     .imp-wb-settings-bar {
@@ -123,9 +124,9 @@
   }
 
   .imp-wb-settings-bar > [data-action='toggle-modified'][aria-pressed='true'] {
-    border-color: var(--imp-accent);
-    background: var(--imp-accent-soft);
-    color: var(--imp-on-accent-soft);
+    --_btn-bd: var(--imp-accent);
+    --_btn-bg: var(--imp-accent-soft);
+    --_btn-fg: var(--imp-on-accent-soft);
   }
 
   .imp-wb-settings-body {
@@ -136,7 +137,7 @@
     inline-size: 100%;
     max-inline-size: 52rem;
     margin-inline: auto;
-    padding: var(--imp-space-3) var(--imp-space-4) calc(var(--imp-space-6) + var(--imp-reserve-bottom, 0px));
+    padding: var(--imp-space-0h) var(--imp-space-4) calc(var(--imp-space-6) + var(--imp-reserve-bottom, 0px));
     box-sizing: border-box;
     min-inline-size: 0;
     container-type: inline-size;
@@ -382,13 +383,13 @@
   }
 
   :is(.imp-wb-devices, .imp-wb-ver, .imp-wb-prov, .imp-wb-settings-cat[data-tail]) > .imp-wb-disc-panel {
-    padding-block-end: var(--imp-space-2);
+    padding-block-end: var(--imp-space-1);
     border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
   }
 
   .imp-wb-disc-panel > .imp-wb-settings-sec-desc {
     margin: 0;
-    padding: var(--imp-space-2) var(--imp-space-3) var(--imp-space-1);
+    padding: var(--imp-space-1) var(--imp-space-2) var(--imp-space-0h);
   }
 
   .imp-wb-settings-cat-title {
@@ -1084,6 +1085,26 @@
   @media (any-pointer: coarse) {
     .imp-wb-settings {
       --_disc-h: max(var(--imp-control-md), var(--imp-touch-min));
+    }
+
+    .imp-wb-settings-head-inner {
+      padding-block: 0 var(--imp-space-1);
+      row-gap: 0;
+    }
+
+    @media (forced-colors: none) {
+      .imp-wb-settings-filter {
+        border-block: 6px solid transparent;
+        border-inline: 0;
+        border-radius: var(--imp-radius-sm) / calc(var(--imp-radius-sm) + 6px);
+        background-clip: padding-box;
+        box-shadow: inset 0 0 0 var(--imp-border-width) var(--_inp-bd);
+        outline-offset: -2px;
+      }
+
+      .imp-wb-settings-filter > :is([data-part='clear'], [data-part='reveal']) {
+        margin-block: -5px;
+      }
     }
 
     .imp-wb-device-row,

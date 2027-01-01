@@ -194,8 +194,8 @@
     align-items: center;
     justify-items: center;
     flex: 0 0 auto;
-    min-block-size: calc(var(--imp-control-md) + var(--imp-space-2));
-    padding: var(--imp-space-1) var(--imp-space-2);
+    min-block-size: calc(var(--imp-control-md) + var(--imp-space-1));
+    padding: var(--imp-space-0h) var(--imp-space-2);
     margin-block-end: var(--imp-border-width);
     box-sizing: border-box;
   }
@@ -368,20 +368,21 @@
   }
 
   .imp-wb-bottombar[data-nav-mode='bottom'] {
-    padding-block-start: var(--imp-space-2);
+    gap: var(--imp-space-0h);
+    padding-block-start: var(--imp-space-1);
     padding-inline: var(--imp-space-2);
-    padding-block-end: var(--imp-space-1);
+    padding-block-end: var(--imp-space-0h);
   }
 
   .imp-wb-bottombar[data-nav-mode='bottom'][data-kb-open='true'] {
     gap: 0;
-    padding-block-end: var(--imp-space-1);
+    padding-block-end: var(--imp-space-0h);
   }
 
   /* Keep the mobile nav row tucked beneath a partially dismissed keyboard (0 < --imp-inset-kb < kbThreshold)
      so the omnibox settles monotonically without snapping upward when data-kb-open clears. */
   [data-slot='bottombar'] .imp-wb-bottombar[data-nav-mode='bottom']:not([data-kb-open='true']) > .imp-wb-nav[data-orientation='horizontal'] {
-    margin-block-end: calc(-1 * min(calc(var(--imp-touch-min) + var(--imp-space-1)), max(0px, calc(var(--imp-inset-kb, 0px) - var(--imp-inset-bottom)))));
+    margin-block-end: calc(-1 * min(calc(var(--imp-touch-min) + var(--imp-space-0h)), max(0px, calc(var(--imp-inset-kb, 0px) - var(--imp-inset-bottom)))));
   }
 
   .imp-wb-nav[data-kb-hidden='true'] {
@@ -487,6 +488,11 @@
   }
 
   @media (any-pointer: coarse), (max-width: 768px) {
+    .imp-wb-rail-header {
+      min-block-size: max(var(--imp-control-md), var(--imp-touch-min));
+      padding-block: 0;
+    }
+
     .imp-wb-rail-toggle {
       min-inline-size: var(--imp-touch-min);
       min-block-size: var(--imp-touch-min);
