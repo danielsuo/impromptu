@@ -1,27 +1,51 @@
 //! Thin, `reqwest`-free L1 peer-agent runtime coordinator (`agent/`, `impromptu_agents`)
 //! and pure-data `[contracts] agent_runtime = 1` wire module ([`wire`]).
 
-#![forbid(unsafe_code)]
+// Only `shell_sandbox` uses `unsafe` on Linux (for Landlock syscalls and
+// `CommandExt::pre_exec`); every sibling module stays `forbid(unsafe_code)`
+// without introducing lint suppressions.
+#![cfg_attr(not(target_os = "linux"), forbid(unsafe_code))]
 
+#[forbid(unsafe_code)]
 pub mod checkpoints;
+#[forbid(unsafe_code)]
 pub mod command_approval;
+#[forbid(unsafe_code)]
 pub mod command_loop;
+#[forbid(unsafe_code)]
 pub mod config;
+#[forbid(unsafe_code)]
 pub mod coordinator;
+#[forbid(unsafe_code)]
 pub mod hook_bridge;
+#[forbid(unsafe_code)]
 pub mod inbox_broker;
+#[forbid(unsafe_code)]
 mod inbox_decision;
+#[forbid(unsafe_code)]
 pub mod maintenance_drain;
+#[forbid(unsafe_code)]
 pub mod mcp_bridge;
+#[forbid(unsafe_code)]
 pub mod mcp_external;
+#[forbid(unsafe_code)]
 pub mod permission_policy;
+#[forbid(unsafe_code)]
 pub mod queued_inputs;
+#[forbid(unsafe_code)]
 pub mod quota_wake;
+#[forbid(unsafe_code)]
 pub mod registry;
+#[forbid(unsafe_code)]
 pub mod rpc_runtime;
+#[forbid(unsafe_code)]
 pub mod session_commands;
+pub mod shell_sandbox;
+#[forbid(unsafe_code)]
 pub mod standing;
+#[forbid(unsafe_code)]
 pub mod usage_bridge;
+#[forbid(unsafe_code)]
 pub mod wire;
 
 pub use checkpoints::*;
@@ -399,6 +423,7 @@ fn new_bridge_store(env_target_is_noop: bool) -> (Arc<dyn StoreBackend>, BridgeR
 }
 
 pub const METHOD_AGENTS_WIRE_SCHEMAS: &str = "agents/wire_schemas";
+pub const METHOD_AGENTS_SANDBOX_STATUS: &str = "agents/sandbox_status";
 pub const METHOD_AGENTS_DASHBOARD: &str = "agents/dashboard";
 pub const METHOD_AGENTS_RUNTIMES_LIST: &str = "agents/runtimes_list";
 pub const METHOD_AGENTS_PROFILES_LIST: &str = "agents/profiles_list";
@@ -426,6 +451,60 @@ pub const METHOD_AGENTS_SYNC_RUNTIMES: &str = "agents/sync_runtimes";
 pub const METHOD_AGENTS_EVENT_INGEST: &str = "agents/event_ingest";
 pub const METHOD_HOST_AGENT_RUNTIME_CALL: &str = "host/agent_runtime_call";
 pub const METHOD_HOST_AGENT_WAITING: &str = "host/agent_waiting";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ShellSandboxStatus {
+    pub available: bool,
+    pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landlock_abi: Option<u32>,
+    pub network_isolation: shell_sandbox::NetworkIsolation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl From<shell_sandbox::SandboxAvailability> for ShellSandboxStatus {
+    fn from(availability: shell_sandbox::SandboxAvailability) -> Self {
+        match availability {
+            shell_sandbox::SandboxAvailability::Available {
+                backend,
+                fallback,
+                network_isolation,
+            } => {
+                let landlock_abi = match &backend {
+                    shell_sandbox::SandboxBackend::Landlock { abi } => Some(*abi),
+                    _ => None,
+                };
+                Self {
+                    available: true,
+                    backend: backend.label().to_string(),
+                    fallback: fallback.as_ref().map(|fb| fb.label().to_string()),
+                    landlock_abi,
+                    network_isolation,
+                    reason: None,
+                }
+            }
+            shell_sandbox::SandboxAvailability::Unavailable { reason } => {
+                let backend = shell_sandbox::SandboxBackend::Unavailable {
+                    reason: String::new(),
+                }
+                .label()
+                .to_string();
+                Self {
+                    available: false,
+                    backend,
+                    fallback: None,
+                    landlock_abi: None,
+                    network_isolation: shell_sandbox::NetworkIsolation::None,
+                    reason: Some(reason),
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -1046,6 +1125,13 @@ fn plugin_builder_with_standing_and_env(
         })
         .rpc_method(METHOD_AGENTS_WIRE_SCHEMAS, |_: EmptyParams| async move {
             Ok(wire_schema_bundle())
+        })
+        .rpc_method(METHOD_AGENTS_SANDBOX_STATUS, |_: EmptyParams| async move {
+            tokio::task::spawn_blocking(|| {
+                ShellSandboxStatus::from(shell_sandbox::probe_availability())
+            })
+            .await
+            .map_err(|e| rerr(RpcErrorCode::InternalError, format!("sandbox probe task failed: {e}")))
         })
         .rpc_method(METHOD_AGENTS_RUNTIMES_LIST, move |_: EmptyParams| {
             let c = c1.clone();
@@ -1904,6 +1990,7 @@ pub fn register_agents_command_handlers(
 }
 
 #[cfg(all(test, unix))]
+#[forbid(unsafe_code)]
 mod shutdown_reconnect_tests {
     use super::*;
     use impromptu_store::{RpcStoreOpener, SharedStoreServer, StoreOpener as _, StoreTarget};

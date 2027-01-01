@@ -55,11 +55,16 @@ path = "tests/mcp_external_test.rs"
 name = "oop_bridge_test"
 path = "tests/oop_bridge_test.rs"
 
+[[test]]
+name = "shell_sandbox_test"
+path = "tests/shell_sandbox_test.rs"
+
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true
 hex.workspace = true
 impromptu_core.workspace = true
+nix.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
