@@ -103,13 +103,23 @@ pub(crate) fn require_active_owner_or_admin(
     }
     let has_members = store_members_is_populated(backend).map_err(|_| ApiError::internal())?;
     let effective_mu = server_multi_user || has_members || is_multi_user_store_meta(backend)?;
-    if effective_mu {
+    let rostered_default_row = if has_members && caller_id == DEFAULT_HUMAN_PRINCIPAL {
+        lookup_store_member_row(backend, DEFAULT_HUMAN_PRINCIPAL)
+            .map_err(|_| ApiError::internal())?
+    } else {
+        None
+    };
+    if effective_mu && rostered_default_row.is_none() {
         require_multi_user_principal("caller", caller_id)?;
     }
     let role = if has_members {
-        let Some((r, status)) =
-            lookup_store_member_row(backend, caller_id).map_err(|_| ApiError::internal())?
-        else {
+        let member_row = match rostered_default_row {
+            Some(row) => Some(row),
+            None => {
+                lookup_store_member_row(backend, caller_id).map_err(|_| ApiError::internal())?
+            }
+        };
+        let Some((r, status)) = member_row else {
             return Err(ApiError::forbidden());
         };
         if status != "active" || !matches!(r.as_str(), "owner" | "admin") {
@@ -277,7 +287,8 @@ fn find_surviving_active_owner(
         let trimmed = pk.trim();
         if pk == target_id
             || trimmed == target_id
-            || trimmed.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+            || (trimmed.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+                && pk != DEFAULT_HUMAN_PRINCIPAL)
             || !is_human_principal(trimmed)
         {
             return ControlFlow::Continue(());
@@ -540,9 +551,14 @@ pub(crate) async fn handle_revoke_member(
             "only a human Owner or Admin can revoke members",
         ));
     };
-    // Keep revocation on `validate_multi_user_principal` so legacy reserved rows stay revocable.
-    let target = validate_multi_user_principal("target principal", &raw_principal)
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    // Keep revocation on `validate_multi_user_principal` (plus exact `human:owner`
+    // for migrated solo rows) so legacy reserved and rostered rows stay revocable.
+    let target = if raw_principal.trim() == DEFAULT_HUMAN_PRINCIPAL {
+        DEFAULT_HUMAN_PRINCIPAL.to_string()
+    } else {
+        validate_multi_user_principal("target principal", &raw_principal)
+            .map_err(|e| ApiError::bad_request(e.to_string()))?
+    };
     if !is_human_principal(&target) {
         return Err(ApiError::bad_request(
             "member revocation requires canonical 'human:<id>' principal",
@@ -1331,7 +1347,9 @@ mod tests {
         }
         be.clear_nodes();
 
-        // Populated `store_members` rejects both unlisted and raw-seeded active owner rows.
+        // Populated `store_members` rejects unlisted `human:owner` and rejects
+        // `human:OWNER` / bare `human` even when raw-seeded; an explicitly
+        // rostered exact `human:owner` row is treated as an ordinary active owner.
         seed_member(&be, "human:founder", "owner", "active");
         for bad in ["human:owner", "human:OWNER", "human"] {
             let err = check(bad).unwrap_err();
@@ -1341,12 +1359,16 @@ mod tests {
                 "unlisted {bad}"
             );
             seed_member(&be, bad, "owner", "active");
-            let err = check(bad).unwrap_err();
-            assert_eq!(err.status, StatusCode::FORBIDDEN, "seeded {bad}");
-            assert_eq!(
-                err.message, "principal is not permitted in MultiUser mode",
-                "seeded {bad}"
-            );
+            if bad == "human:owner" {
+                assert_eq!(check(bad).unwrap(), ("owner".to_string(), true));
+            } else {
+                let err = check(bad).unwrap_err();
+                assert_eq!(err.status, StatusCode::FORBIDDEN, "seeded {bad}");
+                assert_eq!(
+                    err.message, "principal is not permitted in MultiUser mode",
+                    "seeded {bad}"
+                );
+            }
         }
         assert_eq!(check("human:founder").unwrap(), ("owner".to_string(), true));
     }
@@ -1482,7 +1504,7 @@ mod tests {
         // Populated `store_members`: direct owned-agent controller & `agent:owner--bot` checks.
         seed_member(&be, "human:founder", "owner", "active");
         seed_member(&be, "human:bob", "member", "active");
-        seed_member(&be, "human:owner", "owner", "active");
+        seed_member(&be, "human:OWNER", "owner", "active");
         let bob_dir = store
             .mint_directive_token(
                 ctx(true),
@@ -1688,12 +1710,15 @@ mod tests {
             assert_empty();
         }
 
-        // Populated `store_members` with raw-seeded active `human:owner` rejects `human:owner`
-        // issuer/parent and `agent:owner--bot` directive target controller.
+        // Populated `store_members` rejects unlisted `human:owner` and raw-seeded
+        // `human:OWNER` / bare `human` issuer/parent and `agent:owner--bot` target
+        // controller; once exact `human:owner` is explicitly rostered, minting succeeds.
         be.clear_nodes();
         seed_member(&be, "human:founder", "owner", "active");
         for bad in ["human:owner", "human:OWNER", "human"] {
-            seed_member(&be, bad, "owner", "active");
+            if bad != "human:owner" {
+                seed_member(&be, bad, "owner", "active");
+            }
             let id = human_identity(bad, AuthScope::Owner);
             let derr = store
                 .mint_directive_token(ctx(false), &id, "agent:team", None, None)
@@ -1718,6 +1743,11 @@ mod tests {
         assert_eq!(ctrl_err.status, StatusCode::FORBIDDEN);
         assert_eq!(ctrl_err.message, "principal is not permitted in MultiUser mode");
         assert_empty();
+        seed_member(&be, "human:owner", "owner", "active");
+        let owner_id = human_identity("human:owner", AuthScope::Owner);
+        assert!(store
+            .mint_directive_token(ctx(false), &owner_id, "agent:team", None, None)
+            .is_ok());
     }
 
     #[test]
@@ -2129,6 +2159,7 @@ mod tests {
             relay_hub: Arc::new(crate::relay::RelayHub::new()),
             push: None,
             oidc: None,
+            loopback_auto_bearer: false,
             shutdown: tokio_util::sync::CancellationToken::new(),
             config: Arc::new(config),
         }

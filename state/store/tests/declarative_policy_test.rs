@@ -3549,7 +3549,6 @@ fn read_authorizer_unseeded_and_disabled_baseline_single_and_multi_user() {
             put_member_row(&store, "human:guest", "guest", "active");
             put_member_row(&store, "human:susp", "owner", "suspended");
             put_member_row(&store, "human:rev", "owner", "revoked");
-            put_member_row(&store, "human:owner", "owner", "active");
             put_member_row(&store, "human:OWNER", "owner", "active");
             for (idx, tag) in REVOKED_TAGS.iter().enumerate() {
                 let id = format!("human:revtag{idx}");
@@ -3639,10 +3638,11 @@ fn read_authorizer_unseeded_and_disabled_baseline_single_and_multi_user() {
                 );
             }
 
-            // Static ctx.multi_user == true denies allows_owner_only even for active Owner.
+            // Static ctx.multi_user == true allows an active unrevoked Owner when a reader
+            // is present, and fails closed to Ok(false) when read is None (ADR 0001).
             assert_eq!(
                 authz.allows_owner_only(&read_ctx("human:alice", true, true), Some(r)),
-                Ok(false),
+                Ok(true),
                 "{mode}"
             );
             assert_eq!(
@@ -4058,7 +4058,8 @@ fn read_authorizer_unseeded_standalone_visibility_and_on_event() {
             assert_eq!(authz.can_read_node(&carol, b, Some(r)), Ok(false), "{}", b.id);
             assert_eq!(authz.can_read_node(&agent, b, Some(r)), Ok(false), "{}", b.id);
             assert_eq!(authz.can_read_node(&def_owner, b, Some(r)), Ok(false), "{}", b.id);
-            assert_eq!(authz.can_read_node(&alice_mu, b, Some(r)), Ok(false), "{}", b.id);
+            assert_eq!(authz.can_read_node(&alice_mu, b, Some(r)), Ok(true), "{}", b.id);
+            assert_eq!(authz.can_read_node(&alice_mu, b, None), Ok(false), "{}", b.id);
         }
 
         let priv_ev_owner = make_event(
@@ -4088,7 +4089,7 @@ fn read_authorizer_unseeded_standalone_visibility_and_on_event() {
             assert_eq!(authz.can_read_event(&alice, &ev, r), Ok(true));
             assert_eq!(authz.can_read_event(&carol, &ev, r), Ok(false));
             assert_eq!(authz.can_read_event(&agent, &ev, r), Ok(false));
-            assert_eq!(authz.can_read_event(&alice_mu, &ev, r), Ok(false));
+            assert_eq!(authz.can_read_event(&alice_mu, &ev, r), Ok(true));
         }
     }
 
@@ -4257,7 +4258,7 @@ fn read_authorizer_seeded_resolve_read_role_dynamic_multi_user_and_guest() {
     let store = in_memory_store();
     ensure_members_table(&store);
     put_member_row(&store, "human:alice", "owner", "active");
-    put_member_row(&store, "human:owner", "owner", "active");
+    put_member_row(&store, "human:OWNER", "owner", "active");
     let guest_pub = put_node_as_store(&store, "chan:pub", &["public"], "human:alice", json!({}));
     let authz = store.declarative_policy_read_authorizer().unwrap();
     let read_fn = |req: StoreRead| store.backend().read(req);
@@ -4942,7 +4943,6 @@ fn member_row_and_role_parity_commit_read_and_backend() {
             make_row("human:susp", Some(SqlVal::Text("member".into())), Some(SqlVal::Text(" suspended ".into()))),
             make_row("human:rev", Some(SqlVal::Text("owner".into())), Some(SqlVal::Text("revoked".into()))),
             make_row("human:guest", Some(SqlVal::Text("guest".into())), Some(SqlVal::Text("active".into()))),
-            make_row("human:owner", Some(SqlVal::Text("owner".into())), Some(SqlVal::Text("active".into()))),
             make_row("human:OWNER", Some(SqlVal::Text("owner".into())), Some(SqlVal::Text("active".into()))),
             make_row("agent:bot", Some(SqlVal::Text("agent".into())), Some(SqlVal::Text(" active ".into()))),
             make_row("agent:bot-susp", Some(SqlVal::Text("agent".into())), Some(SqlVal::Text("suspended".into()))),
@@ -5227,7 +5227,8 @@ fn member_row_and_role_parity_commit_read_and_backend() {
         assert_eq!(s_authz.allows_owner_only(&read_ctx("human:alice", true, false), Some(sr)), Ok(false));
         assert_eq!(s_authz.can_read_table(&read_ctx("human:alice", true, false), "notes", Some(sr)), Ok(false));
         assert_eq!(s_authz.can_read_node(&read_ctx("human:alice", true, false), &pub_n, Some(sr)), Ok(true));
-        assert!(s_authz.allows_owner_only(&read_ctx("human:alice", true, false), None).is_err());
+        // Unlisted `human:alice` is deterministically Guest without probing `store:meta`.
+        assert_eq!(s_authz.allows_owner_only(&read_ctx("human:alice", true, false), None), Ok(false));
         assert_eq!(s_authz.allows_owner_only(&read_ctx("human:owner", true, false), Some(sr)), Ok(false));
         assert_eq!(s_authz.can_read_node(&read_ctx("human:owner", true, false), &pub_n, Some(sr)), Ok(false));
         assert!(s_authz.allows_owner_only(&read_ctx("human:owner", true, false), None).is_err());
@@ -7414,13 +7415,16 @@ fn single_user_tenancy_demotes_on_multi_user_and_keeps_non_shared_parity() {
                     assert!(matches!(pol, Err(CommitError::PermissionDenied(_))), "{lbl}/{def_p} pol: {pol:?}");
                 }
 
-                // human:alice is non-revoked Guest (never Owner or Member).
+                // Under uniform StoreRoster (ADR 0001), `SingleUser { owner }` normalizes to
+                // `StoreRoster { owners: { owner } }`: `human:alice` is Owner iff explicitly
+                // named as `owner`, and non-revoked Guest otherwise (even with `role:owner` tag).
+                let alice_is_owner = owner_cfg == "human:alice";
                 let alice = read_ctx("human:alice", true, ctx_mu);
-                assert_eq!(authz.allows_owner_only(&alice, Some(r)), Ok(false), "{lbl}/alice oo");
+                assert_eq!(authz.allows_owner_only(&alice, Some(r)), Ok(alice_is_owner), "{lbl}/alice oo");
                 assert_eq!(authz.can_read_node(&alice, &pub_n, Some(r)), Ok(true), "{lbl}/alice pub");
-                assert_eq!(authz.can_read_node(&alice, &member_n, Some(r)), Ok(false), "{lbl}/alice member");
-                assert_eq!(authz.can_read_node(&alice, &owner_n, Some(r)), Ok(false), "{lbl}/alice owner");
-                assert_eq!(authz.can_read_table(&alice, "notes", Some(r)), Ok(false), "{lbl}/alice notes");
+                assert_eq!(authz.can_read_node(&alice, &member_n, Some(r)), Ok(alice_is_owner), "{lbl}/alice member");
+                assert_eq!(authz.can_read_node(&alice, &owner_n, Some(r)), Ok(alice_is_owner), "{lbl}/alice owner");
+                assert_eq!(authz.can_read_table(&alice, "notes", Some(r)), Ok(alice_is_owner), "{lbl}/alice notes");
                 assert!(
                     validate_commit_direct(
                         &eng,
@@ -7431,7 +7435,7 @@ fn single_user_tenancy_demotes_on_multi_user_and_keeps_non_shared_parity() {
                         &put_kind_op("c:alice", "comment", "human:alice"),
                     )
                     .is_ok(),
-                    "{lbl}/alice guest comment"
+                    "{lbl}/alice comment"
                 );
                 for (id, kind) in [("m:alice", "member_doc"), ("o:alice", "owner_doc")] {
                     let res = validate_commit_direct(
@@ -7442,28 +7446,35 @@ fn single_user_tenancy_demotes_on_multi_user_and_keeps_non_shared_parity() {
                         CommitPrivilege::Owner,
                         &put_kind_op(id, kind, "human:alice"),
                     );
-                    assert!(matches!(res, Err(CommitError::PermissionDenied(_))), "{lbl}/alice {kind}: {res:?}");
+                    if alice_is_owner {
+                        assert!(res.is_ok(), "{lbl}/alice {kind}: {res:?}");
+                    } else {
+                        assert!(matches!(res, Err(CommitError::PermissionDenied(_))), "{lbl}/alice {kind}: {res:?}");
+                    }
                 }
-                assert!(
-                    matches!(
-                        validate_commit_direct(
-                            &eng,
-                            s.backend().clone(),
-                            "human:alice",
-                            ctx_mu,
-                            CommitPrivilege::Owner,
-                            &policy_edit("human:alice"),
-                        ),
-                        Err(CommitError::PermissionDenied(_))
-                    ),
-                    "{lbl}/alice policy edit"
+                let alice_pol = validate_commit_direct(
+                    &eng,
+                    s.backend().clone(),
+                    "human:alice",
+                    ctx_mu,
+                    CommitPrivilege::Owner,
+                    &policy_edit("human:alice"),
                 );
+                if alice_is_owner {
+                    assert!(alice_pol.is_ok(), "{lbl}/alice policy edit: {alice_pol:?}");
+                } else {
+                    assert!(matches!(alice_pol, Err(CommitError::PermissionDenied(_))), "{lbl}/alice policy edit");
+                }
 
-                // agent:alice--w1 and agent:owner--lead are revoked (Guest/revoked controller).
-                for owned in ["agent:alice--w1", "agent:owner--lead"] {
+                // agent:owner--lead is always revoked (unrostered default controller);
+                // agent:alice--w1 is active iff `human:alice` is the configured roster owner.
+                for (owned, want_ok) in [
+                    ("agent:alice--w1", alice_is_owner),
+                    ("agent:owner--lead", false),
+                ] {
                     let oc = read_ctx(owned, false, ctx_mu);
-                    assert_eq!(authz.can_read_node(&oc, &pub_n, Some(r)), Ok(false), "{lbl}/{owned} pub");
-                    assert_eq!(authz.can_read_table(&oc, "notes", Some(r)), Ok(false), "{lbl}/{owned} notes");
+                    assert_eq!(authz.can_read_node(&oc, &pub_n, Some(r)), Ok(want_ok), "{lbl}/{owned} pub");
+                    assert_eq!(authz.can_read_table(&oc, "notes", Some(r)), Ok(want_ok), "{lbl}/{owned} notes");
                     let res = validate_commit_direct(
                         &eng,
                         s.backend().clone(),
@@ -7472,20 +7483,25 @@ fn single_user_tenancy_demotes_on_multi_user_and_keeps_non_shared_parity() {
                         CommitPrivilege::None,
                         &put_kind_op("c:owned", "comment", owned),
                     );
-                    assert!(
-                        matches!(res, Err(CommitError::PermissionDenied(ref m)) if m.contains("revoked")),
-                        "{lbl}/{owned} commit: {res:?}"
-                    );
+                    if want_ok {
+                        assert!(res.is_ok(), "{lbl}/{owned} commit: {res:?}");
+                    } else {
+                        assert!(
+                            matches!(res, Err(CommitError::PermissionDenied(ref m)) if m.contains("revoked")),
+                            "{lbl}/{owned} commit: {res:?}"
+                        );
+                    }
                 }
 
-                // agent:bot is Agent (never Owner or Member, not Guest/revoked).
+                // agent:bot is Owner iff explicitly named in `StoreRoster.owners`, else Agent.
+                let bot_is_owner = owner_cfg == "agent:bot";
                 let bot = read_ctx("agent:bot", false, ctx_mu);
                 assert_eq!(authz.allows_owner_only(&bot, Some(r)), Ok(false), "{lbl}/bot oo");
-                assert_eq!(authz.can_read_node(&bot, &oo_n, Some(r)), Ok(false), "{lbl}/bot oo_n");
-                assert_eq!(authz.can_read_node(&bot, &owner_n, Some(r)), Ok(false), "{lbl}/bot owner_n");
-                assert_eq!(authz.can_read_node(&bot, &member_n, Some(r)), Ok(false), "{lbl}/bot member_n");
+                assert_eq!(authz.can_read_node(&bot, &oo_n, Some(r)), Ok(bot_is_owner), "{lbl}/bot oo_n");
+                assert_eq!(authz.can_read_node(&bot, &owner_n, Some(r)), Ok(bot_is_owner), "{lbl}/bot owner_n");
+                assert_eq!(authz.can_read_node(&bot, &member_n, Some(r)), Ok(bot_is_owner), "{lbl}/bot member_n");
                 assert_eq!(authz.can_read_node(&bot, &agent_n, Some(r)), Ok(true), "{lbl}/bot agent_n");
-                assert_eq!(authz.can_read_table(&bot, "secrets", Some(r)), Ok(false), "{lbl}/bot secrets");
+                assert_eq!(authz.can_read_table(&bot, "secrets", Some(r)), Ok(bot_is_owner), "{lbl}/bot secrets");
                 assert_eq!(authz.can_read_table(&bot, "notes", Some(r)), Ok(true), "{lbl}/bot notes");
                 assert!(
                     validate_commit_direct(
@@ -7508,30 +7524,39 @@ fn single_user_tenancy_demotes_on_multi_user_and_keeps_non_shared_parity() {
                         CommitPrivilege::Owner,
                         &put_kind_op(id, kind, "agent:bot"),
                     );
-                    assert!(matches!(res, Err(CommitError::PermissionDenied(_))), "{lbl}/bot {kind}: {res:?}");
+                    if bot_is_owner {
+                        assert!(res.is_ok(), "{lbl}/bot {kind}: {res:?}");
+                    } else {
+                        assert!(matches!(res, Err(CommitError::PermissionDenied(_))), "{lbl}/bot {kind}: {res:?}");
+                    }
                 }
             }
 
-            // End-to-end store.commit_as also denies privileged/member writes on shared store.
+            // End-to-end store.commit_as enforces the same uniform StoreRoster on shared store.
             assert!(matches!(
                 s.commit_as(&Caller::new("human:owner"), &[], &put_kind_op("c:e2e-o", "comment", OMITTED_ACTOR)),
                 Err(CommitError::PermissionDenied(_))
             ));
-            assert!(matches!(
-                s.commit_as(&Caller::new("human:alice"), &[], &put_kind_op("m:e2e-a", "member_doc", OMITTED_ACTOR)),
-                Err(CommitError::PermissionDenied(_))
-            ));
+            let alice_e2e = s.commit_as(&Caller::new("human:alice"), &[], &put_kind_op("m:e2e-a", "member_doc", OMITTED_ACTOR));
+            if owner_cfg == "human:alice" {
+                assert!(alice_e2e.is_ok(), "{owner_cfg:?}: {alice_e2e:?}");
+            } else {
+                assert!(matches!(alice_e2e, Err(CommitError::PermissionDenied(_))));
+            }
             assert!(
                 s.commit_as(&Caller::new("human:alice"), &[], &put_kind_op("c:e2e-a", "comment", OMITTED_ACTOR))
                     .is_ok()
             );
-            assert!(matches!(
-                s.commit_as(&Caller::new("agent:bot"), &[], &put_kind_op("o:e2e-b", "owner_doc", OMITTED_ACTOR)),
-                Err(CommitError::PermissionDenied(_))
-            ));
+            let bot_e2e = s.commit_as(&Caller::new("agent:bot"), &[], &put_kind_op("o:e2e-b", "owner_doc", OMITTED_ACTOR));
+            if owner_cfg == "agent:bot" {
+                assert!(bot_e2e.is_ok(), "{owner_cfg:?}: {bot_e2e:?}");
+            } else {
+                assert!(matches!(bot_e2e, Err(CommitError::PermissionDenied(_))));
+            }
 
             // With bundle already cached and !ctx.multi_user, read: None and store:meta Err
-            // fail closed whenever needs_meta applies (including non-human owner and padded default).
+            // fail closed for unrostered default-human principals; non-default principals
+            // evaluate uniformly from `StoreRoster` without probing `store:meta`.
             let meta_err_rf = |req: StoreRead| match req {
                 StoreRead::Node { ref id } if id == STORE_META_NODE_ID => Err("meta boom".into()),
                 other => s.backend().read(other),
@@ -7542,31 +7567,19 @@ fn single_user_tenancy_demotes_on_multi_user_and_keeps_non_shared_parity() {
                 assert!(authz.can_read_node(&c, &pub_n, None).is_err(), "{owner_cfg:?}/{p} None");
                 assert!(authz.can_read_node(&c, &pub_n, Some(err_r)).is_err(), "{owner_cfg:?}/{p} Err");
             }
-            if owner_cfg == "agent:bot" {
-                let bot = read_ctx("agent:bot", false, false);
-                assert!(authz.can_read_table(&bot, "secrets", None).is_err());
-                assert!(authz.can_read_table(&bot, "secrets", Some(err_r)).is_err());
-            } else {
-                let alice = read_ctx("human:alice", true, false);
-                assert!(authz.allows_owner_only(&alice, None).is_err(), "{owner_cfg:?}/alice None");
-                assert!(authz.allows_owner_only(&alice, Some(err_r)).is_err(), "{owner_cfg:?}/alice Err");
-                let aw = read_ctx("agent:alice--w1", false, false);
-                assert!(authz.can_read_table(&aw, "notes", None).is_err(), "{owner_cfg:?}/aw None");
-                assert!(authz.can_read_table(&aw, "notes", Some(err_r)).is_err(), "{owner_cfg:?}/aw Err");
-            }
-            // Also verify store:meta read Err fails closed on commit when !ctx.multi_user.
             let (cres, _) = validate_commit_ctx_with_state(
                 &eng,
                 s.backend().clone(),
-                &make_validate_ctx("human:alice", false, CommitPrivilege::None, None, None),
-                &put_kind_op("c:err", "comment", "human:alice"),
+                &make_validate_ctx("human:owner", false, CommitPrivilege::None, None, None),
+                &put_kind_op("c:err", "comment", "human:owner"),
                 |k| (k == "node:store:meta").then(|| Err("meta boom".into())),
             );
             assert!(matches!(cres, Err(CommitError::Backend(_))), "{owner_cfg:?} commit meta err: {cres:?}");
         }
     }
 
-    // 2. Non-shared (!multi_user) store: strict-first store.commit_as retry and reads succeed.
+    // 2. Non-shared (!multi_user) store with `owner: "human:owner"`: only `human:owner`
+    //    is Owner; unlisted `human:alice` (and `agent:alice--w1`) is denied Owner (ADR 0001).
     for owner_cfg in ["human:owner", " human:owner "] {
         let s = in_memory_store();
         put_policy(
@@ -7580,32 +7593,42 @@ fn single_user_tenancy_demotes_on_multi_user_and_keeps_non_shared_parity() {
         let rf = |req: StoreRead| s.backend().read(req);
         let r: &StoreReadFn<'_> = &rf;
 
-        for (idx, h) in ["human:alice", "human:owner"].into_iter().enumerate() {
-            assert_eq!(authz.allows_owner_only(&read_ctx(h, true, false), Some(r)), Ok(true), "{owner_cfg:?}/{h}");
-            assert!(
-                s.commit_as(
-                    &Caller::new(h),
-                    &[],
-                    &put_kind_op(&format!("o:{idx}"), "owner_doc", OMITTED_ACTOR),
-                )
-                .is_ok(),
-                "{owner_cfg:?}/{h} strict-first owner_doc"
-            );
-            assert!(
-                s.commit_as(&Caller::new(h), &[], &policy_edit(OMITTED_ACTOR)).is_ok(),
-                "{owner_cfg:?}/{h} strict-first policy edit"
-            );
-        }
-        assert_eq!(authz.can_read_table(&read_ctx("agent:alice--w1", false, false), "notes", Some(r)), Ok(true));
+        assert_eq!(authz.allows_owner_only(&read_ctx("human:owner", true, false), Some(r)), Ok(true), "{owner_cfg:?}/human:owner");
         assert!(
+            s.commit_as(
+                &Caller::new("human:owner"),
+                &[],
+                &put_kind_op("o:owner", "owner_doc", OMITTED_ACTOR),
+            )
+            .is_ok(),
+            "{owner_cfg:?}/human:owner strict-first owner_doc"
+        );
+        assert!(
+            s.commit_as(&Caller::new("human:owner"), &[], &policy_edit(OMITTED_ACTOR)).is_ok(),
+            "{owner_cfg:?}/human:owner strict-first policy edit"
+        );
+        assert_eq!(authz.allows_owner_only(&read_ctx("human:alice", true, false), Some(r)), Ok(false), "{owner_cfg:?}/human:alice");
+        assert!(matches!(
+            s.commit_as(
+                &Caller::new("human:alice"),
+                &[],
+                &put_kind_op("o:alice", "owner_doc", OMITTED_ACTOR),
+            ),
+            Err(CommitError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            s.commit_as(&Caller::new("human:alice"), &[], &policy_edit(OMITTED_ACTOR)),
+            Err(CommitError::PermissionDenied(_))
+        ));
+        assert_eq!(authz.can_read_table(&read_ctx("agent:alice--w1", false, false), "notes", Some(r)), Ok(false));
+        assert!(matches!(
             s.commit_as(
                 &Caller::new("agent:alice--w1"),
                 &[],
                 &put_kind_op("a:aw", "agent_doc", OMITTED_ACTOR),
-            )
-            .is_ok(),
-            "{owner_cfg:?}/agent:alice--w1"
-        );
+            ),
+            Err(CommitError::PermissionDenied(_))
+        ));
     }
 
     // SingleUser { owner: "human:alice" } on non-shared store: alice & agent:alice--w1 succeed,
@@ -7986,11 +8009,20 @@ fn disabled_rbac_ignored_in_commit_eval_and_provenance_clamped_downward() {
         let (res, keys) = validate_commit_ctx_with_state(
             &eng,
             s.backend().clone(),
-            &make_validate_ctx("human:alice", false, CommitPrivilege::None, None, None),
+            &make_validate_ctx("human:alice", false, CommitPrivilege::Owner, None, None),
             &spoof_op,
             |_| None,
         );
         assert!(res.is_ok(), "disabled SingleUser rbac must not demote human:alice: {res:?}");
+        // Unprivileged `human:alice` (`CommitPrivilege::None`) is never auto-promoted to Owner.
+        let (unpriv, _) = validate_commit_ctx_with_state(
+            &eng,
+            s.backend().clone(),
+            &make_validate_ctx("human:alice", false, CommitPrivilege::None, None, None),
+            &spoof_op,
+            |_| None,
+        );
+        assert!(matches!(unpriv, Err(CommitError::PermissionDenied(_))), "{unpriv:?}");
         // Only the O(1) effective-tenancy limit=1 probe is allowed; no full roster scan,
         // point lookup, or elevations scan may run for a disabled policy:rbac doc.
         assert!(
@@ -8358,8 +8390,9 @@ fn populated_members_table_demotes_unlisted_non_human_single_user_owner() {
     };
 
     // 1. Populated members_table (default and custom), no store:meta, ctx.multi_user = false:
-    //    unlisted SingleUser { owner: "agent:bot" } resolves to Agent (not Owner) on read & commit,
-    //    with 0 store:meta reads on the read path.
+    //    under uniform StoreRoster, `SingleUser { owner: "agent:bot" }` matches
+    //    `MultiUser { owners: ["agent:bot"] }` (explicit static owner) while an
+    //    unlisted `agent:other` stays Agent, with 0 store:meta reads.
     for tbl in ["store_members", "custom_members"] {
         let (s, owner_n, member_n, agent_n) =
             setup(tbl, json!({ "mode": "single_user", "owner": "agent:bot" }), true);
@@ -8374,19 +8407,25 @@ fn populated_members_table_demotes_unlisted_non_human_single_user_owner() {
         };
         let r: &StoreReadFn<'_> = &rf;
         let bot = read_ctx("agent:bot", false, false);
-        assert_eq!(authz.can_read_node(&bot, &owner_n, Some(r)), Ok(false), "{tbl} owner_n");
-        assert_eq!(authz.can_read_node(&bot, &member_n, Some(r)), Ok(false), "{tbl} member_n");
+        assert_eq!(authz.can_read_node(&bot, &owner_n, Some(r)), Ok(true), "{tbl} owner_n");
+        assert_eq!(authz.can_read_node(&bot, &member_n, Some(r)), Ok(true), "{tbl} member_n");
         assert_eq!(authz.can_read_node(&bot, &agent_n, Some(r)), Ok(true), "{tbl} agent_n");
-        assert_eq!(authz.can_read_table(&bot, "secrets", Some(r)), Ok(false), "{tbl} secrets");
+        assert_eq!(authz.can_read_table(&bot, "secrets", Some(r)), Ok(true), "{tbl} secrets");
         assert_eq!(authz.can_read_table(&bot, "notes", Some(r)), Ok(true), "{tbl} notes");
+        let other = read_ctx("agent:other", false, false);
+        assert_eq!(authz.can_read_node(&other, &owner_n, Some(r)), Ok(false), "{tbl} other owner_n");
+        assert_eq!(authz.can_read_node(&other, &member_n, Some(r)), Ok(false), "{tbl} other member_n");
+        assert_eq!(authz.can_read_node(&other, &agent_n, Some(r)), Ok(true), "{tbl} other agent_n");
+        assert_eq!(authz.can_read_table(&other, "secrets", Some(r)), Ok(false), "{tbl} other secrets");
+        assert_eq!(authz.can_read_table(&other, "notes", Some(r)), Ok(true), "{tbl} other notes");
         assert_eq!(meta_reads.get(), 0, "{tbl} read path must issue 0 store:meta reads");
 
         let eng = Arc::new(DeclarativePolicyEngine::new());
         let (ok_agent, keys) = validate_commit_ctx_with_state(
             &eng,
             s.backend().clone(),
-            &make_validate_ctx("agent:bot", false, CommitPrivilege::None, None, None),
-            &put_kind_op("a:bot", "agent_doc", "agent:bot"),
+            &make_validate_ctx("agent:other", false, CommitPrivilege::None, None, None),
+            &put_kind_op("a:other", "agent_doc", "agent:other"),
             |_| None,
         );
         assert!(ok_agent.is_ok(), "{tbl} agent_doc: {ok_agent:?}");
@@ -8394,14 +8433,14 @@ fn populated_members_table_demotes_unlisted_non_human_single_user_owner() {
             !keys.iter().any(|k| k == "node:store:meta"),
             "{tbl} commit path should skip store:meta when roster is populated: {keys:?}"
         );
-        for (id, kind) in [("m:bot", "member_doc"), ("o:bot", "owner_doc")] {
+        for (id, kind) in [("m:other", "member_doc"), ("o:other", "owner_doc")] {
             let res = validate_commit_direct(
                 &eng,
                 s.backend().clone(),
-                "agent:bot",
+                "agent:other",
                 false,
                 CommitPrivilege::Owner,
-                &put_kind_op(id, kind, "agent:bot"),
+                &put_kind_op(id, kind, "agent:other"),
             );
             assert!(
                 matches!(res, Err(CommitError::PermissionDenied(_))),
@@ -8410,7 +8449,7 @@ fn populated_members_table_demotes_unlisted_non_human_single_user_owner() {
         }
         assert!(
             s.commit_as(
-                &Caller::new("agent:bot"),
+                &Caller::new("agent:other"),
                 &[],
                 &put_kind_op("a:e2e", "agent_doc", OMITTED_ACTOR),
             )
@@ -8418,7 +8457,7 @@ fn populated_members_table_demotes_unlisted_non_human_single_user_owner() {
             "{tbl} e2e agent_doc"
         );
         let e2e_owner = s.commit_as(
-            &Caller::new("agent:bot"),
+            &Caller::new("agent:other"),
             &[],
             &put_kind_op("o:e2e", "owner_doc", OMITTED_ACTOR),
         );
@@ -8754,17 +8793,34 @@ fn owner_request_provenance_clamped_on_effective_multi_user() {
             .unwrap();
         }
         let eng = Arc::new(DeclarativePolicyEngine::new());
-        let (direct_ok, _) = validate_commit_ctx_with_state(
+        // Owner + Request provenance is clamped uniformly for all N (ADR 0001).
+        let (direct_req, _) = validate_commit_ctx_with_state(
             &eng,
             s.backend().clone(),
             &make_validate_ctx("human:alice", false, CommitPrivilege::Owner, req, None),
             &policy_op("human:alice"),
             |_| None,
         );
-        assert!(direct_ok.is_ok(), "single-user rbac={with_rbac} direct: {direct_ok:?}");
-        let p_ok = commit_prov(&s, "human:alice", req, &policy_op(OMITTED_ACTOR));
-        assert!(p_ok.is_ok(), "single-user rbac={with_rbac} policy: {p_ok:?}");
-        let rc_ok = commit_prov(&s, "human:alice", req, &rc_op("rc:su", "human:alice"));
+        assert!(
+            matches!(direct_req, Err(CommitError::PermissionDenied(_))),
+            "single-user rbac={with_rbac} direct req: {direct_req:?}"
+        );
+        let p_req = commit_prov(&s, "human:alice", req, &policy_op(OMITTED_ACTOR));
+        assert!(
+            matches!(p_req, Err(CommitError::PermissionDenied(_))),
+            "single-user rbac={with_rbac} policy req: {p_req:?}"
+        );
+        let (direct_dir, _) = validate_commit_ctx_with_state(
+            &eng,
+            s.backend().clone(),
+            &make_validate_ctx("human:alice", false, CommitPrivilege::Owner, dir, None),
+            &policy_op("human:alice"),
+            |_| None,
+        );
+        assert!(direct_dir.is_ok(), "single-user rbac={with_rbac} direct dir: {direct_dir:?}");
+        let p_ok = commit_prov(&s, "human:alice", dir, &policy_op(OMITTED_ACTOR));
+        assert!(p_ok.is_ok(), "single-user rbac={with_rbac} policy dir: {p_ok:?}");
+        let rc_ok = commit_prov(&s, "human:alice", dir, &rc_op("rc:su", "human:alice"));
         assert!(rc_ok.is_ok(), "single-user rbac={with_rbac} reaction_catalog: {rc_ok:?}");
     }
 }
@@ -8919,6 +8975,11 @@ fn enabled_rbac_with_cached_bundle_and_no_state_fails_closed() {
         assert!(poll_ready(v.validate(&su_ctx, &[], &note_op, &None)).is_ok());
         assert!(matches!(
             poll_ready(v.validate(&su_ctx, &[], &bad_policy, &None)),
+            Err(CommitError::PermissionDenied(_))
+        ));
+        let su_owner = make_validate_ctx("human:alice", false, CommitPrivilege::Owner, None, None);
+        assert!(matches!(
+            poll_ready(v.validate(&su_owner, &[], &bad_policy, &None)),
             Err(CommitError::Validation(_))
         ));
         let mu_none = make_validate_ctx("human:alice", true, CommitPrivilege::None, None, None);
@@ -8939,9 +9000,14 @@ fn enabled_rbac_with_cached_bundle_and_no_state_fails_closed() {
         assert_eq!(eng.read_authorizer().enforces_rbac(Some(&rf)), Ok(false));
         let v = eng.commit_validator();
         let su_ctx = make_validate_ctx("human:alice", false, CommitPrivilege::None, None, None);
-        assert!(poll_ready(v.validate(&su_ctx, &[], &del_rbac, &None)).is_ok());
         assert!(matches!(
-            poll_ready(v.validate(&su_ctx, &[], &bad_policy, &None)),
+            poll_ready(v.validate(&su_ctx, &[], &del_rbac, &None)),
+            Err(CommitError::PermissionDenied(_))
+        ));
+        let su_owner = make_validate_ctx("human:alice", false, CommitPrivilege::Owner, None, None);
+        assert!(poll_ready(v.validate(&su_owner, &[], &del_rbac, &None)).is_ok());
+        assert!(matches!(
+            poll_ready(v.validate(&su_owner, &[], &bad_policy, &None)),
             Err(CommitError::Validation(_))
         ));
         let mu_owner = make_validate_ctx("human:alice", true, CommitPrivilege::Owner, None, None);
@@ -9205,8 +9271,9 @@ fn direct_validator_probes_effective_multi_user_only_on_policy_writes() {
         }
     }
 
-    // 2. SingleUser human (including human:owner, empty/missing store_members, and state = None)
-    //    succeeds; malformed store_members probe on a policy write fails closed.
+    // 2. Uniform policy-write gate (ADR 0001): `CommitPrivilege::None` is denied even on
+    //    empty/missing store_members; explicit `CommitPrivilege::Owner` succeeds; malformed
+    //    store_members probe on a default-human policy write fails closed.
     for create_empty in [false, true] {
         let s = in_memory_store();
         if create_empty {
@@ -9214,28 +9281,47 @@ fn direct_validator_probes_effective_multi_user_only_on_policy_writes() {
         }
         let eng = Arc::new(DeclarativePolicyEngine::new());
         for who in ["human:alice", "human:owner"] {
-            let ctx = make_validate_ctx(who, false, CommitPrivilege::None, None, None);
+            let unpriv = make_validate_ctx(who, false, CommitPrivilege::None, None, None);
+            let owner_ctx = make_validate_ctx(who, false, CommitPrivilege::Owner, None, None);
             for (op_name, op) in make_policy_ops(who) {
+                let (denied, _) = validate_commit_ctx_with_state(
+                    &eng,
+                    s.backend().clone(),
+                    &unpriv,
+                    std::slice::from_ref(&op),
+                    |_| None,
+                );
+                assert!(
+                    matches!(denied, Err(CommitError::PermissionDenied(_))),
+                    "unpriv empty={create_empty} {who} {op_name}: {denied:?}"
+                );
                 let (res, _) = validate_commit_ctx_with_state(
                     &eng,
                     s.backend().clone(),
-                    &ctx,
+                    &owner_ctx,
                     &[op],
                     |_| None,
                 );
-                assert!(res.is_ok(), "single-user empty={create_empty} {who} {op_name}: {res:?}");
+                assert!(res.is_ok(), "owner empty={create_empty} {who} {op_name}: {res:?}");
             }
         }
         let su_ctx = make_validate_ctx("human:alice", false, CommitPrivilege::None, None, None);
+        let su_owner = make_validate_ctx("human:alice", false, CommitPrivilege::Owner, None, None);
         let del = [CommitOp::DeleteNode {
             id: POLICY_EDGE_RULES.to_string(),
             actor: "human:alice".to_string(),
         }];
-        assert!(poll_ready(eng.commit_validator().validate(&su_ctx, &[], &del, &None)).is_ok());
+        assert!(matches!(
+            poll_ready(eng.commit_validator().validate(&su_ctx, &[], &del, &None)),
+            Err(CommitError::PermissionDenied(_))
+        ));
+        assert!(poll_ready(eng.commit_validator().validate(&su_owner, &[], &del, &None)).is_ok());
+        let def_owner =
+            make_raw_validate_ctx("human:owner", true, CommitPrivilege::Owner, None, None);
         let (bad_res, _) = validate_commit_ctx_with_state(
             &eng,
             s.backend().clone(),
-            &su_ctx,
+            &def_owner,
             &del,
             |k| (k == "table:store_members?limit=1").then(|| Ok(Some(json!({})))),
         );
@@ -9352,7 +9438,9 @@ fn resolve_subject_without_rbac_probes_populated_store_members() {
             }
             let eng = Arc::new(DeclarativePolicyEngine::new());
 
-            // Missing and empty store_members preserve SingleUser Owner parity.
+            // Missing and empty store_members never auto-promote `CommitPrivilege::None`
+            // to Owner; explicit `CommitPrivilege::Owner` succeeds (ADR 0001).
+            let owner_ctx = make_validate_ctx("human:alice", false, CommitPrivilege::Owner, None, None);
             let (missing_res, _) = validate_commit_ctx_with_state(
                 &eng,
                 s.backend().clone(),
@@ -9360,7 +9448,18 @@ fn resolve_subject_without_rbac_probes_populated_store_members() {
                 owner_only_op,
                 |_| None,
             );
-            assert!(missing_res.is_ok(), "disabled={disabled} {doc_label} missing: {missing_res:?}");
+            assert!(
+                matches!(missing_res, Err(CommitError::PermissionDenied(_))),
+                "disabled={disabled} {doc_label} missing unpriv: {missing_res:?}"
+            );
+            let (missing_ok, _) = validate_commit_ctx_with_state(
+                &eng,
+                s.backend().clone(),
+                &owner_ctx,
+                owner_only_op,
+                |_| None,
+            );
+            assert!(missing_ok.is_ok(), "disabled={disabled} {doc_label} missing owner: {missing_ok:?}");
             ensure_members_table(&s);
             let (empty_res, _) = validate_commit_ctx_with_state(
                 &eng,
@@ -9369,7 +9468,10 @@ fn resolve_subject_without_rbac_probes_populated_store_members() {
                 owner_only_op,
                 |_| None,
             );
-            assert!(empty_res.is_ok(), "disabled={disabled} {doc_label} empty: {empty_res:?}");
+            assert!(
+                matches!(empty_res, Err(CommitError::PermissionDenied(_))),
+                "disabled={disabled} {doc_label} empty unpriv: {empty_res:?}"
+            );
 
             // Malformed table:store_members?limit=1 returns Err(CommitError::Backend(_)).
             for bad in [json!({}), json!("bad"), serde_json::Value::Null, json!(7)] {
@@ -10032,11 +10134,13 @@ fn resolve_subject_without_rbac_clamps_default_human_and_preserves_legacy_owner(
                     );
                 }
             }
-            // SingleUser parity: human:owner stays Owner with a single effective-tenancy probe.
-            for (priv_tier, ap) in [
-                (CommitPrivilege::None, None),
-                (CommitPrivilege::Owner, dir),
-                (CommitPrivilege::Owner, req),
+            // Uniform empty-roster parity (ADR 0001): `Owner + Directive` is Owner;
+            // `None` and `Owner + Request` stay Member (human_only ok, owner-only denied),
+            // each with a single effective-tenancy probe.
+            for (priv_tier, ap, is_owner) in [
+                (CommitPrivilege::None, None, false),
+                (CommitPrivilege::Owner, dir, true),
+                (CommitPrivilege::Owner, req, false),
             ] {
                 let ctx = make_raw_validate_ctx("human:owner", false, priv_tier, ap, None);
                 for (op_lbl, ops) in [
@@ -10048,10 +10152,17 @@ fn resolve_subject_without_rbac_clamps_default_human_and_preserves_legacy_owner(
                         validate_commit_ctx_with_state(&eng, s.backend().clone(), &ctx, ops, |_| {
                             None
                         });
-                    assert!(
-                        res.is_ok(),
-                        "disabled={disabled} empty={create_empty} su {priv_tier:?} {ap:?} {op_lbl}: {res:?}"
-                    );
+                    if is_owner || op_lbl == "human_only" {
+                        assert!(
+                            res.is_ok(),
+                            "disabled={disabled} empty={create_empty} su {priv_tier:?} {ap:?} {op_lbl}: {res:?}"
+                        );
+                    } else {
+                        assert!(
+                            matches!(res, Err(CommitError::PermissionDenied(_))),
+                            "disabled={disabled} empty={create_empty} su {priv_tier:?} {ap:?} {op_lbl}: {res:?}"
+                        );
+                    }
                     assert_eq!(count_key(&keys, "node:store:meta"), 1, "su {op_lbl}: {keys:?}");
                     assert_eq!(
                         count_key(&keys, "table:store_members?limit=1"),
@@ -10323,17 +10434,18 @@ fn multi_user_owner_request_downgrades_subject_role_to_member() {
             put_policy(&s, &Caller::store(), POLICY_RBAC, doc).unwrap();
         }
         let eng = Arc::new(DeclarativePolicyEngine::new());
+        // Owner + Request downgrades to Member uniformly for all N (ADR 0001).
         for (ap, mp) in req_pairs {
             let ctx = make_validate_ctx("human:alice", false, CommitPrivilege::Owner, ap, mp);
             let run = |ops: &[CommitOp]| {
                 validate_commit_ctx_with_state(&eng, s.backend().clone(), &ctx, ops, |_| None).0
             };
-            assert!(run(&item_op("human:bob")).is_ok(), "su rbac={with_rbac} spoof");
-            assert!(run(&gated_op("owner_f", "human:alice")).is_ok(), "su rbac={with_rbac} owner_f");
-            assert!(run(&policy_op("human:alice")).is_ok(), "su rbac={with_rbac} policy");
+            assert!(matches!(run(&item_op("human:bob")), Err(CommitError::PermissionDenied(_))), "su rbac={with_rbac} spoof");
+            assert!(matches!(run(&gated_op("owner_f", "human:alice")), Err(CommitError::PermissionDenied(_))), "su rbac={with_rbac} owner_f");
+            assert!(matches!(run(&policy_op("human:alice")), Err(CommitError::PermissionDenied(_))), "su rbac={with_rbac} policy");
             if with_rbac {
-                assert!(run(&put_kind_op("o:1", "owner_doc", "human:alice")).is_ok());
-                assert!(run(&admin_tbl_op).is_ok());
+                assert!(matches!(run(&put_kind_op("o:1", "owner_doc", "human:alice")), Err(CommitError::PermissionDenied(_))));
+                assert!(matches!(run(&admin_tbl_op), Err(CommitError::PermissionDenied(_))));
             }
         }
     }
@@ -10421,7 +10533,7 @@ fn rbac_probes_store_members_tenancy_for_absent_or_custom_members_table() {
                 assert!(matches!(pres, Err(CommitError::PermissionDenied(_))), "{lbl}/{def_p} pol: {pres:?}");
             }
 
-            if t_lbl != "mu_owner" {
+            if !matches!(t_lbl, "mu_owner" | "su_alice") {
                 let alice_r = read_ctx("human:alice", true, false);
                 assert_eq!(authz.allows_owner_only(&alice_r, Some(r)), Ok(false), "{lbl} alice oo");
                 assert_eq!(
@@ -10506,7 +10618,7 @@ fn rbac_probes_store_members_tenancy_for_absent_or_custom_members_table() {
         let authz = eng.read_authorizer();
 
         let owner_ctx =
-            make_raw_validate_ctx("human:owner", false, CommitPrivilege::None, None, None);
+            make_raw_validate_ctx("human:owner", false, CommitPrivilege::Owner, None, None);
         let (cres, keys) = validate_commit_ctx_with_state(
             &eng,
             s.backend().clone(),
@@ -10721,7 +10833,7 @@ fn lease_validator_clamps_multi_user_admin_delete_lazily() {
                 matches!(res, Err(CommitError::PermissionDenied(ref m)) if m.contains("cannot delete lease")),
                 "{lbl} {who} {priv_tier:?} {ap:?}: {res:?}"
             );
-            if ctx_mu || who == "HUMAN:OWNER" {
+            if (ctx_mu && who != "human:owner") || who == "HUMAN:OWNER" {
                 assert!(!has_tenancy_read(&keys), "{lbl} {who} {priv_tier:?}: {keys:?}");
             }
         }
@@ -12947,15 +13059,23 @@ fn hooks_caller_privilege_ceiling_meta_and_single_user_parity() {
             vctx.meta.caller_privilege = Some(CommitPrivilege::None);
             let (direct, _) =
                 validate_commit_ctx_with_state(&eng, s.backend().clone(), &vctx, &policy_op, |_| None);
-            assert!(direct.is_ok(), "su rbac={with_rbac} {tag} direct: {direct:?}");
+            // `meta.caller_privilege = Some(None)` caps policy writes uniformly for all N (ADR 0001).
+            assert!(
+                matches!(direct, Err(CommitError::PermissionDenied(_))),
+                "su rbac={with_rbac} {tag} direct: {direct:?}"
+            );
             let meta = CommitMeta {
                 provenance: prov,
                 caller_privilege: Some(CommitPrivilege::None),
                 ..CommitMeta::default()
             };
-            s.commit_with_meta(&Caller::new("human:alice"), &[], &policy_op, meta.clone())
-                .unwrap_or_else(|e| panic!("su rbac={with_rbac} {tag} policy: {e:?}"));
-            s.commit_with_meta(
+            let pol_res =
+                s.commit_with_meta(&Caller::new("human:alice"), &[], &policy_op, meta.clone());
+            assert!(
+                matches!(pol_res, Err(CommitError::PermissionDenied(_))),
+                "su rbac={with_rbac} {tag} policy: {pol_res:?}"
+            );
+            let rc_res = s.commit_with_meta(
                 &Caller::new("human:alice"),
                 &[],
                 &[CommitOp::TablePut {
@@ -12966,8 +13086,326 @@ fn hooks_caller_privilege_ceiling_meta_and_single_user_parity() {
                     silent: false,
                 }],
                 meta,
-            )
-            .unwrap_or_else(|e| panic!("su rbac={with_rbac} {tag} reaction_catalog: {e:?}"));
+            );
+            assert!(
+                matches!(rc_res, Err(CommitError::PermissionDenied(_))),
+                "su rbac={with_rbac} {tag} reaction_catalog: {rc_res:?}"
+            );
         }
+    }
+}
+
+#[test]
+fn phase1a_uniform_store_roster_and_legacy_rbac_compat() {
+    use impromptu_store::{PolicyRbacDoc, StoreReadFn, StoreRoster};
+
+    // 1. Legacy policy:rbac JSON with `enforce_owner_only_in_multi_user` and `tenancy.mode`
+    //    loads cleanly under `#[serde(deny_unknown_fields)]`, strips the legacy flag on save,
+    //    and still rejects genuinely unknown fields.
+    for (raw, want_owners, want_members) in [
+        (
+            json!({
+                "enabled": true,
+                "enforce_owner_only_in_multi_user": true,
+                "tenancy": { "mode": "single_user", "owner": "human:owner" }
+            }),
+            vec!["human:owner"],
+            vec![],
+        ),
+        (
+            json!({
+                "enabled": true,
+                "enforce_owner_only_in_multi_user": false,
+                "tenancy": {
+                    "mode": "multi_user",
+                    "owners": ["human:alice"],
+                    "members": { "human:bob": "member" }
+                }
+            }),
+            vec!["human:alice"],
+            vec!["human:bob"],
+        ),
+        (
+            json!({
+                "enabled": true,
+                "roster": { "owners": ["human:owner"], "members": {} }
+            }),
+            vec!["human:owner"],
+            vec![],
+        ),
+    ] {
+        let doc: PolicyRbacDoc = serde_json::from_value(raw).unwrap();
+        let roster: StoreRoster = doc.effective_roster().unwrap().into_owned();
+        roster.validate().unwrap();
+        for o in want_owners {
+            assert!(roster.is_owner(o), "{o} in {roster:?}");
+        }
+        for m in want_members {
+            assert_eq!(
+                roster.member_role(m),
+                Some(impromptu_store::PolicyRole::Member),
+                "{m} in {roster:?}"
+            );
+        }
+        assert!(!roster.is_owner("human:stranger"));
+        let saved = serde_json::to_value(&doc).unwrap();
+        assert!(saved.get("enforce_owner_only_in_multi_user").is_none(), "{saved}");
+    }
+    let unknown = serde_json::from_value::<PolicyRbacDoc>(json!({
+        "enabled": true,
+        "definitely_unknown_field": true
+    }));
+    assert!(unknown.is_err(), "deny_unknown_fields must stay active");
+
+    // 2. N = 1 store with explicit `roster: { owners: ["human:owner"] }` denies
+    //    `human:stranger` for Owner reads/writes and rejects omitted / bare `human` callers.
+    let s = in_memory_store();
+    let mut doc = tiered_rbac_doc(None, false);
+    doc["roster"] = json!({ "owners": ["human:owner"] });
+    put_policy(&s, &Caller::store(), POLICY_RBAC, doc).unwrap();
+    let authz = s.declarative_policy_read_authorizer().unwrap();
+    let rf = |req: StoreRead| s.backend().read(req);
+    let r: &StoreReadFn<'_> = &rf;
+    assert_eq!(authz.allows_owner_only(&read_ctx("human:owner", true, false), Some(r)), Ok(true));
+    assert_eq!(authz.allows_owner_only(&read_ctx("human:stranger", true, false), Some(r)), Ok(false));
+    assert!(s
+        .commit_as(&Caller::human_owner(), &[], &put_kind_op("o:1", "owner_doc", OMITTED_ACTOR))
+        .is_ok());
+    assert!(matches!(
+        s.commit_as(
+            &Caller::new("human:stranger"),
+            &[],
+            &put_kind_op("o:2", "owner_doc", OMITTED_ACTOR)
+        ),
+        Err(CommitError::PermissionDenied(_))
+    ));
+    for bad in ["", OMITTED_ACTOR, "human"] {
+        let err = s
+            .backend()
+            .commit_with_meta(
+                bad,
+                &[],
+                &put_kind_op("o:bad", "comment", OMITTED_ACTOR),
+                &CommitMeta::default(),
+            )
+            .expect_err("omitted/bare human caller must fail");
+        assert!(matches!(err, CommitError::PermissionDenied(_)), "{bad:?}: {err:?}");
+    }
+
+    // 3. N = 1 populated `store_members` with explicitly rostered exact `human:owner`
+    //    treats `human:owner` as an ordinary Owner while rejecting `human:OWNER` & `human:stranger`.
+    let n1 = in_memory_store();
+    ensure_members_table(&n1);
+    put_member_row(&n1, "human:owner", "owner", "active");
+    put_member_row(&n1, "human:OWNER", "owner", "active");
+    let mut n1_doc = tiered_rbac_doc(None, true);
+    n1_doc["enforce_owner_only_in_multi_user"] = json!(true);
+    put_policy(&n1, &Caller::store(), POLICY_RBAC, n1_doc).unwrap();
+    let n1_authz = n1.declarative_policy_read_authorizer().unwrap();
+    let n1_rf = |req: StoreRead| n1.backend().read(req);
+    let n1_r: &StoreReadFn<'_> = &n1_rf;
+    assert_eq!(n1_authz.allows_owner_only(&read_ctx("human:owner", true, false), Some(n1_r)), Ok(true));
+    assert_eq!(n1_authz.allows_owner_only(&read_ctx("human:OWNER", true, false), Some(n1_r)), Ok(false));
+    assert_eq!(n1_authz.allows_owner_only(&read_ctx("human:stranger", true, false), Some(n1_r)), Ok(false));
+    assert!(n1
+        .commit_as(&Caller::human_owner(), &[], &put_kind_op("o:n1", "owner_doc", OMITTED_ACTOR))
+        .is_ok());
+    assert!(matches!(
+        n1.commit_as(
+            &Caller::new("human:stranger"),
+            &[],
+            &put_kind_op("o:n1-bad", "owner_doc", OMITTED_ACTOR)
+        ),
+        Err(CommitError::PermissionDenied(_))
+    ));
+
+    // 4. P1-2.1: N = 1 populated `store_members` (`human:owner`) with `policy:rbac` enabled
+    //    and `members_table: None` (or empty `custom_members`) honors rostered exact
+    //    `human:owner` on both reads and writes, while rejecting `human:OWNER` and `human:stranger`.
+    for custom_tbl in [None, Some("custom_members")] {
+        let st = in_memory_store();
+        ensure_members_table(&st);
+        put_member_row(&st, "human:owner", "owner", "active");
+        if let Some(tbl) = custom_tbl {
+            ensure_nullable_members_table(&st, tbl);
+        }
+        let mut rdoc = tiered_rbac_doc(
+            Some(json!({ "mode": "single_user", "owner": "human:owner" })),
+            false,
+        );
+        if let Some(tbl) = custom_tbl {
+            rdoc["members_table"] = json!(tbl);
+        }
+        put_policy(&st, &Caller::store(), POLICY_RBAC, rdoc).unwrap();
+        let az = st.declarative_policy_read_authorizer().unwrap();
+        let rfn = |req: StoreRead| st.backend().read(req);
+        for mu in [false, true] {
+            assert_eq!(az.allows_owner_only(&read_ctx("human:owner", true, mu), Some(&rfn)), Ok(true), "{custom_tbl:?}/{mu}");
+            assert_eq!(az.allows_owner_only(&read_ctx("human:OWNER", true, mu), Some(&rfn)), Ok(false), "{custom_tbl:?}/{mu}");
+            assert_eq!(az.allows_owner_only(&read_ctx("human:stranger", true, mu), Some(&rfn)), Ok(false), "{custom_tbl:?}/{mu}");
+        }
+        let no_read = az.allows_owner_only(&read_ctx("human:owner", true, true), None);
+        if custom_tbl.is_some() {
+            assert!(no_read.is_err(), "{custom_tbl:?}: {no_read:?}");
+        } else {
+            assert_eq!(no_read, Ok(false));
+        }
+        assert!(st
+            .commit_as(&Caller::human_owner(), &[], &put_kind_op("o:nm", "owner_doc", OMITTED_ACTOR))
+            .is_ok());
+        assert!(matches!(
+            st.commit_as(&Caller::new("human:stranger"), &[], &put_kind_op("o:nm2", "owner_doc", OMITTED_ACTOR)),
+            Err(CommitError::PermissionDenied(_))
+        ));
+    }
+
+    // 5. P1-2.2 & P1-2.3: without `policy:rbac`, rostered `human:owner` passes
+    //    `baseline_allows_owner_only` with `ctx.multi_user = true`, passes `resolve_subject_parts`
+    //    with `ctx_multi_user = false`, and when demoted to active `member` stays `Member`
+    //    (not revoked `Guest`).
+    {
+        use impromptu_store::{
+            CommitPrivilege, DeclarativePolicyEngine, StoreServerAuth, StoreSessionAuth,
+        };
+        let st = in_memory_store();
+        ensure_members_table(&st);
+        put_member_row(&st, "human:owner", "owner", "active");
+        ensure_table(&st, "items", "id", &[("id", ColType::Text), ("author", ColType::Text)]);
+        put_policy(
+            &st,
+            &Caller::store(),
+            POLICY_TABLE_RULES,
+            json!({
+                "tables": {
+                    "items": {
+                        "caller_col": "author",
+                        "reject_untrusted_provenance": true
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let az = st.declarative_policy_read_authorizer().unwrap();
+        let rfn = |req: StoreRead| st.backend().read(req);
+        assert_eq!(az.allows_owner_only(&read_ctx("human:owner", true, true), Some(&rfn)), Ok(true));
+        assert_eq!(az.allows_owner_only(&read_ctx("human:owner", true, true), None), Ok(false));
+        assert_eq!(az.allows_owner_only(&read_ctx("human:stranger", true, true), Some(&rfn)), Ok(false));
+
+        let eng = Arc::new(DeclarativePolicyEngine::new());
+        let item = |id: &str, author: &str| {
+            [tbl_put(
+                "items",
+                id,
+                &[("id", SqlVal::Text(id.into())), ("author", SqlVal::Text(author.into()))],
+            )]
+        };
+        let own_ctx = make_raw_validate_ctx("human:owner", false, CommitPrivilege::Owner, None, None);
+        assert!(validate_commit_ctx_with_state(&eng, st.backend().clone(), &own_ctx, &item("i1", "human:bob"), |_| None).0.is_ok());
+
+        put_member_row(&st, "human:owner", "member", "active");
+        let mem_ctx = make_raw_validate_ctx("human:owner", false, CommitPrivilege::None, None, None);
+        assert!(validate_commit_ctx_with_state(&eng, st.backend().clone(), &mem_ctx, &item("i2", "human:owner"), |_| None).0.is_ok());
+        assert!(matches!(
+            validate_commit_ctx_with_state(&eng, st.backend().clone(), &mem_ctx, &item("i3", "human:bob"), |_| None).0,
+            Err(CommitError::PermissionDenied(_))
+        ));
+
+        // P2-3: `for_rostered_principal` accepts exact `human:owner` and rejects `human:OWNER`.
+        let mu_srv = StoreServerAuth::with_secret([0x33u8; 32], None).with_multi_user(true);
+        assert!(StoreSessionAuth::for_rostered_principal(mu_srv.clone(), "human:owner").is_ok());
+        assert!(StoreSessionAuth::for_rostered_principal(mu_srv.clone(), "human:OWNER").is_err());
+        assert!(StoreSessionAuth::for_rostered_principal(mu_srv.clone(), "HUMAN:owner").is_err());
+
+        // P1-3.2: `SessionReadPolicy` with a `multi_user: true` `CommitAuthResolver` allows
+        // exact `human:owner` iff actively rostered in `store_members` (never bypassing on
+        // an unrostered `human:owner` even when the resolver returns `Owner + Directive`).
+        let static_owner_res = impromptu_store::CommitAuthResolver::new(|_, _| {
+            Ok(Some(impromptu_store::CommitCallerAuth {
+                multi_user: true,
+                privilege: CommitPrivilege::Owner,
+                provenance: Some(CommitProvenance::Directive),
+                initiating_principal: None,
+            }))
+        });
+        let res_sess = StoreSessionAuth::for_rostered_principal(
+            mu_srv.with_auth_resolver(static_owner_res),
+            "human:owner",
+        )
+        .unwrap();
+        assert!(res_sess
+            .read_policy()
+            .is_table_readable_for_backend(st.backend().as_ref(), "store_members")
+            .unwrap());
+        let other = in_memory_store();
+        ensure_members_table(&other);
+        put_member_row(&other, "human:alice", "owner", "active");
+        assert!(!res_sess
+            .read_policy()
+            .is_table_readable_for_backend(other.backend().as_ref(), "store_members")
+            .unwrap());
+    }
+
+    // 6. P2-2 & P2-3: `normalize_policy_rbac_body` / `normalize_roster` overlap + conflict
+    //    validation, and `resolve_solo_seed_owner_from_rbac` rejects `human:OWNER`.
+    {
+        use impromptu_store::policy::{normalize_policy_rbac_body, resolve_solo_seed_owner_from_rbac};
+        let mut redundant = json!({
+            "enabled": true,
+            "tenancy": {
+                "mode": "multi_user",
+                "owners": ["human:alice"],
+                "members": { "human:alice": "owner", "human:bob": "member" }
+            }
+        });
+        assert_eq!(normalize_policy_rbac_body(&mut redundant), Ok(true));
+        assert_eq!(redundant["roster"]["members"], json!({ "human:bob": "member" }));
+
+        let mut overlap = json!({
+            "enabled": true,
+            "tenancy": {
+                "mode": "multi_user",
+                "owners": ["human:alice"],
+                "members": { "human:alice": "member" }
+            }
+        });
+        assert!(normalize_policy_rbac_body(&mut overlap).is_err());
+
+        let mut conflict = json!({
+            "enabled": true,
+            "roster": { "owners": ["human:alice"] },
+            "tenancy": { "mode": "single_user", "owner": "human:bob" }
+        });
+        assert!(normalize_policy_rbac_body(&mut conflict).is_err());
+
+        let mut overlap_doc: PolicyRbacDoc = serde_json::from_value(json!({
+            "enabled": true,
+            "tenancy": {
+                "mode": "multi_user",
+                "owners": ["human:alice"],
+                "members": { "human:ALICE": "admin" }
+            }
+        }))
+        .unwrap();
+        assert!(overlap_doc.normalize_roster().is_err());
+        assert!(overlap_doc.tenancy.is_some());
+
+        assert_eq!(
+            resolve_solo_seed_owner_from_rbac(Some(&json!({
+                "tenancy": { "mode": "single_user", "owner": "human:OWNER" }
+            }))),
+            None
+        );
+        assert_eq!(
+            resolve_solo_seed_owner_from_rbac(Some(&json!({
+                "roster": { "owners": ["human:OWNER"] }
+            }))),
+            None
+        );
+        assert_eq!(
+            resolve_solo_seed_owner_from_rbac(Some(&json!({
+                "tenancy": { "mode": "single_user", "owner": "human:owner" }
+            }))),
+            Some("human:owner".to_string())
+        );
     }
 }

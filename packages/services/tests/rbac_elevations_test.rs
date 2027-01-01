@@ -7348,10 +7348,15 @@ async fn m2_2a10_case_insensitive_default_owner_backend_errors_and_single_user_p
                 .unwrap_or_else(|| panic!("shared={shared_meta}: populated roster must reject {who} as owner"));
             assert!(err.starts_with(PERMISSION_DENIED_PREFIX), "shared={shared_meta} {who}: {err}");
             let auth = resolver.resolve(store.backend().as_ref(), who).unwrap().unwrap();
+            let want = if who == "human:owner" {
+                (CommitPrivilege::Owner, Some(CommitProvenance::Directive))
+            } else {
+                (CommitPrivilege::None, Some(CommitProvenance::UntrustedData))
+            };
             assert_eq!(
                 (auth.privilege, auth.provenance),
-                (CommitPrivilege::None, Some(CommitProvenance::UntrustedData)),
-                "shared={shared_meta}: resolve_human_tier must reject {who} on populated roster"
+                want,
+                "shared={shared_meta}: resolve_human_tier for {who} on populated roster"
             );
         }
         if shared_meta {
@@ -8681,8 +8686,9 @@ async fn rbac_tenancy_from_members_omits_default_human_and_rejects_corrupt_rows(
         body: json!({"body": "hi"}),
     };
 
+    // Exact `human:owner` is honored as an ordinary rostered member (ADR 0001);
+    // all non-canonical case/whitespace variants remain omitted.
     let variants = [
-        ("human:owner", "human:owner"),
         ("human:OWNER", "human:OWNER"),
         ("HUMAN:Owner", "HUMAN:Owner"),
         (" human:owner ", " human:owner "),

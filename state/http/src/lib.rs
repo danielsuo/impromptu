@@ -42,10 +42,11 @@ pub use audit_export::{
 };
 pub use auth::{
     digest_bearer_token, ensure_auth_dir_and_instance_id, generate_instance_id,
-    validate_auth_dir_outside_stores, AuthBackend, AuthCredential, AuthError, AuthScope,
-    AuthTransport, AuthenticatedIdentity, DenyAllAuthBackend, DigestTokenAuthBackend,
-    HmacTokenAuthBackend, Principal, PrincipalKind, TokenGrant, DEVICE_COOKIE_NAME,
-    HOST_DEVICE_COOKIE_NAME, HOST_SESSION_COOKIE_NAME, PRINCIPAL_HEADER, SESSION_COOKIE_NAME,
+    resolve_loopback_auto_bearer_owner, validate_auth_dir_outside_stores, AuthBackend,
+    AuthCredential, AuthError, AuthScope, AuthTransport, AuthenticatedIdentity,
+    DenyAllAuthBackend, DigestTokenAuthBackend, HmacTokenAuthBackend, LoopbackAutoBearerRequest,
+    Principal, PrincipalKind, TokenGrant, DEVICE_COOKIE_NAME, HOST_DEVICE_COOKIE_NAME,
+    HOST_SESSION_COOKIE_NAME, PRINCIPAL_HEADER, SESSION_COOKIE_NAME,
 };
 pub use auth_exchange::{
     mint_capability_token, verify_capability_token, CapabilityTokenClaims, ExchangeTokenRequest,

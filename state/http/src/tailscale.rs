@@ -3069,6 +3069,7 @@ mod tests {
             relay_hub: Arc::new(RelayHub::new()),
             push: None,
             oidc: None,
+            loopback_auto_bearer: false,
             shutdown: CancellationToken::new(),
             config: Arc::new(config),
         }

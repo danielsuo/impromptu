@@ -196,12 +196,21 @@ pub(crate) fn sqlite_ensure_table_tx(
     conn: &mut Connection,
     spec: &TableSpec,
 ) -> Result<EnsuredTableSpec, String> {
-    crate::backend::validate_noncore_table(&spec.name)?;
-    spec.validate()?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sq("ensure_table tx"))?;
-    let prev_entry = load_persisted_table_spec_entry(&tx, &spec.name)?;
+    let ensured = sqlite_ensure_table_in_tx(&tx, spec)?;
+    tx.commit().map_err(sq("ensure_table commit"))?;
+    Ok(ensured)
+}
+
+pub(crate) fn sqlite_ensure_table_in_tx(
+    tx: &Transaction<'_>,
+    spec: &TableSpec,
+) -> Result<EnsuredTableSpec, String> {
+    crate::backend::validate_noncore_table(&spec.name)?;
+    spec.validate()?;
+    let prev_entry = load_persisted_table_spec_entry(tx, &spec.name)?;
     let mut existing = HashMap::new();
     let mut pk_cols: Vec<(i64, String)> = Vec::new();
     {
@@ -252,7 +261,7 @@ pub(crate) fn sqlite_ensure_table_tx(
                 spec.name, spec.primary_key
             ));
         }
-        let physical = sqlite_introspect_table(&tx, &spec.name)?
+        let physical = sqlite_introspect_table(tx, &spec.name)?
             .ok_or_else(|| format!("schema drift on '{}': missing table_info", spec.name))?;
         let declared = match prev_entry.as_ref() {
             Some((_, prev)) => merge_table_spec_additive(prev, spec)?,
@@ -325,11 +334,10 @@ pub(crate) fn sqlite_ensure_table_tx(
         );
         tx.execute_batch(&sql).map_err(sq("create index"))?;
     }
-    persist_table_spec_meta(&tx, prev_entry.as_ref().map(|(raw, _)| raw.as_str()), &declared)?;
+    persist_table_spec_meta(tx, prev_entry.as_ref().map(|(raw, _)| raw.as_str()), &declared)?;
     if ddl_changed {
-        bump_schema_version_conn(&tx)?;
+        bump_schema_version_conn(tx)?;
     }
-    tx.commit().map_err(sq("ensure_table commit"))?;
     Ok(EnsuredTableSpec { spec: effective, fully_declared })
 }
 

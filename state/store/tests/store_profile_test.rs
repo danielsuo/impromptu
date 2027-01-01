@@ -559,6 +559,8 @@ fn m1_3a_loopback_target_and_resolve_store_profile_edge_cases() {
         flag.store(false, Ordering::SeqCst);
     }
     seed_store_member(&st, "human:alice", "owner", "active");
+    assert_eq!(resolve_store_profile(&st, true, true, None, Some(personal)), personal);
+    seed_store_member(&st, "human:bob", "member", "active");
     assert_eq!(resolve_store_profile(&st, true, true, None, Some(personal)), shared);
 
     // from_config_with_opener runs resolve_store_profile strictly after verify_pinned_store_uid.
@@ -650,6 +652,8 @@ fn m1_3g_tenancy_object_and_try_resolve_store_profile() {
 
     assert_eq!(try_resolve_store_profile(&st, true, true, None, None), Ok(personal));
     seed_store_member(&st, "human:alice", "owner", "active");
+    assert_eq!(try_resolve_store_profile(&st, true, true, None, Some(personal)), Ok(personal));
+    seed_store_member(&st, "human:bob", "member", "active");
     assert_eq!(try_resolve_store_profile(&st, true, true, None, Some(personal)), Ok(shared));
 }
 
@@ -829,6 +833,10 @@ fn m1_3g_adapter_single_startup_probe_and_with_profiles_override() {
     }
     seed_store_member(&att_st, "human:alice", "owner", "active");
     att_spy.reset_counts();
+    assert_eq!(reg_attached(), json!("personal"));
+    assert_eq!(att_spy.reads(), (1, 1));
+    seed_store_member(&att_st, "human:bob", "member", "active");
+    att_spy.reset_counts();
     assert_eq!(reg_attached(), json!("shared"));
     assert_eq!(att_spy.reads(), (1, 1));
 }
@@ -930,6 +938,7 @@ async fn m1_3a_watcher_loopback_primary_live_flip_and_shared_node_put_fallback()
 
         if flip_via_member {
             seed_store_member(&st, "human:alice", "owner", "active");
+            seed_store_member(&st, "human:bob", "member", "active");
         } else {
             put_store_meta(&st, json!({"multi_user": true}));
         }
@@ -1252,37 +1261,38 @@ async fn m1_3g_watcher_seq_gap_filtered_store_members_live_flip() {
             }
             spy.reset_counts();
             seed_store_member(&st, "human:alice", "owner", "active");
-            assert_eq!(st.head_seq().unwrap(), 2);
+            seed_store_member(&st, "human:bob", "member", "active");
+            assert_eq!(st.head_seq().unwrap(), 3);
 
             if deferred {
-                // seq = 3 is unmatched: clears cached Personal with 0 probe reads on that tick.
-                st.emit_event(&alice, "noise", "agent:lead", Some(json!({"n": 3}))).unwrap();
-                assert_eq!(st.head_seq().unwrap(), 3);
-                wait_until(&format!("{label}: cursor past seq 3"), || {
-                    spy.max_since_seq.load(Ordering::SeqCst) >= 3
+                // seq = 4 is unmatched: clears cached Personal with 0 probe reads on that tick.
+                st.emit_event(&alice, "noise", "agent:lead", Some(json!({"n": 4}))).unwrap();
+                assert_eq!(st.head_seq().unwrap(), 4);
+                wait_until(&format!("{label}: cursor past seq 4"), || {
+                    spy.max_since_seq.load(Ordering::SeqCst) >= 4
                 })
                 .await;
                 assert!(q.pop_where(|_| true).is_none(), "{label}");
                 assert_eq!(spy.reads(), (0, 0), "{label}: unmatched gap tick must not probe");
-                assert!(spy.batches().contains(&(1, vec![3])), "{label}: {:?}", spy.batches());
+                assert!(spy.batches().contains(&(1, vec![4])), "{label}: {:?}", spy.batches());
 
-                // seq = 4 is contiguous with cur = 3, yet must re-probe and emit Shared.
+                // seq = 5 is contiguous with cur = 4, yet must re-probe and emit Shared.
+                st.emit_event(&alice, "msg", "agent:lead", dir_payload()).unwrap();
+                assert_eq!(st.head_seq().unwrap(), 5);
+                let wo_flip = recv_one(&q).await;
+                assert_eq!(wo_flip.origin_profile, "shared", "{label}");
+                assert_eq!(wo_flip.provenance, WakeProvenance::Request, "{label}");
+                assert_eq!(spy.reads(), (1, 1), "{label}");
+                assert!(spy.batches().contains(&(4, vec![5])), "{label}: {:?}", spy.batches());
+            } else {
+                // seq = 4 matches on the same tick as the 1 -> 4 gap.
                 st.emit_event(&alice, "msg", "agent:lead", dir_payload()).unwrap();
                 assert_eq!(st.head_seq().unwrap(), 4);
                 let wo_flip = recv_one(&q).await;
                 assert_eq!(wo_flip.origin_profile, "shared", "{label}");
                 assert_eq!(wo_flip.provenance, WakeProvenance::Request, "{label}");
                 assert_eq!(spy.reads(), (1, 1), "{label}");
-                assert!(spy.batches().contains(&(3, vec![4])), "{label}: {:?}", spy.batches());
-            } else {
-                // seq = 3 matches on the same tick as the 1 -> 3 gap.
-                st.emit_event(&alice, "msg", "agent:lead", dir_payload()).unwrap();
-                assert_eq!(st.head_seq().unwrap(), 3);
-                let wo_flip = recv_one(&q).await;
-                assert_eq!(wo_flip.origin_profile, "shared", "{label}");
-                assert_eq!(wo_flip.provenance, WakeProvenance::Request, "{label}");
-                assert_eq!(spy.reads(), (1, 1), "{label}");
-                assert!(spy.batches().contains(&(1, vec![3])), "{label}: {:?}", spy.batches());
+                assert!(spy.batches().contains(&(1, vec![4])), "{label}: {:?}", spy.batches());
             }
 
             // Follow-up wake: Err("permission denied") stays fail-closed (and clamps unstamped
@@ -1920,7 +1930,7 @@ async fn m2_2a25_watcher_shared_store_actor_node_revocation() {
         ("human:guest", "guest", "active"),
         ("human:susp", "member", "suspended"),
         ("human:rev", "admin", "revoked"),
-        ("human:owner", "owner", "active"),
+        ("human:OWNER", "owner", "active"),
     ] {
         seed_store_member(&st, p, r, s);
     }
@@ -1934,6 +1944,7 @@ async fn m2_2a25_watcher_shared_store_actor_node_revocation() {
         ("human:rev", WakeProvenance::UntrustedData),
         ("human:unlisted", WakeProvenance::UntrustedData),
         ("human:owner", WakeProvenance::UntrustedData),
+        ("human:OWNER", WakeProvenance::UntrustedData),
         ("agent:guest--bot", WakeProvenance::UntrustedData),
         ("agent:team-bot", WakeProvenance::Request),
     ];

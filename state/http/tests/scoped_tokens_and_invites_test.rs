@@ -2172,11 +2172,11 @@ async fn ec3_revocation_last_owner_toctou_malformed_rows_and_caller_revocation()
         handle.shutdown().await.unwrap();
     }
 
-    // Trimmed `" Owner "` / `" active "` is honored; `human:owner` never counts as surviving.
+    // Trimmed `" Owner "` / `" active "` is honored; non-canonical `human:OWNER` never counts as surviving.
     {
         let clock = Arc::new(AtomicI64::new(epoch_now_ms()));
         let fb = FaultBackend::new();
-        seed_member_raw(&fb.inner, "human:owner", "owner", "active");
+        seed_member_raw(&fb.inner, "human:OWNER", "owner", "active");
         seed_member_raw(&fb.inner, "human:owner1", "owner", "active");
         seed_member_raw(&fb.inner, "human:owner2", " Owner ", " active ");
         let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
@@ -3932,7 +3932,7 @@ async fn m3_2e_ec1_directive_consume_revocation_flip_controller_and_500() {
                 seed_member_raw(&fb.inner, "human:bob", "member", "active");
             }
             "seed_members_raw_owner" => {
-                seed_member_raw(&fb.inner, "human:owner", "owner", "active");
+                seed_member_raw(&fb.inner, "human:OWNER", "owner", "active");
                 seed_member_raw(&fb.inner, "human:bob", "member", "active");
             }
             "server_multi_user" => {
@@ -4012,7 +4012,6 @@ async fn m3_2e_ec2_mint_endpoints_enforce_node_revocation_and_event_seq() {
     seed_member_raw(&fb.inner, "human:coowner", "owner", "active");
     seed_member_raw(&fb.inner, "human:alice", "member", "active");
     seed_member_raw(&fb.inner, "human:bob", "member", "active");
-    seed_member_raw(&fb.inner, "human:owner", "owner", "active");
     seed_member_raw(&fb.inner, "human:OWNER", "owner", "active");
     seed_member_raw(&fb.inner, "agent:bot", "owner", "active");
     seed_member_raw(&fb.inner, "store", "owner", "active");

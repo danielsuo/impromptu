@@ -615,6 +615,27 @@ pub fn validate_commit_inputs(pre: &[Precondition], ops: &[CommitOp]) -> Result<
     Ok(())
 }
 
+/// Validates a canonical commit caller/actor principal unconditionally for all `N`,
+/// rejecting empty, [`OMITTED_ACTOR`], and bare `"human"` (case-insensitively)
+/// while allowing explicit canonical `human:<id>` (including `human:owner`),
+/// `agent:<id>`, and `store` (ADR 0001 §4.1).
+pub fn validate_caller_principal(field: &str, raw: &str) -> Result<String, CommitError> {
+    let t = raw.trim();
+    if t.is_empty() || t == OMITTED_ACTOR {
+        return Err(CommitError::PermissionDenied(format!(
+            "permission denied: {field} is required"
+        )));
+    }
+    if t.eq_ignore_ascii_case("human") {
+        return Err(CommitError::PermissionDenied(format!(
+            "permission denied: bare 'human' {field} is forbidden"
+        )));
+    }
+    canonical_caller_principal(t).map_err(CommitError::Validation)
+}
+
+// Phase 1b deletion: legacy multi-user principal validator that additionally
+// forbids `DEFAULT_HUMAN_PRINCIPAL`; replace with `validate_caller_principal`.
 pub fn validate_multi_user_principal(field: &str, raw: &str) -> Result<String, CommitError> {
     let t = raw.trim();
     if t.is_empty() || t == OMITTED_ACTOR {

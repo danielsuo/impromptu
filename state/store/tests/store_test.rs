@@ -2836,9 +2836,9 @@ fn m0_2_multi_user_store_rejects_omitted_bare_human_and_owner_preserves_store_an
         )
         .expect("SingleUser direct backend omitted-actor commit must keep working");
     assert_eq!(single.node_get("solo-2").unwrap().unwrap().owner, DEFAULT_HUMAN_PRINCIPAL);
-    for (idx, empty_caller) in ["", OMITTED_ACTOR].into_iter().enumerate() {
+    for (idx, empty_caller) in ["", OMITTED_ACTOR, "human"].into_iter().enumerate() {
         let id = format!("solo-meta-{idx}");
-        single
+        let err = single
             .backend()
             .commit_with_meta(
                 empty_caller,
@@ -2851,8 +2851,9 @@ fn m0_2_multi_user_store_rejects_omitted_bare_human_and_owner_preserves_store_an
                 }],
                 &CommitMeta::default(),
             )
-            .unwrap();
-        assert_eq!(single.node_get(&id).unwrap().unwrap().owner, DEFAULT_HUMAN_PRINCIPAL);
+            .expect_err("omitted and bare human callers must be rejected for all N");
+        assert!(matches!(err, CommitError::PermissionDenied(_)), "{empty_caller:?}: {err:?}");
+        assert!(single.node_get(&id).unwrap().is_none());
     }
 
     // 4. set_multi_user is idempotent (no redundant commit/head_seq bump), preserves
@@ -3050,7 +3051,7 @@ fn m0_2_multi_user_store_rejects_omitted_bare_human_and_owner_preserves_store_an
     assert_eq!(merged.body["profile"], "shared");
     assert_eq!(merged.body["display_name"], "Concurrent");
 
-    // 6. SQLite: empty/OMITTED_ACTOR SingleUser fallback + malformed store:meta JSON fails closed.
+    // 6. SQLite: empty/OMITTED_ACTOR/bare-human callers rejected + malformed store:meta JSON fails closed.
     #[cfg(feature = "sqlite")]
     {
         use impromptu_store::{SqliteBackend, StoreBackend};
@@ -3058,21 +3059,23 @@ fn m0_2_multi_user_store_rejects_omitted_bare_human_and_owner_preserves_store_an
         let db = tmp.path().join("meta_corrupt.db");
         let sq = Arc::new(SqliteBackend::open(&db).unwrap());
         let sq_store = Store::from_backend_unhooked(sq.clone());
-        for (idx, empty_caller) in ["", OMITTED_ACTOR].into_iter().enumerate() {
+        for (idx, empty_caller) in ["", OMITTED_ACTOR, "human"].into_iter().enumerate() {
             let id = format!("sq-solo-{idx}");
-            sq.commit_with_meta(
-                empty_caller,
-                &[],
-                &[CommitOp::PutNode {
-                    id: Some(id.clone()),
-                    tags: vec!["note".into()],
-                    owner: OMITTED_ACTOR.into(),
-                    body: json!({}),
-                }],
-                &CommitMeta::default(),
-            )
-            .unwrap();
-            assert_eq!(sq_store.node_get(&id).unwrap().unwrap().owner, DEFAULT_HUMAN_PRINCIPAL);
+            let err = sq
+                .commit_with_meta(
+                    empty_caller,
+                    &[],
+                    &[CommitOp::PutNode {
+                        id: Some(id.clone()),
+                        tags: vec!["note".into()],
+                        owner: OMITTED_ACTOR.into(),
+                        body: json!({}),
+                    }],
+                    &CommitMeta::default(),
+                )
+                .expect_err("omitted and bare human callers must be rejected on SQLite");
+            assert!(matches!(err, CommitError::PermissionDenied(_)), "{empty_caller:?}: {err:?}");
+            assert!(sq_store.node_get(&id).unwrap().is_none());
         }
         assert!(sq_store.set_multi_user(true).unwrap());
         let raw_conn = rusqlite::Connection::open(&db).unwrap();
@@ -7452,6 +7455,8 @@ mod m2_2a25_store_auth_tests {
         }
 
         // Populate store_members (no store:meta, no CommitAuthResolver).
+        // Exact `human:owner` is left unrostered here so it stays untrusted;
+        // case-variant `human:OWNER` stays untrusted even when raw-seeded.
         for (p, r, s) in [
             ("human:alice", "owner", "active"),
             ("human:carol", "admin", "active"),
@@ -7459,7 +7464,6 @@ mod m2_2a25_store_auth_tests {
             ("human:guest", "guest", "active"),
             ("human:susp", "owner", "suspended"),
             ("human:rev", "admin", "revoked"),
-            ("human:owner", "owner", "active"),
             ("human:OWNER", "owner", "active"),
         ] {
             be.seed_member(p, r, s);
@@ -7740,21 +7744,25 @@ mod m2_2a25_store_auth_tests {
             ("human:bob", "member", "active"),
             ("human:guest", "guest", "active"),
             ("human:susp", "owner", "suspended"),
-            ("human:owner", "owner", "active"),
             ("human:OWNER", "owner", "active"),
         ] {
             be.seed_member(p, r, s);
         }
-        for def_p in ["human:owner", "human:OWNER"] {
+        // Unrostered exact `human:owner` (O(1) ?pk= miss) and raw-seeded case-variant
+        // `human:OWNER` (no ?pk= lookup) are both rejected with 0 actor/meta node reads.
+        for (def_p, want_tables) in [
+            ("human:owner", vec!["table:store_members?limit=1", "table:store_members?pk=human%3Aowner"]),
+            ("human:OWNER", vec!["table:store_members?limit=1"]),
+        ] {
             be.set_override(def_p, NodeOverride::Node(raw_node(def_p, &["role:owner"], false)));
             keys.lock().unwrap().clear();
             let err = pw
                 .validate_commit_async(def_p, &[], &[tool_put(def_p, "tool:no")], &empty_tags, &sf)
                 .await
-                .expect_err("default human must be rejected");
+                .expect_err("unrostered or non-canonical default human must be rejected");
             assert!(matches!(err, CommitError::PermissionDenied(_)), "{def_p}: {err:?}");
             let got = keys.lock().unwrap().clone();
-            assert_eq!(table_keys(&got), vec!["table:store_members?limit=1"], "{def_p}: {got:?}");
+            assert_eq!(table_keys(&got), want_tables, "{def_p}: {got:?}");
             assert!(!got.contains(&format!("node:{def_p}")), "{def_p}: {got:?}");
             assert!(!got.contains(&format!("node:{STORE_META_NODE_ID}")), "{def_p}: {got:?}");
         }

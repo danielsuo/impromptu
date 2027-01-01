@@ -2006,12 +2006,16 @@ async fn audit_export_enforces_peer_scope_is_active_live_revocation_and_multi_us
         store.set_multi_user(false).expect("reset single user");
     }
 
-    // Populated store_members flipped after middleware (SingleUser store:meta): human:owner &
-    // human:OWNER -> 403 even if seeded as active owner in store_members.
+    // Populated store_members flipped after middleware (SingleUser store:meta): exact
+    // rostered active `human:owner` succeeds (200, ADR 0001), while `human:OWNER` -> 403
+    // even if seeded as active owner in store_members.
     store
         .ensure_table_spec(&store_members_spec())
         .expect("store_members");
-    for (tok, principal) in [("default-tok", "human:owner"), ("upper-tok", "human:OWNER")] {
+    for (tok, principal, want) in [
+        ("default-tok", "human:owner", StatusCode::OK),
+        ("upper-tok", "human:OWNER", StatusCode::FORBIDDEN),
+    ] {
         let store_for_hook = store.clone();
         auth.set_is_active(Some(Box::new(move |_| {
             seed_member(&store_for_hook, principal, "owner", "active", None);
@@ -2023,11 +2027,7 @@ async fn audit_export_enforces_peer_scope_is_active_live_revocation_and_multi_us
             .send()
             .await
             .unwrap();
-        assert_eq!(
-            r.status(),
-            StatusCode::FORBIDDEN,
-            "{tok} must fail 403 on populated store_members"
-        );
+        assert_eq!(r.status(), want, "{tok} on populated store_members");
         auth.set_is_active(None);
         let static_r = client
             .get(format!("{}/api/v1/audit/export", handle.base_url()))
@@ -2035,7 +2035,7 @@ async fn audit_export_enforces_peer_scope_is_active_live_revocation_and_multi_us
             .send()
             .await
             .unwrap();
-        assert_eq!(static_r.status(), StatusCode::FORBIDDEN);
+        assert_eq!(static_r.status(), want);
         store
             .commit_as(
                 &Caller::store(),

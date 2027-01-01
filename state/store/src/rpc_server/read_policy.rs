@@ -1214,14 +1214,11 @@ impl SessionReadPolicy {
             Some((ctx, authz)) => {
                 let rf = |r| backend.read(r);
                 let active = authz.enforces_rbac(Some(&rf)).map_err(internal_err)?;
-                if (*multi_user && !active)
-                    || !authz.allows_owner_only(&ctx, Some(&rf)).map_err(internal_err)?
-                {
+                if !authz.allows_owner_only(&ctx, Some(&rf)).map_err(internal_err)? {
                     return Ok(false);
                 }
                 active
             }
-            None if *multi_user => return Ok(false),
             None => false,
         };
         if let Some((_, cached)) = memo.get().filter(|(r, _)| *r == active_rbac) {
@@ -1230,14 +1227,14 @@ impl SessionReadPolicy {
         let who = bound.trim();
         let allowed = match resolve_store_members_caller_auth(backend, who).map_err(internal_err)? {
             Some(a) => {
-                !who.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
-                    && a.privilege == CommitPrivilege::Owner
+                a.privilege == CommitPrivilege::Owner
                     && a.provenance == Some(CommitProvenance::Directive)
                     && !read_active_node(backend, who)?.is_some_and(|n| node_is_revoked(&n))
             }
             None => {
                 active_rbac
-                    || !is_multi_user_backend(backend).map_err(|e| internal_err(e.to_string()))?
+                    || (!*multi_user
+                        && !is_multi_user_backend(backend).map_err(|e| internal_err(e.to_string()))?)
             }
         };
         memo.set(Some((active_rbac, allowed)));
@@ -1353,22 +1350,33 @@ impl SessionReadPolicy {
             .map(|r| r.resolve(backend, bound).map_err(internal_err))
             .transpose()?
             .flatten();
-        let sm_auth = if res_auth.as_ref().is_some_and(|a| a.multi_user) {
+        let bound_trim = bound.trim();
+        let res_is_mu = res_auth.as_ref().is_some_and(|a| a.multi_user);
+        let needs_default_sm_probe = bound_trim == DEFAULT_HUMAN_PRINCIPAL
+            || (is_agent_principal(bound)
+                && owned_agent_namespace_owner(bound).as_deref() == Some(DEFAULT_HUMAN_PRINCIPAL));
+        let sm_auth = if res_is_mu && !needs_default_sm_probe {
             None
         } else {
             resolve_store_members_caller_auth(backend, bound).map_err(internal_err)?
         };
         let is_mu = *multi_user
-            || res_auth.as_ref().is_some_and(|a| a.multi_user)
+            || res_is_mu
             || sm_auth.is_some()
             || is_multi_user_backend(backend).map_err(|e| internal_err(e.to_string()))?;
         if !is_mu {
             return Ok(PrincipalAccess::SingleUser);
         }
+        let default_sm_trusted = sm_auth.as_ref().is_some_and(|a| {
+            a.provenance
+                .is_some_and(|p| p != CommitProvenance::UntrustedData)
+        });
         let cache_sm = resolver.is_none() && sm_auth.is_some();
         let auth = res_auth.filter(|a| a.multi_user).or(sm_auth);
+        let unrostered_default_human = bound_trim.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+            && (bound_trim != DEFAULT_HUMAN_PRINCIPAL || !default_sm_trusted);
         let untrusted_human = *is_human
-            && (bound.trim().eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+            && (unrostered_default_human
                 || auth.as_ref().is_some_and(|a| {
                     a.provenance.unwrap_or(CommitProvenance::UntrustedData)
                         == CommitProvenance::UntrustedData
@@ -1397,9 +1405,9 @@ impl SessionReadPolicy {
         } else if is_agent_principal(bound) {
             if let Some(ctrl) = owned_agent_namespace_owner(bound) {
                 let cnode = read_active_node(backend, &ctrl)?;
-                if cnode.as_ref().is_some_and(node_is_revoked)
-                    || ctrl.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
-                {
+                let unrostered_default_ctrl = ctrl.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+                    && (ctrl != DEFAULT_HUMAN_PRINCIPAL || !default_sm_trusted);
+                if cnode.as_ref().is_some_and(node_is_revoked) || unrostered_default_ctrl {
                     PrincipalAccess::Restricted
                 } else {
                     let prov = match auth.as_ref().and_then(|a| a.provenance) {

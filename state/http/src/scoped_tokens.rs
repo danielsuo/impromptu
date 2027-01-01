@@ -13,7 +13,8 @@ pub(crate) use revocation::{
 
 use crate::auth::{
     ct_eq, is_hex128, is_multi_user_store_meta, lookup_store_member_row,
-    principal_node_revoked_reason, AuthBackend, AuthContext, AuthCredential, AuthError, AuthScope,
+    principal_node_revoked_reason, require_principal_or_rostered_default, AuthBackend, AuthContext,
+    AuthCredential, AuthError, AuthScope,
     AuthTransport, AuthenticatedIdentity, Principal, NOT_ACTIVE_MEMBER_REASON,
 };
 use crate::config::ApiError;
@@ -705,7 +706,7 @@ fn require_active_owned_agent_controller(
     let Some(ctrl) = owned_agent_namespace_owner(agent_principal) else {
         return Ok(());
     };
-    require_multi_user_principal("agent controller", &ctrl)?;
+    require_principal_or_rostered_default(backend, true, "agent controller", &ctrl)?;
     let active_ctrl = lookup_store_member_row(backend, &ctrl)
         .map_err(|_| ApiError::internal())?
         .is_some_and(|(role, status)| status == "active" && role_permits_child_agent(&role));
@@ -1200,7 +1201,7 @@ impl ScopedTokenStore {
         };
         let (has_members, effective_mu) = ctx.resolve_tenancy()?;
         if effective_mu {
-            require_multi_user_principal("parent principal", human_id)?;
+            require_principal_or_rostered_default(backend, has_members, "parent principal", human_id)?;
         }
         let member_role = if has_members {
             let Some((role, status)) =
@@ -1464,7 +1465,7 @@ impl ScopedTokenStore {
         }
         let (has_members, effective_mu) = ctx.resolve_tenancy()?;
         if effective_mu {
-            require_multi_user_principal("issuer principal", owner_id)?;
+            require_principal_or_rostered_default(backend, has_members, "issuer principal", owner_id)?;
         }
         if has_members {
             let Some((role, status)) =
@@ -1516,7 +1517,12 @@ impl ScopedTokenStore {
             };
             let ev_actor = ev.actor.trim();
             if has_members {
-                let canon_actor = require_multi_user_principal("trigger event actor", ev_actor)?;
+                let canon_actor = require_principal_or_rostered_default(
+                    backend,
+                    true,
+                    "trigger event actor",
+                    ev_actor,
+                )?;
                 let parsed_actor = Principal::parse(&canon_actor).map_err(|_| {
                     ApiError::forbidden_reason(
                         "cannot mint Directive token for non-owner trigger event",
@@ -1681,7 +1687,12 @@ impl ScopedTokenStore {
         }
         let (has_members, effective_mu) = ctx.resolve_tenancy()?;
         if effective_mu {
-            require_multi_user_principal("initiating principal", &rec_init)?;
+            require_principal_or_rostered_default(
+                backend,
+                has_members,
+                "initiating principal",
+                &rec_init,
+            )?;
             require_multi_user_principal("agent principal", &rec_agent)?;
         }
         if has_members {

@@ -2983,6 +2983,43 @@ impl DeviceAuthStore {
         platform: Option<&str>,
         tailscale_login: Option<String>,
     ) -> Result<WebCookieBundle, DeviceAuthError> {
+        self.issue_direct_web_cookies_inner(
+            principal,
+            scope,
+            device_label,
+            platform,
+            tailscale_login,
+            true,
+        )
+    }
+
+    /// Provisions a paired browser device + short-lived session cookie pair for
+    /// a solo loopback `auto_bearer` owner creating an invite so their browser
+    /// stays signed in across `S = 1 -> 2` (ADR 0001 §4.1).
+    pub(crate) fn issue_loopback_web_cookies(
+        &self,
+        principal: &str,
+        scope: DeviceScope,
+    ) -> Result<WebCookieBundle, DeviceAuthError> {
+        self.issue_direct_web_cookies_inner(
+            principal,
+            scope,
+            Some("Loopback Owner"),
+            Some("web"),
+            None,
+            false,
+        )
+    }
+
+    fn issue_direct_web_cookies_inner(
+        &self,
+        principal: &str,
+        scope: DeviceScope,
+        device_label: Option<&str>,
+        platform: Option<&str>,
+        tailscale_login: Option<String>,
+        is_external_sso: bool,
+    ) -> Result<WebCookieBundle, DeviceAuthError> {
         let now_ms = self.now_ms();
         let canon_principal = validate_pairing_principal(principal, scope)?;
         let req_label = clean_opt_meta(device_label, MAX_LABEL_CHARS, "invalid device_label")?;
@@ -3018,7 +3055,7 @@ impl DeviceAuthStore {
             platform: plat,
             app_version: None,
             tailscale_login,
-            is_external_sso: true,
+            is_external_sso,
             principal: canon_principal.clone(),
             scopes: scopes.clone(),
             created_at_ms: now_ms,

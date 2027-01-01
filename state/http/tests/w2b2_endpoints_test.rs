@@ -1344,14 +1344,16 @@ async fn auth_exchange_rejects_all_revocation_and_guest_tags_and_unexpected_read
                 StatusCode::FORBIDDEN,
                 "expected 403 for {caller} tagged {tag} on SingleUser"
             );
-            // SingleUser auth_middleware parity remains intact.
+            // auth_middleware enforces revocation tags uniformly for all N;
+            // `role:guest` is not a revocation tag so `/api/auth/status` stays 200.
             let status = http
                 .get(format!("{base}/api/auth/status"))
                 .bearer_auth(tok)
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(status.status(), StatusCode::OK, "SingleUser status {caller} {tag}");
+            let want = if tag == "role:guest" { StatusCode::OK } else { StatusCode::FORBIDDEN };
+            assert_eq!(status.status(), want, "SingleUser status {caller} {tag}");
         }
         fb.inner
             .commit(
@@ -1722,17 +1724,17 @@ async fn relay_and_traces_sse_enforce_live_member_revocation_and_downgrade() {
         open_sse_hello(&http, &su_base, "/api/v1/relay/events?tab_id=tab-su-o", "tok-owner").await;
     let mut su_owner_traces =
         open_sse_hello(&http, &su_base, "/api/v1/traces/stream", "tok-owner").await;
-    let mut su_peer_relay =
+    let su_peer_relay =
         open_sse_hello(&http, &su_base, "/api/v1/relay/events?tab_id=tab-su-p", "tok-peer").await;
-    let mut su_peer_traces =
+    let su_peer_traces =
         open_sse_hello(&http, &su_base, "/api/v1/traces/stream", "tok-peer").await;
     put_node(&su_fb.inner, "human:peer", &["disabled"]);
     tokio::join!(
         assert_sse_stays_open(&mut su_owner_relay, Duration::from_millis(200), "su owner relay"),
         assert_sse_stays_open(&mut su_owner_traces, Duration::from_millis(200), "su owner traces"),
-        assert_sse_stays_open(&mut su_peer_relay, Duration::from_millis(200), "su peer relay"),
-        assert_sse_stays_open(&mut su_peer_traces, Duration::from_millis(200), "su peer traces"),
+        assert_sse_closes_promptly(su_peer_relay, "su peer relay".into()),
+        assert_sse_closes_promptly(su_peer_traces, "su peer traces".into()),
     );
-    drop((su_owner_relay, su_owner_traces, su_peer_relay, su_peer_traces));
+    drop((su_owner_relay, su_owner_traces));
     su_handle.shutdown().await.unwrap();
 }

@@ -510,7 +510,7 @@ pub(super) fn tenancy_from_members(rows: &[StoreMember]) -> Result<TenancyMode, 
         let principal = m.principal.trim();
         if status != StoreMemberStatus::Active
             || !is_human_principal(principal)
-            || is_default_human_principal(principal)
+            || (is_default_human_principal(principal) && m.principal != DEFAULT_HUMAN_PRINCIPAL)
         {
             continue;
         }
@@ -932,12 +932,17 @@ fn resolve_human_tier(
     eff_tenancy: &Option<TenancyMode>,
     human: &str,
 ) -> Result<(CommitPrivilege, CommitProvenance), String> {
-    if human.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
-        && (!rows.is_empty()
-            || !eff_tenancy.as_ref().is_some_and(|t| tenancy_has_human_owner(t, human))
-            || backend_is_multi_user(backend)?)
-    {
-        return Ok((CommitPrivilege::None, CommitProvenance::UntrustedData));
+    if human.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+        let rostered_exact = !rows.is_empty()
+            && human == DEFAULT_HUMAN_PRINCIPAL
+            && rows.iter().any(|m| m.principal == DEFAULT_HUMAN_PRINCIPAL);
+        if !rostered_exact
+            && (!rows.is_empty()
+                || !eff_tenancy.as_ref().is_some_and(|t| tenancy_has_human_owner(t, human))
+                || backend_is_multi_user(backend)?)
+        {
+            return Ok((CommitPrivilege::None, CommitProvenance::UntrustedData));
+        }
     }
     let live_node = read_live_node(backend, human)?;
     if live_node.as_ref().is_some_and(node_has_revoked_tag) {
@@ -2494,5 +2499,42 @@ pub(super) mod tests {
                 assert!(tenancy_from_members(&[bad]).is_err(), "corrupt {p:?} {bad_role:?}/{bad_status:?}");
             }
         }
+    }
+
+    #[test]
+    fn phase1a_rostered_exact_default_human_in_tenancy_and_resolver() {
+        let exact = StoreMember::new("human:owner", StoreMemberRole::Owner, StoreMemberStatus::Active, 1);
+        let upper = StoreMember::new("human:OWNER", StoreMemberRole::Owner, StoreMemberStatus::Active, 1);
+        let padded = StoreMember::new(" human:owner ", StoreMemberRole::Owner, StoreMemberStatus::Active, 1);
+        assert_eq!(
+            tenancy_from_members(&[exact, upper, padded]).unwrap(),
+            TenancyMode::MultiUser {
+                owners: BTreeSet::from(["human:owner".into()]),
+                members: BTreeMap::new(),
+            }
+        );
+
+        let resolver = build_commit_auth_resolver(None);
+        let store = impromptu_store::in_memory_store();
+        ensure_store_members_table(&store).unwrap();
+        store
+            .backend()
+            .commit(&[], &[raw_member_put("human:alice", "owner"), raw_member_put("human:OWNER", "owner")])
+            .unwrap();
+        for bad in ["human:owner", "human:OWNER"] {
+            let auth = resolver.resolve(store.backend().as_ref(), bad).unwrap().unwrap();
+            assert_eq!(auth.privilege, CommitPrivilege::None, "unrostered/upper {bad}");
+            assert_eq!(auth.provenance, Some(CommitProvenance::UntrustedData), "unrostered/upper {bad}");
+        }
+        store
+            .backend()
+            .commit(&[], &[raw_member_put("human:owner", "owner")])
+            .unwrap();
+        let ok = resolver.resolve(store.backend().as_ref(), "human:owner").unwrap().unwrap();
+        assert!(ok.multi_user);
+        assert_eq!(ok.privilege, CommitPrivilege::Owner);
+        assert_eq!(ok.provenance, Some(CommitProvenance::Directive));
+        let still_bad = resolver.resolve(store.backend().as_ref(), "human:OWNER").unwrap().unwrap();
+        assert_eq!(still_bad.provenance, Some(CommitProvenance::UntrustedData));
     }
 }

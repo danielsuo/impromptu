@@ -4024,9 +4024,10 @@ pub(crate) fn mint_ephemeral_bearer_token() -> Result<Zeroizing<String>, String>
 
 fn build_owner_digest_auth(
     token: &str,
+    owner_principal: &str,
     instance_id: Option<&str>,
 ) -> Result<Arc<dyn AuthBackend>, String> {
-    let principal = Principal::parse(DEFAULT_HUMAN_PRINCIPAL)?;
+    let principal = Principal::parse(owner_principal)?;
     let iid = match instance_id {
         Some(id) => id.to_string(),
         None => generate_instance_id()?,
@@ -4383,9 +4384,16 @@ async fn launch_single_colocated_store(
     let alias = spec.id.clone();
     let pinned_uid = spec.pinned_store_uid.clone();
     let server_mu = ctx.server_mu;
-    let (store, effective_mu) = tokio::task::spawn_blocking(move || {
+    let (store, effective_mu, solo_owner) = tokio::task::spawn_blocking(move || {
         let mu = probe_store_multi_user_and_uid(&store, &alias, pinned_uid.as_deref(), server_mu)?;
-        Ok::<_, String>((store, mu))
+        let solo_owner = if !server_mu && !store.is_multi_user()? {
+            impromptu_core::state::inspect_sovereign_roster(store.backend().as_ref())?
+                .sole_active_owner()
+                .map(str::to_string)
+        } else {
+            None
+        };
+        Ok::<_, String>((store, mu, solo_owner))
     })
     .await
     .map_err(|e| format!("store probe task failed: {e}"))??;
@@ -4394,7 +4402,25 @@ async fn launch_single_colocated_store(
         server_auth = server_auth.with_multi_user(true);
     }
 
-    if effective_mu && ctx.auth_token.is_none() && !ctx.opts.device_auth && !usable_external_auth {
+    // ADR 0001 Phase 1a solo continuity: a migrated `S = 1` Store whose sole
+    // non-revoked row is an active owner (with no shared `store:meta` or
+    // `server_mu`) keeps `server_auth.multi_user = true` for uniform roster
+    // checks while preserving zero-friction pure-loopback `imp ui` startup and
+    // `ColocatedProxyPolicy` `auto_bearer` (Phase 1b switches the upstream
+    // builder onto `.loopback_auto_bearer(true)` once `StaticUiHost` stops
+    // stripping `x-forwarded-*` before the colocated TCP hop).
+    let pure_loopback = !ctx.opts.allow_remote
+        && !ctx.opts.non_loopback
+        && ctx.opts.trusted_proxies.is_empty()
+        && !has_non_loopback_public_url(ctx.opts.public_url);
+    let solo_loopback_owner = solo_owner.as_deref().filter(|_| pure_loopback);
+    let requires_mu_auth = effective_mu && solo_loopback_owner.is_none();
+
+    if requires_mu_auth
+        && ctx.auth_token.is_none()
+        && !ctx.opts.device_auth
+        && !usable_external_auth
+    {
         return Err(format!(
             "refusing to serve multi-user store '{}' without authentication; pass --auth-token-env <VAR>, set IMP_UI_TOKEN / IMP_UI_AUTH_TOKEN, set [ui].auth_token, or enable [ui].device_auth",
             spec.id
@@ -4414,21 +4440,21 @@ async fn launch_single_colocated_store(
     }
 
     let persistent_iid = ctx.device_store.map(DeviceAuthStore::instance_id);
-    let require_explicit_device_auth = ctx.opts.device_auth
-        && (ctx.opts.allow_remote
-            || ctx.opts.non_loopback
-            || !ctx.opts.trusted_proxies.is_empty()
-            || has_non_loopback_public_url(ctx.opts.public_url)
-            || effective_mu);
+    let require_explicit_device_auth = ctx.opts.device_auth && (!pure_loopback || requires_mu_auth);
     let (auth_backend, auto_bearer, auth_configured) = if let Some(tok) = ctx.auth_token {
         // Reuse the persistent `<auth_dir>/instance_id` when `device_auth` is enabled so
         // `CompositeAuthBackend::instance_id()` matches `imp pair` `&iid=` and survives restarts.
-        (Some(build_owner_digest_auth(tok, persistent_iid)?), None, true)
+        (
+            Some(build_owner_digest_auth(tok, DEFAULT_HUMAN_PRINCIPAL, persistent_iid)?),
+            None,
+            true,
+        )
     } else if require_explicit_device_auth || any_external_auth {
         (None, None, true)
     } else {
         let ephem = mint_ephemeral_bearer_token()?;
-        let backend = build_owner_digest_auth(ephem.as_str(), persistent_iid)?;
+        let owner_principal = solo_loopback_owner.unwrap_or(DEFAULT_HUMAN_PRINCIPAL);
+        let backend = build_owner_digest_auth(ephem.as_str(), owner_principal, persistent_iid)?;
         (Some(backend), Some(ephem), true)
     };
 

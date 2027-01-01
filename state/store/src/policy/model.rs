@@ -203,168 +203,15 @@ impl PolicyProtectedWritesDoc {
 }
 
 // ---------------------------------------------------------------------------
-// 2. policy:rbac
+// 2. policy:rbac (canonically defined in `impromptu_core::state::policy`)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-pub enum PolicyTenancyMode {
-    SingleUser {
-        owner: String,
-    },
-    MultiUser {
-        owners: BTreeSet<String>,
-        #[serde(default)]
-        members: BTreeMap<String, PolicyRole>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct PolicyRbacDoc {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    pub members_table: Option<String>,
-    pub scope_acl_table: Option<String>,
-    pub scope_acl_node_prefix: Option<String>,
-    pub scope_tag_prefix: Option<String>,
-    pub scope_body_fields: Vec<String>,
-    pub scope_node_id_prefix: Option<String>,
-    pub scope_parent_edge_kind: Option<String>,
-    pub scope_parent_body_field: Option<String>,
-    pub scope_acl_rules: BTreeMap<String, ScopeAclRule>,
-    pub scope_acl_manage_party: Option<PartyThresholds>,
-    pub enforce_scope_acls: bool,
-    pub elevations_table: Option<String>,
-    pub elevations_node_prefix: Option<String>,
-    pub acl_tables: BTreeSet<String>,
-    pub acl_manage_min_role: PolicyRole,
-    pub acl_manage_elevation: Option<String>,
-    pub revoked_tags: Vec<String>,
-    pub tenancy: Option<PolicyTenancyMode>,
-    pub restricted_read_tables: BTreeSet<String>,
-    pub table_rules: BTreeMap<String, RbacTableRule>,
-    pub node_kind_rules: BTreeMap<String, RbacNodeRule>,
-    pub node_id_prefix_rules: BTreeMap<String, RbacNodeRule>,
-    pub event_rules: BTreeMap<String, RbacEventRule>,
-    pub blob_ref: Option<BlobRefAclRule>,
-    pub guest_allow_read_own_node: bool,
-    pub guest_read_allow_tags: BTreeSet<String>,
-    pub guest_write_allow_tags: BTreeSet<String>,
-    pub guest_write_allow_tables: BTreeSet<String>,
-    #[serde(default = "default_true")]
-    pub reject_untrusted_writes: bool,
-    #[serde(default = "default_true")]
-    pub enforce_owner_only_in_multi_user: bool,
-}
-
-impl Default for PolicyRbacDoc {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            members_table: None,
-            scope_acl_table: None,
-            scope_acl_node_prefix: None,
-            scope_tag_prefix: None,
-            scope_body_fields: Vec::new(),
-            scope_node_id_prefix: None,
-            scope_parent_edge_kind: None,
-            scope_parent_body_field: None,
-            scope_acl_rules: BTreeMap::new(),
-            scope_acl_manage_party: None,
-            enforce_scope_acls: false,
-            elevations_table: None,
-            elevations_node_prefix: None,
-            acl_tables: BTreeSet::new(),
-            acl_manage_min_role: PolicyRole::Admin,
-            acl_manage_elevation: None,
-            revoked_tags: Vec::new(),
-            tenancy: None,
-            restricted_read_tables: BTreeSet::new(),
-            table_rules: BTreeMap::new(),
-            node_kind_rules: BTreeMap::new(),
-            node_id_prefix_rules: BTreeMap::new(),
-            event_rules: BTreeMap::new(),
-            blob_ref: None,
-            guest_allow_read_own_node: false,
-            guest_read_allow_tags: BTreeSet::new(),
-            guest_write_allow_tags: BTreeSet::new(),
-            guest_write_allow_tables: BTreeSet::new(),
-            reject_untrusted_writes: true,
-            enforce_owner_only_in_multi_user: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct RbacTableRule {
-    pub read_min_role: Option<PolicyRole>,
-    pub write_min_role: Option<PolicyRole>,
-    pub read_party: Option<PartyThresholds>,
-    pub write_party: Option<PartyThresholds>,
-    pub admin_max_role_value: Option<PolicyRole>,
-    pub role_col: Option<String>,
-    pub status_col: Option<String>,
-    pub immutable_cols: Vec<String>,
-    pub last_owner_guard: bool,
-    pub append_only: bool,
-    pub silent_forbidden: bool,
-    pub allow_self_pending_insert: bool,
-    pub status_gate_roles: BTreeMap<String, PolicyRole>,
-    pub create_only_self_owned_agent_allowed: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct RbacNodeRule {
-    pub min_read_role: Option<PolicyRole>,
-    pub min_write_role: Option<PolicyRole>,
-    pub read_party: Option<PartyThresholds>,
-    pub write_party: Option<PartyThresholds>,
-    pub sender_and_assignee_only: bool,
-    pub assignee_field: Option<String>,
-    pub allowed_elevation: Option<String>,
-    pub self_owned_human_allowed: bool,
-    pub body_field_prefix_min_roles: Vec<BodyFieldPrefixRoleRule>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BodyFieldPrefixRoleRule {
-    pub field: String,
-    pub prefix: String,
-    pub min_role: PolicyRole,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RbacEventRule {
-    pub min_role: PolicyRole,
-    #[serde(default)]
-    pub allowed_elevation: Option<String>,
-    #[serde(default)]
-    pub require_atomic_table_op: Option<AtomicTableOpCheck>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AtomicTableOpCheck {
-    pub table: String,
-    pub col: String,
-    pub expected_value: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BlobRefAclRule {
-    pub tag: String,
-    pub id_prefix: String,
-    #[serde(default = "default_true")]
-    pub check_scope_acls: bool,
-    #[serde(default = "default_true")]
-    pub check_visibility: bool,
-}
+// Phase 1b deletion: remove `PolicyTenancyMode` once downstream callers move to `StoreRoster`.
+pub use impromptu_core::state::{
+    normalize_policy_rbac_body, resolve_solo_seed_owner_from_rbac, AtomicTableOpCheck,
+    BlobRefAclRule, BodyFieldPrefixRoleRule,
+    PolicyRbacDoc, PolicyTenancyMode, RbacEventRule, RbacNodeRule, RbacTableRule, StoreRoster,
+};
 
 // ---------------------------------------------------------------------------
 // 3. policy:graph_schema
@@ -898,9 +745,10 @@ impl CompiledPolicyBundle {
                 Ok(ParsedPolicyDoc::ProtectedWrites(doc))
             }
             POLICY_RBAC => {
-                let doc: PolicyRbacDoc = serde_json::from_value(body.clone())
+                let mut doc: PolicyRbacDoc = serde_json::from_value(body.clone())
                     .map_err(|e| format!("invalid {POLICY_RBAC}: {e}"))?;
                 validate_rbac_doc(&doc)?;
+                doc.normalize_roster()?;
                 Ok(ParsedPolicyDoc::Rbac(Box::new(doc)))
             }
             POLICY_GRAPH_SCHEMA => {
@@ -964,6 +812,20 @@ fn validate_rbac_doc(doc: &PolicyRbacDoc) -> Result<(), String> {
     if let Some(PolicyTenancyMode::MultiUser { owners, .. }) = &doc.tenancy {
         if owners.is_empty() {
             return Err("policy:rbac multi_user tenancy requires at least one owner".into());
+        }
+    }
+    if let Some(roster) = &doc.roster {
+        roster.validate()?;
+    }
+    if let Some(legacy) = &doc.tenancy {
+        let converted = legacy.to_roster();
+        converted.validate()?;
+        if let Some(roster) = &doc.roster {
+            if roster != &converted {
+                return Err(format!(
+                    "invalid {POLICY_RBAC}: conflicting 'roster' and legacy 'tenancy'"
+                ));
+            }
         }
     }
     for (k, r) in &doc.node_kind_rules {
@@ -1177,7 +1039,9 @@ impl PolicyDocBundle {
             POLICY_PROTECTED_WRITES.to_string(),
             serde_json::to_value(&self.protected_writes).map_err(|e| e.to_string())?,
         );
-        docs.insert(POLICY_RBAC.to_string(), serde_json::to_value(&self.rbac).map_err(|e| e.to_string())?);
+        let mut rbac_val = serde_json::to_value(&self.rbac).map_err(|e| e.to_string())?;
+        normalize_policy_rbac_body(&mut rbac_val)?;
+        docs.insert(POLICY_RBAC.to_string(), rbac_val);
         docs.insert(
             POLICY_GRAPH_SCHEMA.to_string(),
             serde_json::to_value(&self.graph_schema).map_err(|e| e.to_string())?,
@@ -1213,6 +1077,7 @@ impl PolicyDocBundle {
         }
         if let Some(v) = docs.get(POLICY_RBAC) {
             out.rbac = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
+            out.rbac.normalize_roster()?;
         }
         if let Some(v) = docs.get(POLICY_GRAPH_SCHEMA) {
             out.graph_schema = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;

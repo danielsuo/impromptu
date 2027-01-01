@@ -8,11 +8,11 @@ use super::lease::{is_lease_node_id, lease_commit_normalizer, lease_commit_valid
 use super::model::{
     guest_can_read_own_node, is_declarative_policy_node_id, is_host_seal_key_self_access,
     is_policy_node_id, is_store_members_table_name, CompiledPolicyBundle,
-    PolicyProtectedWritesDoc, PolicyProvenance, PolicyRbacDoc, PolicyRole, PolicyTenancyMode,
+    PolicyProtectedWritesDoc, PolicyProvenance, PolicyRbacDoc, PolicyRole, StoreRoster,
     TablePolicyRule, ALL_POLICY_NODE_IDS,
 };
 use super::{
-    is_multi_user_meta_body, node_visibility_markers, owned_agent_namespace_owner,
+    is_multi_user_meta_node, node_visibility_markers, owned_agent_namespace_owner,
     PERMISSION_DENIED_PREFIX, STORE_META_NODE_ID,
 };
 use crate::backend::{
@@ -1013,14 +1013,71 @@ pub(super) fn is_default_human(caller: &str) -> bool {
     caller.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
 }
 
-/// Preserves exact `human:owner` with `Owner` privilege only on non-shared,
-/// empty-roster stores (static `owners = ["human:owner"]` contract).
+async fn lookup_rostered_default_human_state(
+    sf: &StateFn,
+) -> Result<Option<ResolvedMemberRole>, CommitError> {
+    let Some(val) = read_table_row_state(sf, STORE_MEMBERS_TABLE, DEFAULT_HUMAN_PRINCIPAL).await?
+    else {
+        return Ok(None);
+    };
+    let Value::Object(row) = val else {
+        return Err(CommitError::Backend("invalid store_members row state payload".into()));
+    };
+    let role = row.get("role").and_then(Value::as_str).unwrap_or("");
+    let status = row.get("status").and_then(Value::as_str).unwrap_or("");
+    parse_member_role_status(role, status, true)
+        .map(Some)
+        .map_err(CommitError::Backend)
+}
+
+fn lookup_rostered_default_human_with_fn(
+    read: &StoreReadFn<'_>,
+) -> Result<Option<ResolvedMemberRole>, String> {
+    let req = StoreRead::TableGet {
+        table: STORE_MEMBERS_TABLE.into(),
+        pk: SqlVal::Text(DEFAULT_HUMAN_PRINCIPAL.into()),
+    };
+    match read(req) {
+        Ok(StoreReadResult::TableRow(Some(row))) => {
+            let txt = |k| match row.columns.get(k) {
+                Some(SqlVal::Text(s)) => s.as_str(),
+                _ => "",
+            };
+            parse_member_role_status(txt("role"), txt("status"), true).map(Some)
+        }
+        Ok(StoreReadResult::TableRow(None)) => Ok(None),
+        Ok(other) => Err(format!("unexpected TableGet result: {other:?}")),
+        Err(e) if is_missing_table_str(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Allows exact `human:owner` when explicitly rostered as an active
+/// `store_members` row at `>= auth_priv` (ADR 0001 §4.1), or with `Owner`
+/// privilege on non-shared, empty-roster stores (static `owners = ["human:owner"]`
+/// contract; Phase 1b deletion of the empty-roster legacy fallback).
 pub(super) async fn allows_legacy_default_human_owner(
     caller: &str,
     auth_priv: CommitPrivilege,
     state: &Option<StateFn>,
 ) -> Result<bool, CommitError> {
-    if caller != DEFAULT_HUMAN_PRINCIPAL || auth_priv != CommitPrivilege::Owner || state.is_none() {
+    if caller != DEFAULT_HUMAN_PRINCIPAL || auth_priv < CommitPrivilege::Admin {
+        return Ok(false);
+    }
+    let Some(sf) = state.as_ref() else {
+        return Ok(false);
+    };
+    if let Some(val) = read_table_row_state(sf, STORE_MEMBERS_TABLE, DEFAULT_HUMAN_PRINCIPAL).await?
+    {
+        let Value::Object(row) = val else {
+            return Err(CommitError::Backend("invalid store_members row state payload".into()));
+        };
+        let role = row.get("role").and_then(Value::as_str).unwrap_or("");
+        let status = row.get("status").and_then(Value::as_str).unwrap_or("");
+        let (tier, _) = member_tier_from_role_status(role, status).map_err(CommitError::Backend)?;
+        return Ok(tier >= auth_priv);
+    }
+    if auth_priv != CommitPrivilege::Owner {
         return Ok(false);
     }
     Ok(!super::is_effective_multi_user_state(state)
@@ -1083,27 +1140,26 @@ pub(crate) async fn resolve_effective_privilege(
         return Ok((subj.role == PolicyRole::Owner, subj.role >= PolicyRole::Admin));
     }
     let mut eff_priv = auth.auth_priv;
-    if auth.ctx_multi_user {
-        if eff_priv == CommitPrivilege::None
-            || (eff_priv == CommitPrivilege::Owner
-                && auth.explicit_prov == Some(CommitProvenance::Request))
-        {
-            return Ok((false, false));
-        }
-        if let Some(cap) = auth.priv_cap {
-            eff_priv = eff_priv.min(cap);
-            if eff_priv == CommitPrivilege::None {
-                return Ok((false, false));
-            }
-        }
-        if is_default_human(caller)
-            && !allows_legacy_default_human_owner(caller, auth.auth_priv, state).await?
-        {
+    if eff_priv == CommitPrivilege::None
+        || (eff_priv == CommitPrivilege::Owner
+            && auth.explicit_prov == Some(CommitProvenance::Request))
+    {
+        return Ok((false, false));
+    }
+    if let Some(cap) = auth.priv_cap {
+        eff_priv = eff_priv.min(cap);
+        if eff_priv == CommitPrivilege::None {
             return Ok((false, false));
         }
     }
+    if auth.ctx_multi_user
+        && is_default_human(caller)
+        && !allows_legacy_default_human_owner(caller, auth.auth_priv, state).await?
+    {
+        return Ok((false, false));
+    }
     Ok((
-        !auth.ctx_multi_user || eff_priv == CommitPrivilege::Owner,
+        eff_priv == CommitPrivilege::Owner,
         eff_priv >= CommitPrivilege::Admin,
     ))
 }
@@ -1174,11 +1230,30 @@ async fn resolve_subject_parts(
                 .map_err(CommitError::Backend)?,
         };
         multi_user = Some(mu);
-        if ctx_multi_user && allows_legacy_default_human_owner(&caller, auth_priv, &state_opt).await?
-        {
-            PolicyRole::Owner
+        if mu && caller == DEFAULT_HUMAN_PRINCIPAL {
+            match lookup_rostered_default_human_state(sf).await? {
+                Some(ResolvedMemberRole::Active(sm_role)) => {
+                    role_ceiling_for_privilege(auth_priv).min(sm_role)
+                }
+                Some(ResolvedMemberRole::Revoked) => {
+                    revoked = true;
+                    PolicyRole::Guest
+                }
+                None if ctx_multi_user
+                    && auth_priv == CommitPrivilege::Owner
+                    && !super::is_effective_multi_user_state(&state_opt)
+                        .await
+                        .map_err(CommitError::Backend)? =>
+                {
+                    PolicyRole::Owner
+                }
+                None => {
+                    revoked = true;
+                    PolicyRole::Guest
+                }
+            }
         } else {
-            resolve_role_from_tenancy(&caller, is_human, mu, Some(auth_priv), None, &mut revoked)
+            resolve_role_from_roster(&caller, is_human, mu, Some(auth_priv), None, &mut revoked)
                 .unwrap_or(PolicyRole::Member)
         }
     };
@@ -1207,18 +1282,13 @@ async fn resolve_subject_parts(
     };
     if provenance == PolicyProvenance::UntrustedData && role > PolicyRole::Guest {
         role = PolicyRole::Guest;
-    } else if multi_user == Some(true)
-        && role == PolicyRole::Owner
-        && provenance == PolicyProvenance::Request
-    {
+    } else if role == PolicyRole::Owner && provenance == PolicyProvenance::Request {
         role = PolicyRole::Member;
     }
-    if multi_user == Some(true) {
-        if let Some(cap) = priv_cap {
-            role = role.min(role_ceiling_for_privilege(cap));
-            if explicit_prov.is_none() {
-                provenance = default_provenance(role);
-            }
+    if let Some(cap) = priv_cap {
+        role = role.min(role_ceiling_for_privilege(cap));
+        if explicit_prov.is_none() {
+            provenance = default_provenance(role);
         }
     }
 
@@ -1312,14 +1382,20 @@ fn resolve_role_from_member_rows(
     if rows.is_empty() {
         return Ok(None);
     }
-    if principal.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+    let is_def = principal.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL);
+    if is_def && principal != DEFAULT_HUMAN_PRINCIPAL {
         *revoked = true;
         return Ok(Some(PolicyRole::Guest));
     }
     if let Some(row) = rows.iter().find(|r| {
-        r.get("principal")
-            .and_then(Value::as_str)
-            .is_some_and(|p| p.trim().eq_ignore_ascii_case(principal))
+        r.get("principal").and_then(Value::as_str).is_some_and(|p| {
+            let pt = p.trim();
+            if is_def {
+                pt == DEFAULT_HUMAN_PRINCIPAL
+            } else {
+                pt.eq_ignore_ascii_case(principal)
+            }
+        })
     }) {
         let field = |k: &str| {
             row.get(k).and_then(Value::as_str).ok_or_else(|| {
@@ -1334,56 +1410,43 @@ fn resolve_role_from_member_rows(
             }
         };
     }
+    if is_def {
+        *revoked = true;
+        return Ok(Some(PolicyRole::Guest));
+    }
     Ok(is_human.then_some(PolicyRole::Guest))
 }
 
-fn resolve_role_from_tenancy(
+fn resolve_role_from_roster(
     principal: &str,
     is_human: bool,
     multi_user: bool,
     auth_priv: Option<CommitPrivilege>,
-    tenancy: Option<&PolicyTenancyMode>,
+    roster: Option<&StoreRoster>,
     revoked: &mut bool,
 ) -> Option<PolicyRole> {
     if multi_user && principal.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
         *revoked = true;
         return Some(PolicyRole::Guest);
     }
-    match tenancy {
-        Some(PolicyTenancyMode::SingleUser { owner }) => {
-            let owner = owner.trim();
-            Some(
-                if !multi_user
-                    && (principal == owner || (is_human && owner == DEFAULT_HUMAN_PRINCIPAL))
-                {
-                    PolicyRole::Owner
-                } else if is_human {
-                    PolicyRole::Guest
-                } else {
-                    PolicyRole::Agent
-                },
-            )
-        }
-        Some(PolicyTenancyMode::MultiUser { owners, members }) => Some(
-            if owners.contains(principal) {
-                PolicyRole::Owner
-            } else if let Some(r) = members.get(principal) {
-                *r
-            } else if is_human {
-                PolicyRole::Guest
-            } else {
-                PolicyRole::Agent
-            },
-        ),
+    match roster {
+        Some(roster) => Some(if roster.is_owner(principal) {
+            PolicyRole::Owner
+        } else if let Some(r) = roster.member_role(principal) {
+            r
+        } else if is_human {
+            PolicyRole::Guest
+        } else {
+            PolicyRole::Agent
+        }),
         None => {
             if !is_human {
                 Some(PolicyRole::Agent)
-            } else if !multi_user {
-                Some(PolicyRole::Owner)
             } else {
                 match auth_priv {
                     Some(CommitPrivilege::Owner) => Some(PolicyRole::Owner),
                     Some(CommitPrivilege::Admin) => Some(PolicyRole::Admin),
+                    None if !multi_user => Some(PolicyRole::Owner),
                     Some(CommitPrivilege::None) | None => None,
                 }
             }
@@ -1452,12 +1515,29 @@ async fn resolve_role_from_rbac_state(
             *multi_user.insert(probed.map_err(CommitError::Backend)?)
         }
     };
-    if let Some(role) = resolve_role_from_tenancy(
+    let roster = rbac.effective_roster();
+    if !uses_store_members && eff_multi_user && principal == DEFAULT_HUMAN_PRINCIPAL {
+        if let Some(ResolvedMemberRole::Active(sm_role)) =
+            lookup_rostered_default_human_state(sf).await?
+        {
+            let base = resolve_role_from_roster(
+                principal,
+                is_human,
+                false,
+                Some(auth_priv),
+                roster.as_deref(),
+                revoked,
+            )
+            .unwrap_or_else(|| role_ceiling_for_privilege(auth_priv));
+            return Ok(base.min(sm_role));
+        }
+    }
+    if let Some(role) = resolve_role_from_roster(
         principal,
         is_human,
         eff_multi_user,
         Some(auth_priv),
-        rbac.tenancy.as_ref(),
+        roster.as_deref(),
         revoked,
     ) {
         return Ok(role);
@@ -1622,7 +1702,7 @@ fn store_members_populated_with_fn(read: &StoreReadFn<'_>) -> Result<bool, Strin
 }
 
 fn is_multi_user_meta_with_fn(read: &StoreReadFn<'_>) -> Result<bool, String> {
-    Ok(read_node_with_fn(read, STORE_META_NODE_ID)?.is_some_and(|n| is_multi_user_meta_body(&n.body)))
+    Ok(read_node_with_fn(read, STORE_META_NODE_ID)?.is_some_and(|n| is_multi_user_meta_node(&n)))
 }
 
 fn resolve_baseline_member_role(
@@ -1630,7 +1710,9 @@ fn resolve_baseline_member_role(
     human: &str,
 ) -> Result<Option<ResolvedMemberRole>, String> {
     let h = human.trim();
-    if !h.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) && is_human_principal(h) {
+    let non_canonical_default =
+        h.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) && h != DEFAULT_HUMAN_PRINCIPAL;
+    if !non_canonical_default && is_human_principal(h) {
         let req =
             StoreRead::TableGet { table: STORE_MEMBERS_TABLE.into(), pk: SqlVal::Text(h.into()) };
         match read(req) {
@@ -1660,8 +1742,9 @@ fn baseline_human_allowed(
     role: Option<ResolvedMemberRole>,
     node: Option<&Node>,
 ) -> bool {
+    let is_def = human.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL);
     if !is_human_principal(human)
-        || human.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+        || (is_def && (human != DEFAULT_HUMAN_PRINCIPAL || role.is_none()))
         || node.is_some_and(node_is_revoked)
     {
         return false;
@@ -1679,16 +1762,21 @@ fn baseline_human_allowed(
 
 fn baseline_allows_owner_only(ctx: &ReadAuthContext, read: Option<&StoreReadFn<'_>>) -> Result<bool, String> {
     let p = ctx.principal.trim();
-    if p.is_empty() || !ctx.is_human || ctx.multi_user {
+    if p.is_empty() || !ctx.is_human {
         return Ok(false);
     }
-    let r_fn = read.ok_or("policy_engine: missing StoreReadFn for owner_only check")?;
+    let Some(r_fn) = read else {
+        if ctx.multi_user {
+            return Ok(false);
+        }
+        return Err("policy_engine: missing StoreReadFn for owner_only check".into());
+    };
     match resolve_baseline_member_role(r_fn, p)? {
         Some(ResolvedMemberRole::Active(PolicyRole::Owner)) => {
             Ok(!read_node_with_fn(r_fn, p)?.is_some_and(|n| node_is_revoked(&n)))
         }
         Some(_) => Ok(false),
-        None => Ok(!is_multi_user_meta_with_fn(r_fn)?),
+        None => Ok(!(ctx.multi_user || is_multi_user_meta_with_fn(r_fn)?)),
     }
 }
 
@@ -1865,16 +1953,10 @@ fn resolve_read_role(
             return Ok(role);
         }
     }
+    let roster = rbac.effective_roster();
     let needs_meta = !eff_multi_user
         && (principal.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
-            || match &rbac.tenancy {
-                None => is_human,
-                Some(PolicyTenancyMode::SingleUser { owner }) => {
-                    let owner = owner.trim();
-                    principal == owner || (is_human && owner == DEFAULT_HUMAN_PRINCIPAL)
-                }
-                Some(PolicyTenancyMode::MultiUser { .. }) => false,
-            });
+            || (roster.is_none() && is_human));
     if needs_meta {
         let r_fn = read.ok_or_else(|| {
             "policy_engine: missing StoreReadFn for store:meta tenancy check".to_string()
@@ -1882,12 +1964,28 @@ fn resolve_read_role(
         eff_multi_user = is_multi_user_meta_with_fn(r_fn)?
             || (!uses_store_members && store_members_populated_with_fn(r_fn)?);
     }
-    if let Some(role) = resolve_role_from_tenancy(
+    if !uses_store_members && eff_multi_user && principal == DEFAULT_HUMAN_PRINCIPAL {
+        if let Some(r_fn) = read {
+            if let Some(ResolvedMemberRole::Active(sm_role)) =
+                lookup_rostered_default_human_with_fn(r_fn)?
+            {
+                let base = match roster.as_deref() {
+                    Some(r) => resolve_role_from_roster(
+                        principal, is_human, false, None, Some(r), revoked,
+                    )
+                    .unwrap_or(PolicyRole::Guest),
+                    None => sm_role,
+                };
+                return Ok(base.min(sm_role));
+            }
+        }
+    }
+    if let Some(role) = resolve_role_from_roster(
         principal,
         is_human,
         eff_multi_user,
         None,
-        rbac.tenancy.as_ref(),
+        roster.as_deref(),
         revoked,
     ) {
         return Ok(role);

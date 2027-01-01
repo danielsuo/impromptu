@@ -109,6 +109,7 @@ pub(crate) struct AppState {
     pub(crate) relay_hub: Arc<RelayHub>,
     pub(crate) push: Option<PushRuntime>,
     pub(crate) oidc: Option<Arc<OidcRuntime>>,
+    pub(crate) loopback_auto_bearer: bool,
     pub(crate) shutdown: CancellationToken,
 }
 
@@ -162,6 +163,7 @@ pub struct StoreHttpServerBuilder {
     scope_token_secret: Option<Zeroizing<[u8; 32]>>,
     push_vapid_override: Option<VapidKeyPair>,
     allow_loopback_http_push: bool,
+    loopback_auto_bearer: bool,
     config: StoreHttpConfig,
     explicit_max_gap: bool,
     role: ServerRole,
@@ -194,6 +196,7 @@ impl StoreHttpServerBuilder {
             scope_token_secret: None,
             push_vapid_override: None,
             allow_loopback_http_push: false,
+            loopback_auto_bearer: false,
             config: StoreHttpConfig::default(),
             explicit_max_gap: false,
             role: ServerRole::store(),
@@ -405,6 +408,15 @@ impl StoreHttpServerBuilder {
     #[doc(hidden)]
     pub fn allow_loopback_http_push_for_tests(mut self, allow: bool) -> Self {
         self.allow_loopback_http_push = allow;
+        self
+    }
+
+    /// Enables HTTP-edge loopback `auto_bearer` strictly for direct,
+    /// unforwarded, same-origin loopback requests when `S = 1` and the sole
+    /// non-revoked `store_members` row is an active `owner` (ADR 0001 §4.1).
+    /// Disabled by default; automatically shuts off when `S != 1`.
+    pub fn loopback_auto_bearer(mut self, enabled: bool) -> Self {
+        self.loopback_auto_bearer = enabled;
         self
     }
 
@@ -628,6 +640,7 @@ impl StoreHttpServerBuilder {
             relay_hub,
             push,
             oidc,
+            loopback_auto_bearer: self.loopback_auto_bearer,
             shutdown,
         };
         Ok(StoreHttpServer { state })

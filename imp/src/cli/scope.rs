@@ -377,7 +377,16 @@ fn validate_local_mint_authority(
     }
     let mu = is_effective_multi_user_backend(backend)?;
     if mu {
-        validate_multi_user_principal("actor", actor)?;
+        let rostered_default = actor == DEFAULT_HUMAN_PRINCIPAL
+            && resolve_store_members_caller_auth(backend, DEFAULT_HUMAN_PRINCIPAL)?.is_some_and(
+                |a| {
+                    a.provenance
+                        .is_some_and(|p| p != CommitProvenance::UntrustedData)
+                },
+            );
+        if !rostered_default {
+            validate_multi_user_principal("actor", actor)?;
+        }
     }
     if is_human_principal(actor) && actor != caller_id {
         return Err(

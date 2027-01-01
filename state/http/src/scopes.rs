@@ -3,7 +3,8 @@
 //! endpoints.
 
 use crate::auth::{
-    ct_eq, is_multi_user_store_meta, AuthContext, AuthScope, AuthenticatedIdentity, Principal,
+    ct_eq, is_multi_user_store_meta, validate_principal_or_rostered_default_bad_request,
+    AuthContext, AuthScope, AuthenticatedIdentity, Principal,
 };
 use crate::config::ApiError;
 use crate::device_auth::DeviceScope;
@@ -17,7 +18,7 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use axum::Json;
 use impromptu_core::state::{
-    validate_multi_user_principal, Caller, CommitError, EventQuery, IncomingSummary,
+    Caller, CommitError, EventQuery, IncomingSummary,
     IncomingTreeQuery, IncomingTreeResult, Node, StoreBackend, StoreEvent, StoreRead,
     StoreReadResult, TableSpec, TaggedPageQuery, TaggedPageResult, METHOD_STORE_EVENTS_PAGE,
 };
@@ -1032,6 +1033,7 @@ fn require_attenuated_write_scope_owner(
 }
 
 fn validate_mint_inputs(
+    backend: &dyn StoreBackend,
     actor_raw: &str,
     read_scopes: &BTreeSet<String>,
     write_scopes: &BTreeSet<String>,
@@ -1041,7 +1043,7 @@ fn validate_mint_inputs(
 ) -> Result<Principal, ApiError> {
     let actor = Principal::parse(actor_raw).map_err(ApiError::bad_request)?;
     if multi_user {
-        validate_multi_user_principal("actor", actor.as_str()).map_err(ApiError::bad_request)?;
+        validate_principal_or_rostered_default_bad_request(backend, "actor", actor.as_str())?;
     }
     if read_scopes.len().saturating_add(write_scopes.len()) > MAX_SCOPE_TOKEN_SCOPES {
         return Err(ApiError::bad_request(format!(
@@ -1117,7 +1119,7 @@ pub(crate) async fn handle_create_scope(
         let backend = store.backend().as_ref();
         require_active_store_owner(backend, server_mu, &caller_identity)?;
         if is_effective_multi_user(backend, server_mu)? {
-            validate_multi_user_principal("owner", &owner).map_err(ApiError::bad_request)?;
+            validate_principal_or_rostered_default_bad_request(backend, "owner", &owner)?;
         }
         if store
             .get_scope(&scope_id)
@@ -1257,6 +1259,7 @@ pub(crate) async fn handle_mint_scope_token(
         require_active_store_owner(backend, server_mu, &caller_identity)?;
         let mu = is_effective_multi_user(backend, server_mu)?;
         let actor = validate_mint_inputs(
+            backend,
             &req.actor,
             &req.read_scopes,
             &req.write_scopes,
@@ -1369,6 +1372,7 @@ pub(crate) async fn handle_attenuate_scope_token(
             ));
         }
         let actor = validate_mint_inputs(
+            backend,
             &req.actor,
             &req.read_scopes,
             &req.write_scopes,

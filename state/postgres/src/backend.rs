@@ -40,11 +40,12 @@ use impromptu_core::lock_or_recover;
 use impromptu_core::state::{
     apply_json_merge_patch, cas_conflict, compute_commit_request_hash, decode_commit_outcome,
     edge_event_payload, effective_fallback_caller, encode_bounded_commit_outcome, epoch_now_ms,
-    has_create_if_absent_node_pre, is_multi_user_backend, is_multi_user_meta_body,
+    has_create_if_absent_node_pre, is_multi_user_backend, is_multi_user_meta_node,
     mutated_tables_from_result, next_node_id, node_deleted_payload, node_put_event_payload,
     node_tags_delta_payload, normalize_filter_tags, normalize_tags, opt_trimmed, opt_trimmed_str,
     resolve_op_status, resolve_put_node_owner, table_event_payload, table_event_target,
-    validate_boot_id, validate_client_op_id, validate_commit_inputs, validate_edge_kind,
+    validate_boot_id, validate_caller_principal, validate_client_op_id, validate_commit_inputs,
+    validate_edge_kind,
     validate_id, validate_lease_fence_args, validate_multi_user_commit, validate_request_hash,
     validate_snapshot_reads, validate_store_relative_path, validate_table_revs_request, ClockFn,
     CommitError, CommitMeta, CommitOp, CommitResult, Edge, Handle, IncomingTreeQuery,
@@ -550,6 +551,16 @@ impl PostgresBackend {
         coordinator: Option<&crate::mirror::CoordinatorFenceToken>,
     ) -> Result<CommitResult, CommitError> {
         let strict_err = validate_multi_user_commit(Some(caller), ops).err();
+        if let Err(err @ CommitError::PermissionDenied(_)) =
+            validate_caller_principal("caller", caller)
+        {
+            if let Some(mu_err) = strict_err {
+                if is_multi_user_backend(self)? {
+                    return Err(mu_err);
+                }
+            }
+            return Err(err);
+        }
         let prep = (|| {
             let dk = match meta.client_op_id.as_deref() {
                 Some(raw_id) => {
@@ -1433,9 +1444,7 @@ async fn commit_tx_once(
             id: STORE_META_NODE_ID.to_string(),
         };
         let is_mu = match read_single_tx(tx.as_mut(), pg_schema, scope, meta_read).await {
-            Ok(StoreReadResult::Node(n)) => n
-                .filter(|n| !n.deleted)
-                .is_some_and(|n| is_multi_user_meta_body(&n.body)),
+            Ok(StoreReadResult::Node(n)) => n.is_some_and(|n| is_multi_user_meta_node(&n)),
             Ok(other) => {
                 return Err(CommitError::Backend(format!(
                     "unexpected store:meta read result: {other:?}"

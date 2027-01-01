@@ -2400,7 +2400,6 @@ mod tests {
             ("human:guest", "guest", "active"),
             ("human:susp", "owner", "suspended"),
             ("human:rev", "admin", "revoked"),
-            ("human:owner", "owner", "active"),
             ("human:OWNER", "owner", "active"),
         ] {
             be.seed_member(p, r, s);

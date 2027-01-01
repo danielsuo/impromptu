@@ -768,6 +768,23 @@ pub async fn apply_additive_migrations(
         .map_err(|e| format!("postgres record migration v{}: {e}", m.version))?;
     }
 
+    let existing_uid_sql = format!("SELECT value FROM {meta_tbl} WHERE scope = $1 AND key = $2");
+    let existing_uid_rows = tx
+        .query(
+            &existing_uid_sql,
+            &[PgValue::text(&scope), PgValue::text(META_STORE_UID)],
+        )
+        .await
+        .map_err(|e| format!("postgres read store_meta.{META_STORE_UID} for scope '{scope}': {e}"))?;
+    let had_existing_uid = match existing_uid_rows.first() {
+        Some(r) => !r
+            .get_text(0)
+            .map_err(|e| format!("corrupt store_meta.{META_STORE_UID}: {e}"))?
+            .trim()
+            .is_empty(),
+        None => false,
+    };
+
     let head_seq = seed_scope_meta_tx(tx.as_mut(), pg_schema, &scope)
         .await
         .map_err(|e| format!("postgres seed store_meta for scope '{scope}': {e}"))?;
@@ -826,10 +843,286 @@ pub async fn apply_additive_migrations(
         })?;
     }
 
+    if let Err(err) =
+        migrate_tenancy_v1_tx(tx.as_mut(), pg_schema, &scope, had_existing_uid, now_ms).await
+    {
+        let _ = tx.rollback().await;
+        return Err(err);
+    }
+
     tx.commit()
         .await
         .map_err(|e| format!("postgres migration commit: {e}"))?;
     Ok(head_seq)
+}
+
+async fn upsert_migrated_node_tx(
+    tx: &mut dyn PgTx,
+    pg_schema: &str,
+    scope: &str,
+    node: &impromptu_core::state::Node,
+    now_ms: i64,
+) -> Result<(), String> {
+    let nodes_tbl = qualify_table(pg_schema, "nodes")?;
+    let sql = format!(
+        "INSERT INTO {nodes_tbl} (scope, id, tags, owner, body, version, updated_at, deleted) \
+         VALUES ($1, $2, $3, $4, $5, 1, $6, FALSE) \
+         ON CONFLICT (scope, id) DO UPDATE SET \
+           tags = EXCLUDED.tags, \
+           owner = EXCLUDED.owner, \
+           body = EXCLUDED.body, \
+           version = {nodes_tbl}.version + 1, \
+           updated_at = EXCLUDED.updated_at, \
+           deleted = FALSE \
+         RETURNING version"
+    );
+    tx.query(
+        &sql,
+        &[
+            PgValue::text(scope),
+            PgValue::text(&node.id),
+            PgValue::text_array(node.tags.clone()),
+            PgValue::text(&node.owner),
+            PgValue::jsonb(node.body.clone()),
+            PgValue::int64(now_ms),
+        ],
+    )
+    .await
+    .map_err(|e| format!("postgres tenancy migration update node '{}': {e}", node.id))?;
+    Ok(())
+}
+
+/// One-shot, idempotent ADR 0001 Phase 1 tenancy migration executed inside the
+/// advisory-locked `apply_additive_migrations` transaction (mirroring SQLite's
+/// `migrate_tenancy_v1_tx`).
+async fn migrate_tenancy_v1_tx(
+    tx: &mut dyn PgTx,
+    pg_schema: &str,
+    scope: &str,
+    had_existing_uid: bool,
+    now_ms: i64,
+) -> Result<(), String> {
+    use crate::driver::{CommitTxFailure, ReadTxFailure};
+    use crate::orm::{
+        apply_table_put_tx, bump_table_revs_tx, ensure_table_tx, load_table_spec_tx, TableScope,
+    };
+    use crate::backend::queries::read_single_tx;
+    use impromptu_core::state::{
+        canonical_store_members_table_spec, is_multi_user_meta_node, normalize_policy_rbac_body,
+        resolve_solo_seed_owner_from_rbac, strip_legacy_store_meta_tenancy, SqlVal, StoreRead,
+        StoreReadResult, TableQuery, POLICY_RBAC, STORE_MEMBERS_TABLE, STORE_META_NODE_ID,
+        TENANCY_MIGRATION_VERSION_KEY, TENANCY_MIGRATION_VERSION_V1,
+    };
+
+    let fmt_read = |e: ReadTxFailure| match e {
+        ReadTxFailure::Retryable(pe) => pe.to_string(),
+        ReadTxFailure::Fatal(s) => s,
+    };
+    let fmt_commit = |e: CommitTxFailure| match e {
+        CommitTxFailure::Retryable(pe) => pe.to_string(),
+        CommitTxFailure::Fatal(ce) => ce.to_string(),
+    };
+
+    let meta_tbl = qualify_table(pg_schema, "store_meta")?;
+    let sel_sql = format!("SELECT value FROM {meta_tbl} WHERE scope = $1 AND key = $2");
+    let marker_rows = tx
+        .query(
+            &sel_sql,
+            &[
+                PgValue::text(scope),
+                PgValue::text(TENANCY_MIGRATION_VERSION_KEY),
+            ],
+        )
+        .await
+        .map_err(|e| {
+            format!(
+                "postgres read store_meta.{TENANCY_MIGRATION_VERSION_KEY} for scope '{scope}': {e}"
+            )
+        })?;
+    if let Some(row) = marker_rows.first() {
+        let ver = row
+            .get_text(0)
+            .map_err(|e| format!("corrupt store_meta.{TENANCY_MIGRATION_VERSION_KEY}: {e}"))?;
+        if ver.trim() == TENANCY_MIGRATION_VERSION_V1 {
+            return Ok(());
+        }
+        return Err(format!(
+            "unsupported store_meta.{TENANCY_MIGRATION_VERSION_KEY} '{ver}'"
+        ));
+    }
+
+    let has_store_members = load_table_spec_tx(tx, pg_schema, scope, STORE_MEMBERS_TABLE)
+        .await
+        .map_err(|e| format!("postgres tenancy migration probe {STORE_MEMBERS_TABLE}: {e}"))?
+        .is_some();
+    let mut is_existing = had_existing_uid || has_store_members;
+    if !is_existing {
+        let nodes_tbl = qualify_table(pg_schema, "nodes")?;
+        let edges_tbl = qualify_table(pg_schema, "edges")?;
+        let events_tbl = qualify_table(pg_schema, "events")?;
+        for sql in [
+            format!("SELECT COUNT(*) FROM {nodes_tbl} WHERE scope = $1"),
+            format!("SELECT COUNT(*) FROM {edges_tbl} WHERE scope = $1"),
+            format!("SELECT COUNT(*), MIN(seq), MAX(seq) FROM {events_tbl} WHERE scope = $1"),
+        ] {
+            let rows = tx
+                .query(&sql, &[PgValue::text(scope)])
+                .await
+                .map_err(|e| format!("postgres tenancy migration probe scope '{scope}': {e}"))?;
+            let cnt = rows.first().map(|r| r.get_i64(0)).transpose()?.unwrap_or(0);
+            if cnt > 0 {
+                is_existing = true;
+                break;
+            }
+        }
+    }
+
+    if is_existing {
+        let mut was_shared = false;
+        let meta_node = match read_single_tx(
+            tx,
+            pg_schema,
+            scope,
+            StoreRead::Node { id: STORE_META_NODE_ID.to_string() },
+        )
+        .await
+        .map_err(fmt_read)?
+        {
+            StoreReadResult::Node(n) => n.filter(|n| !n.deleted),
+            other => return Err(format!("unexpected {STORE_META_NODE_ID} read result: {other:?}")),
+        };
+        if let Some(mut node) = meta_node {
+            was_shared = is_multi_user_meta_node(&node);
+            if strip_legacy_store_meta_tenancy(&mut node.body, &mut node.tags) {
+                upsert_migrated_node_tx(tx, pg_schema, scope, &node, now_ms).await?;
+            }
+            // Always prune stray `node_tag_index` entries on `store:meta` (matching SQLite).
+            let idx_tbl = qualify_table(pg_schema, "node_tag_index")?;
+            if node.tags.is_empty() {
+                let del = format!("DELETE FROM {idx_tbl} WHERE scope = $1 AND node_id = $2");
+                tx.execute(&del, &[PgValue::text(scope), PgValue::text(&node.id)])
+                    .await
+                    .map_err(|e| format!("postgres tenancy migration purge tags: {e}"))?;
+            } else {
+                let del = format!(
+                    "DELETE FROM {idx_tbl} WHERE scope = $1 AND node_id = $2 AND NOT (tag = ANY($3))"
+                );
+                tx.execute(
+                    &del,
+                    &[
+                        PgValue::text(scope),
+                        PgValue::text(&node.id),
+                        PgValue::text_array(node.tags.clone()),
+                    ],
+                )
+                .await
+                .map_err(|e| format!("postgres tenancy migration prune tags: {e}"))?;
+            }
+        }
+
+        let rbac_node = match read_single_tx(
+            tx,
+            pg_schema,
+            scope,
+            StoreRead::Node { id: POLICY_RBAC.to_string() },
+        )
+        .await
+        .map_err(fmt_read)?
+        {
+            StoreReadResult::Node(n) => n.filter(|n| !n.deleted),
+            other => return Err(format!("unexpected {POLICY_RBAC} read result: {other:?}")),
+        };
+        let seed_owner = if let Some(mut node) = rbac_node {
+            let owner = resolve_solo_seed_owner_from_rbac(Some(&node.body));
+            if normalize_policy_rbac_body(&mut node.body)? {
+                upsert_migrated_node_tx(tx, pg_schema, scope, &node, now_ms).await?;
+            }
+            owner
+        } else {
+            resolve_solo_seed_owner_from_rbac(None)
+        };
+
+        let members_populated = if has_store_members {
+            match read_single_tx(
+                tx,
+                pg_schema,
+                scope,
+                StoreRead::TableQuery {
+                    table: STORE_MEMBERS_TABLE.to_string(),
+                    query: TableQuery::new().limit(1),
+                },
+            )
+            .await
+            .map_err(fmt_read)?
+            {
+                StoreReadResult::TableRows(rows) => !rows.is_empty(),
+                other => {
+                    return Err(format!(
+                        "unexpected {STORE_MEMBERS_TABLE} read result: {other:?}"
+                    ));
+                }
+            }
+        } else {
+            false
+        };
+
+        if !members_populated && !was_shared {
+            if let Some(owner) = seed_owner {
+                let (spec, _) = ensure_table_tx(
+                    tx,
+                    pg_schema,
+                    scope,
+                    &canonical_store_members_table_spec(),
+                    now_ms,
+                )
+                .await
+                .map_err(fmt_read)?;
+                let mut values = BTreeMap::new();
+                values.insert("principal".into(), SqlVal::Text(owner.clone()));
+                values.insert("external_iss".into(), SqlVal::Null);
+                values.insert("external_sub".into(), SqlVal::Null);
+                values.insert("role".into(), SqlVal::Text("owner".into()));
+                values.insert("status".into(), SqlVal::Text("active".into()));
+                values.insert("invited_by".into(), SqlVal::Null);
+                values.insert("joined_at_ms".into(), SqlVal::Int(now_ms));
+                values.insert("updated_at_ms".into(), SqlVal::Int(now_ms));
+                apply_table_put_tx(
+                    tx,
+                    TableScope { pg_schema, scope },
+                    &spec,
+                    &SqlVal::Text(owner),
+                    &values,
+                    Some(0),
+                    now_ms,
+                )
+                .await
+                .map_err(fmt_commit)?;
+                bump_table_revs_tx(tx, pg_schema, scope, &BTreeSet::from([STORE_MEMBERS_TABLE]))
+                    .await
+                    .map_err(|e| format!("postgres tenancy migration bump table_rev: {e}"))?;
+            }
+        }
+    }
+
+    let upsert_sql = format!(
+        "INSERT INTO {meta_tbl} (scope, key, value) VALUES ($1, $2, $3) \
+         ON CONFLICT (scope, key) DO UPDATE SET value = EXCLUDED.value"
+    );
+    tx.execute(
+        &upsert_sql,
+        &[
+            PgValue::text(scope),
+            PgValue::text(TENANCY_MIGRATION_VERSION_KEY),
+            PgValue::text(TENANCY_MIGRATION_VERSION_V1),
+        ],
+    )
+    .await
+    .map_err(|e| {
+        format!(
+            "postgres record store_meta.{TENANCY_MIGRATION_VERSION_KEY} for scope '{scope}': {e}"
+        )
+    })?;
+    Ok(())
 }
 
 const META_STORE_UID: &str = "store_uid";

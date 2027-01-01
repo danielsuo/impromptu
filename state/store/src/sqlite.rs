@@ -9,7 +9,8 @@ use crate::backend::{
     next_node_id, node_put_event_payload, node_tags_delta_payload as node_tags_event_payload,
     normalize_edge_kinds, normalize_filter_tags as normalize_tag_filter, normalize_tag,
     normalize_tags, op_lease_expires_at, opt_trimmed, resolve_op_status, table_event_payload,
-    table_event_target, validate_boot_id, validate_client_op_id, validate_commit_inputs,
+    table_event_target, validate_boot_id, validate_caller_principal, validate_client_op_id,
+    validate_commit_inputs,
     validate_edge_kind, validate_id, validate_lease_fence_args, validate_multi_user_commit,
     validate_noncore_table, validate_page_cursor, validate_request_hash,
     validate_sibling_filename, validate_snapshot_reads, validate_table_revs_request,
@@ -26,7 +27,8 @@ use crate::orm::{validate_sql_ident, DeletedRowRef, TableSchema, TableSpec};
 use crate::pubsub::{notify_events, PublishHub, StoreSubscription};
 use crate::sqlite_orm::{
     apply_table_patch, apply_table_put, orm_table_get, orm_table_get_with, orm_table_query,
-    orm_table_query_with, sql_val_to_sv, sqlite_bump_table_revs_tx, sqlite_ensure_table_tx,
+    orm_table_query_with, sql_val_to_sv, sqlite_bump_table_revs_tx, sqlite_ensure_table_in_tx,
+    sqlite_ensure_table_tx,
     sqlite_introspect_table, sqlite_read_table_revs, EnsuredTableSpec,
 };
 use crate::sqlite_util::{
@@ -1448,7 +1450,11 @@ fn migrate_v3_tags_and_actors(conn: &mut Connection) -> rusqlite::Result<()> {
 /// - `store_meta['store_uid']` (immutable 128-bit lowercase hex minted once on first open),
 ///   `store_meta['events_floor_seq']` (`'0'`), and `store_meta['schema_version']` (`'1'`)
 /// - caller-scoped `op_dedupe` table (`PRIMARY KEY (caller, client_op_id)`) + retention index
-fn migrate_v4_sync_and_dedupe(conn: &mut Connection, candidate_uid: &str) -> rusqlite::Result<()> {
+fn migrate_v4_sync_and_dedupe(
+    conn: &mut Connection,
+    candidate_uid: &str,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let event_cols = table_columns(&tx, "events")?;
     if !event_cols.iter().any(|c| c == "client_op_id") {
@@ -1483,6 +1489,7 @@ fn migrate_v4_sync_and_dedupe(conn: &mut Connection, candidate_uid: &str) -> rus
     let existing_uid: Option<String> = tx
         .query_row("SELECT value FROM store_meta WHERE key = 'store_uid'", [], |r| r.get(0))
         .optional()?;
+    let had_existing_uid = existing_uid.as_deref().is_some_and(|u| !u.trim().is_empty());
     if !existing_uid.as_deref().is_some_and(|u| is_valid_store_uid(u.trim())) {
         tx.execute(
             "INSERT INTO store_meta (key, value) VALUES ('store_uid', ?1) \
@@ -1490,7 +1497,161 @@ fn migrate_v4_sync_and_dedupe(conn: &mut Connection, candidate_uid: &str) -> rus
             params![candidate_uid],
         )?;
     }
+    migrate_tenancy_v1_tx(&tx, had_existing_uid, now_ms)?;
     tx.commit()
+}
+
+/// One-shot, idempotent ADR 0001 Phase 1 tenancy migration executed atomically
+/// inside the `Immediate` boot transaction alongside `store_uid` initialization:
+/// - `O(1)` no-op when `store_meta['tenancy_migration_version'] == '1'`.
+/// - Fresh stores record the marker and stay `S = 0` (`schema_version` unchanged).
+/// - Existing stores strip all 5 legacy `store:meta` tenancy encodings (body keys
+///   `profile`, `tenancy`, `multi_user` and tag `mode:multi-user`), normalize
+///   `policy:rbac` (`enforce_owner_only_in_multi_user` stripped, `tenancy` ->
+///   `roster`), and seed an explicit `active` `owner` row in `store_members`
+///   strictly when `store_members` is absent/empty and the store carried no
+///   legacy shared marker (never auto-seeding populated or previously-shared
+///   stores).
+fn migrate_tenancy_v1_tx(
+    tx: &Transaction<'_>,
+    had_existing_uid: bool,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    use crate::backend::{
+        canonical_store_members_table_spec, has_legacy_multi_user_meta_tag,
+        strip_legacy_store_meta_tenancy, LEGACY_MULTI_USER_META_TAG, STORE_MEMBERS_TABLE,
+        TENANCY_MIGRATION_VERSION_KEY, TENANCY_MIGRATION_VERSION_V1,
+    };
+    use impromptu_core::state::{
+        normalize_policy_rbac_body, resolve_solo_seed_owner_from_rbac, POLICY_RBAC,
+    };
+
+    let marker: Option<String> = tx
+        .query_row(
+            "SELECT value FROM store_meta WHERE key = ?1",
+            params![TENANCY_MIGRATION_VERSION_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(ver) = marker {
+        if ver.trim() == TENANCY_MIGRATION_VERSION_V1 {
+            return Ok(());
+        }
+        return sq_row(Err(format!(
+            "unsupported store_meta.{TENANCY_MIGRATION_VERSION_KEY} '{ver}'"
+        )));
+    }
+
+    let has_store_members = !table_columns(tx, STORE_MEMBERS_TABLE)?.is_empty();
+    let table_non_empty = |sql: &str| -> rusqlite::Result<bool> {
+        tx.query_row(sql, [], |r| r.get::<_, i64>(0)).map(|n| n != 0)
+    };
+    let is_existing = had_existing_uid
+        || has_store_members
+        || table_non_empty("SELECT EXISTS(SELECT 1 FROM nodes)")?
+        || table_non_empty("SELECT EXISTS(SELECT 1 FROM events)")?
+        || table_non_empty("SELECT EXISTS(SELECT 1 FROM edges)")?;
+
+    if is_existing {
+        let meta_id = crate::policy::STORE_META_NODE_ID;
+        let meta_row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT tags, body FROM nodes WHERE id = ?1 AND deleted = 0",
+                params![meta_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let mut was_shared = false;
+        if let Some((tags_raw, body_raw)) = meta_row {
+            let mut tags: Vec<String> = sq_row(
+                serde_json::from_str(&tags_raw)
+                    .map_err(|e| format!("invalid {meta_id} tags JSON: {e}")),
+            )?;
+            let mut body: Value = sq_row(
+                serde_json::from_str(&body_raw)
+                    .map_err(|e| format!("invalid {meta_id} JSON: {e}")),
+            )?;
+            was_shared = crate::policy::is_multi_user_meta_body(&body)
+                || has_legacy_multi_user_meta_tag(&tags);
+            if strip_legacy_store_meta_tenancy(&mut body, &mut tags) {
+                let tags_json = sq_row(
+                    serde_json::to_string(&tags)
+                        .map_err(|e| format!("encode {meta_id} tags JSON: {e}")),
+                )?;
+                let body_json = sq_row(
+                    serde_json::to_string(&body)
+                        .map_err(|e| format!("encode {meta_id} JSON: {e}")),
+                )?;
+                tx.execute(
+                    "UPDATE nodes SET tags = ?1, body = ?2, version = version + 1, updated_at = ?3 \
+                     WHERE id = ?4",
+                    params![tags_json, body_json, now_ms, meta_id],
+                )?;
+            }
+            tx.execute(
+                "DELETE FROM node_tag_index WHERE node_id = ?1 AND lower(trim(tag)) = ?2",
+                params![meta_id, LEGACY_MULTI_USER_META_TAG],
+            )?;
+        }
+
+        let rbac_raw: Option<String> = tx
+            .query_row(
+                "SELECT body FROM nodes WHERE id = ?1 AND deleted = 0",
+                params![POLICY_RBAC],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let seed_owner = if let Some(raw) = rbac_raw {
+            let mut rbac_body: Value = sq_row(
+                serde_json::from_str(&raw)
+                    .map_err(|e| format!("invalid {POLICY_RBAC} JSON: {e}")),
+            )?;
+            let owner = resolve_solo_seed_owner_from_rbac(Some(&rbac_body));
+            if sq_row(normalize_policy_rbac_body(&mut rbac_body))? {
+                let body_json = sq_row(
+                    serde_json::to_string(&rbac_body)
+                        .map_err(|e| format!("encode {POLICY_RBAC} JSON: {e}")),
+                )?;
+                tx.execute(
+                    "UPDATE nodes SET body = ?1, version = version + 1, updated_at = ?2 \
+                     WHERE id = ?3",
+                    params![body_json, now_ms, POLICY_RBAC],
+                )?;
+            }
+            owner
+        } else {
+            resolve_solo_seed_owner_from_rbac(None)
+        };
+
+        let members_populated =
+            has_store_members && table_non_empty("SELECT EXISTS(SELECT 1 FROM store_members)")?;
+        if !members_populated && !was_shared {
+            if let Some(owner) = seed_owner {
+                sq_row(sqlite_ensure_table_in_tx(
+                    tx,
+                    &canonical_store_members_table_spec(),
+                ))?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO store_members \
+                     (principal, external_iss, external_sub, role, status, invited_by, \
+                      joined_at_ms, updated_at_ms, version, updated_at) \
+                     VALUES (?1, NULL, NULL, 'owner', 'active', NULL, ?2, ?2, 1, ?2)",
+                    params![owner, now_ms],
+                )?;
+                sq_row(sqlite_bump_table_revs_tx(
+                    tx,
+                    &BTreeSet::from([STORE_MEMBERS_TABLE]),
+                ))?;
+            }
+        }
+    }
+
+    tx.execute(
+        "INSERT INTO store_meta (key, value) VALUES (?1, ?2) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![TENANCY_MIGRATION_VERSION_KEY, TENANCY_MIGRATION_VERSION_V1],
+    )?;
+    Ok(())
 }
 
 struct DedupeRow {
@@ -1987,20 +2148,24 @@ impl SqliteBackend {
         self
     }
     fn is_store_meta_multi_user_conn(conn: &Connection) -> Result<bool, String> {
-        let raw: Option<String> = conn
+        let raw: Option<(String, String)> = conn
             .query_row(
-                "SELECT body FROM nodes WHERE id = ?1 AND deleted = 0",
+                "SELECT body, tags FROM nodes WHERE id = ?1 AND deleted = 0",
                 params![crate::policy::STORE_META_NODE_ID],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(sq("read store:meta"))?;
         match raw {
-            Some(s) => {
-                let v: Value = serde_json::from_str(&s).map_err(|e| {
+            Some((body_s, tags_s)) => {
+                let v: Value = serde_json::from_str(&body_s).map_err(|e| {
                     format!("invalid {} JSON: {e}", crate::policy::STORE_META_NODE_ID)
                 })?;
-                Ok(crate::policy::is_multi_user_meta_body(&v))
+                let tags: Vec<String> = serde_json::from_str(&tags_s).map_err(|e| {
+                    format!("invalid {} tags JSON: {e}", crate::policy::STORE_META_NODE_ID)
+                })?;
+                Ok(crate::policy::is_multi_user_meta_body(&v)
+                    || crate::backend::has_legacy_multi_user_meta_tag(&tags))
             }
             None => Ok(false),
         }
@@ -2154,8 +2319,12 @@ impl SqliteBackend {
             .map_err(sq("edges.kind migration"))?;
         retry_if(|| migrate_v3_tags_and_actors(&mut conn), is_sqlite_lock_err)
             .map_err(sq("v3 tags/actors migration"))?;
-        retry_if(|| migrate_v4_sync_and_dedupe(&mut conn, &candidate_uid), is_sqlite_lock_err)
-            .map_err(sq("v4 sync/dedupe migration"))?;
+        let migrate_now = clock();
+        retry_if(
+            || migrate_v4_sync_and_dedupe(&mut conn, &candidate_uid, migrate_now),
+            is_sqlite_lock_err,
+        )
+        .map_err(sq("v4 sync/dedupe migration"))?;
         let head = query_head_seq(&conn)?;
         // Enable the read-only pool strictly when the file-backed database confirmed WAL mode
         // (skipping pooling for `:memory:` and non-WAL rollback-journal stores).
@@ -3107,6 +3276,16 @@ impl StoreBackend for SqliteBackend {
     ) -> Result<CommitResult, CommitError> {
         self.check_writable("commit").map_err(CommitError::Backend)?;
         let strict_err = validate_multi_user_commit(Some(caller), ops).err();
+        if let Err(err @ CommitError::PermissionDenied(_)) =
+            validate_caller_principal("caller", caller)
+        {
+            if let Some(mu_err) = strict_err {
+                if self.is_store_meta_multi_user()? {
+                    return Err(mu_err);
+                }
+            }
+            return Err(err);
+        }
         let dedupe_key = (|| {
             let dk = match meta.client_op_id.as_deref() {
                 Some(raw_id) => {
@@ -5085,5 +5264,272 @@ mod tests {
             let leaked = open_fds_under(dir.path());
             assert!(leaked.is_empty(), "leaked FDs after read-only drop: {leaked:?}");
         }
+    }
+
+    #[test]
+    fn phase1a_tenancy_migration_v1_solo_shared_populated_and_rbac() {
+        use crate::adapter::{resolve_store_profile, StoreProfile};
+        use crate::backend::{
+            inspect_sovereign_roster, SovereignRosterSummary, SqlVal, LEGACY_MULTI_USER_META_TAG,
+            TENANCY_MIGRATION_VERSION_KEY, TENANCY_MIGRATION_VERSION_V1,
+        };
+        use crate::policy::{PolicyRbacDoc, POLICY_EDGE_RULES, POLICY_RBAC, STORE_META_NODE_ID};
+
+        let open_store =
+            |path: &Path| Store::from_backend(Arc::new(SqliteBackend::open(path).unwrap()));
+
+        let dir = tempfile::tempdir().unwrap();
+        let read_marker = |path: &Path| -> Option<String> {
+            let c = Connection::open(path).unwrap();
+            c.query_row(
+                "SELECT value FROM store_meta WHERE key = ?1",
+                params![TENANCY_MIGRATION_VERSION_KEY],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap()
+        };
+        let clear_marker = |path: &Path| {
+            let c = Connection::open(path).unwrap();
+            c.execute(
+                "DELETE FROM store_meta WHERE key = ?1",
+                params![TENANCY_MIGRATION_VERSION_KEY],
+            )
+            .unwrap();
+        };
+
+        // 1. Fresh store.db writes marker '1' and stays S = 0 (no auto-seed).
+        let fresh_path = dir.path().join("fresh.db");
+        {
+            let be = SqliteBackend::open(&fresh_path).unwrap();
+            assert_eq!(inspect_sovereign_roster(&be).unwrap(), SovereignRosterSummary::Empty);
+        }
+        assert_eq!(read_marker(&fresh_path).as_deref(), Some(TENANCY_MIGRATION_VERSION_V1));
+
+        // 2. Existing solo store.db (no store_members, no multi-user marker, no migration marker)
+        //    seeds `human:owner` once (S = 1), keeps StoreProfile::Personal, denies
+        //    `human:stranger` Owner actions, and does not re-seed on Boot 2.
+        let solo_path = dir.path().join("solo.db");
+        {
+            let st = open_store(&solo_path);
+            st.commit_as(
+                &Caller::human_owner(),
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("note:1".into()),
+                    tags: vec!["note".into()],
+                    owner: "human:owner".into(),
+                    body: json!({ "ok": true }),
+                }],
+            )
+            .unwrap();
+            st.commit_as(
+                &Caller::store(),
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(STORE_META_NODE_ID.into()),
+                    tags: vec!["kind:policy".into()],
+                    owner: STORE_PRINCIPAL.into(),
+                    body: json!({ "profile": "personal", "multi_user": false, "keep": 7 }),
+                }],
+            )
+            .unwrap();
+        }
+        clear_marker(&solo_path);
+        {
+            let st = open_store(&solo_path);
+            let summary = inspect_sovereign_roster(st.backend().as_ref()).unwrap();
+            assert_eq!(summary.sole_active_owner(), Some("human:owner"));
+            assert_eq!(
+                resolve_store_profile(&st, true, false, None, None),
+                StoreProfile::Personal
+            );
+            assert_eq!(st.node_get(STORE_META_NODE_ID).unwrap().unwrap().body, json!({ "keep": 7 }));
+
+            let policy_op = [CommitOp::PutNode {
+                id: Some(POLICY_EDGE_RULES.into()),
+                tags: vec!["policy".into()],
+                owner: OMITTED_ACTOR.into(),
+                body: json!({ "rules": {} }),
+            }];
+            assert!(st.commit_as(&Caller::human_owner(), &[], &policy_op).is_ok());
+            assert!(matches!(
+                st.commit_as(&Caller::new("human:stranger"), &[], &policy_op),
+                Err(CommitError::PermissionDenied(_))
+            ));
+            for bad in ["", OMITTED_ACTOR, "human"] {
+                let err = st
+                    .backend()
+                    .commit_with_meta(
+                        bad,
+                        &[],
+                        &[CommitOp::PutNode {
+                            id: Some("note:bad".into()),
+                            tags: vec!["note".into()],
+                            owner: OMITTED_ACTOR.into(),
+                            body: json!({}),
+                        }],
+                        &CommitMeta::default(),
+                    )
+                    .expect_err("omitted/bare human must be rejected on SQLite");
+                assert!(matches!(err, CommitError::PermissionDenied(_)), "{bad:?}: {err:?}");
+            }
+        }
+        assert_eq!(read_marker(&solo_path).as_deref(), Some(TENANCY_MIGRATION_VERSION_V1));
+        {
+            // Boot 2 is idempotent and keeps S = 1; deleting the row never triggers re-seed.
+            let be = SqliteBackend::open(&solo_path).unwrap();
+            assert_eq!(inspect_sovereign_roster(&be).unwrap().sole_active_owner(), Some("human:owner"));
+        }
+        {
+            let c = Connection::open(&solo_path).unwrap();
+            c.execute("DELETE FROM store_members", []).unwrap();
+        }
+        {
+            let be = SqliteBackend::open(&solo_path).unwrap();
+            assert_eq!(inspect_sovereign_roster(&be).unwrap(), SovereignRosterSummary::Empty);
+        }
+
+        // 3. Empty-roster previously-shared store.db (all 5 legacy encodings) strips markers,
+        //    writes `tenancy_migration_version = '1'`, and stays S = 0 across Boot 1 & Boot 2.
+        let shared_cases: [(&str, &[&str], Value); 5] = [
+            ("profile", &["kind:policy"], json!({ "profile": "SHARED", "keep": "a" })),
+            ("tenancy-str", &["kind:policy"], json!({ "tenancy": "multi_user", "keep": "b" })),
+            (
+                "tenancy-obj",
+                &["kind:policy"],
+                json!({ "tenancy": { "mode": "multi_user" }, "keep": "c" }),
+            ),
+            ("multi-user-bool", &["kind:policy"], json!({ "multi_user": true, "keep": "d" })),
+            ("mode-tag", &["kind:policy", "MODE:MULTI-USER"], json!({ "keep": "e" })),
+        ];
+        for (label, tags, body) in shared_cases {
+            let p = dir.path().join(format!("shared-{label}.db"));
+            {
+                let st = open_store(&p);
+                st.commit_as(
+                    &Caller::store(),
+                    &[],
+                    &[CommitOp::PutNode {
+                        id: Some(STORE_META_NODE_ID.into()),
+                        tags: tags.iter().map(|s| (*s).to_string()).collect(),
+                        owner: STORE_PRINCIPAL.into(),
+                        body,
+                    }],
+                )
+                .unwrap();
+            }
+            clear_marker(&p);
+            for boot in [1, 2] {
+                let st = open_store(&p);
+                let summary = inspect_sovereign_roster(st.backend().as_ref()).unwrap();
+                assert_eq!(summary, SovereignRosterSummary::Empty, "{label} boot {boot}");
+                assert_eq!(summary.sole_active_owner(), None, "{label} boot {boot}");
+                let meta = st.node_get(STORE_META_NODE_ID).unwrap().unwrap();
+                assert!(meta.body.get("profile").is_none(), "{label} boot {boot}");
+                assert!(meta.body.get("tenancy").is_none(), "{label} boot {boot}");
+                assert!(meta.body.get("multi_user").is_none(), "{label} boot {boot}");
+                assert!(meta.body.get("keep").is_some(), "{label} boot {boot}");
+                assert!(
+                    !meta
+                        .tags
+                        .iter()
+                        .any(|t| t.trim().eq_ignore_ascii_case(LEGACY_MULTI_USER_META_TAG)),
+                    "{label} boot {boot}: {:?}",
+                    meta.tags
+                );
+            }
+            assert_eq!(read_marker(&p).as_deref(), Some(TENANCY_MIGRATION_VERSION_V1), "{label}");
+            let c = Connection::open(&p).unwrap();
+            let idx_cnt: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM node_tag_index WHERE node_id = ?1 AND lower(trim(tag)) = ?2",
+                    params![STORE_META_NODE_ID, LEGACY_MULTI_USER_META_TAG],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(idx_cnt, 0, "{label} node_tag_index");
+        }
+
+        // 4. Populated store_members store NEVER auto-seeds `human:owner`.
+        let pop_path = dir.path().join("populated.db");
+        {
+            let st = open_store(&pop_path);
+            st.ensure_table_spec(&crate::backend::canonical_store_members_table_spec())
+                .unwrap();
+            st.commit_as(
+                &Caller::store(),
+                &[],
+                &[CommitOp::TablePut {
+                    table: crate::backend::STORE_MEMBERS_TABLE.into(),
+                    pk: SqlVal::Text("human:alice".into()),
+                    values: BTreeMap::from([
+                        ("principal".into(), SqlVal::Text("human:alice".into())),
+                        ("role".into(), SqlVal::Text("owner".into())),
+                        ("status".into(), SqlVal::Text("active".into())),
+                        ("joined_at_ms".into(), SqlVal::Int(1)),
+                        ("updated_at_ms".into(), SqlVal::Int(1)),
+                    ]),
+                    actor: STORE_PRINCIPAL.into(),
+                    silent: false,
+                }],
+            )
+            .unwrap();
+        }
+        clear_marker(&pop_path);
+        {
+            let be = SqliteBackend::open(&pop_path).unwrap();
+            let summary = inspect_sovereign_roster(&be).unwrap();
+            assert_eq!(summary.sole_active_owner(), Some("human:alice"));
+        }
+        assert_eq!(read_marker(&pop_path).as_deref(), Some(TENANCY_MIGRATION_VERSION_V1));
+
+        // 5. Legacy policy:rbac with `enforce_owner_only_in_multi_user` and `tenancy.mode`
+        //    normalizes to `roster`, strips legacy fields, and seeds `human:alice`.
+        let rbac_path = dir.path().join("rbac.db");
+        {
+            let st = open_store(&rbac_path);
+            st.commit_as(
+                &Caller::store(),
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(POLICY_RBAC.into()),
+                    tags: vec!["policy".into()],
+                    owner: STORE_PRINCIPAL.into(),
+                    body: json!({
+                        "enabled": true,
+                        "enforce_owner_only_in_multi_user": true,
+                        "tenancy": { "mode": "single_user", "owner": "human:alice" }
+                    }),
+                }],
+            )
+            .unwrap();
+        }
+        clear_marker(&rbac_path);
+        {
+            let st = open_store(&rbac_path);
+            let summary = inspect_sovereign_roster(st.backend().as_ref()).unwrap();
+            assert_eq!(summary.sole_active_owner(), Some("human:alice"));
+            let body = st.node_get(POLICY_RBAC).unwrap().unwrap().body;
+            assert!(body.get("enforce_owner_only_in_multi_user").is_none(), "{body}");
+            assert!(body.get("tenancy").is_none(), "{body}");
+            assert_eq!(body["roster"]["owners"], json!(["human:alice"]));
+            let parsed: PolicyRbacDoc = serde_json::from_value(body).unwrap();
+            assert!(parsed.effective_roster().unwrap().is_owner("human:alice"));
+        }
+
+        // 6. Unsupported future migration marker fails closed.
+        {
+            let c = Connection::open(&fresh_path).unwrap();
+            c.execute(
+                "UPDATE store_meta SET value = '99' WHERE key = ?1",
+                params![TENANCY_MIGRATION_VERSION_KEY],
+            )
+            .unwrap();
+        }
+        let err = SqliteBackend::open(&fresh_path)
+            .err()
+            .expect("unsupported tenancy_migration_version must fail closed");
+        assert!(err.contains(TENANCY_MIGRATION_VERSION_KEY), "{err}");
     }
 }

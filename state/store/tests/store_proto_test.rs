@@ -6083,7 +6083,8 @@ fn m2_2a_dynamic_multi_user_owner_only_gating_without_authorizer() {
     ] {
         check_principal("sm-only", sm_mem.as_ref(), who, want);
     }
-    // Explicit static multi_user: true with authorizer: None still fails closed even for Owner.
+    // Explicit static multi_user: true with authorizer: None allows an active unrevoked
+    // rostered Owner against the backend (while still failing closed without a backend).
     let static_mu_dana = StoreSessionAuth::for_principal(
         StoreServerAuth::unarmed().with_multi_user(true),
         "human:dana",
@@ -6092,7 +6093,7 @@ fn m2_2a_dynamic_multi_user_owner_only_gating_without_authorizer() {
     .read_policy();
     assert!(static_mu_dana
         .execute_read(sm_mem.as_ref(), StoreRead::Node { id: "oo-tag".into() })
-        .is_err());
+        .is_ok());
 
     // 3. Cached visibility invalidates on store:meta, store_members, and node:<bound> events.
     let bob_pol = StoreSessionAuth::for_principal(StoreServerAuth::unarmed(), "human:bob")
@@ -6716,7 +6717,7 @@ fn read_authorizer_narrow_monotonicity_and_store_members_gates() {
         ("human:dave", "guest", "active"),
         ("human:eve", "member", "suspended"),
         ("human:frank", "owner", "revoked"),
-        ("human:owner", "owner", "active"),
+        ("human:OWNER", "owner", "active"),
     ] {
         ops.push(CommitOp::TablePut {
             table: "store_members".into(),
@@ -6756,7 +6757,7 @@ fn read_authorizer_narrow_monotonicity_and_store_members_gates() {
             ("agent:mallory--w1", false, false, false),
             ("agent:team", false, true, false),
         ] {
-            let want_oo = want_oo_dyn && !static_mu;
+            let want_oo = want_oo_dyn;
             let bp = pol(who, static_mu, None);
             let np = pol(who, static_mu, Some(Arc::clone(&narrow)));
             let pp = pol(who, static_mu, Some(Arc::clone(&permissive)));
@@ -7200,7 +7201,7 @@ fn read_authorizer_enforces_rbac_active_intersection_and_laziness() {
         ("human:dave", "guest", "active"),
         ("human:eve", "member", "suspended"),
         ("human:frank", "owner", "revoked"),
-        ("human:owner", "owner", "active"),
+        ("human:OWNER", "owner", "active"),
     ]
     .into_iter()
     .map(|(p, role, status)| CommitOp::TablePut {

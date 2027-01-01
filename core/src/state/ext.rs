@@ -7,7 +7,7 @@ use super::orm::{
     Filter, RowData, SqlVal, StoreRecord, TableQuery, TypedEdge, TypedEdgeRecord, TypedNode,
     VersionedNode, VersionedRow,
 };
-use super::seam::{is_multi_user_meta_body, is_unregistered_table_err, STORE_META_NODE_ID};
+use super::seam::{is_multi_user_meta_node, is_unregistered_table_err, STORE_META_NODE_ID};
 use super::watch::event_matches_handles_isolated;
 use super::wire::{
     canonical_caller_principal, is_store_principal, next_node_id, normalize_tag, normalize_tags,
@@ -120,10 +120,7 @@ pub trait StoreBackendExt: StoreBackend {
     }
 
     fn is_multi_user(&self) -> Result<bool, String> {
-        Ok(self
-            .node_get(STORE_META_NODE_ID)?
-            .filter(|n| !n.deleted)
-            .is_some_and(|n| is_multi_user_meta_body(&n.body)))
+        Ok(self.node_get(STORE_META_NODE_ID)?.is_some_and(|n| is_multi_user_meta_node(&n)))
     }
 
     fn events_since(&self, since_seq: u64, limit: Option<usize>) -> Result<Vec<StoreEvent>, String> {

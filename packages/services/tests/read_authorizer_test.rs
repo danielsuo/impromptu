@@ -2184,9 +2184,9 @@ fn disabled_rbac_read_authorizer_stays_monotonic_and_enabled_grants_guest_blob_r
                 RpcErrorCode::Forbidden.code()
             );
         }
-        assert_eq!(
+        assert!(
             pol("human:alice", static_mu, &disabled).is_node_visible_for_backend(be, &oo_node).unwrap(),
-            !static_mu
+            "disabled/mu={static_mu} active rostered owner oo"
         );
         assert!(pol("human:alice", static_mu, &enabled).is_node_visible_for_backend(be, &oo_node).unwrap());
 

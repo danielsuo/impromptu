@@ -1373,6 +1373,23 @@ fn check_node_vis_opaque(
         .map_err(|_| CommitError::PermissionDenied(OPAQUE_PERMISSION_DENIED.to_string()))
 }
 
+fn validate_mu_or_rostered_default(
+    backend: &dyn StoreBackend,
+    raw: &str,
+) -> Result<String, CommitError> {
+    if raw.trim() == DEFAULT_HUMAN_PRINCIPAL
+        && resolve_store_members_caller_auth(backend, DEFAULT_HUMAN_PRINCIPAL)
+            .map_err(CommitError::Backend)?
+            .is_some_and(|a| {
+                a.provenance
+                    .is_some_and(|p| p != CommitProvenance::UntrustedData)
+            })
+    {
+        return Ok(DEFAULT_HUMAN_PRINCIPAL.to_string());
+    }
+    validate_multi_user_principal("caller", raw)
+}
+
 fn canonicalize_op_caller(backend: &dyn StoreBackend, raw: &str) -> Result<String, RpcError> {
     let trimmed = raw.trim();
     if trimmed == STORE_PRINCIPAL {
@@ -1383,7 +1400,7 @@ fn canonicalize_op_caller(backend: &dyn StoreBackend, raw: &str) -> Result<Strin
     }
     let multi_user = is_effective_multi_user_backend(backend).map_err(internal_err)?;
     let canon = if multi_user {
-        validate_multi_user_principal("caller", trimmed).map_err(commit_err_rpc)?
+        validate_mu_or_rostered_default(backend, trimmed).map_err(commit_err_rpc)?
     } else {
         canonical_caller_principal(trimmed)
             .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?
@@ -1451,10 +1468,10 @@ fn authorize_and_validate_commit(
         ));
     }
     let caller = match explicit {
-        Some(raw) if multi_user => validate_multi_user_principal("caller", raw)?,
+        Some(raw) if multi_user => validate_mu_or_rostered_default(backend, raw)?,
         Some(raw) => canonical_caller_principal(raw).map_err(CommitError::Validation)?,
         None => match infer_ops_actor(ops) {
-            Some(p) if multi_user => validate_multi_user_principal("caller", &p)?,
+            Some(p) if multi_user => validate_mu_or_rostered_default(backend, &p)?,
             Some(p) => p,
             None if multi_user => {
                 return Err(deny(

@@ -7,13 +7,13 @@ use super::events::{AgentCommandError, AgentCommandNode, E_APPROVAL_REQUIRED};
 use super::helpers::PRIVILEGED_ROLE_TAGS;
 use super::orm::{ColSpec, ColType, Filter, OrderBy, RowData, SqlVal, TableQuery, TableSpec};
 use super::policy::{
-    PartyThresholds, PolicyRbacDoc, PolicyRole, PolicyTenancyMode, ProtectedWritesRules,
-    ScopeAclRule, POLICY_RBAC,
+    PartyThresholds, PolicyRbacDoc, PolicyRole, ProtectedWritesRules, ScopeAclRule, POLICY_RBAC,
 };
 use super::seam::{
-    is_multi_user_meta_body, member_tier_from_role_status, owned_agent_namespace_owner,
-    resolve_store_members_caller_auth, store_members_is_populated, OneWayApprovalVerifier,
-    StoreBackendExt, OWNER_HANDLE_DELIM, STORE_MEMBERS_TABLE, STORE_META_NODE_ID,
+    is_multi_user_meta_body, is_multi_user_meta_node, member_tier_from_role_status,
+    owned_agent_namespace_owner, resolve_store_members_caller_auth, store_members_is_populated,
+    OneWayApprovalVerifier, StoreBackendExt, LEGACY_MULTI_USER_META_TAG, OWNER_HANDLE_DELIM,
+    STORE_MEMBERS_TABLE, STORE_META_NODE_ID,
 };
 use super::wire::{
     is_agent_principal, is_human_principal, is_store_principal, node_visibility_markers,
@@ -317,20 +317,30 @@ async fn fetch_live_node_json(
 
 /// Returns `true` when `backend` declares `MultiUser` via `store:meta` or holds at least one
 /// `store_members` row (DDL-free, `limit(1)`).
+// Phase 1b deletion.
 pub fn is_effective_multi_user_backend(backend: &dyn StoreBackend) -> Result<bool, String> {
     let meta_mu = backend
         .node_get(STORE_META_NODE_ID)?
-        .filter(|n| !n.deleted)
-        .is_some_and(|n| is_multi_user_meta_body(&n.body));
+        .is_some_and(|n| is_multi_user_meta_node(&n));
     Ok(meta_mu || store_members_is_populated(backend)?)
 }
 
 /// `O(1)` `StateFn` lookup checking whether `store:meta` declares a shared / `MultiUser` Store.
+// Phase 1b deletion.
 pub async fn is_multi_user_state(state: &Option<StateFn>) -> Result<bool, String> {
     let Some(node) = fetch_live_node_json(state, STORE_META_NODE_ID).await? else {
         return Ok(false);
     };
-    Ok(node.get("body").is_some_and(is_multi_user_meta_body))
+    let tag_mu = node
+        .get("tags")
+        .and_then(Value::as_array)
+        .is_some_and(|tags| {
+            tags.iter().any(|t| {
+                t.as_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case(LEGACY_MULTI_USER_META_TAG))
+            })
+        });
+    Ok(node.get("body").is_some_and(is_multi_user_meta_body) || tag_mu)
 }
 
 fn direct_owned_by_from_edges(edges: &[Edge]) -> Option<String> {
@@ -1464,8 +1474,9 @@ fn load_enabled_policy_rbac(
     else {
         return Ok(None);
     };
-    let rbac: PolicyRbacDoc = serde_json::from_value(rbac_node.body)
+    let mut rbac: PolicyRbacDoc = serde_json::from_value(rbac_node.body)
         .map_err(|e| err_req(format!("invalid {POLICY_RBAC}: {e}")))?;
+    rbac.normalize_roster().map_err(err_req)?;
     Ok(rbac.enabled.then_some(rbac))
 }
 
@@ -1494,33 +1505,23 @@ fn resolve_voter_role_and_active(
         {
             return Ok((PolicyRole::Guest, false));
         }
-        if let Some(tenancy) = rbac.tenancy {
-            return Ok(match tenancy {
-                PolicyTenancyMode::MultiUser { owners, members } => {
-                    if owners.iter().any(|o| o.trim().eq_ignore_ascii_case(clean)) {
-                        (PolicyRole::Owner, true)
-                    } else if let Some(role) = members
-                        .iter()
-                        .filter(|(k, _)| k.trim().eq_ignore_ascii_case(clean))
-                        .map(|(_, r)| *r)
-                        .min()
-                    {
-                        if is_active_human_role(role) {
-                            (role, true)
-                        } else {
-                            (PolicyRole::Guest, false)
-                        }
-                    } else {
-                        (PolicyRole::Guest, false)
-                    }
+        if let Some(roster) = rbac.effective_roster() {
+            return Ok(if roster.owners.iter().any(|o| o.trim().eq_ignore_ascii_case(clean)) {
+                (PolicyRole::Owner, true)
+            } else if let Some(role) = roster
+                .members
+                .iter()
+                .filter(|(k, _)| k.trim().eq_ignore_ascii_case(clean))
+                .map(|(_, r)| *r)
+                .min()
+            {
+                if is_active_human_role(role) {
+                    (role, true)
+                } else {
+                    (PolicyRole::Guest, false)
                 }
-                PolicyTenancyMode::SingleUser { owner } => {
-                    if owner.trim().eq_ignore_ascii_case(clean) {
-                        (PolicyRole::Owner, true)
-                    } else {
-                        (PolicyRole::Guest, false)
-                    }
-                }
+            } else {
+                (PolicyRole::Guest, false)
             });
         }
     }
@@ -1651,12 +1652,12 @@ fn collect_default_candidates(
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     if let Some(rbac) = load_enabled_policy_rbac(backend)? {
-        if let Some(PolicyTenancyMode::MultiUser { owners, members }) = rbac.tenancy {
-            for o in &owners {
+        if let Some(roster) = rbac.effective_roster() {
+            for o in &roster.owners {
                 push_active_candidate(backend, o.trim(), &rbac.revoked_tags, &mut seen, &mut out)?;
             }
             let mut member_roles: BTreeMap<String, (PolicyRole, &str)> = BTreeMap::new();
-            for (m, &r) in &members {
+            for (m, &r) in &roster.members {
                 let clean = m.trim();
                 member_roles
                     .entry(clean.to_ascii_lowercase())

@@ -1954,9 +1954,9 @@ fn m0_2_postgres_multi_user_rejects_omitted_bare_human_and_owner_zero_owner_rows
         single_store.node_get("pg-solo").unwrap().unwrap().owner,
         DEFAULT_HUMAN_PRINCIPAL
     );
-    for (idx, empty_caller) in ["", OMITTED_ACTOR].into_iter().enumerate() {
+    for (idx, empty_caller) in ["", OMITTED_ACTOR, "human"].into_iter().enumerate() {
         let id = format!("pg-solo-meta-{idx}");
-        pg_single
+        let err = pg_single
             .commit_with_meta(
                 empty_caller,
                 &[],
@@ -1968,11 +1968,9 @@ fn m0_2_postgres_multi_user_rejects_omitted_bare_human_and_owner_zero_owner_rows
                 }],
                 &CommitMeta::default(),
             )
-            .unwrap();
-        assert_eq!(
-            single_store.node_get(&id).unwrap().unwrap().owner,
-            DEFAULT_HUMAN_PRINCIPAL
-        );
+            .expect_err("omitted and bare human callers must be rejected for all N");
+        assert!(matches!(err, CommitError::PermissionDenied(_)), "{empty_caller:?}: {err:?}");
+        assert!(single_store.node_get(&id).unwrap().is_none());
     }
 }
 
@@ -7049,4 +7047,214 @@ mod conflicting_cas_preconditions {
         assert_eq!(replay.head_seq, first.head_seq);
         assert_eq!(h.backend.op_dedupe_len().unwrap(), 1);
     }
+}
+
+#[test]
+fn phase1a_postgres_tenancy_migration_v1_is_existing() {
+    use impromptu_core::state::{
+        canonical_store_members_table_spec, inspect_sovereign_roster, PolicyRbacDoc,
+        SovereignRosterSummary, LEGACY_MULTI_USER_META_TAG, POLICY_RBAC, STORE_MEMBERS_TABLE,
+        STORE_META_NODE_ID, STORE_PRINCIPAL, TENANCY_MIGRATION_VERSION_KEY,
+        TENANCY_MIGRATION_VERSION_V1,
+    };
+    use impromptu_postgres_store::{PgDriver, PgIsolation, PgValue};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    let driver = Arc::new(FakePgDriver::new());
+    let dsn = |scope: &str| format!("postgres://localhost/impromptu?scope={scope}");
+    let clear_marker = |scope: &str| {
+        let d = Arc::clone(&driver);
+        rt.block_on(async move {
+            let mut tx = d.begin_tx(PgIsolation::ReadCommitted).await.unwrap();
+            tx.execute(
+                "DELETE FROM \"public\".\"store_meta\" WHERE scope = $1 AND key = $2",
+                &[PgValue::text(scope), PgValue::text(TENANCY_MIGRATION_VERSION_KEY)],
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        });
+    };
+    let read_marker = |scope: &str| -> Option<String> {
+        let d = Arc::clone(&driver);
+        rt.block_on(async move {
+            let mut tx = d.begin_tx(PgIsolation::ReadCommitted).await.unwrap();
+            let rows = tx
+                .query(
+                    "SELECT value FROM \"public\".\"store_meta\" WHERE scope = $1 AND key = $2",
+                    &[PgValue::text(scope), PgValue::text(TENANCY_MIGRATION_VERSION_KEY)],
+                )
+                .await
+                .unwrap();
+            let _ = tx.rollback().await;
+            rows.first().map(|r| r.get_text(0).unwrap())
+        })
+    };
+
+    // 1. Fresh scope records marker '1' and stays S = 0.
+    {
+        let (_, be) = open_fake_store(Arc::clone(&driver), &dsn("p1a_fresh"));
+        assert_eq!(inspect_sovereign_roster(be.as_ref()).unwrap(), SovereignRosterSummary::Empty);
+    }
+    assert_eq!(read_marker("p1a_fresh").as_deref(), Some(TENANCY_MIGRATION_VERSION_V1));
+
+    // 2. Existing solo scope seeds `human:owner` once (S = 1) and stays idempotent on Boot 2.
+    {
+        let (st, _) = open_fake_store(Arc::clone(&driver), &dsn("p1a_solo"));
+        st.commit_as(
+            &Caller::store(),
+            &[],
+            &[CommitOp::PutNode {
+                id: Some(STORE_META_NODE_ID.into()),
+                tags: vec!["kind:policy".into()],
+                owner: STORE_PRINCIPAL.into(),
+                body: json!({ "profile": "personal", "keep": 1 }),
+            }],
+        )
+        .unwrap();
+    }
+    clear_marker("p1a_solo");
+    for boot in [1, 2] {
+        let (st, be) = open_fake_store(Arc::clone(&driver), &dsn("p1a_solo"));
+        assert_eq!(
+            inspect_sovereign_roster(be.as_ref()).unwrap().sole_active_owner(),
+            Some("human:owner"),
+            "boot {boot}"
+        );
+        assert_eq!(st.node_get(STORE_META_NODE_ID).unwrap().unwrap().body, json!({ "keep": 1 }));
+    }
+    assert_eq!(read_marker("p1a_solo").as_deref(), Some(TENANCY_MIGRATION_VERSION_V1));
+
+    // 3. Empty-roster previously-shared scope strips markers and stays S = 0 across Boot 1 & 2.
+    {
+        let (st, _) = open_fake_store(Arc::clone(&driver), &dsn("p1a_shared"));
+        st.commit_as(
+            &Caller::store(),
+            &[],
+            &[CommitOp::PutNode {
+                id: Some(STORE_META_NODE_ID.into()),
+                tags: vec!["kind:policy".into(), "MODE:MULTI-USER".into()],
+                owner: STORE_PRINCIPAL.into(),
+                body: json!({
+                    "profile": "SHARED",
+                    "tenancy": { "mode": "multi_user" },
+                    "multi_user": true,
+                    "keep": "yes"
+                }),
+            }],
+        )
+        .unwrap();
+    }
+    clear_marker("p1a_shared");
+    for boot in [1, 2] {
+        let (st, be) = open_fake_store(Arc::clone(&driver), &dsn("p1a_shared"));
+        assert_eq!(
+            inspect_sovereign_roster(be.as_ref()).unwrap(),
+            SovereignRosterSummary::Empty,
+            "boot {boot}"
+        );
+        let meta = st.node_get(STORE_META_NODE_ID).unwrap().unwrap();
+        assert_eq!(meta.body, json!({ "keep": "yes" }), "boot {boot}");
+        assert!(
+            !meta
+                .tags
+                .iter()
+                .any(|t| t.trim().eq_ignore_ascii_case(LEGACY_MULTI_USER_META_TAG)),
+            "boot {boot}: {:?}",
+            meta.tags
+        );
+    }
+    assert_eq!(read_marker("p1a_shared").as_deref(), Some(TENANCY_MIGRATION_VERSION_V1));
+
+    // 4. Populated store_members scope never auto-seeds `human:owner`.
+    {
+        let (st, _) = open_fake_store(Arc::clone(&driver), &dsn("p1a_pop"));
+        st.ensure_table_spec(&canonical_store_members_table_spec()).unwrap();
+        st.commit_as(
+            &Caller::store(),
+            &[],
+            &[CommitOp::TablePut {
+                table: STORE_MEMBERS_TABLE.into(),
+                pk: SqlVal::Text("human:alice".into()),
+                values: BTreeMap::from([
+                    ("principal".into(), SqlVal::Text("human:alice".into())),
+                    ("role".into(), SqlVal::Text("owner".into())),
+                    ("status".into(), SqlVal::Text("active".into())),
+                    ("joined_at_ms".into(), SqlVal::Int(1)),
+                    ("updated_at_ms".into(), SqlVal::Int(1)),
+                ]),
+                actor: STORE_PRINCIPAL.into(),
+                silent: false,
+            }],
+        )
+        .unwrap();
+    }
+    clear_marker("p1a_pop");
+    {
+        let (_, be) = open_fake_store(Arc::clone(&driver), &dsn("p1a_pop"));
+        assert_eq!(
+            inspect_sovereign_roster(be.as_ref()).unwrap().sole_active_owner(),
+            Some("human:alice")
+        );
+    }
+
+    // 5. Legacy policy:rbac normalizes to `roster` and seeds configured solo owner.
+    {
+        let (st, _) = open_fake_store(Arc::clone(&driver), &dsn("p1a_rbac"));
+        st.commit_as(
+            &Caller::store(),
+            &[],
+            &[CommitOp::PutNode {
+                id: Some(POLICY_RBAC.into()),
+                tags: vec!["policy".into()],
+                owner: STORE_PRINCIPAL.into(),
+                body: json!({
+                    "enabled": true,
+                    "enforce_owner_only_in_multi_user": true,
+                    "tenancy": { "mode": "single_user", "owner": "human:alice" }
+                }),
+            }],
+        )
+        .unwrap();
+    }
+    clear_marker("p1a_rbac");
+    {
+        let (st, be) = open_fake_store(Arc::clone(&driver), &dsn("p1a_rbac"));
+        assert_eq!(
+            inspect_sovereign_roster(be.as_ref()).unwrap().sole_active_owner(),
+            Some("human:alice")
+        );
+        let body = st.node_get(POLICY_RBAC).unwrap().unwrap().body;
+        assert!(body.get("enforce_owner_only_in_multi_user").is_none());
+        assert!(body.get("tenancy").is_none());
+        let parsed: PolicyRbacDoc = serde_json::from_value(body).unwrap();
+        assert!(parsed.effective_roster().unwrap().is_owner("human:alice"));
+    }
+
+    // 6. Unsupported marker '99' fails closed.
+    {
+        let d = Arc::clone(&driver);
+        rt.block_on(async move {
+            let mut tx = d.begin_tx(PgIsolation::ReadCommitted).await.unwrap();
+            tx.execute(
+                "INSERT INTO \"public\".\"store_meta\" (scope, key, value) VALUES ($1, $2, $3) \
+                 ON CONFLICT (scope, key) DO UPDATE SET value = EXCLUDED.value",
+                &[
+                    PgValue::text("p1a_fresh"),
+                    PgValue::text(TENANCY_MIGRATION_VERSION_KEY),
+                    PgValue::text("99"),
+                ],
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        });
+    }
+    let err = support::open_fake_backend(Arc::clone(&driver), &dsn("p1a_fresh"))
+        .err()
+        .expect("unsupported tenancy_migration_version must fail closed");
+    assert!(err.contains(TENANCY_MIGRATION_VERSION_KEY), "{err}");
 }

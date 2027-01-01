@@ -9,7 +9,8 @@ use crate::backend::{
     normalize_filter_tags as normalize_tag_filter, normalize_tags, op_lease_expires_at, opt_trimmed,
     opt_trimmed_str, resolve_op_status, resolve_put_node_owner, table_event_payload,
     table_event_target, tags_match_query as node_matches_tag_filters, validate_boot_id,
-    validate_client_op_id, validate_commit_inputs, validate_edge_kind, validate_id,
+    validate_caller_principal, validate_client_op_id, validate_commit_inputs, validate_edge_kind,
+    validate_id,
     validate_lease_fence_args, validate_multi_user_commit, validate_request_hash,
     validate_sibling_filename, validate_snapshot_reads, validate_table_revs_request,
     verify_lease_fence, ClockFn,
@@ -1021,8 +1022,7 @@ impl MemoryBackend {
         let st = lock_or_recover(&self.state);
         st.nodes
             .get(crate::policy::STORE_META_NODE_ID)
-            .filter(|n| !n.deleted)
-            .is_some_and(|n| crate::policy::is_multi_user_meta_body(&n.body))
+            .is_some_and(crate::policy::is_multi_user_meta_node)
     }
     pub fn with_clock(mut self, clock: ClockFn) -> Self {
         self.clock = clock;
@@ -1127,6 +1127,11 @@ impl StoreBackend for MemoryBackend {
             if self.is_store_meta_multi_user() {
                 return Err(err);
             }
+        }
+        if let Err(err @ CommitError::PermissionDenied(_)) =
+            validate_caller_principal("caller", caller)
+        {
+            return Err(err);
         }
         let dedupe_key = match meta.client_op_id.as_deref() {
             Some(raw_id) => {

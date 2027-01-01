@@ -15098,7 +15098,7 @@ fn m2_2a5_blob_ref_restricted_reads() {
             ("human:dave", "guest", "active"),
             ("human:eve", "member", "suspended"),
             ("human:frank", "member", "revoked"),
-            ("human:owner", "owner", "active"),
+            ("human:OWNER", "owner", "active"),
         ]
         .into_iter()
         .map(|(p, role, status)| CommitOp::TablePut {
@@ -15209,10 +15209,8 @@ fn m2_2a5_blob_ref_restricted_reads() {
                 "{mode}/mu={static_mu} member oo blob_ref"
             );
             let owner = pol("human:alice", static_mu, Some(Arc::clone(&authz)));
-            let want_owner_oo = mode == "enabled" || !static_mu;
-            assert_eq!(
+            assert!(
                 owner.authorize_file_read_for_backend(be, &format!("blobs/{oo_sha}"), None).is_ok(),
-                want_owner_oo,
                 "{mode}/mu={static_mu} owner oo blob_ref"
             );
         }
@@ -15342,7 +15340,7 @@ async fn m2_2a5_ensure_store_members_rpc() {
             ("human:dave", "guest", "active"),
             ("human:eve", "member", "suspended"),
             ("human:frank", "member", "revoked"),
-            ("human:owner", "owner", "active"),
+            ("human:OWNER", "owner", "active"),
         ]
         .into_iter()
         .map(|(p, role, status)| CommitOp::TablePut {
@@ -15903,7 +15901,6 @@ fn m2_2a25_rpc_stamp_commit_meta_revocation_and_default_human() {
         ("human:guest", "guest", "active"),
         ("human:susp", "owner", "suspended"),
         ("human:rev", "admin", "revoked"),
-        ("human:owner", "owner", "active"),
         ("human:OWNER", "owner", "active"),
     ] {
         be.seed_member(p, r, s);

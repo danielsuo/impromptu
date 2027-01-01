@@ -1520,10 +1520,9 @@ mod multi_user_refresh {
         let base = handle.base_url();
         let http = client();
 
-        // SingleUser (absent & deleted store:meta): human:owner and disabled-tagged alice refresh 200.
+        // S = 0 (absent & deleted store:meta): human:owner refreshes 200; disabled alice is 403.
         let mut owner = issue_device(&dev, "human:owner", DeviceScope::Owner);
         let mut alice = issue_device(&dev, "human:alice", DeviceScope::Full);
-        let mut w1 = issue_device(&dev, "agent:alice--w1", DeviceScope::Peer);
         put_node(&fb.inner, "human:alice", &["disabled"], json!({}));
         let r = post_refresh(&http, &base, &owner.refresh_token).await;
         assert_eq!(r.status(), StatusCode::OK);
@@ -1538,11 +1537,17 @@ mod multi_user_refresh {
                 )),
             );
         });
+        // ADR 0001: node revocation applies uniformly even at S = 0, while a tombstoned
+        // store:meta still keeps unrevoked alice refreshing at 200.
+        let r = post_refresh(&http, &base, &alice.refresh_token).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        delete_node(&fb.inner, "human:alice");
+        alice = issue_device(&dev, "human:alice", DeviceScope::Full);
+        let mut w1 = issue_device(&dev, "agent:alice--w1", DeviceScope::Peer);
         let r = post_refresh(&http, &base, &alice.refresh_token).await;
         assert_eq!(r.status(), StatusCode::OK);
         alice = r.json().await.unwrap();
         fb.clear();
-        delete_node(&fb.inner, "human:alice");
 
         // Unseeded MultiUser across all store:meta shapes (including uppercase profile & tag):
         // human:alice and agent:alice--w1 refresh 200 unrevoked; human:owner gets 403 unrevoked.
@@ -2880,17 +2885,24 @@ mod multi_user_refresh {
                     );
                     assert_pairing_unconsumed(&u_db, &owner_code.pairing_id, "owner members flip");
 
-                    // Back to SingleUser: unconsumed owner_code and disabled-tagged alice both 200.
+                    // Back to S = 0: unconsumed owner_code is 200, while disabled-tagged alice
+                    // stays 403 (uniform revocation across all N, ADR 0001) until un-disabled.
                     delete_member(&u_fb.inner, "human:founder");
                     let ok_owner =
                         post_std_pair(&http, &u_base, endpoint, &owner_code.qr_code, "10.2.0.1")
                             .await;
                     assert_eq!(ok_owner.status(), StatusCode::OK, "{endpoint} su owner");
                     let su_alice = mint_pairing(&u_dev, "human:alice", DeviceScope::Full);
-                    let ok_alice =
+                    let rev_alice =
                         post_std_pair(&http, &u_base, endpoint, &su_alice.qr_code, "10.2.0.1")
                             .await;
-                    assert_eq!(ok_alice.status(), StatusCode::OK, "{endpoint} su disabled alice");
+                    assert_eq!(rev_alice.status(), StatusCode::FORBIDDEN, "{endpoint} su disabled alice");
+                    delete_node(&u_fb.inner, "human:alice");
+                    let su_alice2 = mint_pairing(&u_dev, "human:alice", DeviceScope::Full);
+                    let ok_alice =
+                        post_std_pair(&http, &u_base, endpoint, &su_alice2.qr_code, "10.2.0.1")
+                            .await;
+                    assert_eq!(ok_alice.status(), StatusCode::OK, "{endpoint} su active alice");
                 }
                 u_h.shutdown().await.unwrap();
             }

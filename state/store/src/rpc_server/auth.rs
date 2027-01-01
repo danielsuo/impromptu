@@ -6,7 +6,8 @@ pub use super::read_policy::{SessionReadPolicy, MAX_EVENT_PAGE_SCAN_EVENTS};
 use super::read_policy::RESTRICTED_AGENT_TABLES;
 use crate::backend::{
     advance_events_page_cursor, canonical_caller_principal, is_actor_principal, is_human_principal,
-    validate_multi_user_principal, validate_sibling_filename, validate_store_relative_path, Caller,
+    validate_multi_user_principal, validate_sibling_filename,
+    validate_store_relative_path, Caller,
     CommitError, CommitOp, EventsPageQuery, EventsPageResult, Handle, IncomingTreeQuery,
     IncomingTreeResult, Node, StoreBackend,
     StoreFileAction, StoreFileResult, StoreRead, StoreReadResult, StoreSubscription, TableSchema,
@@ -473,6 +474,7 @@ enum SessionIdentity {
 pub struct StoreSessionAuth {
     server: StoreServerAuth,
     identity: Arc<Mutex<SessionIdentity>>,
+    rostered_principal: bool,
 }
 
 impl StoreSessionAuth {
@@ -482,7 +484,11 @@ impl StoreSessionAuth {
         } else {
             SessionIdentity::Unarmed
         };
-        Self { server, identity: Arc::new(Mutex::new(initial)) }
+        Self {
+            server,
+            identity: Arc::new(Mutex::new(initial)),
+            rostered_principal: false,
+        }
     }
 
     /// Constructs a session strictly bound to one already-authenticated canonical
@@ -492,6 +498,24 @@ impl StoreSessionAuth {
     /// [`validate_multi_user_principal`] when `server.is_multi_user()` is true,
     /// and never returns an unarmed session even when `server.secret()` is `None`.
     pub fn for_principal(server: StoreServerAuth, principal: &str) -> Result<Self, CommitError> {
+        Self::for_principal_inner(server, principal, false)
+    }
+
+    /// Constructs a session bound to an already-authenticated principal whose
+    /// explicit active `store_members` row was verified by the caller (allowing
+    /// an explicitly rostered exact `human:owner` per ADR 0001 §4.1).
+    pub fn for_rostered_principal(
+        server: StoreServerAuth,
+        principal: &str,
+    ) -> Result<Self, CommitError> {
+        Self::for_principal_inner(server, principal, true)
+    }
+
+    fn for_principal_inner(
+        server: StoreServerAuth,
+        principal: &str,
+        rostered_principal: bool,
+    ) -> Result<Self, CommitError> {
         let trimmed = principal.trim();
         if trimmed.is_empty() || trimmed == OMITTED_ACTOR {
             return Err(CommitError::PermissionDenied(
@@ -505,7 +529,11 @@ impl StoreSessionAuth {
             ));
         }
         let canon = if server.is_multi_user() {
-            validate_multi_user_principal("session principal", trimmed)?
+            if rostered_principal && trimmed == DEFAULT_HUMAN_PRINCIPAL {
+                DEFAULT_HUMAN_PRINCIPAL.to_string()
+            } else {
+                validate_multi_user_principal("session principal", trimmed)?
+            }
         } else {
             canonical_caller_principal(trimmed).map_err(CommitError::Validation)?
         };
@@ -518,6 +546,7 @@ impl StoreSessionAuth {
         Ok(Self {
             server,
             identity: Arc::new(Mutex::new(SessionIdentity::Principal(canon))),
+            rostered_principal,
         })
     }
 
@@ -649,12 +678,18 @@ impl StoreSessionAuth {
                         "permission denied: principal '{bound}' cannot pass delegated_tags"
                     )));
                 }
-                if strict_multi_user {
+                if strict_multi_user
+                    && !(self.rostered_principal && bound == DEFAULT_HUMAN_PRINCIPAL)
+                {
                     validate_multi_user_principal("session principal", &bound)?;
                 }
                 if let Some(req) = req_trimmed {
                     let canon = if strict_multi_user {
-                        validate_multi_user_principal("caller", req)?
+                        if self.rostered_principal && req == DEFAULT_HUMAN_PRINCIPAL {
+                            DEFAULT_HUMAN_PRINCIPAL.to_string()
+                        } else {
+                            validate_multi_user_principal("caller", req)?
+                        }
                     } else {
                         canonical_caller_principal(req).map_err(CommitError::Validation)?
                     };

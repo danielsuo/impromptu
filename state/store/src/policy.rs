@@ -39,7 +39,9 @@ pub use model::{
     PolicyTableRulesDoc, PolicyTagRulesDoc, PolicyTenancyMode, RbacEventRule, RbacNodeRule,
     RbacTableRule, RequireFieldIfTagRule, RequireIncomingEdgesRule,
     RequireLinkedNodeOrFieldRule, RoleGatedKindsRule, SchemaFromFieldRule, ScopeAclRule,
-    StateMachineRule, TableFkLookup, TableOpKind, TablePkFormat, TablePkPart, TablePolicyRule,
+    normalize_policy_rbac_body, resolve_solo_seed_owner_from_rbac, StateMachineRule, StoreRoster,
+    TableFkLookup, TableOpKind, TablePkFormat, TablePkPart,
+    TablePolicyRule,
     TagNamespaceRule, UniqueActiveLockRule, ALL_POLICY_NODE_IDS, DEPRECATED_SCHEMAS_SCHEMA_VERSION,
     POLICY_EDGE_RULES, POLICY_GRAPH_SCHEMA, POLICY_ID_PREFIX, POLICY_NODE_RULES,
     POLICY_PROTECTED_WRITES, POLICY_RBAC, POLICY_STATE_MACHINE, POLICY_TABLE_RULES,
@@ -98,7 +100,7 @@ pub use impromptu_core::state::{
     effective_controller_backend, effective_controller_state, format_state_node_id,
     has_fork_suffix, host_protected_writes_rules, immediate_parent_agents,
     is_authorized_self_target_caller, is_effective_multi_user_backend, is_multi_user_meta_body,
-    is_multi_user_state, is_reserved_member_id, is_valid_handle_segment,
+    is_multi_user_meta_node, is_multi_user_state, is_reserved_member_id, is_valid_handle_segment,
     node_has_visibility_marker, owned_agent_namespace_owner, parse_actor_state_node_id,
     parse_owned_agent_id, validate_member_id, validate_team_agent_id,
     value_has_visibility_marker, ProtectedWritesRules, DEFAULT_AUTH_SCOPE,
@@ -611,8 +613,9 @@ impl ProtectedWrites {
         let c = caller.trim();
         let auth = crate::hooks::current_commit_meta().caller_auth;
         if let Some(a) = auth {
-            let p = if a.multi_user { a.privilege } else { CommitPrivilege::Owner };
-            return self.validate_commit_inner(c, preconditions, ops, delegated_tags, state, (a.multi_user, p)).await;
+            return self
+                .validate_commit_inner(c, preconditions, ops, delegated_tags, state, (a.multi_user, a.privilege))
+                .await;
         }
         if !is_human_principal(c) {
             let has_struct_ev = !is_store_principal(c)

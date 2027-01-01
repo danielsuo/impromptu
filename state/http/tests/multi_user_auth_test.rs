@@ -1599,22 +1599,29 @@ async fn store_meta_tenancy_shapes_and_single_user_parity() {
                     )),
                 );
             }
-            for tok in ["tok-owner", "tok-team", "tok-alice"] {
+            for (tok, want_scope) in [("tok-owner", "owner"), ("tok-team", "peer")] {
                 let r = status(tok).await.unwrap();
                 assert_eq!(r.status(), StatusCode::OK, "SU {label} empty={ensure_empty} {tok}");
                 let v: Value = r.json().await.unwrap();
-                assert_eq!(v["scope"], "owner", "SU {label} empty={ensure_empty} {tok}");
+                assert_eq!(v["scope"], want_scope, "SU {label} empty={ensure_empty} {tok}");
             }
+            // Principal-node revocation (`rbac:denied`) is enforced uniformly for all N.
+            assert_eq!(
+                status("tok-alice").await.unwrap().status(),
+                StatusCode::FORBIDDEN,
+                "SU {label} empty={ensure_empty} tok-alice revoked"
+            );
         }
         fb.clear_faults();
         delete_node(&fb.inner, "human:alice");
 
         // MultiUser store:meta shapes activate MultiUser with server_multi_user = false.
-        let mu_cases: [(&str, &[&str], Value); 5] = [
+        let mu_cases: [(&str, &[&str], Value); 6] = [
             ("tenancy-str", &[], json!({ "tenancy": "multi_user" })),
             ("tenancy-mode", &[], json!({ "tenancy": { "mode": "multi_user" } })),
             ("profile-upper", &[], json!({ "profile": "SHARED" })),
             ("mode-tag", &["mode:multi-user"], json!({})),
+            ("mode-tag-upper", &["MODE:MULTI-USER"], json!({})),
             ("multi-user-bool", &[], json!({ "multi_user": true })),
         ];
         for (label, tags, body) in mu_cases {
@@ -10526,23 +10533,19 @@ mod ambient_sso_liveness_and_acl_epoch_sse {
             .await;
             let base = tcp.base_url();
             let ph = [("authorization", "Bearer tok-peer")];
-            let mut p_ev = open_http_sse(&http, &base, "/api/v1/events", &ph, "su p-ev").await;
-            let mut p_rel =
+            let p_ev = open_http_sse(&http, &base, "/api/v1/events", &ph, "su p-ev").await;
+            let p_rel =
                 open_http_sse(&http, &base, "/api/v1/relay/events?tab_id=tp", &ph, "su p-rel")
                     .await;
-            let mut p_tr =
+            let p_tr =
                 open_http_sse(&http, &base, "/api/v1/traces/stream", &ph, "su p-tr").await;
             put_node(&backend, "human:peer", &["disabled"], json!({}));
             tcp.invalidate_acl();
-            let _ = p_ev
-                .read_until("acl_changed", Duration::from_secs(2), "su p-ev resync")
-                .await;
             tokio::join!(
-                p_ev.stay_open_collect(Duration::from_millis(180), "su p-ev alive"),
-                p_rel.stay_open_collect(Duration::from_millis(180), "su p-rel alive"),
-                p_tr.stay_open_collect(Duration::from_millis(180), "su p-tr alive"),
+                p_ev.drain_until_closed(Duration::from_secs(2), "su p-ev closed"),
+                p_rel.drain_until_closed(Duration::from_secs(2), "su p-rel closed"),
+                p_tr.drain_until_closed(Duration::from_secs(2), "su p-tr closed"),
             );
-            drop((p_ev, p_rel, p_tr));
             tcp.shutdown().await.unwrap();
             unix.shutdown().await.unwrap();
         }
@@ -12626,4 +12629,265 @@ mod peer_scoped_commit_and_ensure_clamp {
             handle.shutdown().await.unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn phase1a_loopback_auto_bearer_edge_and_invite_cookie_continuity() {
+    let dir = tempfile::tempdir().unwrap();
+    let dev_store = DeviceAuthStore::open(dir.path()).unwrap();
+    let backend = Arc::new(MemoryBackend::new());
+    let srv = StoreHttpServer::builder(backend.clone())
+        .server_auth(StoreServerAuth::with_secret([0x42u8; 32], None))
+        .device_auth(dev_store.clone())
+        .loopback_auto_bearer(true)
+        .build()
+        .unwrap();
+    let handle = srv
+        .spawn(TcpListener::bind("127.0.0.1:0").await.unwrap())
+        .unwrap();
+    let base = handle.base_url();
+    let http = no_redirect_client();
+    let status_url = format!("{base}/api/auth/status");
+    ensure_full_members_table(&backend);
+
+    // S = 0: loopback auto_bearer disabled, and device pairing enforces node revocation (P1-1).
+    assert_eq!(http.get(&status_url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    put_node(&backend, "human:owner", &["disabled"], json!({}));
+    let s0_offer = dev_store
+        .start_pairing(impromptu_store_http::PairStartInput {
+            principal: "human:owner".into(),
+            scope: DeviceScope::Full,
+            label: Some("s0-rev".into()),
+            ttl_secs: 300,
+            base_url: None,
+            instance_id: dev_store.instance_id().to_string(),
+        })
+        .unwrap();
+    let s0_ex = http
+        .post(format!("{base}/api/auth/pair/exchange"))
+        .json(&json!({ "code": s0_offer.code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(s0_ex.status(), StatusCode::FORBIDDEN, "S=0 revoked pairing must fail");
+    delete_node(&backend, "human:owner");
+
+    // S = 1 non-owner / non-active rows: disabled.
+    for (role, st) in [
+        ("member", "active"),
+        ("owner", "suspended"),
+        ("owner", "disabled"),
+    ] {
+        upsert_full_member(&backend, "human:owner", role, st);
+        assert_eq!(
+            http.get(&status_url).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED,
+            "{role}/{st}"
+        );
+    }
+
+    // S = 1 Active Owner on genuine loopback: allowed as `human:owner` with `owner` scope.
+    upsert_full_member(&backend, "human:owner", "owner", "active");
+    let ok = http.get(&status_url).send().await.unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let ok_body: Value = ok.json().await.unwrap();
+    assert_eq!(ok_body["principal"], "human:owner");
+    assert_eq!(ok_body["scope"], "owner");
+
+    // Forwarded headers and non-loopback Host fail closed to 401; Funnel is rejected with 403.
+    for (hdr, val, want) in [
+        ("x-forwarded-for", "203.0.113.10", StatusCode::UNAUTHORIZED),
+        ("forwarded", "for=203.0.113.10", StatusCode::UNAUTHORIZED),
+        ("x-real-ip", "203.0.113.10", StatusCode::UNAUTHORIZED),
+        ("via", "1.1 proxy", StatusCode::UNAUTHORIZED),
+        ("tailscale-funnel-request", "?1", StatusCode::FORBIDDEN),
+        ("host", "example.com", StatusCode::UNAUTHORIZED),
+    ] {
+        let r = http.get(&status_url).header(hdr, val).send().await.unwrap();
+        assert_eq!(r.status(), want, "header {hdr}");
+    }
+
+    // Revoked actor node or legacy shared store:meta on S = 1 disables auto_bearer.
+    put_node(&backend, "human:owner", &["disabled"], json!({}));
+    assert_eq!(http.get(&status_url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    delete_node(&backend, "human:owner");
+    put_node(&backend, "store:meta", &[], json!({ "multi_user": true }));
+    assert_eq!(http.get(&status_url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    delete_node(&backend, "store:meta");
+    assert_eq!(http.get(&status_url).send().await.unwrap().status(), StatusCode::OK);
+
+    // P2-4: CSRF guards (cross-site GET, missing/cross-origin POST) & invalid-cookie no-fallthrough.
+    assert_eq!(
+        http.get(&status_url)
+            .header("sec-fetch-site", "cross-site")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        http.get(&status_url)
+            .header("cookie", "imp_ui_session=bogus-invalid-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        http.post(format!("{base}/api/v1/invites"))
+            .json(&json!({ "role": "member", "ttl_secs": 600 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        http.post(format!("{base}/api/v1/invites"))
+            .header("origin", "https://evil.example")
+            .json(&json!({ "role": "member", "ttl_secs": 600 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // P1-4: rostered `human:owner` can export audit and create a scope at S = 1.
+    assert_eq!(
+        http.get(format!("{base}/api/v1/audit/export")).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    let scope_res = http
+        .post(format!("{base}/api/v1/scopes"))
+        .header("origin", &base)
+        .json(&json!({ "scope_id": "solo-scope" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(scope_res.status().is_success(), "create scope: {}", scope_res.status());
+
+    // S = 1 -> 2 cookie continuity: POST /api/v1/invites mints device + session cookies.
+    let inv = http
+        .post(format!("{base}/api/v1/invites"))
+        .header("origin", &base)
+        .json(&json!({ "role": "member", "ttl_secs": 600 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inv.status(), StatusCode::OK);
+    assert_eq!(
+        inv.headers().get(reqwest::header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let cookies: Vec<String> = inv
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap().to_string())
+        .collect();
+    assert_eq!(cookies.len(), 2, "expected device + session Set-Cookie, got {cookies:?}");
+    let dev_only_cookie = cookies
+        .iter()
+        .find(|c| c.starts_with("imp_ui_device="))
+        .expect("imp_ui_device cookie")
+        .clone();
+    let cookie_hdr = cookies.join("; ");
+
+    // Adding a second non-revoked Sovereign (suspended, disabled, or active; S = 2) shuts off
+    // loopback auto_bearer immediately, while the minted session AND device-only cookies stay valid.
+    for bob_status in ["suspended", "disabled", "active"] {
+        upsert_full_member(&backend, "human:bob", "member", bob_status);
+        assert_eq!(
+            http.get(&status_url).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED,
+            "bob={bob_status}"
+        );
+    }
+    for (lbl, hdr) in [("both", &cookie_hdr), ("device-only", &dev_only_cookie)] {
+        let kept = http
+            .get(&status_url)
+            .header("cookie", hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(kept.status(), StatusCode::OK, "{lbl}");
+        let kept_body: Value = kept.json().await.unwrap();
+        assert_eq!(kept_body["principal"], "human:owner", "{lbl}");
+        assert_eq!(kept_body["scope"], "owner", "{lbl}");
+    }
+
+    // P1-1: at S = 2, rostered `human:owner` can pair and refresh via POST /api/auth/token.
+    let s2_offer = dev_store
+        .start_pairing(impromptu_store_http::PairStartInput {
+            principal: "human:owner".into(),
+            scope: DeviceScope::Full,
+            label: Some("s2-owner".into()),
+            ttl_secs: 300,
+            base_url: None,
+            instance_id: dev_store.instance_id().to_string(),
+        })
+        .unwrap();
+    let s2_ex = http
+        .post(format!("{base}/api/auth/pair/exchange"))
+        .json(&json!({ "code": s2_offer.code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(s2_ex.status(), StatusCode::OK, "S=2 rostered human:owner pair exchange");
+    let s2_pair: Value = s2_ex.json().await.unwrap();
+    let refresh_tok = s2_pair["refresh_token"].as_str().expect("refresh_token");
+    let refreshed = http
+        .post(format!("{base}/api/auth/token"))
+        .json(&json!({ "grant_type": "refresh_token", "refresh_token": refresh_tok }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refreshed.status(), StatusCode::OK, "S=2 rostered human:owner token refresh");
+
+    // P1-4: at S = 2, co-owner `human:bob` can revoke rostered `human:owner` (not `human:OWNER`).
+    upsert_full_member(&backend, "human:bob", "owner", "active");
+    let bob_offer = dev_store
+        .start_pairing(impromptu_store_http::PairStartInput {
+            principal: "human:bob".into(),
+            scope: DeviceScope::Full,
+            label: Some("bob".into()),
+            ttl_secs: 300,
+            base_url: None,
+            instance_id: dev_store.instance_id().to_string(),
+        })
+        .unwrap();
+    let bob_pair: Value = http
+        .post(format!("{base}/api/auth/pair/exchange"))
+        .json(&json!({ "code": bob_offer.code }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_tok = bob_pair["access_token"].as_str().expect("bob access_token");
+    assert_eq!(
+        http.post(format!("{base}/api/v1/members/human:OWNER/revoke"))
+            .bearer_auth(bob_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        http.post(format!("{base}/api/v1/members/human:owner/revoke"))
+            .bearer_auth(bob_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    handle.shutdown().await.unwrap();
 }

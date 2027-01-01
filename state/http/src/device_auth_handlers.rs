@@ -7,7 +7,8 @@ use crate::auth::{
     is_allowed_origin_host, is_https_request, is_multi_user_store_meta, lookup_store_member_row,
     parse_single_origin, principal_node_revoked_reason, resolve_request_origin_with,
     session_cookie_header,
-    should_set_device_cookie_secure, should_set_session_cookie_secure, strict_device_cookie_header,
+    require_principal_or_rostered_default, should_set_device_cookie_secure,
+    should_set_session_cookie_secure, strict_device_cookie_header,
     strict_session_cookie_header, AmbientAuthResponse, AuthContext, AuthTransport, Principal,
     TrustedProxy, DEVICE_COOKIE_NAME, HOST_DEVICE_COOKIE_NAME, HOST_SESSION_COOKIE_NAME,
     SESSION_COOKIE_NAME,
@@ -32,10 +33,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::engine::general_purpose::STANDARD as B64_STANDARD;
 use base64::Engine as _;
-use impromptu_core::state::{
-    validate_multi_user_principal, Caller, CommitError, CommitOp, Precondition, SqlVal,
-    StoreBackend,
-};
+use impromptu_core::state::{Caller, CommitError, CommitOp, Precondition, SqlVal, StoreBackend};
 use impromptu_store::backend::store_members_is_populated;
 use impromptu_store::policy::owned_agent_namespace_owner;
 use serde::Deserialize;
@@ -907,14 +905,18 @@ fn evaluate_device_principal_status(
     let has_members = store_members_is_populated(backend).map_err(|_| ApiError::internal())?;
     let meta_mu = is_multi_user_store_meta(backend)?;
     if !(server_mu || has_members || meta_mu) {
+        if let Ok(principal) = Principal::parse(raw_principal) {
+            if principal_node_revoked_reason(backend, &principal)?.is_some() {
+                return Ok(DevicePrincipalStatus::Revoked);
+            }
+        }
         return Ok(DevicePrincipalStatus::Active);
     }
-    let principal = validate_multi_user_principal("device principal", raw_principal)
-        .ok()
-        .and_then(|_| Principal::parse(raw_principal).ok())
-        .ok_or_else(|| {
-            ApiError::forbidden_reason("principal is not permitted in MultiUser mode")
-        })?;
+    let canon =
+        require_principal_or_rostered_default(backend, has_members, "device principal", raw_principal)?;
+    let principal = Principal::parse(&canon).map_err(|_| {
+        ApiError::forbidden_reason("principal is not permitted in MultiUser mode")
+    })?;
     let lookup_human = match &principal {
         Principal::Human(h) => Some(h.clone()),
         Principal::Agent(a) => owned_agent_namespace_owner(a),

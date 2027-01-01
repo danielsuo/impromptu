@@ -26,9 +26,7 @@ use impromptu_core::redact::{
 use impromptu_core::state::{
     ColSpec, ColType, EventsPageQuery, Filter, FromSqlVal, OrderBy, RowData, SqlVal, StoreBackend,
     StoreEvent, StoreRead, StoreReadResult, StoreSyncMeta, TableQuery, TableSpec,
-    DEFAULT_HUMAN_PRINCIPAL,
 };
-use impromptu_store::policy::is_effective_multi_user_store;
 use impromptu_store::{redact_uri_passwords_in_text, REDACTED_URI_PASSWORD};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -841,28 +839,14 @@ pub(crate) async fn handle_audit_export(
 
     let bundle = run_blocking(move || {
         let backend = store.backend().as_ref();
-        let is_default_human = caller_human
-            .trim()
-            .eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL);
-        let is_multi_user =
-            is_effective_multi_user_store(&store).map_err(|_| ApiError::internal())?;
-        if is_multi_user && is_default_human {
-            return Err(ApiError::forbidden_reason(
-                "principal is not permitted in MultiUser mode",
-            ));
-        }
-        let (role, has_members) = require_active_owner_or_admin(
+        let meta_mu = crate::auth::is_multi_user_store_meta(backend)?;
+        let (role, _has_members) = require_active_owner_or_admin(
             backend,
-            server_multi_user,
+            server_multi_user || meta_mu,
             &caller_identity,
             "audit export requires active Owner role",
             Some("audit export requires active Owner role"),
         )?;
-        if has_members && is_default_human {
-            return Err(ApiError::forbidden_reason(
-                "principal is not permitted in MultiUser mode",
-            ));
-        }
         if role != "owner" {
             return Err(ApiError::forbidden_reason(
                 "audit export requires active Owner role",

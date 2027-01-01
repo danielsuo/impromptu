@@ -999,7 +999,7 @@ impl Store {
                 .filter(|n| !n.deleted);
             let currently = existing
                 .as_ref()
-                .is_some_and(|n| crate::policy::is_multi_user_meta_body(&n.body));
+                .is_some_and(crate::policy::is_multi_user_meta_node);
             if currently == multi_user {
                 return Ok(false);
             }
@@ -1029,10 +1029,19 @@ impl Store {
                 }
                 _ => {}
             }
-            let tags = match existing.as_ref() {
+            let mut tags = match existing.as_ref() {
                 Some(n) if !n.tags.is_empty() => n.tags.clone(),
                 _ => vec!["kind:policy".to_string()],
             };
+            if !multi_user {
+                tags.retain(|t| {
+                    !t.trim()
+                        .eq_ignore_ascii_case(crate::backend::LEGACY_MULTI_USER_META_TAG)
+                });
+                if tags.is_empty() {
+                    tags.push("kind:policy".to_string());
+                }
+            }
             let expected = existing.as_ref().map_or(0, |n| n.version);
             match self.commit_as(
                 &Caller::store(),

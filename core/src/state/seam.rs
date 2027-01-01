@@ -10,13 +10,13 @@ use super::backend::{
 };
 use super::events::{AgentCommandError, AgentCommandNode};
 use super::orm::{
-    is_builtin_store_table, ColSpec, ColType, EdgeSchema, NodeSchema, SqlVal, TableQuery,
-    TableSchema, TableSpec, TypedEdge, TypedNode, TOPIC_TAG_PREFIX,
+    is_builtin_store_table, ColSpec, ColType, EdgeSchema, Filter, IndexSpec, NodeSchema, OrderBy,
+    SqlVal, TableQuery, TableSchema, TableSpec, TypedEdge, TypedNode, TOPIC_TAG_PREFIX,
 };
 use super::wire::{
     is_human_principal, opt_trimmed, Caller, CommitCallerAuth, CommitError, CommitMeta, CommitOp,
-    CommitPrivilege, CommitProvenance, CommitResult, Handle, Precondition, StoreEvent, StoreRead,
-    StoreReadResult, StoreSubscription, DEFAULT_HUMAN_PRINCIPAL,
+    CommitPrivilege, CommitProvenance, CommitResult, Handle, Node, Precondition, StoreEvent,
+    StoreRead, StoreReadResult, StoreSubscription, DEFAULT_HUMAN_PRINCIPAL,
 };
 use crate::rpc::{RpcError, RpcErrorCode};
 use crate::tool::trust::TRUSTED_STORES_KEY;
@@ -60,6 +60,18 @@ pub const STORE_META_NODE_ID: &str = "store:meta";
 
 /// Canonical multi-user membership table name.
 pub const STORE_MEMBERS_TABLE: &str = "store_members";
+
+/// `store_meta` key recording completion of the one-shot ADR 0001 Phase 1 tenancy migration.
+pub const TENANCY_MIGRATION_VERSION_KEY: &str = "tenancy_migration_version";
+
+/// Current `store_meta['tenancy_migration_version']` marker value.
+pub const TENANCY_MIGRATION_VERSION_V1: &str = "1";
+
+/// Legacy `store:meta` tag marking a shared / multi-user Store (stripped by tenancy migration).
+pub const LEGACY_MULTI_USER_META_TAG: &str = "mode:multi-user";
+
+/// Legacy `store:meta` body keys stripped by the one-shot tenancy migration (ADR 0001 §5.5).
+pub const LEGACY_STORE_META_TENANCY_KEYS: [&str; 3] = ["profile", "tenancy", "multi_user"];
 
 /// Trusted-context key carrying the host-derived per-turn [`TurnStoreScope`].
 pub const TRUSTED_TURN_STORE: &str = "turn_store";
@@ -1296,25 +1308,83 @@ pub fn owned_agent_namespace_owner(principal: &str) -> Option<String> {
         .then(|| format!("human:{}", owner.to_ascii_lowercase()))
 }
 
-/// Returns `true` when `body` (`store:meta`) marks a Store as shared / `MultiUser`.
+/// Returns `true` when `body` (`store:meta`) marks a Store as shared / `MultiUser`
+/// under any of the four legacy JSON body encodings (trimmed, ASCII case-insensitive).
+// Phase 1b deletion (retain only inside one-shot migration once callers are removed).
 pub fn is_multi_user_meta_body(body: &Value) -> bool {
-    body.get("profile").and_then(Value::as_str) == Some("shared")
-        || body.get("tenancy").and_then(Value::as_str) == Some("multi_user")
-        || body.pointer("/tenancy/mode").and_then(Value::as_str) == Some("multi_user")
+    let eq_ci = |v: Option<&Value>, want: &str| {
+        v.and_then(Value::as_str).is_some_and(|s| s.trim().eq_ignore_ascii_case(want))
+    };
+    eq_ci(body.get("profile"), "shared")
+        || eq_ci(body.get("tenancy"), "multi_user")
+        || eq_ci(body.pointer("/tenancy/mode"), "multi_user")
         || body.get("multi_user").and_then(Value::as_bool) == Some(true)
+}
+
+/// Returns `true` when `tags` carries the legacy `mode:multi-user` tag
+/// (trimmed, ASCII case-insensitive).
+pub fn has_legacy_multi_user_meta_tag(tags: &[String]) -> bool {
+    tags.iter().any(|t| t.trim().eq_ignore_ascii_case(LEGACY_MULTI_USER_META_TAG))
+}
+
+/// Returns `true` when a live `store:meta` [`Node`] carries any of the five legacy
+/// shared / `MultiUser` encodings (four body fields or the `mode:multi-user` tag).
+pub fn is_multi_user_meta_node(node: &Node) -> bool {
+    !node.deleted
+        && (is_multi_user_meta_body(&node.body) || has_legacy_multi_user_meta_tag(&node.tags))
+}
+
+/// Strips all legacy tenancy body keys (`profile`, `tenancy`, `multi_user`) and the
+/// `mode:multi-user` tag from a `store:meta` node in place, preserving unrelated
+/// fields and tags (ADR 0001 §5.5). Returns `true` when anything was removed.
+pub fn strip_legacy_store_meta_tenancy(body: &mut Value, tags: &mut Vec<String>) -> bool {
+    let mut changed = false;
+    if let Some(obj) = body.as_object_mut() {
+        for key in LEGACY_STORE_META_TENANCY_KEYS {
+            if obj.remove(key).is_some() {
+                changed = true;
+            }
+        }
+    }
+    let before = tags.len();
+    tags.retain(|t| !t.trim().eq_ignore_ascii_case(LEGACY_MULTI_USER_META_TAG));
+    changed || tags.len() != before
 }
 
 /// `O(1)` lookup checking whether `backend` declares a live shared / `MultiUser` `store:meta`
 /// node, propagating read/decode errors as [`CommitError::Backend`] so callers fail closed.
+// Phase 1b deletion.
 pub fn is_multi_user_backend(backend: &dyn StoreBackend) -> Result<bool, CommitError> {
     match backend.read(StoreRead::Node { id: STORE_META_NODE_ID.to_string() }) {
-        Ok(StoreReadResult::Node(n)) => {
-            Ok(n.filter(|n| !n.deleted).is_some_and(|n| is_multi_user_meta_body(&n.body)))
-        }
+        Ok(StoreReadResult::Node(n)) => Ok(n.is_some_and(|n| is_multi_user_meta_node(&n))),
         Ok(other) => Err(CommitError::Backend(format!(
             "unexpected {STORE_META_NODE_ID} read result: {other:?}"
         ))),
         Err(e) => Err(CommitError::Backend(e)),
+    }
+}
+
+/// Canonical full [`TableSpec`] for `store_members` (matching the ORM schema used
+/// when seeding an existing solo Store during the ADR 0001 Phase 1 migration).
+pub fn canonical_store_members_table_spec() -> TableSpec {
+    TableSpec {
+        name: STORE_MEMBERS_TABLE.into(),
+        primary_key: "principal".into(),
+        columns: vec![
+            ColSpec::new("principal", ColType::Text),
+            ColSpec::nullable("external_iss", ColType::Text),
+            ColSpec::nullable("external_sub", ColType::Text),
+            ColSpec::new("role", ColType::Text),
+            ColSpec::new("status", ColType::Text),
+            ColSpec::nullable("invited_by", ColType::Text),
+            ColSpec::new("joined_at_ms", ColType::Int),
+            ColSpec::new("updated_at_ms", ColType::Int),
+        ],
+        indexes: vec![IndexSpec::new(
+            "idx_store_members_role_status",
+            vec!["role".into(), "status".into()],
+        )],
+        versioned: true,
     }
 }
 
@@ -1374,12 +1444,127 @@ pub fn store_members_is_populated(backend: &dyn StoreBackend) -> Result<bool, St
     }
 }
 
+/// Bounded cardinality summary of non-revoked `store_members` rows (`S` in ADR 0001 §4.1).
+///
+/// `suspended` and `disabled` rows count toward `S` so temporarily disabling a
+/// second member never silently reopens solo loopback auto-binding; `revoked`
+/// rows are excluded from `S`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SovereignRosterSummary {
+    /// `S = 0`: `store_members` is absent, empty, or contains only `revoked` rows.
+    Empty,
+    /// `S = 1`: exactly one non-revoked `store_members` row exists.
+    Solo {
+        principal: String,
+        role: String,
+        active: bool,
+    },
+    /// `S >= 2`: at least two non-revoked `store_members` rows exist.
+    Multiple,
+}
+
+impl SovereignRosterSummary {
+    /// Returns `true` when `S > 1`.
+    pub const fn is_shared(&self) -> bool {
+        matches!(self, Self::Multiple)
+    }
+
+    /// Returns the sole principal iff `S = 1` and that row is an `active`
+    /// canonical human `owner` (never `suspended`/`disabled` or non-`owner`).
+    pub fn sole_active_owner(&self) -> Option<&str> {
+        match self {
+            Self::Solo { principal, role, active: true }
+                if role == "owner"
+                    && is_human_principal(principal)
+                    && !(principal.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+                        && principal != DEFAULT_HUMAN_PRINCIPAL) =>
+            {
+                Some(principal.as_str())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Inspects `store_members` (without DDL or reading `store:meta`) to classify
+/// `S` (`0`, `1`, or `>= 2`), stopping as soon as a second non-revoked row is
+/// observed and failing closed on invalid statuses or unbounded scans.
+pub fn inspect_sovereign_roster(backend: &dyn StoreBackend) -> Result<SovereignRosterSummary, String> {
+    const PAGE_LIMIT: usize = 64;
+    const MAX_PAGES: usize = 200;
+    let spec = store_members_read_spec();
+    let mut cursor: Option<String> = None;
+    let mut solo: Option<(String, String, bool)> = None;
+    for _ in 0..MAX_PAGES {
+        let mut query = TableQuery::new()
+            .order_by(OrderBy::asc("principal"))
+            .limit(PAGE_LIMIT);
+        if let Some(ref after) = cursor {
+            query = query.filter(Filter::gt("principal", SqlVal::Text(after.clone())));
+        }
+        let req = StoreRead::TableQuery { table: STORE_MEMBERS_TABLE.into(), query };
+        let rows = match backend.try_read_table_spec(&spec, req)? {
+            None => return Ok(SovereignRosterSummary::Empty),
+            Some(StoreReadResult::TableRows(rows)) => rows,
+            Some(other) => return Err(format!("unexpected store_members read result: {other:?}")),
+        };
+        let page_len = rows.len();
+        let mut last_pk: Option<String> = None;
+        for row in rows {
+            let raw_pk = match row.columns.get("principal") {
+                Some(SqlVal::Text(s)) => s.clone(),
+                _ => return Err("invalid store_members principal (expected text)".into()),
+            };
+            let status = match row.columns.get("status") {
+                Some(SqlVal::Text(s)) => s.trim().to_ascii_lowercase(),
+                _ => return Err("invalid store_members status ''".into()),
+            };
+            let role = match row.columns.get("role") {
+                Some(SqlVal::Text(s)) => s.trim().to_ascii_lowercase(),
+                _ => String::new(),
+            };
+            last_pk = Some(raw_pk.clone());
+            let active = match status.as_str() {
+                "active" => true,
+                // Treat `disabled` as non-active non-revoked for `S` counting ahead
+                // of Phase 2 `ActorStatus::Disabled` (`member_status_is_active`
+                // stays restricted to `active | suspended | revoked` until then).
+                "suspended" | "disabled" => false,
+                "revoked" => continue,
+                other => return Err(format!("invalid store_members status '{other}'")),
+            };
+            if solo.is_some() {
+                return Ok(SovereignRosterSummary::Multiple);
+            }
+            solo = Some((raw_pk.trim().to_string(), role, active));
+        }
+        if page_len < PAGE_LIMIT {
+            return Ok(match solo {
+                None => SovereignRosterSummary::Empty,
+                Some((principal, role, active)) => {
+                    SovereignRosterSummary::Solo { principal, role, active }
+                }
+            });
+        }
+        let Some(next) = last_pk else {
+            return Err("store_members pagination returned empty cursor".into());
+        };
+        if cursor.as_deref().is_some_and(|prev| next.as_str() <= prev) {
+            return Err("store_members pagination cursor did not advance".into());
+        }
+        cursor = Some(next);
+    }
+    Err("store_members roster exceeds bounded verification limit".into())
+}
+
 fn resolve_store_member_human_tier(
     backend: &dyn StoreBackend,
     human: &str,
 ) -> Result<Option<(CommitPrivilege, CommitProvenance)>, String> {
     let h = human.trim();
-    if h.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) || !is_human_principal(h) {
+    let non_canonical_default =
+        h.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) && h != DEFAULT_HUMAN_PRINCIPAL;
+    if non_canonical_default || !is_human_principal(h) {
         return Ok(store_members_is_populated(backend)?
             .then_some((CommitPrivilege::None, CommitProvenance::UntrustedData)));
     }
@@ -1488,13 +1673,15 @@ pub fn try_resolve_store_profile_backend(
         .node_get(STORE_META_NODE_ID)
         .map_err(|e| format!("read {STORE_META_NODE_ID}: {}", redact_uri_passwords_in_text(&e)))?
         .filter(|n| !n.deleted)
-        .is_some_and(|n| store_meta_forces_shared(&n.body));
+        .is_some_and(|n| {
+            store_meta_forces_shared(&n.body) || has_legacy_multi_user_meta_tag(&n.tags)
+        });
     if meta_shared {
         return Ok(StoreProfile::Shared);
     }
-    let has_members = store_members_is_populated(backend)
+    let roster = inspect_sovereign_roster(backend)
         .map_err(|e| format!("read store_members: {}", redact_uri_passwords_in_text(&e)))?;
-    Ok(if has_members { StoreProfile::Shared } else { StoreProfile::Personal })
+    Ok(if roster.is_shared() { StoreProfile::Shared } else { StoreProfile::Personal })
 }
 
 /// Verifies a configured pinned `store_uid` against `backend`'s live `sync_meta`, failing closed

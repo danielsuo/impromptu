@@ -29,7 +29,8 @@ pub use impromptu_core::state::{
     op_lease_expires_at, opt_trimmed_str, parse_self_read_marker_pk, parse_table_rev_meta,
     resolve_op_status, resolve_put_node_owner, self_pk_op_matches_caller, sha256_hex_json,
     stamp_ops_for_caller, table_event_payload, table_event_target, table_rev_meta_key,
-    tags_match_query, validate_boot_id, validate_canonical_principal, validate_client_op_id,
+    tags_match_query, validate_boot_id, validate_caller_principal, validate_canonical_principal,
+    validate_client_op_id,
     validate_commit_inputs, validate_droppable_table, validate_edge_kind, validate_id,
     validate_lease_fence_args, validate_multi_user_commit, validate_multi_user_principal,
     validate_non_empty, validate_noncore_table, validate_put_edge_kind, validate_request_hash,
@@ -264,7 +265,11 @@ pub(crate) use impromptu_core::state::{
     member_status_is_active, member_tier_from_role_status, STORE_MEMBERS_TABLE,
 };
 pub use impromptu_core::state::{
-    is_multi_user_backend, resolve_store_members_caller_auth, store_members_is_populated,
+    canonical_store_members_table_spec, has_legacy_multi_user_meta_tag, inspect_sovereign_roster,
+    is_multi_user_backend, is_multi_user_meta_node, resolve_store_members_caller_auth,
+    store_members_is_populated, strip_legacy_store_meta_tenancy, SovereignRosterSummary,
+    LEGACY_MULTI_USER_META_TAG, LEGACY_STORE_META_TENANCY_KEYS, TENANCY_MIGRATION_VERSION_KEY,
+    TENANCY_MIGRATION_VERSION_V1,
 };
 
 /// Resolves [`CommitCallerAuth`] from `store_members` via [`resolve_store_members_caller_auth`]
@@ -309,10 +314,13 @@ pub(crate) async fn resolve_human_auth_from_state(
     state: &Option<impromptu_core::StateFn>,
 ) -> Result<(bool, CommitPrivilege), CommitError> {
     let c = caller.trim();
+    let non_canonical_default =
+        c.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) && c != DEFAULT_HUMAN_PRINCIPAL;
+    let ineligible_for_roster = non_canonical_default || !is_human_principal(c);
     let ineligible = c.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) || !is_human_principal(c);
     if let Some(sf) = state.as_ref() {
         if store_members_is_populated_state(sf).await.map_err(CommitError::Backend)? {
-            if ineligible {
+            if ineligible_for_roster {
                 return Ok((true, CommitPrivilege::None));
             }
             let pk_key = format!(
@@ -398,8 +406,13 @@ pub(crate) fn prepare_commit_caller_and_ops(
     let caller_canon = if is_multi_user {
         validate_multi_user_principal("caller", &caller.principal)?
     } else if has_client_op_id {
-        canonical_caller_principal(&caller.principal).map_err(CommitError::Validation)?
+        validate_caller_principal("caller", &caller.principal)?
     } else {
+        if let Err(err @ CommitError::PermissionDenied(_)) =
+            validate_caller_principal("caller", &caller.principal)
+        {
+            return Err(err);
+        }
         caller.principal.clone()
     };
     let stamped = stamp_ops_for_caller(&caller_canon, ops);

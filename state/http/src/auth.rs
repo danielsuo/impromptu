@@ -26,14 +26,15 @@ use axum::response::{IntoResponse, Response};
 use impromptu_core::pkg::runtime::{is_loopback_host, strip_brackets};
 use impromptu_core::lock_or_recover;
 use impromptu_core::state::{
-    canonical_caller_principal, epoch_now_ms, is_agent_principal, is_human_principal,
-    is_store_principal, validate_multi_user_principal, ColSpec, ColType, SqlVal, StoreBackend,
-    StoreRead, StoreReadResult, TableSpec, OMITTED_ACTOR, STORE_PRINCIPAL,
+    canonical_caller_principal, epoch_now_ms, inspect_sovereign_roster, is_agent_principal,
+    is_human_principal, is_store_principal, validate_multi_user_principal, ColSpec, ColType,
+    SqlVal, StoreBackend, StoreRead, StoreReadResult, TableSpec, DEFAULT_HUMAN_PRINCIPAL,
+    OMITTED_ACTOR, STORE_PRINCIPAL,
 };
 use impromptu_store::backend::store_members_is_populated;
 pub(crate) use impromptu_store::pipeline::compose_read_authorizers;
 use impromptu_store::policy::{
-    is_multi_user_meta_body, owned_agent_namespace_owner, STORE_META_NODE_ID,
+    is_multi_user_meta_node, owned_agent_namespace_owner, STORE_META_NODE_ID,
 };
 use impromptu_store::{
     generate_store_secret, verify_store_auth_token, ClockFn, ReadAuthorizer, Store,
@@ -77,6 +78,11 @@ pub(crate) struct TrustedProxy(pub(crate) bool);
 /// Request extension recording that `Tailscale-Funnel-Request` was present on ingress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FunnelRequest(pub(crate) bool);
+
+/// Request extension recording whether any forwarding/proxy header or Unix
+/// proxy hop was present on ingress (captured before `sanitize_forwarded_headers`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ForwardedRequest(pub(crate) bool);
 
 /// Response extension marking responses produced after entering an ambient SSO
 /// authentication branch (Tailscale Unix-socket identity or trusted proxy header)
@@ -1544,6 +1550,7 @@ pub(crate) async fn trusted_proxy_middleware(
         }
         None => false,
     };
+    let had_forwarded = has_ts_unix || is_funnel || has_any_forwarded_header(req.headers());
     let trusted =
         is_trusted_proxy_peer(peer_ip, &state.config.trusted_proxies) || has_ts_unix;
     sanitize_forwarded_headers(req.headers_mut(), trusted, &state.config.auth.proxy);
@@ -1555,6 +1562,7 @@ pub(crate) async fn trusted_proxy_middleware(
     }
     req.extensions_mut().insert(TrustedProxy(trusted));
     req.extensions_mut().insert(FunnelRequest(is_funnel));
+    req.extensions_mut().insert(ForwardedRequest(had_forwarded));
     next.run(req).await
 }
 
@@ -2043,16 +2051,133 @@ fn store_members_table_spec() -> TableSpec {
     }
 }
 
+// Phase 1b deletion: delegates to the single case-insensitive 5-encoding check
+// in `core::state::is_multi_user_meta_node`.
 pub(crate) fn is_multi_user_store_meta(backend: &dyn StoreBackend) -> Result<bool, ApiError> {
-    let Some(node) = read_live_node(backend, STORE_META_NODE_ID)? else {
-        return Ok(false);
+    Ok(read_live_node(backend, STORE_META_NODE_ID)?
+        .is_some_and(|n| is_multi_user_meta_node(&n)))
+}
+
+/// Returns `true` when `headers` carries any forwarding or reverse-proxy header.
+pub(crate) fn has_any_forwarded_header(headers: &HeaderMap) -> bool {
+    headers.keys().any(|k| {
+        let s = k.as_str();
+        s.starts_with("x-forwarded-")
+            || s == "forwarded"
+            || s == "x-real-ip"
+            || s == "via"
+            || s == crate::tailscale::TAILSCALE_FUNNEL_HEADER
+            || PROXY_USER_HEADERS.contains(&s)
+    })
+}
+
+/// Request-edge context evaluated before binding a solo (`S = 1`) loopback
+/// `auto_bearer` session (ADR 0001 §4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoopbackAutoBearerRequest<'a> {
+    /// Immediate TCP peer IP (`None` fails closed).
+    pub peer_ip: Option<IpAddr>,
+    /// Raw `Host` header hostname without port (`None` or non-loopback fails closed).
+    pub host: Option<&'a str>,
+    /// True when any forwarding/proxy header or proxy hop was observed on ingress.
+    pub is_forwarded: bool,
+    /// True when `Tailscale-Funnel-Request` was present on ingress.
+    pub is_funnel: bool,
+    /// True when the server allows remote access (`allow_remote`).
+    pub allow_remote: bool,
+    /// True when any external auth provider (OIDC, trusted proxy, Tailscale identity) is enabled.
+    pub has_external_auth: bool,
+}
+
+impl LoopbackAutoBearerRequest<'_> {
+    fn edge_allows(&self) -> bool {
+        !self.allow_remote
+            && !self.has_external_auth
+            && !self.is_forwarded
+            && !self.is_funnel
+            && self.peer_ip.is_some_and(is_loopback_ip)
+            && self.host.is_some_and(is_loopback_host)
+    }
+}
+
+/// Resolves the sole `Active` `Owner` principal eligible for a direct,
+/// unforwarded loopback `auto_bearer` session (ADR 0001 §4.1).
+///
+/// Returns `Ok(None)` (with zero Store reads when edge guards fail) for
+/// non-loopback peers or hosts, forwarded or Funnel requests, `allow_remote`,
+/// enabled external auth, `S = 0`, `S > 1`, a sole row that is `suspended`,
+/// `disabled`, or non-`owner`, or a principal whose actor node is revoked.
+/// Returns `Err` on Store read/decode failures so callers fail closed.
+pub fn resolve_loopback_auto_bearer_owner(
+    backend: &dyn StoreBackend,
+    req: LoopbackAutoBearerRequest<'_>,
+) -> Result<Option<Principal>, String> {
+    if !req.edge_allows() {
+        return Ok(None);
+    }
+    // Fail closed on unmigrated in-memory/read-only Stores carrying a legacy
+    // shared `store:meta` marker during Phase 1a.
+    if is_multi_user_store_meta(backend).map_err(|e| e.message)? {
+        return Ok(None);
+    }
+    let summary = inspect_sovereign_roster(backend)?;
+    let Some(owner_str) = summary.sole_active_owner() else {
+        return Ok(None);
     };
-    let shared_profile = node
-        .body
-        .get("profile")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case("shared"));
-    Ok(is_multi_user_meta_body(&node.body) || shared_profile || node.has_tag("mode:multi-user"))
+    let Ok(principal) = Principal::parse(owner_str) else {
+        return Ok(None);
+    };
+    if !principal.is_human() {
+        return Ok(None);
+    }
+    if principal_node_revoked_reason(backend, &principal)
+        .map_err(|e| e.message)?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    Ok(Some(principal))
+}
+
+/// Validates `raw` under [`validate_multi_user_principal`], except allowing
+/// exact [`DEFAULT_HUMAN_PRINCIPAL`] iff `has_members` is `true` and an explicit
+/// `store_members` row exists for it (ADR 0001 §4.1). Returns `403` on rejected
+/// principals (including unrostered `human:owner` and `human:OWNER`) and `500`
+/// on Store lookup errors.
+pub(crate) fn require_principal_or_rostered_default(
+    backend: &dyn StoreBackend,
+    has_members: bool,
+    field: &str,
+    raw: &str,
+) -> Result<String, ApiError> {
+    if has_members
+        && raw.trim() == DEFAULT_HUMAN_PRINCIPAL
+        && lookup_store_member_row(backend, DEFAULT_HUMAN_PRINCIPAL)
+            .map_err(|_| ApiError::internal())?
+            .is_some()
+    {
+        return Ok(DEFAULT_HUMAN_PRINCIPAL.to_string());
+    }
+    validate_multi_user_principal(field, raw)
+        .map_err(|_| ApiError::forbidden_reason("principal is not permitted in MultiUser mode"))
+}
+
+/// Same as [`require_principal_or_rostered_default`], mapping principal
+/// validation failures to `400 Bad Request` for control-plane request inputs.
+pub(crate) fn validate_principal_or_rostered_default_bad_request(
+    backend: &dyn StoreBackend,
+    field: &str,
+    raw: &str,
+) -> Result<String, ApiError> {
+    if raw.trim() == DEFAULT_HUMAN_PRINCIPAL
+        && store_members_is_populated(backend).map_err(|_| ApiError::internal())?
+        && lookup_store_member_row(backend, DEFAULT_HUMAN_PRINCIPAL)
+            .map_err(|_| ApiError::internal())?
+            .is_some()
+    {
+        return Ok(DEFAULT_HUMAN_PRINCIPAL.to_string());
+    }
+    validate_multi_user_principal(field, raw).map_err(ApiError::bad_request)
 }
 
 /// Checks canonical revocation tags on `principal` (and its `human:<owner>`
@@ -2151,24 +2276,45 @@ pub(crate) fn evaluate_store_member_access(
 ) -> Result<bool, ApiError> {
     let has_members = store_members_is_populated(backend).map_err(|_| ApiError::internal())?;
     let meta_mu = is_multi_user_store_meta(backend)?;
-    if !(server_multi_user || has_members || meta_mu) {
+    let effective_mu = server_multi_user || has_members || meta_mu;
+
+    // Enforce device_scope / token_mode clamping and principal-node revocation
+    // uniformly for all N (ADR 0001 §8 Phase 1).
+    let mut base_ceiling = identity.device_scope.map_or(identity.scope, |ds| {
+        min_auth_scope(identity.scope, ds.into_auth_scope(&identity.principal))
+    });
+    if identity.token_mode == Some(TokenAccessMode::Ro) {
+        base_ceiling = AuthScope::ReadOnly;
+    }
+
+    if !effective_mu {
+        if let Some(reason) = principal_node_revoked_reason(backend, &identity.principal)? {
+            return Err(ApiError::forbidden_reason(reason));
+        }
+        identity.scope = if identity.principal.is_human() {
+            base_ceiling
+        } else {
+            min_auth_scope(base_ceiling, AuthScope::Peer)
+        };
         return Ok(false);
     }
 
-    if validate_multi_user_principal("session principal", identity.principal.as_str()).is_err() {
+    let p_str = identity.principal.as_str();
+    let rostered_default_row = if has_members && p_str == DEFAULT_HUMAN_PRINCIPAL {
+        lookup_store_member_row(backend, DEFAULT_HUMAN_PRINCIPAL)
+            .map_err(|_| ApiError::internal())?
+    } else {
+        None
+    };
+    if rostered_default_row.is_none()
+        && validate_multi_user_principal("session principal", p_str).is_err()
+    {
         return Err(ApiError::forbidden_reason(
             "principal is not permitted in MultiUser mode",
         ));
     }
     if let Some(reason) = principal_node_revoked_reason(backend, &identity.principal)? {
         return Err(ApiError::forbidden_reason(reason));
-    }
-
-    let mut base_ceiling = identity.device_scope.map_or(identity.scope, |ds| {
-        min_auth_scope(identity.scope, ds.into_auth_scope(&identity.principal))
-    });
-    if identity.token_mode == Some(TokenAccessMode::Ro) {
-        base_ceiling = AuthScope::ReadOnly;
     }
 
     if !has_members {
@@ -2202,9 +2348,12 @@ pub(crate) fn evaluate_store_member_access(
         },
     };
 
-    let Some((role, status)) =
+    let member_row = if is_human && lookup_human == DEFAULT_HUMAN_PRINCIPAL {
+        rostered_default_row
+    } else {
         lookup_store_member_row(backend, &lookup_human).map_err(|_| ApiError::internal())?
-    else {
+    };
+    let Some((role, status)) = member_row else {
         if identity.is_external_sso {
             return Err(ApiError::forbidden_reason(NOT_ACTIVE_MEMBER_REASON));
         }
@@ -2233,6 +2382,14 @@ pub(crate) fn is_store_member_active_for_identity(
     server_multi_user: bool,
     identity: &AuthenticatedIdentity,
 ) -> Result<bool, AuthError> {
+    if identity.from_ambient_auth && !identity.is_external_sso {
+        // Sessionless loopback auto_bearer stays valid only while S == 1 and
+        // the sole non-revoked row remains this exact active owner.
+        let summary = inspect_sovereign_roster(backend).map_err(AuthError::Internal)?;
+        if summary.sole_active_owner() != Some(identity.principal.as_str()) {
+            return Ok(false);
+        }
+    }
     let mut probe = identity.clone();
     match evaluate_store_member_access(backend, server_multi_user, &mut probe) {
         Ok(_) => Ok(min_auth_scope(probe.scope, identity.scope) == identity.scope),
@@ -2377,6 +2534,7 @@ async fn auth_middleware_inner(
     let mut scoped_store: Option<Store> = None;
     let mut via_proxy_principal_hdr = false;
     let mut is_ambient = false;
+    let mut from_loopback_auto_bearer = false;
     let mut claimed_ts_cookies: Option<crate::device_auth::WebCookieBundle> = None;
     let mut identity = if has_explicit_cred {
         let credential = match extract_credential(req.headers()) {
@@ -2506,6 +2664,73 @@ async fn auth_middleware_inner(
         };
         scoped_store = Some(bound);
         id
+    } else if state.loopback_auto_bearer {
+        let peer_ip = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0.ip());
+        let is_forwarded = req
+            .extensions()
+            .get::<ForwardedRequest>()
+            .is_some_and(|f| f.0)
+            || has_any_forwarded_header(req.headers());
+        let host = (req.headers().get_all(header::HOST).iter().count() == 1)
+            .then(|| effective_request_host(req.headers(), false))
+            .flatten();
+        let has_external_auth = state.config.auth.oidc.enabled
+            || state.config.auth.proxy.enabled
+            || state.config.auth.tailscale.identity_auth;
+        let allow_remote = state.config.allow_remote;
+        let edge_req = LoopbackAutoBearerRequest {
+            peer_ip,
+            host: host.as_deref(),
+            is_forwarded,
+            is_funnel,
+            allow_remote,
+            has_external_auth,
+        };
+        if !edge_req.edge_allows() {
+            return (
+                ApiError::unauthorized("authentication required").into_response(),
+                false,
+            );
+        }
+        is_ambient = true;
+        if let Err(e) = check_ambient_csrf(req.method(), req.headers(), false, false, true) {
+            return (e.into_response(), true);
+        }
+        let backend = state.store.backend().clone();
+        let resolved = run_blocking(move || {
+            resolve_loopback_auto_bearer_owner(
+                backend.as_ref(),
+                LoopbackAutoBearerRequest {
+                    peer_ip,
+                    host: host.as_deref(),
+                    is_forwarded,
+                    is_funnel,
+                    allow_remote,
+                    has_external_auth,
+                },
+            )
+            .map_err(|_| ApiError::internal())
+        })
+        .await;
+        match resolved {
+            Ok(Some(owner)) => {
+                from_loopback_auto_bearer = true;
+                let mut id =
+                    AuthenticatedIdentity::new(owner, AuthScope::Owner, AuthTransport::Bearer);
+                id.from_ambient_auth = true;
+                id
+            }
+            Ok(None) => {
+                return (
+                    ApiError::unauthorized("authentication required").into_response(),
+                    true,
+                );
+            }
+            Err(e) => return (e.into_response(), true),
+        }
     } else {
         return (
             ApiError::unauthorized("authentication required").into_response(),
@@ -2638,9 +2863,36 @@ async fn auth_middleware_inner(
         let combined = compose_read_authorizers(server_auth.read_authorizer().cloned(), id_authz);
         server_auth = server_auth.with_read_authorizer(combined);
     }
-    let session = match StoreSessionAuth::for_principal(server_auth, identity.principal.as_str()) {
+    let session_res =
+        if effective_mu && identity.principal.as_str() == DEFAULT_HUMAN_PRINCIPAL {
+            StoreSessionAuth::for_rostered_principal(server_auth, identity.principal.as_str())
+        } else {
+            StoreSessionAuth::for_principal(server_auth, identity.principal.as_str())
+        };
+    let session = match session_res {
         Ok(s) => s,
         Err(_) => return (ApiError::forbidden().into_response(), is_ambient),
+    };
+
+    let invite_cookie_ctx = if from_loopback_auto_bearer
+        && !is_scope_bound
+        && *req.method() == Method::POST
+        && (req.uri().path() == "/api/v1/invites"
+            || (!state.config.base_path.is_empty()
+                && req.uri().path().strip_prefix(&state.config.base_path)
+                    == Some("/api/v1/invites")))
+    {
+        let peer_ip = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0.ip());
+        let secure = should_set_device_cookie_secure(req.headers(), false, peer_ip);
+        state
+            .device_auth
+            .clone()
+            .map(|dev| (dev, identity.principal.as_str().to_string(), secure))
+    } else {
+        None
     };
 
     req.extensions_mut().insert(AuthContext {
@@ -2657,6 +2909,48 @@ async fn auth_middleware_inner(
             HeaderValue::from_static("no-referrer"),
         );
         append_strict_web_cookies(resp.headers_mut(), &bundle, &state.config.base_path);
+    } else if let Some((dev_store, owner_principal, secure)) =
+        invite_cookie_ctx.filter(|_| resp.status().is_success())
+    {
+        let bundle = match run_blocking(move || {
+            dev_store
+                .issue_loopback_web_cookies(&owner_principal, DeviceScope::Full)
+                .map_err(|_| ApiError::internal())
+        })
+        .await
+        {
+            Ok(bundle) => bundle,
+            Err(e) => return (e.into_response(), is_ambient),
+        };
+        let dev_cookie = device_cookie_header(
+            &bundle.device_token,
+            bundle.device_expires_in,
+            secure,
+            false,
+            &state.config.base_path,
+        );
+        let sess_cookie = session_cookie_header(
+            &bundle.session_token,
+            bundle.session_expires_in,
+            secure,
+            false,
+            &state.config.base_path,
+        );
+        let (Ok(dev_hv), Ok(sess_hv)) =
+            (HeaderValue::from_str(&dev_cookie), HeaderValue::from_str(&sess_cookie))
+        else {
+            return (ApiError::internal().into_response(), is_ambient);
+        };
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+        resp.headers_mut().insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        resp.headers_mut().append(header::SET_COOKIE, dev_hv);
+        resp.headers_mut().append(header::SET_COOKIE, sess_hv);
     }
     (resp, is_ambient)
 }
@@ -2811,6 +3105,7 @@ mod tests {
     enum NodeOverride {
         Err(&'static str),
         Unexpected,
+        Live(Vec<&'static str>),
         Tombstone(Vec<&'static str>),
     }
 
@@ -2838,6 +3133,11 @@ mod tests {
                         return match ov {
                             NodeOverride::Err(msg) => Err(msg.to_string()),
                             NodeOverride::Unexpected => Ok(StoreReadResult::Nodes(Vec::new())),
+                            NodeOverride::Live(tags) => Ok(StoreReadResult::Node(Some(Node {
+                                id: id.clone(), owner: id.clone(), body: json!({}),
+                                tags: tags.into_iter().map(str::to_string).collect(),
+                                version: 1, updated_at: 1, deleted: false,
+                            }))),
                             NodeOverride::Tombstone(tags) => Ok(StoreReadResult::Node(Some(Node {
                                 id: id.clone(), owner: id.clone(), body: json!({}),
                                 tags: tags.into_iter().map(str::to_string).collect(),
@@ -3914,10 +4214,12 @@ mod tests {
                 }],
             )
             .unwrap();
-        assert!(is_store_member_active_async(&fb_dyn, false, &peer, false).await);
+        // Revocation runs uniformly for all N regardless of `check_node_rev` or `multi_user`.
+        assert!(!is_store_member_active_async(&fb_dyn, false, &peer, false).await);
         assert!(!is_store_member_active_async(&fb_dyn, false, &peer, true).await);
         assert!(!is_store_member_active_async(&fb_dyn, true, &peer, false).await);
         fb.set(Some(("human:peer", NodeOverride::Err("boom"))));
+        assert!(!is_store_member_active_async(&fb_dyn, false, &peer, false).await);
         assert!(!is_store_member_active_async(&fb_dyn, false, &peer, true).await);
         assert!(!is_store_member_active_async(&fb_dyn, true, &peer, false).await);
     }
@@ -3970,6 +4272,7 @@ mod tests {
             relay_hub: Arc::new(RelayHub::new()),
             push: None,
             oidc: None,
+            loopback_auto_bearer: false,
             shutdown: CancellationToken::new(),
             config: Arc::new(config),
         };
@@ -4034,5 +4337,129 @@ mod tests {
         .expect_err("expired ambient owner rejected");
         assert_eq!(exp_err.status, StatusCode::FORBIDDEN);
         assert_eq!(stub.calls(), 0);
+    }
+
+    #[test]
+    fn phase1a_uniform_device_scope_revocation_and_auto_bearer_guards() {
+        use impromptu_core::state::canonical_store_members_table_spec;
+        use std::collections::BTreeMap;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let upsert_member = |be: &MemoryBackend, p: &str, role: &str, status: &str| {
+            be.ensure_table_spec(&canonical_store_members_table_spec()).unwrap();
+            be.commit(
+                &[],
+                &[CommitOp::TablePut {
+                    table: "store_members".into(),
+                    pk: SqlVal::Text(p.into()),
+                    values: BTreeMap::from([
+                        ("principal".into(), SqlVal::Text(p.into())),
+                        ("role".into(), SqlVal::Text(role.into())),
+                        ("status".into(), SqlVal::Text(status.into())),
+                        ("joined_at_ms".into(), SqlVal::Int(1)),
+                        ("updated_at_ms".into(), SqlVal::Int(1)),
+                    ]),
+                    actor: STORE_PRINCIPAL.into(),
+                    silent: false,
+                }],
+            )
+            .unwrap();
+        };
+
+        // 1. Uniform device_scope, token_mode, and revocation clamping for both N = 0 and N = 1.
+        for seed_n1 in [false, true] {
+            let be = MemoryBackend::new();
+            if seed_n1 {
+                upsert_member(&be, "human:owner", "owner", "active");
+            }
+            for (ds, mode, want) in [
+                (Some(DeviceScope::Full), None, AuthScope::Owner),
+                (Some(DeviceScope::Peer), None, AuthScope::Peer),
+                (Some(DeviceScope::ReadOnly), None, AuthScope::ReadOnly),
+                (Some(DeviceScope::Full), Some(TokenAccessMode::Ro), AuthScope::ReadOnly),
+            ] {
+                let mut id = AuthenticatedIdentity::new(
+                    Principal::parse("human:owner").unwrap(),
+                    AuthScope::Owner,
+                    AuthTransport::Bearer,
+                );
+                id.device_scope = ds;
+                id.token_mode = mode;
+                let eff_mu = evaluate_store_member_access(&be, false, &mut id).unwrap();
+                assert_eq!(eff_mu, seed_n1);
+                assert_eq!(id.scope, want, "seed_n1={seed_n1} ds={ds:?} mode={mode:?}");
+            }
+            be.commit(
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("human:owner".into()),
+                    tags: vec!["disabled".into()],
+                    owner: STORE_PRINCIPAL.into(),
+                    body: json!({}),
+                }],
+            )
+            .unwrap();
+            let mut revoked = AuthenticatedIdentity::new(
+                Principal::parse("human:owner").unwrap(),
+                AuthScope::Owner,
+                AuthTransport::Bearer,
+            );
+            let err = evaluate_store_member_access(&be, false, &mut revoked).unwrap_err();
+            assert_eq!(err.status, StatusCode::FORBIDDEN, "seed_n1={seed_n1}");
+        }
+
+        // 2. Case-insensitive / trimmed `mode:multi-user` tag detection (auth.rs:2055 fix).
+        let fb = AuthFaultBackend::new();
+        fb.set(Some((STORE_META_NODE_ID, NodeOverride::Live(vec![" Mode:Multi-User "]))));
+        assert!(is_multi_user_store_meta(&fb).unwrap());
+
+        // 3. resolve_loopback_auto_bearer_owner edge and roster guards.
+        let be = MemoryBackend::new();
+        let good_req = LoopbackAutoBearerRequest {
+            peer_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            host: Some("127.0.0.1"),
+            is_forwarded: false,
+            is_funnel: false,
+            allow_remote: false,
+            has_external_auth: false,
+        };
+        assert_eq!(resolve_loopback_auto_bearer_owner(&be, good_req).unwrap(), None); // S = 0
+
+        for (role, status) in [
+            ("member", "active"),
+            ("admin", "active"),
+            ("owner", "suspended"),
+            ("owner", "disabled"),
+            ("owner", "revoked"),
+        ] {
+            upsert_member(&be, "human:owner", role, status);
+            assert_eq!(
+                resolve_loopback_auto_bearer_owner(&be, good_req).unwrap(),
+                None,
+                "{role}/{status}"
+            );
+        }
+        upsert_member(&be, "human:owner", "owner", "active");
+        assert_eq!(
+            resolve_loopback_auto_bearer_owner(&be, good_req).unwrap(),
+            Some(Principal::parse("human:owner").unwrap())
+        );
+        for bad in [
+            LoopbackAutoBearerRequest { peer_ip: None, ..good_req },
+            LoopbackAutoBearerRequest {
+                peer_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))),
+                ..good_req
+            },
+            LoopbackAutoBearerRequest { host: None, ..good_req },
+            LoopbackAutoBearerRequest { host: Some("example.com"), ..good_req },
+            LoopbackAutoBearerRequest { is_forwarded: true, ..good_req },
+            LoopbackAutoBearerRequest { is_funnel: true, ..good_req },
+            LoopbackAutoBearerRequest { allow_remote: true, ..good_req },
+            LoopbackAutoBearerRequest { has_external_auth: true, ..good_req },
+        ] {
+            assert_eq!(resolve_loopback_auto_bearer_owner(&be, bad).unwrap(), None, "{bad:?}");
+        }
+        upsert_member(&be, "human:bob", "member", "active");
+        assert_eq!(resolve_loopback_auto_bearer_owner(&be, good_req).unwrap(), None); // S = 2
     }
 }

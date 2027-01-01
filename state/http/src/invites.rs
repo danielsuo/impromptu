@@ -26,7 +26,7 @@ use axum::response::Response;
 use axum::Json;
 use impromptu_core::lock_or_recover;
 use impromptu_core::state::{
-    epoch_now_ms, validate_multi_user_principal, Caller, CommitOp, Precondition, SqlVal,
+    epoch_now_ms, validate_caller_principal, Caller, CommitOp, Precondition, SqlVal,
 };
 use impromptu_store::backend::store_members_is_populated;
 use impromptu_store::{
@@ -733,7 +733,7 @@ impl InviteStore {
         };
         let label = clean_opt_meta(input.label.as_deref(), MAX_LABEL_CHARS, "invalid label")
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
-        let created_by = validate_multi_user_principal("created_by", &input.created_by)
+        let created_by = validate_caller_principal("created_by", &input.created_by)
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
         let now_ms = (self.inner.clock)();

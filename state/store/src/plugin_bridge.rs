@@ -708,7 +708,7 @@ fn build_bridge_read_policy(
     use crate::pipeline::ReadAuthorizerHandle;
     use crate::policy::DeclarativePolicyEngine;
     use impromptu_core::state::{
-        canonical_caller_principal, is_multi_user_backend, is_multi_user_meta_body,
+        canonical_caller_principal, is_multi_user_backend, is_multi_user_meta_node,
         store_members_is_populated, STORE_META_NODE_ID,
     };
     let internal = |e: String| RpcError::new(RpcErrorCode::InternalError, e);
@@ -748,7 +748,7 @@ fn build_bridge_read_policy(
     // alias stores keep their own `policy:*` rules and sibling DBs neither bypass tenancy/RBAC
     // nor pollute `primary`'s cached policy engine.
     let meta_mu = match prefetched.remove(STORE_META_NODE_ID) {
-        Some(node) => node.filter(|n| !n.deleted).is_some_and(|n| is_multi_user_meta_body(&n.body)),
+        Some(node) => node.is_some_and(|n| is_multi_user_meta_node(&n)),
         None => is_multi_user_backend(base).map_err(|e| internal(e.to_string()))?,
     };
     let multi_user = meta_mu || store_members_is_populated(base).map_err(internal)?;
