@@ -16,9 +16,11 @@ pub use crate::inbox_decision::{
     DECISION_NODE_TAG, DECISION_PACKET_FIELD, DECISION_STATUS_FIELD, INBOX_KIND_DECISION_REQUEST,
 };
 use crate::permission_policy::{
-    classify_shell_permission, is_provably_read_only_shell_command,
-    is_workspace_scoped_non_destructive_shell_command, AgentPermissionPolicy, ShellPermissionMatch,
-    DECIDED_BY_POLICY_TIMEOUT,
+    classify_shell_permission, effective_permission_class, evaluate_permission_rules,
+    is_provably_read_only_shell_command, is_workspace_scoped_non_destructive_shell_command,
+    verify_permission_rules_node, AgentPermissionPolicy, PermissionRuleRequest,
+    PermissionRulesDoc, RuleEffect, ShellPermissionMatch, DECIDED_BY_AUTO_ALLOW_RULE_PREFIX,
+    DECIDED_BY_DENY_RULE_PREFIX, DECIDED_BY_POLICY_TIMEOUT, PERMISSION_RULES_NODE_ID,
 };
 use crate::wire::{
     agent_origin, AgentToolPolicy, DoorClass, ElicitationMode, InteractionDecision,
@@ -370,10 +372,29 @@ struct ScopedTurnContext {
     context: TurnContext,
 }
 
+#[derive(Debug, Clone)]
+struct CachedPermissionRules {
+    version: u64,
+    updated_at: i64,
+    owner: String,
+    tags: Vec<String>,
+    body_hash: String,
+    doc: PermissionRulesDoc,
+}
+
+/// Optional turn and workspace context passed to [`InboxBroker::evaluate_policy_in_context`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PolicyEvalContext<'a> {
+    pub workspace_root: Option<&'a Path>,
+    pub turn_id: Option<&'a str>,
+    pub fallback_thread_id: Option<&'a str>,
+}
+
 #[derive(Default)]
 struct BrokerState {
     default_timeout_ms: u64,
     permission_policy: AgentPermissionPolicy,
+    cached_rules: Option<CachedPermissionRules>,
     pending: BTreeMap<String, PendingEntry>,
     opening: BTreeMap<String, String>,
     always_allow: BTreeMap<String, BTreeSet<String>>,
@@ -768,6 +789,51 @@ impl InboxBroker {
             .map(|e| (e.info.session_id.clone(), e.info.turn_id.clone()))
     }
 
+    fn load_cached_permission_rules(&self) -> Result<Option<PermissionRulesDoc>, String> {
+        let node = match self.store.node_get(PERMISSION_RULES_NODE_ID)? {
+            None => {
+                lock_or_recover(&self.state).cached_rules = None;
+                return Ok(None);
+            }
+            Some(n) if n.deleted => {
+                lock_or_recover(&self.state).cached_rules = None;
+                return Ok(None);
+            }
+            Some(n) => n,
+        };
+        let body_hash = sha256_hex_json(&node.body);
+        {
+            let g = lock_or_recover(&self.state);
+            if let Some(ref c) = g.cached_rules {
+                if c.version == node.version
+                    && c.updated_at == node.updated_at
+                    && c.owner == node.owner
+                    && c.tags == node.tags
+                    && c.body_hash == body_hash
+                {
+                    return Ok(Some(c.doc.clone()));
+                }
+            }
+        }
+        match verify_permission_rules_node(self.store.as_ref(), &node) {
+            Ok(doc) => {
+                lock_or_recover(&self.state).cached_rules = Some(CachedPermissionRules {
+                    version: node.version,
+                    updated_at: node.updated_at,
+                    owner: node.owner,
+                    tags: node.tags,
+                    body_hash,
+                    doc: doc.clone(),
+                });
+                Ok(Some(doc))
+            }
+            Err(err) => {
+                lock_or_recover(&self.state).cached_rules = None;
+                Err(err)
+            }
+        }
+    }
+
     pub fn evaluate_policy(
         &self,
         sid: &str,
@@ -784,6 +850,24 @@ impl InboxBroker {
         req: &InteractionRequest,
         workspace_root: Option<&Path>,
     ) -> PolicyEvaluation {
+        self.evaluate_policy_in_context(
+            sid,
+            policy,
+            req,
+            PolicyEvalContext {
+                workspace_root,
+                ..PolicyEvalContext::default()
+            },
+        )
+    }
+
+    pub fn evaluate_policy_in_context(
+        &self,
+        sid: &str,
+        policy: &AgentToolPolicy,
+        req: &InteractionRequest,
+        ctx: PolicyEvalContext<'_>,
+    ) -> PolicyEvaluation {
         let InteractionPayload::Permission {
             tool_name,
             door,
@@ -794,14 +878,12 @@ impl InboxBroker {
         else {
             return PolicyEvaluation::RequiresInbox;
         };
-        if policy.denied_tools.iter().any(|t| t == tool_name) {
+        let tool_trimmed = tool_name.trim();
+        if policy.denied_tools.iter().any(|t| t.trim() == tool_trimmed) {
             return PolicyEvaluation::Immediate(Box::new(InteractionDecision::deny(
                 &req.interaction_id,
                 format!("tool '{tool_name}' denied"),
             )));
-        }
-        if policy.always_ask_tools.iter().any(|t| t == tool_name) {
-            return PolicyEvaluation::RequiresInbox;
         }
         let door_action = policy.action_for_door(*door);
         if door_action == PolicyAction::Deny {
@@ -810,7 +892,59 @@ impl InboxBroker {
                 format!("tool '{tool_name}' ({door:?}) denied"),
             )));
         }
-        let (perm_policy, has_session_allow) = {
+        // Fail closed to Inbox if the durable rules node cannot be read or fails provenance/schema
+        // verification, so tampering or corruption can never grant Allow or bypass a Deny rule.
+        let Ok(rules_doc) = self.load_cached_permission_rules() else {
+            return PolicyEvaluation::RequiresInbox;
+        };
+        let workspace_root = ctx.workspace_root;
+        let shell_match = classify_shell_permission(tool_name, scope.as_deref(), input_preview);
+        let eff_class = effective_permission_class(*door, &shell_match, workspace_root);
+        let turn_ctx = self.session_turn_context(sid, ctx.turn_id);
+        let thread_id = turn_ctx.thread_id.as_deref().or(ctx.fallback_thread_id);
+        let rule_match = rules_doc.as_ref().and_then(|doc| {
+            evaluate_permission_rules(
+                &doc.rules,
+                &PermissionRuleRequest {
+                    tool_name,
+                    door: *door,
+                    shell: &shell_match,
+                    session_id: sid,
+                    workspace_root,
+                    channel: turn_ctx.channel.as_deref(),
+                    thread_id,
+                    now_ms: epoch_now_ms(),
+                },
+            )
+        });
+        if let Some(ref m) = rule_match {
+            if m.effect == RuleEffect::Deny {
+                let mut d = InteractionDecision::deny(
+                    &req.interaction_id,
+                    format!("denied by permission rule '{}'", m.rule_id),
+                );
+                d.decided_by = Some(format!("{DECIDED_BY_DENY_RULE_PREFIX}{}", m.rule_id));
+                return PolicyEvaluation::Immediate(Box::new(d));
+            }
+        }
+        if policy
+            .always_ask_tools
+            .iter()
+            .any(|t| t.trim() == tool_trimmed)
+        {
+            return PolicyEvaluation::RequiresInbox;
+        }
+        if let Some(m) = rule_match {
+            if m.effect == RuleEffect::Allow
+                && policy.action_for_door(eff_class) != PolicyAction::Deny
+            {
+                let mut d = InteractionDecision::allow_once(&req.interaction_id);
+                d.decided_by = Some(format!("{DECIDED_BY_AUTO_ALLOW_RULE_PREFIX}{}", m.rule_id));
+                d.reason = Some(format!("auto-allowed by permission rule '{}'", m.rule_id));
+                return PolicyEvaluation::Immediate(Box::new(d));
+            }
+        }
+        let (cfg_perm_policy, has_session_allow) = {
             let g = lock_or_recover(&self.state);
             let allowed = *door != DoorClass::OneWay
                 && g.always_allow
@@ -818,7 +952,11 @@ impl InboxBroker {
                     .is_some_and(|s| s.contains(&scope_key(tool_name, scope.as_deref())));
             (g.permission_policy, allowed)
         };
-        match classify_shell_permission(tool_name, scope.as_deref(), input_preview) {
+        let perm_policy = rules_doc
+            .as_ref()
+            .and_then(|d| d.default_policy)
+            .unwrap_or(cfg_perm_policy);
+        match shell_match {
             ShellPermissionMatch::Shell(inv) => match perm_policy {
                 AgentPermissionPolicy::AlwaysAsk => PolicyEvaluation::RequiresInbox,
                 AgentPermissionPolicy::AutoAllowReadOnly => {
@@ -870,9 +1008,28 @@ impl InboxBroker {
                         PolicyEvaluation::RequiresInbox
                     }
                 }
+                AgentPermissionPolicy::AutoAllowAll => {
+                    if policy.action_for_door(eff_class) == PolicyAction::Deny {
+                        PolicyEvaluation::RequiresInbox
+                    } else {
+                        PolicyEvaluation::Immediate(Box::new(auto_allow_decision(
+                            &req.interaction_id,
+                            perm_policy,
+                            "auto-allowed by turbo policy",
+                        )))
+                    }
+                }
             },
             ShellPermissionMatch::ShellUnparseable => {
-                if perm_policy != AgentPermissionPolicy::AlwaysAsk && has_session_allow {
+                if perm_policy == AgentPermissionPolicy::AutoAllowAll
+                    && policy.one_way != PolicyAction::Deny
+                {
+                    PolicyEvaluation::Immediate(Box::new(auto_allow_decision(
+                        &req.interaction_id,
+                        perm_policy,
+                        "auto-allowed by turbo policy",
+                    )))
+                } else if perm_policy != AgentPermissionPolicy::AlwaysAsk && has_session_allow {
                     PolicyEvaluation::Immediate(Box::new(InteractionDecision::allow_once(
                         &req.interaction_id,
                     )))
@@ -881,6 +1038,13 @@ impl InboxBroker {
                 }
             }
             ShellPermissionMatch::NotShell => {
+                if perm_policy == AgentPermissionPolicy::AutoAllowAll {
+                    return PolicyEvaluation::Immediate(Box::new(auto_allow_decision(
+                        &req.interaction_id,
+                        perm_policy,
+                        "auto-allowed by turbo policy",
+                    )));
+                }
                 if has_session_allow {
                     return PolicyEvaluation::Immediate(Box::new(InteractionDecision::allow_once(
                         &req.interaction_id,
@@ -1076,12 +1240,17 @@ impl InboxBroker {
             let mut bundled_session = false;
             let mut attempt_thread_id = turn_ctx.thread_id.clone();
             let mut attempt_runtime_sid: Option<String> = None;
+            let mut attempt_workspace: Option<String> = None;
             if let Some(session_node) = self
                 .store
                 .node_get(&ctx.session_id)?
                 .filter(|n| !n.deleted && n.has_tag(NODE_KIND_AGENT_SESSION))
             {
                 let mut rec = AgentSessionRecord::from_node(&session_node)?;
+                let ws_trim = rec.cwd.trim();
+                if !ws_trim.is_empty() {
+                    attempt_workspace = Some(redact_secrets(ws_trim));
+                }
                 attempt_runtime_sid = rec
                     .runtime_session_id
                     .as_deref()
@@ -1141,6 +1310,9 @@ impl InboxBroker {
                     }
                     if let Some(ref ch) = resolved_channel {
                         meta.insert("channel".into(), ch.clone().into());
+                    }
+                    if let Some(ref ws) = attempt_workspace {
+                        meta.insert("workspace".into(), ws.clone().into());
                     }
                 }
                 if let Some((ref rc_base, _)) = base_resume {

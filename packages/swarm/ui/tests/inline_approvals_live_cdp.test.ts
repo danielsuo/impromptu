@@ -53,8 +53,10 @@ const SKIP = !CHROME && !REQUIRE
     : false;
 const SHOTS_DIR = process.env['IMP_SHOTS_DIR']?.trim() || '';
 
-const CMD_TEXT = "find ~ -maxdepth 3 -name 'impromptu' -not -path '*/target/*' 2>/dev/null | head -n 20";
-const CMD_DESC = 'Locate the Impromptu codebase and docs';
+const CMD_TEXT = 'cargo test --package impromptu_agents --lib --no-fail-fast --offline --locked --quiet';
+const CMD_DESC = 'Run the agent permission policy tests';
+const CMD_FIND_RO = "find ~ -maxdepth 3 -name 'impromptu' 2>/dev/null | head -n 20";
+const CMD_TW_2 = 'mkdir -p scratch/perm-check';
 const CMD_B = 'rm -rf /tmp/unapproved-target';
 const CMD_B_DESC = 'Unapproved follow-up command';
 
@@ -154,6 +156,21 @@ for line in sys.stdin:
         elif is_resume and "verdict=APPROVED" in raw and "PAUSE_RESTART" in raw:
             ba, _ = ask_perm("perm_1", ${JSON.stringify(CMD_TEXT)}, ${JSON.stringify(CMD_DESC)}, turn)
             finish(turn, f"FAKE_REPLY pid={PID} mode=resumed_restart a={ba}")
+        elif is_resume and "verdict=APPROVED" in raw and "RULE_SAVE_1" in raw:
+            ba, _ = ask_perm("perm_rs", ${JSON.stringify(CMD_TEXT)}, ${JSON.stringify(CMD_DESC)}, turn)
+            finish(turn, f"FAKE_REPLY pid={PID} mode=rule_save_1 behavior={ba}")
+        elif "READ_ONLY_FIND" in raw:
+            behavior, _ = ask_perm(f"perm_ro_{turn}", ${JSON.stringify(CMD_FIND_RO)}, "Locate codebase", turn)
+            finish(turn, f"FAKE_REPLY pid={PID} mode=ro_find behavior={behavior}")
+        elif "RULE_SAVE_1" in raw:
+            behavior, _ = ask_perm(f"perm_rs_{turn}", ${JSON.stringify(CMD_TEXT)}, ${JSON.stringify(CMD_DESC)}, turn)
+            finish(turn, f"FAKE_REPLY pid={PID} mode=rule_save_1 behavior={behavior}")
+        elif "RULE_AUTO_2" in raw:
+            behavior, _ = ask_perm(f"perm_ra_{turn}", ${JSON.stringify(CMD_TW_2)}, "Create scratch dir", turn)
+            finish(turn, f"FAKE_REPLY pid={PID} mode=rule_auto_2 behavior={behavior}")
+        elif "RULE_AFTER_REVOKE" in raw:
+            behavior, _ = ask_perm(f"perm_rr_{turn}", ${JSON.stringify(CMD_TW_2)}, "Create scratch dir again", turn)
+            finish(turn, f"FAKE_REPLY pid={PID} mode=rule_after_revoke behavior={behavior}")
         else:
             behavior, detail = ask_perm(f"perm_{turn}", ${JSON.stringify(CMD_TEXT)}, ${JSON.stringify(CMD_DESC)}, turn)
             finish(turn, f"FAKE_REPLY pid={PID} turn={turn} behavior={behavior} detail={detail}")
@@ -186,7 +203,7 @@ async function waitFor<T>(label: string, timeoutMs: number, fn: () => Promise<T 
 }
 
 describe('Live imp up inline permission Decision Card & sticky approval bar CDP', { skip: SKIP }, () => {
-  it('handles live fast path, paused fresh-connection resume (Allow once + one-shot A/B + Deny), and cross-restart durability', { timeout: 180_000 }, async () => {
+  it('handles live fast path, paused fresh-connection resume, cross-restart durability, widened Read auto-allow, and calm v2 Allow & save + Settings Revoke', { timeout: 240_000 }, async () => {
     assert.ok(CHROME, 'Chrome required when IMP_REQUIRE_CDP=1');
     assert.ok(IMP_BIN, 'IMP_BIN required when IMP_REQUIRE_CDP=1');
     if (SHOTS_DIR) mkdirSync(SHOTS_DIR, { recursive: true });
@@ -315,14 +332,13 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
         };
         const click = async (sel: string, times = 1): Promise<void> => {
           await cdp('Page.bringToFront', {}, sessionId);
-          const pt = await ev<{ x: number; y: number } | null>(`
+          const pt = await waitFor(`clickable element: ${sel}`, 5_000, () => ev<{ x: number; y: number } | null>(`
             const el = document.querySelector(${JSON.stringify(sel)});
             if (!el) return null;
             el.scrollIntoView({ block: 'nearest' });
             const r = el.getBoundingClientRect();
             return r.width > 0 && r.height > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
-          `);
-          assert.ok(pt, `clickable element not found: ${sel}`);
+          `));
           for (let i = 0; i < times; i++) {
             await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 }, sessionId);
             await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 }, sessionId);
@@ -401,7 +417,7 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
         return r && r['status'] && r['brief'] === 'Brief · 1 to decide' ? r : null;
       });
       assert.equal(mobFeed['title'], '@lead needs permission to run shell');
-      assert.equal(mobFeed['timer'], 'Live');
+      assert.equal(mobFeed['timer'], 'live');
       assert.equal(mobFeed['cmd'], CMD_TEXT);
       assert.equal(mobFeed['cmdTruncated'], true, 'expected long command to clip on 390px mobile feed bar');
       assert.equal(mobFeed['allowHidden'], true, 'clipped mobile feed bar must hide 1-tap Allow once');
@@ -413,7 +429,7 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
       assert.deepEqual(mobFeed['small'], [], 'mobile feed bar buttons must be >= 44x44');
       assert.equal(mobFeed['brief'], 'Brief · 1 to decide');
       assert.equal(dskFeed['title'], '@lead needs permission to run shell');
-      assert.equal(dskFeed['timer'], 'Live');
+      assert.equal(dskFeed['timer'], 'live');
       assert.equal(dskFeed['allowHidden'], dskFeed['cmdTruncated']);
       assert.equal(dskFeed['brief'], 'Brief · 1 to decide');
       assert.equal(dskFeed['overlapsOmni'], false, `desktop feed bar overlaps omnibox: ${JSON.stringify(dskFeed)}`);
@@ -431,12 +447,12 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
         const ob = document.querySelector('#workbench-omnibox [data-part="bar"]') || document.querySelector('imp-omnibox');
         const br = bar.getBoundingClientRect(), or = ob ? ob.getBoundingClientRect() : null;
         const feedWrap = document.querySelector('.swarm-feed-approvals');
-        const small = [...card.querySelectorAll('imp-button:not([hidden])'), ...bar.querySelectorAll('imp-button:not([hidden])')].map((b) => {
+        const small = [...card.querySelectorAll('imp-button:not([hidden]), .stp-sc-tog:not([hidden])'), ...bar.querySelectorAll('imp-button:not([hidden])')].map((b) => {
           const r = b.getBoundingClientRect();
           return { a: b.dataset.action, w: Math.round(r.width), h: Math.round(r.height) };
         }).filter((x) => x.w < 44 || x.h < 44);
         const allowBtn = card.querySelector('[data-action="allow-once"]');
-        const allowSessBtn = card.querySelector('[data-action="allow-session"]');
+        const scopeTog = card.querySelector('[data-action="toggle-scope"]');
         const denyBtn = card.querySelector('[data-action="deny"]');
         const timerEl = card.querySelector('[data-timer-mode]');
         return {
@@ -446,8 +462,10 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
           timer: timerEl?.textContent?.trim() || '',
           timerMode: timerEl?.getAttribute('data-timer-mode') || '',
           barTimer: bar.querySelector('[data-part="approval-bar-timer"]')?.textContent?.trim() || '',
+          allowText: allowBtn?.textContent?.trim() || '',
           allowEnabled: Boolean(allowBtn && !allowBtn.disabled && !allowBtn.hidden),
-          allowSessionEnabled: Boolean(allowSessBtn && !allowSessBtn.disabled && !allowSessBtn.hidden),
+          scopeToggleText: scopeTog?.textContent?.trim() || '',
+          scopeToggleEnabled: Boolean(scopeTog && !scopeTog.disabled && !scopeTog.hidden),
           denyEnabled: Boolean(denyBtn && !denyBtn.disabled && !denyBtn.hidden),
           pendingCount: document.querySelectorAll('.swarm-thread [data-part="thread-permission-card"]').length,
           inLog: Boolean(card.closest('.imp-feed-log')),
@@ -464,9 +482,11 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
         const r = await dsk.ev<Record<string, unknown> | null>(readThreadPending);
         return r && r['feedBarHidden'] ? r : null;
       });
-      assert.equal(mobTh['title'], 'lead wants to run:');
+      assert.equal(mobTh['title'], 'lead · shell');
       assert.equal(mobTh['cmd'], CMD_TEXT);
-      assert.equal(mobTh['meta'], `Tool: Bash · ${CMD_DESC}`);
+      assert.equal(mobTh['meta'], CMD_DESC);
+      assert.equal(mobTh['allowText'], 'Allow');
+      assert.equal(mobTh['scopeToggleText'], 'once ▾');
       assert.equal(mobTh['inLog'], true);
       assert.equal(mobTh['barTitle'], '@lead needs permission to run shell');
       assert.equal(mobTh['barOverlapsOmni'], false);
@@ -496,7 +516,7 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
       const waitPaused = (tab: typeof mob, label: string) =>
         waitFor(label, 20_000, async () => {
           const r = await tab.ev<Record<string, unknown> | null>(readThreadPending);
-          return r && r['timer'] === 'Paused · will resume' && r['timerMode'] === 'paused' ? r : null;
+          return r && r['timer'] === 'paused' && r['timerMode'] === 'paused' ? r : null;
         });
       const assertNoTimeoutReply = async (tab: typeof mob) => {
         const txt = await tab.ev<string>(`return document.querySelector('.swarm-thread')?.textContent || '';`);
@@ -516,9 +536,9 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
         waitPaused(dsk, 'desktop paused card (allow)'),
       ]);
       assert.equal(mobPaused['allowEnabled'], true);
-      assert.equal(mobPaused['allowSessionEnabled'], true);
+      assert.equal(mobPaused['scopeToggleEnabled'], true);
       assert.equal(mobPaused['denyEnabled'], true);
-      assert.equal(mobPaused['barTimer'], 'Paused · will resume');
+      assert.equal(mobPaused['barTimer'], 'paused');
       assert.equal(mobPaused['barOverlapsOmni'], false);
       assert.equal(mobPaused['overflowX'], 0);
       assert.equal(dskPaused['allowEnabled'], true);
@@ -600,7 +620,7 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
       const afterRestart = await waitPaused(mob, 'mobile paused card persisted after restart + reload');
       assert.equal(afterRestart['cmd'], CMD_TEXT);
       assert.equal(afterRestart['allowEnabled'], true);
-      assert.equal(afterRestart['allowSessionEnabled'], true);
+      assert.equal(afterRestart['scopeToggleEnabled'], true);
       assert.equal(afterRestart['denyEnabled'], true);
       assert.equal(afterRestart['pendingCount'], 1);
       assert.equal(userTurns().length, turnsBeforeRestart, 'restart must not replay suspended origin wake');
@@ -619,6 +639,147 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
       assert.deepEqual(statesFinal, ['allowed', 'allowed', 'denied', 'denied', 'allowed']);
       await assertNoTimeoutReply(mob);
       await mob.shot('06_mobile_resumed_after_restart.png');
+
+      // 6. Widened Read classifier: harmless `find ~ ... 2>/dev/null | head -n 20` auto-allows with ZERO prompt.
+      await mob.sendMsg('READ_ONLY_FIND');
+      await waitFor('read-only find auto-allowed', 20_000, async () =>
+        readFakeLog().some((e) => e['event'] === 'decision' && e['cmd'] === CMD_FIND_RO && e['behavior'] === 'allow'));
+      await waitResolved(mob, 'allowed', 'mode=ro_find behavior=allow');
+      const countResolved = (tab: typeof mob) => tab.ev<number>(
+        `return document.querySelectorAll('.swarm-thread [data-part="thread-permission-resolved"]').length;`,
+      );
+      assert.equal(await countResolved(mob), 5, 'read-only find must create zero inbox permission prompt');
+
+      // 7. Calm v2 `once ▾` -> `two-way · #<ch> · always` -> `Allow & save` -> auto-allows next TwoWay ->
+      //    Settings -> Permissions shows rule -> `Revoke` removes it -> next TwoWay prompts again!
+      const threadUrl = await mob.ev<string>('return location.href;');
+      await cdp('Page.reload', {}, dsk.sessionId);
+      await waitFor('desktop thread reloaded', 15_000, () => dsk.ev<boolean>(
+        `return (document.querySelector('.swarm-thread')?.textContent || '').includes('mode=ro_find behavior=allow');`,
+      ));
+      await mob.sendMsg('RULE_SAVE_1');
+      await Promise.all([
+        waitFor('mobile rule-save card', 15_000, () => mob.ev<Record<string, unknown> | null>(readThreadPending)),
+        waitFor('desktop rule-save card', 15_000, () => dsk.ev<Record<string, unknown> | null>(readThreadPending)),
+      ]);
+      const expandAndPick = async (tab: typeof mob) => {
+        await tab.click('.swarm-thread [data-part="thread-permission-card"] [data-action="toggle-scope"]');
+        await tab.click('.swarm-thread [data-part="thread-permission-card"] [data-scope-axis="what"][data-value="two_way"]');
+        await tab.click('.swarm-thread [data-part="thread-permission-card"] [data-scope-axis="where"][data-value="channel"]');
+        await tab.click('.swarm-thread [data-part="thread-permission-card"] [data-scope-axis="when"][data-value="always"]');
+        // Wait for the base `:active` press-scale transition (`--imp-duration-fast`) to settle before measuring rects.
+        await sleep(250);
+        return tab.ev<Record<string, unknown>>(`
+          const card = document.querySelector('.swarm-thread [data-part="thread-permission-card"]');
+          const panel = card.querySelector('[data-part="permission-scope-panel"]');
+          card.scrollIntoView({ block: 'nearest' });
+          const small = [...card.querySelectorAll('imp-button:not([hidden]), .stp-sc-tog:not([hidden]), .stp-sc-opt')].map((b) => {
+            const r = b.getBoundingClientRect();
+            return { a: b.dataset.action || b.dataset.value, w: Math.round(r.width), h: Math.round(r.height) };
+          }).filter((x) => x.w < 44 || x.h < 44);
+          return {
+            rows: [...panel.querySelectorAll('.stp-sc-lbl')].map((e) => e.textContent.trim()),
+            tog: card.querySelector('[data-action="toggle-scope"]').textContent.trim(),
+            chLabel: card.querySelector('[data-scope-axis="where"][data-value="channel"]').textContent.trim(),
+            allowText: card.querySelector('[data-action="allow-once"]').textContent.trim(),
+            overflowX: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+            small,
+          };
+        `);
+      };
+      const mobExp = await expandAndPick(mob);
+      const dskExp = await expandAndPick(dsk);
+      const chLabel = String(mobExp['chLabel']);
+      assert.match(chLabel, /^#[a-z0-9_-]+$/);
+      assert.deepEqual(mobExp['rows'], ['What', 'Where', 'When']);
+      assert.equal(mobExp['tog'], `two-way · ${chLabel} · always ▴`);
+      assert.equal(mobExp['allowText'], 'Allow & save');
+      assert.equal(mobExp['overflowX'], 0);
+      assert.deepEqual(mobExp['small'], [], 'mobile expanded scope buttons must be >= 44x44');
+      assert.equal(dskExp['tog'], `two-way · ${chLabel} · always ▴`);
+      assert.equal(dskExp['allowText'], 'Allow & save');
+      assert.equal(dskExp['overflowX'], 0);
+      await mob.shot('07_mobile_scope_expanded.png');
+      await dsk.shot('07_desktop_scope_expanded.png');
+
+      await mob.click('.swarm-thread [data-part="thread-permission-card"] [data-action="allow-once"]');
+      await waitResolved(mob, 'allowed', 'mode=rule_save_1 behavior=allow');
+      assert.equal(await countResolved(mob), 6);
+
+      // Next matching TwoWay command in the same channel auto-allows without prompting!
+      await mob.sendMsg('RULE_AUTO_2');
+      await waitFor('rule auto-allowed mkdir', 20_000, async () =>
+        readFakeLog().some((e) => e['event'] === 'decision' && e['cmd'] === CMD_TW_2 && e['behavior'] === 'allow'));
+      await waitResolved(mob, 'allowed', 'mode=rule_auto_2 behavior=allow');
+      assert.equal(await countResolved(mob), 6, 'saved rule must auto-allow with zero new prompt');
+
+      // Open Settings -> Permissions on mobile & desktop, inspect saved rule + autonomy selector, then Revoke.
+      const settingsUrl = `${new URL(uiUrl).origin}/?view=settings`;
+      const openSettingsPerms = async (tab: typeof mob, label: string) => {
+        await cdp('Page.navigate', { url: settingsUrl }, tab.sessionId);
+        await waitFor(`${label} cat:permissions disclosure`, 15_000, () => tab.ev<boolean>(`
+          const b = document.querySelector('[data-disc-key="cat:permissions"]');
+          if (!b) return false;
+          const r = b.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        `));
+        await tab.click('[data-disc-key="cat:permissions"]');
+        return waitFor(`${label} saved permission rule row`, 15_000, () => tab.ev<Record<string, unknown> | null>(`
+          const sec = document.querySelector('[data-part="permissions"]');
+          const rows = [...(sec?.querySelectorAll('[data-part="permission-rule-row"]') || [])];
+          if (!rows.length) return null;
+          sec.scrollIntoView({ block: 'center' });
+          const sel = sec.querySelector('[data-part="permissions-default-select"]');
+          const rev = rows[0].querySelector('[data-action="revoke-permission-rule"]');
+          const rr = rev.getBoundingClientRect();
+          return {
+            summaries: rows.map((r) => r.querySelector('[data-part="permission-rule-summary"]')?.textContent?.trim() || ''),
+            options: (sel?.options || []).map((o) => o.label),
+            value: sel?.value || '',
+            revW: Math.round(rr.width),
+            revH: Math.round(rr.height),
+            overflowX: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+          };
+        `));
+      };
+      const mobPerms = await openSettingsPerms(mob, 'mobile');
+      const dskPerms = await openSettingsPerms(dsk, 'desktop');
+      assert.deepEqual(mobPerms['summaries'], [`two-way · ${chLabel} · always`]);
+      assert.deepEqual(mobPerms['options'], ['Always ask', 'Read-only', 'In workspace', 'Turbo (all)']);
+      assert.equal(mobPerms['value'], 'auto_allow_read_only');
+      assert.ok(Number(mobPerms['revW']) >= 44 && Number(mobPerms['revH']) >= 44, `mobile Revoke < 44px: ${JSON.stringify(mobPerms)}`);
+      assert.equal(mobPerms['overflowX'], 0);
+      assert.deepEqual(dskPerms['summaries'], [`two-way · ${chLabel} · always`]);
+      assert.equal(dskPerms['overflowX'], 0);
+      await mob.shot('08_mobile_settings_permissions.png');
+      await dsk.shot('08_desktop_settings_permissions.png');
+
+      await mob.click('[data-part="permissions"] [data-action="revoke-permission-rule"]');
+      await waitFor('permission rule revoked empty state', 10_000, () => mob.ev<boolean>(`
+        const sec = document.querySelector('[data-part="permissions"]');
+        const rows = sec?.querySelectorAll('[data-part="permission-rule-row"]').length ?? -1;
+        const empty = sec?.querySelector('[data-part="permissions-empty"]');
+        return rows === 0 && Boolean(empty && !empty.hidden && empty.textContent.includes('No saved permission rules'));
+      `));
+
+      // Return to thread: same TwoWay command MUST prompt again after Revoke!
+      await cdp('Page.navigate', { url: threadUrl }, mob.sessionId);
+      await waitFor('mobile thread restored', 15_000, () => mob.ev<boolean>(
+        `return (document.querySelector('.swarm-thread')?.textContent || '').includes('mode=rule_auto_2 behavior=allow');`,
+      ));
+      await mob.sendMsg('RULE_AFTER_REVOKE');
+      const postRevoke = await waitFor('prompt restored after revoke', 15_000, async () => {
+        const r = await mob.ev<Record<string, unknown> | null>(readThreadPending);
+        return r && r['cmd'] === CMD_TW_2 ? r : null;
+      });
+      assert.equal(postRevoke['allowText'], 'Allow');
+      assert.equal(postRevoke['scopeToggleText'], 'once ▾');
+      await mob.click('.swarm-thread [data-part="thread-permission-card"] [data-action="deny"]');
+      await waitFor('post-revoke deny resolved', 20_000, () => mob.ev<boolean>(`
+        const pending = document.querySelectorAll('.swarm-thread [data-part="thread-permission-card"]').length;
+        const txt = document.querySelector('.swarm-thread')?.textContent || '';
+        return pending === 0 && (txt.includes('mode=rule_after_revoke behavior=deny') || document.querySelectorAll('.swarm-thread [data-part="thread-permission-resolved"]').length === 7);
+      `));
 
       assert.deepEqual(pageErrors, []);
     } finally {

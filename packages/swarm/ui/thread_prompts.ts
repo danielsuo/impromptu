@@ -8,7 +8,7 @@ import type { QueryResult } from '@imp/core/mount.js';
 import { type ReadonlySignal, effect, signal } from '@imp/core/reactive.js';
 import type { NodeRecord } from '@imp/core/state.js';
 import type { WidgetContext } from '@imp/core/widgets.js';
-import type { BadgeTone, ImpBadge } from '@imp/components/badge.js';
+import type { BadgeTone } from '@imp/components/badge.js';
 import '@imp/components/button.js';
 import type { ButtonVariant, ImpButton } from '@imp/components/button.js';
 import { type ConfirmGateOptions, type ConfirmGateTone, confirmGate } from '@imp/components/confirm_gate.js';
@@ -26,18 +26,26 @@ import type { ActivityPreviewStore, OptimisticWake } from './activity_preview.js
 import {
   APPROVAL_SYNC_EVENT as THREAD_TOOL_ACCESS_SYNC_EVENT,
   OPEN_DECISION_EVENT,
-  RESUMING_LABEL,
   THREAD_PROMPTS_CSS,
+  type PermissionRule,
+  type PermissionScopePicker,
+  type PermissionScopeSelection,
   type ResolvedThreadApproval,
   applyTimerBadge,
+  buildPermissionRule,
   buildPromptMeta,
+  commitPermissionRespondWithRule,
   createApprovalBar,
+  createPermissionScopePicker,
   displayAgentHandle,
   ensureThreadPromptsCss,
   fmtCompactSecs,
+  formatApprovalTool,
   formatPromptTimer,
   makePromptIcon as makeIcon,
   matchResolvedThreadApprovals,
+  syncApprovalHeading,
+  syncPermissionCardActions,
   mkBtn,
   mkEl,
   openApprovalTarget,
@@ -113,8 +121,10 @@ export interface ThreadPermissionPrompt {
   readonly turnId: string | null;
   readonly threadId?: string | null;
   readonly channel?: string | null;
+  readonly workspace?: string | null;
   readonly tool: string | null;
   readonly command: string;
+  readonly rawCommand?: string;
   readonly multiline?: boolean;
   readonly meta: string;
   readonly heading: string;
@@ -387,9 +397,9 @@ function extractCommandPreview(body: Rec, payload: Rec | null): string {
 }
 
 const PERM_SPECS: readonly (readonly [string, readonly string[], string, string, string, ButtonVariant, boolean])[] = [
-  ['allow_once', ['allow_once', 'allow', 'approve'], 'allow-once', 'Allow once', 'Allowing…', 'primary', true],
+  ['allow_once', ['allow_once', 'allow', 'approve'], 'allow-once', 'Allow', 'Allowing…', 'primary', true],
   ['allow_session', ['allow_session', 'always_allow'], 'allow-session', 'Allow session', 'Allowing…', 'secondary', false],
-  ['deny', ['deny', 'reject', 'decline'], 'deny', 'Deny', 'Denying…', 'danger', true],
+  ['deny', ['deny', 'reject', 'decline'], 'deny', 'Deny', 'Denying…', 'secondary', true],
 ];
 
 function buildDecisionActions(dec: CanonicalDecisionData, version: number, isPermission: boolean, isCanon: boolean): ThreadPromptAction[] {
@@ -637,20 +647,25 @@ function matchPrompts(input: MatchThreadPromptsInput, anyThread: boolean): Threa
     const tool = str(payload?.['tool_name']) || pick(b, 'tool', 'tool_name', 'action') || null;
     const scope = str(payload?.['scope']) || str(b['scope']);
     const headline = dec?.headline || pick(b, 'title', 'prompt') || tool || 'Permission request';
-    const rawCmd = isPermission ? (extractCommandPreview(b, payload) || tool || headline) : headline;
+    const extracted = isPermission ? extractCommandPreview(b, payload) : '';
+    const rawCmd = isPermission ? (extracted || tool || headline) : headline;
     const createdMs = pickTs(b, 'created_at_ms', 'created_at', 'updated_at_ms') ?? parseEpochMs(raw.updated_at);
     const safeAgent = escapeApprovalText(handle);
     const resumable = b['resumable'] === true;
+    const workspace = str(m?.['workspace']) || str(b['workspace']) || str(payload?.['cwd']) || null;
     out.push({
       id: raw.id, version: raw.version,
       kind: isPermission ? 'approval' : 'decision',
       protocol: isDecReq ? 'decision' : 'tool_access',
       agent: safeAgent, agentHandle: handle, sessionId, turnId,
-      threadId: resolvedThreadId, channel: ch || null, tool,
+      threadId: resolvedThreadId, channel: ch || null,
+      ...(workspace ? { workspace } : {}),
+      tool,
       command: escapeApprovalText(rawCmd),
+      ...(isPermission ? { rawCommand: extracted } : {}),
       ...(/[\r\n]/.test(rawCmd) ? { multiline: true } : {}),
       meta: buildPromptMeta(isPermission, tool, scope, rawCmd, headline, b, payload, dec?.context),
-      heading: `${safeAgent} ${isPermission ? 'wants to run:' : 'needs a decision:'}`,
+      heading: isPermission ? `${safeAgent} · ${formatApprovalTool(tool)}` : `${safeAgent} needs a decision:`,
       createdMs, deadlineMs: resumable ? null : extractDeadlineMs(b, createdMs),
       ...(resumable ? { resumable, paused: low(b['delivery_mode']) === 'paused', liveUntilMs: pickTs(b, 'live_until_ms') } : {}),
       matchReason: threadLinked ? 'thread' : 'standing_lead',
@@ -823,10 +838,11 @@ const postJson = (
   method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(body), ...(sig ? { signal: sig } : {}),
 }, fx);
 
-/** Dispatches `POST /api/inbox/{id}/respond` for an inline permission or decision prompt action. */
+/** Dispatches `POST /api/inbox/{id}/respond` (or an atomic commit bundling a durable `PermissionRule`). */
 export async function respondThreadPrompt(opts: {
   readonly prompt: Pick<ThreadPermissionPrompt, 'id' | 'resumable'>;
   readonly action: Pick<ThreadPromptAction, 'body'>;
+  readonly rule?: PermissionRule | null | undefined;
   readonly storeId?: string | undefined;
   readonly client?: Pick<ImpClient, 'fetch'> | undefined;
   readonly fetchFn?: typeof fetch | undefined;
@@ -836,14 +852,19 @@ export async function respondThreadPrompt(opts: {
   try {
     const cl = resolveClient(opts.client, opts.fetchFn);
     const url = `/api/inbox/${encodeURIComponent(opts.prompt.id)}/respond`;
-    const body: Record<string, unknown> = { ...opts.action.body, client_op_id: mintClientOpId(opts.nowMs ?? Date.now()) };
+    const nowMs = opts.nowMs ?? Date.now();
+    const clientOpId = mintClientOpId(nowMs);
+    const body: Record<string, unknown> = { ...opts.action.body, client_op_id: clientOpId };
+    const maxRetry = opts.rule ? 2 : 1;
     for (let i = 0; ; i++) {
-      const res = await postJson(cl, url, opts.storeId ?? '', body, opts.signal, opts.fetchFn);
+      const res = opts.rule
+        ? await commitPermissionRespondWithRule({ client: cl, path: url, body, rule: opts.rule, clientOpId, nowMs, storeId: opts.storeId, signal: opts.signal, fetchFn: opts.fetchFn })
+        : await postJson(cl, url, opts.storeId ?? '', body, opts.signal, opts.fetchFn);
       if (res.ok) return { ok: true, status: res.status };
       const { error, statusField, code } = await readErrorBody(res);
-      if (!i && opts.prompt.resumable && res.status === 409 && code === 'E_CAS_CONFLICT' && 'expected_version' in body) {
-        delete body['expected_version'];
-        continue;
+      if (i < maxRetry && res.status === 409 && code === 'E_CAS_CONFLICT') {
+        if (opts.prompt.resumable && 'expected_version' in body) { delete body['expected_version']; continue; }
+        if (opts.rule) continue;
       }
       return { ok: false, status: res.status, alreadyTerminal: res.status === 409 && (code === 'E_INVALID_STATE' || TERMINAL_STATUSES.has(statusField)), error };
     }
@@ -945,11 +966,12 @@ interface MountedCard {
   readonly root: ImpDecisionCard;
   readonly icon: ImpIcon;
   readonly title: HTMLSpanElement;
-  readonly timer: ImpBadge;
+  readonly timer: HTMLSpanElement;
   readonly cmd: HTMLElement;
   readonly meta: HTMLParagraphElement;
   readonly err: HTMLParagraphElement;
   readonly actionsEl: HTMLDivElement;
+  readonly picker: PermissionScopePicker;
   readonly buttons: Map<string, ImpButton>;
   actionsSig: string;
   prompt: ThreadPermissionPrompt;
@@ -1091,16 +1113,23 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
     return true;
   };
 
-  const submitPromptAction = (prompt: ThreadPermissionPrompt, action: ThreadPromptAction, opener?: HTMLElement): void => {
+  const submitPromptAction = (prompt: ThreadPermissionPrompt, action: ThreadPromptAction, opener?: HTMLElement, scope?: PermissionScopeSelection): void => {
     if (sig.aborted || pendingAction.has(prompt.id) || confirming.has(prompt.id)) return;
     const storeId = opts.getStoreId(), ep = ctx.state.sync?.peek().storeEpoch, rid = opts.viewModel.peek().rootId;
     const send = (): void => {
       if (sig.aborted || pendingAction.has(prompt.id)) return;
+      const ts = now();
+      let rule: PermissionRule | null = null;
+      if (scope && action.actionAttr === 'allow-once' && scope.when !== 'once') {
+        const built = buildPermissionRule(prompt, scope, ts, mintClientOpId(ts));
+        if (!built.ok) { promptErrors.set(prompt.id, built.error); bump(); return; }
+        rule = built.rule;
+      }
       pendingAction.set(prompt.id, action.key);
       promptErrors.delete(prompt.id);
       bump();
       void respondThreadPrompt({
-        prompt, action, storeId, client: opts.client, fetchFn: opts.fetchFn, signal: sig, nowMs: now(),
+        prompt, action, rule, storeId, client: opts.client, fetchFn: opts.fetchFn, signal: sig, nowMs: ts,
       }).then((res) => {
         if (sig.aborted) return;
         if (res.ok || res.alreadyTerminal) {
@@ -1151,17 +1180,19 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
       const head = mkEl<HTMLDivElement>(doc, 'div', 'stp-hd');
       const icon = makeIcon(doc, 'shield-alert');
       const title = mkEl<HTMLSpanElement>(doc, 'span', 'stp-t', 'thread-permission-title');
-      const timer = Object.assign(mkEl<ImpBadge>(doc, 'imp-badge', 'stp-tm', 'thread-permission-timer'), {
-        variant: 'soft' as const, size: 'sm' as const, tone: 'warn' as const,
-      });
+      const timer = mkEl<HTMLSpanElement>(doc, 'span', 'stp-tm stp-tm-txt', 'thread-permission-timer');
       head.append(icon, title, timer);
       const cmd = mkEl<HTMLElement>(doc, 'code', 'stp-cmd', 'thread-permission-command');
       const meta = mkEl<HTMLParagraphElement>(doc, 'p', 'stp-m');
       const err = mkEl<HTMLParagraphElement>(doc, 'p', 'stp-e', undefined, 'alert');
       meta.hidden = err.hidden = true;
       const actionsEl = mkEl<HTMLDivElement>(doc, 'div', 'stp-act');
-      root.append(head, cmd, meta, err, actionsEl);
-      c = { root, icon, title, timer, cmd, meta, err, actionsEl, buttons: new Map(), actionsSig: '', prompt };
+      const picker = createPermissionScopePicker(doc, sig, () => {
+        bump();
+        if (!picker.panel.hidden) root.scrollIntoView?.({ block: 'nearest' });
+      });
+      root.append(head, cmd, meta, err, actionsEl, picker.panel);
+      c = { root, icon, title, timer, cmd, meta, err, actionsEl, picker, buttons: new Map(), actionsSig: '', prompt };
       cards.set(prompt.id, c);
     }
     c.prompt = prompt;
@@ -1169,9 +1200,11 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
     c.root.dataset['kind'] = prompt.kind;
     c.root.dataset['match'] = prompt.matchReason;
     c.root.setAttribute('aria-label', `${prompt.heading} ${prompt.command}`);
-    const iconName = prompt.kind === 'approval' ? 'shield-alert' : 'hourglass';
+    const isAppr = prompt.kind === 'approval';
+    c.icon.hidden = isAppr;
+    const iconName = isAppr ? 'shield-alert' : 'hourglass';
     if (c.icon.name !== iconName) c.icon.name = iconName;
-    setText(c.title, prompt.heading);
+    syncApprovalHeading(doc, c.title, prompt);
     setText(c.cmd, prompt.command);
     syncCommandExpand(doc, c.root, c.cmd, prompt.command, sig);
     const setOpt = (e: HTMLElement, t: string) => { e.hidden = !t; setText(e, t); };
@@ -1179,33 +1212,7 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
     setOpt(c.err, promptErrors.get(prompt.id) ?? '');
     applyCardTimer(c, nowMs);
 
-    const aSig = prompt.actions.map((a) => `${a.key}:${a.label}:${a.variant}:${a.actionAttr}`).join('|');
-    if (c.actionsSig !== aSig) {
-      c.actionsSig = aSig;
-      c.buttons.clear();
-      const nodes: ImpButton[] = [];
-      for (const act of prompt.actions) {
-        const btn = mkBtn(doc, act.actionAttr, act.label, act.variant);
-        btn.dataset['optionId'] = act.optionId;
-        if (act.title) btn.title = act.title;
-        const key = act.key, ref = c;
-        on(btn, 'imp-action', () => {
-          const cur = ref.prompt.actions.find((x) => x.key === key);
-          if (cur) submitPromptAction(ref.prompt, cur, btn);
-        });
-        c.buttons.set(key, btn);
-        nodes.push(btn);
-      }
-      c.actionsEl.replaceChildren(...nodes);
-    }
-    const busyKey = pendingAction.get(prompt.id) ?? null;
-    const resuming = c.timer.dataset['timerMode'] === 'resuming';
-    if (busyKey) c.root.dataset['pending'] = 'true';
-    else delete c.root.dataset['pending'];
-    for (const act of prompt.actions) {
-      const btn = c.buttons.get(act.key);
-      if (btn) setBtnBusy(btn, busyKey !== null, busyKey === act.key, busyKey === act.key ? (resuming ? RESUMING_LABEL : act.pendingLabel) : act.label);
-    }
+    syncPermissionCardActions(doc, sig, c, pendingAction.get(prompt.id) ?? null, c.timer.dataset['timerMode'] === 'resuming', submitPromptAction);
     return c;
   };
 

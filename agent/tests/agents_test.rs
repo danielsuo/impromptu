@@ -2944,8 +2944,10 @@ async fn r1_review_regressions_edges_always_allow_manifest_and_guards() {
             "auto_allow_read_only": "Auto-allow read-only",
             "always_ask": "Always ask",
             "auto_allow_in_workspace": "Auto-allow in workspace",
+            "auto_allow_all": "Turbo (auto-allow all)",
         })
     );
+    assert!(validate_json_schema(gschema, &json!({"permission_policy": "auto_allow_all"})).is_ok());
     assert!(validate_json_schema(gschema, &json!({"permission_policy": "allow_all"})).is_err());
     assert_eq!(
         props["auto_register_default_presets"]["default"],

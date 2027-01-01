@@ -291,16 +291,43 @@ impl AgentRuntime for FakeStandingRuntime {
             });
             return Ok(());
         }
-        if prompt.contains("ASK_APPROVAL") || prompt.contains("ASK_SHELL_RO") {
+        if prompt.contains("ASK_APPROVAL")
+            || prompt.contains("ASK_SHELL_RO")
+            || prompt.contains("ASK_SHELL_FIND")
+            || prompt.contains("ASK_SHELL_CARGO")
+            || prompt.contains("ASK_SHELL_OPAQUE")
+        {
             let iid = format!("ix-{tid}");
             let is_shell_ro = prompt.contains("ASK_SHELL_RO");
             let is_300s = prompt.contains("ASK_APPROVAL_300S");
+            let custom_shell = if prompt.contains("ASK_SHELL_FIND") {
+                Some(("find ~ -maxdepth 3 -name 'impromptu' 2>/dev/null | head -n 20", DoorClass::TwoWay))
+            } else if prompt.contains("ASK_SHELL_CARGO") {
+                Some(("cargo test -p impromptu_agents", DoorClass::TwoWay))
+            } else if prompt.contains("ASK_SHELL_OPAQUE") {
+                Some(("python3 -c 'print(1)'", DoorClass::TwoWay))
+            } else {
+                None
+            };
             let (tx, rx) = oneshot::channel();
             self.interaction_waiters
                 .lock()
                 .unwrap()
                 .insert(iid.clone(), tx);
-            let request = if is_shell_ro {
+            let request = if let Some((cmd, door)) = custom_shell {
+                InteractionRequest {
+                    interaction_id: iid,
+                    title: format!("Run {cmd}"),
+                    timeout_ms: Some(30_000),
+                    payload: InteractionPayload::Permission {
+                        tool_name: "Bash".into(),
+                        door,
+                        scope: None,
+                        input_preview: json!({ "command": cmd, "description": "test cmd" }),
+                        reason: None,
+                    },
+                }
+            } else if is_shell_ro {
                 InteractionRequest {
                     interaction_id: iid,
                     title: "Run which imp gcloud && gcloud config list".into(),
@@ -2808,6 +2835,459 @@ async fn standing_stall_watchdog_pauses_on_permission_clears_on_progress_and_can
     let idle_actor = store.node_get("agent:lead").unwrap().unwrap();
     assert!(idle_actor.body["meta"].get("cancel_requested_turn_id").is_none());
     assert!(idle_actor.body["meta"].get("cancel_requested_reason").is_none());
+
+    sup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standing_durable_permission_rules_rbac_and_turbo() {
+    use impromptu_agents::{
+        load_permission_rules, revoke_permission_rule, save_permission_rule,
+        set_default_permission_policy, ActionMatcher, PermissionRule, PermissionRulesDoc,
+        RuleEffect, RuleLifetime, ScopeMatcher, PERMISSION_RULES_KIND_TAG,
+        PERMISSION_RULES_NODE_ID, PERMISSION_RULES_NODE_PREFIX, PERMISSION_RULES_SCHEMA_VERSION,
+        PERMISSION_RULES_TAG,
+    };
+    use impromptu_core::state::{CommitError, OMITTED_ACTOR};
+
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let human = Caller::human("owner").unwrap();
+    let agent = Caller::agent("lead").unwrap();
+    let router = Caller::agent("router").unwrap();
+    let now = epoch_now_ms();
+
+    let mk_allow_all = |id: &str| PermissionRule {
+        id: id.into(),
+        effect: RuleEffect::Allow,
+        what: vec![ActionMatcher::Any],
+        where_scopes: vec![],
+        when: RuleLifetime::Always,
+        created_at_ms: now,
+        created_by: "human:owner".into(),
+    };
+    let evil_body = serde_json::to_value(PermissionRulesDoc {
+        schema_version: PERMISSION_RULES_SCHEMA_VERSION,
+        default_policy: Some(AgentPermissionPolicy::AutoAllowAll),
+        rules: vec![mk_allow_all("evil")],
+    })
+    .unwrap();
+
+    // A. Bare unseeded Store (host_protected_writes_rules only): agents cannot use helpers,
+    //    cannot grant the protected `policy:permission_rules` tag, cannot spoof human owner,
+    //    and any untagged squat or direct PatchNode/PutNode tamper fails provenance and forces
+    //    InboxBroker to fail closed to RequiresInbox.
+    {
+        let bare = make_store();
+        let bare_coord = make_coord(bare.clone(), &tmp.path().join("rt-bare"));
+        let mk_sh = |cmd: &str| InteractionRequest {
+            interaction_id: "ix-bare".into(),
+            title: "Run".into(),
+            timeout_ms: None,
+            payload: InteractionPayload::Permission {
+                tool_name: "Bash".into(),
+                door: DoorClass::TwoWay,
+                scope: None,
+                input_preview: json!({ "command": cmd }),
+                reason: None,
+            },
+        };
+        let pol = AgentToolPolicy::default();
+        assert!(save_permission_rule(bare.as_ref(), &agent, mk_allow_all("a1")).is_err());
+        assert!(revoke_permission_rule(bare.as_ref(), &agent, "a1").is_err());
+        assert!(
+            set_default_permission_policy(
+                bare.as_ref(),
+                &agent,
+                Some(AgentPermissionPolicy::AutoAllowAll),
+            )
+            .is_err()
+        );
+        // Agent cannot write node with protected `policy:permission_rules` tag.
+        let err = bare
+            .commit_as(
+                &agent,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(PERMISSION_RULES_NODE_ID.into()),
+                    tags: vec![PERMISSION_RULES_KIND_TAG.into(), PERMISSION_RULES_TAG.into()],
+                    owner: agent.principal.clone(),
+                    body: evil_body.clone(),
+                }],
+            )
+            .unwrap_err();
+        assert!(matches!(err, CommitError::PermissionDenied(_)), "{err:?}");
+        // Agent cannot spoof owner = human:owner.
+        let err = bare
+            .commit_as(
+                &agent,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(PERMISSION_RULES_NODE_ID.into()),
+                    tags: vec![PERMISSION_RULES_KIND_TAG.into()],
+                    owner: human.principal.clone(),
+                    body: evil_body.clone(),
+                }],
+            )
+            .unwrap_err();
+        assert!(matches!(err, CommitError::PermissionDenied(_)), "{err:?}");
+        // Untagged agent-owned squat is rejected on read and fails closed.
+        bare.commit_as(
+            &agent,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some(PERMISSION_RULES_NODE_ID.into()),
+                tags: vec![PERMISSION_RULES_KIND_TAG.into()],
+                owner: agent.principal.clone(),
+                body: evil_body.clone(),
+            }],
+        )
+        .unwrap();
+        assert!(load_permission_rules(bare.as_ref()).is_err());
+        assert!(matches!(
+            bare_coord.inbox_broker().evaluate_policy_in_workspace("s1", &pol, &mk_sh("ls"), Some(&work)),
+            PolicyEvaluation::RequiresInbox
+        ));
+
+        // Fresh bare store: human writes a rule, then agent patches it directly (omitted actor);
+        // server-stamped NodePut provenance catches `agent:lead` and fails closed!
+        let bare2 = make_store();
+        let bare2_coord = make_coord(bare2.clone(), &tmp.path().join("rt-bare2"));
+        save_permission_rule(
+            bare2.as_ref(),
+            &human,
+            PermissionRule {
+                id: "r-deny".into(),
+                effect: RuleEffect::Deny,
+                what: vec![ActionMatcher::ShellExact("ls".into())],
+                where_scopes: vec![],
+                when: RuleLifetime::Always,
+                created_at_ms: now,
+                created_by: "agent:spoofed".into(), // helper overwrites with caller.principal
+            },
+        )
+        .unwrap();
+        let loaded = load_permission_rules(bare2.as_ref()).unwrap().unwrap();
+        assert_eq!(loaded.rules[0].created_by, "human:owner");
+        assert!(matches!(
+            bare2_coord.inbox_broker().evaluate_policy_in_workspace("s1", &pol, &mk_sh("ls"), Some(&work)),
+            PolicyEvaluation::Immediate(ref d) if d.verdict == InteractionVerdict::Deny
+        ));
+        bare2
+            .commit_as(
+                &agent,
+                &[],
+                &[CommitOp::PatchNode {
+                    id: PERMISSION_RULES_NODE_ID.into(),
+                    patch: evil_body.clone(),
+                    actor: OMITTED_ACTOR.into(),
+                }],
+            )
+            .unwrap();
+        assert!(load_permission_rules(bare2.as_ref()).is_err());
+        assert!(matches!(
+            bare2_coord.inbox_broker().evaluate_policy_in_workspace("s1", &pol, &mk_sh("ls"), Some(&work)),
+            PolicyEvaluation::RequiresInbox
+        ));
+        assert!(matches!(
+            bare2_coord.inbox_broker().evaluate_policy_in_workspace("s1", &pol, &mk_sh("rm -rf /tmp/x"), Some(&work)),
+            PolicyEvaluation::RequiresInbox
+        ));
+    }
+
+    // B. Seeded Store (`policy:tool_access` in `policy:protected_writes`, matching `imp up`):
+    //    every raw agent mutation op is rejected with PermissionDenied, and durable human rules
+    //    govern standing agent turns end-to-end.
+    let store = make_store();
+    store
+        .commit_as(
+            &human,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("policy:protected_writes".into()),
+                    tags: vec!["policy".into()],
+                    owner: human.principal.clone(),
+                    body: json!({
+                        "protected_node_id_prefixes": [PERMISSION_RULES_NODE_PREFIX]
+                    }),
+                },
+                CommitOp::PutNode {
+                    id: Some("msg-main".into()),
+                    tags: vec!["message".into(), "channel:main".into()],
+                    owner: human.principal.clone(),
+                    body: json!({ "body": "hi", "channel": "main", "created_at": 1000 }),
+                },
+                CommitOp::PutNode {
+                    id: Some("msg-other".into()),
+                    tags: vec!["message".into(), "channel:other".into()],
+                    owner: human.principal.clone(),
+                    body: json!({ "body": "hi", "channel": "other", "created_at": 1001 }),
+                },
+            ],
+        )
+        .unwrap();
+
+    for op in [
+        CommitOp::PutNode {
+            id: Some(PERMISSION_RULES_NODE_ID.into()),
+            tags: vec![PERMISSION_RULES_KIND_TAG.into()],
+            owner: agent.principal.clone(),
+            body: evil_body.clone(),
+        },
+        CommitOp::PatchNode {
+            id: PERMISSION_RULES_NODE_ID.into(),
+            patch: evil_body.clone(),
+            actor: agent.principal.clone(),
+        },
+        CommitOp::DeleteNode {
+            id: PERMISSION_RULES_NODE_ID.into(),
+            actor: agent.principal.clone(),
+        },
+        CommitOp::AddTags {
+            id: PERMISSION_RULES_NODE_ID.into(),
+            tags: vec!["x".into()],
+            actor: agent.principal.clone(),
+        },
+        CommitOp::RemoveTags {
+            id: PERMISSION_RULES_NODE_ID.into(),
+            tags: vec!["x".into()],
+            actor: agent.principal.clone(),
+        },
+    ] {
+        let err = store.commit_as(&agent, &[], &[op]).unwrap_err();
+        assert!(matches!(err, CommitError::PermissionDenied(_)), "{err:?}");
+    }
+
+    let cfg = AgentsConfigSet::from_toml_str(&standing_lead_toml(&work, "")).unwrap();
+    let rt = FakeStandingRuntime::new("alpha", true);
+    let coord = make_coord(store.clone(), &tmp.path().join("rt"));
+    coord.register_runtime(rt.clone()).unwrap();
+    coord.apply_config(cfg.clone()).unwrap();
+    let sup = StandingSupervisor::new(Arc::clone(&coord), fast_sup_cfg(tmp.path()));
+    assert!(sup.reconcile(&cfg.deployments).await.is_empty());
+    wait_until("session opened", || !rt.opens().is_empty()).await;
+    let sid = rt.opens()[0].session_id.clone();
+
+    let wait_consumed = |seq: u64| {
+        let st = store.clone();
+        async move {
+            wait_until("wake consumed", move || {
+                st.node_get("agent:lead").unwrap().is_some_and(|n| {
+                    n.body["meta"]["consumed_wake_seq"].as_u64().unwrap_or(0) >= seq
+                })
+            })
+            .await;
+        }
+    };
+
+    // 1. Harmless `find ~ ... 2>/dev/null | head -n 20` auto-allows with zero prompt.
+    let w1 = emit_wake(
+        &store,
+        &router,
+        "agent:lead",
+        json!({ "actor": "human:owner", "reason": "human_post", "node_id": "msg-main", "summary": "ASK_SHELL_FIND" }),
+    );
+    wait_consumed(w1.seq).await;
+    assert_eq!(coord.inbox_broker().pending_count(), 0);
+    let d1 = rt.received_decisions.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(d1.verdict, InteractionVerdict::AllowOnce);
+    assert_eq!(d1.decided_by.as_deref(), Some("policy:auto_allow_read_only"));
+
+    // 2. `cargo test -p impromptu_agents` in #main prompts and carries `metadata.workspace`.
+    let w2 = emit_wake(
+        &store,
+        &router,
+        "agent:lead",
+        json!({ "actor": "human:owner", "reason": "human_post", "node_id": "msg-main", "summary": "ASK_SHELL_CARGO" }),
+    );
+    wait_until("pending w2", || coord.inbox_broker().pending_count() == 1).await;
+    let p2 = coord.inbox_broker().list_pending().pop().unwrap();
+    let n2 = store.node_get(&p2.inbox_node_id).unwrap().unwrap();
+    assert_eq!(n2.body["metadata"]["workspace"], work.to_string_lossy().as_ref());
+
+    // Ephemeral `Once` cannot be persisted; expired `Until` never matches.
+    assert!(
+        save_permission_rule(
+            store.as_ref(),
+            &human,
+            PermissionRule {
+                id: "r-once".into(),
+                effect: RuleEffect::Allow,
+                what: vec![ActionMatcher::Any],
+                where_scopes: vec![],
+                when: RuleLifetime::Once,
+                created_at_ms: now,
+                created_by: human.principal.clone(),
+            },
+        )
+        .is_err()
+    );
+    save_permission_rule(
+        store.as_ref(),
+        &human,
+        PermissionRule {
+            id: "r-expired".into(),
+            effect: RuleEffect::Allow,
+            what: vec![ActionMatcher::Any],
+            where_scopes: vec![],
+            when: RuleLifetime::Until(1_000),
+            created_at_ms: 500,
+            created_by: human.principal.clone(),
+        },
+    )
+    .unwrap();
+    save_permission_rule(
+        store.as_ref(),
+        &human,
+        PermissionRule {
+            id: "r-tw-main".into(),
+            effect: RuleEffect::Allow,
+            what: vec![ActionMatcher::Class(DoorClass::TwoWay)],
+            where_scopes: vec![ScopeMatcher::Channel("main".into())],
+            when: RuleLifetime::Always,
+            created_at_ms: now,
+            created_by: human.principal.clone(),
+        },
+    )
+    .unwrap();
+    // Agent still cannot patch the now-existing policy node.
+    assert!(matches!(
+        store.commit_as(
+            &agent,
+            &[],
+            &[CommitOp::PatchNode {
+                id: PERMISSION_RULES_NODE_ID.into(),
+                patch: evil_body,
+                actor: OMITTED_ACTOR.into(),
+            }],
+        ),
+        Err(CommitError::PermissionDenied(_))
+    ));
+    coord
+        .inbox_broker()
+        .resolve_as(&human, &p2.interaction_id, InteractionDecision::allow_once(&p2.interaction_id))
+        .unwrap();
+    wait_consumed(w2.seq).await;
+
+    // 3. Subsequent `cargo test` turn in #main auto-allows via `r-tw-main` with audit event!
+    let w3 = emit_wake(
+        &store,
+        &router,
+        "agent:lead",
+        json!({ "actor": "human:owner", "reason": "human_post", "node_id": "msg-main", "summary": "ASK_SHELL_CARGO" }),
+    );
+    wait_consumed(w3.seq).await;
+    assert_eq!(coord.inbox_broker().pending_count(), 0);
+    let d3 = rt.received_decisions.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(d3.verdict, InteractionVerdict::AllowOnce);
+    assert_eq!(d3.decided_by.as_deref(), Some("policy:auto_allow_rule:r-tw-main"));
+    assert!(store.events_since(0, None).unwrap().iter().any(|e| {
+        e.kind == EVENT_PERMISSION_AUTO_ALLOWED
+            && e.payload["policy"] == "auto_allow_rule:r-tw-main"
+            && e.payload["channel"] == "main"
+    }));
+
+    // 4. Opaque `python3 -c` in #main and `cargo test` in #other STILL prompt.
+    let w4 = emit_wake(
+        &store,
+        &router,
+        "agent:lead",
+        json!({ "actor": "human:owner", "reason": "human_post", "node_id": "msg-main", "summary": "ASK_SHELL_OPAQUE" }),
+    );
+    wait_until("pending w4 opaque", || coord.inbox_broker().pending_count() == 1).await;
+    let p4 = coord.inbox_broker().list_pending().pop().unwrap();
+    coord
+        .inbox_broker()
+        .resolve_as(&human, &p4.interaction_id, InteractionDecision::deny(&p4.interaction_id, "no"))
+        .unwrap();
+    wait_consumed(w4.seq).await;
+
+    let w5 = emit_wake(
+        &store,
+        &router,
+        "agent:lead",
+        json!({ "actor": "human:owner", "reason": "human_post", "node_id": "msg-other", "summary": "ASK_SHELL_CARGO" }),
+    );
+    wait_until("pending w5 other channel", || coord.inbox_broker().pending_count() == 1).await;
+    let p5 = coord.inbox_broker().list_pending().pop().unwrap();
+    coord
+        .inbox_broker()
+        .resolve_as(&human, &p5.interaction_id, InteractionDecision::deny(&p5.interaction_id, "no"))
+        .unwrap();
+    wait_consumed(w5.seq).await;
+
+    // 5. Turbo (`default_policy = auto_allow_all`) auto-allows opaque shell, while Deny rule,
+    //    `denied_tools`, and `always_ask_tools` still win!
+    set_default_permission_policy(store.as_ref(), &human, Some(AgentPermissionPolicy::AutoAllowAll))
+        .unwrap();
+    save_permission_rule(
+        store.as_ref(),
+        &human,
+        PermissionRule {
+            id: "r-deny-rm".into(),
+            effect: RuleEffect::Deny,
+            what: vec![ActionMatcher::ShellPrefix("rm".into())],
+            where_scopes: vec![],
+            when: RuleLifetime::Always,
+            created_at_ms: now,
+            created_by: human.principal.clone(),
+        },
+    )
+    .unwrap();
+    let mk_req = |cmd: &str, door: DoorClass| InteractionRequest {
+        interaction_id: "ix-eval".into(),
+        title: "Run".into(),
+        timeout_ms: None,
+        payload: InteractionPayload::Permission {
+            tool_name: "Bash".into(),
+            door,
+            scope: None,
+            input_preview: json!({ "command": cmd }),
+            reason: None,
+        },
+    };
+    let def_pol = AgentToolPolicy::default();
+    assert!(matches!(
+        coord.inbox_broker().evaluate_policy_in_workspace(&sid, &def_pol, &mk_req("python3 -c 'print(1)'", DoorClass::TwoWay), Some(&work)),
+        PolicyEvaluation::Immediate(ref d) if d.verdict == InteractionVerdict::AllowOnce
+            && d.decided_by.as_deref() == Some("policy:auto_allow_all")
+    ));
+    assert!(matches!(
+        coord.inbox_broker().evaluate_policy_in_workspace(&sid, &def_pol, &mk_req("rm -rf /tmp/x", DoorClass::OneWay), Some(&work)),
+        PolicyEvaluation::Immediate(ref d) if d.verdict == InteractionVerdict::Deny
+            && d.decided_by.as_deref() == Some("policy:deny_rule:r-deny-rm")
+    ));
+    let ask_pol = AgentToolPolicy {
+        always_ask_tools: vec!["Bash".into()],
+        ..Default::default()
+    };
+    assert!(matches!(
+        coord.inbox_broker().evaluate_policy_in_workspace(&sid, &ask_pol, &mk_req("python3 -c 'print(1)'", DoorClass::TwoWay), Some(&work)),
+        PolicyEvaluation::RequiresInbox
+    ));
+    assert!(matches!(
+        coord.inbox_broker().evaluate_policy_in_workspace(&sid, &ask_pol, &mk_req("rm -rf /tmp/x", DoorClass::OneWay), Some(&work)),
+        PolicyEvaluation::Immediate(ref d) if d.verdict == InteractionVerdict::Deny
+    ));
+
+    // 6. Reset default_policy and revoke `r-tw-main` -> next `cargo test` in #main prompts again.
+    set_default_permission_policy(store.as_ref(), &human, None).unwrap();
+    revoke_permission_rule(store.as_ref(), &human, "r-tw-main").unwrap();
+    let w6 = emit_wake(
+        &store,
+        &router,
+        "agent:lead",
+        json!({ "actor": "human:owner", "reason": "human_post", "node_id": "msg-main", "summary": "ASK_SHELL_CARGO" }),
+    );
+    wait_until("pending w6 after revoke", || coord.inbox_broker().pending_count() == 1).await;
+    let p6 = coord.inbox_broker().list_pending().pop().unwrap();
+    coord
+        .inbox_broker()
+        .resolve_as(&human, &p6.interaction_id, InteractionDecision::deny(&p6.interaction_id, "revoked"))
+        .unwrap();
+    wait_consumed(w6.seq).await;
 
     sup.shutdown().await;
 }

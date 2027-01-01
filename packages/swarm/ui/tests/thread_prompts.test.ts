@@ -320,16 +320,16 @@ describe('thread_prompts: inline permission matching, timers, RPCs, and 90s stal
         mkAcpPerm('p5', { thread_id: 'th-1', created_at_ms: NOW - 1000 }, { command: { CommandLine: 'echo <img src=x>\u202eok' } }),
       ],
     });
-    assert.deepEqual(oneWay!.actions.map((a) => [a.label, a.optionId]), [['Allow once', 'allow_once'], ['Deny', 'deny']]);
-    assert.equal(oneWay!.heading, 'lead wants to run:');
+    assert.deepEqual(oneWay!.actions.map((a) => [a.label, a.optionId]), [['Allow', 'allow_once'], ['Deny', 'deny']]);
+    assert.equal(oneWay!.heading, 'lead · shell');
     assert.equal(oneWay!.command, 'which imp gcloud');
     assert.deepEqual(acpSess!.actions.map((a) => [a.label, a.optionId]), [
-      ['Allow once', 'allow_once'],
+      ['Allow', 'allow_once'],
       ['Allow session', 'always_allow'],
       ['Deny', 'deny'],
     ]);
     assert.deepEqual(acpSess!.actions[1]!.body, { action: 'decide', option_id: 'always_allow', expected_version: 2 });
-    assert.deepEqual(aodNoSess!.actions.map((a) => [a.label, a.optionId]), [['Allow once', 'allow_once'], ['Deny', 'deny']]);
+    assert.deepEqual(aodNoSess!.actions.map((a) => [a.label, a.optionId]), [['Allow', 'allow_once'], ['Deny', 'deny']]);
     assert.deepEqual(aodNoSess!.actions[0]!.body, { decision: 'allow_once', expected_version: 4 });
     assert.equal(argvCmd!.command, 'bash -c which imp gcloud');
     assert.equal(spoofy!.command.includes('\u202e'), false, 'bidi override must be escaped by escapeApprovalText');
@@ -979,9 +979,9 @@ describe('thread_prompts: inline permission matching, timers, RPCs, and 90s stal
       ],
     });
     assert.equal(card!.agentHandle, 'lead');
-    assert.equal(card!.heading, 'lead wants to run:');
+    assert.equal(card!.heading, 'lead · shell');
     assert.equal(card!.command, 'ls -la /tmp');
-    assert.equal(card!.meta, 'Tool: Bash · List temporary directory contents');
+    assert.equal(card!.meta, 'List temporary directory contents');
     assert.equal(card!.threadId, 'th-1');
     assert.equal(card!.channel, 'main');
 
@@ -1081,9 +1081,9 @@ describe('thread_prompts: inline permission matching, timers, RPCs, and 90s stal
     assert.equal(pLive!.deadlineMs, null);
     assert.equal(pPaused!.deadlineMs, null);
     assert.deepEqual(pPaused!.actions.map((a) => a.actionAttr), ['allow-once', 'allow-session', 'deny']);
-    assert.deepEqual(tp.formatPromptTimer(pLive!, NOW), { text: 'Live', mode: 'live', tone: 'warn' });
-    assert.deepEqual(tp.formatPromptTimer(pElapsed!, NOW), { text: 'Paused · will resume', mode: 'paused', tone: 'neutral' });
-    assert.deepEqual(tp.formatPromptTimer(pPaused!, NOW), { text: 'Paused · will resume', mode: 'paused', tone: 'neutral' });
+    assert.deepEqual(tp.formatPromptTimer(pLive!, NOW), { text: 'live', mode: 'live', tone: 'neutral' });
+    assert.deepEqual(tp.formatPromptTimer(pElapsed!, NOW), { text: 'paused', mode: 'paused', tone: 'neutral' });
+    assert.deepEqual(tp.formatPromptTimer(pPaused!, NOW), { text: 'paused', mode: 'paused', tone: 'neutral' });
     assert.deepEqual(tp.formatPromptTimer(pPaused!, NOW, true), { text: 'Resuming…', mode: 'resuming', tone: 'accent' });
     assert.deepEqual(tp.formatPromptTimer(pLegacy!, NOW), { text: '10s left', mode: 'countdown', tone: 'danger' });
 
@@ -1177,5 +1177,242 @@ describe('thread_prompts: inline permission matching, timers, RPCs, and 90s stal
     assert.equal(allowBtn.hidden, false);
     assert.equal(allowBtn.textContent, 'Resuming…');
     ac.abort();
+  });
+
+  it('builds calm v2 What/Where/When rules, rejects redacted exact rules, and atomically bundles policy:tool_access.rules into one /api/v1/commit', async () => {
+    const ab = await import('../dist/approval_bar.js') as typeof import('../approval_bar.js');
+    const inboxNode = mkAcpPerm('inb-rule-1', {
+      thread_id: 'th-rule',
+      channel: 'main',
+      session_id: 'asess-9',
+      resumable: true,
+      delivery_mode: 'paused',
+      metadata: { thread_id: 'th-rule', channel: 'main', workspace: '/tmp/work/impromptu' },
+    }, { withSessionOpt: 'always_allow', command: 'cargo test -p impromptu_agents', version: 3 });
+    const [prompt] = tp.matchThreadPermissionPrompts({ rootId: 'th-rule', nodes: [inboxNode] });
+    assert.ok(prompt);
+    assert.equal(prompt.workspace, '/tmp/work/impromptu');
+    assert.equal(prompt.rawCommand, 'cargo test -p impromptu_agents');
+
+    const opts = ab.buildPermissionScopeOptions(prompt);
+    assert.deepEqual(opts.what.map((o) => o.label), ['this cmd', 'cargo *', 'read', 'two-way', 'all']);
+    assert.deepEqual(opts.where.map((o) => o.label), ['impromptu', '#main', 'this thread', 'everywhere']);
+    assert.deepEqual(opts.when.map((o) => o.label), ['once', '1h', 'session', 'always']);
+
+    // `once` never emits a persisted rule.
+    assert.deepEqual(ab.buildPermissionRule(prompt, { what: 'two_way', where: 'channel', when: 'once' }, NOW, 'op-1'), { ok: true, rule: null });
+
+    // Redacted exact command fails cleanly before touching the Store.
+    const red = ab.buildPermissionRule(
+      { ...prompt, rawCommand: 'curl -H "Authorization: [REDACTED]" https://example.com' },
+      { what: 'exact', where: 'everywhere', when: 'always' },
+      NOW,
+      'op-red',
+    );
+    assert.equal(red.ok, false);
+
+    // `1h` sets `until = now + 3_600_000`; `two-way · #main · always` builds exact serde shape.
+    const oneHour = ab.buildPermissionRule(prompt, { what: 'prefix', where: 'workspace', when: '1h' }, NOW, 'op-1h');
+    assert.equal(oneHour.ok, true);
+    if (oneHour.ok) {
+      assert.deepEqual(oneHour.rule?.what, [{ kind: 'shell_prefix', value: 'cargo' }]);
+      assert.deepEqual(oneHour.rule?.where, [{ kind: 'workspace', value: '/tmp/work/impromptu' }]);
+      assert.deepEqual(oneHour.rule?.when, { kind: 'until', value: NOW + 3_600_000 });
+    }
+    const built = ab.buildPermissionRule(prompt, { what: 'two_way', where: 'channel', when: 'always' }, NOW, 'op-tw');
+    assert.equal(built.ok, true);
+    const rule = built.ok ? built.rule! : null!;
+
+    // Non-human principal is rejected client-side with 403 before issuing any commit.
+    const agentClient = {
+      directStore: { mode: 'direct', principal: 'agent:lead' },
+      fetch: async () => { throw new Error('must not fetch for non-human principal'); },
+    };
+    const denied = await tp.respondThreadPrompt({
+      prompt, action: prompt.actions[0]!, rule, client: agentClient, nowMs: NOW,
+    });
+    assert.equal(denied.ok, false);
+    assert.equal(denied.status, 403);
+
+    // Human principal commits inbox decision + CAS-guarded policy:tool_access.rules PutNode in ONE /api/v1/commit,
+    // preserving existing default_policy/rules and stripping synthetic parseRawNode `created_at` (deny_unknown_fields).
+    const commits: Array<Record<string, unknown>> = [];
+    let policyVer = 2;
+    let failFirstCas = true;
+    const existingRule = {
+      id: 'rule-keep', effect: 'deny', what: [{ kind: 'shell_prefix', value: 'rm' }],
+      where: [], when: { kind: 'always' }, created_at_ms: NOW - 1000, created_by: 'human:owner',
+    };
+    const mkJson = (status: number, body: unknown) =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+    const humanClient = {
+      directStore: { mode: 'direct', principal: 'human:alice' },
+      fetch: async (url: string, init?: RequestInit) => {
+        const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        if (url.endsWith('/api/v1/read')) {
+          const id = ((payload['read'] as Record<string, Record<string, string>>)['Node']!)['id'];
+          if (id === inboxNode.id) return mkJson(200, { result: { Node: inboxNode } });
+          if (id === ab.PERMISSION_RULES_NODE_ID) {
+            return mkJson(200, {
+              result: {
+                Node: {
+                  id, owner: 'human:owner', tags: [...ab.PERMISSION_RULES_TAGS],
+                  version: policyVer, created_at: 12345, updated_at: 12345,
+                  body: { schema_version: 1, default_policy: 'auto_allow_read_only', rules: [existingRule] },
+                },
+              },
+            });
+          }
+          return mkJson(200, { result: { Node: null } });
+        }
+        if (url.endsWith('/api/v1/commit')) {
+          commits.push(payload);
+          if (failFirstCas) {
+            failFirstCas = false;
+            policyVer = 3;
+            return mkJson(409, { code: 'E_CAS_CONFLICT', error: 'stale policy version' });
+          }
+          return mkJson(200, { head_seq: 42 });
+        }
+        throw new Error(`unexpected url: ${url}`);
+      },
+    };
+    const okRes = await tp.respondThreadPrompt({
+      prompt, action: prompt.actions[0]!, rule, client: humanClient, nowMs: NOW,
+    });
+    assert.equal(okRes.ok, true, JSON.stringify(okRes));
+    assert.equal(commits.length, 2, 'retries once on E_CAS_CONFLICT');
+    const last = commits[1]!;
+    const pre = last['preconditions'] as Array<{ NodeVersion?: { id: string; expected: number } }>;
+    const ops = last['ops'] as Array<{ PutNode?: { id: string; tags: string[]; body: Record<string, unknown> } }>;
+    assert.ok(pre.some((p) => p.NodeVersion?.id === inboxNode.id && p.NodeVersion.expected === 3));
+    assert.ok(pre.some((p) => p.NodeVersion?.id === ab.PERMISSION_RULES_NODE_ID && p.NodeVersion.expected === 3));
+    const putRule = ops.find((o) => o.PutNode?.id === ab.PERMISSION_RULES_NODE_ID)?.PutNode;
+    assert.ok(putRule, 'policy PutNode must be in the same atomic commit as inbox respond');
+    assert.deepEqual(putRule.tags, ['kind:policy', 'policy:permission_rules']);
+    assert.deepEqual(Object.keys(putRule.body).sort(), ['default_policy', 'rules', 'schema_version']);
+    assert.equal(putRule.body['default_policy'], 'auto_allow_read_only');
+    assert.deepEqual(putRule.body['rules'], [existingRule, { ...rule, created_by: 'human:alice' }]);
+
+    // Truncated policy node is rejected with 409 E_INVALID_POLICY (never overwritten).
+    const truncClient = {
+      directStore: { mode: 'direct', principal: 'human:alice' },
+      fetch: async (url: string, init?: RequestInit) => {
+        const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        if (url.endsWith('/api/v1/read')) {
+          const id = ((payload['read'] as Record<string, Record<string, string>>)['Node']!)['id'];
+          if (id === inboxNode.id) return mkJson(200, { result: { Node: inboxNode } });
+          if (id === ab.PERMISSION_RULES_NODE_ID) {
+            return mkJson(200, {
+              body_truncated: true,
+              result: { Node: { id, owner: 'human:owner', tags: [...ab.PERMISSION_RULES_TAGS], version: 4, body: { schema_version: 1, rules: [] } } },
+            });
+          }
+          return mkJson(200, { result: { Node: null } });
+        }
+        throw new Error('must not commit over truncated policy node');
+      },
+    };
+    const truncRes = await tp.respondThreadPrompt({
+      prompt, action: prompt.actions[0]!, rule, client: truncClient, nowMs: NOW,
+    });
+    assert.equal(truncRes.ok, false);
+    assert.equal(truncRes.status, 409);
+
+    // Key-order-independent ruleSig dedupes `{ value, kind }` against `{ kind, value }`.
+    const dedupCommits: Array<Record<string, unknown>> = [];
+    const dedupClient = {
+      directStore: { mode: 'direct', principal: 'human:alice' },
+      fetch: async (url: string, init?: RequestInit) => {
+        const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        if (url.endsWith('/api/v1/read')) {
+          const id = ((payload['read'] as Record<string, Record<string, string>>)['Node']!)['id'];
+          if (id === inboxNode.id) return mkJson(200, { result: { Node: inboxNode } });
+          if (id === ab.PERMISSION_RULES_NODE_ID) {
+            return mkJson(200, {
+              result: {
+                Node: {
+                  id, owner: 'human:owner', tags: [...ab.PERMISSION_RULES_TAGS], version: 5,
+                  body: {
+                    schema_version: 1,
+                    rules: [{
+                      id: 'rule-old', effect: 'allow',
+                      what: [{ value: 'two_way', kind: 'class' }],
+                      where: [{ value: 'main', kind: 'channel' }],
+                      when: { kind: 'always' }, created_at_ms: NOW - 10, created_by: 'human:owner',
+                    }],
+                  },
+                },
+              },
+            });
+          }
+          return mkJson(200, { result: { Node: null } });
+        }
+        dedupCommits.push(payload);
+        return mkJson(200, { head_seq: 43 });
+      },
+    };
+    assert.equal((await tp.respondThreadPrompt({ prompt, action: prompt.actions[0]!, rule, client: dedupClient, nowMs: NOW })).ok, true);
+    const dedupOps = dedupCommits[0]!['ops'] as Array<{ PutNode?: { id: string; body: { rules: unknown[] } } }>;
+    assert.equal(dedupOps.find((o) => o.PutNode?.id === ab.PERMISSION_RULES_NODE_ID)?.PutNode?.body.rules.length, 1);
+  });
+
+  it('keeps SHELL_TOOLS in parity with Rust is_known_shell_tool_name, never escalates shell/ACP exact rules to Tool, and normalizes workspace paths', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const ab = await import('../dist/approval_bar.js') as typeof import('../approval_bar.js');
+
+    // Parse all known shell tool literals straight from agent/src/permission_policy.rs.
+    const rs = readFileSync(resolve(HERE, '../../../../agent/src/permission_policy.rs'), 'utf8');
+    const fnMatch = /pub fn is_known_shell_tool_name\([^)]*\)[^{]*\{([\s\S]*?)\n\}/.exec(rs);
+    assert.ok(fnMatch, 'expected is_known_shell_tool_name in permission_policy.rs');
+    const rustShellNames = [...fnMatch[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!);
+    assert.ok(rustShellNames.length >= 16, `expected >= 16 Rust shell names, got ${rustShellNames.length}`);
+
+    for (const tool of [...rustShellNames, 'acp_tool', 'ACP_TOOL', 'cargo test', 'Run cargo test', 'Run   cargo test  ']) {
+      const p = { tool, command: 'cargo test', rawCommand: 'cargo test', sessionId: 's1' };
+      assert.equal(ab.isShellPrompt(p), true, `expected shell prompt for tool=${JSON.stringify(tool)}`);
+      const o = ab.buildPermissionScopeOptions(p);
+      assert.equal(o.what[0]?.label, 'this cmd', `tool=${tool}`);
+      assert.equal(o.what[1]?.label, 'cargo *', `tool=${tool}`);
+      assert.equal(o.what[1]?.title, 'Single read-only or in-workspace commands only');
+      for (const when of ['1h', 'session', 'always'] as const) {
+        const res = ab.buildPermissionRule(p, { what: 'exact', where: 'everywhere', when }, NOW, 'op-sh');
+        assert.equal(res.ok, true, `tool=${tool} when=${when}`);
+        if (res.ok) {
+          assert.deepEqual(res.rule?.what, [{ kind: 'shell_exact', value: 'cargo test' }], `must never emit Tool grant for ${tool}`);
+        }
+      }
+    }
+
+    // Unparseable shell / ACP cards (empty extracted command) fail closed instead of storing shell_exact:"bash" or tool:"acp_tool".
+    for (const tool of ['bash', 'command_execution', 'acp_tool']) {
+      const node = mkAcpPerm(`inb-empty-${tool}`, {
+        thread_id: 'th-e',
+        payload: { kind: 'permission', tool_name: tool, door: 'two_way', input_preview: {} },
+      });
+      const [p] = tp.matchThreadPermissionPrompts({ rootId: 'th-e', nodes: [node] });
+      assert.ok(p);
+      assert.equal(p.rawCommand, '');
+      assert.equal(ab.buildPermissionScopeOptions(p).what.some((o) => o.key === 'prefix'), false);
+      assert.equal(ab.buildPermissionRule(p, { what: 'exact', where: 'everywhere', when: 'always' }, NOW, 'op-e').ok, false, `tool=${tool}`);
+    }
+
+    // Non-shell tool labels exact as `this tool` and emits `{ kind: 'tool', value }`.
+    const nonShell = { tool: 'read_file', command: '/tmp/a.txt', rawCommand: '/tmp/a.txt', sessionId: 's1' };
+    assert.equal(ab.isShellPrompt(nonShell), false);
+    assert.equal(ab.buildPermissionScopeOptions(nonShell).what[0]?.label, 'this tool');
+    const nsRes = ab.buildPermissionRule(nonShell, { what: 'exact', where: 'everywhere', when: 'session' }, NOW, 'op-ns');
+    assert.equal(nsRes.ok, true);
+    if (nsRes.ok) assert.deepEqual(nsRes.rule?.what, [{ kind: 'tool', value: 'read_file' }]);
+
+    // Workspace path normalization rejects root-equivalent paths and collapses `.`/`..`.
+    for (const badWs of ['/', '/.', '/..', '/a/..', '/a/b/../..', 'relative/dir']) {
+      const r = ab.buildPermissionRule({ ...nonShell, workspace: badWs }, { what: 'read', where: 'workspace', when: 'always' }, NOW, 'op-ws');
+      assert.equal(r.ok, false, `expected reject for workspace=${badWs}`);
+    }
+    const normWs = ab.buildPermissionRule({ ...nonShell, workspace: '/tmp/a/./b/../repo/' }, { what: 'read', where: 'workspace', when: 'always' }, NOW, 'op-ws-ok');
+    assert.equal(normWs.ok, true);
+    if (normWs.ok) assert.deepEqual(normWs.rule?.where, [{ kind: 'workspace', value: '/tmp/a/repo' }]);
   });
 });

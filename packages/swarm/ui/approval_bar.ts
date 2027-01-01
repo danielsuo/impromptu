@@ -14,6 +14,7 @@ import { type ImpDecisionCard, isCosDraftLinkedDecision } from '@imp/components/
 import type { ImpIcon } from '@imp/components/icon.js';
 import {
   adoptCssOnce,
+  commitInboxDecisionRespond,
   emitDocEvent,
   inboxKindOf,
   isChatPermissionInbox,
@@ -38,7 +39,8 @@ const INACTIVE_PANE_SEL = '[hidden],[data-pane-inactive="true"],[data-detail-hid
 const MAX_RESOLVED_CARDS = 10;
 const CMD_EXPAND_CHARS = 160;
 const CMD_EXPAND_LINES = 3;
-const SHELL_TOOLS = new Set('bash sh zsh shell run_shell_command run_command execute_command'.split(' '));
+// Kept in parity with `is_known_shell_tool_name` in agent/src/permission_policy.rs (checked by thread_prompts.test.ts).
+const SHELL_TOOLS = new Set('bash|sh|zsh|shell|run_shell|run_command|run_shell_command|execute_command|execute|exec_command|command_execution|shell_command|terminal|run command|run shell command|execute command'.split('|'));
 const ALLOW_ONCE_IDS = new Set('allow_once allow approve approved'.split(' '));
 const ALLOW_SESSION_IDS = new Set('allow_session always_allow'.split(' '));
 const DENY_IDS = new Set('deny denied reject rejected decline declined'.split(' '));
@@ -62,10 +64,10 @@ export const THREAD_PROMPTS_CSS = `@layer widgets{
 .swarm-thread-inline-prompts{display:flex;flex-direction:column;gap:var(--imp-space-2);inline-size:100%;min-inline-size:0;margin-block-start:var(--imp-space-2);padding-inline:var(--imp-space-3);box-sizing:border-box;font-variant-numeric:tabular-nums lining-nums;&[hidden],& [hidden]{display:none}}
 .stp-sr{position:absolute;inline-size:1px;block-size:1px;overflow:hidden;white-space:nowrap;clip-path:inset(50%)}
 .swarm-thread-perm,.swarm-thread-perm-resolved,.swarm-thread-stall,.swarm-approval-bar{--_c:var(--imp-warn);flex:none;display:flex;flex-direction:column;gap:var(--imp-space-2);padding:var(--imp-space-3);border:var(--imp-border-width) solid color-mix(in oklab,var(--_c) 48%,var(--imp-border));border-inline-start:3px solid var(--_c);border-radius:var(--imp-radius-md);background:var(--imp-surface-2);color:var(--imp-fg);box-sizing:border-box;min-inline-size:0}
-.swarm-thread-perm{&:focus-visible{outline:2px solid var(--imp-focus-ring);outline-offset:-2px}&[data-kind='decision']{--_c:var(--imp-accent);.stp-cmd{font-family:var(--imp-font-sans);line-height:var(--imp-lh-control)}}}
+.swarm-thread-perm{&:focus-visible{outline:2px solid var(--imp-focus-ring);outline-offset:-2px}&[data-kind='approval']{border:var(--imp-border-width) solid var(--imp-border);border-radius:var(--imp-radius-lg);.stp-t{font-weight:var(--imp-fw-regular);color:var(--imp-fg-muted);>strong{font-weight:var(--imp-fw-semibold);color:var(--imp-fg)}}.stp-cmd{background:var(--imp-surface-1)}}&[data-kind='decision']{--_c:var(--imp-accent);.stp-cmd{font-family:var(--imp-font-sans);line-height:var(--imp-lh-control)}}}
 .swarm-thread-perm-resolved{--_c:var(--imp-fg-muted);gap:var(--imp-space-1);padding:var(--imp-space-2) var(--imp-space-3);border-color:var(--imp-border-subtle);border-inline-start-color:var(--_c);background:var(--imp-surface-1);&:is([data-state='allowed'],[data-state='allowed_session']){--_c:var(--imp-ok)}&[data-state='denied']{--_c:var(--imp-danger)}.stp-t{font-weight:var(--imp-fw-medium);color:var(--imp-fg-muted)}.stp-cmd{max-block-size:3.5rem;color:var(--imp-fg-muted)}}
 .swarm-thread-stall{padding-block:var(--imp-space-2);&[data-state='cancelled']{--_c:var(--imp-fg-muted);border-color:var(--imp-border);border-inline-start-color:var(--_c)}}
-.swarm-approval-bar{flex-direction:row;flex-wrap:wrap;align-items:center;gap:var(--imp-space-1) var(--imp-space-2);padding:var(--imp-space-2);&[hidden],& [hidden]{display:none}}
+.swarm-approval-bar{flex-direction:row;flex-wrap:wrap;align-items:center;gap:var(--imp-space-1) var(--imp-space-2);padding:var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border);&[hidden],& [hidden]{display:none}}
 .sab-main{display:flex;align-items:center;gap:var(--imp-space-1);flex:1 1 13rem;min-inline-size:0}
 .sab-t{flex:1 1 auto;min-inline-size:0;font-size:var(--imp-fs-xs);font-weight:var(--imp-fw-semibold);line-height:var(--imp-lh-control);overflow-wrap:anywhere}
 .sab-cmd{flex:1 1 100%;min-inline-size:0;margin:0;padding:var(--imp-space-1) var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-sm);background:var(--imp-surface-3);font:var(--imp-fs-2xs)/var(--imp-lh-code) var(--imp-font-mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -77,11 +79,19 @@ export const THREAD_PROMPTS_CSS = `@layer widgets{
 .stp-t,.stp-st{flex:1 1 auto;min-inline-size:0;font-size:var(--imp-fs-xs);font-weight:var(--imp-fw-semibold);line-height:var(--imp-lh-control);overflow-wrap:anywhere}
 .stp-st{font-weight:var(--imp-fw-medium)}
 .stp-tm{flex:none;white-space:nowrap}
+.stp-tm-txt{font-size:var(--imp-fs-2xs);line-height:var(--imp-lh-control);color:var(--imp-fg-muted);&[data-timer-mode='resuming']{color:var(--imp-accent)}&[data-tone='danger']{color:var(--imp-danger)}}
 .stp-cmd{display:block;margin:0;padding:calc(var(--imp-space-1) + var(--imp-space-0h)) var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-sm);background:var(--imp-surface-3);font:var(--imp-fs-xs)/var(--imp-lh-code) var(--imp-font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max-block-size:6.5rem;overflow-y:auto;min-inline-size:0;&[data-expanded='true']{max-block-size:none}}
 .stp-exp{align-self:flex-start}
 .stp-m,.stp-e{margin:0;font-size:var(--imp-fs-2xs);line-height:var(--imp-lh-control);color:var(--imp-fg-muted);overflow-wrap:anywhere}
 .stp-e{padding:var(--imp-space-1) var(--imp-space-2);border-radius:var(--imp-radius-sm);background:var(--imp-danger-soft);color:var(--imp-on-danger-soft)}
-@media (any-pointer: coarse),(width <= 768px){:is(.swarm-approval-bar,.swarm-thread-perm) imp-button{min-block-size:44px;min-inline-size:44px}.sab-act{margin-inline-start:0}}
+.stp-sc-tog,.stp-sc-opt{appearance:none;border:0;background:transparent;color:var(--imp-fg-muted);font:var(--imp-fs-xs)/var(--imp-lh-control) var(--imp-font-sans);border-radius:var(--imp-radius-sm);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;max-inline-size:100%;min-inline-size:0;min-block-size:0;overflow-wrap:anywhere;&:hover:not(:disabled){color:var(--imp-fg);background:transparent}&:focus-visible{outline:2px solid var(--imp-focus-ring);outline-offset:1px}&:disabled{opacity:.5;cursor:default}}
+.stp-sc-tog{margin-inline-start:auto;padding:var(--imp-space-1) var(--imp-space-2);text-align:end;justify-content:flex-end}
+.stp-sc{display:flex;flex-direction:column;gap:var(--imp-space-1);padding-block-start:var(--imp-space-2);border-block-start:var(--imp-border-width) solid var(--imp-border-subtle);min-inline-size:0;&[hidden]{display:none}}
+.stp-sc-row{display:flex;align-items:center;gap:var(--imp-space-2);min-inline-size:0}
+.stp-sc-lbl{flex:none;inline-size:3rem;font-size:var(--imp-fs-2xs);line-height:var(--imp-lh-control);color:var(--imp-fg-muted)}
+.stp-sc-seg{display:flex;flex-wrap:wrap;align-items:center;gap:var(--imp-space-0h) var(--imp-space-1);flex:1 1 auto;min-inline-size:0}
+.stp-sc-opt{padding:var(--imp-space-0h) var(--imp-space-2);&[aria-pressed='true'],&[aria-pressed='true']:hover:not(:disabled){background:var(--imp-surface-3);color:var(--imp-fg);font-weight:var(--imp-fw-semibold)}}
+@media (any-pointer: coarse),(width <= 768px){:is(.swarm-approval-bar,.swarm-thread-perm) imp-button,.stp-sc-tog,.stp-sc-opt{min-block-size:44px;min-inline-size:44px}.stp-sc-row{align-items:flex-start}.stp-sc-lbl{padding-block-start:var(--imp-space-3)}.sab-act{margin-inline-start:0}}
 }`;
 
 const styledDocs = new WeakSet<Document>();
@@ -126,9 +136,9 @@ export function formatPromptTimer(
     if (item.paused || (item.liveUntilMs != null && item.liveUntilMs <= nowMs)) {
       return busy
         ? { text: RESUMING_LABEL, mode: 'resuming', tone: 'accent' }
-        : { text: 'Paused · will resume', mode: 'paused', tone: 'neutral' };
+        : { text: 'paused', mode: 'paused', tone: 'neutral' };
     }
-    return { text: 'Live', mode: 'live', tone: 'warn' };
+    return { text: 'live', mode: 'live', tone: 'neutral' };
   }
   if (item.deadlineMs !== null) {
     const remMs = item.deadlineMs - nowMs;
@@ -141,9 +151,14 @@ export function formatPromptTimer(
     : { text: 'Waiting for you', mode: 'waiting', tone: 'warn' };
 }
 
-export const applyTimerBadge = (el: ImpBadge, t: ThreadPromptTimer): void => {
+export const applyTimerBadge = (el: HTMLElement, t: ThreadPromptTimer): void => {
   setText(el, t.text);
-  if (el.tone !== t.tone) el.tone = t.tone;
+  if ('tone' in el) {
+    const bd = el as ImpBadge;
+    if (bd.tone !== t.tone) bd.tone = t.tone;
+  } else if (el.dataset['tone'] !== t.tone) {
+    el.dataset['tone'] = t.tone;
+  }
   if (el.dataset['timerMode'] !== t.mode) el.dataset['timerMode'] = t.mode;
 };
 
@@ -169,10 +184,10 @@ export function displayAgentHandle(handle: string, body: Rec, meta: Rec | null):
   return handle;
 }
 
-/** Builds compact card metadata, surfacing `input_preview.description` and dropping redundant `exact:<cmd>` scopes. */
+/** Builds compact card metadata, surfacing `input_preview.description` and dropping redundant tool/`exact:<cmd>` labels. */
 export function buildPromptMeta(
   isPermission: boolean,
-  tool: string | null,
+  _tool: string | null,
   scope: string,
   rawCmd: string,
   headline: string,
@@ -187,8 +202,8 @@ export function buildPromptMeta(
   const parts: string[] = [];
   if (isPermission) {
     const cmdTrim = rawCmd.trim();
-    if (tool && tool !== rawCmd) parts.push(`Tool: ${escapeApprovalText(tool)}`);
-    if (scope && scope !== rawCmd && scope.replace(/^exact:/i, '').trim() !== cmdTrim) {
+    const firstTok = cmdTrim.split(/\s+/, 1)[0] ?? '';
+    if (scope && scope !== rawCmd && scope !== firstTok && low(scope) !== 'workspace' && scope.replace(/^exact:/i, '').trim() !== cmdTrim) {
       parts.push(`Scope: ${escapeApprovalText(scope)}`);
     }
   }
@@ -389,11 +404,13 @@ export function syncResolvedApprovalCards(
   return changed;
 }
 
-const formatBarTool = (tool: string | null): string => {
+export const isShellToolName = (tool: string | null): boolean => SHELL_TOOLS.has(low(tool));
+export const formatApprovalTool = (tool: string | null): string => {
   const t = str(tool);
-  if (!t) return 'a tool';
-  return SHELL_TOOLS.has(t.toLowerCase()) ? 'shell' : escapeApprovalText(t);
+  if (!t) return 'tool';
+  return isShellToolName(t) ? 'shell' : escapeApprovalText(t);
 };
+const formatBarTool = (tool: string | null): string => (str(tool) ? formatApprovalTool(tool) : 'a tool');
 
 export interface ApprovalBarState {
   readonly prompt: ThreadPermissionPrompt | null;
@@ -435,7 +452,7 @@ export function createApprovalBar(doc: Document, opts: {
   const actEl = mkEl<HTMLDivElement>(doc, 'div', 'sab-act');
   const reviewBtn = mkBtn(doc, 'review-approval', 'Review', 'secondary');
   const allowBtn = mkBtn(doc, 'bar-allow-once', 'Allow', 'primary');
-  const denyBtn = mkBtn(doc, 'bar-deny', 'Deny', 'danger');
+  const denyBtn = mkBtn(doc, 'bar-deny', 'Deny', 'secondary');
   actEl.append(reviewBtn, allowBtn, denyBtn);
   el.append(main, cmdEl, actEl, errEl);
 
@@ -724,4 +741,493 @@ export async function bindFeedApprovals(opts: {
     if (opts.preserveBottom ? opts.preserveBottom(mutate) : mutate()) opts.onChange();
     armTick();
   }, { signal: sig, owner: ctx.owner });
+}
+
+// ---------------------------------------------------------------------------
+// Unified durable PermissionRule (policy:tool_access.rules) + calm v2 picker
+// ---------------------------------------------------------------------------
+
+export const PERMISSION_RULES_NODE_ID = 'policy:tool_access.rules';
+export const PERMISSION_RULES_TAGS = Object.freeze(['kind:policy', 'policy:permission_rules'] as const);
+const PERMISSION_RULES_SCHEMA_VERSION = 1;
+const MAX_PERMISSION_RULES = 256;
+const MAX_RULE_CMD_BYTES = 4096;
+const ONE_HOUR_MS = 3_600_000;
+const CTRL_RE = /[\u0000-\u001f\u007f]/;
+const SIMPLE_PREFIX_RE = /^[A-Za-z0-9_./+][A-Za-z0-9_./+-]{0,127}$/;
+const VALID_POLICIES = new Set(['always_ask', 'auto_allow_read_only', 'auto_allow_in_workspace', 'auto_allow_all']);
+
+export type PermissionActionMatcher =
+  | { readonly kind: 'tool'; readonly value: string }
+  | { readonly kind: 'shell_exact'; readonly value: string }
+  | { readonly kind: 'shell_prefix'; readonly value: string }
+  | { readonly kind: 'class'; readonly value: 'read' | 'two_way' | 'one_way' }
+  | { readonly kind: 'any' };
+
+export type PermissionScopeMatcher =
+  | { readonly kind: 'path_prefix'; readonly value: string }
+  | { readonly kind: 'workspace'; readonly value: string }
+  | { readonly kind: 'channel'; readonly value: string }
+  | { readonly kind: 'thread'; readonly value: string };
+
+export type PermissionRuleLifetime =
+  | { readonly kind: 'session'; readonly value: string }
+  | { readonly kind: 'until'; readonly value: number }
+  | { readonly kind: 'always' };
+
+export interface PermissionRule {
+  readonly id: string;
+  readonly effect: 'allow' | 'deny';
+  readonly what: readonly PermissionActionMatcher[];
+  readonly where: readonly PermissionScopeMatcher[];
+  readonly when: PermissionRuleLifetime;
+  readonly created_at_ms: number;
+  readonly created_by: string;
+}
+
+export type PermissionWhatKey = 'exact' | 'prefix' | 'read' | 'two_way' | 'all';
+export type PermissionWhereKey = 'workspace' | 'channel' | 'thread' | 'everywhere';
+export type PermissionWhenKey = 'once' | '1h' | 'session' | 'always';
+
+export interface PermissionScopeSelection {
+  readonly what: PermissionWhatKey;
+  readonly where: PermissionWhereKey;
+  readonly when: PermissionWhenKey;
+}
+
+export interface PermissionScopeOption<K extends string> {
+  readonly key: K;
+  readonly label: string;
+  readonly title?: string;
+}
+
+export type PermissionScopePrompt = Pick<
+  ThreadPermissionPrompt,
+  'tool' | 'command' | 'rawCommand' | 'workspace' | 'channel' | 'threadId' | 'sessionId'
+>;
+
+const utf8Len = (s: string): number => new TextEncoder().encode(s).length;
+const cleanWs = (raw: string | null | undefined): string => {
+  const t = str(raw);
+  if (!t.startsWith('/') || utf8Len(t) > MAX_RULE_CMD_BYTES || CTRL_RE.test(t) || t.includes('[REDACTED')) return '';
+  const out: string[] = [];
+  for (const seg of t.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') { if (!out.length) return ''; out.pop(); }
+    else out.push(seg);
+  }
+  return out.length ? `/${out.join('/')}` : '';
+};
+const cleanCh = (raw: string | null | undefined): string => {
+  const t = str(raw).replace(/^#+/, '').trim().toLowerCase();
+  return t && utf8Len(t) <= 128 && !CTRL_RE.test(t) ? t : '';
+};
+const cleanScopeId = (raw: string | null | undefined): string => {
+  const t = stripNode(str(raw)).trim();
+  return t && utf8Len(t) <= 256 && !CTRL_RE.test(t) ? t : '';
+};
+const cmdOf = (p: PermissionScopePrompt): string => (p.rawCommand ?? p.command).trim();
+/** Matches `classify_shell_permission` (all 16 known shell tools + `acp_tool`, `tool === cmd`, `Run <cmd>`). */
+export const isShellPrompt = (p: PermissionScopePrompt): boolean => {
+  const t = str(p.tool), tl = t.toLowerCase();
+  if (SHELL_TOOLS.has(tl) || tl === 'acp_tool') return true;
+  const cmd = cmdOf(p);
+  return Boolean(cmd && (t === cmd || (t.startsWith('Run ') && t.slice(4).trim() === cmd)));
+};
+const shellPrefixOf = (p: PermissionScopePrompt): string => {
+  if (!isShellPrompt(p)) return '';
+  const tok = cmdOf(p).split(/\s+/, 1)[0] ?? '';
+  return SIMPLE_PREFIX_RE.test(tok) && !tok.includes('..') && !tok.includes('[REDACTED') ? tok : '';
+};
+const wsLabel = (ws: string): string => {
+  const seg = ws.split('/').filter(Boolean).pop() || ws;
+  return escapeApprovalText(seg);
+};
+
+/** Reconciles the calm v2 action row (`Allow` · `Deny` + `once ▾`) or standard decision buttons. */
+export function syncPermissionCardActions(
+  doc: Document,
+  sig: AbortSignal,
+  c: {
+    readonly root: HTMLElement;
+    readonly actionsEl: HTMLDivElement;
+    readonly picker: PermissionScopePicker;
+    readonly buttons: Map<string, ImpButton>;
+    actionsSig: string;
+    prompt: ThreadPermissionPrompt;
+  },
+  busyKey: string | null,
+  resuming: boolean,
+  onSubmit: (p: ThreadPermissionPrompt, a: ThreadPromptAction, btn: ImpButton, scope?: PermissionScopeSelection) => void,
+): void {
+  const p = c.prompt;
+  const hasPicker = p.kind === 'approval' && p.actions.some((a) => a.actionAttr === 'allow-once' && !a.confirm);
+  const shown = hasPicker ? p.actions.filter((a) => a.actionAttr !== 'allow-session') : p.actions;
+  const aSig = `${hasPicker ? 1 : 0}|${shown.map((a) => `${a.key}:${a.label}:${a.variant}:${a.actionAttr}`).join('|')}`;
+  if (c.actionsSig !== aSig) {
+    c.actionsSig = aSig;
+    c.buttons.clear();
+    const nodes: HTMLElement[] = shown.map((act) => {
+      const btn = mkBtn(doc, act.actionAttr, act.label, act.variant);
+      btn.dataset['optionId'] = act.optionId;
+      if (act.title) btn.title = act.title;
+      const key = act.key;
+      btn.addEventListener('imp-action', () => {
+        const cur = c.prompt.actions.find((x) => x.key === key);
+        if (cur) onSubmit(c.prompt, cur, btn, cur.actionAttr === 'allow-once' && c.picker.willSave() ? c.picker.selection() : undefined);
+      }, { signal: sig });
+      c.buttons.set(key, btn);
+      return btn;
+    });
+    if (hasPicker) nodes.push(c.picker.toggle);
+    c.actionsEl.replaceChildren(...nodes);
+  }
+  c.picker.setVisible(hasPicker);
+  if (hasPicker) c.picker.sync(p, busyKey !== null);
+  if (busyKey) c.root.dataset['pending'] = 'true';
+  else delete c.root.dataset['pending'];
+  for (const act of shown) {
+    const btn = c.buttons.get(act.key);
+    const idle = act.actionAttr === 'allow-once' && c.picker.willSave() ? 'Allow & save' : act.label;
+    if (btn) setBtnBusy(btn, busyKey !== null, busyKey === act.key, busyKey === act.key ? (resuming ? RESUMING_LABEL : act.pendingLabel) : idle);
+  }
+}
+
+/** Renders the calm v2 `<strong>lead</strong> · shell` heading (or plain text for decisions). */
+export function syncApprovalHeading(doc: Document, el: HTMLElement, p: Pick<ThreadPermissionPrompt, 'kind' | 'agent' | 'tool' | 'heading'>): void {
+  if (p.kind !== 'approval') { setText(el, p.heading); return; }
+  if (el.textContent === p.heading && el.firstElementChild?.tagName === 'STRONG') return;
+  const who = doc.createElement('strong');
+  who.textContent = p.agent;
+  el.replaceChildren(who, ` · ${formatApprovalTool(p.tool)}`);
+}
+
+/** Computes the 3 flat `What / Where / When` option rows for a permission prompt. */
+export function buildPermissionScopeOptions(p: PermissionScopePrompt): {
+  readonly what: readonly PermissionScopeOption<PermissionWhatKey>[];
+  readonly where: readonly PermissionScopeOption<PermissionWhereKey>[];
+  readonly when: readonly PermissionScopeOption<PermissionWhenKey>[];
+} {
+  const pfx = shellPrefixOf(p);
+  const what: PermissionScopeOption<PermissionWhatKey>[] = [
+    { key: 'exact', label: isShellPrompt(p) ? 'this cmd' : 'this tool' },
+    ...(pfx ? [{ key: 'prefix' as const, label: `${escapeApprovalText(pfx)} *`, title: 'Single read-only or in-workspace commands only' }] : []),
+    { key: 'read', label: 'read' },
+    { key: 'two_way', label: 'two-way' },
+    { key: 'all', label: 'all' },
+  ];
+  const ws = cleanWs(p.workspace), ch = cleanCh(p.channel), th = cleanScopeId(p.threadId), sid = cleanScopeId(p.sessionId);
+  const where: PermissionScopeOption<PermissionWhereKey>[] = [
+    ...(ws ? [{ key: 'workspace' as const, label: wsLabel(ws), title: ws }] : []),
+    ...(ch ? [{ key: 'channel' as const, label: `#${escapeApprovalText(ch)}` }] : []),
+    ...(th ? [{ key: 'thread' as const, label: 'this thread' }] : []),
+    { key: 'everywhere', label: 'everywhere' },
+  ];
+  const when: PermissionScopeOption<PermissionWhenKey>[] = [
+    { key: 'once', label: 'once' },
+    { key: '1h', label: '1h' },
+    ...(sid ? [{ key: 'session' as const, label: 'session' }] : []),
+    { key: 'always', label: 'always' },
+  ];
+  return { what, where, when };
+}
+
+/** Builds a validated durable `PermissionRule` when `sel.when !== 'once'`, or `null` for `once`. */
+export function buildPermissionRule(
+  p: PermissionScopePrompt,
+  sel: PermissionScopeSelection,
+  nowMs: number,
+  clientOpId: string,
+  createdBy = 'human:owner',
+): { readonly ok: true; readonly rule: PermissionRule | null } | { readonly ok: false; readonly error: string } {
+  if (sel.when === 'once') return { ok: true, rule: null };
+  let what: PermissionActionMatcher;
+  if (sel.what === 'exact') {
+    if (isShellPrompt(p)) {
+      const cmd = cmdOf(p);
+      if (!cmd || utf8Len(cmd) > MAX_RULE_CMD_BYTES || cmd.includes('[REDACTED')) {
+        return { ok: false, error: 'Cannot save an exact rule for a missing, redacted, or oversized command; pick a broader scope or allow once.' };
+      }
+      what = { kind: 'shell_exact', value: cmd };
+    } else {
+      const tool = str(p.tool);
+      if (!tool || utf8Len(tool) > 256 || CTRL_RE.test(tool)) {
+        return { ok: false, error: 'Cannot save a tool rule without a valid tool name.' };
+      }
+      what = { kind: 'tool', value: tool };
+    }
+  } else if (sel.what === 'prefix') {
+    const pfx = shellPrefixOf(p);
+    if (!pfx) return { ok: false, error: 'Cannot derive a safe command prefix for this request.' };
+    what = { kind: 'shell_prefix', value: pfx };
+  } else if (sel.what === 'read') {
+    what = { kind: 'class', value: 'read' };
+  } else if (sel.what === 'two_way') {
+    what = { kind: 'class', value: 'two_way' };
+  } else {
+    what = { kind: 'any' };
+  }
+
+  const where: PermissionScopeMatcher[] = [];
+  if (sel.where === 'workspace') {
+    const ws = cleanWs(p.workspace);
+    if (!ws) return { ok: false, error: 'Workspace path is unavailable for this rule.' };
+    where.push({ kind: 'workspace', value: ws });
+  } else if (sel.where === 'channel') {
+    const ch = cleanCh(p.channel);
+    if (!ch) return { ok: false, error: 'Channel scope is unavailable for this rule.' };
+    where.push({ kind: 'channel', value: ch });
+  } else if (sel.where === 'thread') {
+    const th = cleanScopeId(p.threadId);
+    if (!th) return { ok: false, error: 'Thread scope is unavailable for this rule.' };
+    where.push({ kind: 'thread', value: th });
+  }
+
+  let when: PermissionRuleLifetime;
+  if (sel.when === '1h') when = { kind: 'until', value: Math.trunc(nowMs) + ONE_HOUR_MS };
+  else if (sel.when === 'session') {
+    const sid = cleanScopeId(p.sessionId);
+    if (!sid) return { ok: false, error: 'Session scope is unavailable for this rule.' };
+    when = { kind: 'session', value: sid };
+  } else when = { kind: 'always' };
+
+  const slug = clientOpId.replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 96) || Math.trunc(nowMs).toString(36);
+  return {
+    ok: true,
+    rule: {
+      id: `rule-${slug}`,
+      effect: 'allow',
+      what: [what],
+      where,
+      when,
+      created_at_ms: Math.trunc(nowMs),
+      created_by: createdBy,
+    },
+  };
+}
+
+export interface PermissionScopePicker {
+  readonly toggle: HTMLButtonElement;
+  readonly panel: HTMLDivElement;
+  sync(prompt: PermissionScopePrompt, disabled: boolean): void;
+  selection(): PermissionScopeSelection;
+  willSave(): boolean;
+  setVisible(visible: boolean): void;
+}
+
+/** Creates the quiet `once ▾` toggle + 3 flat borderless `What / Where / When` inline rows. */
+export function createPermissionScopePicker(
+  doc: Document,
+  signal: AbortSignal,
+  onChange: () => void,
+): PermissionScopePicker {
+  const toggle = mkEl<HTMLButtonElement>(doc, 'button', 'stp-sc-tog', 'permission-scope-toggle');
+  toggle.type = 'button';
+  toggle.dataset['action'] = 'toggle-scope';
+  toggle.setAttribute('aria-expanded', 'false');
+  const panel = mkEl<HTMLDivElement>(doc, 'div', 'stp-sc', 'permission-scope-panel');
+  panel.hidden = true;
+  const rows = (['what', 'where', 'when'] as const).map((axis) => {
+    const row = mkEl<HTMLDivElement>(doc, 'div', 'stp-sc-row', `permission-scope-${axis}`, 'group');
+    const lbl = mkEl<HTMLSpanElement>(doc, 'span', 'stp-sc-lbl');
+    lbl.textContent = axis === 'what' ? 'What' : (axis === 'where' ? 'Where' : 'When');
+    row.setAttribute('aria-label', lbl.textContent);
+    const seg = mkEl<HTMLDivElement>(doc, 'div', 'stp-sc-seg');
+    row.append(lbl, seg);
+    panel.appendChild(row);
+    return { axis, seg };
+  });
+
+  let open = false, disabled = false, visible = true, optsSig = '';
+  let defs = buildPermissionScopeOptions({ tool: null, command: '', sessionId: null });
+  const sel: { what: PermissionWhatKey; where: PermissionWhereKey; when: PermissionWhenKey } = {
+    what: 'exact', where: 'everywhere', when: 'once',
+  };
+  let touchedWhere = false;
+
+  const lblOf = <K extends string>(list: readonly PermissionScopeOption<K>[], k: K): string =>
+    list.find((o) => o.key === k)?.label ?? list[0]!.label;
+
+  const paint = (): void => {
+    const isOnce = sel.when === 'once';
+    const tag = isOnce
+      ? 'once'
+      : `${lblOf(defs.what, sel.what)} · ${lblOf(defs.where, sel.where)} · ${lblOf(defs.when, sel.when)}`;
+    setText(toggle, `${tag} ${open ? '▴' : '▾'}`);
+    toggle.setAttribute('aria-expanded', String(open));
+    toggle.disabled = disabled;
+    toggle.hidden = !visible;
+    panel.hidden = !visible || !open;
+    for (const { axis, seg } of rows) {
+      const cur = sel[axis];
+      for (const ch of seg.children) {
+        const b = ch as HTMLButtonElement;
+        b.setAttribute('aria-pressed', String(b.dataset['value'] === cur));
+        b.disabled = disabled;
+      }
+    }
+  };
+
+  toggle.addEventListener('click', () => {
+    if (disabled || !visible) return;
+    open = !open;
+    paint();
+    onChange();
+  }, { signal });
+
+  return {
+    toggle,
+    panel,
+    selection: () => ({ ...sel }),
+    willSave: () => visible && sel.when !== 'once',
+    setVisible(v: boolean): void {
+      if (visible === v) return;
+      visible = v;
+      if (!v) open = false;
+      paint();
+    },
+    sync(prompt: PermissionScopePrompt, dis: boolean): void {
+      disabled = dis;
+      defs = buildPermissionScopeOptions(prompt);
+      if (!defs.what.some((o) => o.key === sel.what)) sel.what = 'exact';
+      if (!touchedWhere || !defs.where.some((o) => o.key === sel.where)) sel.where = defs.where[0]!.key;
+      if (!defs.when.some((o) => o.key === sel.when)) sel.when = 'once';
+      const nextSig = (['what', 'where', 'when'] as const)
+        .map((a) => defs[a].map((o) => `${o.key}:${o.label}`).join(','))
+        .join('|');
+      if (nextSig !== optsSig) {
+        optsSig = nextSig;
+        for (const { axis, seg } of rows) {
+          const btns = defs[axis].map((opt) => {
+            const b = mkEl<HTMLButtonElement>(doc, 'button', 'stp-sc-opt');
+            b.type = 'button';
+            b.dataset['scopeAxis'] = axis;
+            b.dataset['value'] = opt.key;
+            b.textContent = opt.label;
+            if (opt.title) b.title = opt.title;
+            b.addEventListener('click', () => {
+              if (disabled) return;
+              if (axis === 'what') {
+                sel.what = opt.key as PermissionWhatKey;
+                if (sel.what !== 'exact' && sel.when === 'once') {
+                  sel.when = defs.when.some((o) => o.key === 'session') ? 'session' : '1h';
+                }
+              } else if (axis === 'where') {
+                sel.where = opt.key as PermissionWhereKey;
+                touchedWhere = true;
+              } else {
+                sel.when = opt.key as PermissionWhenKey;
+              }
+              paint();
+              onChange();
+            }, { signal });
+            return b;
+          });
+          seg.replaceChildren(...btns);
+        }
+      }
+      paint();
+    },
+  };
+}
+
+const kvSig = (x: unknown): string =>
+  isRec(x) ? `${str(x['kind'])}:${JSON.stringify(x['value'] ?? null)}` : JSON.stringify(x);
+const listSig = (x: unknown): string => (Array.isArray(x) ? x.map(kvSig).join(',') : '');
+const ruleSig = (r: Rec): string => {
+  const w = isRec(r['when']) ? r['when'] : {};
+  const wk = w['kind'] === 'until' ? 'until' : kvSig(w);
+  return `${str(r['effect'])}|${listSig(r['what'])}|${listSig(r['where'])}|${wk}`;
+};
+
+const isExpiredRule = (r: Rec, nowMs: number): boolean => {
+  const w = isRec(r['when']) ? r['when'] : null;
+  return w?.['kind'] === 'until' && isFin(w['value']) && nowMs >= w['value'];
+};
+
+/**
+ * Atomically resolves a pending inbox permission prompt AND appends/updates a durable
+ * `PermissionRule` on `policy:tool_access.rules` inside a single CAS-guarded `/api/v1/commit`.
+ */
+export async function commitPermissionRespondWithRule(opts: {
+  readonly client: Pick<ImpClient, 'fetch'>;
+  readonly path: string;
+  readonly body: Record<string, unknown>;
+  readonly rule: PermissionRule;
+  readonly clientOpId: string;
+  readonly nowMs: number;
+  readonly storeId?: string | undefined;
+  readonly signal?: AbortSignal | undefined;
+  readonly fetchFn?: typeof fetch | undefined;
+}): Promise<Response> {
+  const sd = await import('./swarm_direct.js');
+  const hasCfg = 'directStore' in opts.client && (opts.client as { directStore?: unknown }).directStore !== undefined;
+  const ds = await sd.resolveSwarmDirectStore(opts.client, !hasCfg && opts.storeId ? { storeId: opts.storeId } : undefined, opts.fetchFn);
+  if (!ds) return sd.jsonResp(503, { code: 'E_UNAVAILABLE', error: 'Direct Store unavailable; cannot save permission rule.' });
+  const principal = ds.principal?.includes(':') ? ds.principal : `human:${ds.principal || 'owner'}`;
+  if (!principal.startsWith('human:')) {
+    return sd.jsonResp(403, { code: 'E_FORBIDDEN', error: 'Only a human principal may save permission rules.' });
+  }
+  const meta = await sd.opMetaFor(opts.clientOpId);
+  const sig = opts.signal ?? new AbortController().signal;
+  const saved: PermissionRule = { ...opts.rule, created_by: principal };
+  const savedSig = ruleSig(saved as unknown as Rec);
+  const io = {
+    storeId: ds.storeId,
+    principal,
+    clientOpId: opts.clientOpId,
+    tsMs: meta.tsMs,
+    signal: sig,
+    readNode: (id: string, rs: AbortSignal) => sd.v1ReadNode(opts.client, ds, id, rs, opts.fetchFn, null),
+    commit: async (b: Record<string, unknown>, cs: AbortSignal) => {
+      const prd = await sd.v1ReadNode(opts.client, ds, PERMISSION_RULES_NODE_ID, cs, opts.fetchFn);
+      if (!prd.resp.ok) return { resp: prd.resp, data: prd.data };
+      const resNode = isRec(prd.data['result']) && isRec(prd.data['result']['Node']) ? prd.data['result']['Node'] : null;
+      const rawNr = resNode && isRec(resNode['node']) ? resNode['node'] : resNode;
+      const expected = prd.node ? prd.node.version : (isFin(rawNr?.['version']) ? rawNr['version'] : 0);
+      let defaultPolicy: string | undefined;
+      let existing: Rec[] = [];
+      if (prd.node) {
+        const pb = prd.node.body;
+        const dp = pb['default_policy'];
+        if (prd.data['body_truncated'] === true || pb['body_truncated'] === true
+          || pb['schema_version'] !== PERMISSION_RULES_SCHEMA_VERSION || !Array.isArray(pb['rules'])
+          || !pb['rules'].every(isRec)
+          || (dp !== undefined && dp !== null && (typeof dp !== 'string' || !VALID_POLICIES.has(dp)))) {
+          const data = { code: 'E_INVALID_POLICY', error: 'Saved permission rules node is malformed; cannot append rule.' };
+          return { resp: sd.jsonResp(409, data), data };
+        }
+        if (typeof dp === 'string') defaultPolicy = dp;
+        existing = pb['rules'].slice();
+      }
+      const idx = existing.findIndex((r) => r['id'] === saved.id || ruleSig(r) === savedSig);
+      let rules = existing.slice();
+      if (idx >= 0) rules[idx] = saved as unknown as Rec;
+      else rules.push(saved as unknown as Rec);
+      if (rules.length > MAX_PERMISSION_RULES) {
+        rules = rules.filter((r) => !isExpiredRule(r, opts.nowMs));
+        if (rules.length > MAX_PERMISSION_RULES) {
+          const data = { code: 'E_LIMIT', error: `Permission rule limit (${MAX_PERMISSION_RULES}) reached; revoke an existing rule first.` };
+          return { resp: sd.jsonResp(400, data), data };
+        }
+      }
+      const nextDoc: Record<string, unknown> = {
+        schema_version: PERMISSION_RULES_SCHEMA_VERSION,
+        ...(defaultPolicy ? { default_policy: defaultPolicy } : {}),
+        rules,
+      };
+      return sd.v1Post(opts.client, ds, 'commit', {
+        ...b,
+        preconditions: [
+          ...(Array.isArray(b['preconditions']) ? b['preconditions'] : []),
+          { NodeVersion: { id: PERMISSION_RULES_NODE_ID, expected } },
+        ],
+        ops: [
+          ...(Array.isArray(b['ops']) ? b['ops'] : []),
+          { PutNode: { id: PERMISSION_RULES_NODE_ID, tags: [...PERMISSION_RULES_TAGS], body: nextDoc } },
+        ],
+      }, cs, opts.fetchFn);
+    },
+  };
+  return commitInboxDecisionRespond(io, opts.path, opts.body);
 }

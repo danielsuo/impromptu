@@ -37,6 +37,9 @@ pub(crate) fn opt_str_vec(v: Option<&Value>) -> Vec<String> {
 }
 
 fn check_not_reserved_node(tags: &[String], existing: Option<&Node>) -> Result<(), String> {
+    if let Some(n) = existing {
+        check_not_reserved_node_id(&n.id)?;
+    }
     for reserved in RESERVED_SYSTEM_NODE_KINDS {
         if tags.iter().any(|t| t.trim().eq_ignore_ascii_case(reserved))
             || existing.is_some_and(|n| n.has_tag(reserved))
@@ -45,6 +48,15 @@ fn check_not_reserved_node(tags: &[String], existing: Option<&Node>) -> Result<(
                 "permission denied: reserved system node kind '{reserved}' cannot be mutated via generic store tool"
             ));
         }
+    }
+    Ok(())
+}
+
+fn check_not_reserved_node_id(id: &str) -> Result<(), String> {
+    if crate::permission_policy::is_permission_rules_node_id(id) {
+        return Err(format!(
+            "permission denied: reserved policy node '{id}' cannot be mutated via generic store tool"
+        ));
     }
     Ok(())
 }
@@ -429,6 +441,9 @@ fn store_tool_specs() -> Vec<McpToolSpec> {
             }),
             |ctx, args| {
                 let id = opt_non_empty_str(args.get("id"));
+                if let Some(ref i) = id {
+                    check_not_reserved_node_id(i)?;
+                }
                 let tags = opt_str_vec(args.get("tags"));
                 let existing = match id.as_deref() {
                     Some(i) => ctx.store.node_get(i)?,
@@ -537,6 +552,7 @@ fn store_tool_specs() -> Vec<McpToolSpec> {
             }),
             |ctx, args| {
                 let id = req_arg_str(&args, "id")?;
+                check_not_reserved_node_id(id)?;
                 let existing = ctx.store.node_get(id)?;
                 check_not_reserved_node(&[], existing.as_ref())?;
                 let exp = args.get("expected_version").and_then(Value::as_u64);

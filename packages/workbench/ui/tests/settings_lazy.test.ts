@@ -182,8 +182,9 @@ class FakeEl {
     this.attrs.delete(k);
     if (k === 'tabindex') this.tabIndex = -1;
   }
-  append(...nodes: FakeNode[]): void {
-    for (const n of nodes) {
+  append(...nodes: (FakeNode | string)[]): void {
+    for (const raw of nodes) {
+      const n: FakeNode = typeof raw === 'string' ? new FakeText(raw) : raw;
       if (n.parentNode) n.remove();
       n.parentNode = this;
       this.childNodes.push(n);
@@ -200,7 +201,7 @@ class FakeEl {
     else this.childNodes.splice(idx, 0, n);
     return n;
   }
-  replaceChildren(...nodes: FakeNode[]): void {
+  replaceChildren(...nodes: (FakeNode | string)[]): void {
     for (const c of this.childNodes) c.parentNode = null;
     this.childNodes = [];
     this.append(...nodes);
@@ -2229,5 +2230,197 @@ describe('Workbench Settings lazy mounting & containment (task-329)', () => {
     await flush();
     assert.equal(resetCalls, 1);
     ac.abort();
+  });
+
+  it('14. task-7893: mounts lazy cat:permissions section (0 reads until open), formats Until/active rules, updates autonomy default, and revokes with CAS retry', async () => {
+    const nowMs = 1_700_000_000_000;
+    const baseSnap: SettingsSnapshot = {
+      file: { path: 'policy:store.settings', exists: false, writable: true, baseHash: 'v0', overrideCount: 0 },
+      pendingRestartKeys: [],
+      allowRestart: true,
+      sections: [],
+      unmodeledSections: [],
+    };
+    const rAlways = {
+      id: 'r-1', effect: 'allow' as const,
+      what: [{ kind: 'class', value: 'two_way' }],
+      where: [{ kind: 'channel', value: 'main' }],
+      when: { kind: 'always' },
+      created_at_ms: nowMs - 5_000, created_by: 'human:owner',
+    };
+    const rUntil = {
+      id: 'r-2', effect: 'allow' as const,
+      what: [{ kind: 'shell_prefix', value: 'cargo' }],
+      where: [{ kind: 'workspace', value: '/tmp/work/impromptu' }],
+      when: { kind: 'until', value: nowMs + 42 * 60_000 },
+      created_at_ms: nowMs - 5_000, created_by: 'human:owner',
+    };
+    const rExpired = {
+      id: 'r-exp', effect: 'allow' as const,
+      what: [{ kind: 'any' }],
+      where: [],
+      when: { kind: 'until', value: nowMs - 1 },
+      created_at_ms: nowMs - 9_000, created_by: 'human:owner',
+    };
+    assert.equal(settings.formatPermissionRuleRow(rAlways, nowMs).summary, 'two-way · #main · always');
+    assert.equal(settings.formatPermissionRuleRow(rUntil, nowMs).summary, 'cargo * · impromptu · 42m left');
+    assert.equal(settings.formatPermissionRuleRow(rExpired, nowMs).expired, true);
+
+    let loads = 0;
+    let storeVer = 1;
+    let storePolicy: 'always_ask' | 'auto_allow_read_only' | 'auto_allow_in_workspace' | 'auto_allow_all' | null = null;
+    let storeRules = [rAlways, rUntil, rExpired];
+    let conflictOnce = true;
+    const saves: Array<{ expected: number; defaultPolicy: string | null; ids: string[] }> = [];
+
+    const doc = new FakeDoc({ width: 1200, withIo: true, withRaf: true });
+    const root = doc.createElement('div');
+    doc.body.append(root);
+    const ac = new AbortController();
+    const snap = signal<SettingsSnapshot | null>(baseSnap);
+    const query = signal('');
+    const modifiedOnly = signal(false);
+    const section = signal('');
+
+    settings.mountWorkbenchSettings(root as unknown as HTMLElement, {
+      api: {
+        getSettings: async () => baseSnap,
+        getRawSettings: async () => ({ file: baseSnap.file, toml: '' }),
+        patchSettings: async () => ({ ok: true, changedPaths: [], wrote: false, snapshot: baseSnap }),
+        requestRestart: async () => false,
+      },
+      snapshot: snap,
+      query,
+      modifiedOnly,
+      section,
+      permissions: {
+        now: () => nowMs,
+        api: {
+          load: async () => {
+            loads += 1;
+            return { version: storeVer, defaultPolicy: storePolicy, rules: storeRules.slice() };
+          },
+          save: async (expected, next) => {
+            saves.push({ expected, defaultPolicy: next.defaultPolicy, ids: next.rules.map((r) => r.id) });
+            if (conflictOnce) {
+              conflictOnce = false;
+              storeVer = 2;
+              return { ok: false, conflict: true, error: 'stale' };
+            }
+            storeVer = expected + 1;
+            storePolicy = next.defaultPolicy;
+            storeRules = next.rules.slice() as typeof storeRules;
+            return { ok: true, version: storeVer };
+          },
+        },
+      },
+      setQuery: (v) => { query.value = v; },
+      setModifiedOnly: (v) => { modifiedOnly.value = v; },
+      onSnapshotCommitted: () => {},
+      signal: ac.signal,
+    });
+    const flush = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
+    await flush();
+    const permSec = findAll(root, (el) => el.dataset['part'] === 'permissions')[0]!;
+    assert.equal(permSec.dataset['tail'], '1');
+    assert.equal(permSec.hidden, false);
+    assert.equal(loads, 0, 'collapsed Permissions disclosure must issue 0 reads');
+
+    // Expand Permissions -> loads once, shows 2 active rules (hides expired), 4 autonomy options.
+    const discBtn = findAll(permSec, (el) => el.dataset['discKey'] === 'cat:permissions')[0]!;
+    discBtn.dispatchEvent(new Event('click'));
+    await flush();
+    assert.equal(loads, 1);
+    const sel = findAll(permSec, (el) => el.dataset['part'] === 'permissions-default-select')[0]!;
+    assert.deepEqual(
+      (sel.options as Array<{ value: string; label: string }>).map((o) => [o.value, o.label]),
+      [
+        ['always_ask', 'Always ask'],
+        ['auto_allow_read_only', 'Read-only'],
+        ['auto_allow_in_workspace', 'In workspace'],
+        ['auto_allow_all', 'Turbo (all)'],
+      ],
+    );
+    assert.equal(sel.value, 'auto_allow_read_only');
+    const rows = findAll(permSec, (el) => el.dataset['part'] === 'permission-rule-row');
+    assert.deepEqual(rows.map((r) => r.dataset['ruleId']), ['r-1', 'r-2']);
+
+    // Revoke r-1 -> retries once on CAS conflict and removes r-1.
+    const rev1 = findAll(rows[0]!, (el) => el.dataset['action'] === 'revoke-permission-rule')[0]!;
+    rev1.dispatchEvent(new Event('imp-action'));
+    await flush();
+    assert.equal(saves.length, 2);
+    assert.equal(saves[0]!.expected, 1);
+    assert.equal(saves[1]!.expected, 2);
+    assert.deepEqual(
+      findAll(permSec, (el) => el.dataset['part'] === 'permission-rule-row').map((r) => r.dataset['ruleId']),
+      ['r-2'],
+    );
+
+    // Switch default autonomy to Turbo (all), then back to configured default (clears override to null).
+    sel.value = 'auto_allow_all';
+    sel.dispatchEvent(new Event('imp-change'));
+    await flush();
+    assert.equal(storePolicy, 'auto_allow_all');
+    assert.equal(saves[2]!.expected, 3);
+    assert.equal(saves[2]!.defaultPolicy, 'auto_allow_all');
+    sel.value = 'auto_allow_read_only';
+    sel.dispatchEvent(new Event('imp-change'));
+    await flush();
+    assert.equal(storePolicy, null);
+    assert.equal(saves[3]!.defaultPolicy, null);
+    ac.abort();
+
+    // Load error clears permDirty (no spin-retry on re-render) and retries on collapse -> re-open.
+    let errLoads = 0;
+    let shouldFail = true;
+    const doc2 = new FakeDoc({ width: 1200, withIo: true, withRaf: true });
+    const root2 = doc2.createElement('div');
+    doc2.body.append(root2);
+    const ac2 = new AbortController();
+    const q2 = signal('');
+    settings.mountWorkbenchSettings(root2 as unknown as HTMLElement, {
+      api: {
+        getSettings: async () => baseSnap,
+        getRawSettings: async () => ({ file: baseSnap.file, toml: '' }),
+        patchSettings: async () => ({ ok: true, changedPaths: [], wrote: false, snapshot: baseSnap }),
+        requestRestart: async () => false,
+      },
+      snapshot: signal<SettingsSnapshot | null>(baseSnap),
+      query: q2,
+      modifiedOnly: signal(false),
+      section: signal(''),
+      permissions: {
+        now: () => nowMs,
+        api: {
+          load: async () => {
+            errLoads += 1;
+            if (shouldFail) throw new Error('boom');
+            return { version: 1, defaultPolicy: null, rules: [] };
+          },
+          save: async () => ({ ok: true, version: 2 }),
+        },
+      },
+      setQuery: (v) => { q2.value = v; },
+      setModifiedOnly: () => {},
+      onSnapshotCommitted: () => {},
+      signal: ac2.signal,
+    });
+    await flush();
+    const dBtn2 = findAll(root2, (el) => el.dataset['discKey'] === 'cat:permissions')[0]!;
+    dBtn2.dispatchEvent(new Event('click'));
+    await flush();
+    assert.equal(errLoads, 1);
+    q2.value = 'perm';
+    await flush();
+    q2.value = '';
+    await flush();
+    assert.equal(errLoads, 1, 'must not spin-retry failed load on re-render');
+    shouldFail = false;
+    dBtn2.dispatchEvent(new Event('click')); // collapse
+    dBtn2.dispatchEvent(new Event('click')); // re-open
+    await flush();
+    assert.equal(errLoads, 2, 're-opening after error retries load');
+    ac2.abort();
   });
 });

@@ -2177,10 +2177,16 @@ impl AgentCoordinator {
         };
         let rec = self.require_session(sid)?;
         let ws_root = (!rec.cwd.trim().is_empty()).then(|| Path::new(rec.cwd.as_str()));
-        match self
-            .inner
-            .inbox
-            .evaluate_policy_in_workspace(sid, &policy, &req, ws_root)
+        match self.inner.inbox.evaluate_policy_in_context(
+            sid,
+            &policy,
+            &req,
+            crate::inbox_broker::PolicyEvalContext {
+                workspace_root: ws_root,
+                turn_id: tid.as_deref(),
+                fallback_thread_id: rec.thread_id.as_deref(),
+            },
+        )
         {
             PolicyEvaluation::Immediate(d) => {
                 if let Some(decided_by) = d

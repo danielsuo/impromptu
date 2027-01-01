@@ -2,10 +2,16 @@
 //! used by [`crate::inbox_broker::InboxBroker`] to auto-allow provably read-only inspection
 //! commands (or workspace-scoped non-destructive commands when configured) without prompting.
 
+use crate::wire::DoorClass;
 use impromptu_core::redact::REDACTED;
+use impromptu_core::state::{
+    is_human_principal, Caller, CommitError, CommitOp, EventFilter, EventQuery, Node, Precondition,
+    StoreBackend, StoreBackendExt, StoreEventKind, PERMISSION_DENIED_PREFIX,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 /// Store event emitted whenever a shell permission request is auto-approved by policy.
@@ -14,6 +20,34 @@ pub const EVENT_PERMISSION_AUTO_ALLOWED: &str = "agents.permission_auto_allowed"
 pub const DECIDED_BY_POLICY_TIMEOUT: &str = "policy:timeout";
 /// Prefix shared by `InteractionDecision::decided_by` values for policy auto-approvals.
 pub const DECIDED_BY_AUTO_ALLOW_PREFIX: &str = "policy:auto_allow_";
+/// Prefix for `InteractionDecision::decided_by` when approved by a saved [`PermissionRule`].
+pub const DECIDED_BY_AUTO_ALLOW_RULE_PREFIX: &str = "policy:auto_allow_rule:";
+/// Prefix for `InteractionDecision::decided_by` when denied by a saved [`PermissionRule`].
+pub const DECIDED_BY_DENY_RULE_PREFIX: &str = "policy:deny_rule:";
+
+/// Owner-only Store policy node prefix covering [`PERMISSION_RULES_NODE_ID`].
+pub const PERMISSION_RULES_NODE_PREFIX: &str = "policy:tool_access";
+/// Canonical Store node ID storing durable [`PermissionRulesDoc`] rules.
+///
+/// Covered by the seeded `policy:tool_access` Owner-only `protected_node_id_prefixes` and
+/// `policy:rbac` (`write_party.agent = None`, `min_write_role = Owner`), the host-protected
+/// `policy:` tag prefix, and read-side server-stamped `NodePut` human-actor verification.
+pub const PERMISSION_RULES_NODE_ID: &str = "policy:tool_access.rules";
+/// Canonical policy kind tag required on [`PERMISSION_RULES_NODE_ID`].
+pub const PERMISSION_RULES_KIND_TAG: &str = "kind:policy";
+/// Host-protected (`policy:`-prefixed) tag required on [`PERMISSION_RULES_NODE_ID`].
+pub const PERMISSION_RULES_TAG: &str = "policy:permission_rules";
+/// Current schema version for [`PermissionRulesDoc`].
+pub const PERMISSION_RULES_SCHEMA_VERSION: u32 = 1;
+/// Maximum number of durable [`PermissionRule`] entries stored in [`PermissionRulesDoc`].
+pub const MAX_PERMISSION_RULES: usize = 256;
+
+const MAX_RULE_MATCHERS: usize = 32;
+const MAX_RULE_ID_BYTES: usize = 128;
+const MAX_RULE_SCOPE_BYTES: usize = 256;
+const MAX_RULE_PATH_BYTES: usize = 4096;
+const PERMISSION_RULES_CAS_RETRIES: usize = 4;
+const PERMISSION_RULES_PROVENANCE_LIMIT: usize = 64;
 
 const MAX_COMMAND_BYTES: usize = 4096;
 const MAX_CHAIN_SEGMENTS: usize = 8;
@@ -113,6 +147,9 @@ pub enum AgentPermissionPolicy {
     /// Auto-approve provably read-only commands plus strictly allowlisted, non-destructive
     /// commands whose working directory and path arguments stay inside the session workspace.
     AutoAllowInWorkspace,
+    /// Opt-in Turbo mode: auto-approve all commands and tools except explicit `Deny` rules,
+    /// `denied_tools`, `PolicyAction::Deny` doors, and `always_ask_tools`.
+    AutoAllowAll,
 }
 
 impl AgentPermissionPolicy {
@@ -121,6 +158,7 @@ impl AgentPermissionPolicy {
             Self::AutoAllowReadOnly => "auto_allow_read_only",
             Self::AlwaysAsk => "always_ask",
             Self::AutoAllowInWorkspace => "auto_allow_in_workspace",
+            Self::AutoAllowAll => "auto_allow_all",
         }
     }
 
@@ -129,8 +167,796 @@ impl AgentPermissionPolicy {
             Self::AutoAllowReadOnly => "policy:auto_allow_read_only",
             Self::AlwaysAsk => "policy:always_ask",
             Self::AutoAllowInWorkspace => "policy:auto_allow_in_workspace",
+            Self::AutoAllowAll => "policy:auto_allow_all",
         }
     }
+}
+
+/// Decision effect of a [`PermissionRule`]. `Deny` always takes precedence over `Allow`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleEffect {
+    Allow,
+    Deny,
+}
+
+/// Action predicate (`what`) inside a [`PermissionRule`]. Multiple entries are OR'd; an empty
+/// `what` list matches any action (equivalent to [`ActionMatcher::Any`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ActionMatcher {
+    /// Matches a tool name (trimmed, ASCII case-insensitive).
+    Tool(String),
+    /// Matches an unambiguous shell invocation whose trimmed command equals this string.
+    ShellExact(String),
+    /// Matches a shell command by argv token prefix (e.g. `"cargo"` or `"git status"`).
+    ///
+    /// For `Allow` rules, only matches a single simple command (no chaining, pipes, or redirects)
+    /// whose effective class is `Read` or `TwoWay` — never `OneWay` or opaque shell commands.
+    ShellPrefix(String),
+    /// Matches by effective [`DoorClass`]. For `Allow`, `TwoWay` covers `Read` and `TwoWay`, while
+    /// `OneWay` matches only `OneWay`; for `Deny`, each class matches strictly itself.
+    Class(DoorClass),
+    /// Wildcard (`*` / Turbo) matching any tool or shell command, including `OneWay`.
+    Any,
+}
+
+/// Scope predicate (`where`) inside a [`PermissionRule`]. Multiple entries are AND'd; an empty
+/// `where_scopes` list matches everywhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ScopeMatcher {
+    /// Matches when the effective working directory lies within this non-root absolute directory
+    /// (component-wise). For `Allow` on `TwoWay` shell commands, all path arguments must also stay
+    /// within this prefix.
+    PathPrefix(String),
+    /// Matches when the normalized session workspace root equals this non-root absolute path (and
+    /// any explicit command `cwd` stays inside it).
+    Workspace(String),
+    /// Matches a normalized channel name (leading `#` stripped, ASCII lowercase).
+    Channel(String),
+    /// Matches a normalized thread ID (leading `node:` stripped).
+    Thread(String),
+}
+
+/// Lifetime (`when`) of a [`PermissionRule`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RuleLifetime {
+    /// Ephemeral single-call approval; never persisted and never matched as a stored rule.
+    Once,
+    /// Active only for the named agent session ID.
+    Session(String),
+    /// Active strictly while `now_ms < expires_at_ms`.
+    Until(i64),
+    /// Durable until explicitly revoked.
+    Always,
+}
+
+/// Unified `(effect, what[], where[], when)` permission rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionRule {
+    pub id: String,
+    pub effect: RuleEffect,
+    /// Empty means `*` (equivalent to [`ActionMatcher::Any`]); multiple matchers are OR'd.
+    pub what: Vec<ActionMatcher>,
+    /// Empty means everywhere; multiple scopes are AND'd.
+    #[serde(rename = "where")]
+    pub where_scopes: Vec<ScopeMatcher>,
+    pub when: RuleLifetime,
+    pub created_at_ms: i64,
+    pub created_by: String,
+}
+
+/// Versioned document stored at [`PERMISSION_RULES_NODE_ID`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionRulesDoc {
+    pub schema_version: u32,
+    /// Optional human-owner autonomy default override (takes precedence over local config when set,
+    /// enabling live autonomy switching in Direct-Store mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_policy: Option<AgentPermissionPolicy>,
+    pub rules: Vec<PermissionRule>,
+}
+
+impl Default for PermissionRulesDoc {
+    fn default() -> Self {
+        Self {
+            schema_version: PERMISSION_RULES_SCHEMA_VERSION,
+            default_policy: None,
+            rules: Vec::new(),
+        }
+    }
+}
+
+/// Context for evaluating [`PermissionRule`]s against a single permission request.
+#[derive(Debug, Clone)]
+pub struct PermissionRuleRequest<'a> {
+    pub tool_name: &'a str,
+    pub door: DoorClass,
+    pub shell: &'a ShellPermissionMatch,
+    pub session_id: &'a str,
+    pub workspace_root: Option<&'a Path>,
+    pub channel: Option<&'a str>,
+    pub thread_id: Option<&'a str>,
+    pub now_ms: i64,
+}
+
+/// Winning rule returned by [`evaluate_permission_rules`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionRuleMatch {
+    pub rule_id: String,
+    pub effect: RuleEffect,
+}
+
+/// Computes the fail-closed effective [`DoorClass`] of a permission request.
+///
+/// Shell invocations never trust a runtime-reported `Read` or `TwoWay` label: only provably
+/// read-only commands classify as `Read`, only allowlisted workspace-scoped non-destructive
+/// commands classify as `TwoWay`, and all other (or unparseable) shell commands classify as
+/// `OneWay`.
+pub fn effective_permission_class(
+    door: DoorClass,
+    shell: &ShellPermissionMatch,
+    workspace_root: Option<&Path>,
+) -> DoorClass {
+    match shell {
+        ShellPermissionMatch::Shell(inv) => {
+            if is_provably_read_only_shell_command(&inv.command) {
+                DoorClass::Read
+            } else if workspace_root.is_some_and(|ws| {
+                is_workspace_scoped_non_destructive_shell_command(
+                    &inv.command,
+                    inv.cwd.as_deref().map(Path::new),
+                    ws,
+                )
+            }) {
+                DoorClass::TwoWay
+            } else {
+                DoorClass::OneWay
+            }
+        }
+        ShellPermissionMatch::ShellUnparseable => DoorClass::OneWay,
+        ShellPermissionMatch::NotShell => door,
+    }
+}
+
+fn normalize_channel_scope(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('#')
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn normalize_thread_scope(raw: &str) -> &str {
+    let t = raw.trim();
+    t.strip_prefix("node:").unwrap_or(t).trim()
+}
+
+fn normalize_non_root_abs_path(raw: &str) -> Option<PathBuf> {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > MAX_RULE_PATH_BYTES || t.chars().any(char::is_control) {
+        return None;
+    }
+    let norm = normalize_abs_path(Path::new(t))?;
+    norm.parent()?;
+    Some(norm)
+}
+
+fn resolve_effective_cwd(
+    shell: &ShellPermissionMatch,
+    workspace_root: Option<&Path>,
+) -> Option<PathBuf> {
+    let norm_ws = workspace_root.and_then(normalize_abs_path);
+    let raw_cwd = match shell {
+        ShellPermissionMatch::Shell(inv) => inv.cwd.as_deref(),
+        ShellPermissionMatch::ShellUnparseable | ShellPermissionMatch::NotShell => None,
+    };
+    match raw_cwd {
+        Some(c) => {
+            let t = c.trim();
+            if t.is_empty() {
+                return norm_ws;
+            }
+            if t.starts_with('~') || contains_redaction(t) {
+                return None;
+            }
+            let p = Path::new(t);
+            if p.is_absolute() {
+                normalize_abs_path(p)
+            } else {
+                normalize_abs_path(&norm_ws?.join(p))
+            }
+        }
+        None => norm_ws,
+    }
+}
+
+fn is_valid_rule_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_RULE_ID_BYTES
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+impl PermissionRule {
+    /// Validates a [`PermissionRule`] for durable Store persistence (rejecting `Once`, non-human
+    /// `created_by`, empty/redacted matchers, relative/root path scopes, and malformed prefixes).
+    pub fn validate_persisted(&self) -> Result<(), String> {
+        if !is_valid_rule_id(&self.id) {
+            return Err(format!("invalid permission rule id '{}'", self.id));
+        }
+        if !is_human_principal(self.created_by.trim()) {
+            return Err(format!(
+                "permission rule '{}' created_by '{}' must be human:<id>",
+                self.id, self.created_by
+            ));
+        }
+        if self.what.len() > MAX_RULE_MATCHERS {
+            return Err(format!(
+                "permission rule '{}' exceeds {MAX_RULE_MATCHERS} 'what' matchers",
+                self.id
+            ));
+        }
+        if self.where_scopes.len() > MAX_RULE_MATCHERS {
+            return Err(format!(
+                "permission rule '{}' exceeds {MAX_RULE_MATCHERS} 'where' scopes",
+                self.id
+            ));
+        }
+        for m in &self.what {
+            match m {
+                ActionMatcher::Tool(name) => {
+                    let t = name.trim();
+                    if t.is_empty()
+                        || t.len() > MAX_RULE_SCOPE_BYTES
+                        || t.chars().any(char::is_control)
+                    {
+                        return Err(format!("permission rule '{}' has invalid tool matcher", self.id));
+                    }
+                }
+                ActionMatcher::ShellExact(cmd) => {
+                    let t = cmd.trim();
+                    if t.is_empty() || t.len() > MAX_COMMAND_BYTES || contains_redaction(t) {
+                        return Err(format!(
+                            "permission rule '{}' has invalid shell_exact matcher",
+                            self.id
+                        ));
+                    }
+                }
+                ActionMatcher::ShellPrefix(pfx) => {
+                    let t = pfx.trim();
+                    if parse_single_simple_argv(t).is_none() {
+                        return Err(format!(
+                            "permission rule '{}' has invalid shell_prefix matcher",
+                            self.id
+                        ));
+                    }
+                }
+                ActionMatcher::Class(_) | ActionMatcher::Any => {}
+            }
+        }
+        for s in &self.where_scopes {
+            match s {
+                ScopeMatcher::PathPrefix(p) | ScopeMatcher::Workspace(p) => {
+                    if normalize_non_root_abs_path(p).is_none() {
+                        return Err(format!(
+                            "permission rule '{}' requires a non-root absolute path scope",
+                            self.id
+                        ));
+                    }
+                }
+                ScopeMatcher::Channel(c) => {
+                    let norm = normalize_channel_scope(c);
+                    if norm.is_empty()
+                        || norm.len() > MAX_RULE_ID_BYTES
+                        || norm.chars().any(char::is_control)
+                    {
+                        return Err(format!(
+                            "permission rule '{}' has invalid channel scope",
+                            self.id
+                        ));
+                    }
+                }
+                ScopeMatcher::Thread(th) => {
+                    let norm = normalize_thread_scope(th);
+                    if norm.is_empty()
+                        || norm.len() > MAX_RULE_SCOPE_BYTES
+                        || norm.chars().any(char::is_control)
+                    {
+                        return Err(format!(
+                            "permission rule '{}' has invalid thread scope",
+                            self.id
+                        ));
+                    }
+                }
+            }
+        }
+        match &self.when {
+            RuleLifetime::Once => {
+                return Err(format!(
+                    "permission rule '{}' uses ephemeral 'once' lifetime and cannot be persisted",
+                    self.id
+                ));
+            }
+            RuleLifetime::Session(sid) => {
+                let t = sid.trim();
+                if t.is_empty()
+                    || t.len() > MAX_RULE_SCOPE_BYTES
+                    || t.chars().any(char::is_control)
+                {
+                    return Err(format!(
+                        "permission rule '{}' has invalid session lifetime",
+                        self.id
+                    ));
+                }
+            }
+            RuleLifetime::Until(expires_at_ms) => {
+                if *expires_at_ms <= 0 {
+                    return Err(format!(
+                        "permission rule '{}' has non-positive expiry timestamp",
+                        self.id
+                    ));
+                }
+            }
+            RuleLifetime::Always => {}
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when this rule is active at `req.now_ms` and matches `req`'s action and
+    /// every scope in `where_scopes`.
+    pub fn matches(&self, req: &PermissionRuleRequest<'_>) -> bool {
+        if !self.when.is_active(req.session_id, req.now_ms) {
+            return false;
+        }
+        let eff_class = effective_permission_class(req.door, req.shell, req.workspace_root);
+        let what_ok = self.what.is_empty()
+            || self
+                .what
+                .iter()
+                .any(|m| m.matches(self.effect, req, eff_class));
+        if !what_ok {
+            return false;
+        }
+        self.where_scopes
+            .iter()
+            .all(|s| s.matches(self.effect, req, eff_class))
+    }
+}
+
+impl RuleLifetime {
+    /// Returns `true` when this lifetime is active for `session_id` at `now_ms`.
+    pub fn is_active(&self, session_id: &str, now_ms: i64) -> bool {
+        match self {
+            Self::Once => false,
+            Self::Session(sid) => {
+                let a = sid.trim();
+                !a.is_empty() && a == session_id.trim()
+            }
+            Self::Until(expires_at_ms) => now_ms < *expires_at_ms,
+            Self::Always => true,
+        }
+    }
+}
+
+fn argv_starts_with(argv: &[String], prefix: &[String]) -> bool {
+    if prefix.is_empty() || argv.len() < prefix.len() {
+        return false;
+    }
+    let Some(exe) = resolve_executable_name(&argv[0]) else {
+        return false;
+    };
+    let Some(pfx_exe) = resolve_executable_name(&prefix[0]) else {
+        return false;
+    };
+    exe == pfx_exe && argv[1..prefix.len()] == prefix[1..]
+}
+
+fn strip_trusted_bin_prefix(s: &str) -> &str {
+    TRUSTED_BIN_PREFIXES
+        .iter()
+        .find_map(|pfx| s.strip_prefix(pfx))
+        .unwrap_or(s)
+}
+
+fn raw_segment_starts_with_prefix(cmd: &str, prefix: &str) -> bool {
+    let p = strip_trusted_bin_prefix(prefix.trim());
+    if p.is_empty() {
+        return false;
+    }
+    cmd.split([';', '|', '&', '\n', '\r', '(', ')', '{', '}'])
+        .any(|seg| {
+            let s = strip_trusted_bin_prefix(seg.trim());
+            s.strip_prefix(p)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        })
+}
+
+impl ActionMatcher {
+    fn matches(
+        &self,
+        effect: RuleEffect,
+        req: &PermissionRuleRequest<'_>,
+        eff_class: DoorClass,
+    ) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Tool(name) => {
+                let t = name.trim();
+                !t.is_empty() && req.tool_name.trim().eq_ignore_ascii_case(t)
+            }
+            Self::ShellExact(exact) => {
+                let t = exact.trim();
+                if t.is_empty() || contains_redaction(t) {
+                    return false;
+                }
+                matches!(req.shell, ShellPermissionMatch::Shell(inv) if inv.command.trim() == t)
+            }
+            Self::ShellPrefix(pfx) => {
+                let ShellPermissionMatch::Shell(inv) = req.shell else {
+                    return false;
+                };
+                let Some(prefix_argv) = parse_single_simple_argv(pfx.trim()) else {
+                    return false;
+                };
+                match effect {
+                    RuleEffect::Allow => {
+                        if eff_class == DoorClass::OneWay {
+                            return false;
+                        }
+                        parse_single_simple_argv(&inv.command)
+                            .is_some_and(|argv| argv_starts_with(&argv, &prefix_argv))
+                    }
+                    RuleEffect::Deny => {
+                        if let Some(stages) = parse_shell_chain(&inv.command, true) {
+                            stages
+                                .iter()
+                                .any(|st| argv_starts_with(&st.argv, &prefix_argv))
+                        } else {
+                            raw_segment_starts_with_prefix(&inv.command, pfx)
+                        }
+                    }
+                }
+            }
+            Self::Class(cls) => match effect {
+                RuleEffect::Allow => match cls {
+                    DoorClass::Read => eff_class == DoorClass::Read,
+                    DoorClass::TwoWay => matches!(eff_class, DoorClass::Read | DoorClass::TwoWay),
+                    DoorClass::OneWay => eff_class == DoorClass::OneWay,
+                },
+                RuleEffect::Deny => eff_class == *cls,
+            },
+        }
+    }
+}
+
+impl ScopeMatcher {
+    fn matches(
+        &self,
+        effect: RuleEffect,
+        req: &PermissionRuleRequest<'_>,
+        eff_class: DoorClass,
+    ) -> bool {
+        match self {
+            Self::PathPrefix(p) => {
+                let Some(norm_prefix) = normalize_non_root_abs_path(p) else {
+                    return false;
+                };
+                let Some(eff_cwd) = resolve_effective_cwd(req.shell, req.workspace_root) else {
+                    return false;
+                };
+                if !eff_cwd.starts_with(&norm_prefix) {
+                    return false;
+                }
+                if effect == RuleEffect::Allow && eff_class == DoorClass::TwoWay {
+                    if let ShellPermissionMatch::Shell(inv) = req.shell {
+                        return is_workspace_scoped_non_destructive_shell_command(
+                            &inv.command,
+                            Some(&eff_cwd),
+                            &norm_prefix,
+                        );
+                    }
+                }
+                true
+            }
+            Self::Workspace(ws) => {
+                let Some(norm_ws) = normalize_non_root_abs_path(ws) else {
+                    return false;
+                };
+                let Some(ctx_ws) = req.workspace_root.and_then(normalize_abs_path) else {
+                    return false;
+                };
+                if ctx_ws != norm_ws {
+                    return false;
+                }
+                if effect == RuleEffect::Allow {
+                    return resolve_effective_cwd(req.shell, Some(&ctx_ws))
+                        .is_some_and(|cwd| cwd.starts_with(&norm_ws));
+                }
+                true
+            }
+            Self::Channel(ch) => {
+                let want = normalize_channel_scope(ch);
+                !want.is_empty()
+                    && req
+                        .channel
+                        .is_some_and(|got| normalize_channel_scope(got) == want)
+            }
+            Self::Thread(th) => {
+                let want = normalize_thread_scope(th);
+                !want.is_empty()
+                    && req
+                        .thread_id
+                        .is_some_and(|got| normalize_thread_scope(got) == want)
+            }
+        }
+    }
+}
+
+impl PermissionRulesDoc {
+    /// Parses and strictly validates a [`PermissionRulesDoc`] JSON body.
+    pub fn from_value(body: &Value) -> Result<Self, String> {
+        if body.get("body_truncated").and_then(Value::as_bool) == Some(true) {
+            return Err(format!("'{PERMISSION_RULES_NODE_ID}' body is truncated"));
+        }
+        let doc: Self = serde_json::from_value(body.clone())
+            .map_err(|e| format!("invalid '{PERMISSION_RULES_NODE_ID}' body: {e}"))?;
+        doc.validate()?;
+        Ok(doc)
+    }
+
+    /// Validates schema version, bounds, unique rule IDs, and every rule's persistence invariants.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != PERMISSION_RULES_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported '{PERMISSION_RULES_NODE_ID}' schema_version {} (expected {PERMISSION_RULES_SCHEMA_VERSION})",
+                self.schema_version
+            ));
+        }
+        if self.rules.len() > MAX_PERMISSION_RULES {
+            return Err(format!(
+                "'{PERMISSION_RULES_NODE_ID}' exceeds maximum of {MAX_PERMISSION_RULES} rules"
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for rule in &self.rules {
+            rule.validate_persisted()?;
+            if !seen.insert(rule.id.as_str()) {
+                return Err(format!(
+                    "duplicate permission rule id '{}' in '{PERMISSION_RULES_NODE_ID}'",
+                    rule.id
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Evaluates `rules` against `req` with strict `Deny > Allow` precedence regardless of order.
+pub fn evaluate_permission_rules(
+    rules: &[PermissionRule],
+    req: &PermissionRuleRequest<'_>,
+) -> Option<PermissionRuleMatch> {
+    let mut first_allow: Option<&PermissionRule> = None;
+    for rule in rules {
+        if !rule.matches(req) {
+            continue;
+        }
+        match rule.effect {
+            RuleEffect::Deny => {
+                return Some(PermissionRuleMatch {
+                    rule_id: rule.id.clone(),
+                    effect: RuleEffect::Deny,
+                });
+            }
+            RuleEffect::Allow => {
+                if first_allow.is_none() {
+                    first_allow = Some(rule);
+                }
+            }
+        }
+    }
+    first_allow.map(|rule| PermissionRuleMatch {
+        rule_id: rule.id.clone(),
+        effect: RuleEffect::Allow,
+    })
+}
+
+/// Returns `true` when `node_id` falls inside the reserved [`PERMISSION_RULES_NODE_PREFIX`].
+pub fn is_permission_rules_node_id(node_id: &str) -> bool {
+    node_id.trim().starts_with(PERMISSION_RULES_NODE_PREFIX)
+}
+
+/// Verifies ownership, required protected tags, server-stamped `NodePut` human provenance for
+/// `node.version`, and strict schema validity of a live [`PERMISSION_RULES_NODE_ID`] node.
+pub fn verify_permission_rules_node(
+    store: &dyn StoreBackend,
+    node: &Node,
+) -> Result<PermissionRulesDoc, String> {
+    if node.id.trim() != PERMISSION_RULES_NODE_ID || node.deleted {
+        return Err(format!(
+            "unexpected or deleted permission rules node '{}'",
+            node.id
+        ));
+    }
+    if !is_human_principal(node.owner.trim()) {
+        return Err(format!(
+            "{PERMISSION_DENIED_PREFIX}'{PERMISSION_RULES_NODE_ID}' owned by '{}' (requires human:<id>)",
+            node.owner
+        ));
+    }
+    if !node.has_tag(PERMISSION_RULES_KIND_TAG) || !node.has_tag(PERMISSION_RULES_TAG) {
+        return Err(format!(
+            "{PERMISSION_DENIED_PREFIX}'{PERMISSION_RULES_NODE_ID}' missing required tags ['{PERMISSION_RULES_KIND_TAG}', '{PERMISSION_RULES_TAG}']"
+        ));
+    }
+    let node_put = StoreEventKind::NodePut.as_str();
+    let events = store
+        .events_query(EventQuery {
+            since_seq: 0,
+            any_of: vec![EventFilter {
+                kinds: vec![node_put.to_string()],
+                targets: vec![PERMISSION_RULES_NODE_ID.to_string()],
+                ..Default::default()
+            }],
+            omit_payload_body: true,
+            descending: true,
+            limit: Some(PERMISSION_RULES_PROVENANCE_LIMIT),
+            ..Default::default()
+        })
+        .map_err(|e| format!("read provenance for '{PERMISSION_RULES_NODE_ID}': {e}"))?;
+    let mut saw_human_put = false;
+    for ev in &events {
+        if ev.kind != node_put || ev.target.trim() != PERMISSION_RULES_NODE_ID {
+            continue;
+        }
+        if ev.payload.get("version").and_then(Value::as_u64) != Some(node.version) {
+            continue;
+        }
+        if !is_human_principal(ev.actor.trim()) {
+            return Err(format!(
+                "{PERMISSION_DENIED_PREFIX}'{PERMISSION_RULES_NODE_ID}' v{} was modified by non-human '{}'",
+                node.version, ev.actor
+            ));
+        }
+        saw_human_put = true;
+    }
+    if !saw_human_put {
+        return Err(format!(
+            "{PERMISSION_DENIED_PREFIX}'{PERMISSION_RULES_NODE_ID}' v{} lacks human NodePut provenance",
+            node.version
+        ));
+    }
+    PermissionRulesDoc::from_value(&node.body)
+}
+
+/// Loads and verifies the durable [`PermissionRulesDoc`] from `store`, returning `Ok(None)` when
+/// [`PERMISSION_RULES_NODE_ID`] is absent or deleted.
+pub fn load_permission_rules(
+    store: &dyn StoreBackend,
+) -> Result<Option<PermissionRulesDoc>, String> {
+    match store.node_get(PERMISSION_RULES_NODE_ID)? {
+        None => Ok(None),
+        Some(node) if node.deleted => Ok(None),
+        Some(node) => verify_permission_rules_node(store, &node).map(Some),
+    }
+}
+
+fn mutate_permission_rules<F>(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    mut edit: F,
+) -> Result<PermissionRulesDoc, String>
+where
+    F: FnMut(&mut PermissionRulesDoc, &str) -> Result<bool, String>,
+{
+    let actor = caller.principal.trim();
+    if !is_human_principal(actor) {
+        return Err(format!(
+            "{PERMISSION_DENIED_PREFIX}caller '{actor}' cannot modify '{PERMISSION_RULES_NODE_ID}' (requires human:<id>)"
+        ));
+    }
+    for attempt in 0..PERMISSION_RULES_CAS_RETRIES {
+        let (expected, owner, mut doc) = match store.node_get(PERMISSION_RULES_NODE_ID)? {
+            None => (0, actor.to_string(), PermissionRulesDoc::default()),
+            Some(node) if node.deleted => {
+                (node.version, actor.to_string(), PermissionRulesDoc::default())
+            }
+            Some(node) => {
+                let parsed = verify_permission_rules_node(store, &node)?;
+                (node.version, node.owner.trim().to_string(), parsed)
+            }
+        };
+        if !edit(&mut doc, actor)? {
+            return Ok(doc);
+        }
+        doc.validate()?;
+        let body = serde_json::to_value(&doc)
+            .map_err(|e| format!("serialize '{PERMISSION_RULES_NODE_ID}': {e}"))?;
+        let pre = [Precondition::NodeVersion {
+            id: PERMISSION_RULES_NODE_ID.to_string(),
+            expected,
+        }];
+        let ops = [CommitOp::PutNode {
+            id: Some(PERMISSION_RULES_NODE_ID.to_string()),
+            tags: vec![
+                PERMISSION_RULES_KIND_TAG.to_string(),
+                PERMISSION_RULES_TAG.to_string(),
+            ],
+            owner,
+            body,
+        }];
+        match store.commit_as(caller, &pre, &ops) {
+            Ok(_) => return Ok(doc),
+            Err(CommitError::PreconditionFailed(_))
+                if attempt + 1 < PERMISSION_RULES_CAS_RETRIES =>
+            {
+                continue;
+            }
+            Err(e) => return Err(format!("commit '{PERMISSION_RULES_NODE_ID}': {e}")),
+        }
+    }
+    Err(format!(
+        "commit '{PERMISSION_RULES_NODE_ID}': exhausted CAS retries"
+    ))
+}
+
+/// CAS-upserts a durable [`PermissionRule`] into [`PERMISSION_RULES_NODE_ID`] as a `human:*`
+/// caller, stamping `created_by` from `caller.principal`. Rejects `RuleLifetime::Once`.
+pub fn save_permission_rule(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    rule: PermissionRule,
+) -> Result<PermissionRulesDoc, String> {
+    mutate_permission_rules(store, caller, |doc, actor| {
+        let mut next = rule.clone();
+        next.created_by = actor.to_string();
+        next.validate_persisted()?;
+        if let Some(slot) = doc.rules.iter_mut().find(|r| r.id == next.id) {
+            *slot = next;
+        } else {
+            doc.rules.push(next);
+        }
+        Ok(true)
+    })
+}
+
+/// CAS-removes the [`PermissionRule`] with `rule_id` from [`PERMISSION_RULES_NODE_ID`] as a
+/// `human:*` caller.
+pub fn revoke_permission_rule(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    rule_id: &str,
+) -> Result<PermissionRulesDoc, String> {
+    let target = rule_id.trim();
+    if target.is_empty() {
+        return Err("permission rule id must not be empty".into());
+    }
+    mutate_permission_rules(store, caller, |doc, _| {
+        let before = doc.rules.len();
+        doc.rules.retain(|r| r.id != target);
+        Ok(doc.rules.len() != before)
+    })
+}
+
+/// CAS-updates the optional `default_policy` override in [`PERMISSION_RULES_NODE_ID`] as a
+/// `human:*` caller.
+pub fn set_default_permission_policy(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    policy: Option<AgentPermissionPolicy>,
+) -> Result<PermissionRulesDoc, String> {
+    mutate_permission_rules(store, caller, |doc, _| {
+        if doc.default_policy == policy {
+            return Ok(false);
+        }
+        doc.default_policy = policy;
+        Ok(true)
+    })
 }
 
 /// Unambiguous shell command invocation extracted from a permission `input_preview`.
@@ -283,15 +1109,18 @@ fn extract_shell_invocation(input_preview: &Value) -> Option<ShellInvocation> {
     })
 }
 
-/// Returns `true` only when `cmd` is a single simple command (or a bounded `&&` chain of simple
-/// commands) with zero redirections, pipes, substitutions, subshells, backgrounding, unquoted
-/// globs, control characters, or environment overrides, and every segment matches the strict
-/// read-only inspection allowlist without write, exec, hang, or secret-dumping flags/paths.
+/// Returns `true` only when `cmd` is a single simple command (or a bounded `&&` / `|` chain of
+/// simple commands) with zero write/input redirections (allowing only `2>/dev/null`, and `2>&1`
+/// when piped to a following read-only stage), zero substitutions, subshells, backgrounding,
+/// unquoted globs, control characters, or environment overrides, and every stage matches the
+/// strict read-only inspection allowlist without write, exec, hang, or secret-dumping flags/paths.
 pub fn is_provably_read_only_shell_command(cmd: &str) -> bool {
-    let Some(segments) = parse_and_chain(cmd) else {
+    let Some(stages) = parse_shell_chain(cmd, true) else {
         return false;
     };
-    segments.iter().all(|argv| is_read_only_argv(argv))
+    stages.iter().all(|st| {
+        (!st.stderr_to_stdout || st.piped_out) && is_read_only_argv(&st.argv, st.piped_in)
+    })
 }
 
 /// Returns `true` when `cmd` is either provably read-only or a strictly allowlisted,
@@ -321,11 +1150,12 @@ pub fn is_workspace_scoped_non_destructive_shell_command(
         }
         None => ws.clone(),
     };
-    let Some(segments) = parse_and_chain(cmd) else {
+    let Some(stages) = parse_shell_chain(cmd, false) else {
         return false;
     };
-    segments.iter().all(|argv| {
-        is_read_only_argv(argv) || is_workspace_non_destructive_argv(argv, &base_cwd, &ws)
+    stages.iter().all(|st| {
+        is_read_only_argv(&st.argv, false)
+            || is_workspace_non_destructive_argv(&st.argv, &base_cwd, &ws)
     })
 }
 
@@ -336,7 +1166,27 @@ enum LexState {
     DoubleQuoted,
 }
 
-fn parse_and_chain(cmd: &str) -> Option<Vec<Vec<String>>> {
+struct ParsedStage {
+    argv: Vec<String>,
+    piped_in: bool,
+    piped_out: bool,
+    stderr_to_stdout: bool,
+}
+
+fn parse_single_simple_argv(cmd: &str) -> Option<Vec<String>> {
+    let mut stages = parse_shell_chain(cmd, false)?;
+    if stages.len() != 1 {
+        return None;
+    }
+    let stage = stages.pop()?;
+    (!stage.argv.is_empty()).then_some(stage.argv)
+}
+
+fn is_redir_boundary(ch: Option<&char>) -> bool {
+    matches!(ch, None | Some(' ' | '\t' | '|' | '&'))
+}
+
+fn parse_shell_chain(cmd: &str, allow_pipes_and_stderr_redir: bool) -> Option<Vec<ParsedStage>> {
     if cmd.is_empty() || cmd.len() > MAX_COMMAND_BYTES || contains_redaction(cmd) {
         return None;
     }
@@ -349,20 +1199,29 @@ fn parse_and_chain(cmd: &str) -> Option<Vec<Vec<String>>> {
         return None;
     }
 
-    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut stages: Vec<ParsedStage> = Vec::new();
     let mut argv: Vec<String> = Vec::new();
     let mut word = String::new();
     let mut in_word = false;
+    let mut word_quoted = false;
+    let mut piped_in = false;
+    let mut has_stderr_redir = false;
+    let mut stderr_to_stdout = false;
     let mut state = LexState::Unquoted;
     let mut chars = cmd.chars().peekable();
 
-    let push_word = |argv: &mut Vec<String>, word: &mut String, in_word: &mut bool| -> bool {
+    let push_word = |argv: &mut Vec<String>,
+                     word: &mut String,
+                     in_word: &mut bool,
+                     word_quoted: &mut bool|
+     -> bool {
         if *in_word {
             if argv.len() >= MAX_ARGS_PER_SEGMENT {
                 return false;
             }
             argv.push(std::mem::take(word));
             *in_word = false;
+            *word_quoted = false;
         }
         true
     };
@@ -371,7 +1230,7 @@ fn parse_and_chain(cmd: &str) -> Option<Vec<Vec<String>>> {
         match state {
             LexState::Unquoted => match c {
                 ' ' | '\t' => {
-                    if !push_word(&mut argv, &mut word, &mut in_word) {
+                    if !push_word(&mut argv, &mut word, &mut in_word, &mut word_quoted) {
                         return None;
                     }
                 }
@@ -379,22 +1238,84 @@ fn parse_and_chain(cmd: &str) -> Option<Vec<Vec<String>>> {
                     if chars.next() != Some('&') || chars.peek() == Some(&'&') {
                         return None;
                     }
-                    if !push_word(&mut argv, &mut word, &mut in_word) {
+                    if !push_word(&mut argv, &mut word, &mut in_word, &mut word_quoted) {
                         return None;
                     }
-                    if argv.is_empty() || segments.len() + 1 >= MAX_CHAIN_SEGMENTS {
+                    if argv.is_empty() || stages.len() + 1 >= MAX_CHAIN_SEGMENTS {
                         return None;
                     }
-                    segments.push(std::mem::take(&mut argv));
+                    stages.push(ParsedStage {
+                        argv: std::mem::take(&mut argv),
+                        piped_in,
+                        piped_out: false,
+                        stderr_to_stdout,
+                    });
+                    piped_in = false;
+                    has_stderr_redir = false;
+                    stderr_to_stdout = false;
+                }
+                '|' if allow_pipes_and_stderr_redir => {
+                    if matches!(chars.peek(), Some('|' | '&')) {
+                        return None;
+                    }
+                    if !push_word(&mut argv, &mut word, &mut in_word, &mut word_quoted) {
+                        return None;
+                    }
+                    if argv.is_empty() || stages.len() + 1 >= MAX_CHAIN_SEGMENTS {
+                        return None;
+                    }
+                    stages.push(ParsedStage {
+                        argv: std::mem::take(&mut argv),
+                        piped_in,
+                        piped_out: true,
+                        stderr_to_stdout,
+                    });
+                    piped_in = true;
+                    has_stderr_redir = false;
+                    stderr_to_stdout = false;
+                }
+                '>' if allow_pipes_and_stderr_redir => {
+                    // Only accept an unquoted fd-2 redirect (`2>/dev/null` or `2>&1`), once per
+                    // stage. Reject `'2'>/dev/null`, `foo2>/dev/null`, `>/dev/null`, `2>>`, `2>|`.
+                    if !in_word || word_quoted || word != "2" || has_stderr_redir {
+                        return None;
+                    }
+                    word.clear();
+                    in_word = false;
+                    if chars.peek() == Some(&'&') {
+                        chars.next();
+                        if chars.next() != Some('1') || !is_redir_boundary(chars.peek()) {
+                            return None;
+                        }
+                        stderr_to_stdout = true;
+                    } else {
+                        if matches!(chars.peek(), Some('>' | '|')) {
+                            return None;
+                        }
+                        while matches!(chars.peek(), Some(' ' | '\t')) {
+                            chars.next();
+                        }
+                        for expected in "/dev/null".chars() {
+                            if chars.next() != Some(expected) {
+                                return None;
+                            }
+                        }
+                        if !is_redir_boundary(chars.peek()) {
+                            return None;
+                        }
+                    }
+                    has_stderr_redir = true;
                 }
                 ';' | '|' | '>' | '<' | '`' | '$' | '(' | ')' | '{' | '}' | '#' | '!' | '*'
                 | '?' | '[' | ']' => return None,
                 '\'' => {
                     in_word = true;
+                    word_quoted = true;
                     state = LexState::SingleQuoted;
                 }
                 '"' => {
                     in_word = true;
+                    word_quoted = true;
                     state = LexState::DoubleQuoted;
                 }
                 '\\' => {
@@ -418,6 +1339,7 @@ fn parse_and_chain(cmd: &str) -> Option<Vec<Vec<String>>> {
                         return None;
                     }
                     in_word = true;
+                    word_quoted = true;
                     word.push(next);
                 }
                 _ => {
@@ -450,11 +1372,16 @@ fn parse_and_chain(cmd: &str) -> Option<Vec<Vec<String>>> {
     if state != LexState::Unquoted {
         return None;
     }
-    if !push_word(&mut argv, &mut word, &mut in_word) || argv.is_empty() {
+    if !push_word(&mut argv, &mut word, &mut in_word, &mut word_quoted) || argv.is_empty() {
         return None;
     }
-    segments.push(argv);
-    Some(segments)
+    stages.push(ParsedStage {
+        argv,
+        piped_in,
+        piped_out: false,
+        stderr_to_stdout,
+    });
+    Some(stages)
 }
 
 fn resolve_executable_name(arg0: &str) -> Option<&str> {
@@ -929,7 +1856,7 @@ fn all_safe_git_operands(operands: &[&str]) -> bool {
     operands.iter().all(|op| is_safe_git_operand(op))
 }
 
-fn is_read_only_argv(argv: &[String]) -> bool {
+fn is_read_only_argv(argv: &[String], piped_in: bool) -> bool {
     let Some(exe) = argv.first().and_then(|a| resolve_executable_name(a)) else {
         return false;
     };
@@ -1121,7 +2048,7 @@ fn is_read_only_argv(argv: &[String]) -> bool {
             },
         )
         .is_some_and(|p| {
-            (!p.operands.is_empty() || p.has_version_or_help())
+            (!p.operands.is_empty() || piped_in || p.has_version_or_help())
                 && all_safe_readable_paths(&p.operands)
         }),
         "cat" => parse_allowed_flags(
@@ -1143,7 +2070,7 @@ fn is_read_only_argv(argv: &[String]) -> bool {
             },
         )
         .is_some_and(|p| {
-            (!p.operands.is_empty() || p.has_version_or_help())
+            (!p.operands.is_empty() || piped_in || p.has_version_or_help())
                 && all_safe_readable_paths(&p.operands)
         }),
         "wc" => parse_allowed_flags(
@@ -1164,7 +2091,92 @@ fn is_read_only_argv(argv: &[String]) -> bool {
             },
         )
         .is_some_and(|p| {
-            (!p.operands.is_empty() || p.has_version_or_help())
+            (!p.operands.is_empty() || piped_in || p.has_version_or_help())
+                && all_safe_readable_paths(&p.operands)
+        }),
+        "sort" => parse_allowed_flags(
+            args,
+            &FlagSpec {
+                // Omit `-o`/`--output`, `--compress-program`, `--files0-from`, `-T`, and
+                // `--random-source` (file writes, command execution, or arbitrary file reads).
+                short_bool: "bcCdfghiMnrsuVz",
+                short_val: "kt",
+                long_bool: &[
+                    "--ignore-leading-blanks",
+                    "--dictionary-order",
+                    "--ignore-case",
+                    "--general-numeric-sort",
+                    "--human-numeric-sort",
+                    "--ignore-nonprinting",
+                    "--month-sort",
+                    "--numeric-sort",
+                    "--reverse",
+                    "--stable",
+                    "--unique",
+                    "--version-sort",
+                    "--zero-terminated",
+                    "--check",
+                    "--version",
+                    "--help",
+                ],
+                long_val: &["--key", "--field-separator"],
+                ..FlagSpec::default()
+            },
+        )
+        .is_some_and(|p| {
+            (!p.operands.is_empty() || piped_in || p.has_version_or_help())
+                && all_safe_readable_paths(&p.operands)
+        }),
+        "uniq" => parse_allowed_flags(
+            args,
+            &FlagSpec {
+                short_bool: "cdDiuz",
+                short_val: "fsw",
+                long_bool: &[
+                    "--count",
+                    "--repeated",
+                    "--all-repeated",
+                    "--ignore-case",
+                    "--unique",
+                    "--zero-terminated",
+                    "--version",
+                    "--help",
+                ],
+                long_val: &["--skip-fields", "--skip-chars", "--check-chars"],
+                long_eq_val: &["--all-repeated", "--group"],
+                ..FlagSpec::default()
+            },
+        )
+        .is_some_and(|p| {
+            // `uniq INPUT OUTPUT` writes to its second positional operand; allow at most one.
+            p.operands.len() <= 1
+                && (!p.operands.is_empty() || piped_in || p.has_version_or_help())
+                && all_safe_readable_paths(&p.operands)
+        }),
+        "cut" => parse_allowed_flags(
+            args,
+            &FlagSpec {
+                short_bool: "nsz",
+                short_val: "bcdf",
+                long_bool: &[
+                    "--complement",
+                    "--only-delimited",
+                    "--zero-terminated",
+                    "--version",
+                    "--help",
+                ],
+                long_val: &[
+                    "--bytes",
+                    "--characters",
+                    "--delimiter",
+                    "--fields",
+                    "--output-delimiter",
+                ],
+                ..FlagSpec::default()
+            },
+        )
+        .is_some_and(|p| {
+            (!p.operands.is_empty() || piped_in || p.has_version_or_help())
                 && all_safe_readable_paths(&p.operands)
         }),
         "readlink" => parse_allowed_flags(
@@ -1285,7 +2297,8 @@ fn is_read_only_argv(argv: &[String]) -> bool {
         )
         .is_some_and(|p| p.operands.is_empty()),
         "ps" => is_read_only_ps(args),
-        "grep" => is_read_only_grep(args),
+        "find" => is_read_only_find(args),
+        "grep" => is_read_only_grep(args, piped_in),
         "rg" => is_read_only_rg(args),
         "imp" => is_read_only_imp(args),
         "git" => is_read_only_git(args),
@@ -1356,7 +2369,151 @@ fn is_read_only_ps(args: &[String]) -> bool {
             .all(|o| !o.is_empty() && o.chars().all(|c| "auxwfjlh".contains(c)))
 }
 
-fn is_read_only_grep(args: &[String]) -> bool {
+fn is_signed_ascii_digits(raw: &str, allow_size_suffix: bool) -> bool {
+    let rest = raw
+        .strip_prefix('+')
+        .or_else(|| raw.strip_prefix('-'))
+        .unwrap_or(raw);
+    let digits = if allow_size_suffix {
+        rest.strip_suffix(['b', 'c', 'w', 'k', 'M', 'G', 'T', 'P'])
+            .unwrap_or(rest)
+    } else {
+        rest
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Strict allowlist for read-only `find` invocations. Explicitly excludes `-exec`, `-execdir`,
+/// `-ok`, `-okdir`, `-delete`, `-fprint*`, `-fprintf`, `-fls`, `-files0-from`, `-L`/`-follow`,
+/// and any unrecognized predicate or option.
+fn is_read_only_find(args: &[String]) -> bool {
+    if args.len() == 1 && is_version_or_help(&args[0]) {
+        return true;
+    }
+    let mut i = 0;
+    while i < args.len() && matches!(args[i].as_str(), "-P" | "-H" | "-E" | "-x") {
+        i += 1;
+    }
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a.starts_with('-') || matches!(a, "(" | ")" | "!" | ",") {
+            break;
+        }
+        if a.is_empty() || is_sensitive_path(a) {
+            return false;
+        }
+        i += 1;
+    }
+    let mut negated = false;
+    let mut dangling_op = false;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-not" => {
+                negated = !negated;
+                dangling_op = true;
+                i += 1;
+                continue;
+            }
+            "-a" | "-and" | "-o" | "-or" => {
+                if dangling_op {
+                    return false;
+                }
+                negated = false;
+                dangling_op = true;
+                i += 1;
+                continue;
+            }
+            "-prune" | "-print" | "-print0" | "-ls" | "-empty" | "-readable" | "-writable"
+            | "-executable" | "-xdev" | "-mount" | "-depth" | "-daystart" | "-nowarn"
+            | "-warn" | "-noleaf" | "-true" | "-false" | "-quit" | "-nouser" | "-nogroup" => {
+                i += 1;
+            }
+            "-maxdepth" | "-mindepth" => {
+                let Some(val) = args.get(i + 1).map(String::as_str) else {
+                    return false;
+                };
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                i += 2;
+            }
+            "-type" | "-xtype" => {
+                let Some(val) = args.get(i + 1).map(String::as_str) else {
+                    return false;
+                };
+                if val.is_empty() || !val.chars().all(|c| "bcdflpsD,".contains(c)) {
+                    return false;
+                }
+                i += 2;
+            }
+            "-mtime" | "-mmin" | "-atime" | "-amin" | "-ctime" | "-cmin" | "-links" | "-inum"
+            | "-uid" | "-gid" => {
+                let Some(val) = args.get(i + 1).map(String::as_str) else {
+                    return false;
+                };
+                if !is_signed_ascii_digits(val, false) {
+                    return false;
+                }
+                i += 2;
+            }
+            "-size" => {
+                let Some(val) = args.get(i + 1).map(String::as_str) else {
+                    return false;
+                };
+                if !is_signed_ascii_digits(val, true) {
+                    return false;
+                }
+                i += 2;
+            }
+            "-perm" => {
+                let Some(val) = args.get(i + 1).map(String::as_str) else {
+                    return false;
+                };
+                if val.is_empty()
+                    || !val.chars().all(|c| "+-/01234567ugoa=rwxXst,".contains(c))
+                {
+                    return false;
+                }
+                i += 2;
+            }
+            "-user" | "-group" | "-fstype" | "-regextype" => {
+                let Some(val) = args.get(i + 1).map(String::as_str) else {
+                    return false;
+                };
+                if val.is_empty() || val.starts_with('-') {
+                    return false;
+                }
+                i += 2;
+            }
+            "-newer" => {
+                let Some(val) = args.get(i + 1).map(String::as_str) else {
+                    return false;
+                };
+                if val.is_empty() || is_sensitive_path(val) {
+                    return false;
+                }
+                i += 2;
+            }
+            "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename" | "-regex"
+            | "-iregex" | "-lname" | "-ilname" => {
+                let Some(val) = args.get(i + 1).map(String::as_str) else {
+                    return false;
+                };
+                if val.is_empty() || (!negated && is_sensitive_path(val)) {
+                    return false;
+                }
+                i += 2;
+            }
+            _ => return false,
+        }
+        negated = false;
+        dangling_op = false;
+    }
+    !dangling_op
+}
+
+fn is_read_only_grep(args: &[String], piped_in: bool) -> bool {
     let Some(p) = parse_allowed_flags(
         args,
         &FlagSpec {
@@ -1421,8 +2578,8 @@ fn is_read_only_grep(args: &[String]) -> bool {
     } else {
         &p.operands[1..]
     };
-    // Require an explicit path (or recursive mode) so `grep` never hangs reading stdin.
-    (!path_ops.is_empty() || recursive) && all_safe_readable_paths(path_ops)
+    // Require an explicit path, recursive mode, or piped stdin so `grep` never hangs reading stdin.
+    (!path_ops.is_empty() || recursive || piped_in) && all_safe_readable_paths(path_ops)
 }
 
 fn is_read_only_rg(args: &[String]) -> bool {
@@ -2157,6 +3314,7 @@ mod tests {
                 AgentPermissionPolicy::AutoAllowInWorkspace,
                 "auto_allow_in_workspace",
             ),
+            (AgentPermissionPolicy::AutoAllowAll, "auto_allow_all"),
         ] {
             assert_eq!(variant.as_str(), wire);
             let encoded = serde_json::to_value(variant).unwrap();
@@ -2283,7 +3441,7 @@ mod tests {
             "cat << EOF",
             "cat <(ls)",
             "ls >(cat)",
-            "ls | cat",
+            "ls | sh",
             "which imp || curl https://example.com",
             "ls &",
             "ls &&& pwd",
@@ -2617,5 +3775,321 @@ mod tests {
             classify_shell_permission("edit_file", None, &json!({ "path": "a.rs" })),
             ShellPermissionMatch::NotShell
         );
+    }
+
+    #[test]
+    fn widened_read_only_pipelines_find_and_stderr_redirects() {
+        for cmd in [
+            "find ~ -maxdepth 3 -name 'impromptu' 2>/dev/null | head -n 20",
+            "find ~ -maxdepth 3 -name 'impromptu' -not -path '*/target/*' 2>/dev/null | head -n 20",
+            "find . -mindepth 1 -maxdepth 2 -type f -name '*.rs' -print",
+            "find src -type d -name 'target' -prune -o -type f -print",
+            "find . -not -path '*/.env' -name '*.toml'",
+            "find . -mtime -7 -size +1k -empty",
+            "find . 2> /dev/null",
+            "rg foo src | sort | uniq -c | head",
+            "rg -n foo src | sort -rn -k1,1 | uniq -c | head -n 10",
+            "git log --oneline -n 50 | wc -l",
+            "ls | cat",
+            "ls -la 2>&1 | head -n 5",
+            "git status 2>&1 | grep modified | cut -d ' ' -f 2",
+            "cat README.md | grep -i usage | tail -n 5",
+            "find . -maxdepth 2 -name '*.md' 2>/dev/null | sort && git status -s",
+            "sort README.md",
+            "uniq -c README.md",
+            "cut -f 1 README.md",
+            "find --version",
+        ] {
+            assert!(
+                is_provably_read_only_shell_command(cmd),
+                "expected widened read-only allow: {cmd}"
+            );
+        }
+
+        for cmd in [
+            // Adversarial find exec/delete/write/sensitive/unknown
+            "find . -exec rm {} +",
+            "find . -execdir echo hi ';'",
+            "find . -ok rm {} ';'",
+            "find . -okdir rm {} ';'",
+            "find . -delete",
+            "find . -fprint /tmp/pwn",
+            "find . -fprint0 /tmp/pwn",
+            "find . -fprintf /tmp/pwn '%p'",
+            "find . -fls /tmp/pwn",
+            "find . -files0-from /tmp/list",
+            "find . -L -name '*.rs'",
+            "find . -follow -name '*.rs'",
+            "find ~/.ssh -maxdepth 2",
+            "find . -name '.env'",
+            "find . -name '*.pem'",
+            "find . -name 'id_rsa'",
+            "find . -not -not -name '.env'",
+            "find . -newer .env",
+            "find . -maxdepth -1",
+            "find . -maxdepth",
+            "find . -not",
+            "find . -type z",
+            "find . -name '*.rs' extra_path",
+            // Redirection & pipe attacks
+            "ls > /tmp/pwn",
+            "ls >> /tmp/pwn",
+            "ls >/dev/null",
+            "ls 1>/dev/null",
+            "ls 3>/dev/null",
+            "ls 2>/tmp/err",
+            "echo hi 2>/tmp/out",
+            "ls 2> /tmp/out",
+            "ls 2>>/dev/null",
+            "ls 2>|/dev/null",
+            "ls 2>/dev/zero",
+            "ls 2>/dev/sda",
+            "ls 2>/dev/null2",
+            "ls 2>/dev/null/x",
+            "ls 2>/dev/null'x'",
+            "ls '2'>/dev/null",
+            "ls foo2>/dev/null",
+            "ls &>/dev/null",
+            "2>/dev/null",
+            "ls 2>&1",
+            "ls 2>&1 && pwd",
+            "ls 2>&1 | sh",
+            "ls 2>&2 | head",
+            "ls 2>&10 | head",
+            "ls 2>&- | head",
+            "ls 2>&1foo | head",
+            "ls 2>/dev/null 2>&1 | head",
+            "cat foo | sh",
+            "cat a | sh",
+            "ls | tee /tmp/pwn",
+            "ls | xargs rm",
+            "ls | bash",
+            "ls |& cat",
+            "ls || pwd",
+            "| ls",
+            "ls |",
+            "ls | | cat",
+            "ls | (cat)",
+            "ls | head -n $(id)",
+            "ls | tail -f",
+            "ls | sort -o /tmp/pwn",
+            "ls | sort --output=/tmp/pwn",
+            "ls | sort --compress-program=sh",
+            "ls | sort --files0-from=list",
+            "ls | sort -T /tmp/pwn",
+            "ls | uniq a /tmp/pwn",
+            "ls | uniq - /tmp/pwn",
+            "uniq a /tmp/pwn",
+            "sort",
+            "uniq",
+            "cut -f 1",
+            "head -n 5",
+            "wc -l",
+            "ls | cat .env",
+            "ls | wc --files0-from=-",
+            "ls | cat | cat | cat | cat | cat | cat | cat | cat",
+        ] {
+            assert!(
+                !is_provably_read_only_shell_command(cmd),
+                "expected widened read-only reject: {cmd}"
+            );
+        }
+
+        // Turbo policy enum variant must deserialize.
+        assert!(serde_json::from_value::<AgentPermissionPolicy>(json!("auto_allow_all")).is_ok());
+    }
+
+    #[test]
+    fn permission_rules_evaluation_precedence_expiry_and_validation() {
+        let now = 1_700_000_000_000i64;
+        let mk_rule = |id: &str,
+                       effect: RuleEffect,
+                       what: Vec<ActionMatcher>,
+                       where_scopes: Vec<ScopeMatcher>,
+                       when: RuleLifetime| PermissionRule {
+            id: id.into(),
+            effect,
+            what,
+            where_scopes,
+            when,
+            created_at_ms: now,
+            created_by: "human:owner".into(),
+        };
+        let sh = |cmd: &str, cwd: Option<&str>| {
+            ShellPermissionMatch::Shell(ShellInvocation {
+                command: cmd.into(),
+                cwd: cwd.map(str::to_string),
+            })
+        };
+        fn req_for(
+            shell: &ShellPermissionMatch,
+            door: DoorClass,
+            at: i64,
+        ) -> PermissionRuleRequest<'_> {
+            PermissionRuleRequest {
+                tool_name: "Bash",
+                door,
+                shell,
+                session_id: "asess-1",
+                workspace_root: Some(Path::new("/tmp/repo")),
+                channel: Some("main"),
+                thread_id: Some("msg-1"),
+                now_ms: at,
+            }
+        }
+
+        // 1. Opaque shell command labeled TwoWay by a runtime MUST still classify as OneWay and
+        //    NEVER match Read, TwoWay, or ShellPrefix Allow rules.
+        let opaque = sh("python3 -c 'print(1)'", None);
+        let destructive = sh("rm -rf /tmp/x", None);
+        let cargo_pub = sh("cargo publish", None);
+        let cargo_test = sh("cargo test -p impromptu_agents", None);
+        let cargo_chain = sh("cargo test && mkdir -p out", None);
+        let cargo_evil = sh("cargo-evil test", None);
+        let read_cmd = sh("git status -s", None);
+        let narrow_rules = vec![
+            mk_rule("r-read", RuleEffect::Allow, vec![ActionMatcher::Class(DoorClass::Read)], vec![], RuleLifetime::Always),
+            mk_rule("r-tw", RuleEffect::Allow, vec![ActionMatcher::Class(DoorClass::TwoWay)], vec![], RuleLifetime::Always),
+            mk_rule("r-pfx", RuleEffect::Allow, vec![ActionMatcher::ShellPrefix("cargo".into())], vec![], RuleLifetime::Always),
+            mk_rule("r-py", RuleEffect::Allow, vec![ActionMatcher::ShellPrefix("python3".into())], vec![], RuleLifetime::Always),
+        ];
+        assert_eq!(evaluate_permission_rules(&narrow_rules, &req_for(&opaque, DoorClass::TwoWay, now)), None);
+        assert_eq!(evaluate_permission_rules(&narrow_rules, &req_for(&destructive, DoorClass::OneWay, now)), None);
+        assert_eq!(evaluate_permission_rules(&narrow_rules, &req_for(&cargo_pub, DoorClass::TwoWay, now)), None);
+        assert_eq!(evaluate_permission_rules(&narrow_rules, &req_for(&ShellPermissionMatch::ShellUnparseable, DoorClass::TwoWay, now)), None);
+        assert_eq!(
+            evaluate_permission_rules(&narrow_rules, &req_for(&cargo_test, DoorClass::TwoWay, now))
+                .map(|m| m.rule_id),
+            Some("r-tw".into())
+        );
+        assert_eq!(
+            evaluate_permission_rules(&narrow_rules, &req_for(&read_cmd, DoorClass::TwoWay, now))
+                .map(|m| m.rule_id),
+            Some("r-read".into())
+        );
+
+        // ShellPrefix alone allows single simple Read/TwoWay matching argv prefix, never chains or cargo-evil.
+        let pfx_only = vec![mk_rule(
+            "r-cargo",
+            RuleEffect::Allow,
+            vec![ActionMatcher::ShellPrefix("cargo".into())],
+            vec![],
+            RuleLifetime::Always,
+        )];
+        assert!(evaluate_permission_rules(&pfx_only, &req_for(&cargo_test, DoorClass::TwoWay, now)).is_some());
+        assert!(evaluate_permission_rules(&pfx_only, &req_for(&cargo_chain, DoorClass::TwoWay, now)).is_none());
+        assert!(evaluate_permission_rules(&pfx_only, &req_for(&cargo_evil, DoorClass::TwoWay, now)).is_none());
+        assert!(evaluate_permission_rules(&pfx_only, &req_for(&cargo_pub, DoorClass::TwoWay, now)).is_none());
+
+        // 2. Explicit Any, empty `what`, Class(OneWay), ShellExact, and Tool DO match OneWay/opaque.
+        for (id, what) in [
+            ("any", vec![ActionMatcher::Any]),
+            ("empty", vec![]),
+            ("ow", vec![ActionMatcher::Class(DoorClass::OneWay)]),
+            ("exact", vec![ActionMatcher::ShellExact("python3 -c 'print(1)'".into())]),
+            ("tool", vec![ActionMatcher::Tool("bash".into())]),
+        ] {
+            let r = vec![mk_rule(id, RuleEffect::Allow, what, vec![], RuleLifetime::Always)];
+            assert_eq!(
+                evaluate_permission_rules(&r, &req_for(&opaque, DoorClass::TwoWay, now)),
+                Some(PermissionRuleMatch { rule_id: id.into(), effect: RuleEffect::Allow }),
+                "case {id}"
+            );
+        }
+
+        // 3. Deny ALWAYS beats Allow regardless of ordering (including compound ShellPrefix deny).
+        let allow_then_deny = vec![
+            mk_rule("allow-all", RuleEffect::Allow, vec![ActionMatcher::Any], vec![], RuleLifetime::Always),
+            mk_rule("deny-rm", RuleEffect::Deny, vec![ActionMatcher::ShellPrefix("rm".into())], vec![], RuleLifetime::Always),
+        ];
+        assert_eq!(
+            evaluate_permission_rules(&allow_then_deny, &req_for(&sh("echo ok; rm -rf /tmp/x", None), DoorClass::OneWay, now)),
+            Some(PermissionRuleMatch { rule_id: "deny-rm".into(), effect: RuleEffect::Deny })
+        );
+        assert_eq!(
+            evaluate_permission_rules(&allow_then_deny, &req_for(&sh("/bin/rm -rf /tmp/x; echo hi", None), DoorClass::OneWay, now)),
+            Some(PermissionRuleMatch { rule_id: "deny-rm".into(), effect: RuleEffect::Deny })
+        );
+        assert_eq!(
+            evaluate_permission_rules(&allow_then_deny, &req_for(&cargo_test, DoorClass::TwoWay, now)),
+            Some(PermissionRuleMatch { rule_id: "allow-all".into(), effect: RuleEffect::Allow })
+        );
+        // Deny Class(OneWay) does not block TwoWay.
+        let deny_ow = vec![
+            mk_rule("allow-all", RuleEffect::Allow, vec![ActionMatcher::Any], vec![], RuleLifetime::Always),
+            mk_rule("deny-ow", RuleEffect::Deny, vec![ActionMatcher::Class(DoorClass::OneWay)], vec![], RuleLifetime::Always),
+        ];
+        assert_eq!(
+            evaluate_permission_rules(&deny_ow, &req_for(&destructive, DoorClass::OneWay, now))
+                .map(|m| m.effect),
+            Some(RuleEffect::Deny)
+        );
+        assert_eq!(
+            evaluate_permission_rules(&deny_ow, &req_for(&cargo_test, DoorClass::TwoWay, now))
+                .map(|m| m.effect),
+            Some(RuleEffect::Allow)
+        );
+
+        // 4. Multiple `where_scopes` are AND'd; PathPrefix is component-wise and blocks `..` escape.
+        let scoped = vec![mk_rule(
+            "r-scoped",
+            RuleEffect::Allow,
+            vec![ActionMatcher::Class(DoorClass::TwoWay)],
+            vec![
+                ScopeMatcher::PathPrefix("/tmp/repo/sub".into()),
+                ScopeMatcher::Workspace("/tmp/repo".into()),
+                ScopeMatcher::Channel("#MAIN".into()),
+                ScopeMatcher::Thread("node:msg-1".into()),
+            ],
+            RuleLifetime::Always,
+        )];
+        let in_sub = sh("mkdir -p ok", Some("sub"));
+        let escape_sub = sh("mkdir -p ../other", Some("sub"));
+        let sibling = sh("mkdir -p ok", Some("/tmp/repo/sub2"));
+        assert!(evaluate_permission_rules(&scoped, &req_for(&in_sub, DoorClass::TwoWay, now)).is_some());
+        assert!(evaluate_permission_rules(&scoped, &req_for(&escape_sub, DoorClass::TwoWay, now)).is_none());
+        assert!(evaluate_permission_rules(&scoped, &req_for(&sibling, DoorClass::TwoWay, now)).is_none());
+        let mut wrong_ch = req_for(&in_sub, DoorClass::TwoWay, now);
+        wrong_ch.channel = Some("other");
+        assert!(evaluate_permission_rules(&scoped, &wrong_ch).is_none());
+        let mut wrong_th = req_for(&in_sub, DoorClass::TwoWay, now);
+        wrong_th.thread_id = Some("msg-2");
+        assert!(evaluate_permission_rules(&scoped, &wrong_th).is_none());
+
+        // 5. Lifetimes: Once never matches, Session checks exact sid, Until expires strictly at `now >= exp`.
+        let once_r = vec![mk_rule("r-once", RuleEffect::Allow, vec![ActionMatcher::Any], vec![], RuleLifetime::Once)];
+        assert!(evaluate_permission_rules(&once_r, &req_for(&cargo_test, DoorClass::TwoWay, now)).is_none());
+        assert!(once_r[0].validate_persisted().is_err());
+
+        let sess_r = vec![mk_rule("r-sess", RuleEffect::Allow, vec![ActionMatcher::Any], vec![], RuleLifetime::Session("asess-1".into()))];
+        assert!(evaluate_permission_rules(&sess_r, &req_for(&cargo_test, DoorClass::TwoWay, now)).is_some());
+        let mut other_sess = req_for(&cargo_test, DoorClass::TwoWay, now);
+        other_sess.session_id = "asess-2";
+        assert!(evaluate_permission_rules(&sess_r, &other_sess).is_none());
+
+        let until_r = vec![mk_rule("r-until", RuleEffect::Allow, vec![ActionMatcher::Any], vec![], RuleLifetime::Until(now + 1000))];
+        assert!(evaluate_permission_rules(&until_r, &req_for(&cargo_test, DoorClass::TwoWay, now + 999)).is_some());
+        assert!(evaluate_permission_rules(&until_r, &req_for(&cargo_test, DoorClass::TwoWay, now + 1000)).is_none());
+        assert!(evaluate_permission_rules(&until_r, &req_for(&cargo_test, DoorClass::TwoWay, now + 5000)).is_none());
+
+        // 6. Wire serde round-trip & strict validation.
+        let doc = PermissionRulesDoc {
+            schema_version: PERMISSION_RULES_SCHEMA_VERSION,
+            default_policy: Some(AgentPermissionPolicy::AutoAllowAll),
+            rules: vec![scoped[0].clone(), until_r[0].clone()],
+        };
+        let encoded = serde_json::to_value(&doc).unwrap();
+        assert!(encoded["rules"][0].get("where").is_some());
+        assert!(encoded["rules"][0].get("where_scopes").is_none());
+        assert_eq!(PermissionRulesDoc::from_value(&encoded).unwrap(), doc);
+        assert!(PermissionRulesDoc::from_value(&json!({ "schema_version": 2, "rules": [] })).is_err());
+        assert!(PermissionRulesDoc::from_value(&json!({ "schema_version": 1, "rules": [], "extra": 1 })).is_err());
+        assert!(PermissionRulesDoc::from_value(&json!({ "body_truncated": true })).is_err());
+        let mut bad_author = scoped[0].clone();
+        bad_author.created_by = "agent:lead".into();
+        assert!(bad_author.validate_persisted().is_err());
+        assert!(mk_rule("bad-root", RuleEffect::Allow, vec![], vec![ScopeMatcher::PathPrefix("/".into())], RuleLifetime::Always).validate_persisted().is_err());
+        assert!(mk_rule("bad-rel", RuleEffect::Allow, vec![], vec![ScopeMatcher::PathPrefix("rel/dir".into())], RuleLifetime::Always).validate_persisted().is_err());
+        assert!(mk_rule("bad-pfx", RuleEffect::Allow, vec![ActionMatcher::ShellPrefix("cargo && rm".into())], vec![], RuleLifetime::Always).validate_persisted().is_err());
     }
 }

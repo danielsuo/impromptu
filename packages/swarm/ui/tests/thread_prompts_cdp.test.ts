@@ -598,15 +598,14 @@ describe('Swarm Chat Thread inline permission card, 90s stall banner & omnibox c
     `);
     assert.equal(permInfo.count, 1);
     assert.deepEqual(permInfo.ids, ['inb-1']);
-    assert.equal(permInfo.title, 'lead wants to run:');
+    assert.equal(permInfo.title, 'lead · shell');
     assert.equal(permInfo.cmd, 'which imp gcloud');
     assert.match(permInfo.timer1, /^\d+s left$/);
     assert.notEqual(permInfo.timer2, permInfo.timer1, 'countdown timer must tick live');
     assert.equal(permInfo.sameBtn, true, 'timer tick must preserve button DOM identity');
     assert.equal(permInfo.omniOverlapsThreadX, true, 'floating omnibox must horizontally overlap thread drawer');
     assert.deepEqual(permInfo.buttons, [
-      { action: 'allow-once', optionId: 'allow_once', text: 'Allow once', occluded: false },
-      { action: 'allow-session', optionId: 'always_allow', text: 'Allow session', occluded: false },
+      { action: 'allow-once', optionId: 'allow_once', text: 'Allow', occluded: false },
       { action: 'deny', optionId: 'deny', text: 'Deny', occluded: false },
     ]);
     assert.equal(permInfo.stallHidden, true, 'implicit 90s stall banner stays suppressed while permission card is shown');
@@ -624,15 +623,72 @@ describe('Swarm Chat Thread inline permission card, 90s stall banner & omnibox c
       for (const [sel, px] of Object.entries(ov)) assert.equal(px, 0, `${w}x${h} ${scheme} perm overflow on ${sel}: ${px}px`);
       if (mob) {
         const smallBar = await ev<Array<{ action: string; w: number; h: number }>>(`
-          return [...document.querySelectorAll('.swarm-approval-bar imp-button:not([hidden])')].map((b) => {
+          return [...document.querySelectorAll('.swarm-approval-bar imp-button:not([hidden]), .swarm-thread-perm imp-button:not([hidden]), .swarm-thread-perm .stp-sc-tog:not([hidden])')].map((b) => {
             const r = b.getBoundingClientRect();
             return { action: b.dataset.action || '', w: Math.round(r.width), h: Math.round(r.height) };
           }).filter((x) => x.w < 44 || x.h < 44);
         `);
-        assert.deepEqual(smallBar, [], `${w}x${h} ${scheme} approval bar hit targets < 44px`);
+        assert.deepEqual(smallBar, [], `${w}x${h} ${scheme} approval bar/card hit targets < 44px`);
       }
       await shot(`${w}x${h}_${scheme}_perm`);
     }
+
+    // 1b. Calm v2 `once ▾` expands 3 flat borderless What/Where/When rows, updates CTA to `Allow & save`,
+    //     and resets cleanly back to `Allow` when `once` is re-selected.
+    await setVp(390, 844, true, 'dark');
+    const scopeInfo = await ev<{
+      initialTog: string;
+      initialHidden: boolean;
+      rows: string[];
+      widenedTog: string;
+      widenedAllow: string;
+      smallOpts: Array<{ v: string; w: number; h: number }>;
+      resetTog: string;
+      resetAllow: string;
+    }>(`
+      const T = window.__tp;
+      const card = document.querySelector('[data-part="thread-permission-card"]');
+      const tog = card.querySelector('[data-action="toggle-scope"]');
+      const panel = card.querySelector('[data-part="permission-scope-panel"]');
+      const allow = card.querySelector('[data-action="allow-once"]');
+      const initialTog = tog.textContent.trim();
+      const initialHidden = panel.hidden;
+      tog.click();
+      card.querySelector('[data-scope-axis="what"][data-value="two_way"]').click();
+      card.querySelector('[data-scope-axis="where"][data-value="everywhere"]').click();
+      card.querySelector('[data-scope-axis="when"][data-value="always"]').click();
+      await T.settle(20);
+      const rows = [...panel.querySelectorAll('.stp-sc-lbl')].map((e) => e.textContent.trim());
+      const widenedTog = tog.textContent.trim();
+      const widenedAllow = allow.textContent.trim();
+      const smallOpts = [...panel.querySelectorAll('.stp-sc-opt')].map((b) => {
+        const r = b.getBoundingClientRect();
+        return { v: b.dataset.value || '', w: Math.round(r.width), h: Math.round(r.height) };
+      }).filter((x) => x.w < 44 || x.h < 44);
+      return { initialTog, initialHidden, rows, widenedTog, widenedAllow, smallOpts, resetTog: '', resetAllow: '' };
+    `);
+    assert.equal(scopeInfo.initialTog, 'once ▾');
+    assert.equal(scopeInfo.initialHidden, true);
+    assert.deepEqual(scopeInfo.rows, ['What', 'Where', 'When']);
+    assert.equal(scopeInfo.widenedTog, 'two-way · everywhere · always ▴');
+    assert.equal(scopeInfo.widenedAllow, 'Allow & save');
+    assert.deepEqual(scopeInfo.smallOpts, [], 'mobile scope option hit targets < 44px');
+    const expOv = await checkOverflow();
+    for (const [sel, px] of Object.entries(expOv)) assert.equal(px, 0, `390x844 expanded scope overflow on ${sel}: ${px}px`);
+    await shot('390x844_dark_perm_expanded');
+    const scopeReset = await ev<{ tog: string; allow: string; hidden: boolean }>(`
+      const T = window.__tp;
+      const card = document.querySelector('[data-part="thread-permission-card"]');
+      card.querySelector('[data-scope-axis="when"][data-value="once"]').click();
+      card.querySelector('[data-action="toggle-scope"]').click();
+      await T.settle(20);
+      return {
+        tog: card.querySelector('[data-action="toggle-scope"]').textContent.trim(),
+        allow: card.querySelector('[data-action="allow-once"]').textContent.trim(),
+        hidden: card.querySelector('[data-part="permission-scope-panel"]').hidden,
+      };
+    `);
+    assert.deepEqual(scopeReset, { tog: 'once ▾', allow: 'Allow', hidden: true });
 
     // 2. Click Allow once (verify pending/disabled + double-click guard + exact RPC + instant removal).
     await setVp(1440, 900, false, 'dark');

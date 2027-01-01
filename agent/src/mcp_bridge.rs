@@ -116,6 +116,7 @@ const RESERVED_SYSTEM_NODE_KINDS: &[&str] = &[
     NODE_KIND_AGENT_CHECKPOINT,
     INBOX_NODE_KIND,
     NODE_KIND_CRON_TRIGGER,
+    crate::permission_policy::PERMISSION_RULES_TAG,
 ];
 
 const ALLOWED_TASK_STATUSES: &[&str] = &[
@@ -1628,12 +1629,35 @@ async fn authorize_mcp_tool(
         .always_ask_tools
         .iter()
         .any(|t| t == &qualified);
-    let eval = if force_ask {
-        PolicyEvaluation::RequiresInbox
-    } else {
-        state
-            .inbox
-            .evaluate_policy(&state.session_id, &state.tool_policy, &req)
+    let raw_eval = {
+        let inbox = state.inbox.clone();
+        let sid = state.session_id.clone();
+        let pol = state.tool_policy.clone();
+        let req_c = req.clone();
+        let tid_c = turn_id.clone();
+        let cwd_c = state.cwd.clone();
+        crate::run_store_blocking(move || {
+            let ws = (!cwd_c.trim().is_empty()).then(|| Path::new(cwd_c.as_str()));
+            Ok(inbox.evaluate_policy_in_context(
+                &sid,
+                &pol,
+                &req_c,
+                crate::inbox_broker::PolicyEvalContext {
+                    workspace_root: ws,
+                    turn_id: tid_c.as_deref(),
+                    fallback_thread_id: None,
+                },
+            ))
+        })
+        .await
+        .map_err(|e| (JSONRPC_INTERNAL_ERROR, format!("evaluate tool policy: {e}")))?
+    };
+    let eval = match raw_eval {
+        PolicyEvaluation::Immediate(d) if d.verdict == InteractionVerdict::Deny => {
+            PolicyEvaluation::Immediate(d)
+        }
+        _ if force_ask => PolicyEvaluation::RequiresInbox,
+        other => other,
     };
 
     let eval = match eval {
