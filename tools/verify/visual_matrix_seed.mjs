@@ -6,6 +6,280 @@
 export const SEED_STORE_UID = 'uid-crawler-1';
 export const SEED_SCHEMA_VERSION = 7;
 export const SEED_SEQ = 18;
+export const VISUAL_MATRIX_EPOCH_ISO = '2026-12-31T18:00:00.000Z';
+export const VISUAL_MATRIX_EPOCH_MS = Date.parse(VISUAL_MATRIX_EPOCH_ISO);
+export const VISUAL_MATRIX_TIMEZONE = 'UTC';
+export const VISUAL_MATRIX_LOCALE = 'en-US';
+
+// Self-contained document-start clock/TZ/locale shim shared byte-for-byte by
+// Web CDP (Page.addScriptToEvaluateOnNewDocument) and iOS WKWebView
+// (WKUserScript .atDocumentStart, extracted between the BEGIN/END markers).
+// Leaves performance.now(), timers, rAF, and CSS animations untouched.
+// BEGIN_VISUAL_MATRIX_CLOCK_SHIM
+function installVisualMatrixClock(epochMs, timeZone, locale) {
+  const guard = Symbol.for('imp.visualMatrixClock');
+  if (globalThis[guard]) return;
+  Object.defineProperty(globalThis, guard, { value: true });
+
+  const RealDate = globalThis.Date;
+  const dp = RealDate.prototype;
+  const pinUtc = timeZone === 'UTC';
+
+  const withLoc = (locs) => (
+    locs === undefined || (Array.isArray(locs) && locs.length === 0) ? locale : locs
+  );
+  const withTz = (opts) => {
+    if (!timeZone) return opts;
+    if (opts == null) return { timeZone };
+    return opts.timeZone === undefined ? { ...opts, timeZone } : opts;
+  };
+
+  if (pinUtc) {
+    dp.getTimezoneOffset = function () {
+      return Number.isNaN(this.getTime()) ? NaN : 0;
+    };
+    for (const part of ['FullYear', 'Month', 'Date', 'Day', 'Hours', 'Minutes', 'Seconds', 'Milliseconds']) {
+      dp['get' + part] = dp['getUTC' + part];
+    }
+    for (const part of ['FullYear', 'Month', 'Date', 'Hours', 'Minutes', 'Seconds', 'Milliseconds']) {
+      dp['set' + part] = dp['setUTC' + part];
+    }
+    const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const fmtYear = (y) => (y < 0 ? '-' + String(-y).padStart(4, '0') : String(y).padStart(4, '0'));
+    dp.toDateString = function () {
+      if (Number.isNaN(this.getTime())) return 'Invalid Date';
+      return `${DAYS[this.getUTCDay()]} ${MONTHS[this.getUTCMonth()]} ${pad2(this.getUTCDate())} ${fmtYear(this.getUTCFullYear())}`;
+    };
+    dp.toTimeString = function () {
+      if (Number.isNaN(this.getTime())) return 'Invalid Date';
+      return `${pad2(this.getUTCHours())}:${pad2(this.getUTCMinutes())}:${pad2(this.getUTCSeconds())} GMT+0000 (Coordinated Universal Time)`;
+    };
+    dp.toString = function () {
+      if (Number.isNaN(this.getTime())) return 'Invalid Date';
+      return `${this.toDateString()} ${this.toTimeString()}`;
+    };
+  }
+
+  for (const method of ['toLocaleString', 'toLocaleDateString', 'toLocaleTimeString']) {
+    const orig = dp[method];
+    if (typeof orig === 'function') {
+      dp[method] = function (locs, opts) {
+        return orig.call(this, withLoc(locs), withTz(opts));
+      };
+    }
+  }
+  const origNumLocale = Number.prototype.toLocaleString;
+  if (typeof origNumLocale === 'function') {
+    Number.prototype.toLocaleString = function (locs, opts) {
+      return origNumLocale.call(this, withLoc(locs), opts);
+    };
+  }
+
+  const wrapIntl = (name, injectTz, allowCall) => {
+    const Orig = globalThis.Intl && globalThis.Intl[name];
+    if (typeof Orig !== 'function') return;
+    function Wrapped(locs, opts) {
+      const resolvedLocs = withLoc(locs);
+      const resolvedOpts = injectTz ? withTz(opts) : opts;
+      if (!new.target) {
+        if (!allowCall) return Orig(resolvedLocs, resolvedOpts);
+        return new Orig(resolvedLocs, resolvedOpts);
+      }
+      return Reflect.construct(
+        Orig,
+        [resolvedLocs, resolvedOpts],
+        new.target === Wrapped ? Orig : new.target,
+      );
+    }
+    Wrapped.prototype = Orig.prototype;
+    Object.setPrototypeOf(Wrapped, Orig);
+    Object.defineProperty(Wrapped, 'name', { value: name, configurable: true });
+    globalThis.Intl[name] = Wrapped;
+  };
+  wrapIntl('DateTimeFormat', true, true);
+  wrapIntl('NumberFormat', false, true);
+  wrapIntl('RelativeTimeFormat', false, false);
+
+  function FixedDate(...args) {
+    if (!new.target) return new RealDate(epochMs).toString();
+    const target = new.target === FixedDate ? RealDate : new.target;
+    if (args.length === 0) return Reflect.construct(RealDate, [epochMs], target);
+    if (args.length >= 2 && pinUtc) return Reflect.construct(RealDate, [RealDate.UTC(...args)], target);
+    return Reflect.construct(RealDate, args, target);
+  }
+  FixedDate.prototype = dp;
+  dp.constructor = FixedDate;
+  Object.setPrototypeOf(FixedDate, RealDate);
+  FixedDate.now = () => epochMs;
+  FixedDate.parse = RealDate.parse;
+  FixedDate.UTC = RealDate.UTC;
+  Object.defineProperty(FixedDate, 'name', { value: 'Date', configurable: true });
+  Object.defineProperty(FixedDate, 'length', { value: 7, configurable: true });
+  globalThis.Date = FixedDate;
+}
+// END_VISUAL_MATRIX_CLOCK_SHIM
+
+export function buildDeterministicClockScript(
+  epochMs = VISUAL_MATRIX_EPOCH_MS,
+  timeZone = VISUAL_MATRIX_TIMEZONE,
+  locale = VISUAL_MATRIX_LOCALE,
+) {
+  return `(${installVisualMatrixClock.toString()})(${JSON.stringify(epochMs)}, ${JSON.stringify(timeZone)}, ${JSON.stringify(locale)});`;
+}
+
+// Self-contained bounded DOM/font/image/layout/animation settle helper shared
+// by Web CDP (via .toString() injection) and iOS WKWebView (via ESM import).
+export async function waitForVisualSettle(root, opts = {}) {
+  const timeoutMs = typeof opts.timeoutMs === 'number' ? opts.timeoutMs : 1000;
+  const fontsTimeoutMs = typeof opts.fontsTimeoutMs === 'number' ? opts.fontsTimeoutMs : 1000;
+  const animTimeoutMs = typeof opts.animTimeoutMs === 'number' ? opts.animTimeoutMs : 500;
+  const rafTimeoutMs = typeof opts.rafTimeoutMs === 'number' ? opts.rafTimeoutMs : 100;
+  const observeTarget = opts.includeBody ? document.body : (root || document.body);
+  const getInFlight = typeof opts.getInFlight === 'function'
+    ? opts.getInFlight
+    : () => (typeof globalThis.__impMatrixInFlight === 'number' ? globalThis.__impMatrixInFlight : 0);
+
+  const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+  const raf = () => new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (!done) {
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      }
+    };
+    const timer = setTimeout(finish, rafTimeoutMs);
+    requestAnimationFrame(finish);
+  });
+  const raf2 = async () => { await raf(); await raf(); };
+
+  const layoutSig = () => {
+    const de = document.documentElement;
+    if (!root) return `${de.scrollWidth}x${de.scrollHeight}`;
+    const r = root.getBoundingClientRect();
+    return [
+      Math.round(r.width),
+      Math.round(r.height),
+      root.scrollWidth,
+      root.scrollHeight,
+      de.scrollWidth,
+      de.scrollHeight,
+      root.childElementCount,
+      (root.textContent || '').length,
+    ].join(':');
+  };
+
+  if (document.fonts && document.fonts.ready) {
+    await Promise.race([
+      Promise.resolve(document.fonts.ready).catch(() => {}),
+      delay(fontsTimeoutMs),
+    ]);
+  }
+
+  const deadline = performance.now() + timeoutMs;
+  let mutated = false;
+  const mo = observeTarget && typeof MutationObserver === 'function'
+    ? new MutationObserver(() => { mutated = true; })
+    : null;
+  if (mo) {
+    mo.observe(observeTarget, { childList: true, subtree: true, characterData: true, attributes: true });
+  }
+  try {
+    let prevSig = layoutSig();
+    let stableFrames = 0;
+    while (performance.now() < deadline && stableFrames < 2) {
+      mutated = false;
+      await raf();
+      const pendingImgs = observeTarget
+        ? [...observeTarget.querySelectorAll('img')].some(
+            (img) => img.getAttribute('src') && img.loading !== 'lazy' && !img.complete,
+          )
+        : false;
+      const sig = layoutSig();
+      if (!mutated && !pendingImgs && getInFlight() <= 0 && sig === prevSig) {
+        stableFrames += 1;
+      } else {
+        stableFrames = 0;
+        prevSig = sig;
+      }
+    }
+  } finally {
+    if (mo) mo.disconnect();
+  }
+
+  if (root && typeof root.getAnimations === 'function') {
+    const anims = root.getAnimations({ subtree: true }).filter((a) => {
+      const t = a.effect?.getComputedTiming?.();
+      return t && Number.isFinite(t.endTime) && t.endTime < 2000;
+    });
+    if (anims.length > 0) {
+      await Promise.race([
+        Promise.allSettled(anims.map((a) => a.finished)),
+        delay(animTimeoutMs),
+      ]);
+    }
+  }
+
+  await raf2();
+}
+
+// Self-contained extractor for visible rendered clock/relative/date strings so
+// consecutive Web and iOS runs can assert zero timestamp drift directly.
+export function extractRenderedTimestamps(root, opts = {}) {
+  const scope = opts.includeBody ? document.body : root;
+  const maxItems = typeof opts.maxItems === 'number' ? opts.maxItems : 64;
+  if (!scope) return [];
+  const isVis = (el) => {
+    if (!el || el.hidden || el.closest('[hidden], [aria-hidden="true"]')) return false;
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const out = [];
+  const seenTimeEls = new Set();
+  for (const el of scope.querySelectorAll('time')) {
+    if (out.length >= maxItems) break;
+    if (!isVis(el)) continue;
+    const txt = (el.textContent || '').trim();
+    if (txt) {
+      seenTimeEls.add(el);
+      out.push(txt);
+    }
+  }
+  const unit = '(?:s|sec\\.?|seconds?|m|min\\.?|minutes?|h|hr\\.?|hours?|d|days?|mo\\.?|months?|y|yr\\.?|years?)';
+  const tokenRe = new RegExp(
+    [
+      '\\b\\d{4}-\\d{2}-\\d{2}(?:T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?Z?)?\\b',
+      '\\b\\d{1,2}:\\d{2}(?::\\d{2})?(?:[\\s\\u00a0\\u202f]*(?:AM|PM))?\\b',
+      `\\b\\d+\\s*${unit}\\s+ago\\b`,
+      `\\bin\\s+\\d+\\s*${unit}(?!\\w)`,
+      '\\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\\s+\\d{1,2}(?:,\\s*\\d{4})?\\b',
+      '\\b(?:just\\s+now|yesterday|today|tomorrow)\\b',
+    ].join('|'),
+    'gi',
+  );
+  const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+  let node;
+  while (out.length < maxItems && (node = walker.nextNode())) {
+    const p = node.parentElement;
+    if (!p || /^(?:SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(p.tagName)) continue;
+    const timeAncestor = p.closest('time');
+    if (timeAncestor && seenTimeEls.has(timeAncestor)) continue;
+    const txt = (node.nodeValue || '').trim();
+    if (!txt) continue;
+    const matches = txt.match(tokenRe);
+    if (!matches || !isVis(p)) continue;
+    for (const m of matches) {
+      if (out.length >= maxItems) break;
+      out.push(m);
+    }
+  }
+  return out;
+}
 
 const HTML_MIME = 'text/html; charset=utf-8';
 const SVG_MIME = 'image/svg+xml';
@@ -240,8 +514,39 @@ function buildComputerFrameHtml({ nonce, scheme, assetBase, computerUiBase, fram
       const snap = ${snapJson};
       let port = null;
       let isReady = false;
+      let settling = false;
+      let readySent = false;
       const sendReady = () => {
-        if (port) port.postMessage({ type: 'ready', height: Math.max(480, document.documentElement.scrollHeight || 480) });
+        if (!port || readySent) return;
+        readySent = true;
+        port.postMessage({ v: 1, type: 'frame.resize', height: Math.max(480, document.documentElement.scrollHeight || 480) });
+        port.postMessage({ v: 1, type: 'frame.ready' });
+      };
+      const settleAndReady = () => {
+        if (isReady || settling) { if (isReady) sendReady(); return; }
+        settling = true;
+        const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+        const raf = () => new Promise((r) => {
+          const t = setTimeout(r, 100);
+          requestAnimationFrame(() => { clearTimeout(t); r(); });
+        });
+        (async () => {
+          const end = performance.now() + 1000;
+          while (performance.now() < end) {
+            const txt = (document.body && document.body.textContent) || '';
+            const imgs = [...document.querySelectorAll('img')].filter((img) => img.getAttribute('src'));
+            const imgsReady = imgs.length > 0 && imgs.every((img) => img.complete);
+            if ((txt.includes('https://example.test/releases/v1.2.0') || txt.includes('012345')) && imgsReady) break;
+            await raf();
+          }
+          if (document.fonts && document.fonts.ready) {
+            await Promise.race([Promise.resolve(document.fonts.ready).catch(() => {}), delay(500)]);
+          }
+          await raf();
+          await raf();
+          isReady = true;
+          sendReady();
+        })();
       };
       const applyScheme = (s) => {
         if (s === 'light' || s === 'dark') {
@@ -263,11 +568,14 @@ function buildComputerFrameHtml({ nonce, scheme, assetBase, computerUiBase, fram
           if (isReady) sendReady();
         }
       });
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ v: 1, type: 'frame.hello', initNonce: nonce }, '*');
+      }
       window.impFrame = {
         ready: Promise.resolve(true),
         params: { session: 'cs-0123456789ab' },
         availability: { status: 'ready' },
-        notifyReady() { isReady = true; sendReady(); return true; },
+        notifyReady() { settleAndReady(); return true; },
         reportError(detail) {
           const el = document.getElementById('imp-frame-root') || document.body;
           el.textContent = 'Computer watch (cs-0123456789ab): ' + String(detail);
@@ -296,7 +604,7 @@ function buildComputerFrameHtml({ nonce, scheme, assetBase, computerUiBase, fram
 </html>`;
 }
 
-export function buildSeedDrafts(now) {
+export function buildSeedDrafts(now = VISUAL_MATRIX_EPOCH_MS) {
   return [
     {
       key: 'omni:draft-1',
@@ -322,7 +630,7 @@ export function buildSeedDrafts(now) {
 export function createSeededApi(options) {
   const sha = options.sha;
   const mvpManifest = options.mvpManifest;
-  const now = typeof options.now === 'number' ? options.now : Date.now();
+  const now = typeof options.now === 'number' ? options.now : VISUAL_MATRIX_EPOCH_MS;
   const uiVersion = options.uiVersion || 'crawler-v1';
   const instanceId = options.instanceId || 'crawler-inst';
   const frameUrlPrefix = options.frameUrlPrefix || '';

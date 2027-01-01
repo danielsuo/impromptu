@@ -9,6 +9,9 @@ import XCTest
 
 private struct VisualMatrixManifest: Decodable {
     let schema_version: Int
+    let seed_epoch_ms: Int64
+    let timezone: String
+    let locale: String
     let ios_modes: [String]
     let views: [VisualMatrixView]
 }
@@ -38,7 +41,30 @@ private struct MatrixCellAudit: Decodable {
     let navMode: String
     let innerWidth: Int
     let innerHeight: Int
+    let route: String
+    let settleMs: Int
+    let timestamps: [String]
     let error: String?
+}
+
+private struct MatrixClockProbe: Decodable {
+    let seedEpochMs: Int64
+    let seedTimezone: String
+    let seedLocale: String
+    let nowBefore: Int64
+    let nowAfter: Int64
+    let ctor0: Int64
+    let ctorMs: Int64
+    let ctorParts: String
+    let ctorUndefNaN: Bool
+    let parsed: Int64
+    let utc: Int64
+    let isInst: Bool
+    let tzOff: Int
+    let tz: String
+    let locale: String
+    let explicitTz: String
+    let perfDelta: Double
 }
 
 private struct MatrixModeSpec {
@@ -59,9 +85,13 @@ private struct CapturedTile {
 }
 
 private struct MatrixCellRecord: Encodable {
+    let view_id: String
     let view: String
     let page: String
     let plugin: String
+    let route: String
+    let settle_ms: Int
+    let timestamps: [String]
     let title: String
     let mode: String
     let width: Int
@@ -91,6 +121,9 @@ private struct MatrixIndexReport: Encodable {
     let device: String
     let os_version: String
     let asset_manifest_hash: String
+    let seed_epoch_ms: Int64
+    let timezone: String
+    let locale: String
     let pages_total: Int
     let views_total: Int
     let pages: [String]
@@ -596,10 +629,17 @@ final class VisualMatrixTests: XCTestCase {
             as: UTF8.self
         ).replacingOccurrences(of: "<", with: "\\u003c")
 
+        let seedData = try Data(contentsOf: seedURL)
+        let clockScript = try Self.makeDeterministicClockScript(
+            seedSource: String(decoding: seedData, as: UTF8.self),
+            epochMs: manifest.seed_epoch_ms,
+            timeZone: manifest.timezone,
+            locale: manifest.locale
+        )
         let server = try LoopbackAssetServer(
             bundleRoot: bundleRoot,
             assetHash: assetHash,
-            seedJS: Data(contentsOf: seedURL)
+            seedJS: seedData
         )
         let port = try await server.start()
         defer { server.stop() }
@@ -638,6 +678,7 @@ final class VisualMatrixTests: XCTestCase {
             ),
             enableOfflineBootGuard: false
         )
+        ucc.addUserScript(WKUserScript(source: clockScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         ucc.addUserScript(WKUserScript(source: bootstrap, injectionTime: .atDocumentStart, forMainFrameOnly: true))
 
         let config = WebViewShell.makeConfiguration(dataStore: .nonPersistent(), userContentController: ucc)
@@ -695,6 +736,53 @@ final class VisualMatrixTests: XCTestCase {
         let runtimePagesRaw = try XCTUnwrap(runtimePagesVal as? String)
         let runtimePages = try JSONDecoder().decode([String].self, from: Data(runtimePagesRaw.utf8))
         XCTAssertEqual(runtimePages, sortedPages, "runtime wb.pages must match every discovered [[ui.pages]] entry")
+
+        let clockProbeVal = try await wv.callAsyncJavaScript("""
+        const p0 = performance.now();
+        const nowBefore = Date.now();
+        await new Promise((r) => setTimeout(r, 15));
+        const perfDelta = performance.now() - p0;
+        const ro = Intl.DateTimeFormat().resolvedOptions();
+        const meta = window.__matrixClockMeta || {};
+        return JSON.stringify({
+          seedEpochMs: meta.epochMs,
+          seedTimezone: meta.timezone,
+          seedLocale: meta.locale,
+          nowBefore,
+          nowAfter: Date.now(),
+          ctor0: new Date().getTime(),
+          ctorMs: new Date(1700000000000).getTime(),
+          ctorParts: new Date(2026, 0, 2, 3, 4, 5, 6).toISOString(),
+          ctorUndefNaN: Number.isNaN(new Date(undefined).getTime()),
+          parsed: Date.parse('2026-12-31T18:00:00.000Z'),
+          utc: Date.UTC(2026, 11, 31, 18, 0, 0),
+          isInst: new Date() instanceof Date && new Date(0) instanceof Date,
+          tzOff: new Date().getTimezoneOffset(),
+          tz: ro.timeZone,
+          locale: ro.locale,
+          explicitTz: new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).resolvedOptions().timeZone,
+          perfDelta,
+        });
+        """, contentWorld: .page)
+        let clockProbeRaw = try XCTUnwrap(clockProbeVal as? String)
+        let clockProbe = try JSONDecoder().decode(MatrixClockProbe.self, from: Data(clockProbeRaw.utf8))
+        XCTAssertEqual(clockProbe.seedEpochMs, manifest.seed_epoch_ms)
+        XCTAssertEqual(clockProbe.seedTimezone, manifest.timezone)
+        XCTAssertEqual(clockProbe.seedLocale, manifest.locale)
+        XCTAssertEqual(clockProbe.nowBefore, manifest.seed_epoch_ms)
+        XCTAssertEqual(clockProbe.nowAfter, manifest.seed_epoch_ms)
+        XCTAssertEqual(clockProbe.ctor0, manifest.seed_epoch_ms)
+        XCTAssertEqual(clockProbe.ctorMs, 1_700_000_000_000)
+        XCTAssertEqual(clockProbe.ctorParts, "2026-01-02T03:04:05.006Z")
+        XCTAssertTrue(clockProbe.ctorUndefNaN)
+        XCTAssertEqual(clockProbe.parsed, manifest.seed_epoch_ms)
+        XCTAssertEqual(clockProbe.utc, manifest.seed_epoch_ms)
+        XCTAssertTrue(clockProbe.isInst)
+        XCTAssertEqual(clockProbe.tzOff, 0)
+        XCTAssertEqual(clockProbe.tz, manifest.timezone)
+        XCTAssertEqual(clockProbe.locale, manifest.locale)
+        XCTAssertEqual(clockProbe.explicitTz, "America/New_York")
+        XCTAssertGreaterThan(clockProbe.perfDelta, 0, "performance.now() must remain monotonic")
 
         let outDir = Self.resolveOutputDirectory()
         if let outDir {
@@ -757,9 +845,13 @@ final class VisualMatrixTests: XCTestCase {
 
                 tiles.append(CapturedTile(viewId: view.id, page: view.page, passed: passed, image: rawShot))
                 cellRecords.append(MatrixCellRecord(
+                    view_id: view.id,
                     view: view.id,
                     page: view.page,
                     plugin: view.plugin,
+                    route: audit.route,
+                    settle_ms: audit.settleMs,
+                    timestamps: audit.timestamps,
                     title: view.title,
                     mode: mode.id,
                     width: Int(mode.width),
@@ -799,6 +891,9 @@ final class VisualMatrixTests: XCTestCase {
             device: UIDevice.current.name,
             os_version: UIDevice.current.systemVersion,
             asset_manifest_hash: assetHash,
+            seed_epoch_ms: manifest.seed_epoch_ms,
+            timezone: manifest.timezone,
+            locale: manifest.locale,
             pages_total: sortedPages.count,
             views_total: iosViews.count,
             pages: sortedPages,
@@ -807,12 +902,27 @@ final class VisualMatrixTests: XCTestCase {
             cells: cellRecords
         )
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         var reportData = try encoder.encode(report)
         reportData.append(0x0A)
         let reportDigest = Self.sha256Hex(reportData)
+        let totalTimestamps = cellRecords.reduce(0) { $0 + $1.timestamps.count }
         try emitArtifact(data: reportData, filename: "ios-visual-matrix.json", uti: "public.json", outDir: outDir)
-        print("[VisualMatrixTests] INDEX ios-visual-matrix.json sha256=\(reportDigest) bytes=\(reportData.count) pages=\(sortedPages.count) views=\(iosViews.count) cells=\(cellRecords.count) sheets=\(sheetRecords.count)")
+        print("[VisualMatrixTests] INDEX ios-visual-matrix.json sha256=\(reportDigest) bytes=\(reportData.count) pages=\(sortedPages.count) views=\(iosViews.count) cells=\(cellRecords.count) sheets=\(sheetRecords.count) seed_epoch_ms=\(manifest.seed_epoch_ms) tz=\(manifest.timezone) locale=\(manifest.locale) timestamps=\(totalTimestamps)")
+
+        let endNowRaw = try await wv.evaluateJavaScript("String(Date.now())") as? String
+        XCTAssertEqual(endNowRaw, String(manifest.seed_epoch_ms), "Date.now() drifted during iOS visual matrix")
+        XCTAssertGreaterThan(totalTimestamps, 0, "Expected >= 1 rendered timestamp across iOS visual matrix")
+        let darkByView = Dictionary(
+            uniqueKeysWithValues: cellRecords.filter { $0.mode == "portrait-dark" }.map { ($0.view_id, $0) }
+        )
+        for lightCell in cellRecords where lightCell.mode == "portrait-light" {
+            if let darkCell = darkByView[lightCell.view_id] {
+                XCTAssertEqual(lightCell.plugin, darkCell.plugin, "plugin drift for \(lightCell.view_id)")
+                XCTAssertEqual(lightCell.route, darkCell.route, "route drift for \(lightCell.view_id)")
+                XCTAssertEqual(lightCell.timestamps, darkCell.timestamps, "timestamp drift for \(lightCell.view_id)")
+            }
+        }
 
         let jsErrsRaw = (try? await wv.evaluateJavaScript("JSON.stringify(window.__errs || [])") as? String) ?? "[]"
         let jsErrs = (try? JSONDecoder().decode([String].self, from: Data(jsErrsRaw.utf8))) ?? []
@@ -873,7 +983,10 @@ final class VisualMatrixTests: XCTestCase {
             }
             if vc.view.bounds.width > vc.view.bounds.height {
                 scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
-                try? await Task.sleep(nanoseconds: 250_000_000)
+                let rotDeadline = Date().addingTimeInterval(2.0)
+                while Date() < rotDeadline && vc.view.bounds.width > vc.view.bounds.height {
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                }
             }
             wv.frame = CGRect(x: 0, y: 0, width: mode.width, height: mode.height)
         }
@@ -914,6 +1027,7 @@ final class VisualMatrixTests: XCTestCase {
         let raw = try await wv.callAsyncJavaScript("""
         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const settleStart = performance.now();
         const wb = window.__impWorkbench;
         if (document.activeElement && typeof document.activeElement.blur === 'function') {
           document.activeElement.blur();
@@ -922,10 +1036,10 @@ final class VisualMatrixTests: XCTestCase {
         if (params && Object.keys(params).length > 0) wb.navigateView(pageId, params);
         else wb.navigateView(pageId);
 
-        const mountEnd = Date.now() + 8000;
+        const mountEnd = performance.now() + 8000;
         let root = null;
         let mounted = false;
-        while (Date.now() < mountEnd) {
+        while (performance.now() < mountEnd) {
           if (wb.view.peek() === pageId) {
             const cand = document.querySelector('[data-wb-view=' + JSON.stringify(pageId) + ']');
             if (cand && !cand.hidden) {
@@ -943,6 +1057,9 @@ final class VisualMatrixTests: XCTestCase {
           return JSON.stringify({
             mounted: false, seedMatched: false, docOverflowPx: 0, viewOverflowPx: 0, viewRightBleedPx: 0,
             kbOpen: false, barBottom: null, navMode: '', innerWidth: window.innerWidth, innerHeight: window.innerHeight,
+            route: location.pathname + location.search + location.hash,
+            settleMs: Math.round(performance.now() - settleStart),
+            timestamps: [],
             error: 'active=' + String(wb.view.peek())
           });
         }
@@ -951,21 +1068,20 @@ final class VisualMatrixTests: XCTestCase {
         if (viewMode === 'module' && expectText) {
           seedMatched = false;
           const needle = expectText.toLowerCase();
-          const end = Date.now() + 4500;
-          while (Date.now() < end) {
+          const end = performance.now() + 4500;
+          while (performance.now() < end) {
             const txt = ((root.innerText || root.textContent) || '').toLowerCase();
             const bodyTxt = isDetail ? (document.body.innerText || '').toLowerCase() : '';
             if (txt.includes(needle) || bodyTxt.includes(needle)) { seedMatched = true; break; }
             await sleep(40);
           }
         } else if (viewMode === 'frame') {
-          const end = Date.now() + 2000;
-          while (Date.now() < end) {
+          const end = performance.now() + 2000;
+          while (performance.now() < end) {
             const fr = root.querySelector('imp-frame');
             if (fr && (fr.getAttribute('data-state') === 'ready' || fr.hasAttribute('data-ready'))) break;
-            await sleep(50);
+            await sleep(30);
           }
-          await sleep(250);
         }
 
         if (kbMode) {
@@ -977,20 +1093,12 @@ final class VisualMatrixTests: XCTestCase {
             await raf2();
             if (document.getElementById('shell')?.hasAttribute('data-kb-open')) break;
           }
-        } else {
-          await sleep(80);
         }
 
-        if (typeof root.getAnimations === 'function') {
-          const anims = root.getAnimations({ subtree: true }).filter((a) => {
-            const t = a.effect?.getComputedTiming?.();
-            return t && Number.isFinite(t.endTime) && t.endTime < 2000;
-          });
-          if (anims.length > 0) {
-            await Promise.race([Promise.allSettled(anims.map((a) => a.finished)), sleep(500)]);
-          }
-        }
-        await raf2();
+        await window.__impMatrixSettle(root, { includeBody: Boolean(isDetail), animTimeoutMs: 500 });
+        const settleMs = Math.round(performance.now() - settleStart);
+        const route = location.pathname + location.search + location.hash;
+        const timestamps = window.__impMatrixTimestamps(root, { includeBody: Boolean(isDetail) });
 
         const vw = window.innerWidth;
         const vr = root.getBoundingClientRect();
@@ -1011,6 +1119,9 @@ final class VisualMatrixTests: XCTestCase {
           navMode: bb?.dataset?.navMode || '',
           innerWidth: window.innerWidth,
           innerHeight: window.innerHeight,
+          route,
+          settleMs,
+          timestamps,
           error: null
         });
         """, arguments: [
@@ -1186,6 +1297,31 @@ final class VisualMatrixTests: XCTestCase {
         return try XCTUnwrap(fallback, "No connected UIWindowScene in Impromptu test host")
     }
 
+    private static func makeDeterministicClockScript(
+        seedSource: String,
+        epochMs: Int64,
+        timeZone: String,
+        locale: String
+    ) throws -> String {
+        let startTag = "// BEGIN_VISUAL_MATRIX_CLOCK_SHIM"
+        let endTag = "// END_VISUAL_MATRIX_CLOCK_SHIM"
+        let startRange = try XCTUnwrap(
+            seedSource.range(of: startTag),
+            "Missing \(startTag) in visual_matrix_seed.mjs"
+        )
+        let endRange = try XCTUnwrap(
+            seedSource.range(of: endTag, range: startRange.upperBound..<seedSource.endIndex),
+            "Missing \(endTag) in visual_matrix_seed.mjs"
+        )
+        let fnBody = String(seedSource[startRange.upperBound..<endRange.lowerBound])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertFalse(fnBody.isEmpty, "Empty clock shim in visual_matrix_seed.mjs")
+        let enc = JSONEncoder()
+        let tzJSON = String(decoding: try enc.encode(timeZone), as: UTF8.self)
+        let localeJSON = String(decoding: try enc.encode(locale), as: UTF8.self)
+        return "(\(fnBody))(\(epochMs), \(tzJSON), \(localeJSON));"
+    }
+
     private static func makeHTML(origin: String, assetHash: String, mvpJSON: String) -> String {
         let wbCSS = ["shell", "topbar", "bottombar", "omnibox", "settings", "feedback"]
             .map { "<link rel=\"stylesheet\" href=\"/plugin-assets/workbench/\(assetHash)/ui/\($0).css\">" }
@@ -1271,8 +1407,24 @@ final class VisualMatrixTests: XCTestCase {
         <body>
           <div id="imp-root"></div>
           <script type="module">
-            import { createSeededApi, buildSeedDrafts } from '/__test__/visual_matrix_seed.mjs';
-            const now = Date.now();
+            import {
+              VISUAL_MATRIX_EPOCH_MS,
+              VISUAL_MATRIX_TIMEZONE,
+              VISUAL_MATRIX_LOCALE,
+              createSeededApi,
+              buildSeedDrafts,
+              waitForVisualSettle,
+              extractRenderedTimestamps,
+            } from '/__test__/visual_matrix_seed.mjs';
+            const now = VISUAL_MATRIX_EPOCH_MS;
+            window.__matrixClockMeta = {
+              epochMs: VISUAL_MATRIX_EPOCH_MS,
+              timezone: VISUAL_MATRIX_TIMEZONE,
+              locale: VISUAL_MATRIX_LOCALE,
+            };
+            window.__impMatrixSettle = waitForVisualSettle;
+            window.__impMatrixTimestamps = extractRenderedTimestamps;
+            window.__impMatrixInFlight = 0;
             const mf = JSON.parse(document.getElementById('imp-mvp-plugins').textContent);
             const api = createSeededApi({
               mvpManifest: mf,
@@ -1291,7 +1443,7 @@ final class VisualMatrixTests: XCTestCase {
             }
             const enc = new TextEncoder();
             const origFetch = window.fetch.bind(window);
-            window.fetch = async (input, init) => {
+            const seededFetch = async (input, init) => {
               const raw = typeof input === 'string' ? input : (input instanceof URL ? input.href : (input && input.url) || '');
               const u = new URL(raw, location.origin);
               const p = u.pathname;
@@ -1342,9 +1494,17 @@ final class VisualMatrixTests: XCTestCase {
                 },
               });
             };
+            window.fetch = async (input, init) => {
+              window.__impMatrixInFlight += 1;
+              try {
+                return await seededFetch(input, init);
+              } finally {
+                window.__impMatrixInFlight = Math.max(0, window.__impMatrixInFlight - 1);
+              }
+            };
             await import('/plugin-assets/workbench/\(assetHash)/ui/dist/boot.js');
-            const end = Date.now() + 15000;
-            while (Date.now() < end && !(window.__impWorkbench && window.__impWorkbench.pages?.peek?.().length > 0)) {
+            const end = performance.now() + 15000;
+            while (performance.now() < end && !(window.__impWorkbench && window.__impWorkbench.pages?.peek?.().length > 0)) {
               await new Promise((r) => setTimeout(r, 30));
             }
             const wb = window.__impWorkbench;

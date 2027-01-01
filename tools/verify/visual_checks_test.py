@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import datetime
 import importlib.util
 import json
 import os
@@ -913,6 +914,122 @@ class VisualChecksRunnerTest(unittest.TestCase):
         recs[0]["manifestEntry"]["entryUrl"],
         f"/plugin-assets/demo/{sha}/ui/dist/index.js",
     )
+
+  def test_matrix_provenance_promotion_and_determinism_comparison(self) -> None:
+    mod = _load_module()
+    out_dir = self.root / "prov_out"
+    shot_dir = out_dir / "screenshots" / "crawler"
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    run_a = {
+        "schema_version": 1,
+        "platform": "web-pwa",
+        "seed_epoch_ms": 1798740000000,
+        "timezone": "UTC",
+        "locale": "en-US",
+        "pages_total": 1,
+        "views_total": 1,
+        "contact_sheets": [],
+        "cells": [{
+            "view_id": "chat",
+            "view": "chat",
+            "page": "chat",
+            "plugin": "swarm",
+            "route": "/?view=chat&channel=main",
+            "settle_ms": 42,
+            "timestamps": ["06:00:00 PM", "3 min. ago"],
+            "viewport": "1440x900",
+            "theme": "dark",
+            "file": "1440x900__dark__chat.png",
+        }],
+    }
+    src = shot_dir / "web-visual-matrix.json"
+    src.write_text(json.dumps(run_a), encoding="utf-8")
+    dst = out_dir / "web-visual-matrix.json"
+    meta = mod._promote_matrix_index(src, shot_dir, out_dir, dst)
+    self.assertIsNotNone(meta)
+    self.assertEqual(meta["seed_epoch_ms"], 1798740000000)
+    self.assertEqual(meta["timezone"], "UTC")
+    self.assertEqual(meta["locale"], "en-US")
+    promoted = json.loads(dst.read_text(encoding="utf-8"))
+    self.assertEqual(promoted["cells"][0]["view_id"], "chat")
+    self.assertEqual(promoted["cells"][0]["plugin"], "swarm")
+    self.assertEqual(promoted["cells"][0]["route"], "/?view=chat&channel=main")
+    self.assertEqual(promoted["cells"][0]["settle_ms"], 42)
+    self.assertEqual(
+        promoted["cells"][0]["timestamps"], ["06:00:00 PM", "3 min. ago"]
+    )
+
+    # Identical provenance/timestamps with different settle_ms must pass.
+    run_b = json.loads(json.dumps(run_a))
+    run_b["cells"][0]["settle_ms"] = 87
+    self.assertEqual(mod.compare_matrix_determinism(run_a, run_b), [])
+
+    # Drifted clock, timezone, locale, route, plugin, timestamps, or bad
+    # settle_ms must all be reported.
+    drifted = json.loads(json.dumps(run_a))
+    drifted["seed_epoch_ms"] = 1798740001000
+    drifted["timezone"] = "America/Los_Angeles"
+    drifted["locale"] = "fr-FR"
+    drifted["cells"][0]["plugin"] = "other"
+    drifted["cells"][0]["route"] = "/?view=chat&channel=eng"
+    drifted["cells"][0]["timestamps"] = ["06:00:01 PM", "3 min. ago"]
+    drifted["cells"][0]["settle_ms"] = -1
+    diffs = "\n".join(mod.compare_matrix_determinism(run_a, drifted))
+    for needle in (
+        "seed_epoch_ms drift",
+        "timezone drift",
+        "locale drift",
+        "plugin drift",
+        "route drift",
+        "timestamps drift",
+        "invalid settle_ms",
+    ):
+      self.assertIn(needle, diffs)
+
+    missing = {"cells": [{"view": "chat"}]}
+    missing_diffs = "\n".join(mod.compare_matrix_determinism(missing, run_a))
+    self.assertIn("missing top-level seed_epoch_ms", missing_diffs)
+    self.assertIn("missing view_id", missing_diffs)
+
+  def test_visual_matrix_clock_manifest_and_seed_parity(self) -> None:
+    manifest = json.loads(
+        (SCRIPT_DIR / "visual_matrix.json").read_text(encoding="utf-8")
+    )
+    seed_src = (SCRIPT_DIR / "visual_matrix_seed.mjs").read_text(
+        encoding="utf-8"
+    )
+    self.assertNotIn("Date.now()", seed_src)
+    iso_m = re.search(
+        r"export const VISUAL_MATRIX_EPOCH_ISO = '([^']+)';", seed_src
+    )
+    tz_m = re.search(
+        r"export const VISUAL_MATRIX_TIMEZONE = '([^']+)';", seed_src
+    )
+    loc_m = re.search(
+        r"export const VISUAL_MATRIX_LOCALE = '([^']+)';", seed_src
+    )
+    self.assertIsNotNone(iso_m)
+    self.assertIsNotNone(tz_m)
+    self.assertIsNotNone(loc_m)
+    assert iso_m and tz_m and loc_m
+    dt = datetime.datetime.fromisoformat(iso_m.group(1).replace("Z", "+00:00"))
+    self.assertEqual(manifest["seed_epoch_ms"], int(dt.timestamp() * 1000))
+    self.assertEqual(manifest["timezone"], tz_m.group(1))
+    self.assertEqual(manifest["locale"], loc_m.group(1))
+    self.assertEqual(manifest["timezone"], "UTC")
+    self.assertEqual(manifest["locale"], "en-US")
+    self.assertIn(
+        "export const VISUAL_MATRIX_EPOCH_MS ="
+        " Date.parse(VISUAL_MATRIX_EPOCH_ISO);",
+        seed_src,
+    )
+    start_tag = "// BEGIN_VISUAL_MATRIX_CLOCK_SHIM"
+    end_tag = "// END_VISUAL_MATRIX_CLOCK_SHIM"
+    self.assertIn(start_tag, seed_src)
+    self.assertIn(end_tag, seed_src)
+    shim = seed_src.split(start_tag, 1)[1].split(end_tag, 1)[0].strip()
+    self.assertTrue(shim.startswith("function installVisualMatrixClock("))
+    self.assertTrue(shim.endswith("}"))
 
 
 class VisualChecksWorkflowContractTest(unittest.TestCase):

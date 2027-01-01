@@ -32,6 +32,7 @@ import {type AddressInfo, createServer as createNetServer} from 'node:net';
 import {dirname, extname, join, resolve} from 'node:path';
 import {after, before, describe, it} from 'node:test';
 import {fileURLToPath, pathToFileURL} from 'node:url';
+import vm from 'node:vm';
 
 import {findChromeBin, resolveTmpParent, stopChromeAndCleanProfile} from './craft_tier_a.ts';
 
@@ -53,7 +54,6 @@ const ASSET_MANIFEST = JSON.parse(
 const SHA = /^[0-9a-f]{16}$/.test(ASSET_MANIFEST.asset_manifest_hash)
   ? ASSET_MANIFEST.asset_manifest_hash
   : '0123456789abcdef';
-const NOW = Date.now();
 const VISUAL_MATRIX_PATH = join(REPO_ROOT, 'tools', 'verify', 'visual_matrix.json');
 const VISUAL_MATRIX_SEED_PATH = join(REPO_ROOT, 'tools', 'verify', 'visual_matrix_seed.mjs');
 const VISUAL_CHECKS_PY = join(REPO_ROOT, 'tools', 'verify', '_visual_checks.py');
@@ -146,6 +146,9 @@ interface MatrixViewSpec {
 
 interface VisualMatrixManifest {
   readonly schema_version: number;
+  readonly seed_epoch_ms: number;
+  readonly timezone: string;
+  readonly locale: string;
   readonly views: readonly MatrixViewSpec[];
 }
 
@@ -156,18 +159,27 @@ interface SeededApiResponse {
   readonly payload: unknown;
 }
 
+interface SeedDraft {
+  readonly key: string;
+  readonly text: string;
+  readonly updatedMs: number;
+  readonly origin: { view: string; params: Record<string, string> };
+}
+
 interface SeededApiModule {
+  readonly VISUAL_MATRIX_EPOCH_MS: number;
+  readonly VISUAL_MATRIX_TIMEZONE: string;
+  readonly VISUAL_MATRIX_LOCALE: string;
+  buildDeterministicClockScript(epochMs?: number, timeZone?: string, locale?: string): string;
+  waitForVisualSettle: (root: unknown, opts?: Record<string, unknown>) => Promise<void>;
+  extractRenderedTimestamps: (root: unknown, opts?: Record<string, unknown>) => string[];
   createSeededApi(opts: Record<string, unknown>): {
+    readonly now: number;
     handle(pathname: string, method: string, body: unknown, searchParams: URLSearchParams): SeededApiResponse | null;
     isSsePath(pathname: string): boolean;
     sseHello: Record<string, unknown>;
   };
-  buildSeedDrafts(now: number): ReadonlyArray<{
-    key: string;
-    text: string;
-    updatedMs: number;
-    origin: { view: string; params: Record<string, string> };
-  }>;
+  buildSeedDrafts(now?: number): readonly SeedDraft[];
 }
 
 function loadVisualMatrix(): VisualMatrixManifest {
@@ -269,7 +281,11 @@ interface CellAudit {
 }
 
 interface CellReport {
+  readonly view_id: string;
   readonly view: string;
+  readonly plugin: string;
+  readonly route: string;
+  readonly settle_ms: number;
   readonly subtab: string;
   readonly viewport: string;
   readonly theme: string;
@@ -282,10 +298,119 @@ interface CellReport {
   readonly screenshot: string | null;
 }
 
+describe('visual matrix deterministic clock & settle contract', () => {
+  it('pins seed epoch, Date/Intl defaults, and keeps settle bounded without Chrome', async () => {
+    const matrix = loadVisualMatrix();
+    const seedMod = (await import(pathToFileURL(VISUAL_MATRIX_SEED_PATH).href)) as SeededApiModule;
+    assert.equal(seedMod.VISUAL_MATRIX_EPOCH_MS, matrix.seed_epoch_ms);
+    assert.equal(seedMod.VISUAL_MATRIX_TIMEZONE, matrix.timezone);
+    assert.equal(seedMod.VISUAL_MATRIX_LOCALE, matrix.locale);
+    const defaultApi = seedMod.createSeededApi({ sha: SHA, mvpManifest: { enabled: [] } });
+    assert.equal(defaultApi.now, seedMod.VISUAL_MATRIX_EPOCH_MS);
+    assert.deepEqual(seedMod.buildSeedDrafts(), seedMod.buildSeedDrafts(seedMod.VISUAL_MATRIX_EPOCH_MS));
+
+    // Exercise the extracted BEGIN/END clock shim in a fresh VM realm (twice for idempotency).
+    const rawSeed = readFileSync(VISUAL_MATRIX_SEED_PATH, 'utf8');
+    const startTag = '// BEGIN_VISUAL_MATRIX_CLOCK_SHIM';
+    const endTag = '// END_VISUAL_MATRIX_CLOCK_SHIM';
+    const sIdx = rawSeed.indexOf(startTag);
+    const eIdx = rawSeed.indexOf(endTag);
+    assert.ok(sIdx >= 0 && eIdx > sIdx, 'missing clock shim markers in visual_matrix_seed.mjs');
+    const extracted = rawSeed.slice(sIdx + startTag.length, eIdx).trim();
+    const script = seedMod.buildDeterministicClockScript();
+    assert.ok(script.startsWith(`(${extracted})(`), 'extracted iOS shim must match Web CDP shim');
+
+    const ctx = vm.createContext({ performance });
+    vm.runInContext(script, ctx);
+    vm.runInContext(script, ctx);
+    const probe = vm.runInContext(`({
+      now: Date.now(),
+      ctor0: new Date().getTime(),
+      callStr: Date(),
+      ctorMs: new Date(1700000000000).getTime(),
+      ctorIso: new Date('2026-01-15T04:05:06.000Z').toISOString(),
+      ctorParts: new Date(2026, 0, 2, 3, 4, 5, 6).toISOString(),
+      ctorUndefNaN: Number.isNaN(new Date(undefined).getTime()),
+      parsed: Date.parse('2026-12-31T18:00:00.000Z'),
+      utc: Date.UTC(2026, 11, 31, 18, 0, 0),
+      isInst: new Date() instanceof Date && new Date(0) instanceof Date,
+      tag: Object.prototype.toString.call(new Date()),
+      tzOff: new Date().getTimezoneOffset(),
+      tzOffInvalidNaN: Number.isNaN(new Date(NaN).getTimezoneOffset()),
+      dtf: Intl.DateTimeFormat().resolvedOptions(),
+      dtfExplicit: new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).resolvedOptions(),
+      dtfInst: new Intl.DateTimeFormat() instanceof Intl.DateTimeFormat,
+      nfLocale: new Intl.NumberFormat().resolvedOptions().locale,
+      rtfLocale: new Intl.RelativeTimeFormat().resolvedOptions().locale,
+      utcHour: new Date().getHours(),
+      utcYear: new Date().getFullYear(),
+      utcMonth: new Date().getMonth(),
+      utcDate: new Date().getDate(),
+    })`, ctx) as Record<string, unknown>;
+    assert.equal(probe['now'], matrix.seed_epoch_ms);
+    assert.equal(probe['ctor0'], matrix.seed_epoch_ms);
+    assert.equal(probe['callStr'], 'Thu Dec 31 2026 18:00:00 GMT+0000 (Coordinated Universal Time)');
+    assert.equal(probe['ctorMs'], 1700000000000);
+    assert.equal(probe['ctorIso'], '2026-01-15T04:05:06.000Z');
+    assert.equal(probe['ctorParts'], '2026-01-02T03:04:05.006Z');
+    assert.equal(probe['ctorUndefNaN'], true);
+    assert.equal(probe['parsed'], matrix.seed_epoch_ms);
+    assert.equal(probe['utc'], matrix.seed_epoch_ms);
+    assert.equal(probe['isInst'], true);
+    assert.equal(probe['tag'], '[object Date]');
+    assert.equal(probe['tzOff'], 0);
+    assert.equal(probe['tzOffInvalidNaN'], true);
+    assert.equal((probe['dtf'] as Record<string, unknown>)['timeZone'], 'UTC');
+    assert.equal((probe['dtf'] as Record<string, unknown>)['locale'], 'en-US');
+    assert.equal((probe['dtfExplicit'] as Record<string, unknown>)['timeZone'], 'America/New_York');
+    assert.equal((probe['dtfExplicit'] as Record<string, unknown>)['locale'], 'en-CA');
+    assert.equal(probe['dtfInst'], true);
+    assert.equal(probe['nfLocale'], 'en-US');
+    assert.equal(probe['rtfLocale'], 'en-US');
+    assert.equal(probe['utcHour'], 18);
+    assert.equal(probe['utcYear'], 2026);
+    assert.equal(probe['utcMonth'], 11);
+    assert.equal(probe['utcDate'], 31);
+
+    // Ensure waitForVisualSettle never hangs on stalled fonts, stalled rAF, or stalled animations.
+    const never = new Promise<void>(() => {});
+    const settleCtx = vm.createContext({
+      performance,
+      setTimeout,
+      clearTimeout,
+      requestAnimationFrame: () => 0,
+      document: {
+        fonts: { ready: never },
+        documentElement: { scrollWidth: 400, scrollHeight: 800 },
+        body: null,
+      },
+      fakeRoot: {
+        getBoundingClientRect: () => ({ width: 400, height: 800 }),
+        scrollWidth: 400,
+        scrollHeight: 800,
+        childElementCount: 1,
+        textContent: 'ready',
+        querySelectorAll: () => [],
+        getAnimations: () => [{ effect: { getComputedTiming: () => ({ endTime: 300 }) }, finished: never }],
+      },
+    });
+    const t0 = performance.now();
+    await (vm.runInContext(
+      `(${seedMod.waitForVisualSettle.toString()})(fakeRoot, { timeoutMs: 40, fontsTimeoutMs: 25, animTimeoutMs: 30, rafTimeoutMs: 10 })`,
+      settleCtx,
+    ) as Promise<void>);
+    assert.ok(performance.now() - t0 < 1000, 'waitForVisualSettle must stay bounded on stalled signals');
+  });
+});
+
 describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () => {
   let plugins: DiscoveredPlugin[] = [];
   let pages: DiscoveredPage[] = [];
   let matrixViews: MatrixViewSpec[] = [];
+  let seedEpochMs = 0;
+  let seedTimezone = 'UTC';
+  let seedLocale = 'en-US';
+  let seedDrafts: readonly SeedDraft[] = [];
   let activeScheme: 'dark' | 'light' = 'dark';
   let httpSrv: Server | null = null;
   let chr: ChildProcess | null = null;
@@ -312,14 +437,30 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
 
   const waitFor = async (expr: string, label: string, ms = 10_000): Promise<void> => {
     const ok = await ev<boolean>(`
-      const end = Date.now() + ${ms};
-      while (Date.now() < end) {
+      const end = performance.now() + ${ms};
+      while (performance.now() < end) {
         if (${expr}) return true;
         await new Promise((r) => setTimeout(r, 30));
       }
       return false;
     `);
     assert.equal(ok, true, `timed out waiting for: ${label}`);
+  };
+
+  const applySeedDrafts = async (): Promise<void> => {
+    await ev(`
+      const wb = window.__impWorkbench;
+      for (const d of ${JSON.stringify(seedDrafts)}) {
+        wb.drafts?.set?.(d.key, {
+          text: d.text,
+          attachments: [],
+          selectionStart: 0,
+          selectionEnd: 0,
+          updatedMs: d.updatedMs,
+          origin: d.origin,
+        });
+      }
+    `);
   };
 
   before(async () => {
@@ -331,6 +472,13 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
     assert.equal(matrix.schema_version, 1, 'visual_matrix.json schema_version must be 1');
     matrixViews = matrix.views.filter((v) => v.web);
     const seedMod = (await import(pathToFileURL(VISUAL_MATRIX_SEED_PATH).href)) as SeededApiModule;
+    assert.equal(matrix.seed_epoch_ms, seedMod.VISUAL_MATRIX_EPOCH_MS, 'visual_matrix.json seed_epoch_ms must match VISUAL_MATRIX_EPOCH_MS');
+    assert.equal(matrix.timezone, seedMod.VISUAL_MATRIX_TIMEZONE, 'visual_matrix.json timezone must match VISUAL_MATRIX_TIMEZONE');
+    assert.equal(matrix.locale, seedMod.VISUAL_MATRIX_LOCALE, 'visual_matrix.json locale must match VISUAL_MATRIX_LOCALE');
+    seedEpochMs = seedMod.VISUAL_MATRIX_EPOCH_MS;
+    seedTimezone = seedMod.VISUAL_MATRIX_TIMEZONE;
+    seedLocale = seedMod.VISUAL_MATRIX_LOCALE;
+    seedDrafts = seedMod.buildSeedDrafts(seedEpochMs);
 
     const pluginByName = new Map(plugins.map((p) => [p.name, p]));
     const mvpManifest = {
@@ -389,7 +537,7 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
     const seededApi = seedMod.createSeededApi({
       sha: SHA,
       mvpManifest,
-      now: NOW,
+      now: seedEpochMs,
       uiVersion: 'crawler-v1',
       instanceId: 'crawler-inst',
       frameAssetBase: `${origin}/assets/${SHA}/ui`,
@@ -538,8 +686,8 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
       { stdio: 'ignore' },
     );
     let wsUrl = '';
-    const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline && !wsUrl) {
+    const deadline = performance.now() + 15_000;
+    while (performance.now() < deadline && !wsUrl) {
       try {
         const list = (await (await fetch(`http://127.0.0.1:${cPort}/json/list`)).json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
         wsUrl = list.find((t) => t.type === 'page')?.webSocketDebuggerUrl ?? '';
@@ -570,24 +718,36 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
       }
     });
 
+    await cdp.send('Emulation.setTimezoneOverride', { timezoneId: seedTimezone });
+    await cdp.send('Emulation.setLocaleOverride', { locale: seedLocale });
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: seedMod.buildDeterministicClockScript(seedEpochMs, seedTimezone, seedLocale),
+    });
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => {
+        if (typeof globalThis.fetch === 'function' && globalThis.__impMatrixInFlight === undefined) {
+          const origFetch = globalThis.fetch.bind(globalThis);
+          globalThis.__impMatrixInFlight = 0;
+          const dec = () => { globalThis.__impMatrixInFlight = Math.max(0, globalThis.__impMatrixInFlight - 1); };
+          globalThis.fetch = (...args) => {
+            globalThis.__impMatrixInFlight += 1;
+            try {
+              return Promise.resolve(origFetch(...args)).finally(dec);
+            } catch (err) {
+              dec();
+              throw err;
+            }
+          };
+        }
+        globalThis.__impMatrixSettle = ${seedMod.waitForVisualSettle.toString()};
+        globalThis.__impMatrixTimestamps = ${seedMod.extractRenderedTimestamps.toString()};
+      })();`,
+    });
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
     await cdp.send('Page.navigate', { url: `${origin}/` });
     await waitFor('Boolean(window.__impWorkbench && window.__impWorkbench.pages?.peek?.().length > 0)', 'Workbench boot', 15_000);
     // Seed unsent drafts so the drafts view renders populated content.
-    const seedDrafts = seedMod.buildSeedDrafts(NOW);
-    await ev(`
-      const wb = window.__impWorkbench;
-      for (const d of ${JSON.stringify(seedDrafts)}) {
-        wb.drafts?.set?.(d.key, {
-          text: d.text,
-          attachments: [],
-          selectionStart: 0,
-          selectionEnd: 0,
-          updatedMs: d.updatedMs,
-          origin: d.origin,
-        });
-      }
-    `);
+    await applySeedDrafts();
   });
 
   after(async () => {
@@ -633,9 +793,42 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
     const failures: string[] = [];
     const cellReports: CellReport[] = [];
     const matrixCells: Array<Record<string, unknown>> = [];
+    const provenanceByKey = new Map<string, { view_id: string; plugin: string; route: string; timestamps: string[] }>();
     let cellsChecked = 0;
     let totalScrollersChecked = 0;
     const walkedViews = new Set<string>();
+
+    // Verify CDP timezone/locale overrides + fixed Date shim + monotonic performance.now() in-page.
+    const clockProbe = await ev<{
+      nowBefore: number; nowAfter: number; ctor0: number; naiveIso: string;
+      tzOff: number; tz: string; locale: string; perfDelta: number; isInst: boolean;
+    }>(`
+      const p0 = performance.now();
+      const nowBefore = Date.now();
+      await new Promise((r) => setTimeout(r, 15));
+      const perfDelta = performance.now() - p0;
+      const ro = Intl.DateTimeFormat().resolvedOptions();
+      return {
+        nowBefore,
+        nowAfter: Date.now(),
+        ctor0: new Date().getTime(),
+        naiveIso: new Date('2026-06-01T12:00:00').toISOString(),
+        tzOff: new Date().getTimezoneOffset(),
+        tz: ro.timeZone,
+        locale: ro.locale,
+        perfDelta,
+        isInst: new Date() instanceof Date,
+      };
+    `);
+    assert.equal(clockProbe.nowBefore, seedEpochMs);
+    assert.equal(clockProbe.nowAfter, seedEpochMs);
+    assert.equal(clockProbe.ctor0, seedEpochMs);
+    assert.equal(clockProbe.naiveIso, '2026-06-01T12:00:00.000Z', 'CDP Emulation.setTimezoneOverride must pin UTC');
+    assert.equal(clockProbe.tzOff, 0);
+    assert.equal(clockProbe.tz, seedTimezone);
+    assert.equal(clockProbe.locale, seedLocale);
+    assert.equal(clockProbe.isInst, true);
+    assert.ok(clockProbe.perfDelta > 0, `performance.now() must remain monotonic (delta=${clockProbe.perfDelta})`);
 
     for (const vp of VIEWPORTS) {
       await cdp!.send('Emulation.setDeviceMetricsOverride', {
@@ -664,6 +857,7 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
           const viewConsoleStart = consoleErrors.length;
           const viewPageStart = pageErrors.length;
           const viewHttpStart = httpErrors.length;
+          const settleStart = performance.now();
           await ev(`
             const wb = window.__impWorkbench;
             wb.closeDetail?.();
@@ -688,11 +882,17 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
               8_000,
             );
           } catch (err) {
+            const failSettleMs = Math.round(performance.now() - settleStart);
+            const failRoute = await ev<string>('return location.pathname + location.search + location.hash;');
             const msg = `[${vp.name}/${scheme}/${viewId}] mount failed: ${err instanceof Error ? err.message : String(err)}`;
             failures.push(msg);
             const shot = await capturePng(`FAIL__${vp.name}__${scheme}__${slugPart(viewId)}__mount.png`);
             cellReports.push({
+              view_id: viewId,
               view: viewId,
+              plugin: pg.plugin,
+              route: failRoute,
+              settle_ms: failSettleMs,
               subtab: 'mount',
               viewport: vp.name,
               theme: scheme,
@@ -707,20 +907,21 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
             if (shot) {
               const m = shotMeta.get(shot);
               matrixCells.push({
-                view: viewId, page: pg.id, plugin: pg.plugin, title: mv.title,
+                view_id: viewId, view: viewId, page: pg.id, plugin: pg.plugin,
+                route: failRoute, settle_ms: failSettleMs, timestamps: [], title: mv.title,
                 viewport: vp.name, width: vp.width, height: vp.height, theme: scheme,
                 passed: false, file: shot, bytes: m?.bytes ?? 0, sha256: m?.sha256 ?? '',
               });
             }
             continue;
           }
-          // Wait briefly for seeded content (or sandboxed frame) to settle past skeletons.
+          // Wait for seeded content (or sandboxed frame ready handshake) plus bounded DOM/font/layout/animation settle.
           let seedMatched = true;
           if (pg.mode === 'module' && mv.expect_text) {
             seedMatched = await ev<boolean>(`
               const needle = ${JSON.stringify(mv.expect_text.toLowerCase())};
-              const end = Date.now() + 4000;
-              while (Date.now() < end) {
+              const end = performance.now() + 4000;
+              while (performance.now() < end) {
                 const root = document.querySelector('[data-wb-view=' + JSON.stringify(${JSON.stringify(pg.id)}) + ']');
                 const txt = ((root && (root.innerText || root.textContent)) || '').toLowerCase();
                 const bodyTxt = ${mv.detail ? '(document.body.innerText || "").toLowerCase()' : '""'};
@@ -731,32 +932,31 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
             `);
           } else if (pg.mode === 'frame') {
             await ev(`
-              const end = Date.now() + 1800;
-              while (Date.now() < end) {
+              const end = performance.now() + 2000;
+              while (performance.now() < end) {
                 const fr = document.querySelector('[data-wb-view=' + JSON.stringify(${JSON.stringify(pg.id)}) + '] imp-frame');
                 if (fr && (fr.getAttribute('data-state') === 'ready' || fr.hasAttribute('data-ready'))) break;
-                await new Promise((r) => setTimeout(r, 50));
+                await new Promise((r) => setTimeout(r, 30));
               }
-              await new Promise((r) => setTimeout(r, 200));
             `);
           }
-          await ev(`
-            await new Promise((r) => setTimeout(r, 80));
+          const settledMeta = await ev<{ route: string; timestamps: string[] }>(`
             const root = document.querySelector('[data-wb-view=' + JSON.stringify(${JSON.stringify(pg.id)}) + ']');
-            if (root && typeof root.getAnimations === 'function') {
-              const anims = root.getAnimations({ subtree: true }).filter((a) => {
-                const t = a.effect?.getComputedTiming?.();
-                return t && Number.isFinite(t.endTime) && t.endTime < 2000;
-              });
-              if (anims.length > 0) {
-                await Promise.race([
-                  Promise.allSettled(anims.map((a) => a.finished)),
-                  new Promise((r) => setTimeout(r, 500)),
-                ]);
-              }
-            }
-            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            await window.__impMatrixSettle(root, { includeBody: ${Boolean(mv.detail)}, animTimeoutMs: 500 });
+            return {
+              route: location.pathname + location.search + location.hash,
+              timestamps: window.__impMatrixTimestamps(root, { includeBody: ${Boolean(mv.detail)} }),
+            };
           `);
+          const viewSettleMs = Math.round(performance.now() - settleStart);
+          const viewRoute = settledMeta.route;
+          const viewTimestamps = settledMeta.timestamps;
+          provenanceByKey.set(`${vp.name}/${scheme}/${viewId}`, {
+            view_id: viewId,
+            plugin: pg.plugin,
+            route: viewRoute,
+            timestamps: viewTimestamps,
+          });
           walkedViews.add(pg.id);
 
           // Discover visible, enabled [role="tab"] subtabs inside the active view (skip on detail views).
@@ -785,18 +985,26 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
             const cellConsoleStart = step.index === null ? viewConsoleStart : consoleErrors.length;
             const cellPageStart = step.index === null ? viewPageStart : pageErrors.length;
             const cellHttpStart = step.index === null ? viewHttpStart : httpErrors.length;
+            let stepSettleMs = viewSettleMs;
+            let stepRoute = viewRoute;
             if (step.index !== null) {
-              const clicked = await ev<boolean>(`
+              const tabStart = performance.now();
+              const tabRes = await ev<{ clicked: boolean; route: string }>(`
                 const root = document.querySelector('[data-wb-view=' + JSON.stringify(${JSON.stringify(pg.id)}) + ']');
                 const t = root?.querySelectorAll('[role="tab"]')[${step.index}];
-                if (!t || t.getAttribute('aria-selected') === 'true') return false;
+                if (!t || t.getAttribute('aria-selected') === 'true') return { clicked: false, route: '' };
                 t.scrollIntoView({ block: 'nearest', inline: 'nearest' });
                 t.click();
-                await new Promise((r) => setTimeout(r, 50));
-                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-                return true;
+                const selEnd = performance.now() + 500;
+                while (performance.now() < selEnd && t.isConnected && t.getAttribute('aria-selected') !== 'true') {
+                  await new Promise((r) => setTimeout(r, 20));
+                }
+                await window.__impMatrixSettle(root, { animTimeoutMs: 500 });
+                return { clicked: true, route: location.pathname + location.search + location.hash };
               `);
-              if (!clicked) continue;
+              if (!tabRes.clicked) continue;
+              stepSettleMs = Math.round(performance.now() - tabStart);
+              stepRoute = tabRes.route;
             }
 
             cellsChecked += 1;
@@ -971,9 +1179,13 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
             if (step.index === null && shot) {
               const m = shotMeta.get(shot);
               matrixCells.push({
+                view_id: viewId,
                 view: viewId,
                 page: pg.id,
                 plugin: pg.plugin,
+                route: viewRoute,
+                settle_ms: viewSettleMs,
+                timestamps: viewTimestamps,
                 title: mv.title,
                 viewport: vp.name,
                 width: vp.width,
@@ -986,7 +1198,11 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
               });
             }
             cellReports.push({
+              view_id: viewId,
               view: viewId,
+              plugin: pg.plugin,
+              route: stepRoute,
+              settle_ms: stepSettleMs,
               subtab: step.label,
               viewport: vp.name,
               theme: scheme,
@@ -1094,6 +1310,9 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
             schema_version: 1,
             platform: 'web-pwa',
             asset_manifest_hash: SHA,
+            seed_epoch_ms: seedEpochMs,
+            timezone: seedTimezone,
+            locale: seedLocale,
             pages_total: pages.length,
             views_total: matrixViews.length,
             pages: manifestIds,
@@ -1111,6 +1330,9 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
         JSON.stringify(
           {
             schema_version: 1,
+            seed_epoch_ms: seedEpochMs,
+            timezone: seedTimezone,
+            locale: seedLocale,
             viewports: VIEWPORTS,
             schemes: SCHEMES,
             views_total: pages.length,
@@ -1146,6 +1368,96 @@ describe('exhaustive CDP UI surface crawler (Layer 2)', { skip: SKIP_CDP }, () =
     assert.equal(failures.length, 0, summary);
     assert.ok(cellsChecked >= pages.length * VIEWPORTS.length * SCHEMES.length, summary);
     assert.ok(totalScrollersChecked > 0, `expected >= 1 scrollable pane probed; ${summary}`);
-    console.log(`[surface-crawler] ${summary}`);
+
+    // Determinism smoke assertion: zero clock drift across the full crawl and
+    // identical rendered timestamps/provenance across dark/light passes and a
+    // fresh second Web boot.
+    const totalTimestamps = [...provenanceByKey.values()].reduce((acc, p) => acc + p.timestamps.length, 0);
+    assert.ok(totalTimestamps > 0, 'expected >= 1 rendered timestamp captured across visual matrix');
+    assert.equal(await ev<number>('return Date.now();'), seedEpochMs, 'Date.now() drifted during crawl');
+    for (const vp of VIEWPORTS) {
+      for (const mv of matrixViews) {
+        const darkProv = provenanceByKey.get(`${vp.name}/dark/${mv.id}`);
+        const lightProv = provenanceByKey.get(`${vp.name}/light/${mv.id}`);
+        assert.ok(darkProv && lightProv, `missing provenance for ${vp.name}/${mv.id}`);
+        // Subtab restoration during the dark pass may materialize a default
+        // query param (e.g. ?tab=catalog on views); exact route equality is
+        // asserted across fresh consecutive boots below and by
+        // compare_matrix_determinism across full runs.
+        assert.equal(lightProv.view_id, darkProv.view_id);
+        assert.equal(lightProv.plugin, darkProv.plugin);
+        assert.equal(
+          new URL(lightProv.route, origin).searchParams.get('view'),
+          new URL(darkProv.route, origin).searchParams.get('view'),
+          `route view drift between dark and light passes for ${vp.name}/${mv.id}`,
+        );
+        assert.deepEqual(
+          lightProv.timestamps,
+          darkProv.timestamps,
+          `timestamp drift between dark and light passes for ${vp.name}/${mv.id}`,
+        );
+      }
+    }
+    const firstVp = VIEWPORTS[0]!;
+    const replayViews = matrixViews.filter(
+      (mv) => mv.mode === 'module' && (provenanceByKey.get(`${firstVp.name}/dark/${mv.id}`)?.timestamps.length ?? 0) > 0,
+    );
+    assert.ok(replayViews.length > 0, 'expected >= 1 timestamp-bearing module view to replay');
+    await cdp!.send('Emulation.setDeviceMetricsOverride', {
+      width: firstVp.width,
+      height: firstVp.height,
+      deviceScaleFactor: 1,
+      mobile: firstVp.mobile,
+    });
+    activeScheme = 'dark';
+    await cdp!.send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-color-scheme', value: 'dark' }],
+    });
+    await cdp!.send('Page.navigate', { url: `${origin}/` });
+    await waitFor('Boolean(window.__impWorkbench && window.__impWorkbench.pages?.peek?.().length > 0)', 'Workbench replay boot', 15_000);
+    await applySeedDrafts();
+    for (const mv of replayViews) {
+      const pg = pageById.get(mv.page)!;
+      const navParams = mv.params && Object.keys(mv.params).length > 0 ? mv.params : null;
+      const replay = await ev<{ seed_epoch_ms: number; timezone: string; locale: string; route: string; timestamps: string[] }>(`
+        const wb = window.__impWorkbench;
+        wb.closeDetail?.();
+        const params = ${JSON.stringify(navParams)};
+        if (params) wb.navigateView(${JSON.stringify(pg.id)}, params);
+        else wb.navigateView(${JSON.stringify(pg.id)});
+        const needle = ${JSON.stringify((mv.expect_text ?? '').toLowerCase())};
+        const end = performance.now() + 8000;
+        let root = null;
+        while (performance.now() < end) {
+          const cand = document.querySelector('[data-wb-view=' + JSON.stringify(${JSON.stringify(pg.id)}) + ']');
+          const slot = cand && cand.querySelector('[data-widget-slot]');
+          if (wb.view.peek() === ${JSON.stringify(pg.id)} && cand && !cand.hidden && slot && slot.childElementCount > 0) {
+            const txt = ((cand.innerText || cand.textContent) || '').toLowerCase();
+            const bodyTxt = ${mv.detail ? '(document.body.innerText || "").toLowerCase()' : '""'};
+            if (!needle || txt.includes(needle) || bodyTxt.includes(needle)) { root = cand; break; }
+          }
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        await window.__impMatrixSettle(root, { includeBody: ${Boolean(mv.detail)}, animTimeoutMs: 500 });
+        const ro = Intl.DateTimeFormat().resolvedOptions();
+        return {
+          seed_epoch_ms: Date.now(),
+          timezone: ro.timeZone,
+          locale: ro.locale,
+          route: location.pathname + location.search + location.hash,
+          timestamps: window.__impMatrixTimestamps(root, { includeBody: ${Boolean(mv.detail)} }),
+        };
+      `);
+      assert.equal(replay.seed_epoch_ms, seedEpochMs);
+      assert.equal(replay.timezone, seedTimezone);
+      assert.equal(replay.locale, seedLocale);
+      assert.deepEqual(
+        { view_id: mv.id, plugin: pg.plugin, route: replay.route, timestamps: replay.timestamps },
+        provenanceByKey.get(`${firstVp.name}/dark/${mv.id}`),
+        `timestamp/provenance drift on consecutive Web boot for ${firstVp.name}/dark/${mv.id}`,
+      );
+    }
+
+    console.log(`[surface-crawler] ${summary} (seed_epoch_ms=${seedEpochMs} tz=${seedTimezone} locale=${seedLocale} timestamps=${totalTimestamps} replayed=${replayViews.length})`);
   });
 });

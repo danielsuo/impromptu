@@ -1,6 +1,9 @@
 {
   "schema_version": 1,
   "description": "Canonical full-view visual screenshot matrix shared by Web CDP (clients/web/tests/surface_crawler_cdp.test.ts) and real iOS Simulator WKWebView (clients/mobile/ios/Tests/ImpromptuTests/VisualMatrixTests.swift). Every registered [[ui.pages]] entry and specs/feature-map.toml ui.page.* entry must appear here with web=true and ios=true.",
+  "seed_epoch_ms": 1798740000000,
+  "timezone": "UTC",
+  "locale": "en-US",
   "ios_modes": [
     "portrait-dark",
     "portrait-light",

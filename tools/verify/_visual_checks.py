@@ -587,6 +587,9 @@ def _merge_crawler_report(
           "failures": list(cell.get("failures") or [])[:10],
           "screenshot": shot_rel,
       }
+      for prov_key in ("view_id", "plugin", "route", "settle_ms"):
+        if prov_key in cell:
+          entry[prov_key] = cell[prov_key]
       failing_cells.append(entry)
       key = (entry["viewport"], entry["theme"], entry["view"], entry["subtab"])
       if key not in seen:
@@ -683,7 +686,7 @@ def _promote_matrix_index(
     data["cells"] = cells_out
   dst_path.parent.mkdir(parents=True, exist_ok=True)
   dst_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-  return {
+  meta: dict[str, Any] = {
       "index_path": (
           dst_path.resolve().relative_to(out_dir.resolve()).as_posix()
       ),
@@ -693,6 +696,86 @@ def _promote_matrix_index(
       "cells_total": len(cells_out),
       "contact_sheets": sheet_paths,
   }
+  for key in ("seed_epoch_ms", "timezone", "locale"):
+    if key in data and data[key] is not None:
+      meta[key] = data[key]
+  return meta
+
+
+def compare_matrix_determinism(
+    first: dict[str, Any], second: dict[str, Any]
+) -> list[str]:
+  """Return drift errors between two visual-matrix JSON indexes.
+
+  Compares pinned clock/timezone/locale metadata and per-cell ``view_id``,
+  ``plugin``, ``route``, and rendered ``timestamps``. Validates that each cell
+  carries a non-negative numeric ``settle_ms`` while allowing timing to vary.
+
+  Args:
+    first: Decoded visual-matrix JSON index from the baseline run.
+    second: Decoded visual-matrix JSON index from the comparison run.
+
+  Returns:
+    Human-readable drift descriptions (empty when both runs match).
+  """
+  diffs: list[str] = []
+  for key in ("seed_epoch_ms", "timezone", "locale"):
+    a_val = first.get(key)
+    b_val = second.get(key)
+    if a_val in (None, "") or b_val in (None, ""):
+      diffs.append(f"missing top-level {key}: {a_val!r} vs {b_val!r}")
+    elif a_val != b_val:
+      diffs.append(f"top-level {key} drift: {a_val!r} != {b_val!r}")
+
+  def _index_cells(
+      doc: dict[str, Any], label: str
+  ) -> dict[tuple[str, str, str], dict[str, Any]]:
+    raw = doc.get("cells")
+    if not isinstance(raw, list):
+      diffs.append(f"{label}: cells must be a list")
+      return {}
+    out: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for idx, cell in enumerate(raw):
+      if not isinstance(cell, dict):
+        diffs.append(f"{label}: cells[{idx}] must be an object")
+        continue
+      view_id = cell.get("view_id")
+      if not isinstance(view_id, str) or not view_id:
+        diffs.append(f"{label}: cells[{idx}] missing view_id")
+        continue
+      settle_ms = cell.get("settle_ms")
+      if (
+          isinstance(settle_ms, bool)
+          or not isinstance(settle_ms, (int, float))
+          or settle_ms < 0
+      ):
+        diffs.append(
+            f"{label}: cell {view_id} invalid settle_ms: {settle_ms!r}"
+        )
+      bucket = str(cell.get("viewport") or cell.get("mode") or "")
+      theme = str(cell.get("theme") or "")
+      ckey = (bucket, theme, view_id)
+      if ckey in out:
+        diffs.append(f"{label}: duplicate cell key {ckey!r}")
+      out[ckey] = cell
+    return out
+
+  a_cells = _index_cells(first, "first")
+  b_cells = _index_cells(second, "second")
+  if set(a_cells) != set(b_cells):
+    only_a = sorted(set(a_cells) - set(b_cells))
+    only_b = sorted(set(b_cells) - set(a_cells))
+    diffs.append(f"cell key mismatch: only_first={only_a} only_second={only_b}")
+  for ckey in sorted(set(a_cells) & set(b_cells)):
+    ac, bc = a_cells[ckey], b_cells[ckey]
+    for field in ("view_id", "plugin", "route", "timestamps"):
+      if field not in ac or field not in bc:
+        diffs.append(f"cell {ckey!r} missing {field}")
+      elif ac[field] != bc[field]:
+        diffs.append(
+            f"cell {ckey!r} {field} drift: {ac[field]!r} != {bc[field]!r}"
+        )
+  return diffs
 
 
 def _recover_ios_matrix_from_attachments(
@@ -992,11 +1075,19 @@ def render_markdown_summary(report: dict[str, Any]) -> str:
     vm = suite.get("visual_matrix")
     if isinstance(vm, dict):
       sheets = vm.get("contact_sheets") or []
+      prov_parts = []
+      if vm.get("seed_epoch_ms") is not None:
+        prov_parts.append(f"epoch={vm['seed_epoch_ms']}")
+      if vm.get("timezone"):
+        prov_parts.append(f"tz={vm['timezone']}")
+      if vm.get("locale"):
+        prov_parts.append(f"locale={vm['locale']}")
+      prov_suffix = f" ({', '.join(prov_parts)})" if prov_parts else ""
       lines.append(
           f"- **Visual matrix:** `{vm.get('index_path')}` — "
           f"{vm.get('pages_total')} pages, {vm.get('views_total')} views, "
           f"{vm.get('cells_total')} screenshots, "
-          f"{len(sheets)} contact sheet(s)"
+          f"{len(sheets)} contact sheet(s){prov_suffix}"
       )
 
   failed = [x for x in report["suites"] if x["status"] == "failed"]
