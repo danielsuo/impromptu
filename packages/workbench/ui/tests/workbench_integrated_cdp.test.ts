@@ -511,6 +511,17 @@ async function navigateAndWaitReady(
   url: string,
   opts: { readonly expectPlugins?: boolean } = {},
 ): Promise<void> {
+  // Let live in-flight outbox writes (e.g. quiet ui_read_markers) settle before
+  // navigating so the next load does not emit a 404 /api/v1/ops/<id> replay probe.
+  await evalJs(cdp, `(async () => {
+    for (let i = 0; i < 80; i++) {
+      const st = window.__impWorkbench?.state;
+      if (!st || !navigator.onLine || st.sync?.peek?.()?.phase !== 'live') return;
+      const ob = st.outbox?.peek?.() ?? [];
+      if (!ob.some((e) => e.status === 'inflight' || e.status === 'queued')) return;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  })()`).catch(() => undefined);
   await cdp.send('Page.navigate', { url });
   await waitFor(
     cdp,

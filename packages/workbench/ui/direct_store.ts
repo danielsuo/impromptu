@@ -1532,7 +1532,8 @@ export function createDirectStoreSyncTransport(opts: {
           const revEpoch = asTrim(p['rev_epoch']);
           const schemaVersion = isSafeInt(p['schema_version']) ? p['schema_version'] : 0;
           const tb = getTableBucket(sid);
-          const reason = (asTrim(p['reason']) || 'gap_exceeded') as ResyncReason;
+          const rawReason = asTrim(p['reason']);
+          const reason = (/^(store|schema)_changed$|^cursor_ahead$/.test(rawReason) ? rawReason : 'gap_exceeded') as ResyncReason;
           const resetPresent = reason === 'store_changed' || reason === 'schema_changed'
             || Boolean(
               (tb.storeUid && storeUid && tb.storeUid !== storeUid)

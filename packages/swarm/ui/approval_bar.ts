@@ -370,7 +370,9 @@ export function syncResolvedApprovalCards(
   for (const [id, el] of mounted) {
     if (!keep.has(id)) { el.remove(); mounted.delete(id); changed = true; }
   }
-  for (const item of items) {
+  let cursor: Node | null = anchor;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i]!;
     let card = mounted.get(item.id);
     if (!card) {
       card = mkEl<ImpDecisionCard>(doc, 'imp-decision-card', 'swarm-thread-perm-resolved', 'thread-permission-resolved', 'group');
@@ -399,7 +401,8 @@ export function syncResolvedApprovalCards(
     if (bd) { setText(bd, item.label); if (bd.tone !== item.tone) bd.tone = item.tone; }
     const cmd = card.querySelector<HTMLElement>('[data-part="thread-permission-resolved-command"]');
     if (cmd) setText(cmd, item.command);
-    if (card.parentElement !== container) { container.insertBefore(card, anchor); changed = true; }
+    if (card.parentElement !== container || card.nextSibling !== cursor) { container.insertBefore(card, cursor); changed = true; }
+    cursor = card;
   }
   return changed;
 }

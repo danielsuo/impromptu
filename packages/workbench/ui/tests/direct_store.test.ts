@@ -847,6 +847,24 @@ describe('workbench Direct-Store adapter (Option B)', () => {
     });
     assert.equal(inbound.filter((e) => e['kind'] === 'hello')[1]?.['eventsFloorSeq'], 10);
 
+    // Non-core SSE resync reasons (e.g. `acl_changed`) normalize to `gap_exceeded` so `createState`
+    // re-reads active queries without bumping `storeEpoch` or misclassifying as `schema_changed`.
+    const resyncBefore = inbound.filter((e) => e['kind'] === 'resync').length;
+    for (const reason of ['acl_changed', 'unknown_reason', '', 'store_changed', 'schema_changed', 'cursor_ahead']) {
+      emitSse('resync', {
+        reason,
+        head_seq: 56,
+        store_uid: 'uid-1',
+        schema_version: 9,
+        events_floor_seq: 10,
+        rev_epoch: 'ep_abc123',
+      });
+    }
+    assert.deepEqual(
+      inbound.filter((e) => e['kind'] === 'resync').slice(resyncBefore).map((e) => e['reason']),
+      ['gap_exceeded', 'gap_exceeded', 'gap_exceeded', 'store_changed', 'schema_changed', 'cursor_ahead'],
+    );
+
     // `node.tags_added` / `node.tags_removed` translate to `set_tags` SyncDeltaOps (matching host/store.ts).
     emitSse('store_event', {
       seq: 52,

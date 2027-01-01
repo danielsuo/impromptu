@@ -1176,6 +1176,76 @@ describe('thread_prompts: inline permission matching, timers, RPCs, and 90s stal
     bar.update({ prompt: pPaused!, scope: 'active', extraCount: 0, busyKey: 'allow_once', error: '', timer: tp.formatPromptTimer(pPaused!, NOW, true) });
     assert.equal(allowBtn.hidden, false);
     assert.equal(allowBtn.textContent, 'Resuming…');
+
+    // syncResolvedApprovalCards keeps chronological order before anchor when an optimistic newer
+    // card mounts before older resolved cards arrive, and reports no change once already ordered.
+    interface OrdEl {
+      tagName: string; className: string; dataset: Record<string, string>;
+      textContent: string; tone?: string; name?: string;
+      parentElement: OrdEl | null; children: OrdEl[];
+      readonly nextSibling: OrdEl | null;
+      setAttribute: (k: string, v: string) => void;
+      append: (...ns: OrdEl[]) => void;
+      insertBefore: (n: OrdEl, ref: OrdEl | null) => OrdEl;
+      remove: () => void;
+      querySelector: (sel: string) => OrdEl | null;
+    }
+    const mkOrd = (tag: string): OrdEl => {
+      const e: OrdEl = {
+        tagName: tag.toUpperCase(), className: '', dataset: {}, textContent: '',
+        parentElement: null, children: [],
+        get nextSibling() {
+          if (!e.parentElement) return null;
+          const idx = e.parentElement.children.indexOf(e);
+          return idx >= 0 ? (e.parentElement.children[idx + 1] ?? null) : null;
+        },
+        setAttribute() {},
+        append(...ns) { for (const n of ns) { n.remove(); n.parentElement = e; e.children.push(n); } },
+        insertBefore(n, ref) {
+          n.remove();
+          n.parentElement = e;
+          const idx = ref ? e.children.indexOf(ref) : -1;
+          if (idx >= 0) e.children.splice(idx, 0, n); else e.children.push(n);
+          return n;
+        },
+        remove() {
+          if (!e.parentElement) return;
+          const idx = e.parentElement.children.indexOf(e);
+          if (idx >= 0) e.parentElement.children.splice(idx, 1);
+          e.parentElement = null;
+        },
+        querySelector(sel) {
+          const part = /^\[data-part="([^"]+)"\]$/.exec(sel)?.[1];
+          const cls = sel.startsWith('.') ? sel.slice(1) : null;
+          for (const c of e.children) {
+            if ((part && c.dataset['part'] === part) || (cls && c.className.split(/\s+/).includes(cls))) return c;
+            const hit = c.querySelector(sel);
+            if (hit) return hit;
+          }
+          return null;
+        },
+      };
+      return e;
+    };
+    const ordDoc = { createElement: mkOrd } as unknown as Document;
+    const host = mkOrd('div');
+    const pendingAnchor = mkOrd('imp-decision-card');
+    pendingAnchor.dataset['inboxId'] = 'pending';
+    host.append(pendingAnchor);
+    const mkRes = (id: string, state: 'allowed' | 'denied', createdMs: number) => ({
+      id, rootId: 'th-1', agent: '@lead', command: `cmd ${id}`, tool: 'bash', createdMs,
+      state, label: state === 'allowed' ? 'Allowed' : 'Denied',
+      tone: (state === 'allowed' ? 'ok' : 'danger') as 'ok' | 'danger',
+      icon: state === 'allowed' ? 'check-circle' : 'x-circle',
+    });
+    const mounted = new Map();
+    const r1 = mkRes('r1', 'allowed', 1);
+    const r2 = mkRes('r2', 'denied', 2);
+    const r3 = mkRes('r3', 'allowed', 3);
+    assert.equal(ab.syncResolvedApprovalCards(ordDoc, host as unknown as HTMLElement, mounted, [r3], pendingAnchor as unknown as Node), true);
+    assert.equal(ab.syncResolvedApprovalCards(ordDoc, host as unknown as HTMLElement, mounted, [r1, r2, r3], pendingAnchor as unknown as Node), true);
+    assert.deepEqual(host.children.map((c) => c.dataset['inboxId']), ['r1', 'r2', 'r3', 'pending']);
+    assert.equal(ab.syncResolvedApprovalCards(ordDoc, host as unknown as HTMLElement, mounted, [r1, r2, r3], pendingAnchor as unknown as Node), false);
     ac.abort();
   });
 

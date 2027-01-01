@@ -332,17 +332,48 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
         };
         const click = async (sel: string, times = 1): Promise<void> => {
           await cdp('Page.bringToFront', {}, sessionId);
-          const pt = await waitFor(`clickable element: ${sel}`, 5_000, () => ev<{ x: number; y: number } | null>(`
-            const el = document.querySelector(${JSON.stringify(sel)});
-            if (!el) return null;
-            el.scrollIntoView({ block: 'nearest' });
-            const r = el.getBoundingClientRect();
-            return r.width > 0 && r.height > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
-          `));
-          for (let i = 0; i < times; i++) {
-            await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 }, sessionId);
-            await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 }, sessionId);
+          for (let attempt = 0; attempt < 5; attempt++) {
+            const pt = await waitFor(`clickable element: ${sel}`, 5_000, () => ev<{ x: number; y: number } | null>(`
+              return (async () => {
+                const el = document.querySelector(${JSON.stringify(sel)});
+                if (!el) return null;
+                el.scrollIntoView({ block: 'nearest' });
+                const r1 = el.getBoundingClientRect();
+                if (!(r1.width > 0 && r1.height > 0)) return null;
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                if (!el.isConnected) return null;
+                const r2 = el.getBoundingClientRect();
+                if (!(r2.width > 0 && r2.height > 0)) return null;
+                if (Math.abs(r2.left - r1.left) > 1 || Math.abs(r2.top - r1.top) > 1) return null;
+                const x = r2.left + r2.width / 2;
+                const y = r2.top + r2.height / 2;
+                const top = document.elementFromPoint(x, y);
+                if (!top || !el.contains(top)) return null;
+                const st = { el, hit: false, left: r2.left, top: r2.top, fn: () => { st.hit = true; } };
+                el.addEventListener('click', st.fn, { capture: true, once: true });
+                window.__cdpClickGuard = st;
+                return { x, y };
+              })();
+            `));
+            for (let i = 0; i < times; i++) {
+              await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 }, sessionId);
+              await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 }, sessionId);
+            }
+            const res = await ev<{ hit: boolean; moved: boolean }>(`
+              const st = window.__cdpClickGuard;
+              delete window.__cdpClickGuard;
+              if (!st) return { hit: true, moved: false };
+              st.el.removeEventListener('click', st.fn, { capture: true });
+              if (st.hit) return { hit: true, moved: false };
+              if (!st.el.isConnected) return { hit: false, moved: true };
+              const r = st.el.getBoundingClientRect();
+              const moved = !(r.width > 0 && r.height > 0) || Math.abs(r.left - st.left) > 1 || Math.abs(r.top - st.top) > 1;
+              return { hit: false, moved };
+            `);
+            if (res.hit) return;
+            if (!res.moved) throw new Error(`click missed stationary element: ${sel}`);
           }
+          throw new Error(`click target kept shifting: ${sel}`);
         };
         const sendMsg = async (text: string): Promise<void> => {
           await cdp('Page.bringToFront', {}, sessionId);

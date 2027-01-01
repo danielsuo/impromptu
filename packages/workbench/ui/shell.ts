@@ -20,7 +20,7 @@ import {
   formatChord,
   whenMayOverlap,
 } from '@imp/core/key';
-import { type ViewportTier, resolveViewportTier } from '@imp/core/layout';
+import { type ViewportTier, movePaneElement, resolveViewportTier } from '@imp/core/layout';
 import { isHydrating, withHydrating } from '@imp/core/motion';
 import {
   createPrefetchScheduler,
@@ -15082,7 +15082,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const chord = canonicalizeChord(detail.chord);
     if (!chord || chord === 'F6' || chord === 'Shift+F6') return;
     if (chord === 'Escape') {
-      handleWorkbenchEscape(true, target);
+      runP0(() => handleWorkbenchEscape(true, target));
       return;
     }
     const esc = cuFrameBridgeRef && (target as { hostBridge?: unknown } | null)?.hostBridge === cuFrameBridgeRef
@@ -17171,7 +17171,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     ) {
       return;
     }
-    if (handleWorkbenchEscape(false)) ev.preventDefault();
+    if (runP0(() => handleWorkbenchEscape(false))) ev.preventDefault();
   }, { signal: ac.signal });
 
   const refreshViewport = (): void => {
@@ -20003,10 +20003,10 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           setPaneInactive(entry.primaryPane, primaryHidden);
 
           if (swapped) {
-            if (split.firstElementChild !== detailPane) split.insertBefore(detailPane, entry.primaryPane);
+            if (split.firstElementChild !== detailPane) movePaneElement(split, detailPane, entry.primaryPane);
           } else if (split.firstElementChild !== entry.primaryPane) {
             const swapSnap = feedHost?.saveScroll?.() ?? null;
-            split.insertBefore(entry.primaryPane, detailPane);
+            movePaneElement(split, entry.primaryPane, detailPane);
             if (swapSnap) feedHost?.restoreScroll?.(swapSnap);
           }
 

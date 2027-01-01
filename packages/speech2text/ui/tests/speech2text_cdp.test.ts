@@ -497,6 +497,10 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
       const states = [];
       inp.value = '';
       inp.dispatchEvent(new Event('input', { bubbles: true }));
+      for (let i = 0; i < 160; i++) {
+        if ((box.providers ?? []).some((p) => p.id === 'workbench.omnibox.cloud')) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       states.push(snap('empty+idle'));
 
@@ -1734,6 +1738,9 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
         { width: 1440, height: 900, mobile: false, label: '1440x900' },
       ] as const) {
         await navigateAndWait('about:blank');
+        // Clear persisted omnibox drafts from the prior test/viewport after pagehide so
+        // async IDB hydration cannot restore a stale draft into the unfocused input.
+        await h.cdp.send('Storage.clearDataForOrigin', { origin: h.baseUrl, storageTypes: 'local_storage,indexeddb' });
         inflightAssets.clear();
         await setVp(vp.width, vp.height, vp.mobile);
         await navigateAndWait(`${h.baseUrl}/`);
@@ -1751,11 +1758,16 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
         await installFocusSpy();
 
         // 1. Unfocused start (tapping inner <imp-icon>) -> stream -> stop -> Send: 0 input focus events.
-        await h.evalJs(`(() => {
-          const inp = document.querySelector('imp-omnibox [data-part="input"]');
+        await h.evalJs(`(async () => {
+          const box = document.querySelector('imp-omnibox');
+          const inp = box.querySelector('[data-part="input"]');
           if (document.activeElement === inp) inp.blur();
           inp.value = '';
           inp.dispatchEvent(new Event('input', { bubbles: true }));
+          for (let i = 0; i < 160; i++) {
+            if ((box.providers ?? []).some((p) => p.id === 'workbench.omnibox.cloud')) break;
+            await new Promise((r) => setTimeout(r, 25));
+          }
           window.__s2tOmniFocusCount = 0;
         })()`);
         await clickCenter('imp-omnibox [data-part="mic"] imp-icon', vp.mobile);
