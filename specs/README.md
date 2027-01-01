@@ -155,3 +155,21 @@ Backlog items inside roadmap specs use the following priority markers:
 <!-- mdformat on -->
 
 <!-- enableFinding(LINE_OVER_80) -->
+
+## Architecture Decision Records (`specs/adr/`)
+
+Nested ADRs record hard-to-reverse architectural decisions and are kept outside
+the top-level `## Index` bijection (filenames match
+`^specs/adr/[a-z0-9][a-z0-9_-]*\.md$`, enforced by `tools/verify/doctor.sh`).
+
+<!-- disableFinding(LINE_OVER_80) -->
+
+<!-- mdformat off(reason: standard GFM table rendering) -->
+
+| ADR | Status | Summary | Updated |
+|---|---|---|---|
+| [`adr/0001-unified-actors-and-tenancy.md`](adr/0001-unified-actors-and-tenancy.md) | `active` | Collapse single/multi-user Store tenancy (`N=1 == N>1`) and unify humans and agents as `Actor`s while keeping `agent/` a package. | 2027-01-01 |
+
+<!-- mdformat on -->
+
+<!-- enableFinding(LINE_OVER_80) -->
