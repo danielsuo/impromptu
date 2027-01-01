@@ -532,4 +532,154 @@ describe('task-6989 wire diet', () => {
 
     ac.abort();
   });
+
+  it('projects active lease:actor:* nodes, gates swarm.pool.stopped watch on enabled pools, and falls back to listAgents when SSE stalls', async () => {
+    const [{ batch, signal }, { createPluginSyncSignal }, { createAgentsSyncController }, rolePoolMod] = await Promise.all([
+      import('../../../../clients/web/core/reactive.ts'),
+      import('../../../../clients/web/core/mount.ts'),
+      import('../agent_sync.ts'),
+      import('../role_pool.ts'),
+    ]);
+
+    // 1. Pure lease projection: only active, non-completed, agent-held lease:actor:<name> nodes fill missing actors.
+    const now = 1_700_000_000_000;
+    const mkLease = (id: string, body: Record<string, unknown>, tags: string[] = ['lease'], deleted = false): NodeRecord => ({
+      id, tags, owner: String(body['holder_principal'] ?? 'agent:lead'), version: 2, updated_at: now - 500, deleted,
+      body: body as NodeRecord['body'],
+    });
+    const realWorker: NodeRecord = {
+      id: 'agent:worker1', tags: ['actor', 'agent', 'role:worker', 'offline'], owner: 'agent:worker1',
+      version: 5, updated_at: now - 10_000, deleted: false,
+      body: { spec: { role: 'worker', model: 'm-real' }, meta: { manually_stopped: true } },
+    };
+    const leases: NodeRecord[] = [
+      mkLease('lease:actor:lead', { holder_principal: 'agent:lead', holder_boot_id: 'b1', acquired_at_ms: now - 2000, expires_at_ms: now + 25_000, ttl_ms: 30_000 }),
+      mkLease('lease:actor:worker1', { holder_principal: 'agent:worker1', holder_boot_id: 'b2', expires_at_ms: now + 25_000, ttl_ms: 30_000 }),
+      mkLease('lease:actor:deleted-peer', { holder_principal: 'agent:deleted-peer', holder_boot_id: 'b3', expires_at_ms: now + 25_000, ttl_ms: 30_000 }),
+      mkLease('lease:actor:soft-del', { holder_principal: 'agent:soft-del', holder_boot_id: 'b4', expires_at_ms: now + 25_000, ttl_ms: 30_000 }, ['lease'], true),
+      mkLease('lease:actor:expired', { holder_principal: 'agent:expired', holder_boot_id: 'b5', expires_at_ms: now, ttl_ms: 30_000 }),
+      mkLease('lease:actor:released', { holder_principal: 'agent:released', holder_boot_id: '', expires_at_ms: now + 25_000, ttl_ms: 30_000 }),
+      mkLease('lease:actor:done', { holder_principal: 'agent:done', holder_boot_id: 'b6', expires_at_ms: now + 25_000 }, ['lease', 'status:completed']),
+      mkLease('lease:actor:human', { holder_principal: 'human:owner', holder_boot_id: 'b7', expires_at_ms: now + 25_000 }),
+      mkLease('lease:actor:bad:key', { holder_principal: 'agent:bad', holder_boot_id: 'b8', expires_at_ms: now + 25_000 }),
+      mkLease('lease:store:after_loop', { holder_principal: 'agent:lead', holder_boot_id: 'b9', expires_at_ms: now + 25_000 }),
+    ];
+    const mergeLease = (rolePoolMod as { mergeLeaseActorNodes?: (a: readonly NodeRecord[], l: readonly NodeRecord[], t: number, d?: ReadonlyMap<string, number>) => readonly NodeRecord[] }).mergeLeaseActorNodes;
+    assert.equal(typeof mergeLease, 'function', 'role_pool must export mergeLeaseActorNodes');
+    const merged = mergeLease!([realWorker], leases, now, new Map([['agent:deleted-peer', 1]]));
+    assert.deepEqual(merged.map((n) => n.id), ['agent:worker1', 'agent:lead']);
+    assert.equal(merged[0], realWorker, 'real offline actor node must take precedence over active lease');
+    assert.deepEqual(merged[1]!.tags, ['actor', 'agent', 'standing', 'role:lead']);
+    assert.equal((merged[1]!.body['meta'] as Record<string, unknown>)['lease_only'], true);
+    // Once the lease expires, both live leases and stale lease_only fallback entries drop out.
+    assert.deepEqual(mergeLease!(merged, leases, now + 25_000).map((n) => n.id), ['agent:worker1']);
+
+    // 2. swarm.pool.stopped is NOT subscribed while rolePools.enabled !== true, and IS subscribed once enabled.
+    const ac = new AbortController();
+    const watchedNodes: string[] = [];
+    const poolStopSig = signal<{ version: number } | undefined>(undefined);
+    const syncSig = signal<{ storeId: string; phase: 'live' | 'reconnecting' | 'offline'; lastSeq: number; authRequired: boolean }>({
+      storeId: 'store-a', phase: 'live', lastSeq: 1, authRequired: false,
+    });
+    const pluginSync = createPluginSyncSignal(syncSig as never);
+    const paramsSig = signal<Record<string, string>>({ view: 'agents', store_id: 'store-a' });
+    const actorsQuery = signal<{ items: readonly NodeRecord[]; completeness: string }>({ items: [], completeness: 'complete' });
+    const fakeDoc = Object.assign(new EventTarget(), { visibilityState: 'visible' }) as unknown as Document;
+    let poolCalls = 0;
+    const listCalls: string[] = [];
+    const pendingList: Array<{ resolve: (r: AgentsApiResult<readonly NodeRecord[]>) => void }> = [];
+    const ctrl = createAgentsSyncController({
+      ctx: {
+        signal: ac.signal,
+        owner: { id: 'test:agents-sync', onError(e: unknown) { throw e; } },
+        state: {
+          sync: pluginSync,
+          node(id: string) {
+            watchedNodes.push(id);
+            return poolStopSig;
+          },
+        },
+      } as never,
+      doc: fakeDoc,
+      api: {
+        getModelCatalog: async () => ({ ok: true, status: 200, data: mkCat([]) }),
+        getRolePools: async () => {
+          poolCalls++;
+          return { ok: true, status: 200, data: { enabled: false, pools: [] } };
+        },
+        listAgents: () => {
+          listCalls.push(syncSig.peek().storeId);
+          return new Promise((resolve) => pendingList.push({ resolve }));
+        },
+      } as never,
+      autoLoadCatalog: true,
+      onCatalog: () => {},
+    });
+    ctrl.bind({ actorsQuery, paramsSig, readActiveView: () => 'agents' });
+    await flush();
+    assert.deepEqual(watchedNodes, [], 'must not watch state:human:owner:swarm.pool.stopped while pools are disabled');
+    assert.deepEqual(listCalls, [], 'must not call listAgents when live actorsQuery is complete');
+
+    // Enabling role pools lazily subscribes to state:human:owner:swarm.pool.stopped and refreshes on version bump.
+    ctrl.recordRolePools({ enabled: true, pools: [] } as never);
+    await flush();
+    assert.deepEqual(watchedNodes, ['state:human:owner:swarm.pool.stopped']);
+    const poolsBefore = poolCalls;
+    poolStopSig.value = { version: 2 };
+    await flush();
+    assert.ok(poolCalls > poolsBefore, 'pool stop version bump must refresh enabled role pools');
+
+    // 3. Stalled SSE (reconnecting + incomplete actorsQuery) triggers listAgents fallback;
+    // stale response across store switch is dropped; live completion clears fallback.
+    const fbSig = (ctrl as { fallbackAgents?: { peek(): readonly NodeRecord[] | null } }).fallbackAgents;
+    assert.ok(fbSig, 'AgentsSyncController must expose fallbackAgents');
+    batch(() => {
+      syncSig.value = { storeId: 'store-a', phase: 'reconnecting', lastSeq: 1, authRequired: false };
+      actorsQuery.value = { items: [], completeness: 'loading' };
+    });
+    await new Promise((r) => setTimeout(r, 450));
+    assert.deepEqual(listCalls, ['store-a']);
+    const staleReq = pendingList.shift()!;
+
+    // Switch to store-b before store-a resolves -> stale store-a response must not leak.
+    batch(() => {
+      syncSig.value = { storeId: 'store-b', phase: 'reconnecting', lastSeq: 0, authRequired: false };
+      paramsSig.value = { view: 'agents', store_id: 'store-b' };
+    });
+    staleReq.resolve({ ok: true, status: 200, data: [realWorker] });
+    await flush();
+    assert.equal(fbSig!.peek(), null, 'stale store-a fallback must be discarded after store switch');
+
+    await new Promise((r) => setTimeout(r, 450));
+    assert.deepEqual(listCalls, ['store-a', 'store-b']);
+    const leadNode: NodeRecord = {
+      id: 'agent:lead', tags: ['actor', 'agent', 'role:lead'], owner: 'agent:lead',
+      version: 1, updated_at: now, deleted: false, body: { spec: { role: 'lead' } },
+    };
+    pendingList.shift()!.resolve({ ok: true, status: 200, data: [leadNode] });
+    await flush();
+    assert.deepEqual(fbSig!.peek()?.map((n) => n.id), ['agent:lead']);
+
+    // Once live SSE completes actorsQuery, fallback clears cleanly.
+    batch(() => {
+      syncSig.value = { storeId: 'store-b', phase: 'live', lastSeq: 2, authRequired: false };
+      actorsQuery.value = { items: [leadNode], completeness: 'complete' };
+    });
+    await flush();
+    assert.equal(fbSig!.peek(), null);
+
+    // Failed fallback does not hot-loop or claim empty.
+    batch(() => {
+      syncSig.value = { storeId: 'store-b', phase: 'reconnecting', lastSeq: 2, authRequired: false };
+      actorsQuery.value = { items: [], completeness: 'loading' };
+    });
+    await new Promise((r) => setTimeout(r, 450));
+    assert.equal(listCalls.length, 3);
+    pendingList.shift()!.resolve({ ok: false, status: 500, error: 'boom' });
+    await new Promise((r) => setTimeout(r, 450));
+    assert.equal(fbSig!.peek(), null);
+    assert.equal(listCalls.length, 3, 'failed fallback must not hot-loop');
+
+    ac.abort();
+  });
 });

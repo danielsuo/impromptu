@@ -20,6 +20,7 @@ import {type ImpClient, createImpClient, getDefaultImpClient} from '@imp/core/ho
 import type {JsonObject, JsonValue, NodeRecord} from '@imp/core/state.js';
 
 import {type AgentLifecyclePayload, agentOrPoolApiPath, createAgentDeleteDialog, parseAgentLifecycle} from './agent_lifecycle.js';
+import {hasNonActorTag} from './bus.js';
 import {
   type SwarmOfflineCacheLike,
   fetchSwarmSnap,
@@ -144,6 +145,7 @@ export interface AgentApiRecord {
   readonly owner?: string;
   readonly role?: string;
   readonly model?: string;
+  readonly status?: string;
   readonly tags?: readonly string[];
   readonly endpoints?: readonly string[];
   readonly spec?: JsonObject;
@@ -190,6 +192,7 @@ export interface AgentsApiClient {
     onPromote?: () => void,
   ): Promise<AgentsApiResult<ModelCatalogSnapshot>>;
   getAgent?(id: string, signal?: AbortSignal): Promise<AgentsApiResult<AgentDetailPayload>>;
+  listAgents?(signal?: AbortSignal): Promise<AgentsApiResult<readonly NodeRecord[]>>;
   getAgentTypes?(signal?: AbortSignal): Promise<AgentsApiResult<readonly RegisteredAgentType[]>>;
   createAgent(input: AgentCreateInput, signal?: AbortSignal): Promise<AgentsApiResult<AgentMutationPayload>>;
   updateAgent(id: string, patch: AgentUpdateInput, signal?: AbortSignal): Promise<AgentsApiResult<AgentMutationPayload>>;
@@ -633,10 +636,12 @@ export function agentRecordToNode(rec: AgentApiRecord): NodeRecord | null {
   if (flatModel && !asStr(spec['model'])) spec['model'] = flatModel;
   const flatRole = asStr(rec.role);
   if (flatRole && !asStr(spec['role'])) spec['role'] = flatRole;
-  const body: Record<string, JsonValue> = {
-    spec,
-    meta: isObj(rec.meta) ? (rec.meta as JsonObject) : {},
-  };
+  const meta: JsonObject = isObj(rec.meta) ? (rec.meta as JsonObject) : {};
+  const body: Record<string, JsonValue> = { spec, meta };
+  const flatStatus = asStr(rec.status);
+  if (flatStatus && flatStatus !== 'idle' && !asStr(meta['status'])) {
+    body['status'] = flatStatus;
+  }
   if (Array.isArray(rec.endpoints) && rec.endpoints.length > 0) {
     body['endpoints'] = rec.endpoints.map(String);
   }
@@ -819,6 +824,18 @@ export function createHttpAgentsApi(opts: {
       agent: mapMutation(v).agent,
       ...(isObj(v) && Array.isArray(v['agent_types']) ? { agentTypes: parseAgentTypesResponse(v) } : {}),
     })),
+    listAgents: (signal) => call('GET', withStore('/api/agents'), undefined, signal, (v) => {
+      if (!isObj(v) || !Array.isArray(v['agents'])) {
+        throw new Error('Malformed /api/agents response');
+      }
+      const out: NodeRecord[] = [];
+      for (const item of v['agents']) {
+        if (!isObj(item)) continue;
+        const node = agentRecordToNode(item as unknown as AgentApiRecord);
+        if (node && !hasNonActorTag(node.tags)) out.push(node);
+      }
+      return out;
+    }),
     getAgentTypes: (signal) => call('GET', withStore('/api/agents'), undefined, signal, parseAgentTypesResponse),
     createAgent: (input, signal) => call('POST', withStore('/api/agents'), input, signal, mapMutation),
     updateAgent: (id, patch, signal) => call('PATCH', withStore(`/api/agents/${encodeURIComponent(id)}`), patch, signal, mapMutation),

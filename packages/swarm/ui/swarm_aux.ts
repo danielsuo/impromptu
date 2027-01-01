@@ -9,7 +9,7 @@ import type { SwarmVerbIo } from './brief_sources.js';
 import { isCosDraftLinkedDecision, projectCanonicalDecisionNode, projectLegacyDecisionNode } from '@imp/components/decision_commit.js';
 import type { BriefAction, BriefDecideItem, BriefDecideKind, BriefLinks, BriefReplyTarget, BriefSnapshot } from './brief.js';
 import { STATE_BADGE_TONE, getAgentsPetMoodSignal } from './agents_pet.js';
-import { type AnyUiState, acquireSwarmBus } from './bus.js';
+import { type AnyUiState, acquireSwarmBus, hasNonActorTag } from './bus.js';
 import {
   acquireChannelMuteStore,
   cacheMatchesStore,
@@ -334,6 +334,7 @@ export function bindBriefAux(
 
 import {
   type StoreRawNode,
+  type SwarmResolvedDirectStore,
   SWARM_BRIEF_ACTIONS_PATH,
   SWARM_NODES_PREFIX,
   SWARM_REPLY_PATH,
@@ -343,6 +344,7 @@ import {
   dsNumOf,
   dsStrArr,
   dsStrOf,
+  jsonResp,
   resolveSwarmDirectStore,
   v1Post,
   v1QueryNodes,
@@ -991,6 +993,67 @@ export function mapActorToAgentRecord(n: StoreRawNode): Record<string, unknown> 
     ...(Array.isArray(b['endpoints']) ? { endpoints: b['endpoints'] } : {}),
     ...(typeof b['heartbeat_ms'] === 'number' ? { heartbeat_ms: b['heartbeat_ms'] } : {}),
   };
+}
+
+/** Direct-Store `GET /api/agents`: merges `actor`, `agent`, and active `lease:actor:*` peers. */
+export async function fetchDirectAgentsList(
+  client: Pick<ImpClient, 'fetch'> & { readonly baseUrl?: string },
+  ds: SwarmResolvedDirectStore,
+  sig?: AbortSignal,
+  fx?: (u: string, i?: RequestInit) => Promise<Response>,
+): Promise<Response> {
+  const [aRes, gRes, lRes, rRes] = await Promise.all([
+    v1QueryNodes(client, ds, ['actor'], sig, 200, fx),
+    v1QueryNodes(client, ds, ['agent'], sig, 200, fx),
+    v1QueryNodes(client, ds, ['lease'], sig, 100, fx),
+    v1QueryNodes(client, ds, ['agent_runtime'], sig, 200, fx),
+  ]);
+  for (const r of [aRes, gRes, rRes]) if (!r.resp.ok) return jsonResp(r.resp.status, r.data);
+  if (!lRes.resp.ok && lRes.resp.status !== 403 && lRes.resp.status !== 404) {
+    return jsonResp(lRes.resp.status, lRes.data);
+  }
+  const seenIds = new Set<string>();
+  const merged: StoreRawNode[] = [];
+  for (const n of [...aRes.nodes, ...gRes.nodes]) {
+    if (seenIds.has(n.id) || hasNonActorTag(n.tags)) continue;
+    seenIds.add(n.id);
+    merged.push(n);
+  }
+  if (lRes.resp.ok && lRes.nodes.length > 0) {
+    const { leaseActorDedupeKey, leaseNodeToActorNode } = await import('./role_pool.js');
+    const seenAgentKeys = new Set<string>();
+    for (const n of merged) {
+      const k = leaseActorDedupeKey(n.id, n.tags);
+      if (k) seenAgentKeys.add(k);
+    }
+    const nowMs = Date.now();
+    for (const lease of lRes.nodes) {
+      const ln = leaseNodeToActorNode(lease, nowMs);
+      if (!ln) continue;
+      const k = leaseActorDedupeKey(ln.id, ln.tags);
+      if (!k || seenAgentKeys.has(k)) continue;
+      seenAgentKeys.add(k);
+      merged.push({
+        id: ln.id,
+        owner: ln.owner,
+        tags: ln.tags,
+        body: ln.body as Record<string, unknown>,
+        version: ln.version,
+        updated_at: ln.updated_at,
+        outEdges: [],
+        inEdges: [],
+      });
+    }
+  }
+  return jsonResp(200, {
+    ok: true,
+    agents: merged.map(mapActorToAgentRecord),
+    agent_types: rRes.nodes.map((n) => ({
+      id: dsStrOf(n.body['runtime_id'], n.id),
+      label: dsStrOf(n.body['display_name'], n.id),
+      ui_order: dsNumOf(n.body['ui_order'], 0),
+    })),
+  });
 }
 
 /** Persists Direct-Store `POST /api/agents`, `PATCH /api/agents/:id`, and `POST /api/agents/:id/model`. */

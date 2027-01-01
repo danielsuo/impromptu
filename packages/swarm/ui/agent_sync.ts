@@ -250,6 +250,10 @@ function toTableRow(tableName: string, raw: unknown): TableRowRecord | null {
   return version !== undefined ? { table: tableName, pk, fields, version } : { table: tableName, pk, fields };
 }
 
+const ROLE_POOL_STOPPED_NODE_ID = 'state:human:owner:swarm.pool.stopped';
+const AGENTS_FALLBACK_STALLED_MS = 350;
+const AGENTS_FALLBACK_LIVE_MS = 1000;
+
 /** Coordinates live model-catalog refreshes and pruned optimistic actor overlays for one mounted widget. */
 export interface AgentsSyncController {
   readonly catalog: ReadonlySignal<ModelCatalogSnapshot>;
@@ -257,6 +261,8 @@ export interface AgentsSyncController {
   readonly rolePools: ReadonlySignal<RolePoolsSnapshot | null>;
   readonly rolePoolsLoaded: ReadonlySignal<boolean>;
   readonly refreshRolePools: () => Promise<RolePoolsSnapshot | null>;
+  /** Direct `GET /api/agents` snapshot populated only while live Store queries remain incomplete. */
+  readonly fallbackAgents: ReadonlySignal<readonly NodeRecord[] | null>;
   recordRolePools(next: RolePoolsSnapshot): void;
   checkPaneVisibility(root: HTMLElement, wrap: HTMLElement): void;
   recordUpsert(
@@ -273,6 +279,7 @@ export interface AgentsSyncController {
   filterEdges(rawEdges: readonly EdgeRecord[], deletes: ReadonlyMap<string, number>): readonly EdgeRecord[];
   bind(opts: {
     readonly actorsQuery: ReadonlySignal<{ readonly items: readonly NodeRecord[]; readonly completeness: string }>;
+    readonly leasesQuery?: ReadonlySignal<{ readonly items: readonly NodeRecord[]; readonly completeness: string }>;
     readonly paramsSig: ReadonlySignal<JsonObject>;
     readonly readActiveView: () => string;
     readonly bus?: SwarmSharedBus;
@@ -332,7 +339,64 @@ export function createAgentsSyncController(opts: {
     },
   });
 
+  const fallbackAgents = signal<readonly NodeRecord[] | null>(null);
+  let fallbackEpoch = 0;
+  let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  let fallbackDelayMs = 0;
+  let fallbackAc: AbortController | null = null;
+  let fallbackAttempted = false;
+  const cancelFallbackTimer = (): void => {
+    if (fallbackTimer !== null) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    fallbackDelayMs = 0;
+  };
+  const clearFallback = (): void => {
+    fallbackEpoch++;
+    cancelFallbackTimer();
+    if (fallbackAc) {
+      fallbackAc.abort();
+      fallbackAc = null;
+    }
+    fallbackAttempted = false;
+    if (fallbackAgents.peek() !== null) fallbackAgents.value = null;
+  };
+  const runFallback = (): void => {
+    if (sig.aborted || authBlocked() || !api.listAgents) return;
+    if (fallbackAc) fallbackAc.abort();
+    const ac = new AbortController();
+    fallbackAc = ac;
+    const epoch = ++fallbackEpoch;
+    fallbackAttempted = true;
+    void api.listAgents(ac.signal).then((res) => {
+      if (fallbackAc === ac) fallbackAc = null;
+      if (sig.aborted || ac.signal.aborted || epoch !== fallbackEpoch || authBlocked()) return;
+      if (res.ok) fallbackAgents.value = res.data;
+    }, () => {
+      if (fallbackAc === ac) fallbackAc = null;
+    });
+  };
+  const scheduleFallback = (delayMs: number): void => {
+    if (sig.aborted || fallbackAttempted) return;
+    if (fallbackTimer !== null && fallbackDelayMs <= delayMs) return;
+    cancelFallbackTimer();
+    fallbackDelayMs = delayMs;
+    fallbackTimer = setTimeout(() => {
+      fallbackTimer = null;
+      fallbackDelayMs = 0;
+      runFallback();
+    }, delayMs);
+  };
+  sig.addEventListener('abort', () => {
+    fallbackEpoch++;
+    cancelFallbackTimer();
+    fallbackAc?.abort();
+    fallbackAc = null;
+  }, { once: true });
+
   const clearOverlay = (reseed = false, resetCat = false): void => {
+    clearFallback();
     pendingDeleteInStore.clear();
     if (localUpserts.peek().size > 0) localUpserts.value = new Map();
     if (localDeletes.peek().size > 0) localDeletes.value = new Map();
@@ -392,6 +456,7 @@ export function createAgentsSyncController(opts: {
     rolePools,
     rolePoolsLoaded,
     refreshRolePools,
+    fallbackAgents,
     recordRolePools(next) {
       poolEpoch++;
       rolePools.value = next;
@@ -470,13 +535,23 @@ export function createAgentsSyncController(opts: {
     filterEdges(rawEdges, deletes) {
       return deletes.size === 0 ? rawEdges : rawEdges.filter((e) => !isDeletedAgentEdge(e, deletes));
     },
-    bind({ actorsQuery, paramsSig, readActiveView, bus, onResume }) {
+    bind({ actorsQuery, leasesQuery, paramsSig, readActiveView, bus, onResume }) {
+      const isLiveReady = (
+        aq: { readonly items: readonly NodeRecord[]; readonly completeness: string },
+        lq?: { readonly items: readonly NodeRecord[]; readonly completeness: string },
+      ): boolean => aq.completeness === 'complete' && (aq.items.length > 0 || !lq || lq.completeness !== 'loading');
       if (bus) {
         bindSwarmResumeSync(doc, ctx, bus, () => {
           onResume?.();
           if (autoLoadCatalog && readActiveView() === 'agents') {
             void refreshCatalog(false);
             if (api.getRolePools) void refreshRolePools(false);
+            const ph = ctx.state.sync?.peek().phase ?? 'live';
+            if (api.listAgents && !authBlocked() && ph !== 'offline' && ph !== 'paused_auth'
+              && !isLiveReady(actorsQuery.peek(), leasesQuery?.peek())) {
+              fallbackAttempted = false;
+              scheduleFallback(ph === 'live' ? AGENTS_FALLBACK_LIVE_MS : AGENTS_FALLBACK_STALLED_MS);
+            }
           }
         }, readActiveView);
       }
@@ -515,7 +590,9 @@ export function createAgentsSyncController(opts: {
         }, sig);
         if (unsubModels) sig.addEventListener('abort', unsubModels, { once: true });
       }
-      const poolStopNode = ctx.state.node?.('state:human:owner:swarm.pool.stopped');
+      // Subscribe lazily only while role pools are enabled so non-member 403s on
+      // `state:human:owner:*` cannot enter `createState`'s all-or-nothing resync batch.
+      let poolStopNode: ReturnType<NonNullable<AnyUiState['node']>> | undefined;
       let prevPd: string | null = null;
       let prevMd: string | null = null;
       let prevSyncPhase: string | null = null;
@@ -538,6 +615,7 @@ export function createAgentsSyncController(opts: {
         const storeEpoch = typeof sync?.storeEpoch === 'number' ? sync.storeEpoch : 0;
         const storeSwitched = prevStoreKey !== null && storeKey !== prevStoreKey;
         const storeReset = !storeSwitched && prevStoreEpoch !== null && storeEpoch !== prevStoreEpoch;
+        const phaseChanged = prevSyncPhase !== null && prevSyncPhase !== phase;
         const reconnected = !auth && ((prevSyncPhase !== null && prevSyncPhase !== 'live' && phase === 'live') || (prevAuth && phase === 'live'));
         const isAgentsView = readActiveView() === 'agents';
         const returnedToView = prevAgentsView === false && isAgentsView;
@@ -586,12 +664,31 @@ export function createAgentsSyncController(opts: {
           .join('\x01');
         const actorsChanged = prevActorIdsDigest !== null && actorIdsDigest !== prevActorIdsDigest;
         prevActorIdsDigest = actorIdsDigest;
-        const poolStopVer = (poolStopNode?.value as { readonly version?: number } | undefined)?.version ?? 0;
-        const poolStopChanged = prevPoolStopVer !== null && poolStopVer !== prevPoolStopVer;
+        const poolsEnabled = rolePools.value?.enabled === true;
+        if (poolsEnabled && !poolStopNode) {
+          poolStopNode = ctx.state.node?.(ROLE_POOL_STOPPED_NODE_ID);
+        }
+        const poolStopVer = poolsEnabled
+          ? ((poolStopNode?.value as { readonly version?: number } | undefined)?.version ?? 0)
+          : null;
+        const poolStopChanged = poolStopVer !== null && prevPoolStopVer !== null && poolStopVer !== prevPoolStopVer;
         prevPoolStopVer = poolStopVer;
+        const lq = leasesQuery?.value;
+        if (storeSwitched || storeReset || returnedToView || (phaseChanged && phase !== 'live')) {
+          fallbackAttempted = false;
+        }
+        if (isLiveReady(aq, lq)) {
+          if (fallbackAgents.peek() !== null || fallbackTimer !== null || fallbackAc !== null || fallbackAttempted) {
+            clearFallback();
+          }
+        } else if (autoLoadCatalog && api.listAgents && isAgentsView && !auth && phase !== 'offline' && phase !== 'paused_auth') {
+          scheduleFallback(phase === 'live' ? AGENTS_FALLBACK_LIVE_MS : AGENTS_FALLBACK_STALLED_MS);
+        } else {
+          cancelFallbackTimer();
+        }
         const baseHard = reconnected || storeSwitched || storeReset;
         const hardCat = digestChanged || baseHard;
-        const hardPool = baseHard || ((actorsChanged || poolStopChanged || digestChanged) && isAgentsView && rolePools.peek()?.enabled === true);
+        const hardPool = baseHard || ((actorsChanged || poolStopChanged || digestChanged) && isAgentsView && poolsEnabled);
         if (autoLoadCatalog && !auth && (hardCat || returnedToView)) {
           if (returnedToView) wasPaneVisible = true;
           void refreshCatalog(hardCat);

@@ -3629,4 +3629,168 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
     assert.equal(commits.length, beforeAnon);
     assert.equal(seenPaths.some((p) => p.startsWith('/api/channels')), false);
   });
+
+  it('merges actor, agent, and active lease:actor:* nodes in GET /api/agents and degrades 403 on swarm.pool.stopped in /api/roles/pools', async () => {
+    const now = Date.now();
+    let poolStopStatus = 403;
+    let leaseStatus = 200;
+    const byTag: Record<string, Array<Record<string, unknown>>> = {
+      actor: [
+        {
+          id: 'agent:worker1', owner: 'agent:worker1', tags: ['actor', 'agent', 'role:worker'],
+          body: { spec: { role: 'worker', model: 'model-a' }, meta: { status: 'working' }, heartbeat_ms: now - 1000 },
+          version: 4, updated_at: now - 1000,
+        },
+        {
+          id: 'task-actor', owner: 'agent:lead', tags: ['actor', 'task'],
+          body: { title: 'Not an agent' }, version: 1, updated_at: now,
+        },
+      ],
+      agent: [
+        {
+          id: 'agent:worker1', owner: 'agent:worker1', tags: ['actor', 'agent', 'role:worker'],
+          body: { spec: { role: 'worker', model: 'model-a' }, meta: { status: 'working' }, heartbeat_ms: now - 1000 },
+          version: 4, updated_at: now - 1000,
+        },
+        {
+          id: 'agent:solo', owner: 'agent:solo', tags: ['agent', 'role:reviewer'],
+          body: { spec: { role: 'reviewer', model: 'model-b' }, heartbeat_ms: now - 500 },
+          version: 2, updated_at: now - 500,
+        },
+        {
+          id: 'task-459', owner: 'agent:lead', tags: ['task', 'agent'],
+          body: { title: 'Agent task' }, version: 1, updated_at: now,
+        },
+        {
+          id: 'msg-1', owner: 'agent:lead', tags: ['message', 'agent'],
+          body: { text: 'hi' }, version: 1, updated_at: now,
+        },
+      ],
+      lease: [
+        {
+          id: 'lease:actor:lead', owner: 'agent:lead', tags: ['lease'],
+          body: { holder_principal: 'agent:lead', holder_boot_id: 'boot_1', fencing_token: 1, acquired_at_ms: now - 5000, expires_at_ms: now + 25_000, ttl_ms: 30_000 },
+          version: 3, updated_at: now - 200,
+        },
+        {
+          id: 'lease:actor:worker1', owner: 'agent:worker1', tags: ['lease'],
+          body: { holder_principal: 'agent:worker1', holder_boot_id: 'boot_w1', fencing_token: 2, acquired_at_ms: now - 5000, expires_at_ms: now + 25_000, ttl_ms: 30_000 },
+          version: 9, updated_at: now - 100,
+        },
+        {
+          id: 'lease:actor:peer2', owner: 'agent:peer2', tags: ['lease'],
+          body: { holder_principal: 'agent:peer2', holder_boot_id: 'boot_p2', fencing_token: 1, acquired_at_ms: now - 4000, expires_at_ms: now + 20_000, ttl_ms: 30_000 },
+          version: 1, updated_at: now - 300,
+        },
+        {
+          id: 'lease:store:after_loop', owner: 'store', tags: ['lease'],
+          body: { holder_principal: 'agent:store', holder_boot_id: 'boot_s', fencing_token: 1, acquired_at_ms: now - 1000, expires_at_ms: now + 25_000, ttl_ms: 30_000 },
+          version: 1, updated_at: now,
+        },
+        {
+          id: 'lease:actor:expired', owner: 'agent:expired', tags: ['lease'],
+          body: { holder_principal: 'agent:expired', holder_boot_id: 'boot_e', fencing_token: 1, acquired_at_ms: now - 60_000, expires_at_ms: now - 1, ttl_ms: 30_000 },
+          version: 1, updated_at: now - 30_000,
+        },
+        {
+          id: 'lease:actor:released', owner: 'agent:released', tags: ['lease'],
+          body: { holder_principal: 'agent:released', holder_boot_id: '', fencing_token: 1, acquired_at_ms: now - 1000, expires_at_ms: now + 25_000, ttl_ms: 30_000 },
+          version: 2, updated_at: now,
+        },
+        {
+          id: 'lease:actor:done-tag', owner: 'agent:done-tag', tags: ['lease', 'status:completed'],
+          body: { holder_principal: 'agent:done-tag', holder_boot_id: 'boot_d', fencing_token: 1, acquired_at_ms: now - 1000, expires_at_ms: now + 25_000, ttl_ms: 30_000 },
+          version: 2, updated_at: now,
+        },
+        {
+          id: 'lease:actor:done-ts', owner: 'agent:done-ts', tags: ['lease'],
+          body: { holder_principal: 'agent:done-ts', holder_boot_id: 'boot_dt', fencing_token: 1, acquired_at_ms: now - 1000, expires_at_ms: now + 25_000, ttl_ms: 30_000, completed_at_ms: now - 10 },
+          version: 2, updated_at: now,
+        },
+        {
+          id: 'lease:actor:alice', owner: 'human:alice', tags: ['lease'],
+          body: { holder_principal: 'human:alice', holder_boot_id: 'boot_h', fencing_token: 1, acquired_at_ms: now - 1000, expires_at_ms: now + 25_000, ttl_ms: 30_000 },
+          version: 1, updated_at: now,
+        },
+      ],
+      agent_runtime: [
+        { id: 'rt:acp', owner: 'store', tags: ['agent_runtime'], body: { runtime_id: 'acp', display_name: 'ACP', ui_order: 1 }, version: 1, updated_at: now },
+      ],
+      role_pool: [
+        { id: 'pool:rev', owner: 'agent:s', tags: ['role_pool'], body: { role: 'reviewer' }, version: 1, updated_at: 10 },
+      ],
+    };
+    const dsClient = {
+      baseUrl: '/stores/primary',
+      directStore: { mode: 'direct' as const, storeBaseUrl: '/stores/primary', storeId: 'primary', principal: 'human:guest' },
+      async fetch(p: string, init?: RequestInit): Promise<Response> {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+        if (p.endsWith('/api/v1/query')) {
+          const tag = String((body['query'] as Record<string, unknown>)['tag'] ?? '');
+          if (tag === 'lease' && leaseStatus !== 200) {
+            return new Response(JSON.stringify({ ok: false, code: 'E_LEASE', error: 'lease err' }), { status: leaseStatus });
+          }
+          const items = (byTag[tag] ?? []).map((node) => ({ node, out_edges: [] }));
+          return new Response(JSON.stringify({ result: { items, exhausted: true } }), {
+            status: 200,
+            headers: { etag: `W/"q:${tag}:1"`, 'x-imp-store-uid': 'u1', 'x-imp-rev-epoch': 'ep1', 'x-imp-store-schema-version': '1', 'x-imp-store-seq': '10' },
+          });
+        }
+        if (p.endsWith('/api/v1/read')) {
+          const rd = body['read'] as Record<string, unknown>;
+          const id = (rd['Node'] as { id?: string } | undefined)?.id;
+          if (id === 'state:human:owner:swarm.pool.stopped') {
+            return new Response(JSON.stringify({ ok: false, code: 'E_PERMISSION_DENIED', error: 'permission denied' }), { status: poolStopStatus });
+          }
+        }
+        return new Response(JSON.stringify({ error: `unexpected ${p}` }), { status: 404 });
+      },
+    } as unknown as import('@imp/core/host/client').ImpClient;
+
+    const res = await directMod.swarmDirectFetch(dsClient, '/api/agents');
+    assert.equal(res?.status, 200);
+    const payload = await res!.json() as {
+      ok: boolean;
+      agents: Array<{ id: string; actor_id: string; role: string; model: string; version: number; meta?: Record<string, unknown> }>;
+      agent_types: Array<{ id: string }>;
+    };
+    assert.equal(payload.ok, true);
+    assert.deepEqual(payload.agents.map((a) => a.id).sort(), ['lead', 'peer2', 'solo', 'worker1']);
+    const lead = payload.agents.find((a) => a.id === 'lead')!;
+    assert.equal(lead.actor_id, 'agent:lead');
+    assert.equal(lead.role, 'lead');
+    assert.equal(lead.meta?.['lease_only'], true);
+    const peer2 = payload.agents.find((a) => a.id === 'peer2')!;
+    assert.equal(peer2.role, 'worker');
+    assert.equal(peer2.meta?.['lease_only'], true);
+    // Real actor node wins over matching active lease (no duplicate, preserves model & version).
+    const w1 = payload.agents.find((a) => a.id === 'worker1')!;
+    assert.equal(w1.model, 'model-a');
+    assert.equal(w1.version, 4);
+    assert.equal(w1.meta?.['lease_only'], undefined);
+    assert.deepEqual(payload.agent_types.map((t) => t.id), ['acp']);
+
+    // Lease 403 degrades gracefully to actor+agent; lease 500 still propagates.
+    leaseStatus = 403;
+    const resNoLease = await directMod.swarmDirectFetch(dsClient, '/api/agents');
+    assert.equal(resNoLease?.status, 200);
+    assert.deepEqual(
+      ((await resNoLease!.json()) as { agents: Array<{ id: string }> }).agents.map((a) => a.id).sort(),
+      ['solo', 'worker1'],
+    );
+    leaseStatus = 500;
+    assert.equal((await directMod.swarmDirectFetch(dsClient, '/api/agents'))?.status, 500);
+
+    // /api/roles/pools treats 403 on state:human:owner:swarm.pool.stopped as uncached stopped:{}, propagates 500.
+    const pools403 = await directMod.swarmDirectFetch(dsClient, '/api/roles/pools');
+    assert.equal(pools403?.status, 200);
+    assert.equal(pools403!.headers.get('etag'), null);
+    assert.match(pools403!.headers.get('cache-control') ?? '', /no-store/);
+    const poolsJson = await pools403!.json() as { ok: boolean; pools: Array<{ role: string }>; stopped: Record<string, unknown> };
+    assert.equal(poolsJson.ok, true);
+    assert.deepEqual(poolsJson.pools.map((p) => p.role), ['reviewer']);
+    assert.deepEqual(poolsJson.stopped, {});
+    poolStopStatus = 500;
+    assert.equal((await directMod.swarmDirectFetch(dsClient, '/api/roles/pools'))?.status, 500);
+  });
 });

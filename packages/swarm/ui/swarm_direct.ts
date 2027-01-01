@@ -1255,16 +1255,7 @@ export async function swarmDirectFetch(
       ));
     }
     if (path === '/api/agents') {
-      const [aRes, rRes] = await Promise.all([
-        v1QueryNodes(client, ds, ['actor'], sig, 200, fx),
-        v1QueryNodes(client, ds, ['agent_runtime'], sig, 200, fx),
-      ]);
-      for (const r of [aRes, rRes]) if (!r.resp.ok) return jsonResp(r.resp.status, r.data);
-      return jsonResp(200, {
-        ok: true,
-        agents: aRes.nodes.map((await import('./swarm_aux.js')).mapActorToAgentRecord),
-        agent_types: rRes.nodes.map((n) => ({ id: dsStrOf(n.body['runtime_id'], n.id), label: dsStrOf(n.body['display_name'], n.id), ui_order: dsNumOf(n.body['ui_order'], 0) })),
-      });
+      return (await import('./swarm_aux.js')).fetchDirectAgentsList(client, ds, sig, fx);
     }
     if (path.startsWith('/api/agents/')) {
       const id = decodeURIComponent(path.slice('/api/agents/'.length).split('/')[0] ?? '');
@@ -1282,8 +1273,12 @@ export async function swarmDirectFetch(
         v1QueryNodes(client, ds, ['role_pool'], sig, 200, fx),
         v1ReadNode(client, ds, 'state:human:owner:swarm.pool.stopped', sig, fx),
       ]);
-      for (const r of [pRes, sRes]) if (!r.resp.ok) return jsonResp(r.resp.status, r.data);
-      const meta = await deriveSwarmCompositeMeta('roles/pools', {}, ds.storeId, [pRes.resps, [sRes.resp]]);
+      if (!pRes.resp.ok) return jsonResp(pRes.resp.status, pRes.data);
+      const stopDenied = sRes.resp.status === 403;
+      if (!sRes.resp.ok && !stopDenied) return jsonResp(sRes.resp.status, sRes.data);
+      const meta: SwarmCompositeEtagMeta = stopDenied
+        ? { etag: null, headers: { 'cache-control': 'private, no-store' } }
+        : await deriveSwarmCompositeMeta('roles/pools', {}, ds.storeId, [pRes.resps, [sRes.resp]]);
       return respondWithCompositeEtag(inm, meta, () => ({
         ok: true,
         pools: pRes.nodes.map((n) => ({
@@ -1291,7 +1286,7 @@ export async function swarmDirectFetch(
           lifecycle: dsStrOf(n.body['lifecycle'], 'scoped'),
           ...n.body,
         })),
-        stopped: sRes.node?.body ?? {},
+        stopped: stopDenied ? {} : (sRes.node?.body ?? {}),
       }));
     }
     if (path === '/api/models/catalog') {

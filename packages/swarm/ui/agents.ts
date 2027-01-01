@@ -86,11 +86,13 @@ import {
 } from './agent_pane.js';
 import { lookupHydratedNode, resolveHistoryStoreId } from './history.js';
 import {
+  ACTOR_LEASE_QUERY_LIMIT,
   type AgentRowHandle,
   type AgentTaskWork,
   applyPoolDataset,
   createAgentRow,
   indexAgentTasks,
+  mergeLeaseActorNodes,
   mergeRolePoolMutation,
   parsePoolDetailKey,
   patchAgentRow,
@@ -679,6 +681,9 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
     }, { signal: sig });
 
     const actorsQuery = queryActors(ctx.state, sig);
+    // Keep `queryActors` untouched so boot actor/agent reads stay deduplicated; watch
+    // bounded `lease` nodes here so `imp agent` peers holding `lease:actor:*` populate.
+    const leaseQuery = queryNodes(ctx.state, ['lease'], sig, undefined, { limit: ACTOR_LEASE_QUERY_LIMIT });
     type AgentsMultiMod = typeof import('./multi_space.js');
     type AgentsMultiSnap = import('./multi_space.js').MultiSpaceSwarmSnapshot;
     type AgentsMultiMeta = import('./multi_space.js').MultiSpaceMessageMeta;
@@ -793,6 +798,7 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
     }, { signal: sig, owner: ctx.owner });
     syncCtrl.bind({
       actorsQuery,
+      leasesQuery: leaseQuery,
       paramsSig,
       readActiveView: () => readRouteParam(paramsSig.value, bus.route.value, 'view', 'agents'),
       bus,
@@ -801,12 +807,20 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
 
     const graphState = computed(() => {
       const aq = actorsQuery.value;
+      const lq = leaseQuery.value;
+      const fb = syncCtrl.fallbackAgents.value;
       const mq = msgQuery.value;
       void detailCache.scopeSig.value;
       const selfId = selfIdSig.value;
       const msSnap = multiSnapSig.value;
       const activeSid = activeSpaceIdSig.value;
-      let baseActorItems = aq.items;
+      const isMulti = Boolean(msSnap && multiSpaceMod && msSnap.spaces.length >= 2);
+      const liveComplete = aq.completeness === 'complete' && (aq.items.length > 0 || lq.completeness !== 'loading');
+      const useFallback = !isMulti && !liveComplete && fb !== null;
+      const rosterCompleteness = isMulti
+        ? aq.completeness
+        : (liveComplete || useFallback ? 'complete' : (aq.completeness === 'complete' ? 'loading' : aq.completeness));
+      let baseActorItems = useFallback ? fb! : aq.items;
       if (msSnap && multiSpaceMod && msSnap.spaces.length >= 2) {
         const proj = multiSpaceMod.projectMultiSpaceAgents({
           actors: msSnap.actors,
@@ -838,18 +852,18 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
         }
       }
       const { actorNodes, deletes } = syncCtrl.project(
-        detailCache.resolveActors(baseActorItems, aq.completeness),
+        detailCache.resolveActors(baseActorItems, rosterCompleteness),
         aq.completeness === 'complete',
       );
       const rawEdges = collectGraphEdges(ctx.state, mq.items, actorNodes, undefined, mountOpts.getEdges, live ? bus.liveEdges.value : undefined);
       const edges = syncCtrl.filterEdges(rawEdges, deletes);
       const graph = projectStoreGraph(mq.items, edges, { selfId });
       latestProfileCtx = collectProfileContext(actorNodes, graph.messagesById.values(), selfId);
-      return { aq, mq, selfId, actorNodes, deletes, edges, graph };
+      return { aq, lq, mq, selfId, actorNodes, deletes, edges, graph, isMulti, rosterCompleteness };
     });
 
     const viewModel = computed(() => {
-      const { aq, mq, selfId, actorNodes, deletes, edges, graph } = graphState.value;
+      const { aq, lq, mq, selfId, actorNodes: rawActorNodes, deletes, edges, graph, isMulti, rosterCompleteness } = graphState.value;
       const tq = taskQuery.value;
       const params = paramsSig.value;
       const route = bus.route.value;
@@ -858,6 +872,7 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
       const pNow = typeof params['now'] === 'number' && Number.isFinite(params['now']) ? params['now'] : null;
       const syncedNow = offlineNowSig.value;
       const nowMs = pNow ?? syncedNow ?? nowSig.value;
+      const actorNodes = isMulti ? rawActorNodes : mergeLeaseActorNodes(rawActorNodes, lq.items, nowMs, deletes);
       const staleAfterMs = typeof params['staleAfterMs'] === 'number' ? params['staleAfterMs'] : mountOpts.staleAfterMs;
       const offlineTtlMs = typeof params['offlineTtlMs'] === 'number' ? params['offlineTtlMs'] : mountOpts.offlineTtlMs;
       const all = projectAgents(actorNodes, edges, nowMs, {
@@ -1007,7 +1022,7 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
         all, baseAgents, rosterAgents, poolRows, actorNodes, taskNodes: tq.items, liveAgentIds, rolePools,
         edges, deletes, messagesById: graph.messagesById, knownActorIds, lookupNode,
         mood, status, rawQ, q, filtered, taskIndex, activeThreads, detail, baseDetail, detailLoading, detailLifecycle,
-        humanRequested, detailRequested, activeView, hasAgentParam: Boolean(agentParam), completeness: aq.completeness, nowMs,
+        humanRequested, detailRequested, activeView, hasAgentParam: Boolean(agentParam), completeness: rosterCompleteness, nowMs,
       };
     });
 
@@ -1072,9 +1087,10 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
       const syncPhase = syncPhaseSig.value;
       const actOff = actOffSig.value;
       crud.syncOffline();
+      const liveAq = actorsQuery.peek();
       detailCache.record({
-        actors: actorsQuery.peek().items,
-        actorsComplete: vm.completeness === 'complete',
+        actors: liveAq.items,
+        actorsComplete: liveAq.completeness === 'complete',
         detail: vm.baseDetail,
         detailLoading: vm.detailLoading,
         requested: vm.humanRequested || vm.detailRequested,

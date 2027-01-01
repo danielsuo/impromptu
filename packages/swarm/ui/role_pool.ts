@@ -1120,3 +1120,118 @@ export function projectHumanDetail(input: ProjectHumanDetailInput): AgentDetailM
     activity: history.slice(0, maxItems),
   }, input.workNodes, input.edges, depsById, input.messagesById, input.selfId);
 }
+
+/** Canonical Store node-ID prefix for actor presence leases written by `imp agent`. */
+export const ACTOR_LEASE_PREFIX = 'lease:actor:';
+/** Tag marking a completed/terminal Store lease (`state/http/src/leases_blobs.rs`). */
+export const LEASE_COMPLETED_TAG = 'status:completed';
+/** Bounded row cap for the `swarm.agents` `lease` node query. */
+export const ACTOR_LEASE_QUERY_LIMIT = 100;
+
+/** Minimal Store node shape shared by live `NodeRecord` and Direct-Store `StoreRawNode` leases. */
+export interface LeaseNodeLike {
+  readonly id: string;
+  readonly tags: readonly string[];
+  readonly owner: string;
+  readonly body: Readonly<Record<string, unknown>>;
+  readonly version: number;
+  readonly updated_at: number;
+  readonly deleted?: boolean;
+}
+
+/** Returns the normalized `agent:<id>` key for a non-human actor/agent node, or `''`. */
+export function leaseActorDedupeKey(id: string, tags?: readonly string[]): string {
+  const clean = id.trim();
+  if (!clean || /^human:/i.test(clean) || tags?.includes('human')) return '';
+  const bare = clean.replace(/^(?:agent|actor):/i, '').trim().toLowerCase();
+  return bare ? `agent:${bare}` : '';
+}
+
+function isExpiredLeaseActorNode(node: NodeRecord, nowMs: number): boolean {
+  const meta = isObj(node.body['meta']) ? node.body['meta'] : null;
+  if (meta?.['lease_only'] !== true) return false;
+  const exp = meta['lease_expires_at_ms'];
+  return typeof exp !== 'number' || !Number.isFinite(exp) || exp <= nowMs;
+}
+
+/**
+ * Projects an active `lease:actor:<name>` Store node held by an `agent:*` principal
+ * into a synthetic `agent:<name>` actor node when no persisted actor node exists yet.
+ */
+export function leaseNodeToActorNode(node: LeaseNodeLike, nowMs: number): NodeRecord | null {
+  if (node.deleted || !node.id.startsWith(ACTOR_LEASE_PREFIX)) return null;
+  if (!Array.isArray(node.tags) || !node.tags.includes('lease') || node.tags.includes(LEASE_COMPLETED_TAG)) return null;
+  const rawKey = node.id.slice(ACTOR_LEASE_PREFIX.length).trim().replace(/^agent:/i, '').trim();
+  if (!rawKey || rawKey.includes(':') || /\s/.test(rawKey)) return null;
+  const b = node.body;
+  if (!b || typeof b !== 'object') return null;
+  const holder = asStr(b['holder_principal']);
+  if (!/^agent:/i.test(holder)) return null;
+  const bootId = asStr(b['holder_boot_id']);
+  if (!bootId) return null;
+  if (b['completed_at_ms'] !== undefined && b['completed_at_ms'] !== null) return null;
+  const expiresAt = b['expires_at_ms'];
+  if (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt) || expiresAt <= nowMs) return null;
+  const acquiredAt = typeof b['acquired_at_ms'] === 'number' && Number.isFinite(b['acquired_at_ms'])
+    ? b['acquired_at_ms']
+    : null;
+  const ttlMs = typeof b['ttl_ms'] === 'number' && Number.isFinite(b['ttl_ms']) && b['ttl_ms'] > 0
+    ? b['ttl_ms']
+    : null;
+  const updatedAt = typeof node.updated_at === 'number' && Number.isFinite(node.updated_at) && node.updated_at > 0
+    ? node.updated_at
+    : (ttlMs !== null ? Math.max(0, expiresAt - ttlMs) : (acquiredAt ?? nowMs));
+  const role = rawKey.toLowerCase() === 'lead' ? 'lead' : 'worker';
+  return {
+    id: `agent:${rawKey}`,
+    tags: ['actor', 'agent', 'standing', `role:${role}`],
+    owner: asStr(node.owner) || holder,
+    body: {
+      heartbeat_ms: updatedAt,
+      spec: { role },
+      meta: {
+        lease_only: true,
+        lease_id: node.id,
+        holder_principal: holder,
+        holder_boot_id: bootId,
+        lease_expires_at_ms: expiresAt,
+        ...(acquiredAt !== null ? { acquired_at_ms: acquiredAt } : {}),
+      },
+    },
+    version: typeof node.version === 'number' && Number.isFinite(node.version) ? node.version : 1,
+    updated_at: updatedAt,
+    deleted: false,
+  };
+}
+
+/**
+ * Drops expired synthetic `lease_only` entries and appends active `lease:actor:*` peers
+ * that have no persisted actor node (and no pending local delete).
+ */
+export function mergeLeaseActorNodes(
+  actors: readonly NodeRecord[],
+  leases: readonly LeaseNodeLike[],
+  nowMs: number,
+  deletes?: ReadonlyMap<string, number>,
+): readonly NodeRecord[] {
+  const hasExpired = actors.some((n) => isExpiredLeaseActorNode(n, nowMs));
+  if (!hasExpired && leases.length === 0) return actors;
+  const base = hasExpired ? actors.filter((n) => !isExpiredLeaseActorNode(n, nowMs)) : actors;
+  if (leases.length === 0) return base;
+  const seen = new Set<string>();
+  for (const n of base) {
+    if (n.deleted) continue;
+    const k = leaseActorDedupeKey(n.id, n.tags);
+    if (k) seen.add(k);
+  }
+  let added: NodeRecord[] | null = null;
+  for (const lease of leases) {
+    const projected = leaseNodeToActorNode(lease, nowMs);
+    if (!projected) continue;
+    const k = leaseActorDedupeKey(projected.id, projected.tags);
+    if (!k || seen.has(k) || deletes?.has(k)) continue;
+    seen.add(k);
+    (added ??= []).push(projected);
+  }
+  return added ? [...base, ...added] : base;
+}

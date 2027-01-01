@@ -193,6 +193,12 @@ describe('task-6989 wire diet CDP', { skip: SKIP_CDP }, () => {
     { id: 'model-beta', label: 'Model Beta', source_plugin: 'models', provider: 'local' },
   ];
   let agentGetCalls = 0;
+  let agentListCalls = 0;
+  let nodesOverride: SeedNode[] | null = null;
+  let denyPoolStop = false;
+  let poolStopReads = 0;
+  let stallSse = false;
+  let agentsListOverride: Array<Record<string, unknown>> | null = null;
 
   const now = Date.now();
   const nodes: SeedNode[] = [];
@@ -278,12 +284,13 @@ describe('task-6989 wire diet CDP', { skip: SKIP_CDP }, () => {
   }));
 
   const evalRead = (r: Record<string, unknown>): Record<string, unknown> => {
+    const active = nodesOverride ?? nodes;
     if (r['Nodes'] && typeof r['Nodes'] === 'object') {
       const q = r['Nodes'] as {
         tags?: string[]; any_tags?: string[]; exclude_tags?: string[];
         order_by?: string; limit?: number; omit_body?: string[];
       };
-      let out = nodes.filter((n) =>
+      let out = active.filter((n) =>
         (!q.tags?.length || q.tags.every((t) => n.tags.includes(t)))
         && (!q.any_tags?.length || q.any_tags.some((t) => n.tags.includes(t)))
         && (!q.exclude_tags?.length || q.exclude_tags.every((t) => !n.tags.includes(t))),
@@ -302,7 +309,7 @@ describe('task-6989 wire diet CDP', { skip: SKIP_CDP }, () => {
     }
     if (r['Node'] && typeof r['Node'] === 'object') {
       const id = (r['Node'] as { id?: string }).id;
-      return { Node: nodes.find((n) => n.id === id) ?? null };
+      return { Node: active.find((n) => n.id === id) ?? null };
     }
     if (r['TableQuery'] && typeof r['TableQuery'] === 'object') {
       const tq = r['TableQuery'] as { table?: string; query?: { limit?: number } };
@@ -406,9 +413,10 @@ describe('task-6989 wire diet CDP', { skip: SKIP_CDP }, () => {
         const wbCss = ['shell.css', 'topbar.css', 'bottombar.css', 'omnibox.css', 'feedback.css', 'settings.css']
           .map((c) => `<link rel="stylesheet" href="${origin}/plugin-assets/workbench/${PSHA}/ui/${c}">`)
           .join('');
+        const instId = (u.searchParams.get('inst') ?? 'wire-diet-cdp').replace(/[^a-zA-Z0-9_-]/g, '');
         const html = `<!doctype html><html lang="en" data-theme="warm-paper" data-scheme="light"><head>
           <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-          <meta name="imp-instance-id" content="wire-diet-cdp">
+          <meta name="imp-instance-id" content="${instId}">
           <meta name="imp-user-name" content="tester">
           <meta name="imp-ui-build-id" content="wd-v1">
           <link rel="stylesheet" href="${uiBase}/theme.css">
@@ -421,9 +429,11 @@ describe('task-6989 wire diet CDP', { skip: SKIP_CDP }, () => {
         <script type="module">
           delete window.SharedWorker;
           import { mountWorkbench, createMemoryUrlDriver } from '/plugin-assets/workbench/${PSHA}/ui/dist/index.js';
-          const solo = new URLSearchParams(location.search).get('solo') === '1';
+          const sp = new URLSearchParams(location.search);
+          const solo = sp.get('solo') === '1';
+          const initView = sp.get('view') === 'agents' ? 'agents' : 'chat';
           const wb = mountWorkbench(document.getElementById('imp-root'), {
-            url: createMemoryUrlDriver('/?view=chat'),
+            url: createMemoryUrlDriver('?view=' + initView),
             connectEvents: true,
             loadPlugins: !solo,
             ...(solo ? {
@@ -442,6 +452,11 @@ describe('task-6989 wire diet CDP', { skip: SKIP_CDP }, () => {
         return;
       }
       if (p === '/api/events') {
+        if (stallSse) {
+          sseClients.add(res);
+          res.on('close', () => sseClients.delete(res));
+          return;
+        }
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
         res.write(': open\n\n');
         sseClients.add(res);
@@ -471,6 +486,17 @@ describe('task-6989 wire diet CDP', { skip: SKIP_CDP }, () => {
       if (p === '/api/read' && req.method === 'POST') {
         const raw = await readBody(req);
         const parsed = JSON.parse(raw) as Record<string, unknown>;
+        const hitsPoolStop = flattenReads(parsed).some(
+          (r) => (r['Node'] as { id?: string } | undefined)?.id === 'state:human:owner:swarm.pool.stopped',
+        );
+        if (hitsPoolStop) {
+          poolStopReads++;
+          if (denyPoolStop) {
+            res.writeHead(403, { 'content-type': MIME['.json']! });
+            res.end(JSON.stringify({ ok: false, code: 'E_PERMISSION_DENIED', error: 'permission denied' }));
+            return;
+          }
+        }
         const snap = parsed['Snapshot'] as { reads?: Array<Record<string, unknown>> } | undefined;
         const payload = Array.isArray(snap?.reads)
           ? {
@@ -499,6 +525,22 @@ describe('task-6989 wire diet CDP', { skip: SKIP_CDP }, () => {
       }
       if (p === '/api/roles/pools') {
         sendApiJson(req, res, u.pathname + u.search, { enabled: false, pools: [] });
+        return;
+      }
+      if (p === '/api/auth/status') {
+        sendApiJson(req, res, u.pathname + u.search, { authenticated: true, principal: 'human:owner', kind: 'human', scope: 'owner' });
+        return;
+      }
+      if (p === '/api/agents' && req.method === 'GET') {
+        agentListCalls++;
+        sendApiJson(req, res, u.pathname + u.search, {
+          ok: true,
+          agents: agentsListOverride ?? [],
+          agent_types: [
+            { id: 'lead', label: 'Lead', ui_order: 1 },
+            { id: 'worker', label: 'Worker', ui_order: 2 },
+          ],
+        });
         return;
       }
       const agMatch = /^\/api\/agents\/([^/]+)$/.exec(p);
@@ -858,5 +900,147 @@ describe('task-6989 wire diet CDP', { skip: SKIP_CDP }, () => {
     assert.equal(check.hasLead, true, `expected @lead in solo shell mentions: ${check.dbg}`);
     assert.equal(check.hasTask459, false, `non-actor task-459 tagged agent must not appear in shell mentions: ${check.dbg}`);
     assert.deepEqual(cdp.errors, []);
+  });
+
+  it('populates Agents from active lease:actor:* peers, replaces cleanly on SSE resync without reading swarm.pool.stopped, and empties on release', async () => {
+    const t0 = Date.now();
+    const prevCatalog = catalogModels;
+    const prevListCalls = agentListCalls;
+    cdp.errors.length = 0;
+    poolStopReads = 0;
+    denyPoolStop = true;
+    catalogModels = [{ id: 'model-alpha', label: 'Model Alpha', source_plugin: 'models', provider: 'local' }];
+    modelsRev++;
+    nodesOverride = [
+      {
+        id: 'lease:actor:lead', tags: ['lease'], owner: 'agent:lead', version: 1, updated_at: t0 - 200,
+        body: { holder_principal: 'agent:lead', holder_boot_id: 'boot_lead', fencing_token: 1, acquired_at_ms: t0 - 1000, expires_at_ms: t0 + 60_000, ttl_ms: 30_000 },
+      },
+      {
+        id: 'lease:store:after_loop', tags: ['lease'], owner: 'store', version: 1, updated_at: t0,
+        body: { holder_principal: 'agent:store', holder_boot_id: 'boot_s', fencing_token: 1, acquired_at_ms: t0, expires_at_ms: t0 + 60_000, ttl_ms: 30_000 },
+      },
+      {
+        id: 'lease:actor:expired', tags: ['lease'], owner: 'agent:expired', version: 1, updated_at: t0 - 60_000,
+        body: { holder_principal: 'agent:expired', holder_boot_id: 'boot_e', fencing_token: 1, acquired_at_ms: t0 - 90_000, expires_at_ms: t0 - 1000, ttl_ms: 30_000 },
+      },
+      {
+        id: 'lease:actor:done', tags: ['lease', 'status:completed'], owner: 'agent:done', version: 1, updated_at: t0,
+        body: { holder_principal: 'agent:done', holder_boot_id: 'boot_d', fencing_token: 1, acquired_at_ms: t0, expires_at_ms: t0 + 60_000, ttl_ms: 30_000 },
+      },
+    ];
+    try {
+      // Cold load /?view=agents on a fresh lease-only store (0 actor/agent nodes).
+      await cdp.send('Page.navigate', { url: `${origin}/?inst=wd-lease-1&view=agents` });
+      await waitUntil(
+        () => cdp.ev<boolean>(`(() => {
+          const sa = document.querySelector('[data-surface="swarm.agents"]');
+          return sa?.dataset?.loadState === 'content' && sa.querySelectorAll('.swarm-agent-row').length === 1;
+        })()`),
+        'lease-only @lead populates on cold /?view=agents',
+      );
+      const coldText = await cdp.ev<string>(`document.querySelector('[data-surface="swarm.agents"]')?.innerText ?? ''`);
+      assert.match(coldText, /@lead/);
+      assert.doesNotMatch(coldText, /after_loop|expired|done/);
+      assert.equal(agentListCalls, prevListCalls, 'live SSE lease-only boot must not hit GET /api/agents fallback');
+      assert.equal(poolStopReads, 0, 'disabled role pools must not read state:human:owner:swarm.pool.stopped');
+
+      // Switching Chat -> Agents on a fresh lease-only session also populates without manual refresh.
+      await cdp.send('Page.navigate', { url: `${origin}/?inst=wd-lease-2&view=chat` });
+      await waitUntil(
+        () => cdp.ev<boolean>(`Boolean(window.__wdWb && window.__wdWb.state.sync.peek().phase === 'live')`),
+        'lease-only chat session live',
+      );
+      await cdp.ev(`window.__wdWb.dispatcher.dispatch('workbench.navigate', { view: 'agents' })`);
+      await waitUntil(
+        () => cdp.ev<boolean>(`(() => {
+          const sa = document.querySelector('[data-surface="swarm.agents"]');
+          return sa?.dataset?.loadState === 'content' && sa.querySelectorAll('.swarm-agent-row').length === 1 && /@lead/.test(sa.innerText);
+        })()`),
+        'lease-only @lead populates on Chat -> Agents switch',
+      );
+      assert.equal(agentListCalls, prevListCalls, 'Chat -> Agents on live SSE must not hit GET /api/agents fallback');
+
+      // Real agent:lead registers and SSE triggers resync while swarm.pool.stopped would 403.
+      headSeq += 10;
+      nodesOverride = [
+        ...nodesOverride,
+        {
+          id: 'agent:lead', tags: ['actor', 'agent', 'role:lead', 'standing'], owner: 'agent:lead', version: 1, updated_at: Date.now(),
+          body: { spec: { role: 'lead', model: 'model-alpha', keep_alive: true }, meta: { status: 'idle' }, heartbeat_ms: Date.now() },
+        },
+      ];
+      sendSse('resync', { store_id: 'default', store_uid: STORE_UID, schema_version: SCHEMA_VERSION, head_seq: headSeq, reason: 'gap_exceeded' });
+      await waitUntil(
+        () => cdp.ev<boolean>(`(() => {
+          const sa = document.querySelector('[data-surface="swarm.agents"]');
+          const sel = sa?.querySelector('imp-select[data-agent-id="lead"]');
+          return sa?.querySelectorAll('.swarm-agent-row').length === 1 && sel?.value === 'model-alpha';
+        })()`),
+        'real agent:lead replaces lease-only row with 0 duplicates on SSE resync',
+      );
+      assert.equal(poolStopReads, 0, 'resync must not read state:human:owner:swarm.pool.stopped when pools are disabled');
+
+      // Remove real actor and release lease -> genuine empty state (no stuck spinner).
+      headSeq += 10;
+      nodesOverride = [
+        {
+          id: 'lease:actor:lead', tags: ['lease'], owner: 'agent:lead', version: 2, updated_at: Date.now(),
+          body: { holder_principal: 'agent:lead', holder_boot_id: '', fencing_token: 1, acquired_at_ms: t0 - 1000, expires_at_ms: 0, ttl_ms: 30_000 },
+        },
+      ];
+      sendSse('resync', { store_id: 'default', store_uid: STORE_UID, schema_version: SCHEMA_VERSION, head_seq: headSeq, reason: 'gap_exceeded' });
+      await waitUntil(
+        () => cdp.ev<boolean>(`(() => {
+          const sa = document.querySelector('[data-surface="swarm.agents"]');
+          return sa?.dataset?.loadState === 'empty' && /No agents connected/.test(sa.innerText);
+        })()`),
+        'released lease settles to genuine No agents connected empty state',
+      );
+      assert.deepEqual(cdp.errors, []);
+    } finally {
+      nodesOverride = null;
+      denyPoolStop = false;
+      catalogModels = prevCatalog;
+    }
+  });
+
+  it('populates Agents (and settles genuine empty state) via GET /api/agents fallback when SSE is stalled', async () => {
+    const t0 = Date.now();
+    cdp.errors.length = 0;
+    stallSse = true;
+    agentsListOverride = [
+      {
+        id: 'lead', actor_id: 'agent:lead', owner: 'agent:lead', role: 'lead', model: 'model-alpha',
+        tags: ['actor', 'agent', 'role:lead', 'standing'],
+        spec: { role: 'lead', model: 'model-alpha', keep_alive: true },
+        meta: { status: 'idle' }, heartbeat_ms: t0, version: 2, updated_at: t0,
+      },
+    ];
+    try {
+      await cdp.send('Page.navigate', { url: `${origin}/?inst=wd-nosse-1&view=agents` });
+      await waitUntil(
+        () => cdp.ev<boolean>(`(() => {
+          const sa = document.querySelector('[data-surface="swarm.agents"]');
+          return sa?.dataset?.loadState === 'content' && /@lead/.test(sa.innerText);
+        })()`),
+        'stalled SSE populates @lead via GET /api/agents fallback',
+      );
+
+      agentsListOverride = [];
+      await cdp.send('Page.navigate', { url: `${origin}/?inst=wd-nosse-2&view=agents` });
+      await waitUntil(
+        () => cdp.ev<boolean>(`(() => {
+          const sa = document.querySelector('[data-surface="swarm.agents"]');
+          return sa?.dataset?.loadState === 'empty' && /No agents connected/.test(sa.innerText);
+        })()`),
+        'stalled SSE settles genuine empty store to No agents connected',
+      );
+      assert.deepEqual(cdp.errors, []);
+    } finally {
+      stallSse = false;
+      agentsListOverride = null;
+      for (const r of [...sseClients]) { try { r.end(); } catch {} }
+    }
   });
 });
