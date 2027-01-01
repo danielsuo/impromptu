@@ -1168,7 +1168,27 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await clickSel(`${OMNI} [data-part="input"]`);
     await cdp.send('Input.insertText', { text: 'thread-a-draft' });
     await openPageSearch('thread');
-    await clickAt(40, 200);
+    const feedOutsidePt = await ev<{ x: number; y: number } | null>(`
+      const feed = document.querySelector('#pane-chat imp-feed');
+      if (!feed) return null;
+      const fr = feed.getBoundingClientRect();
+      const pop = document.querySelector('${PS} [data-part="popup"]')?.getBoundingClientRect();
+      const bot = document.querySelector('#pane-bottombar')?.getBoundingClientRect();
+      const lastBottom = [...feed.querySelectorAll('article')].reduce(
+        (max, el) => Math.max(max, el.getBoundingClientRect().bottom),
+        fr.top,
+      );
+      const maxX = pop && pop.left > fr.left + 16 ? Math.min(fr.right, pop.left) : fr.right;
+      const maxY = bot ? Math.min(fr.bottom, bot.top) : fr.bottom;
+      const x = Math.round(fr.left + Math.min(40, (maxX - fr.left) / 2));
+      const y = Math.round(lastBottom + (maxY - lastBottom) / 2);
+      if (x <= fr.left || x >= maxX || y <= lastBottom || y >= maxY) return null;
+      const hit = document.elementFromPoint(x, y);
+      if (!hit || !feed.contains(hit) || hit.closest('article, button, imp-button, a, input, [role="button"], [data-imp-preserve-overlays], ${OMNI}')) return null;
+      return { x, y };
+    `);
+    assert.ok(feedOutsidePt, 'found empty non-interactive point in #pane-chat imp-feed outside search popup');
+    await clickAt(feedOutsidePt.x, feedOutsidePt.y);
     await waitFor(`!document.querySelector('${PS}') && document.querySelector('${OMNI}')?.value === 'thread-a-draft'`, 'outside click dismisses thread search & keeps draft');
 
     await openPageSearch('thread');

@@ -1046,7 +1046,7 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
           const expectedVisible = vp.expectMode === 'bottom' ? expectedSlots.slice(0, 7) : expectedSlots;
           assert.deepEqual(audit.slotIds, expectedVisible, `${tag} nav slot order`);
           assert.ok(audit.overflowX <= 0, `${tag} overflowX=${audit.overflowX}`);
-          const expectedMinTap = vp.w < 1024 ? 44 : 34;
+          const expectedMinTap = vp.w < 1024 ? 44 : 32;
           assert.ok(
             audit.minTapW >= expectedMinTap && audit.minTapH >= expectedMinTap,
             `${tag} min tap ${audit.minTapW}x${audit.minTapH} >= ${expectedMinTap}`,

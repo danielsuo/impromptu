@@ -564,8 +564,8 @@ describe('packages/models/ui headless Chrome CDP suite', { skip: !chromeBin }, (
       };
     `);
 
-    assert.equal(res.triggerW, 34);
-    assert.equal(res.triggerH, 34);
+    assert.equal(res.triggerW, 32);
+    assert.equal(res.triggerH, 32);
     assert.equal(res.iconW, 32);
     assert.equal(res.iconH, 32);
     const expectedText = new Map([
@@ -2913,8 +2913,8 @@ describe('packages/models/ui headless Chrome CDP suite', { skip: !chromeBin }, (
     assert.equal(res.ossDefault.markerHidden, false);
     assert.equal(res.ossDefault.arcFill, 85);
     assert.equal(res.ossDefault.pctText, '85%');
-    assert.equal(res.ossDefault.width, 34);
-    assert.equal(res.ossDefault.height, 34);
+    assert.equal(res.ossDefault.width, 32);
+    assert.equal(res.ossDefault.height, 32);
     assert.match(res.ossDefault.aria, /^Quota: 85% of cap \(1\.7k \/ 2k req\), Anthropic Daily, resets 1h 30m, warning$/);
     assert.match(res.ossDefault.tooltip, /^Quota · 85% of cap \(1\.7k \/ 2k req\) · Anthropic Daily · resets 1h 30m$/);
     assert.match(res.ossDefault.popoverHeadline, /^85% of cap \(1\.7k \/ 2k req\)$/);

@@ -1241,7 +1241,8 @@ describe('Workbench ui_construct real-server CDP suite (task-280)', { skip: SKIP
         ...skelDoc.root,
         children: [
           ...skelDoc.root.children,
-          { id: 'sec-4', tag: 'imp-section', props: { title: 'Patched Section Four', open: true }, children: mkLines('s4', 8) },
+          // Trailing section must exceed the 1440x900 scroller height so its header can scroll past the top edge to stick.
+          { id: 'sec-4', tag: 'imp-section', props: { title: 'Patched Section Four', open: true }, children: mkLines('s4', 16) },
         ],
       },
     };
@@ -1276,7 +1277,7 @@ describe('Workbench ui_construct real-server CDP suite (task-280)', { skip: SKIP
         updated_at: Date.now() + 10,
         ui_document: ${JSON.stringify(liveDoc)},
         ui_patches: [
-          { op: 'node.upsert', node: { id: 'sec-4', tag: 'imp-section', props: { title: 'Patched Section Four', open: true }, children: ${JSON.stringify(mkLines('s4', 8))} } },
+          { op: 'node.upsert', node: { id: 'sec-4', tag: 'imp-section', props: { title: 'Patched Section Four', open: true }, children: ${JSON.stringify(mkLines('s4', 16))} } },
           { op: 'node.upsert', node: { id: 'root', tag: 'imp-stack', childIds: ['sec-1', 'sec-2', 'sec-off', 'sec-4'] } },
           { op: 'doc.commit' },
         ],
