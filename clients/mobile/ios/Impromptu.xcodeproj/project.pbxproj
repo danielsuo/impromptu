@@ -57,6 +57,7 @@
     A10000000000000000000053 /* ImpromptuShare.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = B10000000000000000000095 /* ImpromptuShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
     A10000000000000000000061 /* WebViewKeyboardGeometryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000061 /* WebViewKeyboardGeometryTests.swift */; };
     A10000000000000000000062 /* VisualMatrixTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000062 /* VisualMatrixTests.swift */; };
+    A10000000000000000000063 /* OmniboxTypingRegressionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000063 /* OmniboxTypingRegressionTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -185,6 +186,7 @@
     B10000000000000000000051 /* ImpromptuShare.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ImpromptuShare.entitlements; sourceTree = "<group>"; };
     B10000000000000000000061 /* WebViewKeyboardGeometryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebViewKeyboardGeometryTests.swift; sourceTree = "<group>"; };
     B10000000000000000000062 /* VisualMatrixTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VisualMatrixTests.swift; sourceTree = "<group>"; };
+    B10000000000000000000063 /* OmniboxTypingRegressionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniboxTypingRegressionTests.swift; sourceTree = "<group>"; };
     B10000000000000000000091 /* libImpromptuIOSCore.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libImpromptuIOSCore.a; sourceTree = BUILT_PRODUCTS_DIR; };
     B10000000000000000000092 /* Impromptu.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Impromptu.app; sourceTree = BUILT_PRODUCTS_DIR; };
     B10000000000000000000093 /* ImpromptuLiveActivityExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ImpromptuLiveActivityExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -366,6 +368,7 @@
       children = (
         B10000000000000000000061 /* WebViewKeyboardGeometryTests.swift */,
         B10000000000000000000062 /* VisualMatrixTests.swift */,
+        B10000000000000000000063 /* OmniboxTypingRegressionTests.swift */,
       );
       name = ImpromptuTests;
       path = Tests/ImpromptuTests;
@@ -718,6 +721,7 @@
       files = (
         A10000000000000000000061 /* WebViewKeyboardGeometryTests.swift in Sources */,
         A10000000000000000000062 /* VisualMatrixTests.swift in Sources */,
+        A10000000000000000000063 /* OmniboxTypingRegressionTests.swift in Sources */,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };

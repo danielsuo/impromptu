@@ -8,7 +8,7 @@ import CoreFoundation
 public enum ImpromptuConstants {
     public static let defaultBundleIdentifier = "is.suo.impromptu"
     public static let defaultAppGroupIdentifier = "group.is.suo.impromptu"
-    public static let defaultAppVersion = "0.0.2710"
+    public static let defaultAppVersion = "0.0.2711"
     public static let platformName = "ios"
     public static let serviceName = "impromptu"
     public static let urlScheme = "impromptu"
@@ -16,6 +16,11 @@ public enum ImpromptuConstants {
     /// Supported server discovery protocol range `[APP_MIN_PROTO, APP_MAX_PROTO]`.
     public static let appMinProtocolVersion = 1
     public static let appMaxProtocolVersion = 2
+
+    /// Oldest paired server release serving the caret-preserving omnibox (`0.0.2690`) plus the
+    /// rotation and `x-imp-ui-build-id` shell-freshness fixes (`0.0.2693`). Older servers remain
+    /// usable (Zone B preserves reparented carets) and show a dismissible upgrade notice.
+    public static let minRecommendedServerVersion = "0.0.2693"
 
     /// Tier 2 `InstanceRegistry` key in app `UserDefaults` (§3.5).
     public static let registryStorageKey = "imp.instances.v1"

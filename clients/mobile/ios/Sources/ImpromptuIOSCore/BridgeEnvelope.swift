@@ -1735,6 +1735,84 @@ public enum ImpHostScripts {
               attachThemeObserver();
               syncStatusBarFromDom();
             }, { once: true });
+
+            // Preserve a collapsed caret when a pre-v0.0.2690 paired server's contenteditable
+            // sanitizer reparents a live Text node (e.g. bare Text or <div> -> <p>) without
+            // restoring Selection, which otherwise makes WebKit eject the caret to (root, N)
+            // and insert a new <p> on every keystroke. Strict no-op when the page restores or
+            // moves Selection itself (all servers >= v0.0.2690); remove once appMinProtocolVersion
+            // excludes pre-v0.0.2690 servers.
+            // Note: never use queueMicrotask from capture here — on trusted events (empty JS
+            // stack), WebKit drains microtasks between the capture and target listeners, before
+            // the editor's input handler runs.
+            const topChildOf = (root, node) => {
+              let cur = node;
+              while (cur && cur.parentNode && cur.parentNode !== root) cur = cur.parentNode;
+              return cur && cur.parentNode === root ? cur : null;
+            };
+            const captureEditableCaret = (ev) => {
+              if (!ev || ev.isComposing) return;
+              const target = ev.target;
+              if (!target || target.nodeType !== 1 || !target.isContentEditable) return;
+              if (typeof window.getSelection !== 'function' || typeof document.createRange !== 'function') return;
+              const sel = window.getSelection();
+              if (!sel || sel.rangeCount === 0) return;
+              const r = sel.getRangeAt(0);
+              if (!r.collapsed) return;
+              let node = null;
+              let offset = 0;
+              const sc = r.startContainer;
+              if (sc && sc.nodeType === 3 && target.contains(sc)) {
+                node = sc;
+                offset = r.startOffset;
+              } else if (sc === target && r.startOffset > 0) {
+                const prev = target.childNodes[r.startOffset - 1];
+                if (prev && prev.nodeType === 3) {
+                  node = prev;
+                  offset = typeof prev.data === 'string' ? prev.data.length : 0;
+                }
+              }
+              if (!node) return;
+              const parent = node.parentNode;
+              // Fast path: steady-state typing inside a direct <p> child is never wrapped.
+              if (parent && parent !== target && parent.parentNode === target && parent.tagName === 'P') return;
+              const topChild = topChildOf(target, node);
+              const type = ev.type;
+              let done = false;
+              let timer = null;
+              const tryRestore = () => {
+                if (done || !node.isConnected || !target.contains(node)) return false;
+                if (node.parentNode === parent && topChildOf(target, node) === topChild) return false;
+                const curSel = window.getSelection();
+                if (!curSel || curSel.rangeCount === 0) return false;
+                const curRange = curSel.getRangeAt(0);
+                if (!curRange.collapsed || curRange.startContainer !== target) return false;
+                const nr = document.createRange();
+                const len = typeof node.data === 'string' ? node.data.length : 0;
+                nr.setStart(node, Math.max(0, Math.min(offset, len)));
+                nr.collapse(true);
+                curSel.removeAllRanges();
+                curSel.addRange(nr);
+                return true;
+              };
+              const finish = () => {
+                if (done) return;
+                done = true;
+                if (timer !== null && typeof clearTimeout === 'function') {
+                  clearTimeout(timer);
+                  timer = null;
+                }
+                removeListener.call(target, type, onTarget, false);
+                removeListener.call(document, type, onFinish, false);
+              };
+              const onTarget = () => { if (tryRestore()) finish(); };
+              const onFinish = () => { tryRestore(); finish(); };
+              addListener.call(target, type, onTarget, { once: true });
+              addListener.call(document, type, onFinish, { once: true });
+              if (typeof setTimeout === 'function') timer = setTimeout(onFinish, 0);
+            };
+            addListener.call(document, 'input', captureEditableCaret, true);
+            addListener.call(document, 'compositionend', captureEditableCaret, true);
           }
 
           function callShellState(state) {

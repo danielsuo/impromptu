@@ -64,6 +64,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private var awaitingInitialPathForColdLaunch = false
     private var showingManualUIBundleFeedback = false
     private var uiBundleBannerHideTask: Task<Void, Never>?
+    private var dismissedServerSkewKeys: Set<String> = []
 
     init(
         configuration: AppConfiguration,
@@ -1217,7 +1218,9 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     @objc private func handleUIBundleDismissTapped() {
-        if showingManualUIBundleFeedback {
+        if !canShowUIBundleBanner, let skew = activeServerSkewBanner {
+            dismissedServerSkewKeys.insert(skew.key)
+        } else if showingManualUIBundleFeedback {
             dismissTransientUIBundleFeedback()
         } else {
             uiBundleBannerHideTask?.cancel()
@@ -1244,6 +1247,32 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     private var canShowUIBundleBanner: Bool {
         zoneBContainer.isHidden
+    }
+
+    static func serverSkewBanner(
+        isZoneBVisible: Bool,
+        pairingId: String?,
+        serverVersion: String?,
+        dismissedKeys: Set<String>
+    ) -> (key: String, text: String)? {
+        guard isZoneBVisible,
+              let pairingId, !pairingId.isEmpty,
+              let serverVersion,
+              let text = ProtocolCompatibility.outdatedServerNotice(serverVersion: serverVersion) else {
+            return nil
+        }
+        let key = "\(pairingId.lowercased())|\(serverVersion.trimmingCharacters(in: .whitespacesAndNewlines))"
+        guard !dismissedKeys.contains(key) else { return nil }
+        return (key, text)
+    }
+
+    private var activeServerSkewBanner: (key: String, text: String)? {
+        Self.serverSkewBanner(
+            isZoneBVisible: !zoneBContainer.isHidden,
+            pairingId: instanceManager.activePairingId,
+            serverVersion: instanceManager.activeServerVersion,
+            dismissedKeys: dismissedServerSkewKeys
+        )
     }
 
     private func scheduleTransientUIBundleBannerDismissIfNeeded() {
@@ -1282,9 +1311,15 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private func syncUIBundleBanner() {
         guard isViewLoaded else { return }
         guard canShowUIBundleBanner else {
-            setUIBundleBannerVisible(false, animated: false)
+            if let skew = activeServerSkewBanner {
+                uiBundleDismissButton.accessibilityLabel = "Dismiss outdated server notice"
+                presentUIBundleBanner(text: skew.text, actionTitle: nil, actionAccessibilityLabel: nil)
+            } else {
+                setUIBundleBannerVisible(false, animated: false)
+            }
             return
         }
+        uiBundleDismissButton.accessibilityLabel = "Dismiss UI update notice"
         if showingManualUIBundleFeedback {
             switch uiBundleUpdateCoordinator.inlineStatus {
             case .checking, .upToDate, .pinned, .error:
@@ -1902,7 +1937,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                 pairingId: instance.pairingId,
                 generation: generation,
                 bufferedRoutes: bufferedRoutes,
-                uiVersion: instance.handshake.uiVersion
+                uiVersion: instance.handshake.uiVersion,
+                serverVersion: instance.handshake.serverVersion
             )
             if !promoted {
                 await instanceManager.openOnline(
@@ -2400,6 +2436,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     func instanceViewManager(_ manager: InstanceViewManager, didUpdateRegistry registry: InstanceRegistry) {
+        syncUIBundleBanner()
         Task { @MainActor in
             await emitRegistryUpdated(registry)
         }

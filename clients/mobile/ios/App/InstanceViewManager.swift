@@ -240,6 +240,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     let containerView: UIView
     fileprivate(set) var instanceId: String
     fileprivate(set) var workspaceLabel: String
+    fileprivate(set) var serverVersion: String?
 
     private let loadingMask: UIView
     private let spinner: UIActivityIndicatorView
@@ -258,7 +259,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     private var latestInsets: SafeInsets
     private var latestConstraints: HostConstraints
     private var scriptOfflineGuardEnabled = false
-    private var loadedFromCachedShell = false
+    private(set) var loadedFromCachedShell = false
     private var hasCompletedOnlineLoad = false
     private(set) var loadedUIVersion: String?
     private var nativeIntakeState = NativeIntakeSlotState()
@@ -402,10 +403,26 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         nativeIntakeState.markReady(forGeneration: generation)
     }
 
-    func updateInstanceMetadata(instanceId: String, workspaceLabel: String, capabilities: [String]) {
+    func updateInstanceMetadata(
+        instanceId: String,
+        workspaceLabel: String,
+        capabilities: [String],
+        serverVersion: String?
+    ) {
         self.instanceId = instanceId
         self.workspaceLabel = workspaceLabel
         self.gate.capabilities = capabilities
+        self.serverVersion = serverVersion
+    }
+
+    func onlineReloadURL(fallback: URL) -> URL {
+        if !loadedFromCachedShell,
+           let current = webView?.url,
+           serverURL.allowsImpHost(for: current),
+           serverURL.relativePath(for: current) != "/shell.html" {
+            return current
+        }
+        return fallback
     }
 
     func injectSessionCookie(_ session: SessionMintResult) async {
@@ -495,14 +512,16 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         shellURL: URL,
         timeoutSeconds: TimeInterval,
         insets: SafeInsets,
-        generation: UInt64?
+        generation: UInt64?,
+        uiVersion: String? = nil
     ) async -> OfflineOpenOutcome {
         beginOfflineLoad(
             shellURL: shellURL,
             timeoutSeconds: timeoutSeconds,
             insets: insets,
             generation: generation,
-            optimistic: false
+            optimistic: false,
+            uiVersion: uiVersion
         )
         return await awaitOfflineLoad(generation: generation)
     }
@@ -512,7 +531,8 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         timeoutSeconds: TimeInterval,
         insets: SafeInsets,
         generation: UInt64?,
-        optimistic: Bool
+        optimistic: Bool,
+        uiVersion: String? = nil
     ) {
         cancelPendingOfflineContinuation()
         completedOfflineOutcome = nil
@@ -521,7 +541,8 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             shellURL: shellURL,
             timeoutSeconds: timeoutSeconds,
             insets: insets,
-            generation: generation
+            generation: generation,
+            uiVersion: uiVersion
         )
     }
 
@@ -645,12 +666,14 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         shellURL: URL,
         timeoutSeconds: TimeInterval,
         insets: SafeInsets,
-        generation: UInt64?
+        generation: UInt64?,
+        uiVersion: String? = nil
     ) {
         cancelWatchdog()
         isOfflineBootActive = true
         isBootCancelled = false
         hasCompletedOnlineLoad = false
+        loadedUIVersion = uiVersion.flatMap { $0.isEmpty ? nil : $0 }
         nativeIntakeState.beginCachedShellBoot()
         loadedFromCachedShell = true
         isPaused = false
@@ -1292,6 +1315,11 @@ final class InstanceViewManager {
         return slots[activePairingId]?.instanceId
     }
 
+    var activeServerVersion: String? {
+        guard !hasActiveEphemeralHost, let activePairingId else { return nil }
+        return slots[activePairingId]?.serverVersion
+    }
+
     func activeNativeIntakeTarget() -> NativeIntakeTarget? {
         #if DEBUG
         if let debugLiveSlot {
@@ -1392,7 +1420,8 @@ final class InstanceViewManager {
             slots[key]?.updateInstanceMetadata(
                 instanceId: instance.instanceId,
                 workspaceLabel: Self.workspaceLabel(for: instance),
-                capabilities: caps
+                capabilities: caps,
+                serverVersion: instance.handshake.serverVersion
             )
         }
     }
@@ -1421,6 +1450,24 @@ final class InstanceViewManager {
         return (forceReload || needsRewarm || versionChanged)
             ? (reuseIfWarm: false, cachePolicy: .reloadIgnoringLocalCacheData)
             : (reuseIfWarm: true, cachePolicy: .useProtocolCachePolicy)
+    }
+
+    /// Reloads an active Zone B slot after foreground resume or reconnect when the server's
+    /// probed `ui_version` changed, or when a cached offline shell is marked `needsRewarm`.
+    /// An already-online slot matching `targetUIVersion` is kept warm so a pending offline
+    /// re-warm (e.g. deferred on Low Data Mode) cannot trigger a reload loop.
+    static func shouldReloadOnReconnect(
+        loadedUIVersion: String?,
+        targetUIVersion: String?,
+        loadedFromCachedShell: Bool,
+        needsRewarm: Bool
+    ) -> Bool {
+        !onlineLoadPolicy(
+            forceReload: false,
+            needsRewarm: loadedFromCachedShell && needsRewarm,
+            loadedUIVersion: loadedUIVersion,
+            targetUIVersion: targetUIVersion
+        ).reuseIfWarm
     }
 
     func openOnline(
@@ -1484,7 +1531,8 @@ final class InstanceViewManager {
             shellURL: shellURL,
             timeoutSeconds: timeoutSeconds,
             insets: currentInsets(),
-            generation: generation
+            generation: generation,
+            uiVersion: instance.offlineShell?.warmedUIVersion
         )
         if case .fallback = outcome, activePairingId == slot.pairingId {
             deactivateActiveSlot()
@@ -1524,7 +1572,8 @@ final class InstanceViewManager {
             timeoutSeconds: timeoutSeconds,
             insets: currentInsets(),
             generation: generation,
-            optimistic: true
+            optimistic: true,
+            uiVersion: instance.offlineShell?.warmedUIVersion
         )
         return true
     }
@@ -1553,16 +1602,21 @@ final class InstanceViewManager {
         pairingId: String,
         generation: UInt64,
         bufferedRoutes: [InstanceRoute],
-        uiVersion: String? = nil
+        uiVersion: String? = nil,
+        serverVersion: String? = nil
     ) -> Bool {
         let key = pairingId.lowercased()
         guard activePairingId == key, let slot = slots[key] else { return false }
-        return slot.promoteToOnline(
+        let promoted = slot.promoteToOnline(
             generation: generation,
             bufferedRoutes: bufferedRoutes,
             insets: currentInsets(),
             uiVersion: uiVersion
         )
+        if promoted {
+            slot.serverVersion = serverVersion
+        }
+        return promoted
     }
 
     func settleOptimisticOffline(pairingId: String, generation: UInt64) {
@@ -1758,12 +1812,18 @@ final class InstanceViewManager {
             let outcome = try await coordinator.handleReconnectOrResume(pairingId: id, environment: env)
             switch outcome {
             case let .stayOnline(session, registry):
+                if slots[id] === slot, let updated = registry.instance(forPairingId: id) {
+                    slot.serverVersion = updated.handshake.serverVersion
+                }
                 delegate?.instanceViewManager(self, didUpdateRegistry: registry)
                 guard slots[id] === slot else { return }
                 if let session {
                     await slot.injectSessionCookie(session)
                 }
                 guard activePairingId == id, slots[id] === slot else { return }
+                if await reloadActiveSlotIfStaleAfterReconnect(pairingId: id, slot: slot, registry: registry) {
+                    return
+                }
                 slot.emitEvent(kind: "resume", payload: .object(["hiddenMs": .int(max(0, hiddenMs))]))
                 // Also signal online so Zone B reopens SSE even if WKWebView's navigator.onLine
                 // lags transiently right after waking from iOS suspend.
@@ -1799,12 +1859,18 @@ final class InstanceViewManager {
             let outcome = try await coordinator.handleReconnectOrResume(pairingId: id, environment: currentEnvironment())
             switch outcome {
             case let .stayOnline(session, registry):
+                if slots[id] === slot, let updated = registry.instance(forPairingId: id) {
+                    slot.serverVersion = updated.handshake.serverVersion
+                }
                 delegate?.instanceViewManager(self, didUpdateRegistry: registry)
                 guard slots[id] === slot else { return }
                 if let session {
                     await slot.injectSessionCookie(session)
                 }
                 guard activePairingId == id, slots[id] === slot else { return }
+                if await reloadActiveSlotIfStaleAfterReconnect(pairingId: id, slot: slot, registry: registry) {
+                    return
+                }
                 slot.emitEvent(kind: "network", payload: .object(["online": .bool(true)]))
             case .stayOffline:
                 break
@@ -1820,6 +1886,52 @@ final class InstanceViewManager {
         } catch {
             // Preserve cached UI on transient errors.
         }
+    }
+
+    /// Reloads the active Zone B slot from origin when a reconnect/resume probe discovered a newer
+    /// server `ui_version` (or a stale cached offline shell), returning `true` when the slot was
+    /// reloaded or superseded while awaiting proxy headers.
+    private func reloadActiveSlotIfStaleAfterReconnect(
+        pairingId: String,
+        slot: InstanceWebViewSlot,
+        registry: InstanceRegistry
+    ) async -> Bool {
+        guard let updated = registry.instance(forPairingId: pairingId),
+              let fallbackURL = slot.serverURL.onlineEntryURL(route: nil) else {
+            return false
+        }
+        let targetUIVersion = updated.handshake.uiVersion
+        let needsRewarm = updated.offlineShell?.needsRewarm == true
+        guard Self.shouldReloadOnReconnect(
+            loadedUIVersion: slot.loadedUIVersion,
+            targetUIVersion: targetUIVersion,
+            loadedFromCachedShell: slot.loadedFromCachedShell,
+            needsRewarm: needsRewarm
+        ) else {
+            return false
+        }
+        let proxy = await coordinator.proxyHeaders(forPairingId: pairingId, serverURL: slot.serverURL)
+        guard activePairingId == pairingId,
+              slots[pairingId] === slot,
+              Self.shouldReloadOnReconnect(
+                  loadedUIVersion: slot.loadedUIVersion,
+                  targetUIVersion: targetUIVersion,
+                  loadedFromCachedShell: slot.loadedFromCachedShell,
+                  needsRewarm: needsRewarm
+              ) else {
+            return true
+        }
+        let reloadURL = slot.onlineReloadURL(fallback: fallbackURL)
+        slot.loadOnline(
+            entryURL: reloadURL,
+            proxyHeaders: proxy,
+            insets: currentInsets(),
+            route: nil,
+            reuseIfWarm: false,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            uiVersion: targetUIVersion
+        )
+        return true
     }
 
     // MARK: - Slot Callbacks
@@ -2205,7 +2317,8 @@ final class InstanceViewManager {
             existing.updateInstanceMetadata(
                 instanceId: instance.instanceId,
                 workspaceLabel: label,
-                capabilities: capabilities
+                capabilities: capabilities,
+                serverVersion: instance.handshake.serverVersion
             )
             return existing
         }
@@ -2228,6 +2341,7 @@ final class InstanceViewManager {
             initialConstraints: currentEnvironment().hostConstraints,
             owner: self
         )
+        slot.serverVersion = instance.handshake.serverVersion
         slot.containerView.translatesAutoresizingMaskIntoConstraints = false
         slot.containerView.isHidden = true
         hostContainer.addSubview(slot.containerView)

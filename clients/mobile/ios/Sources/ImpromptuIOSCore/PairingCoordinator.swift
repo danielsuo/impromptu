@@ -256,11 +256,19 @@ public actor PairingCoordinator {
         let existing = try? registryStore.load()
         var merged = registry
         for idx in merged.instances.indices {
+            let priorInstance = existing?.instance(forPairingId: merged.instances[idx].pairingId)
+            // Zone A's v1 parser omits native-parsed `handshake.server_version` on round-trip;
+            // keep it when the persisted handshake still matches the same `ui_version`.
+            if merged.instances[idx].handshake.serverVersion == nil,
+               let priorHandshake = priorInstance?.handshake,
+               priorHandshake.uiVersion == merged.instances[idx].handshake.uiVersion {
+                merged.instances[idx].handshake.serverVersion = priorHandshake.serverVersion
+            }
             guard var shell = merged.instances[idx].offlineShell else { continue }
             // Zone A's v1 parser omits native-stamped `(instance_id, principal_hash)` tags on
             // round-trip; preserve them only for the matching persisted warm record so JS can
             // neither drop nor forge optimistic-boot identity bindings.
-            if let prior = existing?.instance(forPairingId: merged.instances[idx].pairingId)?.offlineShell,
+            if let prior = priorInstance?.offlineShell,
                shell.warmedUIVersion == prior.warmedUIVersion,
                shell.assetManifestHash == prior.assetManifestHash,
                shell.warmedAtMs == prior.warmedAtMs {

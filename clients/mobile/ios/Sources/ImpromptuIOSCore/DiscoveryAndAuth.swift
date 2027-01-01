@@ -422,6 +422,7 @@ public struct DiscoveryHandshake: Equatable, Sendable {
     public let displayName: String?
     public let protocolVersion: Int
     public let minProtocolVersion: Int
+    public let serverVersion: String?
     public let storeApiPrefix: String?
     public let uiVersion: String
     public let assetManifestHash: String
@@ -442,7 +443,8 @@ public struct DiscoveryHandshake: Equatable, Sendable {
             authModes: authModes,
             capabilities: capabilities,
             role: role,
-            storeApiPrefix: storeApiPrefix
+            storeApiPrefix: storeApiPrefix,
+            serverVersion: serverVersion
         )
     }
 
@@ -486,6 +488,9 @@ public struct DiscoveryHandshake: Equatable, Sendable {
         }
         if let storeApiPrefix, !storeApiPrefix.isEmpty {
             obj["store_api_prefix"] = .string(storeApiPrefix)
+        }
+        if let serverVersion, !serverVersion.isEmpty {
+            obj["server_version"] = .string(serverVersion)
         }
         return .object(obj)
     }
@@ -596,12 +601,20 @@ public struct DiscoveryHandshake: Equatable, Sendable {
         } else {
             storeApiPrefix = nil
         }
+        let serverVersion: String?
+        if let rawServerVersion = obj["server_version"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawServerVersion.isEmpty {
+            serverVersion = rawServerVersion
+        } else {
+            serverVersion = nil
+        }
         return .success(DiscoveryHandshake(
             role: role,
             instanceId: instanceId,
             displayName: displayName,
             protocolVersion: Int(protoRaw),
             minProtocolVersion: Int(minProtoRaw),
+            serverVersion: serverVersion,
             storeApiPrefix: storeApiPrefix,
             uiVersion: uiVersion,
             assetManifestHash: manifestHash,
@@ -661,6 +674,26 @@ public enum ProtocolCompatibility: Equatable, Sendable {
             return .serverTooNew
         }
         return .compatible(negotiatedVersion: min(protocolVersion, appMax))
+    }
+
+    /// Returns a concise, user-facing upgrade notice when a paired server advertises a strict
+    /// semver older than `minRecommended` (ignoring missing, non-semver, and `0.0.0` dev builds).
+    public static func outdatedServerNotice(
+        serverVersion: String?,
+        minRecommended: String = ImpromptuConstants.minRecommendedServerVersion
+    ) -> String? {
+        guard let raw = serverVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        let normalized = raw.hasPrefix("v") ? String(raw.dropFirst()) : raw
+        guard let parsed = UIBundleManifest.parseSemver(normalized),
+              parsed != (0, 0, 0),
+              let minimum = UIBundleManifest.parseSemver(minRecommended),
+              parsed < minimum else {
+            return nil
+        }
+        return "Server v\(parsed.0).\(parsed.1).\(parsed.2) · update to v\(minimum.0).\(minimum.1).\(minimum.2)+"
     }
 }
 
@@ -1315,6 +1348,7 @@ public struct ImpromptuAPIClient: Sendable {
             displayName: storeHandshake.displayName,
             protocolVersion: storeHandshake.protocolVersion,
             minProtocolVersion: storeHandshake.minProtocolVersion,
+            serverVersion: storeHandshake.serverVersion,
             storeApiPrefix: proxiedPrefix,
             uiVersion: storeHandshake.uiVersion == "none" ? uiHello.uiVersion : storeHandshake.uiVersion,
             assetManifestHash: storeHandshake.assetManifestHash == "none"

@@ -316,6 +316,7 @@ public struct CachedHandshake: Equatable, Sendable {
     public var capabilities: [String]
     public var role: String?
     public var storeApiPrefix: String?
+    public var serverVersion: String?
 
     /// Same-origin `StaticUiHost` proxied store mount (`/stores/<storeId>`), or `""` for direct/legacy hosts.
     public var storeMountPrefix: String {
@@ -334,7 +335,8 @@ public struct CachedHandshake: Equatable, Sendable {
         authModes: [String],
         capabilities: [String],
         role: String? = nil,
-        storeApiPrefix: String? = nil
+        storeApiPrefix: String? = nil,
+        serverVersion: String? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.minProtocolVersion = minProtocolVersion
@@ -343,6 +345,7 @@ public struct CachedHandshake: Equatable, Sendable {
         self.capabilities = capabilities
         self.role = role
         self.storeApiPrefix = storeApiPrefix
+        self.serverVersion = serverVersion
     }
 
     public func toJSONValue() -> JSONValue {
@@ -358,6 +361,9 @@ public struct CachedHandshake: Equatable, Sendable {
         }
         if let storeApiPrefix, !storeApiPrefix.isEmpty {
             obj["store_api_prefix"] = .string(storeApiPrefix)
+        }
+        if let serverVersion, !serverVersion.isEmpty {
+            obj["server_version"] = .string(serverVersion)
         }
         return .object(obj)
     }
@@ -753,6 +759,16 @@ public struct InstanceRegistry: Equatable, Sendable {
             storeApiPrefix = nil
         }
 
+        let serverVersion: String?
+        if let rawServerVersion = hsObj["server_version"], !rawServerVersion.isNull {
+            guard let str = rawServerVersion.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty else {
+                throw RegistryError.invalidField(path: "\(path).handshake.server_version", reason: "must be a non-empty string")
+            }
+            serverVersion = str
+        } else {
+            serverVersion = nil
+        }
+
         guard let pushObj = obj["push"]?.objectValue else {
             throw RegistryError.invalidField(path: "\(path).push", reason: "must be an object")
         }
@@ -798,7 +814,8 @@ public struct InstanceRegistry: Equatable, Sendable {
                 authModes: authModes,
                 capabilities: capabilities,
                 role: role,
-                storeApiPrefix: storeApiPrefix
+                storeApiPrefix: storeApiPrefix,
+                serverVersion: serverVersion
             ),
             push: PushRegistrationMeta(
                 enabled: pushEnabled,
