@@ -6253,3 +6253,65 @@ def scan_ios_purity(
   for sr in swift_roots:
     _scan_tree(sr, frozenset({".swift"}), check_inset=True)
   return findings
+
+
+_FORBIDDEN_TOOL_SCHEMA_KEYWORDS = ("const", "oneOf")
+_TOOL_SCHEMA_REMEDIATION = (
+    'use `type = "string"` + single-value `enum = [...]` instead of `const`,'
+    " and `anyOf` instead of `oneOf`"
+)
+
+
+def find_forbidden_tool_schema_keywords(
+    schema: object,
+    path: str,
+) -> list[tuple[str, str, str]]:
+  """Finds raw ``const`` and ``oneOf`` JSON Schema keywords in tool schemas.
+
+  Mirrors strict OpenAPI 3.0 / provider schema rules for
+  ``[[tools]].parameters`` declarations in ``plugin.toml`` manifests:
+
+  - Allows tool parameters literally named ``"const"`` or ``"oneOf"`` (or
+    ``"default"`` / ``"example"``) as keys inside ``"properties"``, while still
+    recursing into each property's schema value.
+  - Skips ``"default"`` and ``"example"`` literal value subtrees at schema
+    keyword position.
+  - Recurses into nested dicts and lists (including ``anyOf``, ``oneOf``,
+    ``allOf``, ``items``, ``$defs``, ``additionalProperties``, etc.) so every
+    forbidden keyword is reported at its exact dotted/indexed path.
+  - Tolerates boolean schemas and missing/non-dict values without crashing.
+
+  Args:
+    schema: Parsed ``[[tools]].parameters`` value (typically a ``dict``).
+    path: Dotted path prefix (e.g. tool name ``"automation.create"``).
+
+  Returns:
+    List of ``(dotted_path, keyword, message)`` tuples in deterministic order.
+  """
+  findings: list[tuple[str, str, str]] = []
+
+  def _walk(node: object, cur_path: str) -> None:
+    if not isinstance(node, Mapping):
+      return
+    for key, val in node.items():
+      if key in _FORBIDDEN_TOOL_SCHEMA_KEYWORDS:
+        findings.append((
+            cur_path,
+            key,
+            f"{cur_path}: raw `{key}` keyword forbidden in plugin tool"
+            f" schema ({_TOOL_SCHEMA_REMEDIATION})",
+        ))
+      if key == "properties":
+        if isinstance(val, Mapping):
+          for prop_name, prop_schema in val.items():
+            _walk(prop_schema, f"{cur_path}.properties.{prop_name}")
+      elif key in ("default", "example"):
+        continue
+      elif isinstance(val, Mapping):
+        _walk(val, f"{cur_path}.{key}")
+      elif isinstance(val, list):
+        for idx, item in enumerate(val):
+          _walk(item, f"{cur_path}.{key}[{idx}]")
+
+  _walk(schema, path)
+  return findings

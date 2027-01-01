@@ -8369,6 +8369,196 @@ class DoctorGatesTest(unittest.TestCase):
     self.assertIn("=== [arch-audit]", res_ok.stdout)
     self.assertNotIn("[ios-purity]", res_ok.stdout)
 
+  def test_plugin_manifest_tool_schema_forbidden_keywords(self) -> None:
+    pg = _load_path_guards_module(self.vdir / "_path_guards.py")
+    check = pg.find_forbidden_tool_schema_keywords
+
+    # 1. Negative / allowed cases: parameter literally named `const`, `oneOf`,
+    #    `default`, or `example`; `const`/`oneOf` inside `default`/`example`
+    #    literals; single-value `enum` + `anyOf`; boolean schemas; missing or
+    #    non-dict `parameters`.
+    valid_schema = {
+        "type": "object",
+        "properties": {
+            "const": {"type": "string"},
+            "oneOf": {"type": "boolean"},
+            "default": {"type": "string", "enum": ["a"]},
+            "example": {"type": "integer"},
+            "input": True,
+            "payload": {
+                "type": "object",
+                "default": {"const": "x", "oneOf": []},
+                "example": {"const": 1, "oneOf": [{"const": "y"}]},
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "kind": {"type": "string", "enum": ["cron"]},
+                        },
+                    },
+                    {"type": "null"},
+                ],
+            },
+        },
+    }
+    self.assertEqual(check(valid_schema, "sample.ok"), [])
+    self.assertEqual(check(None, "sample.none"), [])
+    self.assertEqual(check(True, "sample.bool"), [])
+    self.assertEqual(check("invalid", "sample.str"), [])
+    self.assertEqual(check([{"const": "x"}], "sample.list"), [])
+
+    # 2. Positive detections: top-level and nested `const`/`oneOf`, property
+    #    named `const`/`default`/`example` whose schema value uses `const`,
+    #    non-string `const`, nested `anyOf` + `oneOf` + `null`, `items`,
+    #    `$defs`, and `additionalProperties`.
+    bad_schema = {
+        "type": "object",
+        "const": "top",
+        "oneOf": [{"type": "string"}],
+        "properties": {
+            "const": {"const": "x"},
+            "kind": {"type": "string", "const": "cron"},
+            "default": {"const": "x"},
+            "example": {"oneOf": [{"type": "integer"}]},
+            "num": {"const": 42},
+            "flag": {"const": True},
+            "source": {
+                "anyOf": [
+                    {
+                        "oneOf": [
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "kind": {
+                                        "type": "string",
+                                        "const": "cron",
+                                    },
+                                },
+                            }
+                        ]
+                    },
+                    {"type": "null"},
+                ]
+            },
+            "arr": {"type": "array", "items": {"const": "item"}},
+            "extra": {"type": "object", "additionalProperties": {"const": 0}},
+        },
+        "$defs": {
+            "Shared": {
+                "oneOf": [{"const": "def_val"}],
+            }
+        },
+    }
+    findings = check(bad_schema, "automation.create")
+    got_pairs = [(p, kw) for p, kw, _ in findings]
+    self.assertEqual(
+        got_pairs,
+        [
+            ("automation.create", "const"),
+            ("automation.create", "oneOf"),
+            ("automation.create.properties.const", "const"),
+            ("automation.create.properties.kind", "const"),
+            ("automation.create.properties.default", "const"),
+            ("automation.create.properties.example", "oneOf"),
+            ("automation.create.properties.num", "const"),
+            ("automation.create.properties.flag", "const"),
+            ("automation.create.properties.source.anyOf[0]", "oneOf"),
+            (
+                (
+                    "automation.create.properties.source.anyOf[0].oneOf[0]"
+                    ".properties.kind"
+                ),
+                "const",
+            ),
+            ("automation.create.properties.arr.items", "const"),
+            (
+                "automation.create.properties.extra.additionalProperties",
+                "const",
+            ),
+            ("automation.create.$defs.Shared", "oneOf"),
+            ("automation.create.$defs.Shared.oneOf[0]", "const"),
+        ],
+    )
+    for _, _, msg in findings:
+      self.assertIn('type = "string"', msg)
+      self.assertIn("enum", msg)
+      self.assertIn("anyOf", msg)
+
+    # 3. End-to-end doctor.sh + --changed-only red-to-green on
+    #    state/store/plugin.toml.
+    pt = self.ws / "state/store/plugin.toml"
+    _write(
+        pt,
+        (
+            'name = "store"\n'
+            "rpc_version = 1\n"
+            "handshake = true\n"
+            'cmd = ["impromptu-store"]\n\n'
+            "[capabilities]\n"
+            'emit_allow = ["store.ready"]\n\n'
+            "[[tools]]\n"
+            'name = "automation.create"\n'
+            'door = "two_way"\n'
+            "[tools.parameters]\n"
+            'type = "object"\n'
+            "[tools.parameters.properties.source]\n"
+            "oneOf = [\n"
+            '  { type = "object", properties = { kind = { type = "string",'
+            ' const = "cron" } } },\n'
+            "]\n"
+        ),
+    )
+    res_bad = self._run_doctor(
+        extra_args=("--changed-only", "--files", "state/store/plugin.toml")
+    )
+    self._assert_fail(res_bad, "[plugin-manifest-sync]")
+    self.assertIn(
+        "automation.create.properties.source: raw `oneOf` keyword forbidden",
+        res_bad.stdout,
+    )
+    self.assertIn(
+        "automation.create.properties.source.oneOf[0].properties.kind:"
+        " raw `const` keyword forbidden",
+        res_bad.stdout,
+    )
+
+    _write(
+        pt,
+        (
+            'name = "store"\n'
+            "rpc_version = 1\n"
+            "handshake = true\n"
+            'cmd = ["impromptu-store"]\n\n'
+            "[capabilities]\n"
+            'emit_allow = ["store.ready"]\n\n'
+            "[[tools]]\n"
+            'name = "automation.create"\n'
+            'door = "two_way"\n'
+            "[tools.parameters]\n"
+            'type = "object"\n'
+            "[tools.parameters.properties]\n"
+            'const = { type = "string" }\n'
+            'oneOf = { type = "boolean" }\n'
+            "input = true\n"
+            "[tools.parameters.properties.source]\n"
+            'default = { const = "x", oneOf = [] }\n'
+            'example = { const = 1 }\n'
+            "anyOf = [\n"
+            '  { type = "object", properties = { kind = { type = "string",'
+            ' enum = ["cron"] } } },\n'
+            '  { type = "null" },\n'
+            "]\n\n"
+            "[[tools]]\n"
+            'name = "automation.noparams"\n'
+            'door = "read"\n'
+        ),
+    )
+    res_ok = self._run_doctor(
+        extra_args=("--changed-only", "--files", "state/store/plugin.toml")
+    )
+    self.assertIn("=== [arch-audit]", res_ok.stdout)
+    self.assertNotIn("[plugin-manifest-sync]", res_ok.stdout)
+
 
 def _parse_shard_env(
     env: Mapping[str, str],

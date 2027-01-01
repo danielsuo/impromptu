@@ -8481,6 +8481,19 @@ if not ui_only:
     def _is_hot_callback_pattern(pat: str) -> bool:
         return pat in ("*", "model.chunk", "model.thought", "trace.*") or pat.startswith(("step.", "tool."))
 
+    _pms_sdir = Path(sys.argv[4]).resolve() if len(sys.argv) > 4 else (root / "tools" / "verify")
+    _pms_pg_dir = _pms_sdir if (_pms_sdir / "_path_guards.py").is_file() else (root / "tools" / "verify")
+    _pms_find_forbidden_tool_schema_keywords = None
+    if not (_pms_pg_dir / "_path_guards.py").is_file():
+        add_finding(
+            "plugin-manifest-sync",
+            "tools/verify/_path_guards.py",
+            f"missing shared tools/verify/_path_guards.py required for tool-schema check (checked {_pms_sdir} and {root / 'tools' / 'verify'})",
+        )
+    else:
+        if str(_pms_pg_dir) not in sys.path:
+            sys.path.insert(0, str(_pms_pg_dir))
+        from _path_guards import find_forbidden_tool_schema_keywords as _pms_find_forbidden_tool_schema_keywords  # noqa: E402
 
     for pdir in self_plugins:
         _prel = pdir.relative_to(root).as_posix()
@@ -8508,6 +8521,9 @@ if not ui_only:
                     tname = str(tool.get("name", "<unknown>"))
                     if tool.get("door") not in ("read", "two_way", "one_way"):
                         add_finding("plugin-manifest-sync", f"{_prel}/plugin.toml", f"[[tools]] '{tname}' must declare explicit `door`")
+                    if _pms_find_forbidden_tool_schema_keywords is not None:
+                        for _, _, _ts_msg in _pms_find_forbidden_tool_schema_keywords(tool.get("parameters"), tname):
+                            add_finding("plugin-manifest-sync", f"{_prel}/plugin.toml", f"[[tools]] {_ts_msg}")
     imp_default_cfg = imp_dir / "src/default_config.rs"
     if imp_default_cfg.is_file():
         dtxt = imp_default_cfg.read_text(encoding="utf-8", errors="ignore")
