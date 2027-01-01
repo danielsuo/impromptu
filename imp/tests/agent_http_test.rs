@@ -697,20 +697,38 @@ token_env = "S2_MULTI_SEC_TOK"
     .await
     .expect("commit on shared");
 
-    let ev_pri = wait_for_agent_event_target(
-        &mut agent_proc,
-        PRIMARY_STORE_ID,
-        "pri-only-1",
-        Duration::from_secs(10),
-    );
-    assert_eq!(ev_pri["store"], PRIMARY_STORE_ID);
-    let ev_sec = wait_for_agent_event_target(
-        &mut agent_proc,
-        "shared",
-        "sec-only-1",
-        Duration::from_secs(10),
-    );
-    assert_eq!(ev_sec["store"], "shared");
+    // Primary and secondary streams deliver independently, so accept either arrival order
+    // without discarding the other store's event.
+    let mut ev_pri = None;
+    let mut ev_sec = None;
+    let ev_deadline = Instant::now() + Duration::from_secs(10);
+    while ev_pri.is_none() || ev_sec.is_none() {
+        let rem = ev_deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !rem.is_zero(),
+            "timed out waiting for pri-only-1/sec-only-1 (pri={}, sec={}, seen={:?})",
+            ev_pri.is_some(),
+            ev_sec.is_some(),
+            agent_proc.buffered_lines
+        );
+        let line = agent_proc.next_json_line(rem).unwrap_or_else(|e| {
+            panic!(
+                "read imp agent stdout JSONL: {e} (pri={}, sec={}, seen={:?})",
+                ev_pri.is_some(),
+                ev_sec.is_some(),
+                agent_proc.buffered_lines
+            )
+        });
+        if line["event"] == "store_event" {
+            if line["store"] == PRIMARY_STORE_ID && line["target"] == "pri-only-1" {
+                ev_pri = Some(line);
+            } else if line["store"] == "shared" && line["target"] == "sec-only-1" {
+                ev_sec = Some(line);
+            }
+        }
+    }
+    assert_eq!(ev_pri.unwrap()["store"], PRIMARY_STORE_ID);
+    assert_eq!(ev_sec.unwrap()["store"], "shared");
 
     // Verify StoreRouter isolates nodes across primary vs shared.
     let router = pool.into_store_router().expect("StoreRouter");

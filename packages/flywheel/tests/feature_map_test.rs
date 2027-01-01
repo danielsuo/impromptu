@@ -161,7 +161,7 @@ fn checked_in_oss_feature_map_parses_and_covers_all_surfaces_and_statuses() {
             .filter(|f| f.id.starts_with(pfx))
             .count()
     };
-    assert_eq!(count_prefix("pkg."), 40);
+    assert_eq!(count_prefix("pkg."), 41);
     assert_eq!(count_prefix("ui.page."), 14);
     assert_eq!(count_prefix("cli."), 10);
     assert_eq!(count_prefix("workflow."), 6);

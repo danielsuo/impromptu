@@ -849,6 +849,22 @@ impl MemSchemaPgDriver {
                 .get(&(scope.clone(), key.clone()))
                 .map_or_else(Vec::new, |v| vec![PgRow::new(vec![PgValue::text(v)])]));
         }
+        if sql.contains("SELECT spec_json, version FROM") && sql.contains("store_tables") {
+            return Ok(Vec::new());
+        }
+        if sql.contains("SELECT COUNT(*) FROM") && sql.contains("\"nodes\"") {
+            return Ok(vec![PgRow::new(vec![PgValue::int64(st.node_rows.len() as i64)])]);
+        }
+        if sql.contains("SELECT COUNT(*) FROM") && sql.contains("\"edges\"") {
+            return Ok(vec![PgRow::new(vec![PgValue::int64(0)])]);
+        }
+        if sql.contains("SELECT COUNT(*), MIN(seq), MAX(seq) FROM") && sql.contains("\"events\"") {
+            return Ok(vec![PgRow::new(vec![
+                PgValue::int64(0),
+                PgValue::Int64(None),
+                PgValue::Int64(None),
+            ])]);
+        }
         Err(PgError::Query(format!("unexpected query in MemSchemaPgDriver: {sql}")))
     }
 

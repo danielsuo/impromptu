@@ -10572,10 +10572,12 @@ async fn trusted_owners_rejects_agent_author_spoof_and_landing_gate_blocks_bindi
             }],
         )
         .unwrap_err();
+    let err_empty_lc = err_empty.to_string().to_ascii_lowercase();
     assert!(
         matches!(err_empty, CommitError::Vetoed { .. })
-            || err_empty.to_string().to_ascii_lowercase().contains("principal")
-            || err_empty.to_string().to_ascii_lowercase().contains("owner"),
+            || err_empty_lc.contains("principal")
+            || err_empty_lc.contains("owner")
+            || err_empty_lc.contains("caller is required"),
         "expected empty caller rejection, got: {err_empty}"
     );
     // Also exercise LandingGate directly with an empty `caller` payload field!

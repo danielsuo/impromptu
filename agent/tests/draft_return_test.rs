@@ -161,8 +161,6 @@ fn install_multi_user_policy(store: &Store) {
                 "mode": "multi_user",
                 "owners": [ALICE, BOB],
                 "members": {
-                    "human:alice": "owner",
-                    "human:bob": "owner",
                     "human:carol": "member",
                     "human:guest": "guest",
                     "agent:lead": "agent",
