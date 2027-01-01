@@ -276,6 +276,7 @@ impl AgentInvokeSpec {
 /// Symmetric, arbitrarily nestable execution primitive (`Program | Agent`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[schemars(transform = super::normalize_tagged_enum_schema)]
 pub enum Callable {
     Program(ProgramSpec),
     Agent(AgentInvokeSpec),

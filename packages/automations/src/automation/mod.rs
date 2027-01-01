@@ -53,7 +53,52 @@ pub use types::{
 
 use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use impromptu_core::state::{AgentCommandError, CommitError, PERMISSION_DENIED_PREFIX};
+use serde_json::Value;
 use std::fmt;
+
+/// Rewrites derived internally-tagged `"const"` string discriminators into `type: "string"` +
+/// single-value `"enum": [tag]` and `"oneOf"` into `"anyOf"` so tool schemas stay compatible with
+/// OpenAPI 3.0 and strict LLM function-declaration validators while preserving `default`/`example`
+/// subtrees and any non-string `const` values untouched.
+pub(crate) fn normalize_tagged_enum_schema(schema: &mut schemars::Schema) {
+    fn rewrite(val: &mut Value) {
+        let Some(obj) = val.as_object_mut() else {
+            return;
+        };
+        if let Some(tag) = obj.get("const").and_then(Value::as_str).map(str::to_owned) {
+            obj.remove("const");
+            obj.entry("type")
+                .or_insert_with(|| Value::String("string".into()));
+            obj.insert("enum".into(), serde_json::json!([tag]));
+        }
+        if let Some(variants) = obj.remove("oneOf") {
+            obj.entry("anyOf").or_insert(variants);
+        }
+        for (key, child) in obj.iter_mut() {
+            if matches!(key.as_str(), "default" | "example") {
+                continue;
+            }
+            if key == "properties" {
+                if let Value::Object(props) = child {
+                    props.values_mut().for_each(rewrite);
+                }
+                continue;
+            }
+            match child {
+                Value::Object(_) => rewrite(child),
+                Value::Array(arr) => arr.iter_mut().for_each(rewrite),
+                _ => {}
+            }
+        }
+    }
+    if let Some(obj) = schema.as_object_mut() {
+        let mut val = Value::Object(std::mem::take(obj));
+        rewrite(&mut val);
+        if let Value::Object(next) = val {
+            *obj = next;
+        }
+    }
+}
 
 /// Canonical `NodeKind` tag for persistent automation rules.
 pub const AUTOMATION_KIND: &str = "automation";
@@ -217,3 +262,46 @@ impl fmt::Display for AutomationError {
 }
 
 impl std::error::Error for AutomationError {}
+
+#[cfg(test)]
+mod schema_transform_tests {
+    use super::normalize_tagged_enum_schema;
+    use serde_json::json;
+
+    #[test]
+    fn normalize_preserves_default_example_and_non_string_const() {
+        let mut schema = schemars::Schema::try_from(json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "const": "cron" },
+                        "version": { "type": "integer", "const": 2 },
+                        "note": {
+                            "type": "object",
+                            "default": { "const": "literal-default", "oneOf": [1] },
+                            "example": { "const": "literal-example", "oneOf": [2] }
+                        }
+                    }
+                }
+            ]
+        }))
+        .expect("valid schema");
+
+        normalize_tagged_enum_schema(&mut schema);
+        let out = serde_json::to_value(&schema).expect("serialize");
+
+        assert!(out.get("oneOf").is_none());
+        let props = &out["anyOf"][0]["properties"];
+        assert_eq!(props["kind"], json!({ "type": "string", "enum": ["cron"] }));
+        assert_eq!(props["version"], json!({ "type": "integer", "const": 2 }));
+        assert_eq!(
+            props["note"]["default"],
+            json!({ "const": "literal-default", "oneOf": [1] })
+        );
+        assert_eq!(
+            props["note"]["example"],
+            json!({ "const": "literal-example", "oneOf": [2] })
+        );
+    }
+}

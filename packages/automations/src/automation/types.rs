@@ -266,6 +266,7 @@ impl AutomationSourceKind {
 /// `StoreEvent` uses `event_kind` so it does not collide with the `kind` discriminator tag.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(transform = super::normalize_tagged_enum_schema)]
 pub enum AutomationSource {
     Cron {
         expr: String,

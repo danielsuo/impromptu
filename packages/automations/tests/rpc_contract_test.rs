@@ -6,7 +6,9 @@ use impromptu_core::plugin::{
     PluginManifest,
     ShutdownParams,
 };
-use impromptu_core::rpc::{schema_for, MethodSpec, RpcPeer, RpcRegistry};
+use impromptu_core::rpc::{
+    schema_for, validate_json_schema, MethodSpec, RpcPeer, RpcRegistry,
+};
 use impromptu_core::tool::parse_null_default;
 use impromptu_automations::contract::{
     cron_host_methods, cron_plugin_methods, cron_rpc_methods, methods, CronJobConfig, HelloParams,
@@ -154,6 +156,73 @@ fn assert_positive_bounds(schema: &Value) {
             .unwrap_or_else(|| panic!("field '{field}' missing integer minimum in {schema}"));
         assert_eq!(min, 1, "field '{field}' expected minimum: 1 in {schema}");
     }
+}
+
+fn assert_no_raw_const_or_one_of(schema: &Value, path: &str) {
+    let Some(obj) = schema.as_object() else {
+        return;
+    };
+    for (k, v) in obj {
+        assert_ne!(
+            k, "const",
+            "{path}: raw `const` keyword forbidden in plugin tool schema: {v}"
+        );
+        assert_ne!(
+            k, "oneOf",
+            "{path}: raw `oneOf` keyword forbidden in plugin tool schema (use `anyOf`): {v}"
+        );
+        match k.as_str() {
+            "default" | "example" => {}
+            "properties" => {
+                if let Some(props) = v.as_object() {
+                    for (pk, pv) in props {
+                        assert_no_raw_const_or_one_of(pv, &format!("{path}.properties.{pk}"));
+                    }
+                }
+            }
+            _ => match v {
+                Value::Object(_) => assert_no_raw_const_or_one_of(v, &format!("{path}.{k}")),
+                Value::Array(arr) => {
+                    for (i, sub) in arr.iter().enumerate() {
+                        assert_no_raw_const_or_one_of(sub, &format!("{path}.{k}[{i}]"));
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+}
+
+fn collect_kind_enums(schema: &Value) -> BTreeSet<String> {
+    let mut tags = BTreeSet::new();
+    let Some(variants) = schema.get("anyOf").and_then(Value::as_array) else {
+        return tags;
+    };
+    for variant in variants {
+        if let Some(kind) = variant
+            .get("properties")
+            .and_then(|p| p.get("kind"))
+            .and_then(Value::as_object)
+        {
+            assert_eq!(
+                kind.get("type").and_then(Value::as_str),
+                Some("string"),
+                "discriminator kind must carry type=\"string\": {kind:?}"
+            );
+            let vals = kind
+                .get("enum")
+                .and_then(Value::as_array)
+                .expect("discriminator kind must carry single-value enum");
+            assert_eq!(vals.len(), 1, "discriminator enum must have 1 tag: {vals:?}");
+            tags.insert(
+                vals[0]
+                    .as_str()
+                    .expect("discriminator enum tag must be string")
+                    .to_string(),
+            );
+        }
+    }
+    tags
 }
 
 #[test]
@@ -371,6 +440,8 @@ async fn live_ndjson_cron_binary_matches_contract_and_handles_null_defaults() {
             .unwrap_or_else(|| panic!("missing live tool '{}'", mtool.name));
         assert_eq!(ltool.door, mtool.door);
         assert_eq!(ltool.description, mtool.description);
+        assert_no_raw_const_or_one_of(&ltool.parameters, &format!("live:{}", ltool.name));
+        assert_no_raw_const_or_one_of(&mtool.parameters, &format!("manifest:{}", mtool.name));
         assert_eq!(
             normalize_schema_for_toml(&ltool.parameters),
             normalize_schema_for_toml(&mtool.parameters),
@@ -390,6 +461,144 @@ async fn live_ndjson_cron_binary_matches_contract_and_handles_null_defaults() {
         .find(|t| t.name == TOOL_CRON_TRIGGER_UPSERT)
         .unwrap();
     assert_positive_bounds(&manifest_upsert.parameters);
+
+    let live_create = live_tools
+        .tools
+        .iter()
+        .find(|t| t.name == TOOL_AUTOMATION_CREATE)
+        .unwrap();
+    let live_update = live_tools
+        .tools
+        .iter()
+        .find(|t| t.name == TOOL_AUTOMATION_UPDATE)
+        .unwrap();
+    let expected_sources: BTreeSet<String> = [
+        "cron",
+        "git_commit",
+        "store_event",
+        "webhook",
+        "conversation",
+        "manual",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let expected_callables: BTreeSet<String> =
+        ["program", "agent"].into_iter().map(String::from).collect();
+
+    assert_eq!(
+        collect_kind_enums(&live_create.parameters["properties"]["source"]),
+        expected_sources
+    );
+    assert_eq!(
+        collect_kind_enums(&live_create.parameters["properties"]["when"]),
+        expected_callables
+    );
+    assert_eq!(
+        collect_kind_enums(&live_create.parameters["properties"]["do"]),
+        expected_callables
+    );
+
+    // Nested Option<T> on automation.update wraps the tagged enum schema in anyOf: [<enum>, {type: "null"}].
+    for (field, expected) in [
+        ("source", &expected_sources),
+        ("when", &expected_callables),
+        ("do", &expected_callables),
+    ] {
+        let branches = live_update.parameters["properties"][field]["anyOf"]
+            .as_array()
+            .unwrap_or_else(|| panic!("automation.update.{field} missing outer anyOf"));
+        assert!(
+            branches
+                .iter()
+                .any(|b| b.get("type").and_then(Value::as_str) == Some("null")),
+            "automation.update.{field} missing null branch"
+        );
+        let tagged = branches
+            .iter()
+            .find(|b| b.get("anyOf").is_some())
+            .unwrap_or_else(|| panic!("automation.update.{field} missing inner anyOf branch"));
+        assert_eq!(&collect_kind_enums(tagged), expected);
+    }
+
+    // Validate automation.create and automation.update schemas accept valid tagged variants
+    // and reject unknown or mismatched discriminator tags / missing variant fields.
+    let valid_sources = [
+        json!({"kind": "cron", "expr": "*/5 * * * *"}),
+        json!({"kind": "git_commit", "repo": "acme/app"}),
+        json!({"kind": "store_event", "event_kind": "task.updated"}),
+        json!({"kind": "webhook", "provider": "github"}),
+        json!({"kind": "conversation", "hint": "daily digest"}),
+        json!({"kind": "manual"}),
+    ];
+    let valid_program = json!({"kind": "program", "code": "return { fire: true };"});
+    let valid_agent = json!({"kind": "agent", "prompt": "summarize"});
+    for source in &valid_sources {
+        let create_payload = json!({
+            "title": "rule",
+            "source": source,
+            "when": valid_program,
+            "do": valid_agent,
+        });
+        validate_json_schema(&live_create.parameters, &create_payload)
+            .unwrap_or_else(|e| panic!("expected valid create payload for {source}: {e}"));
+        let update_payload = json!({
+            "id": "auto-1",
+            "source": source,
+            "when": valid_agent,
+            "do": valid_program,
+        });
+        validate_json_schema(&live_update.parameters, &update_payload)
+            .unwrap_or_else(|e| panic!("expected valid update payload for {source}: {e}"));
+    }
+    validate_json_schema(
+        &live_update.parameters,
+        &json!({"id": "auto-1", "source": null, "when": null, "do": null}),
+    )
+    .expect("automation.update should allow null for optional tagged fields");
+
+    // Unknown kind, mismatched variant fields, and missing required fields must fail validation.
+    for bad_create in [
+        json!({
+            "title": "bad-source-kind",
+            "source": {"kind": "unknown_source"},
+            "when": valid_program,
+            "do": valid_agent,
+        }),
+        json!({
+            "title": "missing-cron-expr",
+            "source": {"kind": "cron"},
+            "when": valid_program,
+            "do": valid_agent,
+        }),
+        json!({
+            "title": "mismatched-callable-kind",
+            "source": {"kind": "manual"},
+            "when": {"kind": "program", "prompt": "wrong field for program"},
+            "do": valid_agent,
+        }),
+        json!({
+            "title": "unknown-callable-kind",
+            "source": {"kind": "manual"},
+            "when": valid_program,
+            "do": {"kind": "shell", "code": "echo hi"},
+        }),
+    ] {
+        assert!(
+            validate_json_schema(&live_create.parameters, &bad_create).is_err(),
+            "expected schema validation failure for {bad_create}"
+        );
+    }
+    for bad_update in [
+        json!({"id": "auto-1", "source": {"kind": "bogus"}}),
+        json!({"id": "auto-1", "when": {"kind": "agent", "code": "wrong field for agent"}}),
+        json!({"id": "auto-1", "do": {"kind": "unknown"}}),
+    ] {
+        assert!(
+            validate_json_schema(&live_update.parameters, &bad_update).is_err(),
+            "expected update schema validation failure for {bad_update}"
+        );
+    }
 
     // Verify Value::Null defaulting on optional-params cron_trigger_list.
     let list_raw = peer
