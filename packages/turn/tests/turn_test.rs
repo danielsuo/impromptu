@@ -3338,3 +3338,551 @@ async fn conversation_automations_inject_survive_compaction_and_clear_on_disable
         assert_eq!(sys.contains("auto-b"), expect_b, "sys={sys}");
     }
 }
+
+struct ToggleAutomationAuthorizer {
+    allow_create: Arc<AtomicBool>,
+    defer_create: bool,
+}
+
+impl impromptu_turn::ToolAuthorizer for ToggleAutomationAuthorizer {
+    fn filter_tool_names(
+        &self,
+        _state: &impromptu_turn::TurnState,
+        doors: &std::collections::BTreeMap<String, DoorClass>,
+    ) -> Option<Vec<String>> {
+        if self.allow_create.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(doors.keys().filter(|n| n.as_str() != "automation.create").cloned().collect())
+    }
+
+    fn filter_visible_tool_names(
+        &self,
+        state: &impromptu_turn::TurnState,
+        doors: &std::collections::BTreeMap<String, DoorClass>,
+    ) -> Option<Vec<String>> {
+        let mut names =
+            self.filter_tool_names(state, doors).unwrap_or_else(|| doors.keys().cloned().collect());
+        if self.defer_create {
+            names.retain(|n| n != "automation.create");
+        }
+        Some(names)
+    }
+
+    fn check_call<'a>(
+        &'a self,
+        _state: &'a impromptu_turn::TurnState,
+        call: &'a ToolCall,
+        _door: DoorClass,
+    ) -> impromptu_core::RefFut<'a, Result<(), String>> {
+        let ok = call.name != "automation.create" || self.allow_create.load(Ordering::Acquire);
+        Box::pin(async move { if ok { Ok(()) } else { Err("denied".into()) } })
+    }
+}
+
+fn register_noop_tools(ctx: &mut Context, names: &[&str]) {
+    for &name in names {
+        ctx.tool(Func::tool(spec_t(name), |_| async { Ok(Output::text("ok")) }));
+    }
+}
+
+#[test]
+fn automation_authoring_hint_renders_guidance_and_respects_shared_budget() {
+    use impromptu_turn::{
+        render_conversation_automations_section_with_hint, ConversationAutomationFilter,
+        AUTOMATION_AUTHORING_HINT, CONVERSATION_AUTOMATIONS_HEADER,
+        MAX_CONVERSATION_AUTOMATIONS_BYTES,
+    };
+
+    assert!(!AUTOMATION_AUTHORING_HINT.contains('\n'), "hint must stay single-line");
+    assert!(!AUTOMATION_AUTHORING_HINT.contains('\r'), "hint must stay single-line");
+    assert!(!AUTOMATION_AUTHORING_HINT.contains("  "), "no accidental double spaces");
+    for needle in [
+        "every time",
+        "whenever",
+        "don't forget",
+        "from now on",
+        "always",
+        "every morning",
+        "on commit",
+        "automation.create",
+        "source.kind",
+        "conversation",
+        "cron",
+        "git_commit",
+        "store_event",
+        "webhook",
+        "source.channel",
+        "current channel",
+        "null",
+        "explicitly global",
+        "static decisions/notes",
+        "one-off in-thread reminders",
+        "one_shot: true",
+        "automation.{list,update,pause,delete}",
+        "recorded in Automations",
+        "ID",
+        "#channel",
+        "global",
+        "/?view=automations",
+    ] {
+        assert!(
+            AUTOMATION_AUTHORING_HINT.contains(needle),
+            "hint missing {needle:?}: {AUTOMATION_AUTHORING_HINT}"
+        );
+    }
+
+    let filter = ConversationAutomationFilter::default();
+    assert_eq!(render_conversation_automations_section_with_hint(&[], &filter, false), None);
+    assert_eq!(
+        render_conversation_automations_section_with_hint(&[], &filter, true).as_deref(),
+        Some(AUTOMATION_AUTHORING_HINT)
+    );
+
+    let when = json!({ "kind": "agent", "prompt": "Check" });
+    let heavy: Vec<_> = (0..24)
+        .map(|i| {
+            make_conv_node(
+                &format!("auto-heavy-{i:02}-{}", "x".repeat(40)),
+                &"T".repeat(80),
+                json!({ "kind": "conversation", "hint": "H".repeat(120) }),
+                when.clone(),
+                "status:enabled",
+                true,
+            )
+        })
+        .collect();
+    let combined = render_conversation_automations_section_with_hint(&heavy, &filter, true).unwrap();
+    assert!(
+        combined.len() <= MAX_CONVERSATION_AUTOMATIONS_BYTES,
+        "combined len={} exceeds cap",
+        combined.len()
+    );
+    assert_eq!(combined.matches(AUTOMATION_AUTHORING_HINT).count(), 1);
+    assert_eq!(combined.matches(CONVERSATION_AUTOMATIONS_HEADER).count(), 1);
+    let lines: Vec<&str> = combined.lines().collect();
+    assert_eq!(lines[0], AUTOMATION_AUTHORING_HINT);
+    assert_eq!(lines[1], CONVERSATION_AUTOMATIONS_HEADER);
+    assert!(lines.len() >= 4, "expected at least one rule line plus overflow footer");
+    assert!(lines.last().unwrap().contains("more active conversational automations omitted"));
+}
+
+#[tokio::test]
+async fn automation_authoring_hint_gates_compaction_and_cleanup() {
+    use impromptu_core::state::{AttachedBackend, StoreBackend, TurnStoreResolver};
+    use impromptu_turn::{
+        ToolAuthorizer, AUTOMATION_AUTHORING_HINT, CONVERSATION_AUTOMATIONS_HEADER,
+        MAX_CONVERSATION_AUTOMATIONS_BYTES,
+    };
+
+    let when = json!({ "kind": "agent", "prompt": "Check UI" });
+    let empty_store = StubAutomationStore::new(vec![]);
+
+    // 1a. Zero active rules with `automation.create` directly visible emits the hint once.
+    let (mut ctx, model) = turn_ctx(vec![reply_text("ok")]);
+    ctx.set_system_prompt("BASE");
+    ctx.extensions.insert(Arc::clone(&empty_store) as Arc<dyn StoreBackend>);
+    register_noop_tools(&mut ctx, &["automation.create"]);
+    ctx.source(|s, _| async move { s.push(ext("hi")) });
+    tmo(3, ctx.run()).await.unwrap();
+    assert_eq!(model.reqs()[0][0].content, format!("BASE\n\n{AUTOMATION_AUTHORING_HINT}"));
+    assert!(!model.reqs()[0][0].content.contains(CONVERSATION_AUTOMATIONS_HEADER));
+
+    // 1b. Zero active rules with `automation.create` deferred behind `tool_search` + `tool_execute`
+    //     by the real default `ToolPolicy` still emits the hint while staying hidden on the wire.
+    let (ctx, model) = turn_ctx(vec![reply_text("ok")]);
+    let mut ctx = ctx.with_tool_policy(ToolPolicy::default());
+    ctx.set_system_prompt("BASE");
+    ctx.extensions.insert(Arc::clone(&empty_store) as Arc<dyn StoreBackend>);
+    register_noop_tools(&mut ctx, &["automation.create", "tool_search", "tool_execute"]);
+    ctx.source(|s, _| async move { s.push(ext("hi")) });
+    tmo(3, ctx.run()).await.unwrap();
+    let wire_names: Vec<String> = ctx
+        .turn_state()
+        .tool_specs
+        .iter()
+        .filter_map(|s| s["name"].as_str().map(str::to_string))
+        .collect();
+    assert!(!wire_names.iter().any(|n| n == "automation.create"), "must stay deferred");
+    assert!(wire_names.iter().any(|n| n == "tool_search"));
+    assert!(wire_names.iter().any(|n| n == "tool_execute"));
+    assert_eq!(model.reqs()[0][0].content, format!("BASE\n\n{AUTOMATION_AUTHORING_HINT}"));
+
+    // 2. Active rules + hint combine cleanly once inside the 4096 B cap and survive mid-turn
+    //    compaction (both history-only and full messages[0] wipe).
+    let active_store = StubAutomationStore::new(vec![make_conv_node(
+        "auto-ui",
+        "UI shots",
+        json!({ "kind": "conversation", "hint": "When changing UI" }),
+        when.clone(),
+        "status:enabled",
+        true,
+    )]);
+    let (mut ctx, model) = turn_ctx(vec![
+        reply_calls(vec![tc("c1", "noop", json!({}))]),
+        reply_calls(vec![tc("c2", "noop", json!({}))]),
+        reply_text("done"),
+    ]);
+    ctx.set_system_prompt("BASE");
+    ctx.extensions.insert(Arc::clone(&active_store) as Arc<dyn StoreBackend>);
+    register_noop_tools(&mut ctx, &["noop", "automation.create"]);
+    let mc = Arc::new(AtomicUsize::new(0));
+    let mcc = Arc::clone(&mc);
+    ctx.on("sim-compact", ["model.call"], move |inp, _| {
+        let n = mcc.fetch_add(1, Ordering::SeqCst);
+        let msgs = inp.turn_state().messages.clone();
+        async move {
+            if n == 1 {
+                let mut kept: Vec<Message> =
+                    msgs.iter().take_while(|m| m.role == "system").cloned().collect();
+                kept.push(Message::user("[summary 1]"));
+                Ok(Output::default()
+                    .with_patch(StatePatch { replace_messages: Some(kept), ..Default::default() }))
+            } else if n == 2 {
+                Ok(Output::default().with_patch(StatePatch {
+                    replace_messages: Some(vec![Message::user("[summary 2]")]),
+                    ..Default::default()
+                }))
+            } else {
+                Ok(Output::default())
+            }
+        }
+    });
+    ctx.source(|s, _| async move { s.push(ext("tweak button")) });
+    tmo(3, ctx.run()).await.unwrap();
+    let reqs = model.reqs();
+    assert_eq!(reqs.len(), 3);
+    for (i, req) in reqs.iter().enumerate() {
+        assert_eq!(req[0].role, "system", "step {i}");
+        assert_eq!(req[0].content.matches(AUTOMATION_AUTHORING_HINT).count(), 1, "step {i}");
+        assert_eq!(req[0].content.matches(CONVERSATION_AUTOMATIONS_HEADER).count(), 1, "step {i}");
+        assert!(req[0].content.contains("- auto-ui: UI shots — Trigger: When changing UI"));
+    }
+    assert_eq!(reqs[0][0].content, reqs[1][0].content);
+    assert!(reqs[2][0].content.len() <= MAX_CONVERSATION_AUTOMATIONS_BYTES);
+
+    // 3a. Fail-closed: no Store, failing resolver, disabled plugin (codemode only, no
+    //     `automation.create` registered), deferred without `tool_execute`, policy deny,
+    //     and tainted turn all emit nothing.
+    // No Store attached.
+    let (mut ctx, model) = turn_ctx(vec![reply_text("ok")]);
+    ctx.set_system_prompt("BASE");
+    register_noop_tools(&mut ctx, &["automation.create"]);
+    ctx.source(|s, _| async move { s.push(ext("hi")) });
+    tmo(3, ctx.run()).await.unwrap();
+    assert_eq!(model.reqs()[0][0].content, "BASE");
+
+    // Failing TurnStoreResolver (even with unscoped AttachedBackend present).
+    let (mut ctx, model) = turn_ctx(vec![reply_text("ok")]);
+    ctx.set_system_prompt("BASE");
+    ctx.extensions.insert(Arc::new(StubResolver { backend: None }) as Arc<dyn TurnStoreResolver>);
+    ctx.extensions.insert(AttachedBackend::new(
+        "personal",
+        Arc::clone(&empty_store) as Arc<dyn StoreBackend>,
+        true,
+    ));
+    register_noop_tools(&mut ctx, &["automation.create"]);
+    ctx.source(|s, _| async move { s.push(ext("hi")) });
+    tmo(3, ctx.run()).await.unwrap();
+    assert_eq!(model.reqs()[0][0].content, "BASE");
+
+    // Disabled `automations` plugin (`tool_search` + `tool_execute` present, `automation.create` absent).
+    let (ctx, model) = turn_ctx(vec![reply_text("ok")]);
+    let mut ctx = ctx.with_tool_policy(ToolPolicy::default());
+    ctx.set_system_prompt("BASE");
+    ctx.extensions.insert(Arc::clone(&empty_store) as Arc<dyn StoreBackend>);
+    register_noop_tools(&mut ctx, &["tool_search", "tool_execute"]);
+    ctx.source(|s, _| async move { s.push(ext("hi")) });
+    tmo(3, ctx.run()).await.unwrap();
+    assert_eq!(model.reqs()[0][0].content, "BASE");
+
+    // `automation.create` deferred from wire specs without `tool_execute` (or without `tool_search`).
+    for tools in [&["automation.create", "tool_search"][..], &["automation.create", "tool_execute"][..]] {
+        let (mut ctx, model) = turn_ctx(vec![reply_text("ok")]);
+        ctx.set_system_prompt("BASE");
+        ctx.extensions.insert(Arc::clone(&empty_store) as Arc<dyn StoreBackend>);
+        register_noop_tools(&mut ctx, tools);
+        ctx.extensions.insert(Arc::new(ToggleAutomationAuthorizer {
+            allow_create: Arc::new(AtomicBool::new(true)),
+            defer_create: true,
+        }) as Arc<dyn ToolAuthorizer>);
+        ctx.source(|s, _| async move { s.push(ext("hi")) });
+        tmo(3, ctx.run()).await.unwrap();
+        assert_eq!(model.reqs()[0][0].content, "BASE", "tools={tools:?}");
+    }
+
+    // `ToolPolicy` explicitly denies `automation.create` (even with codemode authorized).
+    let (ctx, model) = turn_ctx(vec![reply_text("ok")]);
+    let mut ctx = ctx.with_tool_policy(ToolPolicy {
+        deny: vec!["automation.create".into()],
+        ..Default::default()
+    });
+    ctx.set_system_prompt("BASE");
+    ctx.extensions.insert(Arc::clone(&empty_store) as Arc<dyn StoreBackend>);
+    register_noop_tools(&mut ctx, &["automation.create", "tool_search", "tool_execute"]);
+    ctx.source(|s, _| async move { s.push(ext("hi")) });
+    tmo(3, ctx.run()).await.unwrap();
+    assert_eq!(model.reqs()[0][0].content, "BASE");
+
+    // Tainted turn omits the hint (even with a permissive custom authorizer).
+    let (mut ctx, model) = turn_ctx(vec![reply_text("ok")]);
+    ctx.set_system_prompt("BASE");
+    ctx.extensions.insert(Arc::clone(&empty_store) as Arc<dyn StoreBackend>);
+    register_noop_tools(&mut ctx, &["automation.create"]);
+    ctx.extensions.insert(Arc::new(ToggleAutomationAuthorizer {
+        allow_create: Arc::new(AtomicBool::new(true)),
+        defer_create: false,
+    }) as Arc<dyn ToolAuthorizer>);
+    ctx.update_turn_state(|s| s.tainted = true);
+    ctx.source(|s, _| async move { s.push(ext("hi")) });
+    tmo(3, ctx.run()).await.unwrap();
+    assert_eq!(model.reqs()[0][0].content, "BASE");
+
+    // 3b. Shared and malformed `turn_store` turns omit the hint while personal turn includes it.
+    let (mut ctx, model) = turn_ctx(vec![reply_text("p"), reply_text("s"), reply_text("bad")]);
+    ctx.set_system_prompt("BASE");
+    ctx.set_trusted(
+        "stores",
+        json!({
+            "personal": {
+                "principal": "lead", "role": "lead", "primary": true,
+                "mode": "rw", "remote": false, "store_uid": "11111111111111111111111111111111"
+            },
+            "team-a": {
+                "principal": "alice--lead", "role": "lead", "primary": false,
+                "mode": "rw", "remote": true, "shared_execution": true,
+                "store_uid": "22222222222222222222222222222222"
+            }
+        }),
+    );
+    ctx.extensions.insert(AttachedBackend::new(
+        "personal",
+        Arc::clone(&empty_store) as Arc<dyn StoreBackend>,
+        true,
+    ));
+    register_noop_tools(&mut ctx, &["automation.create"]);
+    let done = Arc::new(AtomicUsize::new(0));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let (dc, dn) = (Arc::clone(&done), Arc::clone(&notify));
+    ctx.on("done", ["turn.done"], move |_, _| {
+        dc.fetch_add(1, Ordering::Release);
+        dn.notify_one();
+        async { Ok(Output::default()) }
+    });
+    ctx.source(move |s, _| {
+        let (done, notify) = (Arc::clone(&done), Arc::clone(&notify));
+        async move {
+            let evs = [
+                json!({ "store_alias": "personal", "primary": true }),
+                json!({ "store_alias": "team-a", "primary": false, "origin_remote": true }),
+                json!({ "store_alias": "personal", "primary": true, "acl_hash": "../bad" }),
+            ];
+            for (i, wo) in evs.into_iter().enumerate() {
+                s.push(
+                    Event::new(
+                        "store.event",
+                        json!({ "source": "store:test", "text": "hi", "turn": true }),
+                    )
+                    .with_meta(json!({ "wake_origin": wo })),
+                );
+                while done.load(Ordering::Acquire) <= i {
+                    notify.notified().await;
+                }
+            }
+            s.push(Event::new("shutdown", Value::Null));
+        }
+    });
+    tmo(3, ctx.run()).await.unwrap();
+    let reqs = model.reqs();
+    assert_eq!(reqs[0][0].content, format!("BASE\n\n{AUTOMATION_AUTHORING_HINT}"));
+    assert_eq!(reqs[1][0].content, "BASE");
+    assert_eq!(reqs[2][0].content, "BASE");
+
+    // 3c. Nested `call_context` gates: depth 0, malformed, excluding `automation.create`,
+    //     `automation.create`-only (direct vs deferred without codemode in `allowed_tools`), both.
+    let cc_store = StubAutomationStore::new(vec![make_conv_node(
+        "auto-b",
+        "B",
+        json!({ "kind": "conversation", "hint": "b" }),
+        when,
+        "status:enabled",
+        true,
+    )]);
+    for (cc, defer, expect_hint, expect_rule) in [
+        (
+            json!({ "run_id": "r1", "context": { "remaining_depth": 0, "allowed_tools": ["automation.create", "automation.run_now"] } }),
+            false,
+            false,
+            false,
+        ),
+        (
+            json!({ "run_id": "r1", "context": { "remaining_depth": 1, "allowed_tools": [] } }),
+            false,
+            false,
+            false,
+        ),
+        (json!("malformed"), false, false, false),
+        (
+            json!({ "run_id": "r1", "context": { "remaining_depth": 1, "allowed_tools": ["automation.run_now"] } }),
+            false,
+            false,
+            true,
+        ),
+        (
+            json!({ "run_id": "r1", "context": { "remaining_depth": 1, "allowed_tools": ["automation.create"] } }),
+            false,
+            true,
+            false,
+        ),
+        (
+            json!({ "run_id": "r1", "context": { "remaining_depth": 1, "allowed_tools": ["automation.create"] } }),
+            true,
+            false,
+            false,
+        ),
+        (
+            json!({ "run_id": "r1", "context": { "remaining_depth": 1, "allowed_tools": ["automation.create", "automation.run_now"] } }),
+            false,
+            true,
+            true,
+        ),
+    ] {
+        let (mut ctx, model) = turn_ctx(vec![reply_text("ok")]);
+        ctx.set_system_prompt("BASE");
+        ctx.set_trusted("call_context", cc.clone());
+        ctx.extensions.insert(Arc::clone(&cc_store) as Arc<dyn StoreBackend>);
+        register_noop_tools(&mut ctx, &["automation.create", "tool_search", "tool_execute"]);
+        if defer {
+            ctx = ctx.with_tool_policy(ToolPolicy::default());
+        }
+        ctx.source(|s, _| async move { s.push(ext("hi")) });
+        tmo(3, ctx.run()).await.unwrap();
+        let sys = &model.reqs()[0][0].content;
+        assert_eq!(sys.contains(AUTOMATION_AUTHORING_HINT), expect_hint, "cc={cc} defer={defer}");
+        assert_eq!(sys.contains("auto-b"), expect_rule, "cc={cc} defer={defer}");
+    }
+
+    // 4. Empty base prompt: Turn 1 injects hint-only messages[0] (and survives full compaction);
+    //    disallowing `automation.create` before Turn 2 removes the stale injected-only messages[0].
+    let allow_create = Arc::new(AtomicBool::new(true));
+    let (mut ctx, model) = turn_ctx(vec![
+        reply_calls(vec![tc("c1", "noop", json!({}))]),
+        reply_text("t1"),
+        reply_text("t2"),
+    ]);
+    ctx.extensions.insert(Arc::clone(&empty_store) as Arc<dyn StoreBackend>);
+    register_noop_tools(&mut ctx, &["noop", "automation.create"]);
+    ctx.extensions.insert(Arc::new(ToggleAutomationAuthorizer {
+        allow_create: Arc::clone(&allow_create),
+        defer_create: false,
+    }) as Arc<dyn ToolAuthorizer>);
+    let mc = Arc::new(AtomicUsize::new(0));
+    let mcc = Arc::clone(&mc);
+    ctx.on("wipe-step-1", ["model.call"], move |_, _| {
+        let n = mcc.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if n == 1 {
+                Ok(Output::default().with_patch(StatePatch {
+                    replace_messages: Some(vec![Message::user("[compacted]")]),
+                    ..Default::default()
+                }))
+            } else {
+                Ok(Output::default())
+            }
+        }
+    });
+    let done = Arc::new(AtomicUsize::new(0));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let (dc, dn, ac) = (Arc::clone(&done), Arc::clone(&notify), Arc::clone(&allow_create));
+    ctx.on("disable-after-t1", ["turn.done"], move |_, _| {
+        ac.store(false, Ordering::Release);
+        dc.fetch_add(1, Ordering::Release);
+        dn.notify_one();
+        async { Ok(Output::default()) }
+    });
+    ctx.source(move |s, _| {
+        let (done, notify) = (Arc::clone(&done), Arc::clone(&notify));
+        async move {
+            s.push(ext("turn one"));
+            while done.load(Ordering::Acquire) < 1 {
+                notify.notified().await;
+            }
+            s.push(ext("turn two"));
+            while done.load(Ordering::Acquire) < 2 {
+                notify.notified().await;
+            }
+            s.push(Event::new("shutdown", Value::Null));
+        }
+    });
+    tmo(3, ctx.run()).await.unwrap();
+    let reqs = model.reqs();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[0][0].role, "system");
+    assert_eq!(reqs[0][0].content, AUTOMATION_AUTHORING_HINT);
+    assert_eq!(reqs[1][0].role, "system", "hint must survive mid-turn compaction");
+    assert_eq!(reqs[1][0].content, AUTOMATION_AUTHORING_HINT);
+    assert_ne!(reqs[2][0].role, "system");
+
+    // 4b. Without compaction, Turn 1's persisted hint-only (and hint+index) messages[0] is
+    //     explicitly removed when Turn 2 disables authoring (and pauses the rule).
+    for with_rule in [false, true] {
+        let nodes = if with_rule {
+            vec![make_conv_node(
+                "auto-once",
+                "Once",
+                json!({ "kind": "conversation", "hint": "First" }),
+                json!({ "kind": "agent", "prompt": "Check" }),
+                "status:enabled",
+                true,
+            )]
+        } else {
+            vec![]
+        };
+        let toggle_store = StubAutomationStore::new(nodes);
+        let allow = Arc::new(AtomicBool::new(true));
+        let (mut ctx, model) = turn_ctx(vec![reply_text("t1"), reply_text("t2")]);
+        ctx.extensions.insert(Arc::clone(&toggle_store) as Arc<dyn StoreBackend>);
+        register_noop_tools(&mut ctx, &["automation.create"]);
+        ctx.extensions.insert(Arc::new(ToggleAutomationAuthorizer {
+            allow_create: Arc::clone(&allow),
+            defer_create: false,
+        }) as Arc<dyn ToolAuthorizer>);
+        let done = Arc::new(AtomicUsize::new(0));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let (dc, dn, ac, ts_ref) =
+            (Arc::clone(&done), Arc::clone(&notify), Arc::clone(&allow), Arc::clone(&toggle_store));
+        ctx.on("disable-all", ["turn.done"], move |_, _| {
+            ac.store(false, Ordering::Release);
+            ts_ref.nodes.lock().unwrap().clear();
+            dc.fetch_add(1, Ordering::Release);
+            dn.notify_one();
+            async { Ok(Output::default()) }
+        });
+        ctx.source(move |s, _| {
+            let (done, notify) = (Arc::clone(&done), Arc::clone(&notify));
+            async move {
+                s.push(ext("turn one"));
+                while done.load(Ordering::Acquire) < 1 {
+                    notify.notified().await;
+                }
+                s.push(ext("turn two"));
+                while done.load(Ordering::Acquire) < 2 {
+                    notify.notified().await;
+                }
+                s.push(Event::new("shutdown", Value::Null));
+            }
+        });
+        tmo(3, ctx.run()).await.unwrap();
+        let reqs = model.reqs();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0][0].role, "system", "with_rule={with_rule}");
+        assert!(reqs[0][0].content.contains(AUTOMATION_AUTHORING_HINT));
+        assert_eq!(reqs[0][0].content.contains(CONVERSATION_AUTOMATIONS_HEADER), with_rule);
+        assert_ne!(
+            reqs[1][0].role, "system",
+            "stale injected-only messages[0] must be cleared (with_rule={with_rule})"
+        );
+        assert!(reqs[1].iter().all(|m| !m.content.contains(AUTOMATION_AUTHORING_HINT)));
+        assert!(ctx.turn_state().messages.first().is_none_or(|m| m.role != "system"));
+    }
+}

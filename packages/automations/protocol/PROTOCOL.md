@@ -62,3 +62,38 @@ any `lease:cron:*` dedup or slot lease, and release held leases (returning
 binding completes) therefore never steal leases for `Agent` automations or
 `Program` automations needing `agent.invoke` or unavailable host tools from a
 live `Model`-capable host (`imp run --ui`).
+
+## 4. Natural-Language Authoring, Scoping & Receipts
+
+Because `automation.*` stays deferred behind `DEFAULT_DEFERRED_TOOL_PATTERNS`
+when `codemode` is active, `packages/turn` injects a single-line standing hint
+(`AUTOMATION_AUTHORING_HINT`) on owner/trusted, non-shared, untainted turns with
+a resolvable `Store` whenever `automation.create` is registered, authorized,
+and reachable (directly in `tool_specs` or via registered, authorized, visible
+`tool_search` + `tool_execute`) — even when zero active `source:conversation`
+rules exist. It renders once alongside any active-rule index inside the shared
+`4096 B` cap, survives mid-turn compaction, clears a stale injected-only leading
+system message when `base.prompt` is empty and a later turn omits the section,
+and fails closed on shared or malformed `turn_store` turns, tainted turns,
+missing/unresolvable `Store`, `remaining_depth == 0`, malformed `call_context`,
+or disabled/disallowed `automation.create`.
+
+-   **Intent:** When the user states an executable standing rule, habit, or
+    recurring check (e.g. *"every time"*, *"whenever"*, *"don't forget"*,
+    *"from now on"*, *"always"*, *"every morning"*, *"on commit"*), persist it
+    via `automation.create` (`source.kind: "conversation"` for in-chat habits;
+    `cron`/`git_commit`/`store_event`/`webhook` for background jobs) instead of
+    only acknowledging it in chat. Use `automation.{list,update,pause,delete}`
+    when the user asks to view, modify, pause, or stop a standing rule.
+-   **Scoping:** Reserve Automations for executable habits and recurring checks
+    (distinct from static architectural decisions or notes). Skip one-off
+    in-thread reminders unless deferred with `guardrails.one_shot: true`.
+    Default `source.kind: "conversation"` rules created inside a channel to the
+    current channel (`source.channel = <current channel>`); use workspace-wide
+    `source.channel = null` only when the user explicitly requests a
+    global/everywhere rule.
+-   **Explicit user receipt:** After calling
+    `automation.{create,update,pause,delete}` from natural language, always tell
+    the user explicitly that it was recorded in Automations, citing the
+    automation ID and scope (e.g. `#channel` or `global`) and noting that it can
+    be edited or deleted in chat or `/?view=automations`.

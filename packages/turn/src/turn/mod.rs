@@ -14,7 +14,8 @@ pub(crate) use automations::{
 };
 pub use automations::{
     load_conversation_automations_section, render_conversation_automations_section,
-    ConversationAutomationFilter, CONVERSATION_AUTOMATIONS_HEADER, MAX_CONVERSATION_AUTOMATIONS,
+    render_conversation_automations_section_with_hint, ConversationAutomationFilter,
+    AUTOMATION_AUTHORING_HINT, CONVERSATION_AUTOMATIONS_HEADER, MAX_CONVERSATION_AUTOMATIONS,
     MAX_CONVERSATION_AUTOMATIONS_BYTES, MAX_CONVERSATION_AUTOMATION_SCAN,
     MAX_CONVERSATION_AUTOMATION_TITLE_CHARS, MAX_CONVERSATION_AUTOMATION_TRIGGER_CHARS,
 };

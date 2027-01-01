@@ -1,10 +1,14 @@
 //! Compact, bounded, compaction-proof turn-context index of active `source:conversation`
-//! Store-backed automations (`specs/automations.md` §3.2, §4.1).
+//! Store-backed automations and natural-language authoring hint (`specs/automations.md` §3.2, §4.1,
+//! §5.1).
 //!
 //! Reads `automation` `Node`s strictly through `impromptu_core::state` seams so `impromptu_turn`
 //! keeps zero sibling package dependencies (`oss_l2_sibling_dep_edges = 0`).
 
-use crate::{classify_turn_store_trust, ContextTurnExt, Message, TrustedConfig, TURN_START_EVENT};
+use crate::{
+    classify_turn_store_trust, ContextToolExt, ContextTurnExt, FuncToolExt, Message, TrustedConfig,
+    TURN_START_EVENT,
+};
 use impromptu_core::pkg::runtime::append_system_prompt;
 use impromptu_core::state::{
     redact_uri_passwords_in_text, AttachedBackend, Caller, Node, NodeQuery, PluginStoreHost,
@@ -22,10 +26,26 @@ const SOURCE_CONVERSATION_TAG: &str = "source:conversation";
 const STATUS_ENABLED_TAG: &str = "status:enabled";
 const STATUS_PAUSED_TAG: &str = "status:paused";
 const STATUS_DELETED_TAG: &str = "status:deleted";
+const TOOL_AUTOMATION_CREATE: &str = "automation.create";
 const TOOL_AUTOMATION_RUN_NOW: &str = "automation.run_now";
+const TOOL_SEARCH: &str = "tool_search";
+const TOOL_EXECUTE: &str = "tool_execute";
 const TRUSTED_CALL_CONTEXT_KEY: &str = "call_context";
 const META_WAKE_ORIGIN_KEY: &str = "wake_origin";
 const MAX_AUTOMATION_ID_BYTES: usize = 128;
+
+/// Compact single-line standing hint prompting live chat agents to persist natural-language
+/// executable rules via `automation.*` even when those tools are deferred and zero active
+/// `source:conversation` rules exist yet (`specs/automations.md` §5.1).
+pub const AUTOMATION_AUTHORING_HINT: &str = "Automations: Persist user-stated executable \
+    rules/habits/recurring checks (\"every time\", \"whenever\", \"don't forget\", \"from now on\", \
+    \"always\", \"every morning\", \"on commit\") via `automation.create`, not chat-only acks \
+    (`source.kind`: `conversation` in-chat, `source.channel`=current channel or `null` only if \
+    explicitly global; `cron`/`git_commit`/`store_event`/`webhook` background). Skip static \
+    decisions/notes and one-off in-thread reminders unless deferred `one_shot: true`. Use \
+    `automation.{list,update,pause,delete}` to view/edit/pause/stop; after \
+    create/update/pause/delete, tell the user it was recorded in Automations (ID, `#channel` or \
+    `global` scope; edit/delete in chat or `/?view=automations`).";
 
 /// Header line introducing the injected active conversational automations section.
 pub const CONVERSATION_AUTOMATIONS_HEADER: &str = "Active Conversational Automations \
@@ -40,8 +60,14 @@ pub const MAX_CONVERSATION_AUTOMATION_SCAN: usize = 256;
 pub const MAX_CONVERSATION_AUTOMATION_TITLE_CHARS: usize = 80;
 /// Maximum sanitized Unicode scalar values retained for each rule trigger summary.
 pub const MAX_CONVERSATION_AUTOMATION_TRIGGER_CHARS: usize = 120;
-/// Hard UTF-8 byte ceiling for the entire rendered section (including header and overflow line).
+/// Hard UTF-8 byte ceiling for the entire rendered section (including optional authoring hint,
+/// header, and overflow line).
 pub const MAX_CONVERSATION_AUTOMATIONS_BYTES: usize = 4_096;
+
+const _: () = assert!(
+    AUTOMATION_AUTHORING_HINT.len() + 1 + CONVERSATION_AUTOMATIONS_HEADER.len() + 256
+        <= MAX_CONVERSATION_AUTOMATIONS_BYTES
+);
 
 /// Per-turn scope filter applied when loading and rendering conversational automations.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -278,6 +304,20 @@ pub fn render_conversation_automations_section(
     nodes: &[Node],
     filter: &ConversationAutomationFilter,
 ) -> Option<String> {
+    render_conversation_automations_section_with_hint(nodes, filter, false)
+}
+
+/// Pure renderer turning raw Store `Node`s (and optionally [`AUTOMATION_AUTHORING_HINT`]) into a
+/// single bounded Automations prompt section (`<=` [`MAX_CONVERSATION_AUTOMATIONS_BYTES`]).
+///
+/// When `include_authoring_hint` is `true` and zero active rules match `filter`, returns
+/// `Some(AUTOMATION_AUTHORING_HINT)`. When both are present, renders the hint line once directly
+/// above [`CONVERSATION_AUTOMATIONS_HEADER`] inside the shared byte ceiling.
+pub fn render_conversation_automations_section_with_hint(
+    nodes: &[Node],
+    filter: &ConversationAutomationFilter,
+    include_authoring_hint: bool,
+) -> Option<String> {
     let active_channel = filter.channel.as_deref().and_then(normalize_channel);
     let tenant_tag = filter
         .tenant_id
@@ -296,11 +336,15 @@ pub fn render_conversation_automations_section(
         .filter_map(|n| extract_entry(n, active_channel, tenant_tag.as_deref(), exclude_id))
         .collect();
     if entries.is_empty() {
-        return None;
+        return include_authoring_hint.then(|| AUTOMATION_AUTHORING_HINT.to_string());
     }
     entries.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.node_id.cmp(&b.node_id)));
 
-    let mut out = String::from(CONVERSATION_AUTOMATIONS_HEADER);
+    let mut out = if include_authoring_hint {
+        format!("{AUTOMATION_AUTHORING_HINT}\n{CONVERSATION_AUTOMATIONS_HEADER}")
+    } else {
+        String::from(CONVERSATION_AUTOMATIONS_HEADER)
+    };
     let mut included = 0usize;
     for (idx, entry) in entries.iter().enumerate() {
         if included >= MAX_CONVERSATION_AUTOMATIONS {
@@ -337,6 +381,14 @@ pub fn load_conversation_automations_section(
     store: &dyn StoreBackend,
     filter: &ConversationAutomationFilter,
 ) -> Result<Option<String>, String> {
+    load_conversation_automations_section_with_hint(store, filter, false)
+}
+
+fn load_conversation_automations_section_with_hint(
+    store: &dyn StoreBackend,
+    filter: &ConversationAutomationFilter,
+    include_authoring_hint: bool,
+) -> Result<Option<String>, String> {
     let mut tags = vec![
         AUTOMATION_KIND.to_string(),
         SOURCE_CONVERSATION_TAG.to_string(),
@@ -356,14 +408,24 @@ pub fn load_conversation_automations_section(
         limit: Some(MAX_CONVERSATION_AUTOMATION_SCAN),
         ..Default::default()
     })?;
-    Ok(render_conversation_automations_section(&nodes, filter))
+    Ok(render_conversation_automations_section_with_hint(&nodes, filter, include_authoring_hint))
 }
 
-/// Returns `true` when `content` consists solely of a rendered conversational automations section
-/// (used to drop a stale injected-only `messages[0]` when `base.prompt` is empty).
+/// Returns `true` when `content` consists solely of a rendered automations section (hint-only,
+/// index-only, or hint + index), used to drop a stale injected-only `messages[0]` when
+/// `base.prompt` is empty.
 pub(crate) fn is_only_conversation_automations_section(content: &str) -> bool {
     let mut lines = content.trim().lines();
-    if lines.next() != Some(CONVERSATION_AUTOMATIONS_HEADER) {
+    let Some(mut first) = lines.next() else {
+        return false;
+    };
+    if first == AUTOMATION_AUTHORING_HINT {
+        match lines.next() {
+            None => return true,
+            Some(next) => first = next,
+        }
+    }
+    if first != CONVERSATION_AUTOMATIONS_HEADER {
         return false;
     }
     let mut saw_item = false;
@@ -413,20 +475,37 @@ fn extract_turn_channel(ev: &Event, trusted: &BTreeMap<String, Value>) -> Option
         .map(str::to_string)
 }
 
-/// Returns `Some(exclude_origin_id)` when injection is permitted under `trusted["call_context"]`,
-/// or `None` to suppress injection (depth 0, `automation.run_now` disallowed, or malformed).
-fn check_call_context_gate(trusted: &BTreeMap<String, Value>) -> Option<Option<String>> {
+struct CallContextGate {
+    allow_index: bool,
+    allow_create: bool,
+    allow_codemode: bool,
+    exclude_automation_id: Option<String>,
+}
+
+/// Evaluates `trusted["call_context"]` for active-rule index (`automation.run_now`) and authoring
+/// hint (`automation.create`) injection. Returns `None` to suppress both when `remaining_depth` is
+/// `0`, neither tool is permitted, or the envelope is malformed.
+fn check_call_context_gate(trusted: &BTreeMap<String, Value>) -> Option<CallContextGate> {
     let Some(raw) = trusted.get(TRUSTED_CALL_CONTEXT_KEY).filter(|v| !v.is_null()) else {
-        return Some(None);
+        return Some(CallContextGate {
+            allow_index: true,
+            allow_create: true,
+            allow_codemode: true,
+            exclude_automation_id: None,
+        });
     };
     let cc = raw.as_object()?.get("context")?.as_object()?;
     if cc.get("remaining_depth").and_then(Value::as_u64).is_none_or(|d| d == 0) {
         return None;
     }
     let allowed = cc.get("allowed_tools").and_then(Value::as_array)?;
-    if !allowed.iter().any(|v| v.as_str() == Some(TOOL_AUTOMATION_RUN_NOW)) {
+    let has = |tool: &str| allowed.iter().any(|v| v.as_str() == Some(tool));
+    let allow_index = has(TOOL_AUTOMATION_RUN_NOW);
+    let allow_create = has(TOOL_AUTOMATION_CREATE);
+    if !allow_index && !allow_create {
         return None;
     }
+    let allow_codemode = has(TOOL_SEARCH) && has(TOOL_EXECUTE);
     let origin = match cc.get("origin_automation_id") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => {
@@ -435,7 +514,44 @@ fn check_call_context_gate(trusted: &BTreeMap<String, Value>) -> Option<Option<S
         }
         Some(_) => return None,
     };
-    Some(origin)
+    Some(CallContextGate {
+        allow_index,
+        allow_create,
+        allow_codemode,
+        exclude_automation_id: origin,
+    })
+}
+
+/// Returns `true` when `automation.create` is registered (i.e. `automations` plugin enabled),
+/// authorized on an untainted turn (including when deferred out of top-level `tool_specs`), and
+/// reachable either directly in `tool_specs` or via registered, authorized, visible
+/// `tool_search` + `tool_execute`.
+fn is_automation_create_available(ctx: &Context, allow_codemode: bool) -> bool {
+    let is_registered = |name: &str| ctx.funcs.iter().any(|f| f.is_tool() && f.name == name);
+    if !is_registered(TOOL_AUTOMATION_CREATE) {
+        return false;
+    }
+    let st = ctx.turn_state();
+    if st.tainted {
+        return false;
+    }
+    let authorized = ctx.authorized_tool_names();
+    let is_authorized =
+        |name: &str| authorized.as_ref().is_none_or(|names| names.iter().any(|n| n == name));
+    if !is_authorized(TOOL_AUTOMATION_CREATE) {
+        return false;
+    }
+    let is_visible = |name: &str| st.tool_specs.iter().any(|s| s["name"].as_str() == Some(name));
+    if is_visible(TOOL_AUTOMATION_CREATE) {
+        return true;
+    }
+    allow_codemode
+        && is_registered(TOOL_SEARCH)
+        && is_registered(TOOL_EXECUTE)
+        && is_authorized(TOOL_SEARCH)
+        && is_authorized(TOOL_EXECUTE)
+        && is_visible(TOOL_SEARCH)
+        && is_visible(TOOL_EXECUTE)
 }
 
 /// Resolves the Store backend bound to `ctx` for an owner/trusted turn, failing closed (`None`)
@@ -486,16 +602,22 @@ fn resolve_turn_store_backend(
     ctx.extensions.get::<Arc<dyn StoreBackend>>().map(|b| Arc::clone(b.as_ref()))
 }
 
-/// Loads the compact conversational automations section for the starting turn on a blocking worker.
-/// Returns `None` immediately (without spawning) when no Store is attached or the turn is gated.
+/// Loads the compact automations section (optional authoring hint + active `source:conversation`
+/// index) for the starting turn on a blocking worker. Returns `None` immediately (without
+/// spawning) when no Store is attached or the turn is gated.
 pub(crate) async fn load_turn_conversation_automations(
     ctx: &Context,
     ev: &Event,
     turn_num: u64,
 ) -> Option<String> {
     let trusted = ctx.trusted();
-    let exclude_automation_id = check_call_context_gate(&trusted)?;
+    let gate = check_call_context_gate(&trusted)?;
     let store = resolve_turn_store_backend(ctx, &trusted, turn_num)?;
+    let include_authoring_hint =
+        gate.allow_create && is_automation_create_available(ctx, gate.allow_codemode);
+    if !gate.allow_index {
+        return include_authoring_hint.then(|| AUTOMATION_AUTHORING_HINT.to_string());
+    }
     let filter = ConversationAutomationFilter {
         channel: extract_turn_channel(ev, &trusted),
         tenant_id: Some(
@@ -507,10 +629,14 @@ pub(crate) async fn load_turn_conversation_automations(
                 .unwrap_or("default")
                 .to_string(),
         ),
-        exclude_automation_id,
+        exclude_automation_id: gate.exclude_automation_id,
     };
     match tokio::task::spawn_blocking(move || {
-        load_conversation_automations_section(store.as_ref(), &filter)
+        load_conversation_automations_section_with_hint(
+            store.as_ref(),
+            &filter,
+            include_authoring_hint,
+        )
     })
     .await
     {
@@ -525,6 +651,43 @@ pub(crate) async fn load_turn_conversation_automations(
         Err(err) => {
             eprintln!("[turn] warning: conversational automations worker join failed: {err}");
             None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        is_only_conversation_automations_section, AUTOMATION_AUTHORING_HINT,
+        CONVERSATION_AUTOMATIONS_HEADER,
+    };
+
+    #[test]
+    fn is_only_section_matches_hint_index_and_combined_only() {
+        let item = "- auto-1: Rule — Trigger: When needed";
+        assert!(is_only_conversation_automations_section(AUTOMATION_AUTHORING_HINT));
+        assert!(is_only_conversation_automations_section(&format!(
+            "  {AUTOMATION_AUTHORING_HINT}\n"
+        )));
+        assert!(is_only_conversation_automations_section(&format!(
+            "{CONVERSATION_AUTOMATIONS_HEADER}\n{item}"
+        )));
+        assert!(is_only_conversation_automations_section(&format!(
+            "{AUTOMATION_AUTHORING_HINT}\n{CONVERSATION_AUTOMATIONS_HEADER}\n{item}"
+        )));
+
+        for invalid in [
+            String::new(),
+            "   ".to_string(),
+            CONVERSATION_AUTOMATIONS_HEADER.to_string(),
+            format!("BASE\n\n{AUTOMATION_AUTHORING_HINT}"),
+            format!("{AUTOMATION_AUTHORING_HINT}\n\nEXTRA"),
+            format!("{AUTOMATION_AUTHORING_HINT}\n{AUTOMATION_AUTHORING_HINT}"),
+            format!("{AUTOMATION_AUTHORING_HINT}\n{CONVERSATION_AUTOMATIONS_HEADER}"),
+            format!("{AUTOMATION_AUTHORING_HINT}\n{item}"),
+            format!("{AUTOMATION_AUTHORING_HINT}\n{CONVERSATION_AUTOMATIONS_HEADER}\n{item}\nEXTRA"),
+        ] {
+            assert!(!is_only_conversation_automations_section(&invalid), "invalid={invalid:?}");
         }
     }
 }

@@ -415,6 +415,44 @@ Every `create`/`update` `MUST` validate `source` (including `CronExpr` and IANA
 `do.allowed_tools ⊆ automation.allowed_tools` (and `automation.allowed_tools`
 `MUST NOT` exceed the creating/updating caller's authorized tool ceiling).
 
+**Natural-language authoring hint, scoping, and receipts:** `automation.*`
+remains deferred in `DEFAULT_DEFERRED_TOOL_PATTERNS` when `codemode` is active.
+So users never need to say "automation", `packages/turn` injects a compact
+single-line `AUTOMATION_AUTHORING_HINT` (even when zero active
+`source:conversation` rules exist) on owner/trusted, non-shared, untainted turns
+with a resolvable `Store` when `automation.create` is registered, authorized by
+the active `TurnToolAuthorizer` (and `call_context.allowed_tools` when present),
+and reachable directly in `tool_specs` or via registered, authorized, visible
+`tool_search` + `tool_execute` (also permitted by `call_context.allowed_tools`
+when nested). When `>= 1` active `source:conversation` rules match (and
+`automation.run_now` is permitted), the hint and rule index render together once
+inside the shared `4096` B ceiling, survive mid-turn compaction, and clear a
+stale injected-only leading `system` message when `base.prompt` is empty and a
+later turn omits the section. The hint `MUST` fail closed (omitted) on shared or
+malformed `turn_store` turns, tainted turns, unavailable/unresolvable `Store`s,
+`remaining_depth == 0`, malformed `call_context`, disabled `automations` plugin,
+or disallowed/unreachable `automation.create`.
+
+-   **Intent:** Persist user-stated executable standing rules, habits, or
+    recurring checks (e.g. *"every time"*, *"whenever"*, *"don't forget"*,
+    *"from now on"*, *"always"*, *"every morning"*, *"on commit"*) via
+    `automation.create` (`source.kind: "conversation"` for in-chat habits;
+    `cron`/`git_commit`/`store_event`/`webhook` for background jobs) rather than
+    only acknowledging in chat; use `automation.{list,update,pause,delete}` to
+    view, modify, pause, or stop standing rules.
+-   **Scoping:** Reserve Automations for executable habits and recurring checks
+    (distinct from static architectural decisions/notes). Skip one-off in-thread
+    reminders unless deferred (`guardrails.one_shot: true`). Default
+    `source.kind: "conversation"` rules created inside a channel to
+    `source.channel = <current channel>`, and use workspace-wide
+    `source.channel = null` only when the user explicitly states a
+    global/everywhere rule.
+-   **Explicit user receipt:** Whenever calling
+    `automation.{create,update,pause,delete}` from natural language, the agent
+    `MUST` explicitly tell the user it was recorded in Automations, citing the
+    automation ID and scope (e.g. `#channel` or `global`) and noting it can be
+    edited or deleted in chat or `/?view=automations`.
+
 ### 5.2 Automations UI View
 
 -   Mounted as a plugin-owned `[[ui.pages]]` view subscribed to live Store SSE
