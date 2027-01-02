@@ -58,6 +58,38 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         let probeTask: Task<OptimisticOpenOutcome, Error>?
     }
 
+    /// Zone A's Servers view shown inside the active Zone B page (`switcher.embed_v1`).
+    private struct SwitcherEmbed {
+        let pairingId: String
+        var spec: SwitcherFrameSpec
+        /// Latest usable frame, in the hosting web view's coordinates.
+        var frame: SwitcherEmbedPolicy.Frame
+        var insets: UIEdgeInsets
+        var isFullscreen = false
+    }
+
+    @MainActor
+    private struct ZoneAEdgeConstraints {
+        let top: NSLayoutConstraint
+        let leading: NSLayoutConstraint
+        let trailing: NSLayoutConstraint
+        let bottom: NSLayoutConstraint
+
+        var all: [NSLayoutConstraint] { [top, leading, trailing, bottom] }
+
+        func apply(_ insets: UIEdgeInsets) {
+            top.constant = insets.top
+            leading.constant = insets.left
+            trailing.constant = -insets.right
+            bottom.constant = -insets.bottom
+        }
+    }
+
+    private var switcherEmbed: SwitcherEmbed?
+    private var zoneAEdges: ZoneAEdgeConstraints?
+    private var switcherGuardTask: Task<Void, Never>?
+    var isSwitcherEmbedded: Bool { switcherEmbed != nil }
+    var isSwitcherEmbedFullscreen: Bool { switcherEmbed?.isFullscreen ?? false }
     private var zoneATheme: ThemePreference
     private var activeZoneBStatusBar: StatusBarAppearance?
     private var backgroundedAtMs: Int64?
@@ -255,7 +287,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        if !zoneBContainer.isHidden, presses.contains(where: { $0.key != nil }) {
+        // Keys typed into the embedded Servers view must not count as activation of the server page.
+        if !zoneBContainer.isHidden, switcherEmbed == nil, presses.contains(where: { $0.key != nil }) {
             instanceManager.recordActiveUserActivation()
         }
         super.pressesBegan(presses, with: event)
@@ -321,12 +354,14 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         self.zoneAWebView = wv
 
         view.addSubview(wv)
-        NSLayoutConstraint.activate([
-            wv.topAnchor.constraint(equalTo: view.topAnchor),
-            wv.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            wv.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            wv.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-        ])
+        let edges = ZoneAEdgeConstraints(
+            top: wv.topAnchor.constraint(equalTo: view.topAnchor),
+            leading: wv.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            trailing: wv.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            bottom: wv.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        )
+        NSLayoutConstraint.activate(edges.all)
+        zoneAEdges = edges
     }
 
     private func setupZoneBAndEscapeHatch() {
@@ -451,6 +486,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         if !zoneBContainer.isHidden {
             // Defer reloading Zone A while Zone B covers it so Zone A's
             // auto_open_last_instance boot path cannot interrupt Zone B or prompt biometrics.
+            clearSwitcherEmbed(notifyHost: true)
             zoneAReloadPendingOnShow = true
             return
         }
@@ -460,6 +496,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             }
             guard let self else { return }
             if !self.zoneBContainer.isHidden {
+                self.clearSwitcherEmbed(notifyHost: true)
                 self.zoneAReloadPendingOnShow = true
                 return
             }
@@ -505,6 +542,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             ? "capacitor://localhost/index.html?view=switcher"
             : "capacitor://localhost/index.html"
         guard let url = URL(string: urlString) else { return }
+        clearSwitcherEmbed(notifyHost: true)
         zoneALoadGeneration &+= 1
         let gen = zoneALoadGeneration
         zoneABootWatchdogTask?.cancel()
@@ -608,6 +646,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         guard zoneALoadGeneration == generation,
               zoneALoadedSource == .hotReload,
               zoneALoadedVersion == expectedVersion else { return }
+        clearSwitcherEmbed(notifyHost: true)
         zoneALoadGeneration &+= 1
         let recoveryGen = zoneALoadGeneration
         zoneAResolveGeneration &+= 1
@@ -717,7 +756,167 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         ) { _ in }
     }
 
+    // MARK: - Embedded Servers view (`switcher.embed_v1`)
+
+    /// Shows or moves Zone A over the active Zone B page. Returns `false` when refused, so the page
+    /// can fall back to the full-screen switcher.
+    private func applySwitcherFrame(_ spec: SwitcherFrameSpec, from pairingId: String, sourceView: UIView) -> Bool {
+        guard spec.visible else {
+            // The page closed it, so it needs no `switcherDismissed`.
+            clearSwitcherEmbed(notifyHost: false)
+            return true
+        }
+        guard isViewLoaded, !zoneBContainer.isHidden, zoneAReady, !zoneAReloadPendingOnShow else { return false }
+        let key = pairingId.lowercased()
+        let prior = switcherEmbed
+        if let prior {
+            guard prior.pairingId == key else { return false }
+        } else {
+            guard activeOpen == nil, presentedViewController == nil else { return false }
+        }
+        let container = sourceView.bounds
+        guard let frame = SwitcherEmbedPolicy.resolvedFrame(
+            for: spec,
+            containerWidth: Double(container.width),
+            containerHeight: Double(container.height)
+        ) else {
+            // An embed that is already showing keeps its last usable frame.
+            return false
+        }
+        let rect = sourceView.convert(
+            CGRect(x: frame.x, y: frame.y, width: frame.width, height: frame.height),
+            to: view
+        )
+        let insets = UIEdgeInsets(
+            top: max(0, rect.minY),
+            left: max(0, rect.minX),
+            bottom: max(0, view.bounds.height - rect.maxY),
+            right: max(0, view.bounds.width - rect.maxX)
+        )
+        var next = prior ?? SwitcherEmbed(pairingId: key, spec: spec, frame: frame, insets: insets)
+        next.spec = spec
+        next.frame = frame
+        next.insets = insets
+        switcherEmbed = next
+
+        if prior == nil {
+            zoneBContainer.endEditing(true)
+            view.insertSubview(zoneAWebView, aboveSubview: zoneBContainer)
+            zoneAWebView.accessibilityElementsHidden = false
+        }
+        // In full screen only remember the frame; it is applied when the dialog closes.
+        if !next.isFullscreen {
+            if SwitcherEmbedPolicy.needsInteractionGuard(from: prior?.frame, to: frame) {
+                guardSwitcherInteraction()
+            }
+            layoutZoneA(insets)
+        }
+        let lookChanged = prior?.spec.theme != spec.theme
+            || prior?.spec.scheme != spec.scheme
+            || prior?.spec.backgroundColor != spec.backgroundColor
+        if prior == nil || lookChanged {
+            syncZoneAInterfaceStyle()
+            syncHostSurfaceAppearance()
+            emitZoneAEvent(.switcherPresentation(
+                embedded: true,
+                activePairingId: key,
+                theme: spec.theme,
+                scheme: spec.scheme,
+                backgroundColor: spec.backgroundColor
+            ))
+        }
+        if prior == nil {
+            UIAccessibility.post(notification: .layoutChanged, argument: zoneAWebView)
+        }
+        return true
+    }
+
+    /// Restores Zone A's normal full-window layout behind Zone B. Safe to call when not embedded.
+    private func clearSwitcherEmbed(notifyHost: Bool) {
+        guard let embed = switcherEmbed else { return }
+        switcherEmbed = nil
+        switcherGuardTask?.cancel()
+        switcherGuardTask = nil
+        zoneAWebView.isUserInteractionEnabled = true
+        zoneAWebView.endEditing(true)
+        view.insertSubview(zoneAWebView, belowSubview: zoneBContainer)
+        layoutZoneA(.zero)
+        zoneBContainer.accessibilityElementsHidden = false
+        zoneAWebView.accessibilityElementsHidden = !zoneBContainer.isHidden
+        syncZoneAInterfaceStyle()
+        syncHostSurfaceAppearance()
+        if zoneAReady {
+            emitZoneAEvent(.switcherPresentation(
+                embedded: false,
+                activePairingId: nil,
+                theme: nil,
+                scheme: nil,
+                backgroundColor: nil
+            ))
+        }
+        if notifyHost {
+            instanceManager.emitSwitcherDismissed(toPairingId: embed.pairingId)
+        }
+        if !zoneBContainer.isHidden {
+            UIAccessibility.post(notification: .layoutChanged, argument: zoneBContainer)
+        }
+    }
+
+    /// Expands the embed to the whole window while Zone A shows a dialog, menu, or sheet.
+    private func setSwitcherFullscreen(_ fullscreen: Bool) {
+        guard var embed = switcherEmbed, embed.isFullscreen != fullscreen else { return }
+        embed.isFullscreen = fullscreen
+        switcherEmbed = embed
+        zoneBContainer.accessibilityElementsHidden = fullscreen
+        layoutZoneA(fullscreen ? .zero : embed.insets)
+    }
+
+    private func layoutZoneA(_ insets: UIEdgeInsets) {
+        zoneAEdges?.apply(insets)
+        UIView.performWithoutAnimation {
+            view.layoutIfNeeded()
+        }
+    }
+
+    private func guardSwitcherInteraction() {
+        switcherGuardTask?.cancel()
+        zoneAWebView.isUserInteractionEnabled = false
+        switcherGuardTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(SwitcherEmbedPolicy.interactionGuardSeconds * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.switcherGuardTask = nil
+            self.zoneAWebView.isUserInteractionEnabled = true
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        // Edge insets survive rotation; close the embed if the window became too small for them.
+        guard let embed = switcherEmbed, !embed.isFullscreen else { return }
+        let size = view.bounds.inset(by: embed.insets).size
+        if !SwitcherEmbedPolicy.isUsable(width: Double(size.width), height: Double(size.height)) {
+            Task { @MainActor [weak self] in
+                guard let self, let current = self.switcherEmbed, !current.isFullscreen else { return }
+                let size = self.view.bounds.inset(by: current.insets).size
+                if !SwitcherEmbedPolicy.isUsable(width: Double(size.width), height: Double(size.height)) {
+                    self.clearSwitcherEmbed(notifyHost: true)
+                }
+            }
+        }
+    }
+
+    private func syncZoneAInterfaceStyle() {
+        let style: UIUserInterfaceStyle
+        switch switcherEmbed?.spec.scheme {
+        case "dark": style = .dark
+        case "light": style = .light
+        default: style = zoneATheme.uiUserInterfaceStyle
+        }
+        zoneAWebView?.overrideUserInterfaceStyle = style
+    }
+
     func showZoneB() {
+        clearSwitcherEmbed(notifyHost: true)
         resumablePairingId = nil
         zoneAPendingSwitcherOpen = false
         removePendingSwitcherOpenedEvents()
@@ -734,6 +933,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     func showZoneA(allowResume: Bool = false) {
+        clearSwitcherEmbed(notifyHost: true)
         zoneBContainer.endEditing(true)
         let candidate = allowResume ? instanceManager.activePairingId : nil
         cancelActiveOpen(advanceToken: true)
@@ -753,6 +953,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     private func hideZoneBContainer() {
+        clearSwitcherEmbed(notifyHost: true)
         zoneBContainer.endEditing(true)
         zoneBContainer.isHidden = true
         activeZoneBStatusBar = nil
@@ -799,6 +1000,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         viewIfLoaded?.window?.overrideUserInterfaceStyle = HostAppearancePolicy.windowThemeOverride.uiUserInterfaceStyle
         zoneBContainer.overrideUserInterfaceStyle = HostAppearancePolicy.windowThemeOverride.uiUserInterfaceStyle
         zoneAWebView?.overrideUserInterfaceStyle = theme.uiUserInterfaceStyle
+        // An embedded Servers view follows its host page's scheme instead.
+        syncZoneAInterfaceStyle()
         syncHostSurfaceAppearance()
     }
 
@@ -816,7 +1019,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             ? Self.launchSurfaceColor
             : Self.launchSurfaceColor.resolvedColor(with: UITraitCollection(userInterfaceStyle: zoneAStyle))
         if let zoneAWebView {
-            WebViewShell.applySurfaceColor(zoneASurface, to: zoneAWebView)
+            WebViewShell.applySurfaceColor(switcherEmbed?.spec.rgb?.uiColor ?? zoneASurface, to: zoneAWebView)
         }
         let zoneBSurface = activeZoneBStatusBar?.rgb?.uiColor ?? Self.launchSurfaceColor
         zoneBContainer.backgroundColor = zoneBSurface
@@ -1141,7 +1344,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     @objc private func handleZoneABackEdgePan(_ recognizer: UIScreenEdgePanGestureRecognizer) {
-        guard recognizer.state == .ended, zoneBContainer.isHidden else { return }
+        guard recognizer.state == .ended, zoneBContainer.isHidden || isSwitcherEmbedded else { return }
         let translation = recognizer.translation(in: view).x
         let velocity = recognizer.velocity(in: view).x
         if translation > 72 || velocity > 450 {
@@ -1151,8 +1354,9 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         }
     }
 
+    /// Steps back inside Zone A, then returns to the active workspace (closing the embed if shown).
     private func resumeActiveWorkspaceFromZoneA() async {
-        guard zoneBContainer.isHidden,
+        guard zoneBContainer.isHidden || isSwitcherEmbedded,
               activeOpen == nil,
               let webView = zoneAWebView else {
             return
@@ -1168,10 +1372,14 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         """
         guard let action = (try? await webView.callAsyncJavaScript(probe, arguments: [:], in: nil, contentWorld: .page)) as? String,
               action == "switcher",
-              zoneBContainer.isHidden,
               activeOpen == nil else {
             return
         }
+        if isSwitcherEmbedded {
+            clearSwitcherEmbed(notifyHost: true)
+            return
+        }
+        guard zoneBContainer.isHidden else { return }
         if let pairingId = resumablePairingId,
            instanceManager.canResumeWarmSlot(pairingId: pairingId),
            let registry = await coordinator.canResumeWarm(pairingId: pairingId),
@@ -1194,6 +1402,12 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     override func accessibilityPerformEscape() -> Bool {
+        if isSwitcherEmbedded {
+            Task { @MainActor [weak self] in
+                await self?.resumeActiveWorkspaceFromZoneA()
+            }
+            return true
+        }
         if !zoneBContainer.isHidden {
             if instanceManager.goBackInActiveSlot() {
                 return true
@@ -1307,6 +1521,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         let applied = await uiBundleUpdateCoordinator.applyPendingUpdate { activated in
             self.emitZoneAEvent(.uiBundleUpdated(status: activated))
             if !self.zoneBContainer.isHidden {
+                self.clearSwitcherEmbed(notifyHost: true)
                 self.zoneAReloadPendingOnShow = true
                 self.syncUIBundleBanner()
             } else {
@@ -1619,6 +1834,10 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             await backgroundEngine.syncProfiles(from: saved)
             return .object(["ok": .bool(true)])
 
+        case let .switcherSetFullscreen(fullscreen):
+            setSwitcherFullscreen(fullscreen)
+            return .object(["ok": .bool(true)])
+
         case let .serverProbe(baseURL, timeoutMs):
             markZoneAAutoOpenProgressIfBooting()
             let result = await coordinator.probeServer(rawBaseURL: baseURL, timeoutMs: timeoutMs)
@@ -1753,6 +1972,23 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                 clearActiveOpen(token: openToken)
                 showZoneB()
                 let state = resumed == .online ? "opened_online" : "opened_offline"
+                return (openedReply(state: state, registry: registry), false)
+            }
+        }
+        // Choosing the server that is already open behind the embedded list just closes the list.
+        if route == nil,
+           switcherEmbed?.pairingId == canonical,
+           instanceManager.activePairingId == canonical,
+           instanceManager.canResumeWarmSlot(pairingId: canonical),
+           let registry = await coordinator.canResumeWarm(pairingId: canonical) {
+            guard openToken == currentOpenToken else {
+                return await cancelledOpenReply()
+            }
+            if instanceManager.activePairingId == canonical,
+               let loaded = instanceManager.warmResumeMode(pairingId: canonical) {
+                clearActiveOpen(token: openToken)
+                clearSwitcherEmbed(notifyHost: true)
+                let state = loaded == .online ? "opened_online" : "opened_offline"
                 return (openedReply(state: state, registry: registry), false)
             }
         }
@@ -2405,6 +2641,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         zoneAReady = false
         zoneANativeIntakeReady = false
         zoneACurrentLoadCommitted = false
+        clearSwitcherEmbed(notifyHost: true)
         nativeIntakeController.markZoneAReset()
         if zoneALoadedSource == .hotReload,
            zoneABootWatchdogTask != nil,
@@ -2505,6 +2742,31 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         }
         #endif
         showZoneA(allowResume: true)
+    }
+
+    func instanceViewManager(
+        _ manager: InstanceViewManager,
+        setSwitcherFrame spec: SwitcherFrameSpec,
+        from pairingId: String,
+        sourceView: UIView
+    ) -> Bool {
+        applySwitcherFrame(spec, from: pairingId, sourceView: sourceView)
+    }
+
+    func instanceViewManager(
+        _ manager: InstanceViewManager,
+        performSwitcherAction action: SwitcherHostAction,
+        from pairingId: String
+    ) -> Bool {
+        guard switcherEmbed?.pairingId == pairingId.lowercased() else { return false }
+        emitZoneAEvent(.switcherAction(action: action.rawValue))
+        return true
+    }
+
+    func instanceViewManager(_ manager: InstanceViewManager, didLosePageFor pairingId: String) {
+        if switcherEmbed?.pairingId == pairingId.lowercased() {
+            clearSwitcherEmbed(notifyHost: false)
+        }
     }
 
     func instanceViewManager(_ manager: InstanceViewManager, didDetachActiveSlot pairingId: String) {

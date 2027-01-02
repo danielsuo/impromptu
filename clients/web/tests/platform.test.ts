@@ -113,6 +113,48 @@ function makeFakeHost(caps: readonly string[] = [
 }
 
 describe('PlatformAdapter (clients/web/core/host/platform.ts)', () => {
+  it('exposes the embedded switcher only with switcher.embed_v1 and validates frames before the bridge', async () => {
+    const calls: unknown[] = [];
+    let dismiss: (() => void) | null = null;
+    const withSwitcher = (caps: readonly string[]) => createPlatformAdapter({
+      host: {
+        ...makeFakeHost(caps).host,
+        switcher: {
+          setFrame: async (spec: unknown) => { calls.push(spec); return true; },
+          action: async (a: unknown) => { calls.push(a); return true; },
+          onDismiss: (fn: () => void) => { dismiss = fn; return () => { dismiss = null; }; },
+        },
+      },
+    });
+    assert.equal(withSwitcher(['switcher.v1']).switcher, undefined);
+
+    const sw = withSwitcher(['switcher.v1', 'switcher.embed_v1']).switcher!;
+    const rect = { x: 0, y: 96, width: 390, height: 600 };
+    assert.equal(await sw.setFrame({
+      visible: true, ...rect, theme: 'Default', scheme: 'dark', backgroundColor: '#ABCDEF',
+    }), true);
+    assert.equal(await sw.setFrame({ visible: true, ...rect, theme: 'bad theme!', backgroundColor: 'red' }), true);
+    assert.equal(await sw.setFrame({ visible: false }), true);
+    for (const bad of [{ x: -1 }, { y: Number.NaN }, { width: 0 }, { height: 20_000 }]) {
+      assert.equal(await sw.setFrame({ visible: true, ...rect, ...bad }), false);
+    }
+    assert.equal(await sw.action('refresh'), true);
+    assert.equal(await sw.action('disconnect' as 'add'), false);
+    assert.deepEqual(calls, [
+      { visible: true, ...rect, theme: 'default', scheme: 'dark', backgroundColor: '#abcdef' },
+      { visible: true, ...rect },
+      { visible: false },
+      'refresh',
+    ]);
+
+    let dismissed = 0;
+    const off = sw.onDismiss(() => { dismissed += 1; });
+    dismiss!();
+    assert.equal(dismissed, 1);
+    off();
+    assert.equal(dismiss, null);
+  });
+
   it('validates outbound external URLs strictly (http/https, no credentials, no control bytes)', () => {
     assert.equal(validateExternalUrl('https://example.org/a?b=1'), 'https://example.org/a?b=1');
     assert.equal(validateExternalUrl('http://127.0.0.1:7700/'), 'http://127.0.0.1:7700/');

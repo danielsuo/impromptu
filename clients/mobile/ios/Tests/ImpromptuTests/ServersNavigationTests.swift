@@ -21,6 +21,11 @@ private final class RecordingImpHostHandler: NSObject, WKScriptMessageHandlerWit
             if op == "openInstanceSwitcher" {
                 onOpenSwitcher?()
             }
+            if op == "switcher.setFrame" {
+                // Nothing here can place Zone A, so refuse and let Workbench open the full-screen switcher.
+                replyHandler(["ok": false], nil)
+                return
+            }
         }
         replyHandler(["ok": true], nil)
     }
@@ -1614,7 +1619,260 @@ final class ServersNavigationTests: XCTestCase {
         }
         XCTAssertEqual(root.zoneAWebView.url?.query, "view=switcher", "Deferred Zone A reload on showZoneA(allowResume: true) must load ?view=switcher")
 
+        // 5. Embedded Servers view: Zone A sits over the requested part of the still-active Zone B
+        //    page, refuses decoy-sized frames, and every exit restores the full-window layout.
+        XCTAssertEqual(root.instanceManager.resumeWarmSlot(pairingId: pairingA), .online)
+        root.showZoneB()
+        root.view.layoutIfNeeded()
+        let fullFrame = root.zoneAWebView.frame
+        func setFrame(_ spec: SwitcherFrameSpec, from pairingId: String) -> Bool {
+            root.instanceViewManager(root.instanceManager, setSwitcherFrame: spec, from: pairingId, sourceView: slotWV)
+        }
+        let page = slotWV.bounds
+        let spec = try SwitcherFrameSpec(
+            visible: true, x: 0, y: 100, width: Double(page.width), height: Double(page.height) - 180,
+            theme: "default", scheme: "dark", backgroundColor: "#101012"
+        )
+        XCTAssertFalse(
+            root.instanceViewManager(root.instanceManager, performSwitcherAction: .settings, from: pairingA),
+            "Actions are ignored until the view is embedded"
+        )
+        let embedDeadline = Date().addingTimeInterval(15)
+        while Date() < embedDeadline && !setFrame(spec, from: pairingA) {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(root.isSwitcherEmbedded)
+        XCTAssertFalse(root.zoneBContainer.isHidden, "Zone B must stay visible around the embed")
+        XCTAssertEqual(root.instanceManager.activePairingId, pairingA, "Embedding must not deactivate the slot")
+        XCTAssertFalse(root.zoneAWebView.accessibilityElementsHidden)
+        XCTAssertEqual(root.zoneAWebView.frame.minY, 100, accuracy: 1)
+        XCTAssertEqual(root.zoneAWebView.frame.height, page.height - 180, accuracy: 1)
+        let zoneAIndex = try XCTUnwrap(root.view.subviews.firstIndex(of: root.zoneAWebView))
+        let zoneBIndex = try XCTUnwrap(root.view.subviews.firstIndex(of: root.zoneBContainer))
+        XCTAssertGreaterThan(zoneAIndex, zoneBIndex)
+        XCTAssertTrue(root.instanceViewManager(root.instanceManager, performSwitcherAction: .refresh, from: pairingA))
+
+        let decoy = try SwitcherFrameSpec(visible: true, x: 0, y: 300, width: 120, height: 44)
+        XCTAssertFalse(setFrame(decoy, from: pairingA), "A page must not crop Zone A to one button")
+        XCTAssertFalse(setFrame(spec, from: pairingB), "Only the hosting server may move the embed")
+        XCTAssertEqual(root.zoneAWebView.frame.minY, 100, accuracy: 1, "Refused frames keep the last good one")
+
+        XCTAssertTrue(setFrame(try SwitcherFrameSpec(visible: false), from: pairingA))
+        XCTAssertFalse(root.isSwitcherEmbedded)
+        XCTAssertEqual(root.zoneAWebView.frame, fullFrame)
+        XCTAssertTrue(root.zoneAWebView.accessibilityElementsHidden)
+
+        XCTAssertTrue(setFrame(spec, from: pairingA))
+        root.instanceViewManager(root.instanceManager, didLosePageFor: pairingA)
+        XCTAssertFalse(root.isSwitcherEmbedded, "Losing the hosting page must close the embed")
+
+        XCTAssertTrue(setFrame(spec, from: pairingA))
+        root.showZoneA(allowResume: true)
+        XCTAssertFalse(root.isSwitcherEmbedded)
+        XCTAssertEqual(root.zoneAWebView.frame, fullFrame)
+        XCTAssertTrue(root.zoneAWebView.isUserInteractionEnabled)
+        XCTAssertEqual(root.resumablePairingId, pairingA)
+        XCTAssertFalse(setFrame(spec, from: pairingA), "A hidden Zone B page must not bring Zone A forward")
+
         root.instanceManager.destroySlot(pairingId: pairingA)
+        try? await WKWebsiteDataStore.remove(forIdentifier: pairingUUID)
+    }
+
+    /// Captures the composited window, so native layering of Zone A over Zone B is visible.
+    private func captureWindowPNG(_ window: UIWindow, name: String) throws {
+        let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        let data = try XCTUnwrap(image.pngData(), "PNG encode failed for \(name)")
+        if let dir = outputDirectory() {
+            try data.write(to: dir.appendingPathComponent(name), options: .atomic)
+        }
+        let att = XCTAttachment(data: data, uniformTypeIdentifier: "public.png")
+        att.name = name
+        att.lifetime = .keepAlways
+        add(att)
+    }
+
+    /// Window-coordinate frame of a page element, or nil when it is missing or not rendered.
+    private func pageRect(_ wv: WKWebView, _ selector: String) async -> CGRect? {
+        let js = """
+        (() => {
+          const el = document.querySelector('\(selector)');
+          if (!el || getComputedStyle(el).visibility !== 'visible') return '';
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 ? [r.x, r.y, r.width, r.height].join(',') : '';
+        })()
+        """
+        guard let raw = await evalJSBounded(wv, js, as: String.self) else { return nil }
+        let n = raw.split(separator: ",").compactMap { Double($0) }
+        guard n.count == 4 else { return nil }
+        return wv.convert(CGRect(x: n[0], y: n[1], width: n[2], height: n[3]), to: nil)
+    }
+
+    private func waitUntil(_ timeout: TimeInterval, _ condition: @MainActor () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return condition()
+    }
+
+    /// End to end: the real app controller, bundled Workbench, and bundled Zone A. Opening Servers
+    /// must leave Workbench's top bar, tab bar, and message box on screen around the server list.
+    func testOpeningServersKeepsWorkbenchChromeVisible() async throws {
+        let testBundle = Bundle(for: Self.self)
+        let seedURL = try XCTUnwrap(testBundle.url(forResource: "visual_matrix_seed", withExtension: "mjs"))
+        let pluginsURL = try XCTUnwrap(testBundle.url(forResource: "visual_matrix_plugins", withExtension: "json"))
+        let bundleRoot = try XCTUnwrap(Bundle.main.resourceURL?.appendingPathComponent("ui-bundle", isDirectory: true))
+        let assetMf = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: bundleRoot.appendingPathComponent("ui/dist/asset_manifest.json"))) as? [String: Any]
+        )
+        let assetHash = try XCTUnwrap(assetMf["asset_manifest_hash"] as? String)
+        let rawPlugins = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: pluginsURL)) as? [[String: Any]])
+        let mvp: [String: Any] = [
+            "ok": true, "ui_version": assetHash, "asset_manifest_hash": assetHash,
+            "shell_url": "/shell.html", "user_name": "tester", "viewer_principal": "human:tester",
+            "auth_required": false, "feedback_destination": true, "disabled": [],
+            "enabled": rawPlugins.compactMap { $0["manifestEntry"] as? [String: Any] },
+        ]
+        let mvpJSON = String(decoding: try JSONSerialization.data(withJSONObject: mvp, options: [.sortedKeys]), as: UTF8.self)
+            .replacingOccurrences(of: "<", with: "\\u003c")
+
+        let server = try ServersTestLoopbackServer(bundleRoot: bundleRoot, assetHash: assetHash, seedJS: Data(contentsOf: seedURL))
+        let port = try await server.start()
+        defer { server.stop() }
+        let origin = "http://127.0.0.1:\(port)"
+        server.setIndexHTML(makeZoneBHTML(origin: origin, assetHash: assetHash, mvpJSON: mvpJSON))
+
+        let serverURL = try NormalizedServerURL.parse(origin, requireExplicitScheme: true)
+        let pairingUUID = UUID()
+        let pairingId = pairingUUID.uuidString.lowercased()
+        let instance = SavedInstance(
+            pairingId: pairingId, instanceId: Self.instA, baseURL: serverURL.baseURLString,
+            displayName: "Home Lab",
+            handshake: CachedHandshake(
+                protocolVersion: 1, minProtocolVersion: 1, uiVersion: assetHash,
+                authModes: ["device_pair"], capabilities: []
+            )
+        )
+        let nowMs = EpochClock.nowMs()
+        let credStore = InMemoryCredentialStore()
+        try credStore.save(PairingCredentials(
+            pairingId: pairingId, origin: serverURL.origin.serialized, basePath: serverURL.basePath,
+            instanceId: Self.instA, deviceId: "dev_test", principal: "human:tester",
+            scopes: ["read", "write"], accessToken: "tok_a", accessExpiresAtMs: nowMs + 3_600_000,
+            refreshToken: "tok_r", refreshExpiresAtMs: nowMs + 86_400_000
+        ))
+        let root = RootViewController(
+            configuration: AppConfiguration.current(),
+            credentialStore: credStore,
+            registryStore: try InMemoryRegistryStore(initial: InstanceRegistry(
+                activePairingId: pairingId,
+                instances: [instance],
+                prefs: RegistryPrefs(autoOpenLastInstance: false)
+            ))
+        )
+        let scene = try await activeWindowScene()
+        let prevKey = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = root
+        window.makeKeyAndVisible()
+        Self.retainedWindows.append(window)
+        defer {
+            root.instanceManager.destroySlot(pairingId: pairingId)
+            window.isHidden = true
+            prevKey?.makeKeyAndVisible()
+        }
+
+        await root.instanceManager.openOnline(
+            instance: instance, serverURL: serverURL,
+            entryURL: try XCTUnwrap(URL(string: "\(origin)/?view=chat")),
+            session: nil, route: nil
+        )
+        root.showZoneB()
+        let page = try XCTUnwrap(Self.findWebView(in: root.zoneBContainer))
+        let booted = await waitForJS(
+            page,
+            "Boolean(window.__ready && window.ImpHost && window.ImpHost.switcher && document.querySelector('#imp-wb-nav-customize'))",
+            timeout: 60
+        )
+        let errs = await evalJSBounded(page, "JSON.stringify(window.__errs || [])", timeout: 5, as: String.self) ?? "<timeout>"
+        XCTAssertTrue(booted, "Workbench failed to boot: errs=\(errs) missing=\(server.missingPaths)")
+        guard booted else { return }
+        let zoneA = try XCTUnwrap(root.zoneAWebView)
+        let listReady = await waitForJS(zoneA, "document.getElementById('imp-root')?.dataset.zoneAReady === '1'", timeout: 30)
+        XCTAssertTrue(listReady, "Zone A failed to boot")
+        _ = try? await page.callAsyncJavaScript(
+            "if (window.__settle) await window.__settle(document.body, { includeBody: true, animTimeoutMs: 500 });",
+            arguments: [:], in: nil, contentWorld: .page
+        )
+        try captureWindowPNG(window, name: "05-embed-before.png")
+
+        let chrome = ["#pane-topbar", "#pane-bottombar", ".imp-wb-omnibox"]
+        var before: [String: CGRect] = [:]
+        for selector in chrome {
+            before[selector] = await pageRect(page, selector)
+            XCTAssertNotNil(before[selector], "\(selector) must be on screen before opening Servers")
+        }
+
+        // Open Servers the way a person does: Views menu, then the Servers row.
+        _ = try await page.evaluateJavaScript("document.querySelector('#imp-wb-nav-customize')?.click(); true")
+        let rowReady = await waitForJS(page, "Boolean(document.querySelector('[data-page-id=\"servers\"] imp-row[data-action=\"nav-open\"]'))", timeout: 10)
+        XCTAssertTrue(rowReady, "Views menu must list Servers")
+        _ = try await page.evaluateJavaScript("document.querySelector('[data-page-id=\"servers\"] imp-row[data-action=\"nav-open\"]')?.click(); true")
+        let embedded = await waitUntil(15) { root.isSwitcherEmbedded || root.zoneBContainer.isHidden }
+        XCTAssertTrue(embedded, "Opening Servers did nothing")
+        XCTAssertTrue(root.isSwitcherEmbedded, "Servers must open inside Workbench, not full screen")
+        XCTAssertFalse(root.zoneBContainer.isHidden)
+        guard root.isSwitcherEmbedded else {
+            try captureWindowPNG(window, name: "06-embed-servers.png")
+            return
+        }
+        let listShown = await waitForJS(
+            zoneA,
+            "document.getElementById('imp-root')?.dataset.zoneAView === 'switcher' && Boolean(document.querySelector('[data-testid=\"open-server-\(pairingId)\"]'))",
+            timeout: 10
+        )
+        XCTAssertTrue(listShown, "The embedded view must list the paired server")
+        try await Task.sleep(nanoseconds: 600_000_000)
+        try captureWindowPNG(window, name: "06-embed-servers.png")
+
+        let listFrame = zoneA.convert(zoneA.bounds, to: nil)
+        XCTAssertLessThan(listFrame.height, window.bounds.height - 80, "Servers must not fill the screen")
+        for selector in chrome {
+            let rect = await pageRect(page, selector)
+            let now = try XCTUnwrap(rect, "\(selector) must stay on screen with Servers open")
+            let overlap = now.intersection(listFrame)
+            XCTAssertTrue(
+                overlap.isNull || overlap.width < 1 || overlap.height < 1,
+                "Servers \(listFrame) covers \(selector) \(now)"
+            )
+        }
+
+        // A menu inside the list may use the whole window, then must give the space back.
+        _ = try await zoneA.evaluateJavaScript("document.querySelector('[data-testid=\"server-menu-\(pairingId)\"]')?.click(); true")
+        let expanded = await waitUntil(5) { root.isSwitcherEmbedFullscreen }
+        XCTAssertTrue(expanded, "An open menu must expand the embedded list")
+        try await Task.sleep(nanoseconds: 400_000_000)
+        try captureWindowPNG(window, name: "07-embed-server-menu.png")
+        _ = try await zoneA.evaluateJavaScript("document.querySelector('[data-testid=\"server-menu-\(pairingId)\"]')?.click(); true")
+        let shrunk = await waitUntil(5) { root.isSwitcherEmbedded && !root.isSwitcherEmbedFullscreen }
+        XCTAssertTrue(shrunk, "Closing the menu must restore the embedded frame")
+        XCTAssertEqual(zoneA.convert(zoneA.bounds, to: nil), listFrame)
+
+        // Choosing the server that is already open returns to the same live page.
+        _ = try await page.evaluateJavaScript("window.__embedSentinel = 'kept'; true")
+        _ = try await zoneA.evaluateJavaScript("document.querySelector('[data-testid=\"open-server-\(pairingId)\"]')?.click(); true")
+        let closed = await waitUntil(10) { !root.isSwitcherEmbedded }
+        XCTAssertTrue(closed, "Choosing the open server must close the list")
+        XCTAssertFalse(root.zoneBContainer.isHidden)
+        let hostGone = await waitForJS(page, "window.__embedSentinel === 'kept' && !document.querySelector('.imp-wb-servers-host')", timeout: 5)
+        XCTAssertTrue(hostGone, "Workbench must leave its Servers page without reloading")
+        try await Task.sleep(nanoseconds: 300_000_000)
+        try captureWindowPNG(window, name: "08-embed-closed.png")
+
+        root.instanceManager.destroySlot(pairingId: pairingId)
         try? await WKWebsiteDataStore.remove(forIdentifier: pairingUUID)
     }
 

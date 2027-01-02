@@ -198,6 +198,10 @@ export interface ZoneAOpMap {
     readonly args: Record<string, never>;
     readonly result: UiBundleStatus;
   };
+  readonly 'switcher.setFullscreen': {
+    readonly args: { readonly fullscreen: boolean };
+    readonly result: { readonly ok: true };
+  };
 }
 
 export type ZoneAOp = keyof ZoneAOpMap;
@@ -241,7 +245,16 @@ export type ZoneANativeEvent =
     }
   | { readonly type: 'ui_bundle_updated'; readonly status: UiBundleStatus }
   | { readonly type: 'host_constraints'; readonly lowData: boolean; readonly lowPower: boolean }
-  | { readonly type: 'switcher_opened'; readonly activePairingId: string | null };
+  | { readonly type: 'switcher_opened'; readonly activePairingId: string | null }
+  | {
+      readonly type: 'switcher_presentation';
+      readonly embedded: boolean;
+      readonly activePairingId: string | null;
+      readonly theme: string | null;
+      readonly scheme: 'light' | 'dark' | null;
+      readonly backgroundColor: string | null;
+    }
+  | { readonly type: 'switcher_action'; readonly action: 'add' | 'settings' | 'refresh' };
 
 export type ZoneABridgeErrorCode =
   | PairErrorCode
@@ -302,6 +315,7 @@ export interface ZoneAHostBridge {
   applyUiBundle(): Promise<UiBundleStatus>;
   setUiBundlePinned(pinned: boolean): Promise<UiBundleStatus>;
   resetUiBundle(): Promise<UiBundleStatus>;
+  setSwitcherFullscreen(fullscreen: boolean): Promise<{ readonly ok: true }>;
   onEvent(listener: (event: ZoneANativeEvent) => void, signal?: AbortSignal): () => void;
 }
 
@@ -335,6 +349,7 @@ const VALID_OPS: ReadonlySet<string> = new Set<ZoneAOp>([
   'uiBundle.apply',
   'uiBundle.setPinned',
   'uiBundle.reset',
+  'switcher.setFullscreen',
 ]);
 
 function parseUiBundleStatus(raw: unknown, label: string): UiBundleStatus {
@@ -583,6 +598,10 @@ function validateRequestArgs<K extends ZoneAOp>(op: K, args: ZoneAOpMap[K]['args
     if (typeof rec['pinned'] !== 'boolean') {
       throw new ZoneABridgeError('invalid_envelope', 'uiBundle.setPinned requires a boolean pinned flag.');
     }
+  } else if (op === 'switcher.setFullscreen') {
+    if (typeof rec['fullscreen'] !== 'boolean') {
+      throw new ZoneABridgeError('invalid_envelope', 'switcher.setFullscreen requires a boolean fullscreen flag.');
+    }
   }
 }
 
@@ -769,6 +788,11 @@ function validateResponse<K extends ZoneAOp>(
     case 'uiBundle.setPinned':
     case 'uiBundle.reset':
       return parseUiBundleStatus(rec, op) as ZoneAOpMap[K]['result'];
+    case 'switcher.setFullscreen':
+      if (rec['ok'] !== true) {
+        throw new ZoneABridgeError('invalid_response', 'switcher.setFullscreen expected { ok: true }.');
+      }
+      return { ok: true } as ZoneAOpMap[K]['result'];
     case 'uiBundle.check': {
       const outcome = rec['outcome'];
       if (
@@ -906,6 +930,37 @@ export function parseZoneANativeEvent(raw: unknown): ZoneANativeEvent | null {
       if (typeof rawId !== 'string' || !isUuidV4(rawId)) return null;
       return Object.freeze({ type: 'switcher_opened', activePairingId: rawId.toLowerCase() });
     }
+    if (type === 'switcher_presentation') {
+      const embedded = rec['embedded'];
+      if (typeof embedded !== 'boolean') return null;
+      const rawId = rec['activePairingId'];
+      let activePairingId: string | null = null;
+      if (rawId !== undefined && rawId !== null) {
+        if (typeof rawId !== 'string' || !isUuidV4(rawId)) return null;
+        activePairingId = rawId.toLowerCase();
+      }
+      const rawTheme = rec['theme'];
+      const theme =
+        typeof rawTheme === 'string' && /^[a-z0-9_-]{1,64}$/i.test(rawTheme) ? rawTheme.toLowerCase() : null;
+      const rawScheme = rec['scheme'];
+      const scheme = rawScheme === 'light' || rawScheme === 'dark' ? rawScheme : null;
+      const rawBg = rec['backgroundColor'];
+      const backgroundColor =
+        typeof rawBg === 'string' && /^#[0-9a-f]{6}$/i.test(rawBg) ? rawBg.toLowerCase() : null;
+      return Object.freeze({
+        type: 'switcher_presentation',
+        embedded,
+        activePairingId,
+        theme,
+        scheme,
+        backgroundColor,
+      });
+    }
+    if (type === 'switcher_action') {
+      const action = rec['action'];
+      if (action !== 'add' && action !== 'settings' && action !== 'refresh') return null;
+      return Object.freeze({ type: 'switcher_action', action });
+    }
     return null;
   } catch {
     return null;
@@ -992,6 +1047,7 @@ function buildFrozenBridge(
     applyUiBundle: () => call('uiBundle.apply', {}),
     setUiBundlePinned: (pinned) => call('uiBundle.setPinned', { pinned }),
     resetUiBundle: () => call('uiBundle.reset', {}),
+    setSwitcherFullscreen: (fullscreen) => call('switcher.setFullscreen', { fullscreen }),
     onEvent,
   });
 }

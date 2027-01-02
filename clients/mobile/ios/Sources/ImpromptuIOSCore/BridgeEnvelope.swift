@@ -994,6 +994,60 @@ public struct SwitcherFrameSpec: Equatable, Sendable {
     }
 }
 
+/// Placement rules for Zone A's Servers view while it is embedded over a Zone B page.
+///
+/// The requested frame comes from an untrusted server page, so it is clamped to that page's own
+/// web view and refused when too small to show a recognizable Servers view (otherwise a page
+/// could expose a single trusted button under its own decoy UI).
+public enum SwitcherEmbedPolicy {
+    public struct Frame: Equatable, Sendable {
+        public let x: Double
+        public let y: Double
+        public let width: Double
+        public let height: Double
+
+        public init(x: Double, y: Double, width: Double, height: Double) {
+            self.x = x
+            self.y = y
+            self.width = width
+            self.height = height
+        }
+    }
+
+    public static let minimumWidth: Double = 280
+    public static let minimumHeight: Double = 200
+    /// Origin shift beyond which an already visible embed briefly ignores touches again.
+    public static let interactionGuardShift: Double = 24
+    /// How long touches are ignored after the embed appears or jumps, so a page cannot slide a
+    /// trusted control under a tap already in progress.
+    public static let interactionGuardSeconds: Double = 0.35
+
+    public static func isUsable(width: Double, height: Double) -> Bool {
+        width >= minimumWidth && height >= minimumHeight
+    }
+
+    /// Clamps `spec` to a `containerWidth` x `containerHeight` web view; `nil` when unusable.
+    public static func resolvedFrame(
+        for spec: SwitcherFrameSpec,
+        containerWidth: Double,
+        containerHeight: Double
+    ) -> Frame? {
+        guard spec.visible, containerWidth.isFinite, containerHeight.isFinite else { return nil }
+        let left = min(spec.x, containerWidth)
+        let top = min(spec.y, containerHeight)
+        let width = min(spec.x + spec.width, containerWidth) - left
+        let height = min(spec.y + spec.height, containerHeight) - top
+        guard isUsable(width: width, height: height) else { return nil }
+        return Frame(x: left, y: top, width: width, height: height)
+    }
+
+    public static func needsInteractionGuard(from previous: Frame?, to next: Frame) -> Bool {
+        guard let previous else { return true }
+        return abs(previous.x - next.x) > interactionGuardShift
+            || abs(previous.y - next.y) > interactionGuardShift
+    }
+}
+
 /// Topbar actions forwarded from Workbench's hosted Servers view into Zone A (`switcher.embed_v1`).
 public enum SwitcherHostAction: String, Equatable, Sendable {
     case add

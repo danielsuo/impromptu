@@ -133,6 +133,21 @@ export interface ShellStateReport {
   readonly reason?: ShellStateReason;
 }
 
+export type SwitcherHostAction = 'add' | 'settings' | 'refresh';
+
+export type SwitcherFrameSpec =
+  | { readonly visible: false }
+  | {
+      readonly visible: true;
+      readonly x: number;
+      readonly y: number;
+      readonly width: number;
+      readonly height: number;
+      readonly theme?: string;
+      readonly scheme?: 'light' | 'dark';
+      readonly backgroundColor?: string;
+    };
+
 /** Canonical `imp-host-v1` capability identifiers (1:1 with iOS `ImpromptuConstants.impHostCapabilities`). */
 export type ImpHostCapability =
   | 'auth.session_v1'
@@ -146,7 +161,8 @@ export type ImpHostCapability =
   | 'status_bar.v1'
   | 'live_activity.v1'
   | 'offline.shell_warm_v1'
-  | 'switcher.v1';
+  | 'switcher.v1'
+  | 'switcher.embed_v1';
 
 export interface PlatformAdapter {
   readonly kind: 'web' | 'ios';
@@ -189,6 +205,11 @@ export interface PlatformAdapter {
     drainOutboxReceipts(): Promise<readonly BackgroundOutboxReceipt[]>;
     onOutboxReceipts(fn: (receipts: readonly BackgroundOutboxReceipt[]) => void): () => void;
     clearStagedDeltas(storeId?: string): Promise<void>;
+  };
+  readonly switcher?: {
+    setFrame(spec: SwitcherFrameSpec): Promise<boolean>;
+    action(action: SwitcherHostAction): Promise<boolean>;
+    onDismiss(fn: () => void): () => void;
   };
   openExternal(url: string): Promise<boolean>;
   openInstanceSwitcher(): void;
@@ -405,6 +426,10 @@ export function createPlatformAdapter(o: PlatformAdapterOptions = {}): PlatformA
     hb = hasAny(cs, 'background.delta_v1 background.outbox_v1') ? hr?.background : N,
     hbd = has('background.delta_v1') ? hb : N,
     hbo = has('background.outbox_v1') ? hb : N,
+    hsw = has('switcher.embed_v1') ? hr?.switcher : N,
+    HEX6 = /^#[0-9a-f]{6}$/i,
+    THM = /^[a-z0-9_-]{1,64}$/i,
+    SWA = mkS('add settings refresh'),
     onVis = (hide: boolean, cb: (ms: number) => void): (() => void) => {
       let hid = d?.visibilityState === 'hidden', at = hid ? now() : 0;
       return on(d, 'visibilitychange', () => {
@@ -518,6 +543,25 @@ export function createPlatformAdapter(o: PlatformAdapterOptions = {}): PlatformA
         if (f) try { await (storeId === U ? f() : f(storeId)); } catch {}
       },
     }),
+    ...(hsw
+      ? {
+          switcher: F({
+            async setFrame(spec: SwitcherFrameSpec) {
+              if (subframe || !isO(spec)) return !1;
+              if (spec.visible !== !0) return tryBool(fn(hsw, 'setFrame'), { visible: !1 });
+              let { x, y, width, height } = spec;
+              if (![x, y, width, height].every(isN) || x < 0 || y < 0 || width < 1 || height < 1 || x > 16384 || y > 16384 || width > 16384 || height > 16384) return !1;
+              let arg: Rec = { visible: !0, x, y, width, height };
+              if (isS(spec.theme) && THM.test(spec.theme)) arg.theme = spec.theme.toLowerCase();
+              if (spec.scheme === 'light' || spec.scheme === 'dark') arg.scheme = spec.scheme;
+              if (isS(spec.backgroundColor) && HEX6.test(spec.backgroundColor)) arg.backgroundColor = spec.backgroundColor.toLowerCase();
+              return tryBool(fn(hsw, 'setFrame'), arg);
+            },
+            action: (a: SwitcherHostAction) => subframe || !SWA.has(a) ? Promise.resolve(!1) : tryBool(fn(hsw, 'action'), a),
+            onDismiss: (cb: () => void) => subframe ? noop : sub(hsw, 'onDismiss', () => cb()),
+          }),
+        }
+      : {}),
     openExternal: async (url) => {
       let u = (hr || isF(w?.open)) && act() ? validateExternalUrl(url) : N;
       return !!u && (hr ? tryBool(fn(hr, 'openExternal'), u) : tryBool(() => (w!.open(u!, '_blank', 'noopener,noreferrer'), !0)));

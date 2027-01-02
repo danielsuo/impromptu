@@ -1480,10 +1480,12 @@ send `Authorization` headers, Bearer SSE uses `createFetchEventSource`
     per-`(connection_id, principalHash)` `createFetchEventSource` muxing with
     in-memory tokens supplied by the tab (`OD-3`) to keep one upstream SSE
     stream per store across tabs.
--   **UI version & hot-reload:** `imp ui` serves `GET /api/version` and an
-    optional lightweight `GET /api/ui/events` `[planned]` (emitting only
-    `ui_version` / `frontend_reload` when `--hot-reload` is enabled), cleanly
-    separated from `imp state`'s `/api/v1/events`.
+-   **UI version & hot-reload:** `imp ui` serves `GET /api/version` and a
+    lightweight `GET /api/ui/events` SSE stream (emitting only
+    `frontend_reload` with `ui_version`), cleanly separated from `imp state`'s
+    `/api/v1/events`. It is active only while the UI is served live from disk
+    (`IMP_UI_ASSETS_ROOT`) with hot reload on, and answers `404` otherwise. It
+    announces rebuilt `dist/` output; it does not run the TypeScript compiler.
 
 **Optional — stateless `/stores/<id>/*` pass-through proxy:** for single-origin
 deployments (e.g. behind a single-port reverse proxy or strict CORS boundary),

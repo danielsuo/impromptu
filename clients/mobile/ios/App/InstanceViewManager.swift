@@ -214,6 +214,21 @@ protocol InstanceViewManagerDelegate: AnyObject {
     func instanceViewManager(_ manager: InstanceViewManager, openExternal url: URL) async -> Bool
     func instanceViewManager(_ manager: InstanceViewManager, didUpdateStatusBar appearance: StatusBarAppearance?)
     func instanceViewManagerDidRequestSwitcher(_ manager: InstanceViewManager)
+    /// The active slot's page asked to show, move, or hide the embedded Servers view. `sourceView`
+    /// is the web view whose viewport `spec` is measured in. Returns whether it was applied.
+    func instanceViewManager(
+        _ manager: InstanceViewManager,
+        setSwitcherFrame spec: SwitcherFrameSpec,
+        from pairingId: String,
+        sourceView: UIView
+    ) -> Bool
+    func instanceViewManager(
+        _ manager: InstanceViewManager,
+        performSwitcherAction action: SwitcherHostAction,
+        from pairingId: String
+    ) -> Bool
+    /// The slot's page was replaced, crashed, or evicted, so an embed it requested is stale.
+    func instanceViewManager(_ manager: InstanceViewManager, didLosePageFor pairingId: String)
     func instanceViewManager(_ manager: InstanceViewManager, didDetachActiveSlot pairingId: String)
     func instanceViewManager(_ manager: InstanceViewManager, didFallback pairingId: String, reason: FallbackReason, registry: InstanceRegistry, revoked: Bool)
     func instanceViewManager(_ manager: InstanceViewManager, didUpdateRegistry registry: InstanceRegistry)
@@ -745,6 +760,9 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         warmer.warm(shellURL: shellURL, dataStore: store) { _ in }
     }
 
+    /// Viewport that page-relative `switcher.setFrame` coordinates refer to.
+    fileprivate var switcherSourceView: UIView? { webView }
+
     func emitEvent(kind: String, payload: JSONValue?) {
         if kind == "pause" {
             isPaused = true
@@ -1134,6 +1152,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        owner?.notePageLost(for: self)
         if let owner {
             let constraints = owner.currentEnvironment().hostConstraints
             updateConstraints(constraints)
@@ -1204,6 +1223,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        owner?.notePageLost(for: self)
         nativeIntakeState.invalidate()
         let gen = bootGeneration
         let wasOnline = hasCompletedOnlineLoad
@@ -1685,7 +1705,21 @@ final class InstanceViewManager {
     #endif
 
     func canResumeWarmSlot(pairingId: String) -> Bool {
-        slots[pairingId.lowercased()]?.warmResumeMode != nil
+        warmResumeMode(pairingId: pairingId) != nil
+    }
+
+    func warmResumeMode(pairingId: String) -> WarmResumeMode? {
+        slots[pairingId.lowercased()]?.warmResumeMode
+    }
+
+    /// Tells the page that hosted the embedded Servers view that the native side closed it.
+    func emitSwitcherDismissed(toPairingId pairingId: String) {
+        slots[pairingId.lowercased()]?.emitEvent(kind: "switcherDismissed", payload: nil)
+    }
+
+    fileprivate func notePageLost(for slot: InstanceWebViewSlot) {
+        guard slots[slot.pairingId] === slot else { return }
+        delegate?.instanceViewManager(self, didLosePageFor: slot.pairingId)
     }
 
     /// Re-activates an already-loaded, paused Zone B slot without reloading its `WKWebView`.
@@ -2126,6 +2160,29 @@ final class InstanceViewManager {
             let state = await coordinator.sessionState(forPairingId: slot.pairingId)
             return state.toJSONValue()
 
+        case let .switcherSetFrame(spec):
+            guard activePairingId == slot.pairingId, let sourceView = slot.switcherSourceView else {
+                return .object(["ok": .bool(false)])
+            }
+            let applied = delegate?.instanceViewManager(
+                self,
+                setSwitcherFrame: spec,
+                from: slot.pairingId,
+                sourceView: sourceView
+            ) ?? false
+            return .object(["ok": .bool(applied)])
+
+        case let .switcherAction(action):
+            guard activePairingId == slot.pairingId else {
+                return .object(["ok": .bool(false)])
+            }
+            let performed = delegate?.instanceViewManager(
+                self,
+                performSwitcherAction: action,
+                from: slot.pairingId
+            ) ?? false
+            return .object(["ok": .bool(performed)])
+
         case .authRefreshSession:
             // Never transmit Tier 1 tokens or race a second refresh before the parallel
             // optimistic-boot handshake verifies `instance_id` and injects the session cookie.
@@ -2407,6 +2464,7 @@ final class InstanceViewManager {
         if activePairingId == pairingId {
             activePairingId = nil
         }
+        delegate?.instanceViewManager(self, didLosePageFor: pairingId)
         let evictedInstanceId = slot.instanceId
         // Evicting an idle WebView cancels any in-flight warm and NEVER deletes its
         // persistent WKWebsiteDataStore partition or offline_shell record (specs/mobile-native.md).

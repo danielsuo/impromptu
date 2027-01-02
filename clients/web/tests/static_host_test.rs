@@ -5706,3 +5706,57 @@ async fn tailscale_unix_upstream_routes_only_verified_unix_peer() {
     unix_ui_task.abort();
     unix_up_task.abort();
 }
+
+#[tokio::test]
+async fn static_host_live_reload_streams_settled_overlay_builds_only_when_enabled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let css = tmp.path().join("clients/web/dist/theme.css");
+    std::fs::create_dir_all(css.parent().unwrap()).unwrap();
+    std::fs::write(&css, ":root { --v: 1; }\n").unwrap();
+    let build = |live: bool, root: Option<std::path::PathBuf>| {
+        StaticUiHost::builder(StaticUiConfig {
+            ui_assets_root: root,
+            live_reload: live,
+            ui_version: "base000000000001".into(),
+            asset_manifest_hash: "0123456789abcdef".into(),
+            ..StaticUiConfig::default()
+        })
+        .embedded_asset(
+            "index.html",
+            "<!doctype html><html><head><meta name=\"imp-static-shell\" content=\"1\"></head><body></body></html>",
+        )
+        .embedded_asset("assets/0123456789abcdef/ui/theme.css", ":root { --v: 0; }\n")
+        .build()
+        .unwrap()
+        .router()
+    };
+    let get = |addr: SocketAddr, path: &'static str| async move {
+        reqwest::get(format!("http://{addr}{path}")).await.unwrap()
+    };
+    let shell_is_live = |addr: SocketAddr| async move {
+        get(addr, "/").await.text().await.unwrap().contains("name=\"imp-live-reload\"")
+    };
+
+    // Off without the flag, and off without a source overlay even with it.
+    for app in [build(false, Some(tmp.path().into())), build(true, None)] {
+        let srv = spawn_router(app).await;
+        assert_eq!(get(srv.addr, "/api/ui/events").await.status(), StatusCode::NOT_FOUND);
+        assert!(!shell_is_live(srv.addr).await);
+    }
+
+    let srv = spawn_router(build(true, Some(tmp.path().into()))).await;
+    assert!(shell_is_live(srv.addr).await);
+    let mut resp = get(srv.addr, "/api/ui/events").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], "text/event-stream");
+    let mut next = async || {
+        let chunk = tokio::time::timeout(Duration::from_secs(10), resp.chunk());
+        String::from_utf8(chunk.await.unwrap().unwrap().unwrap().to_vec()).unwrap()
+    };
+    let first = next().await;
+    assert!(first.contains("event: frontend_reload") && first.contains("ui_version"), "{first}");
+    std::fs::write(&css, ":root { --v: 22; }\n").unwrap();
+    let second = next().await;
+    assert!(second.contains("event: frontend_reload"), "{second}");
+    assert_ne!(first, second);
+}
