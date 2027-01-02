@@ -74,6 +74,19 @@
     font-variant-numeric: tabular-nums lining-nums;
   }
 
+  .auto-sr-only {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .auto-loading imp-skeleton {
+    block-size: var(--imp-control-lg);
+    margin-block-end: var(--imp-space-1);
+  }
+
   .auto-summary,
   .auto-freshness {
     white-space: nowrap;

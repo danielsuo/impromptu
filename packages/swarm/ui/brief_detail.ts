@@ -585,9 +585,13 @@ function mountDetail(root: HTMLElement, ctx: WidgetContext, ctl: BriefController
   const chSend = mkBtn(doc, 'primary', 'submit-changes', { label: 'Send' }).btn;
   const chCancel = mkBtn(doc, 'ghost', 'cancel-changes', { label: 'Cancel' }).btn;
   chForm.append(chInp, chSend, chCancel);
+  const syncCh = (): void => { chSend.disabled = !chInp.value.trim(); };
+  const setCh = (v: string): void => { chInp.value = v; syncCh(); };
+  syncCh();
   const chDrafts = new Map<string, string>();
   let pend: { it: BriefDecideItem; a: BriefAction } | null = null, chOpenId = '', curId = '';
   chInp.addEventListener('input', () => {
+    syncCh();
     if (!pend) return;
     if (chInp.value) chDrafts.set(pend.it.id, chInp.value); else chDrafts.delete(pend.it.id);
   }, { signal: sig });
@@ -596,13 +600,13 @@ function mountDetail(root: HTMLElement, ctx: WidgetContext, ctl: BriefController
     const { it, a } = pend, advId = ctl.pickNextId(it.id);
     chDrafts.set(it.id, chInp.value); chForm.hidden = true; chOpenId = '';
     void ctl.runAction(it, { ...a, requires_input: false, body: { ...(a.body ?? {}), comment } }).then((ok) => {
-      if (ok) { chDrafts.delete(it.id); if (idSig.peek() === it.id) chInp.value = ''; return; }
+      if (ok) { chDrafts.delete(it.id); if (idSig.peek() === it.id) setCh(''); return; }
       if (sig.aborted || !ctl.projected.peek() || !chDrafts.has(it.id)) return;
       const curNow = idSig.peek();
       if (curNow === it.id) {
         const cur = ctl.projected.peek()?.decide.find((x) => x.id === it.id);
         const rc = cur?.actions.find((x) => x.id === 'request_changes' && x.requires_input);
-        if (cur && rc) { pend = { it: cur, a: rc }; chInp.value = chDrafts.get(it.id)!; chForm.hidden = false; chOpenId = it.id; chInp.focus({ preventScroll: true }); }
+        if (cur && rc) { pend = { it: cur, a: rc }; setCh(chDrafts.get(it.id)!); chForm.hidden = false; chOpenId = it.id; chInp.focus({ preventScroll: true }); }
       } else if (curNow === advId && (!params.peek()['view'] || params.peek()['view'] === 'brief')) {
         navBrief(ctx, { view: 'brief', item: it.id, replace: true });
       }
@@ -610,7 +614,7 @@ function mountDetail(root: HTMLElement, ctx: WidgetContext, ctl: BriefController
   };
   chForm.addEventListener('submit', (e) => { e.preventDefault(); submitCh(); }, { signal: sig });
   onAct(chSend, submitCh, sig);
-  onAct(chCancel, () => { chForm.hidden = true; chOpenId = ''; chInp.value = ''; if (pend) chDrafts.delete(pend.it.id); }, sig);
+  onAct(chCancel, () => { chForm.hidden = true; chOpenId = ''; setCh(''); if (pend) chDrafts.delete(pend.it.id); }, sig);
 
   const repForm = mkEl<HTMLFormElement>(doc, 'form', 'sb-rf', 'reply-form', true);
   const repInp = mkEl<HTMLInputElement>(doc, 'input', 'sb-inp', 'reply-input');
@@ -619,9 +623,13 @@ function mountDetail(root: HTMLElement, ctx: WidgetContext, ctl: BriefController
   repForm.append(repInp, repSend);
   const repDrafts = new Map<string, string>();
   let repItem: BriefDecideItem | null = null, repComposing = false, repBusy = false;
+  const syncRep = (): void => { repSend.disabled = repBusy || !repInp.value.trim(); };
+  const setRep = (v: string): void => { repInp.value = v; syncRep(); };
+  syncRep();
   repInp.addEventListener('compositionstart', () => { repComposing = true; }, { signal: sig });
   repInp.addEventListener('compositionend', () => { repComposing = false; }, { signal: sig });
   repInp.addEventListener('input', () => {
+    syncRep();
     if (!repItem) return;
     if (repInp.value) repDrafts.set(repItem.id, repInp.value); else repDrafts.delete(repItem.id);
   }, { signal: sig });
@@ -646,7 +654,7 @@ function mountDetail(root: HTMLElement, ctx: WidgetContext, ctl: BriefController
   const applyDraft = (id: string, draft: string): void => {
     if (!draft || !repItem || repItem.id !== id || repForm.hidden) return;
     if (repInp.value.trim() || (repDrafts.get(id) ?? '').trim()) return;
-    repInp.value = draft;
+    setRep(draft);
     repDrafts.set(id, draft);
   };
   const fSlot = pendingReplyFocus.get(doc) ?? { id: '', draft: '' };
@@ -662,10 +670,10 @@ function mountDetail(root: HTMLElement, ctx: WidgetContext, ctl: BriefController
     if (repBusy || repComposing || !repItem) return;
     const text = repInp.value.trim(); if (!text) return;
     const it = repItem, raw = repInp.value, advId = ctl.pickNextId(it.id);
-    repDrafts.set(it.id, raw); repBusy = true; repSend.disabled = true;
+    repDrafts.set(it.id, raw); repBusy = true; syncRep();
     void ctl.replyToItem(it.id, text, { sourceView: 'brief' }).then(() => {
       repDrafts.delete(it.id);
-      if (idSig.peek() === it.id) repInp.value = '';
+      if (idSig.peek() === it.id) setRep('');
     }, (err: unknown) => {
       if (sig.aborted) return;
       const msg = err instanceof Error ? err.message : String(err);
@@ -673,13 +681,13 @@ function mountDetail(root: HTMLElement, ctx: WidgetContext, ctl: BriefController
       toasts.emit({ title: off ? 'Reply unavailable offline' : 'Reply failed', description: msg, tone: off ? 'warn' : 'danger', durationMs: 5000 });
       const curNow = idSig.peek();
       if (curNow === it.id) {
-        repInp.value = repDrafts.get(it.id) ?? raw;
+        setRep(repDrafts.get(it.id) ?? raw);
         focusReplyInp();
       } else if (curNow === advId && (!params.peek()['view'] || params.peek()['view'] === 'brief')) {
         navBrief(ctx, { view: 'brief', item: it.id, replace: true });
       }
     }).finally(() => {
-      repBusy = false; repSend.disabled = false;
+      repBusy = false; syncRep();
     });
   };
   repForm.addEventListener('submit', (e) => { e.preventDefault(); submitRep(); }, { signal: sig });
@@ -793,7 +801,7 @@ function mountDetail(root: HTMLElement, ctx: WidgetContext, ctl: BriefController
         b.dataset['optionIndex'] = String(idx);
         onAct(b, () => {
           const draft = `Go with ${opt}`;
-          repInp.value = draft;
+          setRep(draft);
           repDrafts.set(it.id, draft);
           focusReplyInp();
         }, sig);
@@ -827,7 +835,7 @@ function mountDetail(root: HTMLElement, ctx: WidgetContext, ctl: BriefController
       if (!snap) { chDrafts.clear(); repDrafts.clear(); if (th) untrack(() => { thSig.value = null; }); }
       if (menu.open) menu.hide();
       badge.hidden = openB.btn.hidden = body.hidden = chForm.hidden = repForm.hidden = true;
-      curRt = null; pend = null; repItem = null; chInp.value = ''; repInp.value = '';
+      curRt = null; pend = null; repItem = null; setCh(''); setRep('');
       setText(titleEl, 'Item'); titleEl.removeAttribute('title'); setText(fullTitle, ''); setText(meta, ''); setText(sum, '');
       for (const el of [cDec, pkt, acts, optChips, fields, thMsgs]) if (el.firstChild) el.replaceChildren();
       cDec.hidden = true;
@@ -873,9 +881,9 @@ function mountDetail(root: HTMLElement, ctx: WidgetContext, ctl: BriefController
       const rca = d.actions.find((x) => x.id === 'request_changes' && x.requires_input);
       if (!same) {
         const saved = chDrafts.get(d.id) ?? '';
-        chInp.value = saved; pend = rca ? { it: d, a: rca } : null;
+        setCh(saved); pend = rca ? { it: d, a: rca } : null;
         chForm.hidden = !saved || !rca; chOpenId = chForm.hidden ? '' : d.id;
-        repInp.value = repDrafts.get(d.id) ?? '';
+        setRep(repDrafts.get(d.id) ?? '');
       } else if (rca) {
         pend = { it: d, a: rca };
         if (chOpenId === d.id) chForm.hidden = false;

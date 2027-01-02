@@ -17,6 +17,7 @@ import {
   sanitizeNodeSearchTag,
   VIEW_TAG_PREFIX,
   isValidSourceView,
+  searchPlainText,
   splitSearchTagTokens,
 } from '@imp/components/omnibox_helpers.js';
 import type { OmniboxItem, OmniboxProvider } from '@imp/components/omnibox.js';
@@ -281,7 +282,7 @@ function buildMessageItem(
     readonly resolveTarget?: () => Promise<HTMLElement | null>;
   },
 ): PageSearchItem | null {
-  const body = collapse(msg.body);
+  const body = searchPlainText(msg.body);
   const attNames = msg.attachments.map((a) => a.name).filter(Boolean);
   const primary = body || attNames.join(', ');
   if (!primary) return null;
@@ -289,7 +290,7 @@ function buildMessageItem(
   const rc = !opts.ctx.isRoot && msg.replyCount > 0
     ? `${msg.replyCount} ${msg.replyCount === 1 ? 'reply' : 'replies'}`
     : '';
-  const desc = [msg.author, rc, body.length > 120 ? clip(body, 280) : ''].filter(Boolean).join(' \u00b7 ');
+  const desc = [opts.badge === msg.author ? '' : msg.author, rc, body.length > 120 ? clip(body, 280) : ''].filter(Boolean).join(' \u00b7 ');
   const realTags = collectRealMessageTags(msg, opts.ctx.replies);
   const kws: string[] = [
     msg.id, msg.shortId, msg.author, `@${msg.author}`,
@@ -1496,7 +1497,7 @@ export function createSwarmStoreOmnibox(
       const displayCh = pluginDesc?.id ?? userDesc?.id ?? ch;
       const tid = strOf(body, 'thread_id') || node.id;
       return mk('message', {
-        label: clipOneLine(text, 64),
+        label: clipOneLine(searchPlainText(text), 64),
         description: joinDot(author ? `@${author}` : '', displayCh ? `> ${displayCh}` : '', humanNodeRef(node.id)) || 'Conversation thread',
         category: 'Threads',
         icon: 'message-circle',

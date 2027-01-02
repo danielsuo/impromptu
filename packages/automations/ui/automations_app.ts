@@ -14,6 +14,7 @@ import '@imp/components/icon';
 import '@imp/components/input';
 import '@imp/components/scroll';
 import '@imp/components/select';
+import '@imp/components/skeleton';
 import '@imp/components/state_card';
 import '@imp/components/switch';
 import '@imp/components/tabs';
@@ -225,7 +226,7 @@ export function mountAutomationsView(
 
   const header = mkEl(doc, 'header', 'auto-header');
   const headerStart = mkEl(doc, 'div', 'auto-header-start');
-  const titleEl = mkEl(doc, 'h1', 'auto-title', 'Automations');
+  const titleEl = mkEl(doc, 'h1', 'auto-title auto-sr-only', 'Automations');
   const countEl = mkEl(doc, 'span', 'auto-summary');
   countEl.dataset['part'] = 'summary-count';
   const freshnessEl = mkEl(doc, 'span', 'auto-freshness');
@@ -321,10 +322,10 @@ export function mountAutomationsView(
     const counts = countAutomations(automations);
     countEl.textContent = loaded
       ? `${formatCount(counts.enabled)} enabled · ${formatCount(counts.total)} total`
-      : 'Loading…';
-    const seqPart = asOfSeq !== null ? `seq ${formatCount(asOfSeq)}` : '';
+      : loading ? 'Loading…' : 'Not loaded';
     const livePart = sseConnected ? 'Live' : '';
-    freshnessEl.textContent = [livePart, seqPart].filter(Boolean).join(' · ');
+    freshnessEl.textContent = livePart;
+    freshnessEl.title = asOfSeq !== null ? `Store sequence ${formatCount(asOfSeq)}` : '';
     freshnessEl.dataset['live'] = sseConnected ? 'true' : 'false';
 
     const specs: ReadonlyArray<readonly [AutomationStatusFilter, string, number]> = [
@@ -342,7 +343,7 @@ export function mountAutomationsView(
         chip.setAttribute('selected', '');
         chip.setAttribute('tone', 'accent');
       }
-      chip.textContent = `${label} ${formatCount(n)}`;
+      chip.textContent = loaded ? `${label} ${formatCount(n)}` : label;
       chip.addEventListener('imp-change', () => {
         if (statusFilter !== id) {
           statusFilter = id;
@@ -522,7 +523,13 @@ export function mountAutomationsView(
       const box = mkEl(doc, 'div', 'auto-loading');
       box.dataset['part'] = 'loading';
       box.setAttribute('aria-busy', 'true');
-      box.append(mkEl(doc, 'p', 'auto-muted-note', 'Loading automations…'));
+      for (let i = 0; i < 4; i += 1) {
+        const sk = doc.createElement('imp-skeleton');
+        sk.setAttribute('variant', 'rect');
+        sk.setAttribute('aria-hidden', 'true');
+        box.append(sk);
+      }
+      box.append(mkEl(doc, 'p', 'auto-sr-only', 'Loading automations…'));
       content.replaceChildren(box);
       return;
     }

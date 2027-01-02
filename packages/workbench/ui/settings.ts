@@ -748,6 +748,7 @@ export function countModifiedFields(snapshot: SettingsSnapshot): number {
 /** Middle/start-truncates long config paths while keeping the trailing filename readable. */
 export function formatSettingsPath(path: string, maxChars = 32): string {
   const raw = path.trim();
+  if (raw.startsWith('policy:')) return 'Server settings';
   if (!raw || raw.length <= maxChars) return raw;
   const sep = raw.includes('\\') && !raw.includes('/') ? '\\' : '/';
   const lastSep = raw.lastIndexOf(sep);
@@ -11900,7 +11901,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     el.dataset['fullPath'] = clean;
   };
 
-  const refreshRawIfOpen = async (): Promise<void> => {
+  const refreshRawIfOpen = async (announce = false): Promise<void> => {
     const dlg = rawDialog;
     const code = rawCode;
     const pathLabel = rawPathLabel;
@@ -11910,6 +11911,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       if (!dlg.open || rawDialog !== dlg) return;
       if (pathLabel) setRawPathLabel(pathLabel, raw.file.path || 'config.toml');
       code.code = raw.toml.length > 0 ? raw.toml : '# No user overrides yet (all settings at defaults).\n';
+      if (announce) toast({ title: 'Reloaded config file', tone: 'neutral', durationMs: 1800, document: doc });
     } catch (err) {
       if (!dlg.open || rawDialog !== dlg) return;
       code.code = `# Unable to read config.toml: ${err instanceof Error ? err.message : String(err)}\n`;
@@ -11949,7 +11951,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     refBtn.variant = 'ghost';
     refBtn.dataset['action'] = 'refresh-toml';
     refBtn.textContent = 'Refresh';
-    refBtn.addEventListener('imp-action', () => { void refreshRawIfOpen(); });
+    refBtn.addEventListener('imp-action', () => { void refreshRawIfOpen(true); });
 
     btnGroup.append(copyBtn, refBtn);
     metaRow.append(pathSpan, btnGroup);

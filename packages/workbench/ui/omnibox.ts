@@ -54,6 +54,7 @@ import {
   parsePageSearchQuery,
   scoreOmniboxCandidate,
   scorePageSearchCandidate,
+  searchPlainText,
   settleComposerFocusAfterSend,
   splitSearchTagTokens,
   toggleSearchTagQuery,
@@ -8602,14 +8603,14 @@ export function collectPageSearchItems(
       const key = resolveVirtualKey(raw, i, feed.itemKey);
       const rec = isObjRecord(raw) ? (isObjRecord(raw['message']) ? raw['message'] : raw) : null;
       if (!rec) continue;
-      let body = collapseWs(readStr(rec, 'body') || readStr(rec, 'text') || readStr(rec, 'title') || readStr(rec, 'label'));
+      let body = searchPlainText(readStr(rec, 'body') || readStr(rec, 'text') || readStr(rec, 'title') || readStr(rec, 'label'));
       let author = readStr(rec, 'author');
       const kws: string[] = [key];
       if (!body && Array.isArray(rec['messages']) && rec['messages'].length > 0) {
         const parts: string[] = [];
         for (const m of rec['messages'].slice(0, 6)) {
           if (!isObjRecord(m)) continue;
-          const mb = collapseWs(readStr(m, 'body') || readStr(m, 'text'));
+          const mb = searchPlainText(readStr(m, 'body') || readStr(m, 'text'));
           if (mb) parts.push(mb);
           if (!author) author = readStr(m, 'author');
         }

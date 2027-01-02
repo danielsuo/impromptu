@@ -505,6 +505,18 @@ export function ingestOmniboxItems<T extends OmniboxCandidate & {
   }
 }
 
+/** Drops Markdown syntax so a one-line search result reads as prose. */
+export const searchPlainText = (raw: string): string =>
+  raw
+    .replace(/```[^\n`]*\n?/g, ' ')
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/^[ \t]*\|?[ \t]*:?-{3,}.*$/gm, ' ')
+    .replace(/^[ \t]*(?:#{1,6}|>|[-*+](?:[ \t]+\[[ xX]\])?)[ \t]+/gm, '')
+    .replace(/[ \t]*\|[ \t]*/g, ' ')
+    .replace(/(\*\*|__|~~|`)(?=\S)(.*?\S)\1/g, '$2')
+    .replace(/\s+/g, ' ')
+    .trim();
+
 /** Merges late async provider rows while keeping `0..activeIdx` cursor-stable (§7.2.4). */
 export function mergeAsyncOmniboxRows<T extends OmniboxCandidate>(
   cur: readonly OmniboxRankedRow<T>[],
@@ -524,7 +536,9 @@ export function mergeAsyncOmniboxRows<T extends OmniboxCandidate>(
     const cleanArr = arr.filter((a) => !headIds.has(a.item.id) && !headKeys.has(dedupKeyOf(a.item)));
     const cleanTail = cur.slice(cut).filter((r) => !arrIds.has(r.item.id) && !arrKeys.has(dedupKeyOf(r.item)));
     const prevCat = cur[cut - 1]?.item.category?.trim() || 'Other';
-    const tail = groupAndCapOmniboxResults([...cleanTail, ...cleanArr], { ...opts, maxTotal: Math.max(0, maxTotal - cut) })
+    const grouped = groupAndCapOmniboxResults([...cleanTail, ...cleanArr], { ...opts, maxTotal: Math.max(0, maxTotal - cut) });
+    // Continue the head's last group first, so its heading never appears twice.
+    const tail = [...grouped.filter((r) => r.groupLabel === prevCat), ...grouped.filter((r) => r.groupLabel !== prevCat)]
       .map((r, i) => (i === 0 && r.groupStart && r.groupLabel === prevCat ? { item: r.item, score: r.score, spans: r.spans, groupLabel: prevCat, ...(r.page ? { page: true } : {}) } : r));
     return { rows: [...head, ...tail], resetActive: false };
   }

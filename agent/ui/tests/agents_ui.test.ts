@@ -1764,7 +1764,7 @@ describe('agent/ui behavioral model & transport', () => {
             } as never,
           });
           await flush();
-          assert.ok(rBad.allText().includes('No sessions yet.'), 'corrupt/stale-version payload ignored without throwing');
+          assert.ok(rBad.allText().includes('no saved runtimes are available'), 'corrupt/stale-version payload ignored without throwing');
           mBad.ac.abort();
         }
 
@@ -2180,6 +2180,9 @@ describe('agent/ui behavioral model & transport', () => {
         const rReg = doc.createElement('div');
         doc.body.appendChild(rReg);
 
+        const settle = async (): Promise<void> => {
+          for (let i = 0; i < 50 && rReg.querySelector('[data-testid="agents-loading"]'); i++) await new Promise((r) => { setImmediate(r); });
+        };
         const ac1 = new AbortController();
         aborts.push(ac1);
         const mounted = await reg.mount({
@@ -2190,6 +2193,8 @@ describe('agent/ui behavioral model & transport', () => {
           params: { view: 'runtimes', store: 'default', selfId: 'human:owner', session: '', runtime: '' },
         });
         assert.equal(rReg.children.length, 1, 'agents.runtimes mounts imp-agents-view with host-projected params');
+        assert.equal(rReg.querySelectorAll('[data-testid="agents-loading"]').length, 1, 'shows loading, not an empty state, before the first read');
+        await settle();
         assert.equal(rReg.querySelectorAll('[data-testid="agents-runtime-card"]').length, 1, 'mounted view renders agents-runtime-card');
         mounted.setParams({ view: 'runtimes', store: 'default', selfId: 'human:owner', runtime: 'codex', q: '' });
 
@@ -2206,6 +2211,7 @@ describe('agent/ui behavioral model & transport', () => {
           params: { view: 'runtimes', session: 'sess-1', runtime: 'codex', selfId: 'human:owner' },
         });
         assert.equal(rReg.children.length, 1, 'remount produces exactly one imp-agents-view');
+        await settle();
         assert.equal(rReg.querySelectorAll('[data-testid="agents-runtime-card"]').length, 1, 'remounted view renders agents-runtime-card');
         remounted.unmount();
         assert.equal(rReg.children.length, 0, 'explicit unmount cleans root');

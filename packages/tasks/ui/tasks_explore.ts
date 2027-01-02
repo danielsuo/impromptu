@@ -2895,11 +2895,11 @@ function formatSegBreakdown(ws: WorkstreamView): string {
 
 function formatTerritorySub(terr: ExploreTerritory): string {
   const parts: string[] = [];
-  if (terr.runningCount > 0) parts.push(`${terr.runningCount} run`);
-  if (terr.promotingCount > 0) parts.push(`${terr.promotingCount} prom`);
-  if (terr.mergingCount > 0) parts.push(`${terr.mergingCount} mrg`);
-  if (terr.reviewCount > 0) parts.push(`${terr.reviewCount} rev`);
-  if (terr.queuedCount > 0) parts.push(`${terr.queuedCount} q`);
+  if (terr.runningCount > 0) parts.push(`${terr.runningCount} running`);
+  if (terr.promotingCount > 0) parts.push(`${terr.promotingCount} promoting`);
+  if (terr.mergingCount > 0) parts.push(`${terr.mergingCount} merging`);
+  if (terr.reviewCount > 0) parts.push(`${terr.reviewCount} in review`);
+  if (terr.queuedCount > 0) parts.push(`${terr.queuedCount} queued`);
   if (terr.blockedCount > 0) parts.push(formatTasksBlocked(terr.blockedCount));
   if (parts.length === 0) {
     return `${terr.workstream.done_count}/${terr.workstream.total_count} done`;
@@ -2909,12 +2909,12 @@ function formatTerritorySub(terr: ExploreTerritory): string {
 
 function formatPulseSummary(pulse: ExploreMapPulse, horizon: TasksExploreHorizon, hasFilter: boolean): string {
   const parts: string[] = [`${pulse.openTotal} open`];
-  if (pulse.running > 0) parts.push(`${pulse.running} run`);
-  if (pulse.promoting > 0) parts.push(`${pulse.promoting} prom`);
-  if (pulse.merging > 0) parts.push(`${pulse.merging} mrg`);
-  if (pulse.review > 0) parts.push(`${pulse.review} rev`);
-  if (pulse.queued > 0) parts.push(`${pulse.queued} q`);
-  if (pulse.blocked > 0) parts.push(`${pulse.blocked} blk`);
+  if (pulse.running > 0) parts.push(`${pulse.running} running`);
+  if (pulse.promoting > 0) parts.push(`${pulse.promoting} promoting`);
+  if (pulse.merging > 0) parts.push(`${pulse.merging} merging`);
+  if (pulse.review > 0) parts.push(`${pulse.review} in review`);
+  if (pulse.queued > 0) parts.push(`${pulse.queued} queued`);
+  if (pulse.blocked > 0) parts.push(`${pulse.blocked} blocked`);
   if (horizon !== 'now' && pulse.landedInWindow > 0) {
     parts.push(`+${pulse.landedInWindow} landed`);
   }
@@ -3099,7 +3099,7 @@ function renderFlowLens(
     doc,
     'span',
     'imp-tasks-explore-pulse-text',
-    `${flow.gateCount} gate${flow.gateCount === 1 ? '' : 's'} \u00b7 ${flow.heldCount} held \u00b7 ${flow.openEdgeCount} open edge${flow.openEdgeCount === 1 ? '' : 's'} (${flow.cutEdgeCount} cut)`,
+    `${flow.gateCount} blocking ${flow.gateCount === 1 ? 'task' : 'tasks'} \u00b7 ${flow.heldCount} waiting \u00b7 ${flow.openEdgeCount} open ${flow.openEdgeCount === 1 ? 'dependency' : 'dependencies'}`,
   );
   const sumRight = mkTaskEl(doc, 'div', 'imp-tasks-flow-summary-actions');
 
@@ -3402,7 +3402,7 @@ function renderFlowLens(
     rootKids.push(indSec);
   }
 
-  const hint = mkTaskEl(doc, 'div', 'imp-tasks-explore-legend', 'Tap gate \u2192 count to simulate \u00b7 tap any task for Task Compass');
+  const hint = mkTaskEl(doc, 'div', 'imp-tasks-explore-legend', 'Select a \u2192 count to simulate finishing that task \u00b7 select a task to see its dependencies');
   hint.dataset['part'] = 'flow-hint';
   rootKids.push(hint);
 
@@ -5058,9 +5058,9 @@ export function renderExploreView(host: ExploreRenderHost): 'content' | 'empty' 
     el.className = 'imp-tasks-explore-legend';
     el.dataset['part'] = 'explore-legend';
     const items: ReadonlyArray<readonly [string, string]> = [
-      ['in_progress', 'run'],
-      ['approved', 'promote/merge'],
-      ['in_review', 'review'],
+      ['in_progress', 'running'],
+      ['approved', 'promoting/merging'],
+      ['in_review', 'in review'],
       ['todo', 'queued'],
       ['blocked', 'blocked'],
       ['done', 'done'],
@@ -5073,7 +5073,7 @@ export function renderExploreView(host: ExploreRenderHost): 'content' | 'empty' 
       item.append(dot, doc.createTextNode(lbl));
       el.append(item);
     }
-    el.append(mkTaskEl(doc, 'span', 'imp-tasks-legend-hint', 'tap row to expand'));
+    el.append(mkTaskEl(doc, 'span', 'imp-tasks-legend-hint', 'select a row to expand'));
   });
   rootKids.push(legend);
 

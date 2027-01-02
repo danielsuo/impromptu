@@ -16,6 +16,7 @@ import { confirmGate, defineConfirmGate } from '@imp/components/confirm_gate';
 import { ImpElement, defineComponent } from '@imp/components/element';
 import { type StickySectionsHandle, attachStickySections } from '@imp/components/section';
 import { type ImpSelect, type SelectOption, defineSelect } from '@imp/components/select';
+import { defineSkeleton } from '@imp/components/skeleton';
 import { type WorkingToastScope, createWorkingToasts } from '@imp/components/toast';
 import {
   AGENTS_OFFLINE_CODE,
@@ -362,6 +363,7 @@ function createAgentsCtrl(host: HTMLElement, getSig: () => AbortSignal | null | 
   let lastRevert: FileRevertOutcome | null = null, notice: NoticeState = null;
   let toasts: WorkingToastScope | null = null;
   let seq = 0, mutGen = 0, prunedGen = 0, epoch = 0, purgeEpoch = 0, refreshSeq = 0, loadCount = 0;
+  let loadTried = false;
   let netSettled = false, hasHydrated = false, cacheStale = false;
   let cacheCfg: AgentsCacheConfig = {};
   let sse: EventSourceLike | null = null, sseAbort: AbortController | null = null;
@@ -460,6 +462,7 @@ function createAgentsCtrl(host: HTMLElement, getSig: () => AbortSignal | null | 
     setupTouched = false;
     netSettled = false;
     hasHydrated = false;
+    loadTried = false;
     cacheStale = false;
     closeSse();
   };
@@ -599,7 +602,9 @@ function createAgentsCtrl(host: HTMLElement, getSig: () => AbortSignal | null | 
   const acts = (...kids: Kid[]): HTMLDivElement => div('ag-setup-row-actions', ...kids);
   const code = (t: string, cls = 'ag-code', a?: Attrs): HTMLElement => el('code', cls, t, a);
   const muted = (t: string, tag: 'span' | 'p' = 'span'): HTMLElement => el(tag, 'ag-muted', t);
-  const noteP = (t: string, a?: Attrs): HTMLParagraphElement => el('p', 'ag-row-note', t, a);
+  /** Plugin help text marks commands with backticks; show those as code. */
+  const noteP = (t: string, a?: Attrs, cls = 'ag-row-note'): HTMLParagraphElement =>
+    el('p', cls, undefined, a, ...t.split(/`([^`]+)`/).map((s, i) => (i % 2 ? code(s) : s)));
   const pill = (lbl: string, tone: StatusTone, extra = ''): HTMLSpanElement =>
     el('span', extra ? `ag-pill ${extra}` : 'ag-pill', lbl, { 'data-tone': tone });
   const extLink = (lbl: string, href?: string, tid?: string): HTMLAnchorElement | null => {
@@ -781,6 +786,7 @@ function createAgentsCtrl(host: HTMLElement, getSig: () => AbortSignal | null | 
       : Promise.resolve(false);
     if (offline()) {
       await l2Promise;
+      loadTried = true;
       if (!stale()) render();
       return;
     }
@@ -831,6 +837,7 @@ function createAgentsCtrl(host: HTMLElement, getSig: () => AbortSignal | null | 
       if (!stale()) setLoadErr(err);
     } finally {
       loadCount = Math.max(0, loadCount - 1);
+      if (!s?.aborted) loadTried = true;
       if (!s?.aborted && (rSeq === refreshSeq || !loadCount)) render();
     }
   };
@@ -1000,7 +1007,7 @@ function createAgentsCtrl(host: HTMLElement, getSig: () => AbortSignal | null | 
     const drawer = box(
       'div', 'ag-setup-drawer', { 'data-testid': 'runtime-setup-panel' },
       off && noteP(`Offline — actions disabled (${AGENTS_OFFLINE_CODE}).`, { 'data-testid': 'setup-offline-note', 'data-code': AGENTS_OFFLINE_CODE }),
-      rep.next_action && el('p', 'ag-setup-next', rep.next_action),
+      rep.next_action && noteP(rep.next_action, undefined, 'ag-setup-next'),
       bins.length > 0 && sGrp(
         rep.require_any_binary ? 'CLI Binaries (any one satisfies runtime)' : 'CLI Binaries',
         bins.map((bin) => {
@@ -1361,8 +1368,7 @@ function createAgentsCtrl(host: HTMLElement, getSig: () => AbortSignal | null | 
         'aria-label': running ? 'Steer active turn' : 'Prompt input', 'data-testid': 'session-prompt-input',
       });
       ta.value = promptDraft;
-      ta.addEventListener('input', () => { promptDraft = ta.value; });
-      pane.append(div('ag-composer', ta, ab('primary', running ? 'Steer' : 'Send', () => {
+      const send = ab('primary', running ? 'Steer' : 'Send', () => {
         const raw = promptDraft, prompt = raw.trim();
         if (!prompt) return;
         void runAction(pKey, running ? 'Sending steer…' : 'Sending prompt…', () =>
@@ -1370,7 +1376,9 @@ function createAgentsCtrl(host: HTMLElement, getSig: () => AbortSignal | null | 
           okTitle: 'Prompt sent.', ov: [pKey, { b: running ? 'Steer' : 'User', p: prompt, raw }], drop: true,
           apply: () => { promptDraft = ''; }, rollback: () => restoreDraft(raw),
         });
-      }, 'session-prompt-submit', { key: pKey, busy: running ? 'Steering…' : 'Sending…' }, '')));
+      }, 'session-prompt-submit', { key: pKey, busy: running ? 'Steering…' : 'Sending…', disabled: !promptDraft.trim() }, '');
+      ta.addEventListener('input', () => { promptDraft = ta.value; send.disabled = busy.has(pKey) || !promptDraft.trim(); });
+      pane.append(div('ag-composer', ta, send));
     }
 
     const revKey = `revert:${sid}`, byId = new Map(fileCheckpoints.map((f) => [f.checkpoint_id, f])), sCps = new Map((sess.checkpoints ?? []).map((c) => [c.checkpoint_id, c]));
@@ -1403,6 +1411,22 @@ function createAgentsCtrl(host: HTMLElement, getSig: () => AbortSignal | null | 
     return pane;
   };
 
+  const renderLoading = (): HTMLElement => {
+    defineSkeleton();
+    return box('div', 'ag-loading', { 'aria-busy': 'true', 'data-testid': 'agents-loading' }, ...[0, 1, 2].map(() => {
+      const sk = doc().createElement('imp-skeleton');
+      sk.setAttribute('variant', 'rect');
+      sk.setAttribute('aria-hidden', 'true');
+      return sk;
+    }));
+  };
+  const renderUnavailable = (): HTMLElement =>
+    box(
+      'section', 'ag-card', { 'aria-label': 'Runtimes unavailable', 'data-testid': 'agents-unavailable' },
+      el('p', 'ag-empty-copy', offline() ? 'You are offline and no saved runtimes are available.' : 'Runtimes and sessions have not loaded.'),
+      acts(ab('secondary', 'Retry', () => { void refreshAll(); render(); }, 'agents-retry')),
+    );
+
   const render = (): void => {
     const d = doc();
     if (!d) return;
@@ -1426,11 +1450,13 @@ function createAgentsCtrl(host: HTMLElement, getSig: () => AbortSignal | null | 
     const counts = new Map<string, number>();
     for (const it of interactions) counts.set(it.session_id, (counts.get(it.session_id) ?? 0) + 1);
 
+    // Until the first load settles, counts and empty copy would report data nobody has read yet.
+    const ready = hasHydrated, pending = loading || !loadTried;
     const wrap = div(
       'ag-wrap',
       box(
         'header', 'ag-header', undefined,
-        div('ag-header-titles', el('h1', 'ag-title', 'Agent Runtimes'), el('p', 'ag-subtitle', parts.join(' · '))),
+        div('ag-header-titles', el('h1', 'ag-title ag-sr-only', 'Agent Runtimes'), el('p', 'ag-subtitle', ready ? parts.join(' · ') : pending ? 'Loading runtimes…' : 'Runtimes unavailable')),
         div('ag-header-actions', pend > 0 && pill(`${pend} needs input`, 'warn'), ab('ghost', loading ? 'Refreshing…' : 'Refresh', () => { void refreshAll(); render(); }, 'agents-refresh', { disabled: loading, ...(loading ? { attrs: { 'aria-busy': 'true' } } : {}) }, '')),
       ),
       n && box(
@@ -1438,12 +1464,13 @@ function createAgentsCtrl(host: HTMLElement, getSig: () => AbortSignal | null | 
         el('span', 'ag-notice-text', n.text),
         ab('ghost', 'Dismiss', () => { notice = null; render(); }, undefined, { attrs: { 'aria-label': 'Dismiss notice' } }, 'xs'),
       ),
-      box(
+      ready && box(
         'section', 'ag-quota-strip', { 'aria-label': 'Unified quota buckets', 'data-testid': 'agents-quota-strip' },
-        ...(pills.length ? pills.map(renderQuotaPill) : [div('ag-quota-empty', el('span', 'ag-quota-label', 'Quota'), muted('No active quota buckets yet — usage appears by effective_bucket_key.'))]),
+        ...(pills.length ? pills.map(renderQuotaPill) : [div('ag-quota-empty', el('span', 'ag-quota-label', 'Quota'), muted('No active quota buckets yet — usage appears after the first session runs.'))]),
       ),
-      renderPicker(unlistedRts),
-      div(
+      !ready && (pending ? renderLoading() : renderUnavailable()),
+      ready && renderPicker(unlistedRts),
+      ready && div(
         'ag-workspace',
         box(
           'aside', 'ag-card ag-sessions-rail', { 'aria-label': 'Agent sessions', 'data-testid': 'agents-session-list', 'data-imp-sticky-section': '1' },
