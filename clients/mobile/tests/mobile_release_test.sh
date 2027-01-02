@@ -628,7 +628,9 @@ for path, build_job, rel_job, touched in specs:
             s for s in jobs["testflight"]["steps"]
             if s.get("uses", "").startswith("actions/cache/save@")
         )
-        assert "pre_archive_supersede.outputs.superseded != 'true'" in save_step["if"]
+        assert "steps.rust_cache.outputs.cache-hit != 'true'" in save_step["if"]
+        assert "check-superseded" in yaml.safe_dump(jobs["build-and-test"])
+        assert "check-superseded" not in tf_dump, "a started TestFlight build must finish, not be skipped"
         for needle in (
             "v1-tsc-6.0.3-",
             "v1-mobile-rust-deps-",
