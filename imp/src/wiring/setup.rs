@@ -269,6 +269,9 @@ pub(crate) fn build_bootstrap_opts<'a>(opts: BootstrapBuildOpts<'a>) -> PluginHe
         bin_name: bin,
         cfg_path: cfg,
         store_path: w.resolved_store_path.as_deref(),
+        scope_bound: w.store.as_ref().is_some_and(|s| {
+            crate::swarm_store_host::recover_host_swarm_store(s).scope_token().is_some()
+        }),
         store_socket: w.store_socket.as_deref(),
         state_dir_path: dir,
         session: sess,

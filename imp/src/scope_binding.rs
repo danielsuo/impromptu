@@ -38,6 +38,10 @@ pub const TRUSTED_SCOPE_ID: &str = "scope_id";
 /// `crate::runtime::child_spawner` (even under wildcard passthrough).
 pub const STORE_SCOPE_TOKEN_ENV: &str = "IMP_STORE_SCOPE_TOKEN";
 
+/// Marks a plugin launched for a scope-bound turn. Carries no secret: it only tells the built-in
+/// plugin table to withhold direct Store access.
+pub(crate) const SCOPE_BOUND_TURN_ENV: &str = "IMP_SCOPE_BOUND_TURN";
+
 /// Default short-lived lifetime (1 hour) for Runner-minted and CLI-minted `ScopeToken`s.
 pub const DEFAULT_TURN_SCOPE_TTL_SECS: u64 = 3_600;
 

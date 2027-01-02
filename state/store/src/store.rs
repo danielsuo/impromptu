@@ -3139,6 +3139,10 @@ impl StoreBackend for Store {
         self.backend.is_remote_rpc()
     }
 
+    fn is_scope_bound(&self) -> bool {
+        self.scope_token.is_some() || self.backend.is_scope_bound()
+    }
+
     fn simulate_scratch(
         &self,
         known_tables: &[TableSpec],
@@ -3398,6 +3402,10 @@ impl StoreBackend for HookedStoreBackend {
 
     fn is_remote_rpc(&self) -> bool {
         <Store as StoreBackend>::is_remote_rpc(&self.0)
+    }
+
+    fn is_scope_bound(&self) -> bool {
+        <Store as StoreBackend>::is_scope_bound(&self.0)
     }
 
     fn simulate_scratch(
