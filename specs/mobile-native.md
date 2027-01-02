@@ -1198,8 +1198,12 @@ Response (`200 OK`):
     `{ "grant_type": "refresh_token", "refresh_token": "<token>" }` and
     atomically rotates both tokens. Allow a 10s idempotent grace window for the
     immediately preceding refresh token (mobile drop mid-response), caching the
-    newly minted pair in memory only (never persisted in plaintext); any replay
-    outside that window revokes the entire `device_id` immediately.
+    newly minted pair in memory only (never persisted in plaintext). After that
+    window, the immediately preceding token may be exchanged again only while
+    its replacement access/refresh pair has never been used (the response was
+    lost); this mints a fresh pair and retires the unused one. The first use of
+    the replacement ends the allowance durably. Any other replay revokes the
+    entire `device_id` immediately.
 -   **Session-cookie bridge (`POST /api/auth/session`):** Called by native code
     with `Authorization: Bearer <access_token>`. Returns `Set-Cookie:
     imp_ui_session=<opaque>; HttpOnly; SameSite=Lax; Path=<base_path|/>;
