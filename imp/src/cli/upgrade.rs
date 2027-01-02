@@ -7,21 +7,23 @@ use crate::cli::style::{
 };
 use crate::cli::OutputFormat;
 use crate::supervise::{
-    build_upgrade_status_snapshot, cleanup_staging_slot_dir, duration_to_ms,
-    ensure_initial_slot_seeded_from, env_release_base_url, fetch_latest_release_tag_from_base_url,
-    is_release_channel_without_custom_updater, is_slot_quarantined, load_layout_upgrade_config,
-    normalize_release_tag, now_epoch_ms, probe_release_base_url_for_version, read_slot_manifest,
-    read_slot_symlink, resolve_candidate_source_for_config, resolve_cli_sync_target,
-    resolve_fast_cargo_build_async, resolve_release_base_url, rollback_to_lkg,
-    run_standalone_self_update, scrub_update_log_line_ansi, send_supervise_request,
-    stage_candidate_into_slot_timed, stage_release_channel_archive, strip_ansi_sequences,
-    sync_cli_binary_to_current_slot, verify_staged_slot_canary, CanaryCheckOpts, CandidateSource,
-    CandidateSourceInput, CliBinSyncReport, CliBinSyncStatus, FastCargoBuild,
-    ReleaseChannelDownloadSpec, SelfUpdateLeaseGuard, SelfUpdateOpts, SelfUpdateOutcome,
-    StepEmitter, StepStatus, StepTiming, SuperviseLayout, SuperviseRequest, UpdateStageEvent,
-    UpdateStageKind, UpdateStepSignal, DEFAULT_BUILD_TIMEOUT, DEFAULT_CANARY_TIMEOUT,
-    DEFAULT_LEASE_RENEW_INTERVAL, DEFAULT_SELF_UPDATE_LEASE_TTL_MS, ENV_IMP_INSTALL_DIR,
-    INITIAL_SLOT_ID, RELEASE_CHECK_TIMEOUT,
+    apply_fast_cargo_tuning, build_upgrade_status_snapshot, cleanup_staging_slot_dir,
+    duration_to_ms, ensure_initial_slot_seeded_from, env_release_base_url,
+    fetch_latest_release_tag_from_base_url, has_command_updater,
+    is_external_binary_drifted_from_current_slot, is_release_channel_without_custom_updater,
+    is_slot_quarantined, load_layout_upgrade_config, normalize_release_tag, now_epoch_ms,
+    probe_release_base_url_for_version, read_slot_manifest, read_slot_symlink,
+    resolve_candidate_source_for_config, resolve_cli_sync_target, resolve_fast_cargo_build_async,
+    resolve_release_base_url, rollback_to_lkg, run_standalone_self_update,
+    scrub_update_log_line_ansi, send_supervise_request, stage_candidate_into_slot_timed,
+    stage_release_channel_archive, strip_ansi_sequences, sync_active_slot_from_binary,
+    sync_cli_binary_to_current_slot, sync_slot_id_for_rev, updater_reload_target,
+    verify_staged_slot_canary, CanaryCheckOpts, CandidateSource, CandidateSourceInput,
+    CliBinSyncReport, CliBinSyncStatus, FastCargoBuild, ReleaseChannelDownloadSpec,
+    SelfUpdateLeaseGuard, SelfUpdateOpts, SelfUpdateOutcome, StepEmitter, StepStatus, StepTiming,
+    SuperviseLayout, SuperviseRequest, UpdateStageEvent, UpdateStageKind, UpdateStepSignal,
+    DEFAULT_BUILD_TIMEOUT, DEFAULT_CANARY_TIMEOUT, DEFAULT_LEASE_RENEW_INTERVAL,
+    DEFAULT_SELF_UPDATE_LEASE_TTL_MS, ENV_IMP_INSTALL_DIR, INITIAL_SLOT_ID, RELEASE_CHECK_TIMEOUT,
 };
 use clap::{Args, Subcommand};
 use impromptu_core::lock_or_recover;
@@ -2278,24 +2280,10 @@ async fn run_upgrade_sync(
     let mut report = if let Some(candidate) = cand {
         let stderr_theme = tracker.theme();
         let color = should_color_upgrade(as_json, stderr_theme);
-        let has_cmd_updater = matches!(
-            cfg.updater,
-            Some(UpdaterConfig::SourceBuild { .. } | UpdaterConfig::Command { .. })
-        ) || (cfg.updater.is_none() && cfg.apply_cmd.is_some());
-        let (active_runner, tuning) = if has_cmd_updater {
+        let (active_runner, tuning) = if has_command_updater(&cfg) {
             let tuning = resolve_fast_cargo_build_async(color).await;
             let mut tuned_cfg = cfg.clone();
-            match &mut tuned_cfg.updater {
-                Some(UpdaterConfig::SourceBuild { argv, .. } | UpdaterConfig::Command { argv }) => {
-                    *argv = tuning.apply_to_command_argv(argv);
-                }
-                None => {
-                    if let Some(ref mut argv) = tuned_cfg.apply_cmd {
-                        *argv = tuning.apply_to_command_argv(argv);
-                    }
-                }
-                _ => {}
-            }
+            apply_fast_cargo_tuning(&mut tuned_cfg, &tuning);
             let tuned_runner = build_oss_pipeline(&tuned_cfg).ok_or_else(|| {
                 "no [upgrade] pipeline configured (or [upgrade].enabled = false)".to_string()
             })?;
@@ -2365,10 +2353,23 @@ async fn run_upgrade_sync(
         UpgradeReloadStatus::NotRunning
     };
     let mut probed_supervisor = false;
-    let resolved_layout = (report.changed && !report.deferred_busy)
+    let mut synced_slot: Option<String> = None;
+    let explicit_reload_target = updater_reload_target(&cfg).map(Path::to_path_buf);
+    let can_auto_sync_slot =
+        !report.deferred_busy && reload_status != UpgradeReloadStatus::Reloaded && cfg.autoreload.is_none();
+    let resolved_layout = (!report.deferred_busy
+        && (report.changed || (can_auto_sync_slot && explicit_reload_target.is_some())))
         .then(|| SuperviseLayout::resolve(cfg_path, store_path, data_dir, None).ok())
         .flatten();
     let sync_target_bin = resolved_layout.as_ref().and_then(|layout| {
+        if let Some(ref target) = explicit_reload_target {
+            if target.is_file() {
+                return Some(target.clone());
+            }
+        }
+        if !report.changed {
+            return None;
+        }
         let install_dir_env = std::env::var_os(ENV_IMP_INSTALL_DIR).map(PathBuf::from);
         let current_exe = std::env::current_exe().ok();
         let argv0 = std::env::args_os().next().map(PathBuf::from);
@@ -2380,47 +2381,135 @@ async fn run_upgrade_sync(
             install_dir_env.as_deref(),
         )
     });
-    if report.changed && !report.deferred_busy && !report.reloaded {
-        if let Some(ref layout) = resolved_layout {
-            if read_slot_symlink(&layout.current_slot_link()).ok().flatten().as_deref()
-                == Some(INITIAL_SLOT_ID)
-            {
-                if let Some(ref updated_bin) = sync_target_bin {
-                    if updated_bin.is_file() {
+    if can_auto_sync_slot {
+        if let (Some(ref layout), Some(ref updated_bin)) = (&resolved_layout, &sync_target_bin) {
+            if updated_bin.is_file() {
+                if let Some(cur_slot) = read_slot_symlink(&layout.current_slot_link())? {
+                    let drifted = is_external_binary_drifted_from_current_slot(layout, updated_bin)?;
+                    if report.changed || drifted {
                         tracker.begin(
                             "reload",
                             "Syncing slot and reloading server",
                             "Synced slot and reloaded server",
                         );
-                        if let Err(err) = ensure_initial_slot_seeded_from(layout, updated_bin) {
-                            tracker.finish_active(StepStatus::Failed, None);
-                            return Err(err);
-                        }
-                        // Pass `as_json = true` to suppress a competing `Spinner` inside
-                        // `reload_live_supervisor_if_running` while `tracker` owns the line.
-                        let reload = run_with_ctrl_c(&tracker, async {
-                            Ok(reload_live_supervisor_if_running(layout, true).await)
-                        })
-                        .await?;
-                        probed_supervisor = true;
-                        if let Some(err) = reload.error {
-                            tracker.finish_active(StepStatus::Failed, None);
-                            return Err(format!(
-                                "upgrade sync applied, but reloading live triad failed: {err}"
-                            ));
-                        }
-                        if reload.reloaded {
-                            report.reloaded = true;
-                            reload_status = UpgradeReloadStatus::Reloaded;
-                            tracker.finish_active(StepStatus::Ok, None);
-                        } else if reload.restart_required {
-                            reload_status = UpgradeReloadStatus::RestartRequired;
-                            tracker.finish_active(
-                                StepStatus::Ok,
-                                Some("Synced slot (restart required)"),
-                            );
+                        if cur_slot == INITIAL_SLOT_ID {
+                            if let Err(err) = ensure_initial_slot_seeded_from(layout, updated_bin) {
+                                tracker.finish_active(StepStatus::Failed, None);
+                                return Err(err);
+                            }
+                            synced_slot = Some(INITIAL_SLOT_ID.to_string());
+                            // Pass `as_json = true` to suppress a competing `Spinner` inside
+                            // `reload_live_supervisor_if_running` while `tracker` owns the line.
+                            let reload = run_with_ctrl_c(&tracker, async {
+                                Ok(reload_live_supervisor_if_running(layout, true).await)
+                            })
+                            .await?;
+                            probed_supervisor = true;
+                            if let Some(err) = reload.error {
+                                tracker.finish_active(StepStatus::Failed, None);
+                                return Err(format!(
+                                    "upgrade sync applied, but reloading live triad failed: {err}"
+                                ));
+                            }
+                            if reload.reloaded {
+                                report.reloaded = true;
+                                reload_status = UpgradeReloadStatus::Reloaded;
+                                tracker.finish_active(StepStatus::Ok, None);
+                            } else if reload.restart_required {
+                                reload_status = UpgradeReloadStatus::RestartRequired;
+                                tracker.finish_active(
+                                    StepStatus::Ok,
+                                    Some("Synced slot (restart required)"),
+                                );
+                            } else {
+                                tracker.finish_active(StepStatus::Ok, Some("Synced active slot"));
+                            }
+                        } else if drifted {
+                            let supervisor_live = send_supervise_request(
+                                &layout.supervise_sock,
+                                &SuperviseRequest::Status,
+                            )
+                            .await
+                            .is_ok_and(|r| r.ok);
+                            probed_supervisor = true;
+                            if supervisor_live {
+                                let slot_id = sync_slot_id_for_rev(
+                                    layout,
+                                    report.new_rev.as_deref(),
+                                    now_epoch_ms(),
+                                );
+                                let req = SuperviseRequest::ApplyUpdate {
+                                    slot_id: Some(slot_id.clone()),
+                                    staging_dir: None,
+                                    bin_path: Some(updated_bin.clone()),
+                                    ui_dir: None,
+                                    repo_dir: None,
+                                    target_rev: report.new_rev.clone(),
+                                    expected_version: None,
+                                    soak_secs: None,
+                                    force,
+                                };
+                                let resp = match run_with_ctrl_c(
+                                    &tracker,
+                                    send_supervise_request(&layout.supervise_sock, &req),
+                                )
+                                .await
+                                {
+                                    Ok(r) => r,
+                                    Err(err) => {
+                                        tracker.finish_active(StepStatus::Failed, None);
+                                        return Err(format!(
+                                            "upgrade sync applied, but applying slot via live supervisor failed: {err}"
+                                        ));
+                                    }
+                                };
+                                if !resp.ok {
+                                    let err = resp.error.unwrap_or_else(|| match resp.update_outcome {
+                                        Some(SelfUpdateOutcome::RolledBack {
+                                            failed_slot,
+                                            restored_slot,
+                                            reason,
+                                            ..
+                                        }) => format!(
+                                            "rolled back slot '{failed_slot}' to '{restored_slot}': {reason}"
+                                        ),
+                                        _ => "supervisor apply_update failed".into(),
+                                    });
+                                    tracker.finish_active(StepStatus::Failed, None);
+                                    return Err(format!(
+                                        "upgrade sync applied, but applying slot via live supervisor failed: {err}"
+                                    ));
+                                }
+                                if let Err(err) = sync_cli_binary_to_current_slot(layout, cfg_path) {
+                                    tracker.finish_active(StepStatus::Failed, None);
+                                    return Err(err);
+                                }
+                                synced_slot = Some(resp.active_slot.unwrap_or(slot_id));
+                                report.reloaded = true;
+                                reload_status = UpgradeReloadStatus::Reloaded;
+                                tracker.finish_active(StepStatus::Ok, None);
+                            } else {
+                                match sync_active_slot_from_binary(
+                                    layout,
+                                    updated_bin,
+                                    report.new_rev.as_deref(),
+                                    cfg.retain_slots,
+                                ) {
+                                    Ok(slot) => {
+                                        synced_slot = slot;
+                                        tracker.finish_active(
+                                            StepStatus::Ok,
+                                            Some("Synced active slot"),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        tracker.finish_active(StepStatus::Failed, None);
+                                        return Err(err);
+                                    }
+                                }
+                            }
                         } else {
-                            tracker.finish_active(StepStatus::Ok, Some("Synced active slot"));
+                            tracker.finish_active(StepStatus::Ok, Some("Active slot already current"));
                         }
                     }
                 }
@@ -2449,10 +2538,26 @@ async fn run_upgrade_sync(
     let total_elapsed_ms = duration_to_ms(total_elapsed);
     if as_json {
         let mut val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+        if let (Some(slot), Some(obj)) = (&synced_slot, val.as_object_mut()) {
+            obj.insert("slot_synced".into(), json!(slot));
+        }
         attach_timing_json(&mut val, &steps, total_elapsed_ms);
         super::style::print_json(&val)?;
     } else if !report.changed {
-        println!("{}", super::style::Theme::stdout().ok_line("upgrade sync: up-to-date"));
+        if let Some(ref slot) = synced_slot {
+            let state = match reload_status {
+                UpgradeReloadStatus::Reloaded => "reloaded",
+                UpgradeReloadStatus::RestartRequired => "restart required",
+                UpgradeReloadStatus::NotRunning => "not running",
+            };
+            println!(
+                "{}",
+                super::style::Theme::stdout()
+                    .ok_line(&format!("upgrade sync: synced active slot {slot} ({state})"))
+            );
+        } else {
+            println!("{}", super::style::Theme::stdout().ok_line("upgrade sync: up-to-date"));
+        }
     } else if report.deferred_busy {
         let t = super::style::Theme::stdout();
         println!(
@@ -2493,7 +2598,10 @@ async fn run_upgrade_sync(
                 ))
             );
         } else {
-            println!("upgrade sync: applied rev={rev} reloaded={}", report.reloaded);
+            println!(
+                "upgrade sync: applied rev={rev} reloaded={}",
+                reload_status == UpgradeReloadStatus::Reloaded
+            );
         }
         let binary_size_bytes = match &cfg.updater {
             Some(UpdaterConfig::SourceBuild { reload_target: Some(p), .. }) => {

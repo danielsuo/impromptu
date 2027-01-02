@@ -776,6 +776,9 @@ fn apply_install_metadata(
     let has_explicit_detector = cfg.detector.is_some() || cfg.check_cmd.is_some();
     match meta.channel {
         InstallChannel::Release => {
+            if explicit_channel && cfg.channel == InstallChannel::Head.as_str() {
+                return;
+            }
             if !explicit_channel {
                 cfg.channel = InstallChannel::Release.as_str().into();
             }
@@ -791,7 +794,9 @@ fn apply_install_metadata(
             }
         }
         InstallChannel::Head => {
-            if cfg.is_release_artifact_mode() {
+            if cfg.is_release_artifact_mode()
+                || (explicit_channel && cfg.channel == InstallChannel::Release.as_str())
+            {
                 return;
             }
             if !explicit_channel {

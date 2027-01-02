@@ -52,8 +52,18 @@ const OFFLINE_MSG = 'Unavailable offline';
 const REDACTED = '<redacted>';
 const ROLLBACK_CLI_HINT = 'Manual rollback required: run `imp upgrade rollback`.';
 const HOST_COMMAND_TARGET = 'agent:lead';
+const LEAD_ACTOR_LEASE_NODE_ID = 'lease:actor:lead';
+// Covers colocated `imp ui`'s 10s fallback poll plus commit/claim latency before failing fast.
+const UPGRADE_APPLY_CLAIM_TIMEOUT_MS = 20_000;
 const UPGRADE_APPLY_TIMEOUT_MS = 300_000;
 const UPGRADE_APPLY_WAIT_MS = 310_000;
+// Matches `MAX_COMMAND_TIMEOUT_MS` (600s) for `head`-channel source builds.
+const UPGRADE_APPLY_SOURCE_TIMEOUT_MS = 600_000;
+const UPGRADE_APPLY_SOURCE_WAIT_MS = 615_000;
+const UPGRADE_APPLY_POLL_INTERVAL_MS = 1_000;
+const TERMINAL_COMMAND_STATUSES = new Set(['succeeded', 'failed', 'expired', 'cancelled']);
+const ACTIVE_COMMAND_STATUSES = new Set(['claimed', 'running']);
+const GENERIC_HOST_TIMEOUT_RE = /timed out waiting for the host agent/i;
 const MAX_ERROR_LOG_LINES = 64;
 
 const PEM_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
@@ -310,12 +320,27 @@ export interface UnifiedUpdateController {
   refreshPrompt(): void;
 }
 
+/** Progress snapshot emitted once a host agent claims or starts running `upgrade.apply`. */
+export interface ApplyServerUpdateProgress {
+  readonly status: 'claimed' | 'running';
+  readonly claimedBy?: string;
+  readonly elapsedMs: number;
+}
+
 export interface ApplyServerUpdateRequest {
   readonly targetRev?: string | null;
   readonly force?: boolean;
   readonly mode?: UpdateSourceMode;
   readonly expectedVersion?: string | null;
   readonly approvedBy?: string | null;
+  readonly onProgress?: (info: ApplyServerUpdateProgress) => void;
+}
+
+/** Optional timing overrides for Direct-Store `upgrade.apply` claim and execution waits. */
+export interface HttpVersionsApiOptions {
+  readonly claimTimeoutMs?: number;
+  readonly applyWaitTimeoutMs?: number;
+  readonly pollIntervalMs?: number;
 }
 
 export interface ApplyPackageUpdateRequest {
@@ -1127,9 +1152,16 @@ function formatServerRevPair(s: Pick<ServerUpdateCatalogEntry, 'currentVersion' 
 function formatServerRangeLabel(s: Pick<ServerUpdateCatalogEntry, 'currentVersion' | 'currentRev' | 'availableVersion' | 'availableRev' | 'sourceKind'>): string {
   const { cur, next } = formatServerRevPair(s);
   const revPair = `${cur} \u2192 ${next}`;
+  const availIsRev = Boolean(
+    s.availableVersion && (
+      (s.availableRev && s.availableVersion === s.availableRev)
+      || LONG_HEX_RE.test(s.availableVersion.trim())
+    ),
+  );
   if (
     s.currentVersion &&
     s.availableVersion &&
+    !availIsRev &&
     s.currentVersion !== s.availableVersion &&
     (s.currentVersion !== cur || s.availableVersion !== next)
   ) {
@@ -1663,6 +1695,19 @@ export function createUnifiedUpdateController(opts: UnifiedUpdateControllerOptio
         activeRun = null;
         restartSignal = false;
       }
+      commit();
+      return;
+    }
+    if (kind === 'upgrade_deferred') {
+      const msg = isRec(payload) ? cleanStr(payload['message'], 280) : null;
+      if (isRec(payload) && Array.isArray(payload['logs'])) {
+        for (const l of payload['logs']) if (typeof l === 'string') pushLog(l, 'staging', activeRun?.runId ?? null, nowFn());
+      }
+      if (msg) pushLog(`[staging] ${msg}`, 'staging', activeRun?.runId ?? null, nowFn());
+      stage = null;
+      activeRun = null;
+      restartSignal = false;
+      lastError = null;
       commit();
       return;
     }
@@ -2555,8 +2600,252 @@ async function resolveDirectApprover(
   return normalizeHumanApprover(authPrincipal ?? t);
 }
 
+type DirectStoreCtx = NonNullable<Awaited<ReturnType<typeof resolveDirectStore>>>;
+
+interface CommandNodeSnapshot {
+  readonly status: string | undefined;
+  readonly claimedBy: string | undefined;
+  readonly version: number | null;
+  readonly body: Record<string, unknown> | null;
+  readonly bodyTruncated: boolean;
+}
+
+function formatWaitDuration(ms: number): string {
+  const secs = Math.max(1, Math.round(ms / 1000));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.round(secs / 60);
+  return `${mins} min`;
+}
+
+function sleepWithAbort(ms: number, sig?: AbortSignal): Promise<void> {
+  if (sig?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  return new Promise((resolve, reject) => {
+    const tm = setTimeout(() => {
+      sig?.removeEventListener('abort', onAbort);
+      resolve();
+    }, Math.max(1, ms));
+    const onAbort = () => {
+      clearTimeout(tm);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    sig?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function readDirectNode(
+  ctx: DirectStoreCtx,
+  client: ImpClient,
+  id: string,
+  sig?: AbortSignal,
+): Promise<{ readonly node: Record<string, unknown> | null; readonly bodyTruncated: boolean }> {
+  const res = await ctx.ds.directStoreRead<Record<string, unknown>>(
+    client,
+    ctx.binding,
+    { Node: { id } },
+    { max_body_bytes: ctx.ds.TRANSPORT_NODE_MAX_BODY_BYTES, ...(sig ? { signal: sig } : {}) },
+  );
+  const raw = isRec(res.result) && 'Node' in res.result ? res.result['Node'] : res.result;
+  const node = isRec(raw) && raw['deleted'] !== true ? raw : null;
+  const bodyTruncated = res.bodyTruncated === true
+    || (node !== null && isRec(node['body']) && node['body']['body_truncated'] === true);
+  return { node, bodyTruncated };
+}
+
+function parseCommandNodeSnapshot(
+  node: Record<string, unknown> | null,
+  bodyTruncated: boolean,
+): CommandNodeSnapshot {
+  if (!node) return { status: undefined, claimedBy: undefined, version: null, body: null, bodyTruncated };
+  const tags = Array.isArray(node['tags']) ? node['tags'] : [];
+  const statusTag = tags.find((t): t is string => typeof t === 'string' && t.startsWith('status:'));
+  const body = isRec(node['body']) ? node['body'] : null;
+  const status = statusTag ? statusTag.slice(7) : (str(body?.['status'], 32) ?? undefined);
+  const claimedBy = str(body?.['claimed_by'], 64) ?? undefined;
+  const version = nonNegInt(node['version']);
+  return { status, claimedBy, version, body, bodyTruncated };
+}
+
+function settleCommandSnapshot(snap: CommandNodeSnapshot, op: string, commandId: string): unknown {
+  const status = snap.status ?? 'failed';
+  const body = snap.body;
+  if (status !== 'succeeded') {
+    const errObj = isRec(body?.['error']) ? body['error'] : null;
+    const rawErrStr = typeof body?.['error'] === 'string' && body['error'] ? body['error'] : '';
+    const errMsg = (typeof errObj?.['message'] === 'string' && errObj['message'])
+      || (typeof errObj?.['error'] === 'string' && errObj['error'])
+      || rawErrStr
+      || (snap.bodyTruncated ? `Command ${op} ${status} (response body was truncated)` : `Command ${op} ${status}`);
+    const code = (typeof errObj?.['code'] === 'string' && errObj['code'])
+      || (typeof body?.['code'] === 'string' && body['code'])
+      || 'E_AGENT_COMMAND_FAILED';
+    const httpStatus = code === 'E_UPDATE_IN_PROGRESS' ? 409 : code === 'E_APPROVAL_REQUIRED' ? 403 : 500;
+    const details = isRec(errObj?.['details']) ? errObj['details'] : undefined;
+    const logs = Array.isArray(details?.['logs'])
+      ? details['logs'].filter((l): l is string => typeof l === 'string')
+      : undefined;
+    throw Object.assign(new Error(errMsg), {
+      status: httpStatus,
+      code,
+      commandId,
+      commandStatus: status,
+      ...(details ? { details } : {}),
+      ...(logs?.length ? { logs } : {}),
+    });
+  }
+  if (snap.bodyTruncated) {
+    const bytes = nonNegInt(body?.['body_bytes']);
+    throw Object.assign(new Error(`Command ${op} result was truncated${bytes !== null ? ` (${bytes} bytes)` : ''}.`), {
+      status: 409,
+      code: 'E_BODY_TRUNCATED',
+    });
+  }
+  return body && body['result'] !== undefined ? body['result'] : (body ?? {});
+}
+
+async function diagnoseUnclaimedHostAgent(
+  ctx: DirectStoreCtx,
+  client: ImpClient,
+  claimWaitMs: number,
+  sig?: AbortSignal,
+): Promise<string> {
+  const [maint, lease] = await Promise.all([
+    readDirectNode(ctx, client, SYSTEM_MAINTENANCE_NODE_ID, sig).catch(() => null),
+    readDirectNode(ctx, client, LEAD_ACTOR_LEASE_NODE_ID, sig).catch(() => null),
+  ]);
+  if (sig?.aborted) throw new DOMException('Aborted', 'AbortError');
+  const maintBody = maint?.node && isRec(maint.node['body']) ? maint.node['body'] : null;
+  if (maintBody?.['mode'] === 'draining' || maintBody?.['active'] === true) {
+    return 'Server is currently draining for maintenance; wait for it to finish and retry.';
+  }
+  const leaseBody = lease?.node && isRec(lease.node['body']) ? lease.node['body'] : null;
+  const expiresAt = typeof leaseBody?.['expires_at_ms'] === 'number' ? leaseBody['expires_at_ms'] : null;
+  if (expiresAt !== null && Number.isFinite(expiresAt) && expiresAt > Date.now()) {
+    return `Host agent (${HOST_COMMAND_TARGET}) is online but did not claim upgrade.apply within ${formatWaitDuration(claimWaitMs)}. Check agent logs or run \`imp upgrade\` on the host.`;
+  }
+  return `No active host agent (${HOST_COMMAND_TARGET}) is attached to claim updates on this server. Run \`imp upgrade\` on the host (or start/restart with \`imp up\`).`;
+}
+
+async function waitForUpgradeApplyAfterClaim(
+  ctx: DirectStoreCtx,
+  client: ImpClient,
+  commandId: string,
+  fallbackStatus: string | undefined,
+  fallbackClaimedBy: string | undefined,
+  timing: { readonly startedAt: number; readonly claimWaitMs: number; readonly totalWaitMs: number; readonly pollMs: number },
+  onProgress: ApplyServerUpdateRequest['onProgress'],
+  sig?: AbortSignal,
+): Promise<unknown> {
+  const readSnap = async (): Promise<CommandNodeSnapshot | null> => {
+    try {
+      const { node, bodyTruncated } = await readDirectNode(ctx, client, commandId, sig);
+      return parseCommandNodeSnapshot(node, bodyTruncated);
+    } catch {
+      if (sig?.aborted) throw new DOMException('Aborted', 'AbortError');
+      return null;
+    }
+  };
+
+  // Fresh read handles last-millisecond claims and suspended mobile WebView timers.
+  let snap = await readSnap();
+  let curStatus = snap?.status ?? fallbackStatus;
+  let curClaimedBy = snap?.claimedBy ?? fallbackClaimedBy;
+  if (snap && curStatus && TERMINAL_COMMAND_STATUSES.has(curStatus)) {
+    return settleCommandSnapshot(snap, 'upgrade.apply', commandId);
+  }
+
+  if (!curStatus || !ACTIVE_COMMAND_STATUSES.has(curStatus)) {
+    // Best-effort CAS cancel so a late-starting agent cannot silently execute an abandoned update.
+    if (curStatus === 'queued' && snap?.version !== null && snap?.version !== undefined) {
+      const cancel = await ctx.ds.directStoreCommit(client, ctx.binding, {
+        preconditions: [{ NodeVersion: { id: commandId, expected: snap.version } }],
+        ops: [
+          { RemoveTags: { id: commandId, tags: ['status:queued'] } },
+          { AddTags: { id: commandId, tags: ['status:cancelled'] } },
+        ],
+        maxRetries: 0,
+        ...(sig ? { signal: sig } : {}),
+      }).catch(() => null);
+      if (sig?.aborted) throw new DOMException('Aborted', 'AbortError');
+      if (cancel && !cancel.ok && (cancel.status === 409 || cancel.kind === 'precondition')) {
+        const refreshed = await readSnap();
+        if (refreshed) {
+          snap = refreshed;
+          curStatus = refreshed.status ?? curStatus;
+          curClaimedBy = refreshed.claimedBy ?? curClaimedBy;
+          if (curStatus && TERMINAL_COMMAND_STATUSES.has(curStatus)) {
+            return settleCommandSnapshot(refreshed, 'upgrade.apply', commandId);
+          }
+        }
+      }
+    }
+    if (!curStatus || !ACTIVE_COMMAND_STATUSES.has(curStatus)) {
+      const detail = await diagnoseUnclaimedHostAgent(ctx, client, timing.claimWaitMs, sig);
+      throw Object.assign(new Error(detail), {
+        status: 504,
+        code: 'E_COMMAND_TIMEOUT',
+        commandId,
+        commandStatus: curStatus ?? 'queued',
+        targetActor: HOST_COMMAND_TARGET,
+        waitTimeoutMs: timing.claimWaitMs,
+        unclaimed: true,
+      });
+    }
+  }
+
+  let lastProgressKey = '';
+  const emitProgress = (status: string, claimedBy: string | undefined) => {
+    if (status !== 'claimed' && status !== 'running') return;
+    const key = `${status}:${claimedBy ?? ''}`;
+    if (key === lastProgressKey) return;
+    lastProgressKey = key;
+    onProgress?.({
+      status,
+      ...(claimedBy ? { claimedBy } : {}),
+      elapsedMs: Math.max(0, Date.now() - timing.startedAt),
+    });
+  };
+  emitProgress(curStatus, curClaimedBy);
+
+  const deadline = timing.startedAt + timing.totalWaitMs;
+  while (Date.now() < deadline) {
+    await sleepWithAbort(Math.min(timing.pollMs, deadline - Date.now()), sig);
+    const next = await readSnap();
+    if (!next) continue;
+    if (next.status) curStatus = next.status;
+    if (next.claimedBy) curClaimedBy = next.claimedBy;
+    if (next.status && TERMINAL_COMMAND_STATUSES.has(next.status)) {
+      return settleCommandSnapshot(next, 'upgrade.apply', commandId);
+    }
+    emitProgress(curStatus, curClaimedBy);
+  }
+
+  const finalSnap = await readSnap();
+  if (finalSnap) {
+    if (finalSnap.status) curStatus = finalSnap.status;
+    if (finalSnap.claimedBy) curClaimedBy = finalSnap.claimedBy;
+    if (finalSnap.status && TERMINAL_COMMAND_STATUSES.has(finalSnap.status)) {
+      return settleCommandSnapshot(finalSnap, 'upgrade.apply', commandId);
+    }
+  }
+  const who = curClaimedBy ?? HOST_COMMAND_TARGET;
+  const elapsed = formatWaitDuration(Date.now() - timing.startedAt);
+  throw Object.assign(
+    new Error(`Update is still ${curStatus} on ${who} after ${elapsed} (it may still be building, soaking, or restarting). Check View Logs or refresh before retrying.`),
+    {
+      status: 504,
+      code: 'E_COMMAND_TIMEOUT',
+      commandId,
+      commandStatus: curStatus,
+      ...(curClaimedBy ? { claimedBy: curClaimedBy } : {}),
+      targetActor: HOST_COMMAND_TARGET,
+      waitTimeoutMs: timing.totalWaitMs,
+      stillRunning: true,
+    },
+  );
+}
+
 /** Creates `no-store` HTTP / Direct-Store callers for version checks and self-update actions. */
-export function createHttpVersionsApi(client: ImpClient): VersionsApi {
+export function createHttpVersionsApi(client: ImpClient, apiOpts?: HttpVersionsApiOptions): VersionsApi {
   return {
     getVersion: (sig) => client.json<unknown>('/api/version', { method: 'GET', cache: 'no-store', ...(sig ? { signal: sig } : {}) }),
     async checkUpdates(sig) {
@@ -2597,18 +2886,42 @@ export function createHttpVersionsApi(client: ImpClient): VersionsApi {
       if (ctx) {
         const approvedBy = await resolveDirectApprover(ctx, client, req.approvedBy, sig);
         const targetRev = str(req.targetRev, 64);
-        const out = await ctx.ds.dispatchAgentCommand(client, ctx.binding, {
-          op: 'upgrade.apply',
-          door: 'one_way',
-          params: { ...(targetRev ? { target_rev: targetRev } : {}), force: req.force === true },
-          targetActor: HOST_COMMAND_TARGET,
-          approval: { approvedBy },
-          timeoutMs: UPGRADE_APPLY_TIMEOUT_MS,
-          ttlMs: UPGRADE_APPLY_TIMEOUT_MS,
-          waitTimeoutMs: UPGRADE_APPLY_WAIT_MS,
-          ...(sig ? { signal: sig } : {}),
-        });
-        return out.result;
+        const isSource = req.mode === 'source_checkout';
+        const timeoutMs = isSource ? UPGRADE_APPLY_SOURCE_TIMEOUT_MS : UPGRADE_APPLY_TIMEOUT_MS;
+        const defaultWaitMs = isSource ? UPGRADE_APPLY_SOURCE_WAIT_MS : UPGRADE_APPLY_WAIT_MS;
+        const totalWaitMs = Math.max(500, apiOpts?.applyWaitTimeoutMs ?? defaultWaitMs);
+        const claimWaitMs = Math.min(totalWaitMs, Math.max(500, apiOpts?.claimTimeoutMs ?? UPGRADE_APPLY_CLAIM_TIMEOUT_MS));
+        const pollMs = Math.max(25, apiOpts?.pollIntervalMs ?? UPGRADE_APPLY_POLL_INTERVAL_MS);
+        const startedAt = Date.now();
+        try {
+          const out = await ctx.ds.dispatchAgentCommand(client, ctx.binding, {
+            op: 'upgrade.apply',
+            door: 'one_way',
+            params: { ...(targetRev ? { target_rev: targetRev } : {}), force: req.force === true },
+            targetActor: HOST_COMMAND_TARGET,
+            approval: { approvedBy },
+            timeoutMs,
+            ttlMs: timeoutMs,
+            waitTimeoutMs: claimWaitMs,
+            ...(sig ? { signal: sig } : {}),
+          });
+          return out.result;
+        } catch (err) {
+          if (sig?.aborted || errCode(err) !== 'E_COMMAND_TIMEOUT') throw err;
+          const rec = isRec(err) ? err : null;
+          const commandId = str(rec?.['commandId'], 128);
+          if (!commandId) throw err;
+          return waitForUpgradeApplyAfterClaim(
+            ctx,
+            client,
+            commandId,
+            str(rec?.['commandStatus'], 32) ?? undefined,
+            str(rec?.['claimedBy'], 64) ?? undefined,
+            { startedAt, claimWaitMs, totalWaitMs, pollMs },
+            req.onProgress,
+            sig,
+          );
+        }
       }
       return client.json<unknown>('/api/upgrade', {
         method: 'POST',
@@ -2684,6 +2997,25 @@ function classifyUpdateError(
   if (st === 501 || code === 'E_ROLLBACK_CLI_ONLY' || code === 'E_UNKNOWN_COMMAND' || (isRollback && code === 'E_UNKNOWN_OP')) {
     return { status: st ?? 501, title: 'Manual rollback required', detail: ROLLBACK_CLI_HINT, tone: 'warn' };
   }
+  if (code === 'E_COMMAND_TIMEOUT') {
+    const rec = isRec(err) ? err : null;
+    const cmdState = str(rec?.['commandStatus'], 32);
+    const target = str(rec?.['targetActor'], 64) ?? HOST_COMMAND_TARGET;
+    const claimedBy = str(rec?.['claimedBy'], 64) ?? target;
+    const msg = errMessage(err, fallback);
+    if (cmdState && ACTIVE_COMMAND_STATUSES.has(cmdState)) {
+      const detail = GENERIC_HOST_TIMEOUT_RE.test(msg)
+        ? `Update is still ${cmdState} on ${claimedBy} (it may still be building, soaking, or restarting). Check View Logs or refresh before retrying.`
+        : msg;
+      return { status: st ?? 504, title: 'Update still running', detail, tone: 'warn' };
+    }
+    if (cmdState === 'queued') {
+      const detail = GENERIC_HOST_TIMEOUT_RE.test(msg)
+        ? `No host agent (${target}) claimed the update. Verify ${target} is running (\`imp up\`) or run \`imp upgrade\` on the host.`
+        : msg;
+      return { status: st ?? 504, title: 'Host agent did not claim update', detail, tone: 'danger' };
+    }
+  }
   return { status: st, title: fallback, detail: errMessage(err, fallback), tone: 'danger' };
 }
 
@@ -2726,6 +3058,8 @@ function extractUpdateErrorLogs(err: unknown, op: string, summary: string): stri
   if (parts.length > 1) out.push(`[diag] ${parts.join(' ')}`);
   if (code === 'E_COMMAND_TIMEOUT' && cmdState === 'queued') {
     out.push(`[diag] Command stayed unclaimed in status:queued; verify ${target ?? HOST_COMMAND_TARGET} is running or run \`imp upgrade\`.`);
+  } else if (code === 'E_COMMAND_TIMEOUT' && cmdState && ACTIVE_COMMAND_STATUSES.has(cmdState)) {
+    out.push(`[diag] Command was claimed and remained in status:${cmdState} on ${claimedBy ?? target ?? HOST_COMMAND_TARGET}; check logs or refresh before retrying.`);
   }
   return out;
 }
@@ -2779,6 +3113,19 @@ export async function runConfirmedServerUpdate(opts: {
       mode: opts.mode,
       expectedVersion: opts.server.availableVersion ?? null,
       approvedBy: opts.approvedBy ?? null,
+      onProgress: (info) => {
+        if (opts.signal?.aborted) return;
+        const who = info.claimedBy ?? HOST_COMMAND_TARGET;
+        const nextStage: UpdateStageKind = opts.mode === 'source_checkout' && info.status === 'running'
+          ? 'building'
+          : 'staging';
+        const message = info.status === 'running'
+          ? (opts.mode === 'source_checkout'
+            ? `Building server update on ${who}\u2026`
+            : `Downloading and staging server update on ${who}\u2026`)
+          : `Update claimed by ${who}\u2026`;
+        opts.updates.handleStageEvent({ run_id: runId, stage: nextStage, message });
+      },
     }, opts.signal);
     if (opts.signal?.aborted) { opts.toasts?.dismiss(wt); return false; }
     const restarting = isRec(res) && res['restarting'] === true;
@@ -2787,6 +3134,18 @@ export async function runConfirmedServerUpdate(opts: {
       const msg = cleanStr(res['error'], 280) ?? 'Server update failed.';
       opts.updates.handleEvent('upgrade_failed', { error: msg, logs: res['logs'] });
       opts.toasts?.settle(wt, { title: 'Server update failed', description: msg, tone: 'danger', durationMs: 5000 });
+      return false;
+    }
+    const report = isRec(res) && isRec(res['report']) ? res['report'] : null;
+    if (report && report['deferred_busy'] === true) {
+      const busy = Array.isArray(report['busy_agents'])
+        ? report['busy_agents'].map((a) => cleanStr(a, 64)).filter((a): a is string => Boolean(a)).slice(0, 5)
+        : [];
+      const desc = busy.length
+        ? `Deferred while agents are busy (${busy.join(', ')}). Retry once idle.`
+        : 'Deferred while agents are busy. Retry once idle.';
+      opts.updates.handleEvent('upgrade_deferred', { message: desc, ...(isRec(res) && Array.isArray(res['logs']) ? { logs: res['logs'] } : {}) });
+      opts.toasts?.settle(wt, { title: 'Server update deferred', description: desc, tone: 'warn', durationMs: 5000 });
       return false;
     }
     opts.updates.handleEvent('upgrade_done', { restarting, ...(isRec(res) && Array.isArray(res['logs']) ? { logs: res['logs'] } : {}) });

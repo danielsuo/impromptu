@@ -1727,6 +1727,133 @@ pub fn ensure_initial_slot_seeded(layout: &SuperviseLayout) -> Result<String, St
     ensure_initial_slot_seeded_inner(layout, &exe, Some(crate::build_version().to_string()))
 }
 
+/// Derives a unique, validated `slot-sync-<rev>` identifier for promoting an externally built
+/// binary (e.g. `head`-channel `install.sh --head`) without colliding with existing slots.
+pub fn sync_slot_id_for_rev(
+    layout: &SuperviseLayout,
+    target_rev: Option<&str>,
+    now_ms: u64,
+) -> String {
+    let raw = target_rev.map(str::trim).unwrap_or("");
+    let slug: String = if raw.len() >= 12 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        raw[..12].to_ascii_lowercase()
+    } else {
+        raw.chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .take(32)
+            .collect()
+    };
+    let base = if slug.is_empty() || slug.contains("..") {
+        format!("slot-sync-{now_ms}")
+    } else {
+        let candidate = format!("slot-sync-{slug}");
+        if validate_slot_id(&candidate).is_ok() {
+            candidate
+        } else {
+            format!("slot-sync-{now_ms}")
+        }
+    };
+    if !layout.slots_dir.join(&base).exists() {
+        return base;
+    }
+    let stamped = format!("{base}-{now_ms}");
+    if validate_slot_id(&stamped).is_ok() && !layout.slots_dir.join(&stamped).exists() {
+        return stamped;
+    }
+    let seq = super::TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("slot-sync-{now_ms}-{seq}")
+}
+
+/// Returns `true` when `slots/current` exists and `candidate_exe` is a regular file living outside
+/// `layout.slots_dir` (not a symlink into a slot) whose bytes differ from `slots/current/bin/imp`.
+pub fn is_external_binary_drifted_from_current_slot(
+    layout: &SuperviseLayout,
+    candidate_exe: &Path,
+) -> Result<bool, String> {
+    let Some(cur) = read_slot_symlink(&layout.current_slot_link())? else {
+        return Ok(false);
+    };
+    if !candidate_exe.is_file() {
+        return Ok(false);
+    }
+    let Some(canon_cand) = fs::canonicalize(candidate_exe).ok() else {
+        return Ok(false);
+    };
+    if super::slots::is_path_parent_inside_dir(candidate_exe, &layout.slots_dir)
+        || super::slots::is_path_parent_inside_dir(&canon_cand, &layout.slots_dir)
+    {
+        return Ok(false);
+    }
+    let dest_bin = layout.slots_dir.join(cur).join("bin/imp");
+    if fs::canonicalize(&dest_bin).ok().as_deref() == Some(canon_cand.as_path()) {
+        return Ok(false);
+    }
+    if !dest_bin.is_file() {
+        return Ok(true);
+    }
+    Ok(!super::slots::files_byte_equal(candidate_exe, &dest_bin).unwrap_or(false))
+}
+
+/// Syncs an externally built `candidate_exe` (outside `layout.slots_dir`) into the active slot
+/// layout when `slots/current` already exists and differs byte-for-byte.
+///
+/// Refreshes `slot-initial` in place when `slots/current -> slot-initial`; when already promoted
+/// to another slot (e.g. `slot-v0.0.2713`), stages and atomically promotes a new
+/// `slot-sync-<rev>` slot via WAL so the prior slot remains intact as `slots/lkg` (`INV-UPD-03`).
+/// Returns `Ok(None)` when `slots/current` is absent or already matches `candidate_exe`.
+pub fn sync_active_slot_from_binary(
+    layout: &SuperviseLayout,
+    candidate_exe: &Path,
+    target_rev: Option<&str>,
+    retain_slots: usize,
+) -> Result<Option<String>, String> {
+    let Some(cur) = read_slot_symlink(&layout.current_slot_link())? else {
+        return Ok(None);
+    };
+    if !is_external_binary_drifted_from_current_slot(layout, candidate_exe)? {
+        return Ok(None);
+    }
+    if cur == INITIAL_SLOT_ID {
+        let slot = ensure_initial_slot_seeded_from(layout, candidate_exe)?;
+        return Ok(Some(slot));
+    }
+    let now_ms = now_epoch_ms();
+    let seq = super::TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let run_id = format!("sync-{now_ms}-{seq}");
+    let slot_id = sync_slot_id_for_rev(layout, target_rev, now_ms);
+    let staging_dir = super::create_staging_slot_dir(layout, &run_id)?;
+    let stage_and_promote = (|| -> Result<(), String> {
+        let dest_bin = staging_dir.join("bin/imp");
+        copy_executable_0755(candidate_exe, &dest_bin)?;
+        let sha = sha256_file_hex(&dest_bin)?;
+        let git_sha = target_rev
+            .map(str::trim)
+            .filter(|r| (7..=64).contains(&r.len()) && r.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_string);
+        write_slot_manifest(
+            &staging_dir,
+            &SlotManifest {
+                schema_version: 1,
+                slot_id: slot_id.clone(),
+                version: None,
+                git_sha,
+                bin_sha256: sha.clone(),
+                created_at_ms: now_ms,
+                files: BTreeMap::from([("bin/imp".to_string(), sha)]),
+            },
+        )?;
+        promote_slot_with_wal_opts(layout, &run_id, &staging_dir, &slot_id, false)?;
+        complete_update_journal(layout)?;
+        Ok(())
+    })();
+    if let Err(err) = stage_and_promote {
+        cleanup_staging_slot_dir(&staging_dir);
+        return Err(err);
+    }
+    let _ = prune_retired_slots(layout, retain_slots.max(1));
+    Ok(Some(slot_id))
+}
+
 /// Standalone end-to-end `U3` self-update runner (bootstraps zero-config if needed, seeds
 /// initial LKG slot if missing, runs `prepare_self_update`, swaps + starts + soaks triad,
 /// and rolls back automatically on failure).

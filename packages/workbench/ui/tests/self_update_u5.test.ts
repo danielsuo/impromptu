@@ -941,6 +941,27 @@ describe('Self-Update U5 behavioral contracts', () => {
     assert.equal(gitScope?.rangeLabel, '01234567 \u2192 fedcba98');
     assert.equal(gitScope?.headline, '2 changes ready to deploy');
 
+    // OSS head-channel GitRepoDetector payload (availableVersion === raw 40-char availableRev SHA)
+    // omits the redundant `0.0.2713 -> <40-char-sha>` suffix while preserving distinct semver pairs.
+    const headShaScope = ver.buildUpdateChangeScope({
+      mode: 'source_checkout',
+      currentVersion: '0.0.2713',
+      availableVersion: '56f7fdca09ce583fc01b5bfd1d587523dd5d0d35',
+      currentRev: '5e95bb6d23e22fd3304499c1d99887e9366c2723',
+      availableRev: '56f7fdca09ce583fc01b5bfd1d587523dd5d0d35',
+      totalPendingCount: 6,
+    });
+    assert.equal(headShaScope?.rangeLabel, '5e95bb6d \u2192 56f7fdca');
+    const semverScope = ver.buildUpdateChangeScope({
+      mode: 'source_checkout',
+      currentVersion: '0.0.2713',
+      availableVersion: '0.0.2749',
+      currentRev: 'rev/100',
+      availableRev: 'rev/106',
+      totalPendingCount: 6,
+    });
+    assert.equal(semverScope?.rangeLabel, 'rev/100 \u2192 rev/106 \u00b7 0.0.2713 \u2192 0.0.2749');
+
     // Missing/unknown running rev or zero count: zero "undefined" and zero "0 changes".
     const zeroCat = ver.parseUpdateCatalogSnapshot(makeCatalog({
       server: {
@@ -1144,5 +1165,212 @@ describe('Self-Update U5 behavioral contracts', () => {
     assert.equal(await confirmP, true);
     assert.equal(applied, 1);
     assert.equal(doc.body.querySelector('[data-part="update-confirm-gate"]'), null);
+  });
+
+  it('10. splits upgrade.apply claim timeout vs active head-build wait, diagnostics, CAS-cancel race, and deferred_busy', { timeout: 15_000 }, async () => {
+    interface NodeSnap { tags: string[]; body: Record<string, unknown>; version: number; deleted?: boolean; }
+    const runScenario = async (cfg: {
+      mode?: 'source_checkout' | 'release_artifact';
+      claimTimeoutMs?: number;
+      applyWaitTimeoutMs?: number;
+      pollIntervalMs?: number;
+      onRead: (id: string, elapsedMs: number, readCount: number) => NodeSnap | null;
+      onCancelCommit?: (body: Record<string, unknown>) => Response | null;
+      onProgress?: (info: { status: 'claimed' | 'running'; claimedBy?: string; elapsedMs: number }) => void;
+    }) => {
+      const commits: Array<Record<string, unknown>> = [];
+      let startedAt = 0;
+      let cmdReads = 0;
+      const client = createImpClient({
+        fetch: async (input, init) => {
+          const u = String(input);
+          const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+          if (u.endsWith('/api/auth/status')) {
+            return jsonRes({ authenticated: true, principal: 'human:owner', read_only: false });
+          }
+          if (u.endsWith('/api/v1/commit')) {
+            commits.push(body);
+            if (commits.length === 1) {
+              startedAt = Date.now();
+              return jsonRes({ head_seq: 1, nodes: [] });
+            }
+            const custom = cfg.onCancelCommit?.(body);
+            if (custom) return custom;
+            return jsonRes({ head_seq: commits.length, nodes: [] });
+          }
+          if (u.endsWith('/api/v1/read')) {
+            const id = ((body['read'] as Record<string, Record<string, string>>)['Node']!)['id']!;
+            if (id.startsWith('cmd:')) cmdReads++;
+            const snap = cfg.onRead(id, startedAt ? Date.now() - startedAt : 0, cmdReads);
+            return jsonRes({
+              result: {
+                Node: snap ? { id, owner: 'human:owner', updated_at: 1000, ...snap } : null,
+              },
+            });
+          }
+          return jsonRes({}, 404);
+        },
+      });
+      const binding = ds.bindDirectStoreConfig(client, { stores: [{ id: 'primary', url: 'http://127.0.0.1:7710' }] });
+      (globalThis as Record<string, unknown>)['__impDirectStoreConfig'] = binding.config;
+      try {
+        const api = ver.createHttpVersionsApi(client, {
+          claimTimeoutMs: cfg.claimTimeoutMs ?? 500,
+          applyWaitTimeoutMs: cfg.applyWaitTimeoutMs ?? 5_000,
+          pollIntervalMs: cfg.pollIntervalMs ?? 30,
+        });
+        const t0 = Date.now();
+        try {
+          const result = await api.applyServerUpdate!({
+            targetRev: '56f7fdca09ce583fc01b5bfd1d587523dd5d0d35',
+            force: false,
+            ...(cfg.mode ? { mode: cfg.mode } : {}),
+            approvedBy: 'human:owner',
+            ...(cfg.onProgress ? { onProgress: cfg.onProgress } : {}),
+          });
+          return { ok: true as const, result, commits, elapsedMs: Date.now() - t0 };
+        } catch (err) {
+          return { ok: false as const, err: err as Error & Record<string, unknown>, commits, elapsedMs: Date.now() - t0 };
+        }
+      } finally {
+        delete (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
+      }
+    };
+
+    // (a) source_checkout requests full 600s MAX_COMMAND_TIMEOUT_MS; release_artifact keeps 300s.
+    const srcFast = await runScenario({
+      mode: 'source_checkout',
+      onRead: () => ({ tags: ['agent_command', 'status:succeeded'], body: { result: { ok: true, restarting: true } }, version: 3 }),
+    });
+    assert.equal(srcFast.ok, true);
+    const srcOps = srcFast.commits[0]!['ops'] as Array<{ PutNode?: { body: Record<string, unknown> } }>;
+    assert.equal(srcOps[1]!.PutNode!.body['timeout_ms'], 600_000);
+
+    // (b) Unclaimed (no/expired lease:actor:lead): fails fast near 500ms (not 5s) + CAS-cancels queued cmd.
+    const noAgent = await runScenario({
+      mode: 'source_checkout',
+      onRead: (id) => id.startsWith('cmd:')
+        ? { tags: ['agent_command', 'status:queued'], body: { op: 'upgrade.apply' }, version: 1 }
+        : id === 'lease:actor:lead'
+          ? { tags: ['lease'], body: { expires_at_ms: Date.now() - 10_000 }, version: 1 }
+          : null,
+    });
+    assert.equal(noAgent.ok, false);
+    if (!noAgent.ok) {
+      assert.ok(noAgent.elapsedMs < 2_500, `expected fast claim timeout, took ${noAgent.elapsedMs}ms`);
+      assert.equal(noAgent.err['code'], 'E_COMMAND_TIMEOUT');
+      assert.equal(noAgent.err['commandStatus'], 'queued');
+      assert.equal(noAgent.err['unclaimed'], true);
+      assert.match(noAgent.err.message, /No active host agent \(agent:lead\)/);
+      assert.match(noAgent.err.message, /imp upgrade/);
+      assert.doesNotMatch(noAgent.err.message, /timed out waiting for the host agent/i);
+      assert.equal(noAgent.commits.length, 2, 'issues best-effort CAS cancel on unclaimed command');
+      const cancelOps = noAgent.commits[1]!['ops'] as Array<Record<string, { tags: string[] }>>;
+      assert.deepEqual(cancelOps[0]!['RemoveTags']!.tags, ['status:queued']);
+      assert.deepEqual(cancelOps[1]!['AddTags']!.tags, ['status:cancelled']);
+    }
+
+    // (c) Unclaimed with live lease:actor:lead vs system:maintenance draining give distinct diagnostics.
+    const liveIdle = await runScenario({
+      onRead: (id) => id.startsWith('cmd:')
+        ? { tags: ['agent_command', 'status:queued'], body: { op: 'upgrade.apply' }, version: 1 }
+        : id === 'lease:actor:lead'
+          ? { tags: ['lease'], body: { expires_at_ms: Date.now() + 60_000 }, version: 1 }
+          : null,
+    });
+    assert.equal(liveIdle.ok, false);
+    if (!liveIdle.ok) assert.match(liveIdle.err.message, /online but did not claim/i);
+
+    const draining = await runScenario({
+      onRead: (id) => id.startsWith('cmd:')
+        ? { tags: ['agent_command', 'status:queued'], body: { op: 'upgrade.apply' }, version: 1 }
+        : id === 'system:maintenance'
+          ? { tags: ['state', 'maintenance'], body: { mode: 'draining' }, version: 1 }
+          : null,
+    });
+    assert.equal(draining.ok, false);
+    if (!draining.ok) assert.match(draining.err.message, /draining for maintenance/i);
+
+    // (d) CAS-cancel 409 race (agent claimed right at claim deadline) resumes waiting and succeeds.
+    let raceClaimedAt = 0;
+    const raced = await runScenario({
+      mode: 'source_checkout',
+      onCancelCommit: () => {
+        raceClaimedAt = Date.now();
+        return jsonRes({ code: 'E_PRECONDITION_FAILED', error: 'version mismatch', server_version: 2 }, 409);
+      },
+      onRead: (id) => {
+        if (!id.startsWith('cmd:')) return null;
+        if (!raceClaimedAt) return { tags: ['agent_command', 'status:queued'], body: { op: 'upgrade.apply' }, version: 1 };
+        if (Date.now() - raceClaimedAt < 80) {
+          return { tags: ['agent_command', 'status:running'], body: { claimed_by: 'agent:lead' }, version: 3 };
+        }
+        return { tags: ['agent_command', 'status:succeeded'], body: { result: { ok: true, restarting: true } }, version: 4 };
+      },
+    });
+    assert.equal(raced.ok, true);
+    if (raced.ok) assert.deepEqual(raced.result, { ok: true, restarting: true });
+
+    // (e) Claimed/running head build survives past claimTimeoutMs, emits progress, and succeeds.
+    const progress: string[] = [];
+    const longBuild = await runScenario({
+      mode: 'source_checkout',
+      claimTimeoutMs: 500,
+      applyWaitTimeoutMs: 3_000,
+      onProgress: (p) => progress.push(`${p.status}:${p.claimedBy ?? ''}`),
+      onRead: () => {
+        if (progress.length === 0) {
+          return { tags: ['agent_command', 'status:running'], body: { claimed_by: 'agent:lead' }, version: 3 };
+        }
+        return { tags: ['agent_command', 'status:succeeded'], body: { result: { ok: true, restarting: true, slot_id: 'slot-sync-56f7fdca09ce' } }, version: 4 };
+      },
+    });
+    assert.equal(longBuild.ok, true);
+    assert.equal(longBuild.commits.length, 1, 'never cancels an actively running command');
+    assert.deepEqual(progress, ['running:agent:lead']);
+
+    // (f) Still running past applyWaitTimeoutMs reports distinct active-run message (never "waiting for the host agent").
+    const stillRun = await runScenario({
+      mode: 'source_checkout',
+      claimTimeoutMs: 500,
+      applyWaitTimeoutMs: 750,
+      onRead: () => ({ tags: ['agent_command', 'status:running'], body: { claimed_by: 'agent:lead' }, version: 3 }),
+    });
+    assert.equal(stillRun.ok, false);
+    if (!stillRun.ok) {
+      assert.equal(stillRun.err['code'], 'E_COMMAND_TIMEOUT');
+      assert.equal(stillRun.err['commandStatus'], 'running');
+      assert.equal(stillRun.err['stillRunning'], true);
+      assert.match(stillRun.err.message, /still running on agent:lead/i);
+      assert.doesNotMatch(stillRun.err.message, /waiting for the host agent/i);
+    }
+
+    // (g) runConfirmedServerUpdate updates stage to 'building' on progress, and handles deferred_busy honestly.
+    const updates = ver.createUnifiedUpdateController();
+    const settled: Array<{ title: string; tone?: string }> = [];
+    const deferredOk = await ver.runConfirmedServerUpdate({
+      api: {
+        applyServerUpdate: async (req) => {
+          req.onProgress?.({ status: 'running', claimedBy: 'agent:lead', elapsedMs: 600 });
+          assert.equal(updates.state.peek().stage, 'building');
+          return { ok: true, restarting: false, restart_required: false, report: { changed: true, deferred_busy: true, busy_agents: ['agent:worker1'] } };
+        },
+      },
+      updates,
+      mode: 'source_checkout',
+      server: { currentRev: '5e95bb6d', availableRev: '56f7fdca' },
+      confirm: async () => true,
+      toasts: {
+        open: () => null,
+        settle: (_h, o) => { settled.push({ title: o.title ?? '', ...(o.tone ? { tone: o.tone } : {}) }); },
+        dismiss: () => {},
+        emit: () => null,
+        clear: () => {},
+      },
+    });
+    assert.equal(deferredOk, false);
+    assert.equal(settled.at(-1)?.title, 'Server update deferred');
+    assert.equal(settled.at(-1)?.tone, 'warn');
+    assert.equal(updates.state.peek().lastError, null);
   });
 });

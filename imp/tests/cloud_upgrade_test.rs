@@ -3488,7 +3488,7 @@ async fn release_yml_tarball_layout_and_upgrade_log_tail_parity() {
     for i in 0..80 {
         content.push_str(&format!("line-{i:02} {}\n", "p".repeat(120)));
     }
-    content.push_str("\x1b[31m[failed]\x1b[0m Bearer secretTok999 https://user:pass123@example.com/r\n");
+    content.push_str("\x1b[31m[failed]\x1b[0m Bearer secretTok999 https://user:pass123@example.com/r https://u2:pa\x1b[0mss456@example.com/s\n");
     fs::write(&log_path, &content).unwrap();
     let tail = read_upgrade_log_tail(&layout, 100);
     assert_eq!(tail.len(), MAX_UPGRADE_LOG_TAIL_LINES);
@@ -3497,6 +3497,7 @@ async fn release_yml_tarball_layout_and_upgrade_log_tail_parity() {
     assert!(!last.contains("\x1b"), "{last}");
     assert!(!last.contains("secretTok999"), "{last}");
     assert!(!last.contains("pass123"), "{last}");
+    assert!(!last.contains("pass456"), "ANSI-split URI password leaked: {last}");
     assert!(tail.iter().all(|l| l.starts_with("line-") || l.starts_with("[failed]")), "{tail:?}");
 
     #[cfg(unix)]
@@ -3508,4 +3509,261 @@ async fn release_yml_tarball_layout_and_upgrade_log_tail_parity() {
         assert!(read_upgrade_log_tail(&layout, 40).is_empty());
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn upgrade_sync_head_channel_syncs_slots_and_reloads_live_supervisor() {
+    use impromptu::supervise::{
+        atomic_symlink_replace, ensure_initial_slot_seeded_from, read_slot_symlink, INITIAL_SLOT_ID,
+    };
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("imp-sync-slot-")
+        .tempdir_in("/tmp")
+        .expect("short /tmp dir");
+    let cfg_dir = tmp.path().join("cfg");
+    let xdg_state = tmp.path().join("xdg_state");
+    let state_dir = xdg_state.join("impromptu");
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    let cfg_path = cfg_dir.join("config.toml");
+    let installed_bin = bin_dir.join("imp");
+    let avail_flag = tmp.path().join("avail.json");
+    let next_payload = tmp.path().join("next_bin.txt");
+    let check_sh = tmp.path().join("check.sh");
+    let build_sh = tmp.path().join("build.sh");
+
+    common::write_executable(&check_sh, &format!("#!/bin/sh\ncat '{}'\n", avail_flag.display()));
+    common::write_executable(
+        &build_sh,
+        &format!(
+            "#!/bin/sh\nset -e\ntmp='{}.tmp'\ncp '{}' \"$tmp\"\nchmod 0755 \"$tmp\"\nmv -f \"$tmp\" '{}'\n",
+            installed_bin.display(),
+            next_payload.display(),
+            installed_bin.display(),
+        ),
+    );
+    let write_cfg = |explicit_noop: bool| {
+        let reload_block = if explicit_noop {
+            "[upgrade.autoreload]\nkind = \"noop\"\n"
+        } else {
+            ""
+        };
+        fs::write(
+            &cfg_path,
+            format!(
+                "[upgrade]\nenabled = true\nchannel = \"head\"\nallow_source_build = true\n\
+                 [upgrade.detector]\nkind = \"command\"\nargv = [\"/bin/sh\", \"{}\"]\npoll_secs = 60\n\
+                 [upgrade.updater]\nkind = \"source_build\"\nargv = [\"/bin/sh\", \"{}\"]\nreload_target = \"{}\"\n\
+                 {reload_block}",
+                check_sh.display(),
+                build_sh.display(),
+                installed_bin.display(),
+            ),
+        )
+        .unwrap();
+    };
+    write_cfg(false);
+
+    let layout = SuperviseLayout::from_dirs(
+        cfg_dir.clone(),
+        Some(cfg_path.clone()),
+        state_dir.clone(),
+        state_dir.join("store.db"),
+        "127.0.0.1".into(),
+        0,
+    );
+    fs::create_dir_all(&layout.run_dir).unwrap();
+
+    // Seed slot-initial with v0.0.2713 binary.
+    common::write_executable(&installed_bin, "#!/bin/sh\necho 0.0.2713\n");
+    assert_eq!(ensure_initial_slot_seeded_from(&layout, &installed_bin).unwrap(), INITIAL_SLOT_ID);
+
+    let spawn_fake_supervisor = |sock_path: PathBuf, slots_dir: PathBuf| {
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind fake supervise.sock");
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen_c = Arc::clone(&seen);
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (r, mut w) = stream.into_split();
+                let mut line = String::new();
+                if BufReader::new(r).read_line(&mut line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(line.trim()).expect("valid request json");
+                let op = req["op"].as_str().unwrap_or("").to_string();
+                seen_c.lock().unwrap().push(req.clone());
+                let resp = match op.as_str() {
+                    "status" => json!({ "ok": true, "op": "status", "phase": "running", "ready": true }),
+                    "reload" => json!({ "ok": true, "op": "reload", "active_slot": "slot-initial" }),
+                    "apply_update" => {
+                        let slot = req["slot_id"].as_str().unwrap_or("slot-applied").to_string();
+                        let bin_src = PathBuf::from(req["bin_path"].as_str().expect("bin_path"));
+                        let dst_dir = slots_dir.join(&slot).join("bin");
+                        fs::create_dir_all(&dst_dir).unwrap();
+                        fs::copy(&bin_src, dst_dir.join("imp")).unwrap();
+                        atomic_symlink_replace(Path::new(&slot), &slots_dir.join("current")).unwrap();
+                        json!({ "ok": true, "op": "apply_update", "active_slot": slot })
+                    }
+                    other => json!({ "ok": false, "error": format!("unexpected op {other}") }),
+                };
+                let mut out = serde_json::to_vec(&resp).unwrap();
+                out.push(b'\n');
+                let _ = w.write_all(&out).await;
+            }
+        });
+        (seen, handle)
+    };
+
+    let imp_bin = common::find_imp_binary();
+    let run_sync = |extra: Vec<&'static str>| {
+        let imp = imp_bin.clone();
+        let home = tmp.path().to_path_buf();
+        let xs = xdg_state.clone();
+        let cp = cfg_path.clone();
+        let bd = bin_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            Command::new(&imp)
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin")
+                .env("XDG_STATE_HOME", &xs)
+                .env("IMP_INSTALL_DIR", &bd)
+                .args(["--config", cp.to_str().unwrap(), "upgrade", "sync"])
+                .args(extra)
+                .output()
+                .expect("run imp upgrade sync")
+        })
+    };
+
+    // 1. Default head channel (autoreload unset -> NoopAutoreloader) with slot-initial + live
+    //    supervisor MUST refresh slot-initial/bin/imp and send SuperviseRequest::Reload.
+    let (seen1, sup1) = spawn_fake_supervisor(layout.supervise_sock.clone(), layout.slots_dir.clone());
+    fs::write(
+        &avail_flag,
+        r#"{"available":true,"current":"0010003d","latest":"5e95bb6d23e22fd3304499c1d99887e9366c2723"}"#,
+    )
+    .unwrap();
+    fs::write(&next_payload, "#!/bin/sh\necho 0.0.2743\n").unwrap();
+    let out1 = run_sync(vec![]).await.unwrap();
+    sup1.abort();
+    let _ = fs::remove_file(&layout.supervise_sock);
+    assert!(
+        out1.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let slot_init_bin = fs::read_to_string(layout.slots_dir.join("slot-initial/bin/imp")).unwrap();
+    assert!(slot_init_bin.contains("0.0.2743"), "slot-initial stayed stale: {slot_init_bin}");
+    let ops1: Vec<String> = seen1
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["op"].as_str().map(str::to_string))
+        .collect();
+    assert!(ops1.iter().any(|o| o == "reload"), "expected reload request, got {ops1:?}");
+    assert!(
+        String::from_utf8_lossy(&out1.stdout).contains("reloaded=true"),
+        "{}",
+        String::from_utf8_lossy(&out1.stdout)
+    );
+
+    // 2. Explicit `[upgrade.autoreload] kind = "noop"` opts out of reloading and reports reloaded=false.
+    write_cfg(true);
+    let (seen2, sup2) = spawn_fake_supervisor(layout.supervise_sock.clone(), layout.slots_dir.clone());
+    fs::write(&next_payload, "#!/bin/sh\necho 0.0.2744\n").unwrap();
+    let out2 = run_sync(vec![]).await.unwrap();
+    sup2.abort();
+    let _ = fs::remove_file(&layout.supervise_sock);
+    assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+    let ops2: Vec<String> = seen2
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["op"].as_str().map(str::to_string))
+        .collect();
+    assert!(!ops2.iter().any(|o| o == "reload" || o == "apply_update"), "got {ops2:?}");
+    assert!(
+        String::from_utf8_lossy(&out2.stdout).contains("reloaded=false"),
+        "{}",
+        String::from_utf8_lossy(&out2.stdout)
+    );
+
+    // 3. Already-pulled drift (detector says available=false, installed_bin is 0.0.2744 while
+    //    slot-initial is still 0.0.2743) reconciles slot-initial and reloads live supervisor.
+    write_cfg(false);
+    fs::write(&avail_flag, r#"{"available":false}"#).unwrap();
+    let (seen3, sup3) = spawn_fake_supervisor(layout.supervise_sock.clone(), layout.slots_dir.clone());
+    let out3 = run_sync(vec!["--json"]).await.unwrap();
+    sup3.abort();
+    let _ = fs::remove_file(&layout.supervise_sock);
+    assert!(out3.status.success(), "{}", String::from_utf8_lossy(&out3.stderr));
+    let v3: Value = serde_json::from_slice(&out3.stdout).unwrap();
+    assert_eq!(v3["slot_synced"], "slot-initial", "{v3}");
+    assert_eq!(v3["reloaded"], true, "{v3}");
+    assert!(
+        fs::read_to_string(layout.slots_dir.join("slot-initial/bin/imp"))
+            .unwrap()
+            .contains("0.0.2744")
+    );
+    assert!(seen3.lock().unwrap().iter().any(|v| v["op"] == "reload"));
+
+    // 4. Promoted slot (`slot-v0.0.2713`) offline promotes a new slot and preserves LKG untouched.
+    let promoted_dir = layout.slots_dir.join("slot-v0.0.2713/bin");
+    fs::create_dir_all(&promoted_dir).unwrap();
+    common::write_executable(&promoted_dir.join("imp"), "#!/bin/sh\necho 0.0.2713-rel\n");
+    atomic_symlink_replace(Path::new("slot-v0.0.2713"), &layout.current_slot_link()).unwrap();
+    fs::write(
+        &avail_flag,
+        r#"{"available":true,"current":"5e95bb6d","latest":"56f7fdca09ce583fc01b5bfd1d587523dd5d0d35"}"#,
+    )
+    .unwrap();
+    fs::write(&next_payload, "#!/bin/sh\necho 0.0.2749\n").unwrap();
+    let out4 = run_sync(vec!["--json"]).await.unwrap();
+    assert!(out4.status.success(), "{}", String::from_utf8_lossy(&out4.stderr));
+    let cur4 = read_slot_symlink(&layout.current_slot_link()).unwrap().unwrap();
+    assert_eq!(cur4, "slot-sync-56f7fdca09ce");
+    assert_eq!(read_slot_symlink(&layout.lkg_slot_link()).unwrap().as_deref(), Some("slot-v0.0.2713"));
+    assert!(fs::read_to_string(promoted_dir.join("imp")).unwrap().contains("0.0.2713-rel"));
+    assert!(
+        fs::read_to_string(layout.slots_dir.join(&cur4).join("bin/imp"))
+            .unwrap()
+            .contains("0.0.2749")
+    );
+
+    // 5. Promoted slot with live supervisor delegates to SuperviseRequest::ApplyUpdate { bin_path }.
+    let (seen5, sup5) = spawn_fake_supervisor(layout.supervise_sock.clone(), layout.slots_dir.clone());
+    fs::write(
+        &avail_flag,
+        r#"{"available":true,"current":"56f7fdca","latest":"abcdef0123456789abcdef0123456789abcdef01"}"#,
+    )
+    .unwrap();
+    fs::write(&next_payload, "#!/bin/sh\necho 0.0.2750\n").unwrap();
+    let out5 = run_sync(vec!["--json"]).await.unwrap();
+    sup5.abort();
+    let _ = fs::remove_file(&layout.supervise_sock);
+    assert!(out5.status.success(), "{}", String::from_utf8_lossy(&out5.stderr));
+    let apply_req = seen5
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|v| v["op"] == "apply_update")
+        .cloned()
+        .expect("expected apply_update request on promoted slot");
+    assert_eq!(apply_req["bin_path"], installed_bin.to_str().unwrap());
+    assert_eq!(apply_req["slot_id"], "slot-sync-abcdef012345");
+    assert_eq!(
+        read_slot_symlink(&layout.current_slot_link()).unwrap().as_deref(),
+        Some("slot-sync-abcdef012345")
+    );
+}
+
 

@@ -10,14 +10,19 @@ use crate::runtime::{default_state_dir, scrub_child_env};
 #[cfg(feature = "pkg-agents")]
 use crate::supervise::{is_unstamped_dev_version, read_cached_update_catalog};
 use crate::supervise::{
-    apply_oss_release_update, detect_postgres_pre_migrate_backup, ensure_private_dir_strict,
-    env_release_base_url, evaluate_server_apply_readiness, is_oss_release_apply_channel,
+    append_upgrade_log_line, apply_fast_cargo_tuning, apply_oss_release_update,
+    bound_upgrade_log_tail, detect_postgres_pre_migrate_backup, ensure_private_dir_strict,
+    env_release_base_url, evaluate_server_apply_readiness, has_command_updater,
+    is_external_binary_drifted_from_current_slot, is_oss_release_apply_channel,
     is_release_channel_without_custom_updater, load_server_upgrade_config, now_epoch_ms,
     probe_release_base_url_for_version, read_upgrade_log_tail, resolve_active_imp_binary,
-    resolve_release_base_url, resolve_runtime_cli_sync_target, resolve_runtime_supervise_layout,
-    resolve_server_pg_bin_dir, run_postgres_pre_migrate_backup, run_sqlite_backup,
-    scrub_update_log_line, scrub_update_probe_error, write_cached_update_catalog,
-    OssReleaseApplyError, OssReleaseApplyRequest, SuperviseLayout, MAX_UPGRADE_LOG_TAIL_LINES,
+    resolve_fast_cargo_build_async, resolve_release_base_url, resolve_runtime_cli_sync_target,
+    resolve_runtime_supervise_layout, resolve_server_pg_bin_dir, run_postgres_pre_migrate_backup,
+    run_sqlite_backup, scrub_update_probe_error, scrub_upgrade_log_entry, send_supervise_request,
+    spawn_detached_supervisor_apply, sync_active_slot_from_binary, sync_slot_id_for_rev,
+    updater_reload_target, write_cached_update_catalog, DetachedApplySource,
+    DetachedSupervisorApplySpec, OssReleaseApplyError, OssReleaseApplyRequest, SuperviseLayout,
+    SuperviseRequest, MAX_UPGRADE_LOG_TAIL_LINES,
 };
 use impromptu_core::plugin::PluginManifest;
 use impromptu_core::redact::redact_secrets;
@@ -34,14 +39,15 @@ use impromptu_postgres_store::{
     DEFAULT_BACKUP_KEEP, DEFAULT_MIRROR_BATCH_SIZE, E_SECRET_IN_ARGV,
 };
 use impromptu_services::auto_update::{
-    build_catalog_snapshot_from_probe, build_detector, build_oss_pipeline, build_version,
-    collect_cloud_health, load_upgrade_config, probe_cloud_target, sync_cloud_health_to_store,
+    acquire_head_sync_lock_async, build_catalog_snapshot_from_probe, build_detector,
+    build_oss_pipeline, build_version, collect_cloud_health, load_upgrade_config,
+    probe_cloud_target, read_active_head_sync_lock, sync_cloud_health_to_store,
     sync_update_catalog_to_store, update_cloud_prefs, validate_cloud_launch_catalog,
     validate_cloud_target_url, validate_version_token, BuildInfo, CatalogProbeInput,
-    CloudHealthCollectOpts, EgressTrafficClass, PackageUpdateCatalogEntry, UpdateCandidate,
-    UpdateCatalogSnapshot, UpdateDetector, UpdateInvasivenessTier, UpdateSourceMode, UpgradeConfig,
-    VersionUpdateState, E_CLOUD_TARGET_BLOCKED, E_CLOUD_TARGET_INVALID_INPUT,
-    E_SEALED_ENVELOPE_UNAVAILABLE,
+    CloudHealthCollectOpts, EgressTrafficClass, PackageUpdateCatalogEntry, SourceBuildUpdater,
+    SyncRunReport, UpdateCandidate, UpdateCatalogSnapshot, UpdateDetector, UpdateInvasivenessTier,
+    UpdateOutcome, UpdateSourceMode, UpdaterConfig, UpgradeConfig, VersionUpdateState,
+    E_CLOUD_TARGET_BLOCKED, E_CLOUD_TARGET_INVALID_INPUT, E_SEALED_ENVELOPE_UNAVAILABLE,
 };
 use impromptu_services::blobs::{
     delete_blob_in_store, get_blob_from_store, get_blob_meta_from_store, list_blob_ids_in_store,
@@ -56,7 +62,7 @@ use impromptu_store::{
 use impromptu_turn::DoorClass;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -194,9 +200,18 @@ pub(crate) fn host_command_min_door(op: &str) -> DoorClass {
     }
 }
 
-/// Execution timeout for `upgrade.apply` (covers release archive download, two-pass extraction,
-/// canary check, and the 60s standalone post-swap soak; capped by `MAX_COMMAND_TIMEOUT_MS`).
-const UPGRADE_APPLY_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+/// Execution timeout for `upgrade.apply` (covers release archive download/extraction/soak as well
+/// as `head`-channel source builds; capped at `MAX_COMMAND_TIMEOUT_MS`).
+const UPGRADE_APPLY_COMMAND_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(impromptu_core::state::MAX_COMMAND_TIMEOUT_MS);
+/// Source-build subprocess timeout inside `upgrade.apply`, kept 30s below
+/// [`UPGRADE_APPLY_COMMAND_TIMEOUT`] so `run_command_streaming` kills the child process group and
+/// returns structured error logs before `CommandExecutor` cancels the command future.
+const UPGRADE_APPLY_SOURCE_BUILD_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(570);
+/// Brief delay before invoking a self-replacing `exec`/`systemd` autoreloader so
+/// `CommandExecutor::finish_terminal` can persist `status:succeeded` (`restarting: true`) first.
+const DEFERRED_AUTORELOAD_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
 
 pub(crate) fn host_command_timeout(op: &str) -> std::time::Duration {
     match op {
@@ -1891,8 +1906,7 @@ async fn run_upgrade_apply(ctx: &HostCommandCtx, params: Value) -> Result<Value,
                     OssReleaseApplyError::InvalidTarget(msg) => (true, msg),
                     OssReleaseApplyError::Failed(msg) => (false, msg),
                 };
-                let clean_msg =
-                    scrub_update_log_line(&impromptu_store::redact_uri_passwords_in_text(&raw_msg));
+                let clean_msg = scrub_upgrade_log_entry(&raw_msg);
                 let mut logs = read_upgrade_log_tail(&layout, MAX_UPGRADE_LOG_TAIL_LINES);
                 if logs.is_empty() && !clean_msg.is_empty() {
                     logs.push(format!("[failed] {clean_msg}"));
@@ -1922,56 +1936,444 @@ async fn run_upgrade_apply(ctx: &HostCommandCtx, params: Value) -> Result<Value,
                 "logs": res.logs,
             }));
         }
-        let runner = build_oss_pipeline(&cfg).ok_or_else(|| {
-            handler_err("upgrade.apply unavailable: no [upgrade] pipeline configured or enabled")
-        })?;
-        if let Some(ref expected_rev) = p.target_rev {
-            let cand = runner.detector.probe().await.map_err(handler_err)?;
-            let matches = cand.as_ref().is_some_and(|c| c.target_rev.trim() == expected_rev.trim());
-            if !matches {
-                return Err(invalid_params(format!(
-                    "upgrade.apply target_rev '{expected_rev}' does not match probed candidate"
-                )));
-            }
+        let exe_path = std::env::current_exe().ok();
+        run_pipeline_upgrade_apply(PipelineUpgradeApplySpec {
+            cfg: &cfg,
+            layout: layout.as_ref(),
+            cfg_path,
+            exe_path: exe_path.as_deref(),
+            target_rev: p.target_rev.as_deref(),
+            force: p.force,
+        })
+        .await
+}
+
+struct PipelineUpgradeApplySpec<'a> {
+    cfg: &'a UpgradeConfig,
+    layout: Option<&'a SuperviseLayout>,
+    cfg_path: Option<&'a Path>,
+    exe_path: Option<&'a Path>,
+    target_rev: Option<&'a str>,
+    force: bool,
+}
+
+fn updater_lock_file(cfg: &UpgradeConfig) -> Option<&Path> {
+    match cfg.updater.as_ref() {
+        Some(
+            UpdaterConfig::SourceBuild { lock_file, .. }
+            | UpdaterConfig::PrecompiledBinary { lock_file, .. },
+        ) => lock_file.as_deref(),
+        _ => None,
+    }
+}
+
+fn pipeline_err_with_logs(
+    layout: Option<&SuperviseLayout>,
+    raw_err: &str,
+    logs: Vec<String>,
+) -> HostCommandError {
+    let clean_err = scrub_upgrade_log_entry(raw_err);
+    if let Some(lay) = layout {
+        append_upgrade_log_line(lay, &format!("[failed] {clean_err}"));
+    }
+    let mut clean_logs = bound_upgrade_log_tail(logs, MAX_UPGRADE_LOG_TAIL_LINES);
+    if clean_logs.is_empty() && !clean_err.is_empty() {
+        clean_logs.push(format!("[failed] {clean_err}"));
+    }
+    let base = handler_err(clean_err);
+    if clean_logs.is_empty() {
+        base
+    } else {
+        base.with_details(json!({ "logs": clean_logs }))
+    }
+}
+
+struct SyncedBinaryHandoff {
+    restarting: bool,
+    restart_required: bool,
+    slot_id: Option<String>,
+    note: Option<String>,
+}
+
+async fn handoff_synced_binary(
+    spec: &PipelineUpgradeApplySpec<'_>,
+    layout: &SuperviseLayout,
+    updated_bin: &Path,
+    target_rev: Option<&str>,
+) -> Result<SyncedBinaryHandoff, String> {
+    let supervisor_live = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        send_supervise_request(&layout.supervise_sock, &SuperviseRequest::Status),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok_and(|r| r.ok));
+    if supervisor_live {
+        if let Some(exe) = spec.exe_path {
+            let slot_id = sync_slot_id_for_rev(layout, target_rev, now_epoch_ms());
+            let rev_label = target_rev.unwrap_or("latest");
+            let note = format!(
+                "[restarting] built {rev_label}; launching detached `imp upgrade apply` for {slot_id}"
+            );
+            append_upgrade_log_line(layout, &note);
+            spawn_detached_supervisor_apply(DetachedSupervisorApplySpec {
+                exe,
+                layout,
+                cfg_path: spec.cfg_path,
+                slot_id: &slot_id,
+                source: DetachedApplySource::Binary(updated_bin),
+                target_rev,
+                soak_secs: None,
+                force: spec.force,
+            })?;
+            return Ok(SyncedBinaryHandoff {
+                restarting: true,
+                restart_required: false,
+                slot_id: Some(slot_id),
+                note: Some(note),
+            });
         }
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let drain = tokio::spawn(async move {
-            let mut logs = Vec::new();
-            while let Some(line) = rx.recv().await {
-                if logs.len() < 64 {
-                    logs.push(line);
+    }
+    let lay = layout.clone();
+    let bin = updated_bin.to_path_buf();
+    let rev = target_rev.map(str::to_string);
+    let retain = spec.cfg.retain_slots;
+    let slot_id = tokio::task::spawn_blocking(move || {
+        sync_active_slot_from_binary(&lay, &bin, rev.as_deref(), retain)
+    })
+    .await
+    .map_err(|e| format!("slot sync task failed: {e}"))??;
+    let note = match slot_id.as_deref() {
+        Some(slot) => format!("[complete] synced active slot {slot}; restart server to load it"),
+        None => "[complete] update installed; restart server to load it".to_string(),
+    };
+    append_upgrade_log_line(layout, &note);
+    Ok(SyncedBinaryHandoff {
+        restarting: false,
+        restart_required: true,
+        slot_id,
+        note: Some(note),
+    })
+}
+
+async fn run_pipeline_upgrade_apply(
+    spec: PipelineUpgradeApplySpec<'_>,
+) -> Result<Value, HostCommandError> {
+    let cfg = spec.cfg;
+    let runner = build_oss_pipeline(cfg).ok_or_else(|| {
+        handler_err("upgrade.apply unavailable: no [upgrade] pipeline configured or enabled")
+    })?;
+    let sync_lock = if let Some(lay) = spec.layout {
+        if read_active_head_sync_lock(&lay.head_sync_lock_path).is_some() {
+            return Err(handler_err(
+                "upgrade.apply unavailable: another update is already in progress",
+            ));
+        }
+        if updater_lock_file(cfg) == Some(lay.head_sync_lock_path.as_path()) {
+            None
+        } else {
+            if let Some(parent) = lay.head_sync_lock_path.parent() {
+                ensure_private_dir_strict(parent).map_err(handler_err)?;
+            }
+            let guard = acquire_head_sync_lock_async(
+                &lay.head_sync_lock_path,
+                "imp-host-upgrade-apply",
+                std::time::Duration::ZERO,
+            )
+            .await
+            .map_err(|_| {
+                handler_err("upgrade.apply unavailable: another update is already in progress")
+            })?;
+            Some(guard)
+        }
+    } else {
+        None
+    };
+
+    // Single probe shared between target_rev verification and apply (avoids TOCTOU & double fetch).
+    let cand = runner
+        .detector
+        .probe()
+        .await
+        .map_err(|e| pipeline_err_with_logs(spec.layout, &e, Vec::new()))?;
+    if let Some(expected_rev) = spec.target_rev {
+        let matches = cand.as_ref().is_some_and(|c| c.target_rev.trim() == expected_rev.trim());
+        if !matches {
+            return Err(invalid_params(format!(
+                "upgrade.apply target_rev '{expected_rev}' does not match probed candidate"
+            )));
+        }
+    }
+    let Some(candidate) = cand else {
+        drop(sync_lock);
+        if cfg.autoreload.is_none() {
+            if let (Some(lay), Some(target)) = (spec.layout, updater_reload_target(cfg)) {
+                let lay_c = lay.clone();
+                let target_c = target.to_path_buf();
+                let drifted = tokio::task::spawn_blocking(move || {
+                    is_external_binary_drifted_from_current_slot(&lay_c, &target_c)
+                })
+                .await
+                .map_err(|e| handler_err(format!("slot drift check failed: {e}")))?
+                .map_err(handler_err)?;
+                if drifted {
+                    let handoff = handoff_synced_binary(&spec, lay, target, None)
+                        .await
+                        .map_err(|e| pipeline_err_with_logs(Some(lay), &e, Vec::new()))?;
+                    let logs = bound_upgrade_log_tail(handoff.note, MAX_UPGRADE_LOG_TAIL_LINES);
+                    return Ok(json!({
+                        "ok": true,
+                        "restarting": handoff.restarting,
+                        "restart_required": handoff.restart_required,
+                        "slot_id": handoff.slot_id,
+                        "report": SyncRunReport {
+                            changed: false,
+                            deferred_busy: false,
+                            busy_agents: Vec::new(),
+                            candidate: None,
+                            new_rev: None,
+                            reloaded: handoff.restarting,
+                        },
+                        "logs": logs,
+                    }));
                 }
             }
-            logs
-        });
-        let run_res = runner.run_once(p.force, tx).await;
-        let logs = drain.await.unwrap_or_else(|_| Vec::new());
-        let report = match run_res {
-            Ok(r) => r,
-            Err(err) => {
-                let clean_err =
-                    scrub_update_log_line(&impromptu_store::redact_uri_passwords_in_text(&err));
-                let mut clean_logs: Vec<String> = logs
-                    .into_iter()
-                    .rev()
-                    .map(|l| scrub_update_log_line(&impromptu_store::redact_uri_passwords_in_text(&l)))
-                    .filter(|l| !l.is_empty())
-                    .take(MAX_UPGRADE_LOG_TAIL_LINES)
-                    .collect();
-                clean_logs.reverse();
-                let base = handler_err(clean_err);
-                return Err(if clean_logs.is_empty() {
-                    base
-                } else {
-                    base.with_details(json!({ "logs": clean_logs }))
+        }
+        return Ok(json!({
+            "ok": true,
+            "restarting": false,
+            "restart_required": false,
+            "report": SyncRunReport {
+                changed: false,
+                deferred_busy: false,
+                busy_agents: Vec::new(),
+                candidate: None,
+                new_rev: None,
+                reloaded: false,
+            },
+            "logs": ["Already up to date"],
+        }));
+    };
+
+    let mut active_runner = if has_command_updater(cfg) {
+        let tuning = resolve_fast_cargo_build_async(false).await;
+        let mut tuned_cfg = cfg.clone();
+        apply_fast_cargo_tuning(&mut tuned_cfg, &tuning);
+        let mut tuned = build_oss_pipeline(&tuned_cfg).ok_or_else(|| {
+            handler_err("upgrade.apply unavailable: no [upgrade] pipeline configured or enabled")
+        })?;
+        if let Some(UpdaterConfig::SourceBuild {
+            argv,
+            workdir,
+            lock_file,
+            stamp_file,
+            reload_target,
+        }) = tuned_cfg.updater.as_ref()
+        {
+            if tuned_cfg.require_source_build_allowed().is_ok() {
+                tuned.updater = Box::new(SourceBuildUpdater {
+                    argv: argv.clone(),
+                    workdir: workdir.clone(),
+                    lock_file: lock_file.clone(),
+                    stamp_file: stamp_file.clone(),
+                    reload_target: reload_target.clone(),
+                    timeout: UPGRADE_APPLY_SOURCE_BUILD_TIMEOUT,
                 });
             }
+        }
+        tuned
+    } else {
+        runner
+    };
+    let updater_kind = active_runner.updater.kind().to_string();
+    let autoreloader_kind = active_runner.autoreloader.kind().to_string();
+    if let Some(lay) = spec.layout {
+        append_upgrade_log_line(
+            lay,
+            &format!(
+                "[building] starting {updater_kind} update to {}",
+                candidate.target_rev
+            ),
+        );
+    }
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let log_layout = spec.layout.cloned();
+    let drain = tokio::spawn(async move {
+        let mut tail = VecDeque::with_capacity(MAX_UPGRADE_LOG_TAIL_LINES);
+        while let Some(line) = rx.recv().await {
+            let clean = scrub_upgrade_log_entry(&line);
+            if clean.is_empty() {
+                continue;
+            }
+            if let Some(ref lay) = log_layout {
+                append_upgrade_log_line(lay, &clean);
+            }
+            if tail.len() >= MAX_UPGRADE_LOG_TAIL_LINES {
+                tail.pop_front();
+            }
+            tail.push_back(clean);
+        }
+        tail.into_iter().collect::<Vec<_>>()
+    });
+
+    let defer_self_reload = matches!(autoreloader_kind.as_str(), "exec" | "systemd");
+    let mut deferred_reload: Option<(
+        Box<dyn impromptu_services::auto_update::Autoreloader>,
+        UpdateOutcome,
+    )> = None;
+    let run_res = if defer_self_reload {
+        let pre_busy = if active_runner.defer_when_busy && !spec.force {
+            active_runner.autoreloader.is_busy().await
+        } else {
+            Ok(Vec::new())
         };
-        Ok(json!({
-            "ok": true,
-            "report": report,
-            "logs": logs,
-        }))
+        match pre_busy {
+            Err(e) => {
+                drop(tx);
+                Err(e)
+            }
+            Ok(busy) if !busy.is_empty() => {
+                drop(tx);
+                Ok(SyncRunReport {
+                    changed: true,
+                    deferred_busy: true,
+                    busy_agents: busy,
+                    candidate: Some(candidate),
+                    new_rev: None,
+                    reloaded: false,
+                })
+            }
+            Ok(_) => match active_runner.updater.apply(&candidate, tx).await {
+                Err(e) => Err(e),
+                Ok(UpdateOutcome::UpToDate) => Ok(SyncRunReport {
+                    changed: false,
+                    deferred_busy: false,
+                    busy_agents: Vec::new(),
+                    candidate: Some(candidate),
+                    new_rev: None,
+                    reloaded: false,
+                }),
+                Ok(outcome) => {
+                    let (new_rev, restart_needed) = match &outcome {
+                        UpdateOutcome::Applied { new_rev, restart_needed, .. } => {
+                            (Some(new_rev.clone()), *restart_needed)
+                        }
+                        UpdateOutcome::UpToDate => (None, false),
+                    };
+                    let post_busy = if restart_needed && active_runner.defer_when_busy && !spec.force {
+                        active_runner.autoreloader.is_busy().await
+                    } else {
+                        Ok(Vec::new())
+                    };
+                    match post_busy {
+                        Err(e) => Err(e),
+                        Ok(busy) if !busy.is_empty() => Ok(SyncRunReport {
+                            changed: true,
+                            deferred_busy: true,
+                            busy_agents: busy,
+                            candidate: Some(candidate),
+                            new_rev,
+                            reloaded: false,
+                        }),
+                        Ok(_) => {
+                            if restart_needed {
+                                let reloader = std::mem::replace(
+                                    &mut active_runner.autoreloader,
+                                    Box::new(impromptu_services::auto_update::NoopAutoreloader),
+                                );
+                                deferred_reload = Some((reloader, outcome));
+                            }
+                            Ok(SyncRunReport {
+                                changed: true,
+                                deferred_busy: false,
+                                busy_agents: Vec::new(),
+                                candidate: Some(candidate),
+                                new_rev,
+                                reloaded: restart_needed,
+                            })
+                        }
+                    }
+                }
+            },
+        }
+    } else {
+        active_runner.apply_candidate(candidate, spec.force, tx).await
+    };
+    let mut logs = drain.await.unwrap_or_else(|_| Vec::new());
+    let report = match run_res {
+        Ok(r) => r,
+        Err(err) => return Err(pipeline_err_with_logs(spec.layout, &err, logs)),
+    };
+
+    // Release the head-sync lock before launching a detached `imp upgrade apply` child, which
+    // acquires the same lock through the supervisor.
+    drop(sync_lock);
+
+    let mut restarting = false;
+    let mut restart_required = false;
+    let mut slot_id: Option<String> = None;
+    if report.changed && !report.deferred_busy {
+        if let Some((reloader, outcome)) = deferred_reload {
+            let err_layout = spec.layout.cloned();
+            tokio::spawn(async move {
+                tokio::time::sleep(DEFERRED_AUTORELOAD_DELAY).await;
+                if let Err(err) = reloader.reload(&outcome).await {
+                    let clean = scrub_upgrade_log_entry(&err);
+                    if let Some(ref lay) = err_layout {
+                        append_upgrade_log_line(lay, &format!("[failed] deferred reload: {clean}"));
+                    }
+                    eprintln!("[upgrade.apply] deferred reload failed: {clean}");
+                }
+            });
+            restarting = true;
+        } else if cfg.autoreload.is_none() {
+            if let Some(lay) = spec.layout {
+                let updated_bin = updater_reload_target(cfg)
+                    .filter(|p| p.is_file())
+                    .map(Path::to_path_buf)
+                    .or_else(|| {
+                        resolve_runtime_cli_sync_target(lay, spec.cfg_path, spec.exe_path)
+                            .filter(|p| p.is_file())
+                    });
+                if let Some(ref bin) = updated_bin {
+                    let handoff = handoff_synced_binary(
+                        &spec,
+                        lay,
+                        bin,
+                        report.new_rev.as_deref(),
+                    )
+                    .await
+                    .map_err(|e| pipeline_err_with_logs(Some(lay), &e, logs.clone()))?;
+                    restarting = handoff.restarting;
+                    restart_required = handoff.restart_required;
+                    slot_id = handoff.slot_id;
+                    if let Some(note) = handoff.note {
+                        logs.push(note);
+                    }
+                } else {
+                    restart_required = true;
+                }
+            } else {
+                restart_required = true;
+            }
+        } else if autoreloader_kind == "noop" {
+            restart_required = true;
+        }
+    }
+
+    let clean_logs = bound_upgrade_log_tail(logs, MAX_UPGRADE_LOG_TAIL_LINES);
+    let mut out = json!({
+        "ok": true,
+        "restarting": restarting,
+        "restart_required": restart_required,
+        "target_rev": report.new_rev,
+        "report": report,
+        "logs": clean_logs,
+    });
+    if let Some(slot) = slot_id {
+        out["slot_id"] = Value::String(slot);
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -3807,10 +4209,11 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_apply_timeout_covers_standalone_soak_within_command_cap() {
+    fn upgrade_apply_timeout_covers_source_build_and_soak_within_command_cap() {
         let apply_timeout = host_command_timeout("upgrade.apply");
-        assert_eq!(apply_timeout, std::time::Duration::from_secs(300));
+        assert_eq!(apply_timeout, std::time::Duration::from_secs(600));
         assert!(apply_timeout > crate::supervise::DEFAULT_SOAK_DURATION);
+        assert!(UPGRADE_APPLY_SOURCE_BUILD_TIMEOUT < apply_timeout);
         assert!(
             apply_timeout
                 <= std::time::Duration::from_millis(impromptu_core::state::MAX_COMMAND_TIMEOUT_MS)
@@ -3819,5 +4222,217 @@ mod tests {
             host_command_timeout("upgrade.status"),
             std::time::Duration::from_millis(impromptu_core::state::DEFAULT_COMMAND_TIMEOUT_MS)
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pipeline_upgrade_apply_head_channel_probes_once_keeps_tail_and_hands_off_slot() {
+        use crate::supervise::{
+            atomic_symlink_replace, ensure_initial_slot_seeded_from, read_slot_symlink,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let write_sh = |path: &Path, body: &str| {
+            fs::write(path, body).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let tmp = tempfile::Builder::new()
+            .prefix("imp-hc-head-")
+            .tempdir_in("/tmp")
+            .expect("short /tmp dir");
+        let cfg_dir = tmp.path().join("cfg");
+        let state_dir = tmp.path().join("state");
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.toml");
+        let layout = SuperviseLayout::from_dirs(
+            cfg_dir,
+            Some(cfg_path.clone()),
+            state_dir.clone(),
+            state_dir.join("store.db"),
+            "127.0.0.1".into(),
+            0,
+        );
+        fs::create_dir_all(&layout.run_dir).unwrap();
+
+        let installed_bin = bin_dir.join("imp");
+        write_sh(&installed_bin, "#!/bin/sh\necho 0.0.2713\n");
+        ensure_initial_slot_seeded_from(&layout, &installed_bin).unwrap();
+        let rel_dir = layout.slots_dir.join("slot-v0.0.2713/bin");
+        fs::create_dir_all(&rel_dir).unwrap();
+        write_sh(&rel_dir.join("imp"), "#!/bin/sh\necho 0.0.2713-rel\n");
+        atomic_symlink_replace(Path::new("slot-v0.0.2713"), &layout.current_slot_link()).unwrap();
+
+        let probe_count = tmp.path().join("probes.txt");
+        let rev_file = tmp.path().join("rev.txt");
+        let mode_file = tmp.path().join("mode.txt");
+        let check_sh = tmp.path().join("check.sh");
+        let build_sh = tmp.path().join("build.sh");
+        let fake_exe = tmp.path().join("fake_imp.sh");
+        let spawn_args = tmp.path().join("spawn_args.txt");
+
+        write_sh(
+            &check_sh,
+            &format!(
+                "#!/bin/sh\necho x >> '{}'\nr=$(cat '{}')\nprintf '{{\"available\":true,\"current\":\"5e95bb6d\",\"latest\":\"%s\"}}\\n' \"$r\"\n",
+                probe_count.display(),
+                rev_file.display(),
+            ),
+        );
+        write_sh(
+            &build_sh,
+            &format!(
+                "#!/bin/sh\nset -e\nm=$(cat '{}')\nif [ \"$m\" = \"fail\" ]; then\n  i=0; while [ \"$i\" -lt 80 ]; do echo \"build-line-$i\"; i=$((i+1)); done\n  printf 'final-err https://u:se\\033[0mcret99@example.com/x\\n'\n  exit 2\nfi\necho \"color=${{CARGO_TERM_COLOR:-unset}}\"\nprintf '#!/bin/sh\\necho %s\\n' \"$m\" > '{}'\nchmod 0755 '{}'\n",
+                mode_file.display(),
+                installed_bin.display(),
+                installed_bin.display(),
+            ),
+        );
+        write_sh(
+            &fake_exe,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.tmp'\nmv -f '{0}.tmp' '{0}'\n",
+                spawn_args.display()
+            ),
+        );
+
+        let rev1 = "56f7fdca09ce583fc01b5bfd1d587523dd5d0d35";
+        fs::write(&rev_file, rev1).unwrap();
+        fs::write(
+            &cfg_path,
+            format!(
+                "[upgrade]\nenabled = true\nchannel = \"head\"\nallow_source_build = true\n\
+                 [upgrade.detector]\nkind = \"command\"\nargv = [\"/bin/sh\", \"{}\"]\npoll_secs = 60\n\
+                 [upgrade.updater]\nkind = \"source_build\"\nargv = [\"/bin/sh\", \"{}\"]\nreload_target = \"{}\"\n",
+                check_sh.display(),
+                build_sh.display(),
+                installed_bin.display(),
+            ),
+        )
+        .unwrap();
+        let cfg = load_upgrade_config(Some(&cfg_path)).unwrap();
+
+        // 1. Failing 80-line build probes once, keeps the TAIL (not first 64 lines), redacts
+        //    ANSI-split URI password, and writes upgrade.log.
+        fs::write(&mode_file, "fail").unwrap();
+        let err = run_pipeline_upgrade_apply(PipelineUpgradeApplySpec {
+            cfg: &cfg,
+            layout: Some(&layout),
+            cfg_path: Some(&cfg_path),
+            exe_path: Some(&fake_exe),
+            target_rev: Some(rev1),
+            force: false,
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(fs::read_to_string(&probe_count).unwrap().lines().count(), 1);
+        let err_logs: Vec<String> = err.details.unwrap()["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(err_logs.len(), MAX_UPGRADE_LOG_TAIL_LINES);
+        assert!(!err_logs.iter().any(|l| l == "build-line-0"), "kept head instead of tail");
+        assert!(err_logs.iter().any(|l| l == "build-line-79"), "{err_logs:?}");
+        let last = err_logs.last().unwrap();
+        assert!(last.starts_with("final-err") && !last.contains("secret99"), "{last}");
+        let disk_tail = read_upgrade_log_tail(&layout, 10);
+        assert!(disk_tail.iter().any(|l| l.starts_with("[failed]")), "{disk_tail:?}");
+
+        // 2. Concurrent active head_sync_lock fails fast without probing.
+        let held = acquire_head_sync_lock_async(
+            &layout.head_sync_lock_path,
+            "other",
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        let busy_err = run_pipeline_upgrade_apply(PipelineUpgradeApplySpec {
+            cfg: &cfg,
+            layout: Some(&layout),
+            cfg_path: Some(&cfg_path),
+            exe_path: Some(&fake_exe),
+            target_rev: Some(rev1),
+            force: false,
+        })
+        .await
+        .unwrap_err();
+        assert!(busy_err.message.contains("already in progress"), "{busy_err:?}");
+        assert_eq!(fs::read_to_string(&probe_count).unwrap().lines().count(), 1);
+        drop(held);
+
+        // 3. Offline promoted slot: applies FastCargoBuild tuning, promotes slot-sync-<rev>,
+        //    preserves slot-v0.0.2713 as LKG, and returns restart_required=true.
+        fs::write(&mode_file, "0.0.2749").unwrap();
+        let ok_off = run_pipeline_upgrade_apply(PipelineUpgradeApplySpec {
+            cfg: &cfg,
+            layout: Some(&layout),
+            cfg_path: Some(&cfg_path),
+            exe_path: Some(&fake_exe),
+            target_rev: Some(rev1),
+            force: false,
+        })
+        .await
+        .unwrap();
+        assert_eq!(ok_off["restarting"], false);
+        assert_eq!(ok_off["restart_required"], true);
+        assert_eq!(ok_off["slot_id"], "slot-sync-56f7fdca09ce");
+        assert_eq!(
+            read_slot_symlink(&layout.lkg_slot_link()).unwrap().as_deref(),
+            Some("slot-v0.0.2713")
+        );
+        assert!(ok_off["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("color=never")));
+
+        // 4. Live supervisor: spawns detached `imp --json upgrade apply --bin <installed_bin>`
+        //    and returns restarting=true after releasing head_sync_lock.
+        let listener = UnixListener::bind(&layout.supervise_sock).unwrap();
+        let sup = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (r, mut w) = stream.into_split();
+                let mut line = String::new();
+                let _ = BufReader::new(r).read_line(&mut line).await;
+                let _ = w.write_all(b"{\"ok\":true,\"op\":\"status\"}\n").await;
+            }
+        });
+        let rev2 = "abcdef0123456789abcdef0123456789abcdef01";
+        fs::write(&rev_file, rev2).unwrap();
+        fs::write(&mode_file, "0.0.2750").unwrap();
+        let ok_live = run_pipeline_upgrade_apply(PipelineUpgradeApplySpec {
+            cfg: &cfg,
+            layout: Some(&layout),
+            cfg_path: Some(&cfg_path),
+            exe_path: Some(&fake_exe),
+            target_rev: Some(rev2),
+            force: false,
+        })
+        .await
+        .unwrap();
+        sup.abort();
+        assert_eq!(ok_live["restarting"], true);
+        assert_eq!(ok_live["restart_required"], false);
+        assert_eq!(ok_live["slot_id"], "slot-sync-abcdef012345");
+        assert!(read_active_head_sync_lock(&layout.head_sync_lock_path).is_none());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !spawn_args.is_file() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let argv: Vec<String> = fs::read_to_string(&spawn_args)
+            .expect("detached apply spawned")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(argv.windows(2).any(|w| w == ["--bin", installed_bin.to_str().unwrap()]), "{argv:?}");
+        assert!(argv.windows(2).any(|w| w == ["--slot", "slot-sync-abcdef012345"]), "{argv:?}");
+        assert!(argv.windows(2).any(|w| w == ["--target-rev", rev2]), "{argv:?}");
     }
 }

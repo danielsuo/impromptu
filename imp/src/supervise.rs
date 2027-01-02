@@ -835,6 +835,11 @@ mod slots;
 pub use slots::*;
 mod staging;
 pub use staging::*;
+pub(crate) use staging::{
+    append_upgrade_log_line, apply_fast_cargo_tuning, bound_upgrade_log_tail, has_command_updater,
+    scrub_upgrade_log_entry, spawn_detached_supervisor_apply, updater_reload_target,
+    DetachedApplySource, DetachedSupervisorApplySpec,
+};
 mod triad;
 use triad::*;
 mod updater;

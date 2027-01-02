@@ -24,7 +24,7 @@ use impromptu_services::auto_update::{
     validate_release_base_url, validate_release_tag, validate_release_url, validate_version_token,
     wait_for_readyz, DetectorConfig, GitHubReleaseDetector, ReleaseDownloadSpec,
     ServerUpdateSummary, UpdateCandidate, UpdateCatalogSnapshot, UpdateDetector, UpdateSourceMode,
-    UpdateStatus, UpgradeConfig, VerifiedReleaseArchive, VersionUpdateState,
+    UpdateStatus, UpdaterConfig, UpgradeConfig, VerifiedReleaseArchive, VersionUpdateState,
     DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_RELEASE_REPO, DEFAULT_MAX_STAGING_DISK_MB,
     DEFAULT_RELEASE_BASE_URL, DEFAULT_SIGNING_PUBKEY_PATH, INSTALL_METADATA_FILENAME,
     MAX_SHA256SUMS_BYTES, MAX_VERSION_SUMMARY_CHARS,
@@ -3323,35 +3323,89 @@ fn target_rev_matches_candidate(expected: &str, candidate: &UpdateCandidate) -> 
     }
 }
 
-fn spawn_detached_supervisor_apply(
-    exe: &Path,
-    req: &OssReleaseApplyRequest<'_>,
-    slot_id: &str,
-    staging_dir: &Path,
-    tag: &str,
+/// Returns `true` when `cfg` configures a command-backed updater (`source_build`, `command`, or
+/// legacy `apply_cmd`) eligible for [`FastCargoBuild`] argv tuning.
+pub(crate) fn has_command_updater(cfg: &UpgradeConfig) -> bool {
+    matches!(
+        cfg.updater,
+        Some(UpdaterConfig::SourceBuild { .. } | UpdaterConfig::Command { .. })
+    ) || (cfg.updater.is_none() && cfg.apply_cmd.is_some())
+}
+
+/// Applies [`FastCargoBuild`] env/flag tuning to a command-backed updater in `cfg`.
+pub(crate) fn apply_fast_cargo_tuning(cfg: &mut UpgradeConfig, tuning: &FastCargoBuild) {
+    match &mut cfg.updater {
+        Some(UpdaterConfig::SourceBuild { argv, .. } | UpdaterConfig::Command { argv }) => {
+            *argv = tuning.apply_to_command_argv(argv);
+        }
+        None => {
+            if let Some(ref mut argv) = cfg.apply_cmd {
+                *argv = tuning.apply_to_command_argv(argv);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Returns the explicit `reload_target` binary path configured on `cfg.updater`, if any.
+pub(crate) fn updater_reload_target(cfg: &UpgradeConfig) -> Option<&Path> {
+    match cfg.updater.as_ref() {
+        Some(
+            UpdaterConfig::SourceBuild { reload_target, .. }
+            | UpdaterConfig::PrecompiledBinary { reload_target, .. },
+        ) => reload_target.as_deref(),
+        _ => None,
+    }
+}
+
+pub(crate) enum DetachedApplySource<'a> {
+    StagingDir(&'a Path),
+    Binary(&'a Path),
+}
+
+pub(crate) struct DetachedSupervisorApplySpec<'a> {
+    pub exe: &'a Path,
+    pub layout: &'a SuperviseLayout,
+    pub cfg_path: Option<&'a Path>,
+    pub slot_id: &'a str,
+    pub source: DetachedApplySource<'a>,
+    pub target_rev: Option<&'a str>,
+    pub soak_secs: Option<u64>,
+    pub force: bool,
+}
+
+pub(crate) fn spawn_detached_supervisor_apply(
+    spec: DetachedSupervisorApplySpec<'_>,
 ) -> Result<(), String> {
-    let log_out = super::open_log_file_0600(&req.layout.logs_dir.join("upgrade.log"))?;
+    let log_out = super::open_log_file_0600(&spec.layout.logs_dir.join("upgrade.log"))?;
     let log_err =
         log_out.try_clone().map_err(|e| format!("failed cloning upgrade log handle: {e}"))?;
-    let mut cmd = tokio::process::Command::new(exe);
+    let mut cmd = tokio::process::Command::new(spec.exe);
     scrub_child_env(&mut cmd, &[]);
     cmd.env_remove(super::ENV_SUPERVISOR_AGENT_TOKEN)
         .env_remove(super::ENV_SUPERVISOR_OWNER_TOKEN);
-    if let Some(cfg_p) = req.cfg_path.or(req.layout.config_path.as_deref()) {
+    if let Some(cfg_p) = spec.cfg_path.or(spec.layout.config_path.as_deref()) {
         cmd.arg("--config").arg(cfg_p);
     }
     cmd.args(["--json", "upgrade", "apply", "--data-dir"])
-        .arg(&req.layout.state_dir)
+        .arg(&spec.layout.state_dir)
         .arg("--slot")
-        .arg(slot_id)
-        .arg("--staging-dir")
-        .arg(staging_dir)
-        .arg("--target-rev")
-        .arg(tag);
-    if let Some(secs) = req.soak_secs {
+        .arg(spec.slot_id);
+    match spec.source {
+        DetachedApplySource::StagingDir(dir) => {
+            cmd.arg("--staging-dir").arg(dir);
+        }
+        DetachedApplySource::Binary(bin) => {
+            cmd.arg("--bin").arg(bin);
+        }
+    }
+    if let Some(rev) = spec.target_rev.map(str::trim).filter(|r| !r.is_empty()) {
+        cmd.arg("--target-rev").arg(rev);
+    }
+    if let Some(secs) = spec.soak_secs {
         cmd.arg("--soak-secs").arg(secs.to_string());
     }
-    if req.force {
+    if spec.force {
         cmd.arg("--force");
     }
     #[cfg(unix)]
@@ -3373,8 +3427,10 @@ pub const MAX_UPGRADE_LOG_TAIL_LINES: usize = 40;
 const MAX_UPGRADE_LOG_TAIL_BYTES: u64 = 8 * 1024;
 const MAX_UPGRADE_LOG_LINE_CHARS: usize = 512;
 
-fn scrub_upgrade_log_entry(raw: &str) -> String {
-    let scrubbed = scrub_update_log_line(&impromptu_store::redact_uri_passwords_in_text(raw));
+/// Strips ANSI/control characters, redacts secrets and URI passwords (after ANSI stripping so
+/// ANSI-split credentials cannot slip through), and caps each line to `MAX_UPGRADE_LOG_LINE_CHARS`.
+pub(crate) fn scrub_upgrade_log_entry(raw: &str) -> String {
+    let scrubbed = impromptu_store::redact_uri_passwords_in_text(&scrub_update_log_line(raw));
     if scrubbed.chars().count() <= MAX_UPGRADE_LOG_LINE_CHARS {
         scrubbed
     } else {
@@ -3384,7 +3440,38 @@ fn scrub_upgrade_log_entry(raw: &str) -> String {
     }
 }
 
-fn append_upgrade_log_line(layout: &SuperviseLayout, raw: &str) {
+/// Scrubs and retains the trailing `<= max_lines` (capped at [`MAX_UPGRADE_LOG_TAIL_LINES`]) and
+/// `<= 8 KiB` of non-empty upgrade log lines in chronological order.
+pub(crate) fn bound_upgrade_log_tail<I, S>(lines: I, max_lines: usize) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let cap = max_lines.min(MAX_UPGRADE_LOG_TAIL_LINES);
+    if cap == 0 {
+        return Vec::new();
+    }
+    let cleaned: Vec<String> = lines
+        .into_iter()
+        .map(|line| scrub_upgrade_log_entry(line.as_ref()))
+        .filter(|line| !line.is_empty())
+        .collect();
+    let max_bytes = usize::try_from(MAX_UPGRADE_LOG_TAIL_BYTES).unwrap_or(8192);
+    let mut used = 0usize;
+    let mut out = Vec::new();
+    for line in cleaned.into_iter().rev().take(cap) {
+        let next = used.saturating_add(line.len()).saturating_add(1);
+        if next > max_bytes && !out.is_empty() {
+            break;
+        }
+        used = next;
+        out.push(line);
+    }
+    out.reverse();
+    out
+}
+
+pub(crate) fn append_upgrade_log_line(layout: &SuperviseLayout, raw: &str) {
     use std::io::Write as _;
 
     let clean = scrub_upgrade_log_entry(raw);
@@ -3420,23 +3507,7 @@ pub fn read_upgrade_log_tail(layout: &SuperviseLayout, max_lines: usize) -> Vec<
     if meta.len() > MAX_UPGRADE_LOG_TAIL_BYTES {
         let _ = lines.next();
     }
-    let cleaned: Vec<String> = lines
-        .map(scrub_upgrade_log_entry)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let max_bytes = usize::try_from(MAX_UPGRADE_LOG_TAIL_BYTES).unwrap_or(8192);
-    let mut used = 0usize;
-    let mut out = Vec::new();
-    for line in cleaned.into_iter().rev().take(cap) {
-        let next = used.saturating_add(line.len()).saturating_add(1);
-        if next > max_bytes && !out.is_empty() {
-            break;
-        }
-        used = next;
-        out.push(line);
-    }
-    out.reverse();
-    out
+    bound_upgrade_log_tail(lines, cap)
 }
 
 /// Checks readiness, probes, downloads and SHA-256-verifies a release archive into an isolated
@@ -3591,7 +3662,16 @@ async fn apply_oss_release_update_inner(
             req.layout,
             &format!("[restarting] verified {tag}; launching detached `imp upgrade apply` for {slot_id}"),
         );
-        if let Err(err) = spawn_detached_supervisor_apply(exe, &req, &slot_id, &staging_dir, &tag) {
+        if let Err(err) = spawn_detached_supervisor_apply(DetachedSupervisorApplySpec {
+            exe,
+            layout: req.layout,
+            cfg_path: req.cfg_path,
+            slot_id: &slot_id,
+            source: DetachedApplySource::StagingDir(&staging_dir),
+            target_rev: Some(&tag),
+            soak_secs: req.soak_secs,
+            force: req.force,
+        }) {
             cleanup_staging_slot_dir(&staging_dir);
             return Err(OssReleaseApplyError::Failed(err));
         }

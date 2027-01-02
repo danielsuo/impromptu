@@ -875,6 +875,21 @@ fn install_metadata_respects_explicit_config_and_fails_closed() {
     assert!(matches!(no_build.detector, Some(DetectorConfig::Git { .. })));
     assert!(no_build.updater.is_none());
 
+    // Explicit channel = "release" overrides head install.toml without inheriting Git/SourceBuild.
+    fs::write(&cfg_path, "[upgrade]\nchannel = \"release\"\n").unwrap();
+    let rel_override = load_upgrade_config(Some(&cfg_path)).unwrap();
+    assert_eq!(rel_override.channel, "release");
+    assert!(rel_override.detector.is_none(), "got {:?}", rel_override.detector);
+    assert!(rel_override.updater.is_none(), "got {:?}", rel_override.updater);
+
+    // Explicit channel = "head" overrides release install.toml without inheriting GithubRelease.
+    fs::write(&meta_path, "channel = \"release\"\n").unwrap();
+    fs::write(&cfg_path, "[upgrade]\nchannel = \"head\"\n").unwrap();
+    let head_override = load_upgrade_config(Some(&cfg_path)).unwrap();
+    assert_eq!(head_override.channel, "head");
+    assert!(head_override.detector.is_none(), "got {:?}", head_override.detector);
+    assert!(head_override.updater.is_none(), "got {:?}", head_override.updater);
+
     // Fail-closed validation on malformed/unsafe install.toml files.
     fs::write(&cfg_path, "").unwrap();
     for bad in [
