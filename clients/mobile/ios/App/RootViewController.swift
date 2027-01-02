@@ -999,6 +999,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         overrideUserInterfaceStyle = HostAppearancePolicy.windowThemeOverride.uiUserInterfaceStyle
         viewIfLoaded?.window?.overrideUserInterfaceStyle = HostAppearancePolicy.windowThemeOverride.uiUserInterfaceStyle
         zoneBContainer.overrideUserInterfaceStyle = HostAppearancePolicy.windowThemeOverride.uiUserInterfaceStyle
+        zoneAWebView?.overrideUserInterfaceStyle = theme.uiUserInterfaceStyle
+        // An embedded Servers view follows its host page's scheme instead.
         syncZoneAInterfaceStyle()
         syncHostSurfaceAppearance()
     }
