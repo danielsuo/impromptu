@@ -1596,6 +1596,87 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         XCTAssertEqual(try decode("uiBundle.apply", [:]), .uiBundleApply)
         XCTAssertEqual(try decode("uiBundle.setPinned", ["pinned": true]), .uiBundleSetPinned(pinned: true))
         XCTAssertEqual(try decode("uiBundle.reset", [:]), .uiBundleReset)
+        XCTAssertEqual(try decode("switcher.setFullscreen", ["fullscreen": true]), .switcherSetFullscreen(fullscreen: true))
+        XCTAssertEqual(try decode("switcher.setFullscreen", ["fullscreen": false]), .switcherSetFullscreen(fullscreen: false))
+        XCTAssertThrowsError(try decode("switcher.setFullscreen", [:]))
+    }
+
+    func testSwitcherEmbedZoneBRequestDecoding() throws {
+        func decode(_ json: String, demo: Bool = false) throws -> ImpHostRequest {
+            let env = try BridgeEnvelope.parse(data: Data(json.utf8))
+            return demo
+                ? try ImpHostRequest.decode(env, capabilities: ImpromptuConstants.impHostDemoCapabilities, isDemoContext: true)
+                : try ImpHostRequest.decode(env)
+        }
+        func setFrame(_ args: String) -> String {
+            "{\"v\":1,\"id\":\"1\",\"op\":\"switcher.setFrame\",\"args\":\(args)}"
+        }
+        let shown = setFrame("{\"visible\":true,\"x\":0,\"y\":96,\"width\":390,\"height\":600,\"theme\":\"default\",\"scheme\":\"dark\",\"backgroundColor\":\"#101012\"}")
+        XCTAssertEqual(try decode(shown), .switcherSetFrame(try SwitcherFrameSpec(
+            visible: true, x: 0, y: 96, width: 390, height: 600,
+            theme: "default", scheme: "dark", backgroundColor: "#101012"
+        )))
+        XCTAssertEqual(
+            try decode(setFrame("{\"visible\":false}")),
+            .switcherSetFrame(try SwitcherFrameSpec(visible: false))
+        )
+        XCTAssertThrowsError(try decode(setFrame("{\"visible\":true}")), "A visible frame needs coordinates")
+        XCTAssertThrowsError(try decode(setFrame("{\"visible\":true,\"x\":-1,\"y\":0,\"width\":390,\"height\":600}")))
+        XCTAssertThrowsError(try decode(setFrame("{\"visible\":true,\"x\":0,\"y\":0,\"width\":0,\"height\":600}")))
+        XCTAssertThrowsError(try decode(shown, demo: true), "Demo hosts must not embed the trusted Servers view")
+
+        for action in ["add", "settings", "refresh"] {
+            let env = "{\"v\":1,\"id\":\"2\",\"op\":\"switcher.action\",\"args\":{\"action\":\"\(action)\"}}"
+            XCTAssertEqual(try decode(env), .switcherAction(try XCTUnwrap(SwitcherHostAction(rawValue: action))))
+        }
+        XCTAssertThrowsError(try decode("{\"v\":1,\"id\":\"3\",\"op\":\"switcher.action\",\"args\":{\"action\":\"disconnect\"}}"))
+    }
+
+    func testSwitcherEmbedZoneAEventEncoding() {
+        XCTAssertEqual(
+            ZoneANativeEvent.switcherPresentation(
+                embedded: true,
+                activePairingId: "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA",
+                theme: "default",
+                scheme: "dark",
+                backgroundColor: "#101012"
+            ).toJSONValue(),
+            .object([
+                "type": .string("switcher_presentation"),
+                "embedded": .bool(true),
+                "activePairingId": .string("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+                "theme": .string("default"),
+                "scheme": .string("dark"),
+                "backgroundColor": .string("#101012"),
+            ])
+        )
+        XCTAssertEqual(
+            ZoneANativeEvent.switcherAction(action: "refresh").toJSONValue(),
+            .object(["type": .string("switcher_action"), "action": .string("refresh")])
+        )
+    }
+
+    func testSwitcherEmbedPolicyClampsAndRefusesUnusableFrames() throws {
+        func resolve(_ x: Double, _ y: Double, _ w: Double, _ h: Double) throws -> SwitcherEmbedPolicy.Frame? {
+            SwitcherEmbedPolicy.resolvedFrame(
+                for: try SwitcherFrameSpec(visible: true, x: x, y: y, width: w, height: h),
+                containerWidth: 390,
+                containerHeight: 844
+            )
+        }
+        XCTAssertEqual(try resolve(0, 96, 390, 660), .init(x: 0, y: 96, width: 390, height: 660))
+        XCTAssertEqual(try resolve(0, 96, 2000, 2000), .init(x: 0, y: 96, width: 390, height: 748), "Clamped to the web view")
+        XCTAssertNil(try resolve(0, 96, 120, 44), "A page must not expose a single trusted button")
+        XCTAssertNil(try resolve(0, 800, 390, 600), "Too little of the frame is on screen")
+        XCTAssertNil(try resolve(5000, 5000, 390, 600))
+        XCTAssertNil(SwitcherEmbedPolicy.resolvedFrame(
+            for: try SwitcherFrameSpec(visible: false), containerWidth: 390, containerHeight: 844
+        ))
+
+        let base = SwitcherEmbedPolicy.Frame(x: 0, y: 96, width: 390, height: 660)
+        XCTAssertTrue(SwitcherEmbedPolicy.needsInteractionGuard(from: nil, to: base))
+        XCTAssertFalse(SwitcherEmbedPolicy.needsInteractionGuard(from: base, to: .init(x: 0, y: 104, width: 390, height: 652)))
+        XCTAssertTrue(SwitcherEmbedPolicy.needsInteractionGuard(from: base, to: .init(x: 0, y: 300, width: 390, height: 456)))
     }
 
     #if DEBUG
@@ -3748,6 +3829,9 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         )
         XCTAssertTrue(demoScript.contains("\"http://127.0.0.1:45123\""))
         XCTAssertTrue(demoScript.contains("\"switcher.v1\""))
+        XCTAssertFalse(demoScript.contains("\"switcher.embed_v1\""))
+        XCTAssertTrue(script.contains("\"switcher.embed_v1\""))
+        XCTAssertTrue(script.contains("kind === 'switcherDismissed'"))
         XCTAssertTrue(demoScript.contains("\"constraints.v1\""))
         XCTAssertTrue(demoScript.contains("\"status_bar.v1\""))
         XCTAssertFalse(demoScript.contains("\"insets.v1\""))

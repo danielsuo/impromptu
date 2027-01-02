@@ -88,6 +88,7 @@ export interface FakeZoneABridgeOptions {
   readonly onUiBundleApply?: () => Promise<UiBundleStatus>;
   readonly onUiBundleSetPinned?: (pinned: boolean) => Promise<UiBundleStatus>;
   readonly onUiBundleReset?: () => Promise<UiBundleStatus>;
+  readonly onSetFullscreen?: (fullscreen: boolean) => void;
 }
 
 function purgeScopedInstanceKeys(storage: StorageLike | null, instanceId: string): void {
@@ -454,6 +455,7 @@ export function createFakeZoneABridge(opts: FakeZoneABridgeOptions = {}): ZoneAH
         } satisfies UiBundleStatus;
       }
       case 'switcher.setFullscreen':
+        opts.onSetFullscreen?.((envelope.args as ZoneAOpMap['switcher.setFullscreen']['args']).fullscreen);
         return { ok: true as const };
       default:
         throw new ZoneABridgeError('invalid_envelope', `Unsupported fake impZoneA op: ${String(envelope.op)}`);

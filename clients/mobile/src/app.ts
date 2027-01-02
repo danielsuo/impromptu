@@ -43,6 +43,7 @@ import {
   DEFAULT_THEME_ID,
   THEME_STORAGE_KEY,
   getResolvedTheme,
+  getThemePrefs,
   listThemes,
   setTheme,
 } from '@imp/theme';
@@ -483,6 +484,9 @@ function shortVersion(v: string): string {
   return v.length > 10 ? v.slice(0, 8) : v;
 }
 
+const MODAL_OVERLAY_SELECTOR =
+  'imp-dialog[open], imp-confirm-gate[open], imp-menu[open], imp-sheet[open], imp-drawer[open]';
+
 function hasStoredThemePreset(): boolean {
   try {
     return (getWebStorage('local')?.getItem(THEME_STORAGE_KEY) ?? null) !== null;
@@ -522,18 +526,48 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
   // and keeping or re-opening the soft keyboard on mobile/coarse viewports (matches Workbench).
   setFocusRestoreGuard((node) => shouldSuppressAutoFocus(node.ownerDocument?.defaultView) && isEditableElement(node));
 
-  let appliedScheme: ThemePref | null = null;
+  let appliedTheme: string | null = null;
+  /** The user's own preset while an embedding Workbench's theme is applied on top of it. */
+  let ownThemeId: string | null = null;
   let prevView: ZoneAView | null = null;
   let suppressRender = false;
   let showQrPaste = false;
 
-  function syncTheme(pref: ThemePref): void {
-    if (appliedScheme === pref) return;
-    appliedScheme = pref;
+  function syncTheme(state: ZoneAState): void {
+    const scheme = state.embed?.scheme ?? state.registry.prefs.theme;
+    const wanted = state.embed?.theme;
+    const embedTheme = wanted && (BUILTIN_THEME_IDS as readonly string[]).includes(wanted) ? wanted : null;
+    const key = `${embedTheme ?? ''}|${scheme}`;
+    if (appliedTheme === key) return;
+    appliedTheme = key;
+    if (embedTheme) ownThemeId ??= getThemePrefs().theme;
+    const theme = embedTheme ?? ownThemeId;
+    if (!embedTheme) ownThemeId = null;
     // persist: false keeps Zone A boot free of localStorage writes;
     // Tier 2 InstanceRegistry.prefs.theme is the single source of truth for color scheme.
     // @imp/theme updates meta[name="color-scheme"] and meta[name="theme-color"] directly.
-    setTheme({ scheme: pref }, { persist: false });
+    setTheme({ ...(theme ? { theme } : {}), scheme }, { persist: false });
+  }
+
+  /** Save the user's own theme choice, then put an embedding Workbench's look back on top. */
+  function persistTheme(patch: { readonly theme?: string; readonly scheme: ThemePref }): void {
+    const theme = patch.theme ?? ownThemeId;
+    setTheme({ scheme: patch.scheme, ...(theme ? { theme } : {}) }, { persist: true });
+    if (ownThemeId !== null) {
+      ownThemeId = theme;
+      appliedTheme = null;
+      syncTheme(controller.state);
+    }
+  }
+
+  /**
+   * Expand the embedded view while an overlay is open. The embedding Workbench already shows a
+   * Servers top bar, so ours returns only while this view covers the whole window.
+   */
+  function syncEmbedChrome(): void {
+    const expanded = controller.setOverlayOpen(root.querySelector(MODAL_OVERLAY_SELECTOR) !== null);
+    const { embed, view } = controller.state;
+    topbarSlot.hidden = embed !== null && view === 'switcher' && !expanded;
   }
 
   function mutateDraftQuietly(fn: () => void): void {
@@ -1848,7 +1882,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
 
   function renderSettings(state: ZoneAState): ViewFrame {
     const prefs = state.registry.prefs;
-    const resolved = getResolvedTheme();
+    const themeId = ownThemeId ?? getResolvedTheme().id;
     const backLabel = state.registry.instances.length > 0 ? 'Servers' : 'Connect';
     const topbar = renderTopbar(
       [
@@ -1865,12 +1899,12 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
 
     const presetSel = selectControl(doc, {
       options: buildThemePresetOptions(),
-      value: resolved.id,
+      value: themeId,
       ariaLabel: 'Theme preset',
       testId: 'settings-theme-preset-select',
       onChange: (v) => {
         if ((BUILTIN_THEME_IDS as readonly string[]).includes(v)) {
-          setTheme({ theme: v, scheme: prefs.theme }, { persist: true });
+          persistTheme({ theme: v, scheme: prefs.theme });
           render(controller.state);
         }
       },
@@ -1883,7 +1917,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       dot.setAttribute('aria-hidden', 'true');
       swatches.appendChild(dot);
     }
-    swatches.appendChild(el(doc, 'span', undefined, resolved.id));
+    swatches.appendChild(el(doc, 'span', undefined, themeId));
 
     const schemeSel = selectControl(doc, {
       options: SCHEME_OPTIONS,
@@ -1893,7 +1927,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       onChange: (v) => {
         if (v === 'system' || v === 'light' || v === 'dark') {
           if (hasStoredThemePreset()) {
-            setTheme({ scheme: v }, { persist: true });
+            persistTheme({ scheme: v });
           }
           void controller.updatePrefs({ theme: v });
         }
@@ -1919,7 +1953,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     });
 
     appCat.append(
-      settingRow('Theme', 'ui.theme', 'Active visual theme preset.', [presetSel, swatches], resolved.id !== DEFAULT_THEME_ID),
+      settingRow('Theme', 'ui.theme', 'Active visual theme preset.', [presetSel, swatches], themeId !== DEFAULT_THEME_ID),
       settingRow('Color scheme', 'ui.color_scheme', 'Preferred light, dark, or system color scheme.', [schemeSel], prefs.theme !== DEFAULT_COLOR_SCHEME),
       settingRow('Launch behavior', 'app.auto_open_last_instance', 'Resume your last active server when opening the app.', [autoSw], !prefs.auto_open_last_instance),
       settingRow('Device lock', 'app.biometric_lock', 'Prompt for biometrics before opening paired servers.', [bioSw], prefs.biometric_lock),
@@ -2126,8 +2160,9 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       if (state.view !== 'onboarding') showQrPaste = false;
     }
     prevView = state.view;
-    syncTheme(state.registry.prefs.theme);
+    syncTheme(state);
     root.dataset['zoneAView'] = state.view;
+    root.toggleAttribute('data-embedded', state.embed !== null);
 
     let frame: ViewFrame;
     switch (state.view) {
@@ -2163,7 +2198,13 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       bottombarSlot.hidden = true;
       bottombarSlot.replaceChildren();
     }
+    syncEmbedChrome();
   }
+
+  const OverlayObs = win?.MutationObserver;
+  const overlayObs = OverlayObs ? new OverlayObs(syncEmbedChrome) : null;
+  overlayObs?.observe(overlayHost, { subtree: true, childList: true, attributes: true, attributeFilter: ['open'] });
+  ac.signal.addEventListener('abort', () => overlayObs?.disconnect(), { once: true });
 
   const checkHeldExpiry = (): void => {
     if (doc.visibilityState === 'hidden') return;

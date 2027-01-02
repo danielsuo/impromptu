@@ -56,6 +56,11 @@
     background: var(--imp-bg);
   }
 
+  /* The pages underneath stay mounted but leave the focus order and accessibility tree. */
+  .imp-wb-views:has(> .imp-wb-servers-host) > :not(.imp-wb-servers-host) {
+    visibility: hidden;
+  }
+
   .imp-wb-views [data-pane-inactive='true'] {
     content-visibility: hidden;
     contain: layout style paint;

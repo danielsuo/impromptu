@@ -1626,7 +1626,7 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
   it('7. passes static architectural hygiene gates across packages/workbench/ui/*.{ts,css} & default.layout.json', () => {
     const tsFiles = readdirSync(WB_UI).filter((f) => f.endsWith('.ts')).sort();
     const cssFiles = readdirSync(WB_UI).filter((f) => f.endsWith('.css')).sort();
-    assert.deepEqual(tsFiles, ['approvals.ts', 'aux_views.ts', 'boot.ts', 'bottombar.ts', 'cloud_launcher.ts', 'construct_host.ts', 'direct_store.ts', 'direct_store_ops.ts', 'drafts.ts', 'feedback.ts', 'frame_host.ts', 'index.ts', 'ios_shell_warm.ts', 'mentions.ts', 'native_intake.ts', 'offline_cache.ts', 'omnibox.ts', 'omnibox_bar.ts', 'pages.ts', 'profile_settings.ts', 'provider_onboarding.ts', 'push_client.ts', 'settings.ts', 'shell.ts', 'spaces_settings.ts', 'sync_engine.ts', 'topbar.ts', 'versions.ts']);
+    assert.deepEqual(tsFiles, ['approvals.ts', 'aux_views.ts', 'boot.ts', 'bottombar.ts', 'cloud_launcher.ts', 'construct_host.ts', 'direct_store.ts', 'direct_store_ops.ts', 'drafts.ts', 'feedback.ts', 'frame_host.ts', 'index.ts', 'ios_shell_warm.ts', 'mentions.ts', 'native_intake.ts', 'offline_cache.ts', 'omnibox.ts', 'omnibox_bar.ts', 'pages.ts', 'profile_settings.ts', 'provider_onboarding.ts', 'push_client.ts', 'servers_host.ts', 'settings.ts', 'shell.ts', 'spaces_settings.ts', 'sync_engine.ts', 'topbar.ts', 'versions.ts']);
     assert.deepEqual(cssFiles, ['bottombar.css', 'feedback.css', 'omnibox.css', 'settings.css', 'shell.css', 'topbar.css']);
 
     for (const file of tsFiles) {
@@ -11105,8 +11105,13 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
     const navSlice = shellSrc.slice(navIdx, navIdx + 600);
     assert.match(
       navSlice,
-      /if\s*\(isHostServersView\(rawView\)\)\s*\{\s*platformAdapter\.openInstanceSwitcher\(\);\s*return;\s*\}/,
-      'workbench.navigate must dispatch host Servers view to platformAdapter.openInstanceSwitcher()',
+      /if\s*\(isHostServersView\(rawView\)\)\s*\{\s*openServers\(\);\s*return;\s*\}/,
+      'workbench.navigate must dispatch the host Servers view to openServers()',
+    );
+    assert.match(
+      shellSrc,
+      /const openServers = \(\): void => \{\s*if\s*\(!embedSwitcher\)\s*\{\s*platformAdapter\.openInstanceSwitcher\(\);\s*return;\s*\}/,
+      'hosts without switcher.embed_v1 must keep the full-screen platformAdapter.openInstanceSwitcher()',
     );
   });
 });

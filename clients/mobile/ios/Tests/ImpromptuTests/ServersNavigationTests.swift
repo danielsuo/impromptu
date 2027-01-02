@@ -21,6 +21,11 @@ private final class RecordingImpHostHandler: NSObject, WKScriptMessageHandlerWit
             if op == "openInstanceSwitcher" {
                 onOpenSwitcher?()
             }
+            if op == "switcher.setFrame" {
+                // Nothing here can place Zone A, so refuse and let Workbench open the full-screen switcher.
+                replyHandler(["ok": false], nil)
+                return
+            }
         }
         replyHandler(["ok": true], nil)
     }
@@ -1613,6 +1618,61 @@ final class ServersNavigationTests: XCTestCase {
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         XCTAssertEqual(root.zoneAWebView.url?.query, "view=switcher", "Deferred Zone A reload on showZoneA(allowResume: true) must load ?view=switcher")
+
+        // 5. Embedded Servers view: Zone A sits over the requested part of the still-active Zone B
+        //    page, refuses decoy-sized frames, and every exit restores the full-window layout.
+        XCTAssertEqual(root.instanceManager.resumeWarmSlot(pairingId: pairingA), .online)
+        root.showZoneB()
+        root.view.layoutIfNeeded()
+        let fullFrame = root.zoneAWebView.frame
+        func setFrame(_ spec: SwitcherFrameSpec, from pairingId: String) -> Bool {
+            root.instanceViewManager(root.instanceManager, setSwitcherFrame: spec, from: pairingId, sourceView: slotWV)
+        }
+        let page = slotWV.bounds
+        let spec = try SwitcherFrameSpec(
+            visible: true, x: 0, y: 100, width: Double(page.width), height: Double(page.height) - 180,
+            theme: "default", scheme: "dark", backgroundColor: "#101012"
+        )
+        XCTAssertFalse(
+            root.instanceViewManager(root.instanceManager, performSwitcherAction: .settings, from: pairingA),
+            "Actions are ignored until the view is embedded"
+        )
+        let embedDeadline = Date().addingTimeInterval(15)
+        while Date() < embedDeadline && !setFrame(spec, from: pairingA) {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(root.isSwitcherEmbedded)
+        XCTAssertFalse(root.zoneBContainer.isHidden, "Zone B must stay visible around the embed")
+        XCTAssertEqual(root.instanceManager.activePairingId, pairingA, "Embedding must not deactivate the slot")
+        XCTAssertFalse(root.zoneAWebView.accessibilityElementsHidden)
+        XCTAssertEqual(root.zoneAWebView.frame.minY, 100, accuracy: 1)
+        XCTAssertEqual(root.zoneAWebView.frame.height, page.height - 180, accuracy: 1)
+        let zoneAIndex = try XCTUnwrap(root.view.subviews.firstIndex(of: root.zoneAWebView))
+        let zoneBIndex = try XCTUnwrap(root.view.subviews.firstIndex(of: root.zoneBContainer))
+        XCTAssertGreaterThan(zoneAIndex, zoneBIndex)
+        XCTAssertTrue(root.instanceViewManager(root.instanceManager, performSwitcherAction: .refresh, from: pairingA))
+
+        let decoy = try SwitcherFrameSpec(visible: true, x: 0, y: 300, width: 120, height: 44)
+        XCTAssertFalse(setFrame(decoy, from: pairingA), "A page must not crop Zone A to one button")
+        XCTAssertFalse(setFrame(spec, from: pairingB), "Only the hosting server may move the embed")
+        XCTAssertEqual(root.zoneAWebView.frame.minY, 100, accuracy: 1, "Refused frames keep the last good one")
+
+        XCTAssertTrue(setFrame(try SwitcherFrameSpec(visible: false), from: pairingA))
+        XCTAssertFalse(root.isSwitcherEmbedded)
+        XCTAssertEqual(root.zoneAWebView.frame, fullFrame)
+        XCTAssertTrue(root.zoneAWebView.accessibilityElementsHidden)
+
+        XCTAssertTrue(setFrame(spec, from: pairingA))
+        root.instanceViewManager(root.instanceManager, didLosePageFor: pairingA)
+        XCTAssertFalse(root.isSwitcherEmbedded, "Losing the hosting page must close the embed")
+
+        XCTAssertTrue(setFrame(spec, from: pairingA))
+        root.showZoneA(allowResume: true)
+        XCTAssertFalse(root.isSwitcherEmbedded)
+        XCTAssertEqual(root.zoneAWebView.frame, fullFrame)
+        XCTAssertTrue(root.zoneAWebView.isUserInteractionEnabled)
+        XCTAssertEqual(root.resumablePairingId, pairingA)
+        XCTAssertFalse(setFrame(spec, from: pairingA), "A hidden Zone B page must not bring Zone A forward")
 
         root.instanceManager.destroySlot(pairingId: pairingA)
         try? await WKWebsiteDataStore.remove(forIdentifier: pairingUUID)

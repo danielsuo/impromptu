@@ -327,6 +327,18 @@ server-list metadata comes from the device-only `InstanceRegistry` (§3.5).
         chrome, the always-reachable non-spoofable native escape hatch (edge
         gesture / compact native overlay control plus Android system back,
         §4.4), or cold boot when no active server is selected.
+    -   *Embedded presentation (`switcher.embed_v1`, iOS):* Workbench's Servers
+        page keeps its own top and bottom bars and asks the host to place the
+        trusted Zone A web view over its content box (`switcher.setFrame`); the
+        active server stays open underneath. Zone B is untrusted, so the host
+        accepts frames only from the active slot, clamps them to that web view,
+        refuses frames below 280x200 pt, and briefly ignores touches after the
+        view appears or jumps. Zone A covers the window while it shows a dialog,
+        menu, or sheet (`switcher.setFullscreen`). Every exit (navigation,
+        opening or disconnecting a server, slot loss, Zone A or Zone B reload or
+        crash) restores the full-window layout, and the host emits
+        `switcherDismissed` when it was the one to end it. If the host refuses
+        the first frame, Workbench falls back to `openInstanceSwitcher()`.
     -   *Per-server row:* effective display name (local user `alias` if set,
         else server `display_name`, else host), normalized `base_url` with
         TLS/LAN indicator, `last_connected_at` and `last_active_at` relative
@@ -1352,6 +1364,11 @@ export interface PlatformAdapter {
     clearStagedDeltas(): Promise<void>;
   };
   openExternal(url: string): Promise<boolean>; // http(s) only, gesture-gated
+  readonly switcher?: { // present only with 'switcher.embed_v1' (iOS)
+    setFrame(spec: SwitcherFrameSpec): Promise<boolean>; // false = refused
+    action(action: 'add' | 'settings' | 'refresh'): Promise<boolean>;
+    onDismiss(fn: () => void): () => void;
+  };
   openInstanceSwitcher(): void;
 }
 ```

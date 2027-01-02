@@ -160,6 +160,13 @@ export interface TailscaleRetryState {
   readonly retrying: boolean;
 }
 
+/** Look requested by the Workbench page that embeds the Servers view (`switcher_presentation`). */
+export interface EmbedPresentation {
+  readonly theme: string | null;
+  readonly scheme: 'light' | 'dark' | null;
+  readonly backgroundColor: string | null;
+}
+
 interface HeldTailscalePairing {
   readonly url: NormalizedServerUrl;
   readonly source: 'qr' | 'code';
@@ -205,6 +212,8 @@ export interface ZoneAState {
   readonly uiBundleBusy: boolean;
   readonly notice: ZoneANotice | null;
   readonly bridgeKind: 'webkit' | 'unavailable';
+  /** Non-null while shown inside a server's Workbench instead of filling the window. */
+  readonly embed: EmbedPresentation | null;
 }
 
 export interface SpaceRevokedWipeArgs {
@@ -351,6 +360,9 @@ export class ZoneAController {
   #openGen = 0;
   #booting = false;
   #pendingSwitcherOpen: { readonly activePairingId: string | null } | null = null;
+  #embed: EmbedPresentation | null = null;
+  #overlayOpen = false;
+  #embedFullscreen = false;
   #pushModeGen = new Map<string, number>();
   #pushModeBase = new Map<string, PushRegistrationMeta>();
   #disposed = false;
@@ -403,7 +415,28 @@ export class ZoneAController {
       uiBundleBusy: this.#uiBundleBusy,
       notice: this.#notice,
       bridgeKind: this.#bridge.kind,
+      embed: this.#embed,
     });
+  }
+
+  /**
+   * Ask the native host to expand the embedded Servers view to the full window while a dialog,
+   * menu, or sheet is open, and to return it afterwards. Returns whether it is now expanded.
+   * Never emits: a re-render would detach the element the open menu is anchored to.
+   */
+  setOverlayOpen(open: boolean): boolean {
+    this.#overlayOpen = open;
+    this.#syncFullscreen();
+    return this.#embedFullscreen;
+  }
+
+  #syncFullscreen(): void {
+    const want = this.#embed !== null && this.#overlayOpen;
+    if (want === this.#embedFullscreen || this.#disposed) return;
+    this.#embedFullscreen = want;
+    // Leaving the embed already restores the native layout; only tell the host while embedded.
+    if (this.#embed === null) return;
+    void this.#bridge.setSwitcherFullscreen(want).catch(() => {});
   }
 
   subscribe(listener: (state: ZoneAState) => void): () => void {
@@ -2369,6 +2402,37 @@ export class ZoneAController {
         this.#applySwitcherOpened(event.activePairingId);
         return;
       }
+      case 'switcher_presentation': {
+        if (!event.embedded) {
+          if (this.#embed === null) return;
+          this.#embed = null;
+          this.#syncFullscreen();
+          this.#emit();
+          return;
+        }
+        this.#embed = Object.freeze({
+          theme: event.theme,
+          scheme: event.scheme,
+          backgroundColor: event.backgroundColor,
+        });
+        this.#syncFullscreen();
+        if (this.#booting) {
+          this.#pendingSwitcherOpen = { activePairingId: event.activePairingId };
+          this.#emit();
+          return;
+        }
+        // Keep the current sub-view: Workbench hides and reshows the embed around its own menus.
+        this.#syncOpenedPairing(event.activePairingId);
+        this.#emit();
+        return;
+      }
+      case 'switcher_action': {
+        if (this.#embed === null || this.#booting) return;
+        if (event.action === 'add') this.showAddServer();
+        else if (event.action === 'settings') this.showSettings();
+        else await this.refreshStatuses();
+        return;
+      }
     }
   }
 
@@ -2379,6 +2443,11 @@ export class ZoneAController {
   }
 
   #applySwitcherOpened(activePairingId: string | null): void {
+    this.#syncOpenedPairing(activePairingId);
+    this.showSwitcher();
+  }
+
+  #syncOpenedPairing(activePairingId: string | null): void {
     if (activePairingId) {
       const id = activePairingId.toLowerCase();
       const inst = this.#registry.instances.find((i) => i.pairing_id === id);
@@ -2393,7 +2462,6 @@ export class ZoneAController {
       this.#openedPairingId = null;
       this.#openedMode = null;
     }
-    this.showSwitcher();
   }
 
   // ── Live UI asset bundle hot-reload (versioned + SHA-256 verified) ──
