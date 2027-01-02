@@ -1,5 +1,5 @@
 // Lazy shared Chat approval UX: sticky above-omnibox approval bar (swarm.feed + swarm.thread),
-// persisted resolved/expired inline permission cards, command expand toggle, Brief badge sync,
+// a single expired-permission notice (answered cards clear), command expand toggle, Brief badge sync,
 // and adopted logical CSS. Excluded from index.js static closure (+0 B entry JS, +0 B cold CSS).
 
 import { escapeApprovalText } from '@imp/core/format.js';
@@ -46,7 +46,6 @@ export const APPROVAL_SYNC_EVENT = 'imp-tool-access-sync';
 export const OPEN_DECISION_EVENT = 'imp:open-decision';
 const BRIEF_BADGE_SOURCE = 'swarm.approvals';
 const INACTIVE_PANE_SEL = '[hidden],[data-pane-inactive="true"],[data-detail-hidden="true"]';
-const MAX_RESOLVED_CARDS = 10;
 const CMD_EXPAND_CHARS = 160;
 const CMD_EXPAND_LINES = 3;
 const ALLOW_ONCE_IDS = new Set('allow_once allow approve approved'.split(' '));
@@ -73,7 +72,7 @@ export const THREAD_PROMPTS_CSS = `@layer widgets{
 .stp-sr{position:absolute;inset-block-start:0;inset-inline-start:0;inline-size:1px;block-size:1px;overflow:hidden;white-space:nowrap;clip-path:inset(50%);pointer-events:none}
 .swarm-thread-perm,.swarm-thread-perm-resolved,.swarm-thread-stall,.swarm-approval-bar{--_c:var(--imp-warn);flex:none;display:flex;flex-direction:column;gap:var(--imp-space-1);padding:var(--imp-space-2);border:var(--imp-border-width) solid color-mix(in oklab,var(--_c) 48%,var(--imp-border));border-inline-start:3px solid var(--_c);border-radius:var(--imp-radius-md);background:var(--imp-surface-2);color:var(--imp-fg);box-sizing:border-box;min-inline-size:0}
 .swarm-thread-perm{&:focus-visible{outline:2px solid var(--imp-focus-ring);outline-offset:-2px}&[data-kind='approval']{border:var(--imp-border-width) solid var(--imp-border);border-radius:var(--imp-radius-lg);.stp-t{font-weight:var(--imp-fw-regular);color:var(--imp-fg-muted);>strong{font-weight:var(--imp-fw-semibold);color:var(--imp-fg)}}.stp-cmd{background:var(--imp-surface-1)}}&[data-kind='decision']{--_c:var(--imp-accent);.stp-cmd{font-family:var(--imp-font-sans);line-height:var(--imp-lh-control)}}}
-.swarm-thread-perm-resolved{--_c:var(--imp-fg-muted);gap:var(--imp-space-0h);padding:var(--imp-space-1) var(--imp-space-2);border-color:var(--imp-border-subtle);border-inline-start-color:var(--_c);background:var(--imp-surface-1);&:is([data-state='allowed'],[data-state='allowed_session']){--_c:var(--imp-ok)}&[data-state='denied']{--_c:var(--imp-danger)}.stp-t{font-weight:var(--imp-fw-medium);color:var(--imp-fg-muted)}.stp-cmd{max-block-size:3rem;color:var(--imp-fg-muted)}}
+.swarm-thread-perm-resolved{--_c:var(--imp-fg-muted);gap:var(--imp-space-0h);padding:var(--imp-space-1) var(--imp-space-2);border-color:var(--imp-border-subtle);border-inline-start-color:var(--_c);background:var(--imp-surface-1);.stp-t{font-weight:var(--imp-fw-medium);color:var(--imp-fg-muted)}.stp-cmd{max-block-size:3rem;color:var(--imp-fg-muted)}}
 .swarm-thread-stall{padding-block:var(--imp-space-1);&[data-state='cancelled']{--_c:var(--imp-fg-muted);border-color:var(--imp-border);border-inline-start-color:var(--_c)}}
 .swarm-approval-bar{flex-direction:row;flex-wrap:wrap;align-items:center;gap:0 var(--imp-space-2);padding:var(--imp-space-1) var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border);&[data-kind='decision']{--_c:var(--imp-accent);.sab-cmd{font-family:var(--imp-font-sans);line-height:var(--imp-lh-control)}}}
 .sab-main{display:flex;align-items:center;gap:var(--imp-space-1);flex:1 1 13rem;min-inline-size:0}
@@ -269,7 +268,7 @@ const OUTCOMES: Record<ResolvedApprovalState, ResolvedApprovalOutcome> = {
   cancelled: { state: 'cancelled', label: 'Cancelled', tone: 'neutral', icon: 'x-circle' },
 };
 
-/** Maps a submitted permission action to its immediate optimistic resolved outcome. */
+/** Maps a submitted permission action to the outcome announced once its card clears. */
 export function outcomeFromAction(action: Pick<ThreadPromptAction, 'actionAttr' | 'optionId'>): ResolvedApprovalOutcome {
   if (action.actionAttr === 'allow-session' || ALLOW_SESSION_IDS.has(low(action.optionId))) return OUTCOMES.allowed_session;
   if (action.actionAttr === 'deny' || DENY_IDS.has(low(action.optionId))) return OUTCOMES.denied;
@@ -305,21 +304,20 @@ const parseTs = (v: unknown): number | null => {
   return p === null ? null : Math.trunc(isFin(n) && p < 1e11 ? p * 1000 : p);
 };
 
-/** Projects persisted resolved/expired permission approvals for `rootId`, merged with optimistic resolutions. */
-export function matchResolvedThreadApprovals(input: {
+/**
+ * Projects the newest expired permission approval for `rootId` (at most one). Answered and cancelled
+ * approvals clear from the thread; only an unanswered timeout still needs explaining.
+ */
+export function matchExpiredThreadApprovals(input: {
   readonly nodes: readonly NodeRecord[];
   readonly rootId: string;
   readonly messagesById?: ReadonlyMap<string, Pick<GraphMessage, 'id' | 'rootId' | 'replyTo'>> | undefined;
-  readonly optimistic?: ReadonlyMap<string, ResolvedThreadApproval> | undefined;
   readonly pendingIds?: ReadonlySet<string> | undefined;
   readonly extractCommand: (body: Rec, payload: Rec | null) => string;
 }): ResolvedThreadApproval[] {
   const rootId = input.rootId.trim();
   if (!rootId) return [];
   const byId = new Map<string, ResolvedThreadApproval>();
-  for (const [id, item] of input.optimistic ?? []) {
-    if (item.rootId === rootId && !input.pendingIds?.has(id)) byId.set(id, item);
-  }
   for (const n of input.nodes) {
     if (!n || n.deleted === true || !isRec(n.body) || !Array.isArray(n.tags) || !n.tags.includes('inbox')) continue;
     if (input.pendingIds?.has(n.id) || n.body['body_truncated'] === true) continue;
@@ -342,7 +340,7 @@ export function matchResolvedThreadApprovals(input: {
     const linked = th ? th === rootId : Boolean(om && (om === rootId || (msg && (msg.rootId ?? msg.replyTo ?? msg.id) === rootId)));
     if (!linked || !isChatPermissionInbox(raw, ik === 'decision_request' ? 'decision' : 'approval', true, true)) continue;
     const outcome = classifyResolvedApproval(b, raw.tags);
-    if (!outcome) continue;
+    if (outcome?.state !== 'expired') continue;
     const actorRaw = str(b['agent_id']) || str(m?.['agent_id']) || str(b['requested_by']) || str(b['principal']) || raw.owner;
     const handle = displayAgentHandle(bare(actorRaw) || 'agent', b, m);
     const payload = isRec(b['payload']) ? b['payload'] : null;
@@ -355,7 +353,7 @@ export function matchResolvedThreadApprovals(input: {
     });
   }
   const out = [...byId.values()].sort((a, b) => (a.createdMs ?? 0) - (b.createdMs ?? 0) || a.id.localeCompare(b.id));
-  return out.length > MAX_RESOLVED_CARDS ? out.slice(out.length - MAX_RESOLVED_CARDS) : out;
+  return out.slice(-1);
 }
 
 /** Reconciles compact resolved/expired `<imp-decision-card>` receipts inside `container` before `anchor`. */

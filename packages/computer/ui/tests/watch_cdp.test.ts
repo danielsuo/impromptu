@@ -507,6 +507,11 @@ describe('packages/computer/ui live watch & takeover CDP suite (CU-5)', { skip: 
   };
 
   const clickFrame = async (cid: FrameTarget, sel: string): Promise<void> => {
+    // Chrome routes real clicks into the cross-process iframe using its last composited frame. Right after a host
+    // dialog closes that frame still has the iframe covered/inert, so let host and iframe both paint first.
+    const painted = 'await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(null))));';
+    await ev<void>(painted);
+    await ev<void>(painted, cid);
     const fr = await ev<{ left: number; top: number } | null>(`
       const f = document.querySelector('imp-frame.imp-wb-frame-host iframe');
       if (!f) return null;

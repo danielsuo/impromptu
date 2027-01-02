@@ -589,13 +589,14 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
       await mob.click('.swarm-thread [data-part="thread-permission-card"] [data-action="allow-once"]', 2);
       await waitFor('fake claude turn 1 live allow on pid1', 10_000, async () =>
         readFakeLog().some((e) => e['event'] === 'decision' && e['pid'] === pid1 && e['turn'] === 1 && e['behavior'] === 'allow'));
-      const waitResolved = (tab: typeof mob, state: string, replyNeedle: string) =>
-        waitFor(`resolved ${state} + ${replyNeedle}`, 25_000, () => tab.ev<boolean>(`
+      // Answered cards clear from the thread, so a settled turn shows its reply and no approval cards.
+      const waitSettled = (tab: typeof mob, replyNeedle: string) =>
+        waitFor(`settled + ${replyNeedle}`, 25_000, () => tab.ev<boolean>(`
           const pending = document.querySelectorAll('.swarm-thread [data-part="thread-permission-card"]').length;
           const bar = document.querySelector('.swarm-thread-prompts [data-part="approval-bar"]');
-          const res = document.querySelector('.swarm-thread [data-part="thread-permission-resolved"][data-state="${state}"]');
+          const leftover = document.querySelectorAll('.swarm-thread [data-part="thread-permission-resolved"]').length;
           const hasReply = (document.querySelector('.swarm-thread')?.textContent || '').includes(${JSON.stringify(replyNeedle)});
-          return pending === 0 && (!bar || bar.hidden) && Boolean(res) && hasReply;
+          return pending === 0 && (!bar || bar.hidden) && leftover === 0 && hasReply;
         `));
       const waitPaused = (tab: typeof mob, label: string) =>
         waitFor(label, 20_000, async () => {
@@ -607,8 +608,8 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
         assert.equal(/timed out|could not respond/i.test(txt), false, `unexpected timeout/error reply in thread: ${txt}`);
       };
       await Promise.all([
-        waitResolved(mob, 'allowed', `FAKE_REPLY pid=${pid1} turn=1 behavior=allow`),
-        waitResolved(dsk, 'allowed', `FAKE_REPLY pid=${pid1} turn=1 behavior=allow`),
+        waitSettled(mob, `FAKE_REPLY pid=${pid1} turn=1 behavior=allow`),
+        waitSettled(dsk, `FAKE_REPLY pid=${pid1} turn=1 behavior=allow`),
       ]);
       await sleep(1_500);
       assert.equal(userTurns().length, 1, `expected 0 spurious re-wake after live Allow, got ${userTurns().length} turns`);
@@ -669,8 +670,8 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
       await dsk.click('.swarm-thread-prompts [data-action="bar-deny"]');
       await restoreCardInView(dsk);
       await Promise.all([
-        waitResolved(mob, 'denied', `FAKE_REPLY pid=${pid2} mode=resumed_allow a=allow b=deny`),
-        waitResolved(dsk, 'denied', `FAKE_REPLY pid=${pid2} mode=resumed_allow a=allow b=deny`),
+        waitSettled(mob, `FAKE_REPLY pid=${pid2} mode=resumed_allow a=allow b=deny`),
+        waitSettled(dsk, `FAKE_REPLY pid=${pid2} mode=resumed_allow a=allow b=deny`),
       ]);
       await mob.shot('04_mobile_thread_resumed.png');
       await dsk.shot('04_desktop_thread_resumed.png');
@@ -689,8 +690,8 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
       const pid3 = Number(resDenyTurn['pid']);
       assert.equal(resDenyTurn['resumed_proc'], true);
       await Promise.all([
-        waitResolved(mob, 'denied', `FAKE_REPLY pid=${pid3} mode=resumed_deny`),
-        waitResolved(dsk, 'denied', `FAKE_REPLY pid=${pid3} mode=resumed_deny`),
+        waitSettled(mob, `FAKE_REPLY pid=${pid3} mode=resumed_deny`),
+        waitSettled(dsk, `FAKE_REPLY pid=${pid3} mode=resumed_deny`),
       ]);
 
       // 5. Cross-restart durability: pause, restart `imp down` + `imp up`, reload browser, click Allow once.
@@ -719,11 +720,7 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
         userTurns().find((e) => e['is_resume'] === true && !seenPids.has(Number(e['pid']))));
       const pid4 = Number(resRestartTurn['pid']);
       assert.equal(resRestartTurn['resumed_proc'], true);
-      await waitResolved(mob, 'allowed', `FAKE_REPLY pid=${pid4} mode=resumed_restart a=allow`);
-      const statesFinal = await mob.ev<string[]>(`
-        return [...document.querySelectorAll('.swarm-thread [data-part="thread-permission-resolved"]')].map((e) => e.dataset.state || '');
-      `);
-      assert.deepEqual(statesFinal, ['allowed', 'allowed', 'denied', 'denied', 'allowed']);
+      await waitSettled(mob, `FAKE_REPLY pid=${pid4} mode=resumed_restart a=allow`);
       await assertNoTimeoutReply(mob);
       await mob.shot('06_mobile_resumed_after_restart.png');
 
@@ -731,11 +728,7 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
       await mob.sendMsg('READ_ONLY_FIND');
       await waitFor('read-only find auto-allowed', 20_000, async () =>
         readFakeLog().some((e) => e['event'] === 'decision' && e['cmd'] === CMD_FIND_RO && e['behavior'] === 'allow'));
-      await waitResolved(mob, 'allowed', 'mode=ro_find behavior=allow');
-      const countResolved = (tab: typeof mob) => tab.ev<number>(
-        `return document.querySelectorAll('.swarm-thread [data-part="thread-permission-resolved"]').length;`,
-      );
-      assert.equal(await countResolved(mob), 5, 'read-only find must create zero inbox permission prompt');
+      await waitSettled(mob, 'mode=ro_find behavior=allow');
 
       // 7. Calm v2 `once ▾` -> `two-way · #<ch> · always` -> `Allow & save` -> auto-allows next TwoWay ->
       //    Settings -> Permissions shows rule -> `Revoke` removes it -> next TwoWay prompts again!
@@ -796,15 +789,13 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
       await dsk.shot('07_desktop_scope_expanded.png');
 
       await mob.click('.swarm-thread [data-part="thread-permission-card"] [data-action="allow-once"]');
-      await waitResolved(mob, 'allowed', 'mode=rule_save_1 behavior=allow');
-      assert.equal(await countResolved(mob), 6);
+      await waitSettled(mob, 'mode=rule_save_1 behavior=allow');
 
       // Next matching TwoWay command in the same channel auto-allows without prompting!
       await mob.sendMsg('RULE_AUTO_2');
       await waitFor('rule auto-allowed mkdir', 20_000, async () =>
         readFakeLog().some((e) => e['event'] === 'decision' && e['cmd'] === CMD_TW_2 && e['behavior'] === 'allow'));
-      await waitResolved(mob, 'allowed', 'mode=rule_auto_2 behavior=allow');
-      assert.equal(await countResolved(mob), 6, 'saved rule must auto-allow with zero new prompt');
+      await waitSettled(mob, 'mode=rule_auto_2 behavior=allow');
 
       // Open Settings -> Permissions on mobile & desktop, inspect saved rule + autonomy selector, then Revoke.
       const settingsUrl = `${new URL(uiUrl).origin}/?view=settings`;
@@ -871,7 +862,7 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
       await waitFor('post-revoke deny resolved', 20_000, () => mob.ev<boolean>(`
         const pending = document.querySelectorAll('.swarm-thread [data-part="thread-permission-card"]').length;
         const txt = document.querySelector('.swarm-thread')?.textContent || '';
-        return pending === 0 && (txt.includes('mode=rule_after_revoke behavior=deny') || document.querySelectorAll('.swarm-thread [data-part="thread-permission-resolved"]').length === 7);
+        return pending === 0 && txt.includes('mode=rule_after_revoke behavior=deny');
       `));
 
       // ── Step 8: Pending Edit permission flips `Needs you` (incl. cold reload on feed) & clears on deny ──
@@ -904,8 +895,7 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
       `));
       await waitFor('Edit deny resolved on mobile thread', 20_000, () => mob.ev<boolean>(
         `return document.querySelectorAll('.swarm-thread [data-part="thread-permission-card"]').length === 0
-          && ((document.querySelector('.swarm-thread')?.textContent || '').includes('mode=edit_needs_you behavior=deny')
-            || document.querySelectorAll('.swarm-thread [data-part="thread-permission-resolved"]').length === 8);`,
+          && (document.querySelector('.swarm-thread')?.textContent || '').includes('mode=edit_needs_you behavior=deny');`,
       ));
 
       // ── Step 9: Live Turbo (all) toggle auto-allows Edit + mutating Bash with zero restart ──

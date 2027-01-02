@@ -770,6 +770,9 @@ async function launchChrome(): Promise<LiveChrome> {
     cdp.on('Network.responseReceived', (ev) => {
       const resp = ev['response'] as { url?: string; status?: number } | undefined;
       if (resp?.url && typeof resp.status === 'number' && resp.status >= 400) {
+        // A reload can cut off an in-flight commit. The next page then asks GET .../ops/<client_op_id> whether it
+        // landed before resending, and 404 is the protocol's answer for "not committed", not a failed request.
+        if (resp.status === 404 && /^\/(?:stores\/[^/]+\/api\/v1|api)\/ops\/[^/]+$/.test(new URL(resp.url).pathname)) return;
         badHttp.push({ url: resp.url, status: resp.status });
       }
     });
@@ -2879,13 +2882,6 @@ describe('packages/workbench — W2 live headless Chrome CDP against real imp ui
       })()`,
       );
     } finally {
-      // Offline replay probes uncommitted clientOpIds via GET /stores/default/api/v1/ops/<id> (expected 404 before resend).
-      for (let i = chrome.badHttp.length - 1; i >= 0; i--) {
-        const h = chrome.badHttp[i]!;
-        if (h.status === 404 && (h.url.startsWith(`${fallbackSrv.baseUrl}/stores/default/api/v1/ops/`) || h.url.startsWith(`${fallbackSrv.baseUrl}/api/ops/`))) {
-          chrome.badHttp.splice(i, 1);
-        }
-      }
       // Navigate away before stopping fallbackSrv so its Service Worker cannot turn
       // an in-flight lazy import from the outgoing page into an offline 503 in badHttp.
       try {

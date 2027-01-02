@@ -878,7 +878,7 @@ describe('Swarm Chat Thread inline permission card, 90s stall banner & omnibox c
     assert.equal(denyRes.calls[1]!.body['option_id'], 'deny');
     assert.equal(denyRes.remaining, 0);
 
-    // 3b. Verify resolved Allowed/Denied receipts, long-command expand toggle, sticky bar Review/44px,
+    // 3b. Verify answered cards clear, long-command expand toggle, sticky bar Review/44px,
     //     other-thread scope (no blind Allow), and persisted Expired card (then restore inb-2-cleared state).
     const uxRes = await ev<{
       resolvedAfterDeny: Array<[string, string, string]>;
@@ -967,7 +967,7 @@ describe('Swarm Chat Thread inline permission card, 90s stall banner & omnibox c
         expiredLabel, barHiddenAfterExpire,
       };
     `);
-    assert.deepEqual(uxRes.resolvedAfterDeny, [['inb-1', 'allowed', 'Allowed'], ['inb-2', 'denied', 'Denied']]);
+    assert.deepEqual(uxRes.resolvedAfterDeny, [], 'answered cards must clear from the thread');
     assert.equal(uxRes.barHiddenAfterDeny, true);
     assert.equal(uxRes.longBarTitle, '@lead needs permission to run shell');
     assert.equal(uxRes.longBarScope, 'active');
