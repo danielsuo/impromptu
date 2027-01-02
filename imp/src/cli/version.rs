@@ -233,6 +233,8 @@ pub fn set_build_commit(commit: Option<&'static str>, dirty: Option<&'static str
     if commit.is_some() || dirty.is_some() {
         let _ = BIN_BUILD_COMMIT.set((commit, dirty));
     }
+    #[cfg(feature = "pkg-services")]
+    impromptu_services::auto_update::set_build_commit(commit);
 }
 
 fn non_empty(raw: &str) -> Option<&str> {

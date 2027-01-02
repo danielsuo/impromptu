@@ -32,7 +32,6 @@ import {
   APPROVAL_SYNC_EVENT as THREAD_TOOL_ACCESS_SYNC_EVENT,
   OPEN_DECISION_EVENT,
   THREAD_PROMPTS_CSS,
-  type ResolvedThreadApproval,
   applyTimerBadge,
   buildPromptMeta,
   commitPermissionRespondWithRule,
@@ -43,7 +42,7 @@ import {
   formatApprovalTool,
   formatPromptTimer,
   makePromptIcon as makeIcon,
-  matchResolvedThreadApprovals,
+  matchExpiredThreadApprovals,
   syncPermissionCardActions,
   mkBtn,
   mkEl,
@@ -1047,7 +1046,6 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
 
   const cards = new Map<string, MountedCard>();
   const resolvedCards = new Map<string, ImpDecisionCard>();
-  const optimisticResolved = new Map<string, ResolvedThreadApproval>();
   const resolvedVersions = new Map<string, number>();
   const pendingAction = new Map<string, string>();
   const promptErrors = new Map<string, string>();
@@ -1131,7 +1129,7 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
 
   const submitPromptAction = (prompt: ThreadPermissionPrompt, action: ThreadPromptAction, opener?: HTMLElement, scope?: PermissionScopeSelection): void => {
     if (sig.aborted || pendingAction.has(prompt.id) || confirming.has(prompt.id)) return;
-    const storeId = opts.getStoreId(), ep = ctx.state.sync?.peek().storeEpoch, rid = opts.viewModel.peek().rootId;
+    const storeId = opts.getStoreId(), ep = ctx.state.sync?.peek().storeEpoch;
     const send = (): void => {
       if (sig.aborted || pendingAction.has(prompt.id)) return;
       const ts = now();
@@ -1151,13 +1149,8 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
       }).then((res) => {
         if (sig.aborted) return;
         if (res.ok || res.alreadyTerminal) {
-          if (res.ok && prompt.kind === 'approval' && rid) {
-            optimisticResolved.set(prompt.id, {
-              ...outcomeFromAction(action), id: prompt.id, rootId: rid,
-              agent: prompt.agent, command: prompt.command, tool: prompt.tool, createdMs: prompt.createdMs,
-            });
-            if (optimisticResolved.size > 64) optimisticResolved.delete(optimisticResolved.keys().next().value!);
-          }
+          // The card clears on the next render, so announce the outcome for screen readers.
+          if (res.ok && prompt.kind === 'approval') setText(srEl, `${outcomeFromAction(action).label}: ${prompt.command}`);
           markResolved(prompt.id, prompt.version);
           emitResolved(doc, prompt.id, storeId, 'swarm.thread');
         } else {
@@ -1465,9 +1458,9 @@ export function bindThreadPrompts(opts: BindThreadPromptsOptions): ThreadPrompts
     const barScope = barPrompt && activeIds.has(barPrompt.id) ? 'active' : 'other';
     const barExtra = max(0, unseen.length + otherApprovals.length - 1);
     const pendingIds = new Set(prompts.map((p) => p.id));
-    const resolvedItems = matchResolvedThreadApprovals({
+    const resolvedItems = matchExpiredThreadApprovals({
       nodes: threadInboxNodes, rootId: vm.rootId, messagesById: vm.messagesById,
-      optimistic: optimisticResolved, pendingIds, extractCommand: extractCommandPreview,
+      pendingIds, extractCommand: extractCommandPreview,
     });
 
     const showInline = !!(prompts.length || resolvedItems.length);

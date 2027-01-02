@@ -416,7 +416,17 @@ describe('Unified Settings Keyboard Shortcuts & views-owned Mod+1..9 CDP (task-4
       plugins: overlayPlugins,
       transformHtml: stripStaticShellMeta,
       transformManifest: bridge.transformManifest,
-      onRequest: bridge.handleRequest,
+      onRequest: (req, res, url) => {
+        // The overlay adds the Views UI to a server with no Views backend, and its idle warm-up lists the catalog
+        // whenever the browser goes quiet. Answer with an empty catalog so that timing can't surface a 404.
+        const empty = req.method === 'GET'
+          ? { '/api/views/classes': { classes: [], truncated: false }, '/api/views/instances': { instances: [], truncated: false } }[url.pathname]
+          : undefined;
+        if (!empty) return bridge!.handleRequest(req, res, url);
+        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(JSON.stringify(empty));
+        return true;
+      },
     });
     baseUrl = proxy.url;
 

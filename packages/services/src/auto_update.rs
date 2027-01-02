@@ -38,6 +38,7 @@ pub type UpdateFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type BinaryStamp = (u64, u64, u64, u128);
 
 static RUNTIME_BUILD_VERSION: OnceLock<&'static str> = OnceLock::new();
+static RUNTIME_BUILD_COMMIT: OnceLock<&'static str> = OnceLock::new();
 
 /// Validates a canonical `X.Y.Z` release version string (no leading zeros,
 /// `<= 9` digits per component, `<= 18` ASCII bytes total).
@@ -71,6 +72,23 @@ pub fn set_build_version(version: Option<&'static str>) {
     if let Some(valid) = version.and_then(parse_canonical_semver) {
         let _ = RUNTIME_BUILD_VERSION.set(valid);
     }
+}
+
+/// Registers the commit a leaf binary was built from, once at process startup.
+///
+/// Values that are not a hex commit id are ignored, leaving the build unstamped.
+pub fn set_build_commit(commit: Option<&'static str>) {
+    let valid = commit.map(str::trim).filter(|c| {
+        (7..=64).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_hexdigit())
+    });
+    if let Some(c) = valid {
+        let _ = RUNTIME_BUILD_COMMIT.set(c);
+    }
+}
+
+/// Returns the commit this process was built from, when stamped.
+pub fn build_commit() -> Option<&'static str> {
+    RUNTIME_BUILD_COMMIT.get().copied()
 }
 
 /// Returns the active unified `X.Y.Z` build version for this process.
@@ -1069,6 +1087,8 @@ fn build_detector_from_cfg(det: &DetectorConfig) -> Box<dyn UpdateDetector> {
                 repo: repo.clone(),
                 remote: remote.clone(),
                 branch: branch.clone(),
+                running_version: build_version().to_string(),
+                running_commit: build_commit().map(str::to_string),
             }),
         )),
         DetectorConfig::GithubRelease {

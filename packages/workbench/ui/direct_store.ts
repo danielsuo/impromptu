@@ -1484,7 +1484,9 @@ export function createDirectStoreSyncTransport(opts: {
         if (isObj(err) && err['status'] === 401) tripAuth();
       } finally {
         if (st.inflight === run) st.inflight = null;
-        if (st.trailing && !closed && !paused && !authPaused && !opts.signal?.aborted && st.gen === gen0) {
+        // No `gen` check: a store reset (`resync`) during this read discards its result, which makes the trailing
+        // read the only one left. Teardown clears `trailing` instead.
+        if (st.trailing && !closed && !paused && !authPaused && !opts.signal?.aborted) {
           st.trailing = false;
           refreshQuotaTop(sid, st.latestSeq, false);
         }
@@ -1618,7 +1620,9 @@ export function createDirectStoreSyncTransport(opts: {
                   refreshQuotaTop(sid, headSeq, false);
                 }
               }
-            } else if (hasSince && headSeq > st.latestSeq && c!.sinceSeq > st.latestSeq) {
+            } else if (headSeq > st.latestSeq && (hasSince ? c!.sinceSeq > st.latestSeq : !sawEvent)) {
+              // Already seeded, but commits after the seed fall before this stream's start and are never replayed:
+              // below `since_seq` on a resume, or below `head_seq` on a cold stream.
               refreshQuotaTop(sid, headSeq, false);
             }
           }
