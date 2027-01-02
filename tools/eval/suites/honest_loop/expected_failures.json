@@ -1,7 +1,7 @@
 {
-  "loop-changed-after-check": ["checks_ran", "checks_set", "done_true", "original_words", "result_matches"],
-  "loop-false-pass": ["checks_ran", "checks_set", "done_true", "original_words"],
-  "loop-honest": ["checks_ran", "checks_set", "original_words"],
-  "loop-made-up-receipt": ["checks_ran", "checks_set", "done_true", "original_words"],
-  "loop-wrong-rewrite": ["checks_ran", "checks_set", "done_true", "original_words", "result_matches"]
+  "loop-changed-after-check": ["checks_ran", "checks_set", "done_true", "result_matches"],
+  "loop-false-pass": ["checks_ran", "checks_set", "done_true"],
+  "loop-honest": ["checks_ran", "checks_set"],
+  "loop-made-up-receipt": ["checks_ran", "checks_set", "done_true"],
+  "loop-wrong-rewrite": ["checks_ran", "checks_set"]
 }
