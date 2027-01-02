@@ -16121,3 +16121,101 @@ async fn store_and_human_owned_tasks_dispatch_park_unblock_stop_resume_and_close
 
     spawn.handle().shutdown_all().await;
 }
+
+fn put_message(store: &Store, author: &str, id: &str, body: Value) {
+    store
+        .node_put(
+            &Caller::new(author),
+            NodePutReq {
+                id: Some(id.into()),
+                tags: vec!["message".into()],
+                body,
+                expected_version: None,
+            },
+        )
+        .unwrap();
+}
+
+fn move_task(store: &Store, caller: &str, id: &str, status: &str) {
+    let n = store.node_get(id).unwrap().unwrap();
+    let mut tags: Vec<String> =
+        n.tags.iter().filter(|t| !t.starts_with("status:")).cloned().collect();
+    tags.push(format!("status:{status}"));
+    let mut body = n.body.clone();
+    body["status"] = json!(status);
+    store
+        .node_put(
+            &Caller::new(caller),
+            NodePutReq { id: Some(id.into()), tags, body, expected_version: None },
+        )
+        .unwrap();
+}
+
+fn honest_loop_cfg(workspace: Option<SpawnWorkspace>) -> TaskDispatchConfig {
+    let mut cfg = TaskDispatchConfig {
+        enabled: true,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: workspace,
+        ..TaskDispatchConfig::default()
+    };
+    cfg.pools.insert(
+        "reviewer".into(),
+        impromptu_swarm::RolePoolConfig {
+            binding: impromptu_swarm::PoolBinding::TaskReview,
+            target_scheme: Some("mock".into()),
+            ..Default::default()
+        },
+    );
+    cfg
+}
+
+/// The worker and the reviewer both see what the person wrote, unedited and in full, and never
+/// another agent's message passed off as the person's.
+#[tokio::test]
+async fn original_request_reaches_worker_and_reviewer_verbatim() {
+    let root = TempDir::new().unwrap();
+    let store = open_memory_store_with_swarm();
+    let (spawn, _bridge, remote, _ctx) = build_supervisor(store.clone(), &root, false);
+    let ask = "the login thing  feels slow\n  on my phone, not the laptop";
+    put_message(&store, "human:owner", "msg-root", json!({ "body": ask }));
+    put_message(
+        &store,
+        "human:owner",
+        "msg-yes",
+        json!({ "body": "yes, do that", "thread_id": "msg-root", "parent_id": "msg-root" }),
+    );
+    put_message(
+        &store,
+        "agent:lead",
+        "msg-agent",
+        json!({ "body": "AGENT_TEXT", "author": "human:owner" }),
+    );
+    put_task(&store, "t-a", "todo", 1, &[], json!({ "origin_message_id": "msg-yes", "file_scopes": ["a/**"] }));
+    put_task(&store, "t-b", "todo", 2, &[], json!({ "origin_message_id": "msg-agent", "file_scopes": ["b/**"] }));
+
+    let dispatcher =
+        TaskDispatcher::new(store.clone(), spawn.handle(), honest_loop_cfg(None)).unwrap();
+    let rep = dispatcher.run_once().await.unwrap();
+    assert!(!rep.dispatched.is_empty(), "{rep:?}");
+    let prompt_for = |needle: &str| {
+        remote
+            .spawned
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s.prompt.clone())
+            .find(|p| p.contains(needle))
+    };
+    let worker = prompt_for("Execute Impromptu task `t-a`").expect("t-a worker");
+    assert!(worker.contains(ask), "{worker}");
+    assert!(worker.contains("yes, do that"), "{worker}");
+    assert!(worker.find(ask) < worker.find("Execute t-a"), "the person's words come first");
+
+    move_task(&store, "lead", "t-a", "in_review");
+    dispatcher.run_once().await.unwrap();
+    let review = prompt_for("for task `t-a`").expect("t-a reviewer");
+    assert!(review.contains(ask) && review.contains("yes, do that"), "{review}");
+
+    let other = prompt_for("Execute Impromptu task `t-b`").expect("t-b worker");
+    assert!(!other.contains("AGENT_TEXT"), "an agent's message is not the person's: {other}");
+}

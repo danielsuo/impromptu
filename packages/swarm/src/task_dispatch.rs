@@ -79,7 +79,9 @@ use crate::tool_access_wait::{
 };
 use crate::store_util::{has_tag, sanitize_state_segment, status_of};
 use crate::tools::TAG_ORIGIN_EXTERNAL_STORE;
-use crate::edges::workflow::{append_audit_post_ops, current_task_channel};
+use crate::edges::workflow::{
+    append_audit_post_ops, current_task_channel, original_messages_for, OriginalMessage,
+};
 use crate::host_placement::{
     evaluate_runner_task_eligibility, validate_human_principal_strict, validate_receipt_binding,
     validate_runner_id, ExecutionAffinity, OwnerExecutionReceiptVerifier, RunnerExecutionProfile,
@@ -230,6 +232,7 @@ const MAX_PROMPT_TITLE_BYTES: usize = 1_024;
 const MAX_PROMPT_SCOPES_BYTES: usize = 8 * 1024;
 const MAX_PROMPT_DESC_BYTES: usize = 48 * 1024;
 const MAX_PROMPT_ACCEPTANCE_BYTES: usize = 16 * 1024;
+const MAX_PROMPT_ORIGINAL_BYTES: usize = 12 * 1024;
 const ERROR_TRUNCATION_MARKER: &str = "\n... [truncated; inspect full error in store/logs] ...\n";
 
 pub const DEFAULT_MAX_CONCURRENT_TASKS: usize = 2;
@@ -3787,8 +3790,33 @@ struct RetryContext<'a> {
     last_error: Option<&'a str>,
 }
 
+/// Renders the person's own messages for a worker or reviewer prompt. Each message is kept as one
+/// unbroken block between markers, so nothing the lead wrote can be mistaken for it.
+fn format_original_request(messages: &[OriginalMessage], node_id: &str, guidance: &str) -> String {
+    if messages.is_empty() {
+        return String::new();
+    }
+    let blocks = messages
+        .iter()
+        .map(|m| format!("<<<\n{}\n>>>", m.text))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let bounded = bound_prompt_field(&blocks, MAX_PROMPT_ORIGINAL_BYTES, node_id, false);
+    format!("Original request (the person's own words, unedited):\n{bounded}\n{guidance}")
+}
+
+const ORIGINAL_REQUEST_WORKER_GUIDANCE: &str = "The title, description and acceptance criteria \
+below are another agent's reading of this request. If they conflict with the person's words, follow \
+the person's words and say in your handoff what differed. If you can't tell what the person meant, \
+ask on the task thread instead of guessing.";
+
+const ORIGINAL_REQUEST_REVIEW_GUIDANCE: &str = "Judge the result against these words first. The \
+title and description are another agent's reading of them. If the result matches the description \
+but not what the person asked for, request changes.";
+
 fn format_worker_prompt(
     task: &Node,
+    original: &[OriginalMessage],
     worker_id: &str,
     scopes: &[String],
     require_review_approval: bool,
@@ -3889,11 +3917,17 @@ fn format_worker_prompt(
             task.id
         )
     };
+    let original_section =
+        match format_original_request(original, &task.id, ORIGINAL_REQUEST_WORKER_GUIDANCE) {
+            s if s.is_empty() => s,
+            s => format!("{s}\n\n"),
+        };
     let prompt = format!(
         "Execute Impromptu task `{}` inside your isolated `dev` sandbox.\n\
          Title: {title}\n\
          Worker principal: {worker_id}\n\
          Allowed file scopes: {scopes_joined}\n\n\
+         {original_section}\
          {retry_section}\
          Description:\n{desc}\n\n\
          Acceptance Criteria:\n{acc}\n\n\
@@ -5405,6 +5439,7 @@ fn task_title_and_desc(node: Option<&Node>, fallback_id: &str) -> (String, Strin
 
 fn format_standing_review_prompt(
     task: &Node,
+    original: &[OriginalMessage],
     principal: &str,
     role: &str,
     round: u32,
@@ -5437,6 +5472,7 @@ fn format_standing_review_prompt(
     if let Some(ref ws) = readiness.workspace_path {
         lines.push(format!("Workspace: `{ws}`"));
     }
+    push_review_original(&mut lines, original, &task.id);
     if !desc.is_empty() {
         lines.push(String::new());
         lines.push(desc);
@@ -5444,8 +5480,17 @@ fn format_standing_review_prompt(
     bound_dispatch_prompt(&lines.join("\n"), &task.id)
 }
 
+fn push_review_original(lines: &mut Vec<String>, original: &[OriginalMessage], node_id: &str) {
+    let section = format_original_request(original, node_id, ORIGINAL_REQUEST_REVIEW_GUIDANCE);
+    if !section.is_empty() {
+        lines.push(String::new());
+        lines.push(section);
+    }
+}
+
 fn format_role_prompt(
     pool: &ResolvedRolePool,
+    original: &[OriginalMessage],
     scope_kind: PoolScope,
     scope_id: &str,
     scope_node: Option<&Node>,
@@ -5510,6 +5555,9 @@ fn format_role_prompt(
     }
     if let Some(ws) = ws_path {
         lines.push(format!("Workspace: `{ws}`"));
+    }
+    if pool.binding == PoolBinding::TaskReview {
+        push_review_original(&mut lines, original, scope_id);
     }
     if !desc.is_empty() {
         lines.push(String::new());
@@ -5864,6 +5912,15 @@ impl TaskDispatcher {
             .map(str::to_string)
             .unwrap_or_else(|| self.spawn.config().self_principal);
         Caller::new(p)
+    }
+
+    /// The person's own messages behind `task`. A lookup failure is logged and leaves the section
+    /// out, so it can never block dispatch.
+    fn original_request(&self, task: &Node) -> Vec<OriginalMessage> {
+        original_messages_for(self.store.as_ref(), task).unwrap_or_else(|err| {
+            eprintln!("[task_dispatch] could not read original request for '{}': {err}", task.id);
+            Vec::new()
+        })
     }
 
     fn ledger_node_id(&self, caller: &Caller) -> Result<String, String> {
@@ -8439,8 +8496,10 @@ impl TaskDispatcher {
                 reused_workspace: reused_ws,
                 last_error: prior_error.as_deref(),
             };
+            let original = self.original_request(task);
             let mut prompt = format_worker_prompt(
                 task,
+                &original,
                 &item.worker_id,
                 &item.scopes,
                 self.cfg.require_review_approval,
@@ -11944,8 +12003,13 @@ impl TaskDispatcher {
             .and_then(|n| task_pending_cl(&n.body))
             .or_else(|| resume_ckpt.as_ref().and_then(|(_, c)| c.pending_cl.clone()));
         let forwarded_tags = req.scope_node.map(collect_forwarded_scope_tags).unwrap_or_default();
+        let original = match req.scope_node {
+            Some(n) if req.pool.binding == PoolBinding::TaskReview => self.original_request(n),
+            _ => Vec::new(),
+        };
         let mut prompt = format_role_prompt(
             req.pool,
+            &original,
             req.scope_kind,
             req.scope_id,
             req.scope_node,
@@ -12713,6 +12777,7 @@ impl TaskDispatcher {
                 let readiness = ReviewReadinessFields::from_node(task);
                 let handoff_prompt = format_standing_review_prompt(
                     task,
+                    &self.original_request(task),
                     &cand_bare,
                     &review_role,
                     round,
@@ -17683,6 +17748,7 @@ mod step_budget_retry_tests {
         ] {
             let prompt = format_worker_prompt(
                 &task,
+                &[],
                 "worker-task-256-a2",
                 &["packages/diff/**".into()],
                 true,
@@ -17699,6 +17765,7 @@ mod step_budget_retry_tests {
         }
         let non_budget = format_worker_prompt(
             &task,
+            &[],
             "worker-task-256-a2",
             &["packages/diff/**".into()],
             true,
@@ -19412,6 +19479,7 @@ mod prompt_bounds_tests {
             };
             let prompt = format_worker_prompt(
                 &task,
+                &[],
                 "worker-task-ec1-a2",
                 &["packages/swarm/src/task_dispatch.rs".into()],
                 true,
@@ -19645,6 +19713,7 @@ mod prompt_bounds_tests {
         };
         let normal_prompt = format_worker_prompt(
             &normal_task,
+            &[],
             "worker-task-normal-a1",
             &["packages/swarm/src/task_dispatch.rs".into()],
             true,
@@ -19687,6 +19756,7 @@ mod prompt_bounds_tests {
         };
         let worker_prompt = format_worker_prompt(
             &oversized_task,
+            &[],
             "worker-task-huge-a2",
             &huge_scopes,
             true,
@@ -19736,6 +19806,7 @@ mod prompt_bounds_tests {
         };
         let review_prompt = format_standing_review_prompt(
             &oversized_task,
+            &[],
             "reviewer-1",
             "reviewer",
             1,
@@ -19758,6 +19829,7 @@ mod prompt_bounds_tests {
             });
         let mut role_prompt = format_role_prompt(
             &shepherd_pool,
+            &[],
             PoolScope::Goal,
             "task-huge",
             Some(&oversized_task),
@@ -19790,6 +19862,7 @@ mod prompt_bounds_tests {
         let huge_id_task = Node { id: huge_id.clone(), ..oversized_task.clone() };
         let huge_id_prompt = format_worker_prompt(
             &huge_id_task,
+            &[],
             "worker-huge-id",
             &huge_scopes,
             true,
@@ -19809,6 +19882,7 @@ mod prompt_bounds_tests {
         );
         let huge_id_role_prompt = format_role_prompt(
             &shepherd_pool,
+            &[],
             PoolScope::Goal,
             &huge_id,
             Some(&huge_id_task),
@@ -19860,6 +19934,7 @@ mod prompt_bounds_tests {
         for require_review_approval in [true, false] {
             let prompt = format_worker_prompt(
                 &task,
+                &[],
                 "worker-vr-1",
                 &["packages/tasks/src/types.rs".into()],
                 require_review_approval,
