@@ -1566,6 +1566,7 @@ owner_ref = "tools/verify"
 notes = "Extracts every view, modal, endpoint, and action, operates the rendered ones against the real server on a throwaway seeded Store, and fails on lost reach, unmapped controls, or new findings."
 [feature.test_layers]
 l1_unit = ["tools/verify/map.test.ts"]
+l2_ui = "na"
 l3_e2e = [".github/workflows/map.yml"]
 
 [[feature]]
