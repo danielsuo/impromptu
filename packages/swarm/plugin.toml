@@ -1213,6 +1213,7 @@ assets = [
     "ui/dist/brief.js",
     "ui/dist/brief_detail.js",
     "ui/dist/brief_sources.js",
+    "ui/dist/load_stall.js",
 ]
 
 [ui.omnibox]

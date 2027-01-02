@@ -1123,15 +1123,13 @@ export function mergeRevalidatedEdges(cur: readonly EdgeRecord[], incoming: read
   if (incoming.length === 0) return cur;
   const seen = new Set<string>();
   const out: EdgeRecord[] = [];
-  for (const e of cur) {
+  const add = (e: EdgeRecord): void => {
     const k = `${e.src}\0${e.kind}\0${e.dst}`;
     if (!seen.has(k)) { seen.add(k); out.push(e); }
-  }
+  };
+  cur.forEach(add);
   const base = out.length;
-  for (const e of incoming) {
-    const k = `${e.src}\0${e.kind}\0${e.dst}`;
-    if (!seen.has(k)) { seen.add(k); out.push(e); }
-  }
+  incoming.forEach(add);
   return out.length === base && base === cur.length ? cur : Object.freeze(out);
 }
 
@@ -1198,6 +1196,7 @@ export function createDelayedLoader(
     if (timer !== null) { clearTimeout(timer); timer = null; }
   };
   const detachBones = (): void => {
+    el.setAttribute('aria-hidden', 'true');
     if (typeof el.replaceChildren === 'function') el.replaceChildren();
     else for (const b of bones) if (b.parentNode) b.remove();
   };
@@ -1207,25 +1206,23 @@ export function createDelayedLoader(
     if (typeof customElements !== 'undefined' && !customElements.get('imp-skeleton')) {
       void import('@imp/components/skeleton.js').catch(() => undefined);
     }
-    if (bones.length === 0) {
-      for (let i = 0; i < rows; i++) {
-        const sk = doc.createElement('imp-skeleton');
-        sk.setAttribute('variant', 'rect');
-        sk.setAttribute('delay', '0');
-        bones.push(sk);
-      }
+    while (bones.length < rows) {
+      const sk = doc.createElement('imp-skeleton');
+      sk.setAttribute('variant', 'rect');
+      sk.setAttribute('delay', '0');
+      bones.push(sk);
     }
     for (const b of bones) el.appendChild(b);
+    timer = setTimeout(() => void import('./load_stall.js').then((m) => m.showLoadStall(el), () => {}), 1e4);
     el.dataset['phase'] = 'skeleton';
     el.hidden = false;
     if (host && host.dataset['loadState'] === 'quiet') host.dataset['loadState'] = 'loading';
   };
 
   sig.addEventListener('abort', () => {
-    active = false;
-    shown = false;
+    active = shown = false;
     stopTimer();
-    if (!el.hidden) el.hidden = true;
+    el.hidden = true;
     detachBones();
   }, { once: true });
 
@@ -1237,18 +1234,17 @@ export function createDelayedLoader(
         if (sig.aborted || active) return;
         active = true;
         shown = false;
-        if (el.dataset['phase'] !== 'quiet') el.dataset['phase'] = 'quiet';
+        el.dataset['phase'] = 'quiet';
         timer = setTimeout(() => { timer = null; reveal(); }, Math.max(0, delayMs));
         return;
       }
       if (!active && !shown && el.hidden) return;
       const wasShown = shown;
-      active = false;
-      shown = false;
+      active = shown = false;
       stopTimer();
-      if (!el.hidden) el.hidden = true;
+      el.hidden = true;
       if (wasShown) detachBones();
-      if (el.dataset['phase'] !== undefined) delete el.dataset['phase'];
+      delete el.dataset['phase'];
       if (wasShown && !target.hidden && !sig.aborted && typeof target.animate === 'function') {
         const dur = tierDurationMs('normal', target);
         if (dur > 0) target.animate([{ opacity: 0 }, { opacity: 1 }], { duration: dur, easing: MOTION_EASING.standard });
