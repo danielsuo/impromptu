@@ -1,7 +1,7 @@
 //! `agent_command` handlers for `packages/tasks` (`tasks.organize`, `tasks.nudge`,
 //! `tasks.pipeline.control`, `tasks.triage`), reusing existing `packages/tasks` engines and
-//! enforcing `DoorClass::OneWay` human approval (`op` + `params_sha256` pinned) on destructive
-//! pipeline actions.
+//! enforcing shared command provenance, active-`Owner` (or self-executor) authorization, and
+//! `DoorClass::OneWay` pinned `Owner` approval (`op` + `params_sha256`).
 
 use crate::badge::{load_active_tasks, load_pending_proposals, snapshot_nodes_map};
 use crate::blocker::BlockerWaitRef;
@@ -23,12 +23,12 @@ use crate::types::{
     TAG_TASK, TAG_TASK_PROPOSAL,
 };
 use impromptu_core::state::{
-    format_state_node_id, is_human_principal, normalize_tags, resolve_command_backend,
-    sha256_hex_json, AgentCommandError, AgentCommandNode, AgentCommandResult, Caller,
-    CommandContext, CommandHandler, CommandHandlerRegistry, CommitError, CommitOp, CommitResult,
-    DefaultCommandHandlerRegistry, EventFilter, EventQuery, Handle, Node, Precondition,
-    StoreBackend, StoreBackendExt, StoreEvent, StoreEventKind, E_APPROVAL_REQUIRED,
-    E_HANDLER_FAILED, E_INVALID_COMMAND, OMITTED_ACTOR,
+    format_state_node_id, is_human_principal, load_and_verify_command_provenance, normalize_tags,
+    resolve_command_backend, verify_active_human_owner, verify_pinned_one_way_approval,
+    verify_principal_not_revoked, AgentCommandError, AgentCommandResult, Caller, CommandContext,
+    CommandHandler, CommandHandlerRegistry, CommitError, CommitOp, CommitResult,
+    DefaultCommandHandlerRegistry, Handle, Node, PolicyRole, Precondition, StoreBackend,
+    StoreBackendExt, E_APPROVAL_REQUIRED, E_HANDLER_FAILED, E_INVALID_COMMAND, OMITTED_ACTOR,
 };
 use impromptu_core::tool::DoorClass;
 use impromptu_core::RefFut;
@@ -95,245 +95,45 @@ fn parse_params_object(params: &Value) -> Result<&Map<String, Value>, AgentComma
         .ok_or_else(|| err_invalid("command params must be a JSON object"))
 }
 
-fn is_mutating_node_event(ev: &StoreEvent) -> bool {
-    ev.kind == StoreEventKind::NodePut.as_str()
-        || ev.kind == StoreEventKind::NodeDeleted.as_str()
-        || ev.kind == StoreEventKind::NodeTagsAdded.as_str()
-        || ev.kind == StoreEventKind::NodeTagsRemoved.as_str()
+fn resolve_executor_caller(ctx: &CommandContext) -> Result<Caller, AgentCommandError> {
+    Caller::from_external(&ctx.agent_principal).map_err(|e| {
+        err_invalid(format!(
+            "invalid executor principal '{}': {e}",
+            ctx.agent_principal
+        ))
+    })
 }
 
-fn query_target_events(store: &dyn StoreBackend, target_id: &str) -> Result<Vec<StoreEvent>, AgentCommandError> {
-    store
-        .events_query(EventQuery {
-            since_seq: 0,
-            any_of: vec![EventFilter {
-                targets: vec![target_id.to_string()],
-                ..Default::default()
-            }],
-            limit: Some(500),
-            ..Default::default()
-        })
-        .map_err(|e| err_approval(format!("provenance event lookup failed: {e}")))
+enum TwoWayAuth {
+    OwnerOnly,
+    OwnerOrSelfExecutor,
 }
 
-fn verify_pinned_one_way_approval(
+fn authorize_tasks_command(
+    store: &dyn StoreBackend,
     ctx: &CommandContext,
+    expected_op: &str,
     params: &Value,
-) -> Result<String, AgentCommandError> {
-    let ctx_store = resolve_command_backend(&ctx.store);
-    if ctx.door != DoorClass::OneWay {
-        return Err(err_approval(format!(
-            "command '{}' ({}) requires DoorClass::OneWay approval",
-            ctx.command_id, ctx.op
-        )));
+    require_one_way: bool,
+    two_way_auth: TwoWayAuth,
+) -> Result<(), AgentCommandError> {
+    let cmd = load_and_verify_command_provenance(store, ctx, expected_op, params)?;
+    verify_principal_not_revoked(store, &cmd.owner)?;
+    if require_one_way || ctx.door == DoorClass::OneWay || cmd.door == DoorClass::OneWay {
+        verify_pinned_one_way_approval(store, ctx, &cmd, expected_op, params, PolicyRole::Owner)?;
+        return Ok(());
     }
-    let node = ctx_store
-        .node_get(&ctx.command_id)
-        .map_err(|e| err_approval(format!("command lookup failed: {e}")))?
-        .filter(|n| !n.deleted)
-        .ok_or_else(|| err_approval(format!("command '{}' not found", ctx.command_id)))?;
-    let cmd = AgentCommandNode::from_node_and_edges(&node, &[]).map_err(err_approval)?;
-
-    let appr = cmd
-        .approval
-        .as_ref()
-        .ok_or_else(|| err_approval("missing verified human approval"))?;
-    let approved_by = appr.approved_by.trim();
-    if !is_human_principal(approved_by) {
-        return Err(err_approval(format!(
-            "one_way command '{}' approved_by '{approved_by}' must be human:*",
-            ctx.command_id
-        )));
+    let owner = cmd.owner.trim();
+    if matches!(two_way_auth, TwoWayAuth::OwnerOnly) || is_human_principal(owner) {
+        return verify_active_human_owner(store, &cmd.owner);
     }
-    let ref_id = appr.approval_ref.trim();
-    if ref_id.is_empty() || ref_id.chars().any(char::is_control) {
+    if owner != ctx.agent_principal.trim() {
         return Err(err_approval(format!(
-            "one_way command '{}' has invalid approval_ref",
-            ctx.command_id
-        )));
-    }
-
-    let cmd_events = query_target_events(ctx_store.as_ref(), &cmd.id)?;
-    let cmd_mut: Vec<&StoreEvent> = cmd_events
-        .iter()
-        .filter(|ev| is_mutating_node_event(ev))
-        .collect();
-    if cmd_mut.is_empty() {
-        return Err(err_approval(format!(
-            "one_way command '{}' lacks server-stamped commit provenance",
+            "command '{}' ({expected_op}) owned by '{owner}' requires active Store Owner or self-executor authorization",
             cmd.id
         )));
     }
-    if cmd_mut.iter().any(|ev| {
-        ev.actor != cmd.owner && ev.actor != ctx.agent_principal && !is_human_principal(&ev.actor)
-    }) {
-        return Err(err_approval(format!(
-            "one_way command '{}' was mutated by third-party agent",
-            cmd.id
-        )));
-    }
-    if is_human_principal(&cmd.owner) {
-        let has_put = cmd_mut.iter().any(|ev| {
-            ev.kind == StoreEventKind::NodePut.as_str()
-                && ev.actor == cmd.owner
-                && ev.payload.get("version").and_then(Value::as_u64) == Some(1)
-        });
-        if !has_put {
-            return Err(err_approval(format!(
-                "human-owned one_way command '{}' lacks version-1 NodePut by '{}'",
-                cmd.id, cmd.owner
-            )));
-        }
-    }
-
-    let ref_is_store_node = ref_id.starts_with("inbox:")
-        || ref_id.starts_with("approval:")
-        || ref_id.starts_with("node:");
-    let lookup_id = ref_id.strip_prefix("node:").unwrap_or(ref_id);
-    let anode = ctx_store
-        .node_get(lookup_id)
-        .map_err(|e| err_approval(format!("approval node lookup failed: {e}")))?
-        .filter(|n| !n.deleted);
-
-    let Some(anode) = anode else {
-        if ref_is_store_node || !is_human_principal(&cmd.owner) || cmd.owner != approved_by {
-            return Err(err_approval(format!(
-                "one_way command '{}' missing referenced approval node '{lookup_id}'",
-                ctx.command_id
-            )));
-        }
-        return Ok(approved_by.to_string());
-    };
-
-    for bad_tag in [
-        "status:rejected",
-        "status:denied",
-        "status:cancelled",
-        "status:expired",
-        "status:pending",
-    ] {
-        if anode.has_tag(bad_tag) {
-            return Err(err_approval(format!(
-                "approval node '{lookup_id}' is '{bad_tag}'"
-            )));
-        }
-    }
-    let verdict = anode
-        .body
-        .get("verdict")
-        .or_else(|| anode.body.get("decision"))
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase());
-    if let Some(ref v) = verdict {
-        if matches!(v.as_str(), "deny" | "denied" | "reject" | "rejected" | "cancel") {
-            return Err(err_approval(format!(
-                "approval node '{lookup_id}' has negative verdict '{v}'"
-            )));
-        }
-    }
-    let is_approval_node = anode.has_tag("approval") && anode.has_tag("status:approved");
-    let has_positive_verdict = verdict
-        .as_deref()
-        .is_some_and(|v| matches!(v, "approve" | "approved" | "allow" | "allowed"));
-    let is_resolved_inbox =
-        anode.has_tag("inbox") && anode.has_tag("status:resolved") && has_positive_verdict;
-    if !is_approval_node && !is_resolved_inbox {
-        return Err(err_approval(format!(
-            "approval node '{lookup_id}' lacks positive approval tags/verdict"
-        )));
-    }
-    if is_approval_node && anode.owner != approved_by {
-        return Err(err_approval(format!(
-            "approval node '{lookup_id}' owner '{}' != approved_by '{approved_by}'",
-            anode.owner
-        )));
-    }
-    let target_cmd = anode
-        .body
-        .get("command_id")
-        .or_else(|| anode.body.get("cmd_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            err_approval(format!(
-                "approval node '{lookup_id}' is missing mandatory command_id"
-            ))
-        })?;
-    if target_cmd != cmd.id {
-        return Err(err_approval(format!(
-            "approval node '{lookup_id}' targets '{target_cmd}', not '{}'",
-            cmd.id
-        )));
-    }
-    let op_pinned = anode
-        .body
-        .get("op")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if op_pinned != Some(ctx.op.as_str()) {
-        return Err(err_approval(format!(
-            "approval node '{lookup_id}' must pin op '{}'",
-            ctx.op
-        )));
-    }
-    if let Some(exp_ms) = anode.body.get("expires_at_ms").and_then(Value::as_i64) {
-        if exp_ms <= ctx.now_ms {
-            return Err(err_approval(format!(
-                "approval node '{lookup_id}' expired ({exp_ms} <= {})",
-                ctx.now_ms
-            )));
-        }
-    }
-    let expected_sha = sha256_hex_json(params);
-    let psha = anode
-        .body
-        .get("params_sha256")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            err_approval(format!(
-                "approval node '{lookup_id}' missing mandatory params_sha256 pin"
-            ))
-        })?;
-    if !psha.eq_ignore_ascii_case(&expected_sha) {
-        return Err(err_approval(format!(
-            "approval node '{lookup_id}' params_sha256 mismatch"
-        )));
-    }
-
-    let appr_events = query_target_events(ctx_store.as_ref(), lookup_id)?;
-    let appr_mut: Vec<&StoreEvent> = appr_events
-        .iter()
-        .filter(|ev| is_mutating_node_event(ev))
-        .collect();
-    let Some(last_human_seq) = appr_mut
-        .iter()
-        .filter(|ev| ev.actor == approved_by)
-        .map(|ev| ev.seq)
-        .max()
-    else {
-        return Err(err_approval(format!(
-            "approval node '{lookup_id}' has no server-stamped event authored by '{approved_by}'"
-        )));
-    };
-    if is_approval_node && appr_mut.iter().any(|ev| !is_human_principal(&ev.actor)) {
-        return Err(err_approval(format!(
-            "approval node '{lookup_id}' has non-human mutation event"
-        )));
-    }
-    if appr_mut
-        .iter()
-        .any(|ev| ev.seq > last_human_seq && !is_human_principal(&ev.actor))
-    {
-        return Err(err_approval(format!(
-            "approval node '{lookup_id}' was mutated by non-human actor after human approval"
-        )));
-    }
-
-    Ok(approved_by.to_string())
+    Ok(())
 }
 
 fn execute_organize_or_proposal(
@@ -510,9 +310,17 @@ impl CommandHandler for TasksOrganizeHandler {
     ) -> RefFut<'a, AgentCommandResult> {
         let ctx = ctx.clone();
         run_cmd_blocking(move || {
+            let caller = resolve_executor_caller(&ctx)?;
             let ctx_store = resolve_command_backend(&ctx.store);
+            authorize_tasks_command(
+                ctx_store.as_ref(),
+                &ctx,
+                OP_TASKS_ORGANIZE,
+                &params,
+                false,
+                TwoWayAuth::OwnerOrSelfExecutor,
+            )?;
             let obj = parse_params_object(&params)?;
-            let caller = Caller::new(&ctx.agent_principal);
             execute_organize_or_proposal(ctx_store.as_ref(), &ctx.store_id, &caller, obj)
         })
     }
@@ -675,7 +483,16 @@ impl CommandHandler for TasksNudgeHandler {
     ) -> RefFut<'a, AgentCommandResult> {
         let ctx = ctx.clone();
         run_cmd_blocking(move || {
+            let caller = resolve_executor_caller(&ctx)?;
             let ctx_store = resolve_command_backend(&ctx.store);
+            authorize_tasks_command(
+                ctx_store.as_ref(),
+                &ctx,
+                OP_TASKS_NUDGE,
+                &params,
+                false,
+                TwoWayAuth::OwnerOrSelfExecutor,
+            )?;
             let obj = parse_params_object(&params)?;
             let raw_tid = obj
                 .get("task_id")
@@ -727,12 +544,11 @@ impl CommandHandler for TasksNudgeHandler {
                     wait_refs: &wait_refs,
                     waiting_on: &waiting_on,
                     unblocks_count,
-                    requested_by: &ctx.agent_principal,
+                    requested_by: &caller.principal,
                 },
             )
             .map_err(err_failed)?;
 
-            let caller = Caller::new(&ctx.agent_principal);
             let msg_id = build_nudge_message_id(&ctx.command_id);
             let effective_channel = channel_override.as_deref().or(ready.channel.as_deref());
             let reply_msg = match ctx_store.node_get(&msg_id).map_err(|e| err_failed(e.to_string()))? {
@@ -1047,7 +863,9 @@ impl CommandHandler for TasksPipelineControlHandler {
     ) -> RefFut<'a, AgentCommandResult> {
         let ctx = ctx.clone();
         run_cmd_blocking(move || {
+            let caller = resolve_executor_caller(&ctx)?;
             let ctx_store = resolve_command_backend(&ctx.store);
+            let store = ctx_store.as_ref();
             let obj = parse_params_object(&params)?;
             let action = obj
                 .get("action")
@@ -1056,6 +874,42 @@ impl CommandHandler for TasksPipelineControlHandler {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| err_invalid("tasks.pipeline.control requires string 'action'"))?
                 .to_ascii_lowercase();
+            let unpark_all_ids = if action == "unpark_all" {
+                let raw_ids = obj
+                    .get("task_ids")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| err_invalid("task_ids array is required for unpark_all"))?;
+                let mut ids = Vec::new();
+                let mut seen = BTreeSet::new();
+                for v in raw_ids {
+                    let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let tid = validate_task_id(s).map_err(err_invalid)?;
+                    if seen.insert(tid.clone()) {
+                        ids.push(tid);
+                        if ids.len() >= MAX_UNPARK_ALL_TASKS {
+                            break;
+                        }
+                    }
+                }
+                if ids.is_empty() {
+                    return Err(err_invalid("task_ids must be non-empty"));
+                }
+                ids
+            } else {
+                Vec::new()
+            };
+            let require_one_way = action == "reset_breaker"
+                || (action == "unpark_all" && unpark_all_ids.len() > UNPARK_ALL_ONE_WAY_THRESHOLD);
+            authorize_tasks_command(
+                store,
+                &ctx,
+                OP_TASKS_PIPELINE_CONTROL,
+                &params,
+                require_one_way,
+                TwoWayAuth::OwnerOnly,
+            )?;
             let reason = match obj.get("reason").and_then(Value::as_str).map(str::trim) {
                 Some(r) if r.chars().count() > MAX_CONTROL_REASON_CHARS => {
                     return Err(err_invalid(format!(
@@ -1073,21 +927,11 @@ impl CommandHandler for TasksPipelineControlHandler {
                 ),
             };
 
-            let store = ctx_store.as_ref();
-            let caller = Caller::new(&ctx.agent_principal);
-            let actor = ctx.agent_principal.as_str();
+            let actor = caller.principal.as_str();
             let now_ms = store.now_ms().max(ctx.now_ms).max(now_unix_ms());
 
             match action.as_str() {
                 "pause_dispatch" | "resume_dispatch" | "reset_breaker" => {
-                    if action == "reset_breaker" {
-                        if ctx.door != DoorClass::OneWay {
-                            return Err(err_approval(
-                                "tasks.pipeline.control action='reset_breaker' requires door=one_way",
-                            ));
-                        }
-                        verify_pinned_one_way_approval(&ctx, &params)?;
-                    }
                     let state_fallback_id = format_state_node_id(actor, "swarm.task_dispatch.pause")
                         .map_err(err_failed)?;
                     let existing_policy = store
@@ -1422,39 +1266,8 @@ impl CommandHandler for TasksPipelineControlHandler {
                     }))
                 }
                 "unpark_all" => {
-                    let raw_ids = obj
-                        .get("task_ids")
-                        .and_then(Value::as_array)
-                        .ok_or_else(|| err_invalid("task_ids array is required for unpark_all"))?;
-                    let mut ids = Vec::new();
-                    let mut seen = BTreeSet::new();
-                    for v in raw_ids {
-                        let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                            continue;
-                        };
-                        let tid = validate_task_id(s).map_err(err_invalid)?;
-                        if seen.insert(tid.clone()) {
-                            ids.push(tid);
-                            if ids.len() >= MAX_UNPARK_ALL_TASKS {
-                                break;
-                            }
-                        }
-                    }
-                    if ids.is_empty() {
-                        return Err(err_invalid("task_ids must be non-empty"));
-                    }
-                    let door = if ids.len() > UNPARK_ALL_ONE_WAY_THRESHOLD {
-                        if ctx.door != DoorClass::OneWay {
-                            return Err(err_approval(format!(
-                                "unpark_all across {} tasks (> {UNPARK_ALL_ONE_WAY_THRESHOLD}) requires door=one_way",
-                                ids.len()
-                            )));
-                        }
-                        verify_pinned_one_way_approval(&ctx, &params)?;
-                        "one_way"
-                    } else {
-                        "two_way"
-                    };
+                    let ids = unpark_all_ids;
+                    let door = if require_one_way { "one_way" } else { "two_way" };
                     let ledger_parked = load_dispatch_parked_map(store).map_err(err_failed)?;
                     let mut pres = Vec::new();
                     let mut ops = Vec::new();
@@ -1527,7 +1340,16 @@ impl CommandHandler for TasksTriageHandler {
     ) -> RefFut<'a, AgentCommandResult> {
         let ctx = ctx.clone();
         run_cmd_blocking(move || {
+            let caller = resolve_executor_caller(&ctx)?;
             let ctx_store = resolve_command_backend(&ctx.store);
+            authorize_tasks_command(
+                ctx_store.as_ref(),
+                &ctx,
+                OP_TASKS_TRIAGE,
+                &params,
+                false,
+                TwoWayAuth::OwnerOrSelfExecutor,
+            )?;
             let obj = parse_params_object(&params)?;
             let action = obj
                 .get("action")
@@ -1536,7 +1358,6 @@ impl CommandHandler for TasksTriageHandler {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("list")
                 .to_ascii_lowercase();
-            let caller = Caller::new(&ctx.agent_principal);
 
             match action.as_str() {
                 "list" | "read" => {

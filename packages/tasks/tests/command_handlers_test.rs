@@ -163,15 +163,16 @@ fn queue_one_way_with_approval_node(
 #[tokio::test]
 async fn tasks_organize_and_nudge_execute_via_command_executor() {
     let store = open_tasks_store();
+    store.seed_owner("human:alice").unwrap();
     create_task_node(&store, "task-0001", "todo", "Ready task one");
     create_task_node(&store, "task-0002", "todo", "Task two");
     let exec = executor_for(store.clone());
     let stop = CancellationToken::new();
-    let lead = Caller::new("agent:lead");
+    let human = Caller::new("human:alice");
 
     queue_two_way(
         &store,
-        &lead,
+        &human,
         "cmd:org",
         OP_TASKS_ORGANIZE,
         json!({ "action": "run", "dry_run": true }),
@@ -187,7 +188,7 @@ async fn tasks_organize_and_nudge_execute_via_command_executor() {
 
     queue_two_way(
         &store,
-        &lead,
+        &human,
         "cmd:nudge",
         OP_TASKS_NUDGE,
         json!({ "task_id": "task-0001", "force": true }),
@@ -216,7 +217,7 @@ async fn tasks_pipeline_control_on_hooked_store_and_pinned_one_way() {
     // `pause_dispatch` falls back to `state:<agent>:swarm.task_dispatch.pause` when `policy:*` is owner-protected!
     queue_two_way(
         &store,
-        &lead,
+        &human,
         "cmd:pause",
         OP_TASKS_PIPELINE_CONTROL,
         json!({ "action": "pause_dispatch", "reason": "maintenance" }),
@@ -407,7 +408,9 @@ async fn tasks_pipeline_control_on_hooked_store_and_pinned_one_way() {
 #[tokio::test]
 async fn tasks_triage_list_defer_and_dismiss_via_command_executor() {
     let store = open_tasks_store();
+    store.seed_owner("human:alice").unwrap();
     let lead = Caller::new("agent:lead");
+    let human = Caller::new("human:alice");
     store
         .commit_as(
             &lead,
@@ -432,7 +435,7 @@ async fn tasks_triage_list_defer_and_dismiss_via_command_executor() {
 
     queue_two_way(
         &store,
-        &lead,
+        &human,
         "cmd:t0",
         OP_TASKS_TRIAGE,
         json!({ "action": "list" }),
@@ -447,7 +450,7 @@ async fn tasks_triage_list_defer_and_dismiss_via_command_executor() {
 
     queue_two_way(
         &store,
-        &lead,
+        &human,
         "cmd:t1",
         OP_TASKS_TRIAGE,
         json!({ "action": "defer" }),
@@ -459,7 +462,7 @@ async fn tasks_triage_list_defer_and_dismiss_via_command_executor() {
 
     queue_two_way(
         &store,
-        &lead,
+        &human,
         "cmd:t2",
         OP_TASKS_TRIAGE,
         json!({ "action": "defer", "proposal_id": "prop-0001", "deferred_until_ms": 1_700_005_000_000i64 }),
@@ -475,7 +478,7 @@ async fn tasks_triage_list_defer_and_dismiss_via_command_executor() {
 
     queue_two_way(
         &store,
-        &lead,
+        &human,
         "cmd:t3",
         OP_TASKS_TRIAGE,
         json!({ "action": "dismiss", "proposal_id": "prop-0001" }),
@@ -3451,6 +3454,2010 @@ async fn review_quorum_zero_and_default_parity_across_after_commit_and_review() 
             .find(|e| e.kind == "task.approved" && e.target == tid)
             .unwrap_or_else(|| panic!("missing task.approved for {tid}"));
         assert_eq!(ev.payload["required_approvals"], json!(0), "tid={tid}");
+    }
+}
+
+mod command_provenance_auth {
+    use super::*;
+    use impromptu_core::state::{
+        AgentCommandError, AgentCommandResult, ColSpec, ColType, CommandContext, CommandHandler,
+        CommitError, CommitResult, EventsPageQuery, EventsPageResult, Node, SqlVal, StoreBackend,
+        StoreBackendExt, StoreRead, StoreReadResult, StoreSubscription, TableSchema, TableSpec,
+        DEFAULT_HUMAN_PRINCIPAL, E_HANDLER_FAILED, MAX_NODE_PUT_INLINE_BODY_BYTES, POLICY_RBAC,
+        STORE_PRINCIPAL,
+    };
+    use impromptu_core::tool::DoorClass;
+    use impromptu_tasks::{
+        TasksNudgeHandler, TasksOrganizeHandler, TasksPipelineControlHandler, TasksTriageHandler,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    const EXECUTOR: &str = "agent:worker-tasks";
+    const POLICY_PAUSE: &str = "policy:swarm.task_dispatch.pause";
+    const AGENT_STATE_PAUSE: &str = "state:agent:worker-tasks:swarm.task_dispatch.pause";
+    const ALICE_STATE_PAUSE: &str = "state:human:alice:swarm.task_dispatch.pause";
+    const NOW_MS: i64 = 1_700_000_010_000;
+
+    #[derive(Default)]
+    struct SpyState {
+        node_overrides: BTreeMap<String, Option<Node>>,
+        node_reads: Vec<String>,
+        commit_errors: BTreeMap<String, CommitError>,
+        commit_callers: Vec<String>,
+        committed_node_ids: Vec<String>,
+        omit_body_for: Option<String>,
+        force_non_status_delta_for: Option<String>,
+    }
+
+    struct SpyBackend {
+        inner: Arc<MemoryBackend>,
+        state: Mutex<SpyState>,
+        commits: AtomicUsize,
+        node_list_reads: AtomicUsize,
+        event_queries: AtomicUsize,
+    }
+
+    impl SpyBackend {
+        fn new(inner: Arc<MemoryBackend>) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                state: Mutex::new(SpyState::default()),
+                commits: AtomicUsize::new(0),
+                node_list_reads: AtomicUsize::new(0),
+                event_queries: AtomicUsize::new(0),
+            })
+        }
+
+        fn reset_trace(&self) {
+            self.commits.store(0, Ordering::SeqCst);
+            self.node_list_reads.store(0, Ordering::SeqCst);
+            self.event_queries.store(0, Ordering::SeqCst);
+            let mut st = self.state.lock().unwrap();
+            st.node_reads.clear();
+            st.commit_callers.clear();
+            st.committed_node_ids.clear();
+        }
+
+        fn clear_overrides(&self) {
+            let mut st = self.state.lock().unwrap();
+            st.node_overrides.clear();
+            st.commit_errors.clear();
+            st.omit_body_for = None;
+            st.force_non_status_delta_for = None;
+        }
+
+        fn set_node_override(&self, id: &str, node: Option<Node>) {
+            self.state
+                .lock()
+                .unwrap()
+                .node_overrides
+                .insert(id.to_string(), node);
+        }
+
+        fn set_commit_error(&self, node_id: &str, err: CommitError) {
+            self.state
+                .lock()
+                .unwrap()
+                .commit_errors
+                .insert(node_id.to_string(), err);
+        }
+
+        fn set_omit_body_for(&self, target: Option<&str>) {
+            self.state.lock().unwrap().omit_body_for = target.map(str::to_string);
+        }
+
+        fn set_force_non_status_delta_for(&self, target: Option<&str>) {
+            self.state.lock().unwrap().force_non_status_delta_for = target.map(str::to_string);
+        }
+
+        fn commits(&self) -> usize {
+            self.commits.load(Ordering::SeqCst)
+        }
+
+        fn node_list_reads(&self) -> usize {
+            self.node_list_reads.load(Ordering::SeqCst)
+        }
+
+        fn event_queries(&self) -> usize {
+            self.event_queries.load(Ordering::SeqCst)
+        }
+
+        fn node_reads(&self) -> Vec<String> {
+            self.state.lock().unwrap().node_reads.clone()
+        }
+
+        fn commit_callers(&self) -> Vec<String> {
+            self.state.lock().unwrap().commit_callers.clone()
+        }
+
+        fn committed_node_ids(&self) -> Vec<String> {
+            self.state.lock().unwrap().committed_node_ids.clone()
+        }
+
+        fn record_and_check_commit(
+            &self,
+            caller: Option<&str>,
+            ops: &[CommitOp],
+        ) -> Result<(), CommitError> {
+            self.commits.fetch_add(1, Ordering::SeqCst);
+            let mut st = self.state.lock().unwrap();
+            if let Some(c) = caller {
+                st.commit_callers.push(c.to_string());
+            }
+            for op in ops {
+                if let CommitOp::PutNode { id: Some(id), .. } = op {
+                    if let Some(err) = st.commit_errors.get(id) {
+                        return Err(err.clone());
+                    }
+                    st.committed_node_ids.push(id.clone());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl StoreBackend for SpyBackend {
+        fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+            self.inner.ensure_table(schema)
+        }
+
+        fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+            self.inner.ensure_table_spec(spec)
+        }
+
+        fn commit(
+            &self,
+            pre: &[Precondition],
+            ops: &[CommitOp],
+        ) -> Result<CommitResult, CommitError> {
+            self.record_and_check_commit(None, ops)?;
+            self.inner.commit(pre, ops)
+        }
+
+        fn commit_with_meta(
+            &self,
+            caller: &str,
+            pre: &[Precondition],
+            ops: &[CommitOp],
+            meta: &CommitMeta,
+        ) -> Result<CommitResult, CommitError> {
+            self.record_and_check_commit(Some(caller), ops)?;
+            self.inner.commit_with_meta(caller, pre, ops, meta)
+        }
+
+        fn commit_as_caller(
+            &self,
+            caller: &str,
+            pre: &[Precondition],
+            ops: &[CommitOp],
+            delegated_tags: &[String],
+        ) -> Result<CommitResult, CommitError> {
+            self.record_and_check_commit(Some(caller), ops)?;
+            self.inner
+                .commit_as_caller(caller, pre, ops, delegated_tags)
+        }
+
+        fn lookup_commit_dedupe(
+            &self,
+            caller: &str,
+            client_op_id: &str,
+            request_hash: &str,
+        ) -> Result<Option<CommitResult>, CommitError> {
+            self.inner
+                .lookup_commit_dedupe(caller, client_op_id, request_hash)
+        }
+
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            match &req {
+                StoreRead::Node { id } => {
+                    let mut st = self.state.lock().unwrap();
+                    st.node_reads.push(id.clone());
+                    if let Some(ov) = st.node_overrides.get(id.trim()) {
+                        return Ok(StoreReadResult::Node(ov.clone()));
+                    }
+                    drop(st);
+                    self.inner.read(req)
+                }
+                StoreRead::Nodes { .. } | StoreRead::NodeTagEntries { .. } => {
+                    self.node_list_reads.fetch_add(1, Ordering::SeqCst);
+                    self.inner.read(req)
+                }
+                StoreRead::EventsQuery { .. } => {
+                    self.event_queries.fetch_add(1, Ordering::SeqCst);
+                    let mut res = self.inner.read(req)?;
+                    if let StoreReadResult::Events(ref mut events) = res {
+                        let st = self.state.lock().unwrap();
+                        for ev in events {
+                            if st.omit_body_for.as_deref() == Some(ev.target.as_str())
+                                && ev.kind == StoreEventKind::NodePut.as_str()
+                            {
+                                if let Some(obj) = ev.payload.as_object_mut() {
+                                    obj.insert("body_omitted".into(), json!(true));
+                                }
+                            }
+                            if st.force_non_status_delta_for.as_deref()
+                                == Some(ev.target.as_str())
+                                && ev.kind == StoreEventKind::NodeTagsAdded.as_str()
+                            {
+                                if let Some(obj) = ev.payload.as_object_mut() {
+                                    obj.insert("delta".into(), json!(["status:running", "tamper"]));
+                                }
+                            }
+                        }
+                    }
+                    Ok(res)
+                }
+                StoreRead::Snapshot { reads } => {
+                    let mut results = Vec::with_capacity(reads.len());
+                    for sub in reads {
+                        results.push(self.read(sub.clone())?);
+                    }
+                    let mut res = self
+                        .inner
+                        .read(StoreRead::Snapshot { reads: Vec::new() })?;
+                    if let StoreReadResult::Snapshot(ref mut snap) = res {
+                        snap.results = results;
+                    }
+                    Ok(res)
+                }
+                _ => self.inner.read(req),
+            }
+        }
+
+        fn query_events_page(&self, req: &EventsPageQuery) -> Result<EventsPageResult, String> {
+            self.inner.query_events_page(req)
+        }
+
+        fn try_read_table_spec(
+            &self,
+            spec: &TableSpec,
+            req: StoreRead,
+        ) -> Result<Option<StoreReadResult>, String> {
+            self.inner.try_read_table_spec(spec, req)
+        }
+
+        fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+            self.inner.subscribe(handles)
+        }
+
+        fn subscribe_all(&self) -> StoreSubscription {
+            self.inner.subscribe_all()
+        }
+
+        fn deleted_node_tags(&self, id: &str) -> Option<Vec<String>> {
+            self.inner.deleted_node_tags(id)
+        }
+
+        fn isolate_edge_kind(&self, kind: &str) {
+            self.inner.isolate_edge_kind(kind);
+        }
+
+        fn isolated_edge_kinds(&self) -> Vec<String> {
+            self.inner.isolated_edge_kinds()
+        }
+
+        fn now_ms(&self) -> i64 {
+            self.inner.now_ms()
+        }
+
+        fn after_cursor(&self) -> Result<u64, String> {
+            self.inner.after_cursor()
+        }
+
+        fn advance_after_cursor(&self, seq: u64) -> Result<u64, String> {
+            self.inner.advance_after_cursor(seq)
+        }
+    }
+
+    fn new_spy_store() -> (Arc<MemoryBackend>, Arc<SpyBackend>, Store) {
+        let mem = Arc::new(MemoryBackend::new());
+        let spy = SpyBackend::new(Arc::clone(&mem));
+        let store = Store::from_backend(Arc::clone(&spy) as Arc<dyn StoreBackend>);
+        store
+            .register_graph_schemas(register_agent_command_graph_schema)
+            .expect("register agent schemas");
+        register_tasks_schemas_on_store(&store).expect("register tasks schemas");
+        (mem, spy, store)
+    }
+
+    fn seed_members(mem: &MemoryBackend, rows: &[(&str, &str, &str)]) {
+        let spec = TableSpec {
+            name: "store_members".into(),
+            primary_key: "principal".into(),
+            columns: vec![
+                ColSpec::new("principal", ColType::Text),
+                ColSpec::new("role", ColType::Text),
+                ColSpec::new("status", ColType::Text),
+            ],
+            indexes: Vec::new(),
+            versioned: true,
+        };
+        mem.ensure_table_spec(&spec).expect("ensure store_members");
+        if rows.is_empty() {
+            return;
+        }
+        let ops: Vec<CommitOp> = rows
+            .iter()
+            .map(|(principal, role, status)| CommitOp::TablePut {
+                table: "store_members".into(),
+                pk: SqlVal::Text((*principal).into()),
+                values: BTreeMap::from([
+                    ("principal".into(), SqlVal::Text((*principal).into())),
+                    ("role".into(), SqlVal::Text((*role).into())),
+                    ("status".into(), SqlVal::Text((*status).into())),
+                ]),
+                actor: STORE_PRINCIPAL.into(),
+                silent: false,
+            })
+            .collect();
+        mem.commit(&[], &ops).expect("seed store_members");
+    }
+
+    fn seed_parked_task(store: &Store, id: &str) {
+        store
+            .commit_as(
+                &Caller::new("agent:lead"),
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(id.into()),
+                    tags: vec!["task".into(), "status:blocked".into(), "parked".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "title": format!("Parked {id}"),
+                        "status": "blocked",
+                        "parked": true,
+                        "blocked_kind": "parked",
+                        "parked_reason": "retry limit",
+                        "owner": "agent:worker-1",
+                        "created_by": "agent:lead",
+                    }),
+                }],
+            )
+            .expect("seed parked task");
+    }
+
+    fn seed_proposal(store: &Store, id: &str, task_id: &str) {
+        store
+            .commit_as(
+                &Caller::new("agent:lead"),
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(id.into()),
+                    tags: vec!["task_proposal".into(), "status:pending".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "title": "Proposed task",
+                        "rule": "keyword",
+                        "fingerprint": format!("fp-{id}"),
+                        "score": 0.9,
+                        "member_ids": [task_id],
+                    }),
+                }],
+            )
+            .expect("seed proposal");
+    }
+
+    fn actor_node(id: &str, tags: &[&str], deleted: bool) -> Node {
+        Node {
+            id: id.to_string(),
+            tags: tags.iter().map(|t| (*t).to_string()).collect(),
+            owner: STORE_PRINCIPAL.to_string(),
+            body: json!({ "principal": id }),
+            version: 1,
+            updated_at: NOW_MS,
+            deleted,
+        }
+    }
+
+    fn put_cmd_raw(
+        mem: &MemoryBackend,
+        actor: &str,
+        cmd_id: &str,
+        tags: &[&str],
+        body: Value,
+    ) {
+        // MemoryBackend preserves the existing live node owner and stamps PutNode.owner as
+        // the event actor on updates (matching Store::commit_as).
+        mem.commit_with_meta(
+            actor,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some(cmd_id.into()),
+                tags: tags.iter().map(|t| (*t).to_string()).collect(),
+                owner: actor.into(),
+                body,
+            }],
+            &CommitMeta::default(),
+        )
+        .expect("put raw command");
+    }
+
+    fn queue_cmd_raw(
+        mem: &MemoryBackend,
+        owner: &str,
+        cmd_id: &str,
+        op: &str,
+        door: DoorClass,
+        params: &Value,
+        approval: Option<Value>,
+    ) {
+        let mut body = json!({
+            "op": op,
+            "door": door.as_str(),
+            "params": params,
+            "created_at_ms": NOW_MS,
+        });
+        if let Some(appr) = approval {
+            body["approval"] = appr;
+        }
+        put_cmd_raw(
+            mem,
+            owner,
+            cmd_id,
+            &["agent_command", "status:queued"],
+            body,
+        );
+    }
+
+    fn make_ctx(
+        backend: Arc<dyn StoreBackend>,
+        agent_principal: &str,
+        cmd_id: &str,
+        op: &str,
+        door: DoorClass,
+    ) -> CommandContext {
+        CommandContext {
+            store_id: "default".into(),
+            store: backend,
+            agent_id: None,
+            agent_name: "worker-tasks".into(),
+            agent_principal: agent_principal.into(),
+            role: Some("worker".into()),
+            boot_id: "boot-auth".into(),
+            command_id: cmd_id.into(),
+            op: op.into(),
+            door,
+            fencing_token: 1,
+            client_op_id: None,
+            cancellation: CancellationToken::new(),
+            now_ms: NOW_MS,
+        }
+    }
+
+    async fn exec_direct(
+        backend: Arc<dyn StoreBackend>,
+        agent_principal: &str,
+        cmd_id: &str,
+        op: &str,
+        door: DoorClass,
+        params: Value,
+    ) -> AgentCommandResult {
+        let ctx = make_ctx(backend, agent_principal, cmd_id, op, door);
+        match op {
+            OP_TASKS_ORGANIZE => TasksOrganizeHandler.execute(&ctx, params).await,
+            OP_TASKS_NUDGE => TasksNudgeHandler.execute(&ctx, params).await,
+            OP_TASKS_PIPELINE_CONTROL => TasksPipelineControlHandler.execute(&ctx, params).await,
+            OP_TASKS_TRIAGE => TasksTriageHandler.execute(&ctx, params).await,
+            other => panic!("unexpected op {other}"),
+        }
+    }
+
+    fn four_two_way_ops(task_id: &str) -> Vec<(&'static str, &'static str, Value)> {
+        vec![
+            (
+                "org",
+                OP_TASKS_ORGANIZE,
+                json!({ "action": "run", "dry_run": true }),
+            ),
+            (
+                "nudge",
+                OP_TASKS_NUDGE,
+                json!({ "task_id": task_id, "channel": "public-leak" }),
+            ),
+            (
+                "pause",
+                OP_TASKS_PIPELINE_CONTROL,
+                json!({ "action": "pause_dispatch", "reason": "probe" }),
+            ),
+            ("triage", OP_TASKS_TRIAGE, json!({ "action": "list" })),
+        ]
+    }
+
+    fn assert_no_domain_reads(spy: &SpyBackend, label: &str) {
+        assert_eq!(
+            spy.node_list_reads(),
+            0,
+            "{label}: unexpected task/proposal list read before auth"
+        );
+        for read_id in spy.node_reads() {
+            assert!(
+                !matches!(
+                    read_id.as_str(),
+                    POLICY_PAUSE
+                        | AGENT_STATE_PAUSE
+                        | ALICE_STATE_PAUSE
+                        | "flywheel:dispatch_state"
+                ) && !read_id.starts_with("task-")
+                    && !read_id.starts_with("prop-")
+                    && !read_id.starts_with("msg:nudge:"),
+                "{label}: unexpected domain node read '{read_id}' before auth"
+            );
+        }
+    }
+
+    fn assert_approval_err(
+        res: AgentCommandResult,
+        expected_substr: Option<&str>,
+        label: &str,
+    ) -> AgentCommandError {
+        let err = res.expect_err(&format!("{label}: expected E_APPROVAL_REQUIRED"));
+        assert_eq!(err.code, E_APPROVAL_REQUIRED, "{label}: got {err:?}");
+        if let Some(sub) = expected_substr {
+            assert!(
+                err.message.contains(sub),
+                "{label}: expected '{sub}' in '{}'",
+                err.message
+            );
+        }
+        err
+    }
+
+    async fn assert_denied_across_all_four_ops(
+        mem: &MemoryBackend,
+        spy: &SpyBackend,
+        store: &Store,
+        prefix: &str,
+        owner: &str,
+        expected_substr: Option<&str>,
+        expect_zero_rbac_reads: bool,
+    ) {
+        for (slug, op, params) in four_two_way_ops("task-auth-1") {
+            let cmd_id = format!("cmd:{prefix}-{slug}");
+            queue_cmd_raw(mem, owner, &cmd_id, op, DoorClass::TwoWay, &params, None);
+            spy.reset_trace();
+            let res = exec_direct(
+                store.as_hooked_backend(),
+                EXECUTOR,
+                &cmd_id,
+                op,
+                DoorClass::TwoWay,
+                params,
+            )
+            .await;
+            let label = format!("{prefix}/{slug} ({owner})");
+            assert_approval_err(res, expected_substr, &label);
+            assert_eq!(spy.commits(), 0, "{label}: expected 0 writes");
+            assert_no_domain_reads(spy, &label);
+            if expect_zero_rbac_reads {
+                assert!(
+                    !spy.node_reads().iter().any(|id| id == POLICY_RBAC),
+                    "{label}: unexpected {POLICY_RBAC} read with populated store_members"
+                );
+            }
+            assert!(
+                mem.node_get(POLICY_PAUSE).unwrap().is_none(),
+                "{label}: policy pause node written"
+            );
+            assert!(
+                mem.node_get(AGENT_STATE_PAUSE).unwrap().is_none(),
+                "{label}: agent state pause node written"
+            );
+            let nudge_id = format!("msg:nudge:{prefix}-{slug}");
+            assert!(
+                mem.node_get(&nudge_id).unwrap().is_none(),
+                "{label}: nudge message '{nudge_id}' written"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ec1_uniform_store_roster_role_revocation_and_empty_roster_gating() {
+        let (mem, spy, store) = new_spy_store();
+        create_task_node(&store, "task-auth-1", "todo", "Auth target");
+        seed_parked_task(&store, "task-parked-1");
+        seed_proposal(&store, "prop-auth-1", "task-auth-1");
+        seed_members(
+            &mem,
+            &[
+                ("human:alice", "owner", "active"),
+                ("human:AliceMix", "owner", "active"),
+                ("human:guest", "guest", "active"),
+                ("human:member", "member", "active"),
+                ("human:admin", "admin", "active"),
+                ("human:susp", "owner", "suspended"),
+                ("human:rev", "owner", "revoked"),
+                ("human:OWNER", "owner", "active"),
+            ],
+        );
+
+        for (prefix, principal, expected_msg) in [
+            ("guest", "human:guest", "not an active Store Owner"),
+            ("member", "human:member", "not an active Store Owner"),
+            ("admin", "human:admin", "not an active Store Owner"),
+            ("unrostered", "human:stranger", "not an active Store Owner"),
+            (
+                "unrostered-def",
+                DEFAULT_HUMAN_PRINCIPAL,
+                "not an active Store Owner",
+            ),
+            ("upper-def", "human:OWNER", "not an active Store Owner"),
+            ("susp-row", "human:susp", "not an active Store Owner"),
+            ("rev-row", "human:rev", "not an active Store Owner"),
+        ] {
+            assert_denied_across_all_four_ops(
+                &mem,
+                &spy,
+                &store,
+                prefix,
+                principal,
+                Some(expected_msg),
+                true,
+            )
+            .await;
+        }
+
+        // Remaining TwoWay pipeline actions also deny Member with 0 writes and 0 domain reads.
+        for (slug, params) in [
+            ("resume", json!({ "action": "resume_dispatch" })),
+            (
+                "unpark",
+                json!({ "action": "unpark_task", "task_id": "task-parked-1" }),
+            ),
+            (
+                "repark",
+                json!({ "action": "repark_task", "task_id": "task-auth-1" }),
+            ),
+            (
+                "unpark-all-1",
+                json!({ "action": "unpark_all", "task_ids": ["task-parked-1"] }),
+            ),
+        ] {
+            let cmd_id = format!("cmd:member-pipe-{slug}");
+            queue_cmd_raw(
+                &mem,
+                "human:member",
+                &cmd_id,
+                OP_TASKS_PIPELINE_CONTROL,
+                DoorClass::TwoWay,
+                &params,
+                None,
+            );
+            spy.reset_trace();
+            let res = exec_direct(
+                store.as_hooked_backend(),
+                EXECUTOR,
+                &cmd_id,
+                OP_TASKS_PIPELINE_CONTROL,
+                DoorClass::TwoWay,
+                params,
+            )
+            .await;
+            assert_approval_err(res, Some("not an active Store Owner"), slug);
+            assert_eq!(spy.commits(), 0, "{slug}: expected 0 writes");
+            assert_no_domain_reads(&spy, slug);
+        }
+
+        // Deleted tombstone and all 7 trimmed ASCII-CI revocation tags on exact or lowercase alias.
+        let revoked_cases: &[(&str, &str, &str, &[&str], bool)] = &[
+            ("del", "human:alice", "human:alice", &["actor"], true),
+            (
+                "tag-susp",
+                "human:alice",
+                "human:alice",
+                &["actor", " STATUS:SUSPENDED "],
+                false,
+            ),
+            (
+                "tag-role-rev",
+                "human:alice",
+                "human:alice",
+                &["actor", "\tRole:Revoked\n"],
+                false,
+            ),
+            (
+                "tag-rbac-den",
+                "human:alice",
+                "human:alice",
+                &["actor", " RBAC:DENIED "],
+                false,
+            ),
+            (
+                "tag-st-rev",
+                "human:alice",
+                "human:alice",
+                &["actor", " Status:Revoked "],
+                false,
+            ),
+            (
+                "tag-rev",
+                "human:alice",
+                "human:alice",
+                &["actor", " ReVoKeD "],
+                false,
+            ),
+            (
+                "tag-dis",
+                "human:alice",
+                "human:alice",
+                &["actor", " DiSaBlEd "],
+                false,
+            ),
+            (
+                "tag-st-dis",
+                "human:alice",
+                "human:alice",
+                &["actor", " STATUS:DISABLED "],
+                false,
+            ),
+            (
+                "alias-rev",
+                "human:AliceMix",
+                "human:alicemix",
+                &["actor", " Status:Revoked "],
+                false,
+            ),
+            (
+                "alias-del",
+                "human:AliceMix",
+                "human:alicemix",
+                &["actor"],
+                true,
+            ),
+        ];
+        for (slug, owner, node_id, tags, deleted) in revoked_cases {
+            spy.clear_overrides();
+            spy.set_node_override(node_id, Some(actor_node(node_id, tags, *deleted)));
+            assert_denied_across_all_four_ops(
+                &mem,
+                &spy,
+                &store,
+                slug,
+                owner,
+                Some("disabled/revoked"),
+                true,
+            )
+            .await;
+        }
+        spy.clear_overrides();
+
+        // Active rostered Owner succeeds across all four ops (with 0 policy:rbac reads).
+        for (slug, op, params) in four_two_way_ops("task-auth-1") {
+            let cmd_id = format!("cmd:alice-ok-{slug}");
+            queue_cmd_raw(
+                &mem,
+                "human:alice",
+                &cmd_id,
+                op,
+                DoorClass::TwoWay,
+                &params,
+                None,
+            );
+            spy.reset_trace();
+            let out = exec_direct(
+                store.as_hooked_backend(),
+                EXECUTOR,
+                &cmd_id,
+                op,
+                DoorClass::TwoWay,
+                params,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("alice/{slug} failed: {e:?}"));
+            assert_eq!(out["ok"], json!(true), "alice/{slug}: {out}");
+            assert!(
+                !spy.node_reads().iter().any(|id| id == POLICY_RBAC),
+                "alice/{slug}: unexpected {POLICY_RBAC} read"
+            );
+        }
+
+        // Solo S = 1 Store with explicitly rostered exact `human:owner` succeeds; `human:OWNER` fails.
+        let (solo_mem, solo_spy, solo_store) = new_spy_store();
+        create_task_node(&solo_store, "task-auth-1", "todo", "Solo target");
+        seed_members(&solo_mem, &[(DEFAULT_HUMAN_PRINCIPAL, "owner", "active")]);
+        assert_denied_across_all_four_ops(
+            &solo_mem,
+            &solo_spy,
+            &solo_store,
+            "solo-upper",
+            "human:OWNER",
+            Some("not an active Store Owner"),
+            true,
+        )
+        .await;
+        for (slug, op, params) in four_two_way_ops("task-auth-1") {
+            let cmd_id = format!("cmd:solo-owner-{slug}");
+            queue_cmd_raw(
+                &solo_mem,
+                DEFAULT_HUMAN_PRINCIPAL,
+                &cmd_id,
+                op,
+                DoorClass::TwoWay,
+                &params,
+                None,
+            );
+            let out = exec_direct(
+                solo_store.as_hooked_backend(),
+                EXECUTOR,
+                &cmd_id,
+                op,
+                DoorClass::TwoWay,
+                params,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("solo-owner/{slug} failed: {e:?}"));
+            assert_eq!(out["ok"], json!(true));
+        }
+
+        // Empty roster (S = 0): unrostered human:alice and human:owner (even with role:owner tag) fail.
+        let (empty_mem, empty_spy, empty_store) = new_spy_store();
+        create_task_node(&empty_store, "task-auth-1", "todo", "Empty target");
+        seed_members(&empty_mem, &[]);
+        empty_spy.set_node_override(
+            DEFAULT_HUMAN_PRINCIPAL,
+            Some(actor_node(
+                DEFAULT_HUMAN_PRINCIPAL,
+                &["actor", "human", "role:owner"],
+                false,
+            )),
+        );
+        assert_denied_across_all_four_ops(
+            &empty_mem,
+            &empty_spy,
+            &empty_store,
+            "empty-alice",
+            "human:alice",
+            Some("not an active Store Owner"),
+            false,
+        )
+        .await;
+        assert_denied_across_all_four_ops(
+            &empty_mem,
+            &empty_spy,
+            &empty_store,
+            "empty-owner",
+            DEFAULT_HUMAN_PRINCIPAL,
+            Some("not an active Store Owner"),
+            false,
+        )
+        .await;
+
+        // Enabled policy:rbac roster is honored when store_members is empty.
+        empty_mem
+            .commit(
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(POLICY_RBAC.into()),
+                    tags: vec!["kind:policy".into()],
+                    owner: STORE_PRINCIPAL.into(),
+                    body: json!({
+                        "enabled": true,
+                        "roster": {
+                            "owners": ["human:alice"],
+                            "members": {
+                                "human:admin": "admin",
+                                "human:bob": "member"
+                            }
+                        }
+                    }),
+                }],
+            )
+            .expect("seed policy:rbac");
+        assert_denied_across_all_four_ops(
+            &empty_mem,
+            &empty_spy,
+            &empty_store,
+            "rbac-admin",
+            "human:admin",
+            Some("not an active Store Owner"),
+            false,
+        )
+        .await;
+        assert_denied_across_all_four_ops(
+            &empty_mem,
+            &empty_spy,
+            &empty_store,
+            "rbac-bob",
+            "human:bob",
+            Some("not an active Store Owner"),
+            false,
+        )
+        .await;
+        for (slug, op, params) in four_two_way_ops("task-auth-1") {
+            let cmd_id = format!("cmd:rbac-alice-{slug}");
+            queue_cmd_raw(
+                &empty_mem,
+                "human:alice",
+                &cmd_id,
+                op,
+                DoorClass::TwoWay,
+                &params,
+                None,
+            );
+            let out = exec_direct(
+                empty_store.as_hooked_backend(),
+                EXECUTOR,
+                &cmd_id,
+                op,
+                DoorClass::TwoWay,
+                params,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("rbac-alice/{slug} failed: {e:?}"));
+            assert_eq!(out["ok"], json!(true));
+        }
+    }
+
+    fn put_approval_raw(mem: &MemoryBackend, approver: &str, approval_id: &str, body: Value) {
+        mem.commit_with_meta(
+            approver,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some(approval_id.into()),
+                tags: vec!["approval".into(), "status:approved".into()],
+                owner: approver.into(),
+                body,
+            }],
+            &CommitMeta::default(),
+        )
+        .expect("put approval");
+    }
+
+    #[tokio::test]
+    async fn ec2_one_way_pinning_min_role_floor_and_inline_or_agent_paths() {
+        let (mem, spy, store) = new_spy_store();
+        seed_members(
+            &mem,
+            &[
+                ("human:alice", "owner", "active"),
+                ("human:admin", "admin", "active"),
+                ("human:member", "member", "active"),
+            ],
+        );
+        create_task_node(&store, "task-ow-1", "todo", "OneWay target");
+        for i in 1..=12 {
+            seed_parked_task(&store, &format!("task-p{i}"));
+        }
+
+        let reset_params = json!({ "action": "reset_breaker", "reason": "clear" });
+        let unpark4_params = json!({
+            "action": "unpark_all",
+            "task_ids": ["task-p1", "task-p2", "task-p3", "task-p4"],
+        });
+
+        // Both reset_breaker and unpark_all (4 unique IDs) reject door=two_way even for active Owner.
+        for (slug, params) in [("reset", &reset_params), ("unpark4", &unpark4_params)] {
+            let cmd_id = format!("cmd:tw-reject-{slug}");
+            queue_cmd_raw(
+                &mem,
+                "human:alice",
+                &cmd_id,
+                OP_TASKS_PIPELINE_CONTROL,
+                DoorClass::TwoWay,
+                params,
+                None,
+            );
+            spy.reset_trace();
+            let res = exec_direct(
+                store.as_hooked_backend(),
+                EXECUTOR,
+                &cmd_id,
+                OP_TASKS_PIPELINE_CONTROL,
+                DoorClass::TwoWay,
+                params.clone(),
+            )
+            .await;
+            assert_approval_err(res, None, &format!("two_way {slug}"));
+            assert_eq!(spy.commits(), 0);
+            assert_no_domain_reads(&spy, &format!("two_way {slug}"));
+
+            let good_sha = sha256_hex_json(params);
+            let bad_cases: Vec<(&str, &str, Value, bool, bool)> = vec![
+                (
+                    "top-member",
+                    "human:alice",
+                    json!({
+                        "kind": "command_approval",
+                        "status": "approved",
+                        "command_id": "__CMD__",
+                        "op": OP_TASKS_PIPELINE_CONTROL,
+                        "params_sha256": good_sha,
+                        "min_approver_role": "member",
+                    }),
+                    false,
+                    false,
+                ),
+                (
+                    "top-admin",
+                    "human:alice",
+                    json!({
+                        "kind": "command_approval",
+                        "status": "approved",
+                        "command_id": "__CMD__",
+                        "op": OP_TASKS_PIPELINE_CONTROL,
+                        "params_sha256": good_sha,
+                        "min_approver_role": "admin",
+                    }),
+                    false,
+                    false,
+                ),
+                (
+                    "nested-member",
+                    "human:alice",
+                    json!({
+                        "kind": "command_approval",
+                        "status": "approved",
+                        "command_id": "__CMD__",
+                        "op": OP_TASKS_PIPELINE_CONTROL,
+                        "params_sha256": good_sha,
+                        "approval_policy": { "min_approver_role": "member" },
+                    }),
+                    false,
+                    false,
+                ),
+                (
+                    "nested-admin",
+                    "human:alice",
+                    json!({
+                        "kind": "command_approval",
+                        "status": "approved",
+                        "command_id": "__CMD__",
+                        "op": OP_TASKS_PIPELINE_CONTROL,
+                        "params_sha256": good_sha,
+                        "approval_policy": { "min_approver_role": "admin" },
+                    }),
+                    false,
+                    false,
+                ),
+                (
+                    "shadowed-top-member",
+                    "human:alice",
+                    json!({
+                        "kind": "command_approval",
+                        "status": "approved",
+                        "command_id": "__CMD__",
+                        "op": OP_TASKS_PIPELINE_CONTROL,
+                        "params_sha256": good_sha,
+                        "min_approver_role": "member",
+                        "approval_policy": { "min_approver_role": "owner" },
+                    }),
+                    false,
+                    false,
+                ),
+                (
+                    "admin-approver",
+                    "human:admin",
+                    json!({
+                        "kind": "command_approval",
+                        "status": "approved",
+                        "command_id": "__CMD__",
+                        "op": OP_TASKS_PIPELINE_CONTROL,
+                        "params_sha256": good_sha,
+                    }),
+                    false,
+                    false,
+                ),
+                (
+                    "missing-cmd-id",
+                    "human:alice",
+                    json!({
+                        "kind": "command_approval",
+                        "status": "approved",
+                        "op": OP_TASKS_PIPELINE_CONTROL,
+                        "params_sha256": good_sha,
+                    }),
+                    false,
+                    false,
+                ),
+                (
+                    "wrong-cmd-id",
+                    "human:alice",
+                    json!({
+                        "kind": "command_approval",
+                        "status": "approved",
+                        "command_id": "cmd:other",
+                        "op": OP_TASKS_PIPELINE_CONTROL,
+                        "params_sha256": good_sha,
+                    }),
+                    false,
+                    false,
+                ),
+                (
+                    "missing-op",
+                    "human:alice",
+                    json!({
+                        "kind": "command_approval",
+                        "status": "approved",
+                        "command_id": "__CMD__",
+                        "params_sha256": good_sha,
+                    }),
+                    false,
+                    false,
+                ),
+                (
+                    "wrong-op",
+                    "human:alice",
+                    json!({
+                        "kind": "command_approval",
+                        "status": "approved",
+                        "command_id": "__CMD__",
+                        "op": OP_TASKS_TRIAGE,
+                        "params_sha256": good_sha,
+                    }),
+                    false,
+                    false,
+                ),
+                (
+                    "missing-sha",
+                    "human:alice",
+                    json!({
+                        "kind": "command_approval",
+                        "status": "approved",
+                        "command_id": "__CMD__",
+                        "op": OP_TASKS_PIPELINE_CONTROL,
+                    }),
+                    false,
+                    false,
+                ),
+                (
+                    "wrong-sha",
+                    "human:alice",
+                    json!({
+                        "kind": "command_approval",
+                        "status": "approved",
+                        "command_id": "__CMD__",
+                        "op": OP_TASKS_PIPELINE_CONTROL,
+                        "params_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                    }),
+                    false,
+                    false,
+                ),
+                (
+                    "deleted-approval",
+                    "human:alice",
+                    json!({
+                        "kind": "command_approval",
+                        "status": "approved",
+                        "command_id": "__CMD__",
+                        "op": OP_TASKS_PIPELINE_CONTROL,
+                        "params_sha256": good_sha,
+                    }),
+                    true,
+                    false,
+                ),
+                (
+                    "revoked-owner",
+                    "human:alice",
+                    json!({
+                        "kind": "command_approval",
+                        "status": "approved",
+                        "command_id": "__CMD__",
+                        "op": OP_TASKS_PIPELINE_CONTROL,
+                        "params_sha256": good_sha,
+                    }),
+                    false,
+                    true,
+                ),
+            ];
+            for (case, approver, mut body, delete_appr, revoke_owner) in bad_cases {
+                let cid = format!("cmd:ow-bad-{slug}-{case}");
+                let aid = format!("approval:{cid}");
+                if body.get("command_id").and_then(Value::as_str) == Some("__CMD__") {
+                    body["command_id"] = json!(cid);
+                }
+                put_approval_raw(&mem, approver, &aid, body);
+                if delete_appr {
+                    mem.commit_with_meta(
+                        approver,
+                        &[],
+                        &[CommitOp::DeleteNode {
+                            id: aid.clone(),
+                            actor: approver.into(),
+                        }],
+                        &CommitMeta::default(),
+                    )
+                    .expect("delete approval");
+                }
+                queue_cmd_raw(
+                    &mem,
+                    "agent:lead",
+                    &cid,
+                    OP_TASKS_PIPELINE_CONTROL,
+                    DoorClass::OneWay,
+                    params,
+                    Some(json!({ "approved_by": approver, "approval_ref": aid })),
+                );
+                spy.clear_overrides();
+                if revoke_owner {
+                    spy.set_node_override(
+                        "agent:lead",
+                        Some(actor_node("agent:lead", &["actor", "status:revoked"], false)),
+                    );
+                }
+                spy.reset_trace();
+                let res = exec_direct(
+                    store.as_hooked_backend(),
+                    EXECUTOR,
+                    &cid,
+                    OP_TASKS_PIPELINE_CONTROL,
+                    DoorClass::OneWay,
+                    params.clone(),
+                )
+                .await;
+                let label = format!("{slug}/{case}");
+                assert_approval_err(res, None, &label);
+                assert_eq!(spy.commits(), 0, "{label}: expected 0 writes");
+                assert_no_domain_reads(&spy, &label);
+            }
+            spy.clear_overrides();
+        }
+
+        // 3 unique IDs (even with a duplicate entry) stays TwoWay for an active Owner.
+        let unpark3 = json!({
+            "action": "unpark_all",
+            "task_ids": ["task-p1", "task-p2", "task-p3", "task-p2"],
+        });
+        queue_cmd_raw(
+            &mem,
+            "human:alice",
+            "cmd:unpark3-ok",
+            OP_TASKS_PIPELINE_CONTROL,
+            DoorClass::TwoWay,
+            &unpark3,
+            None,
+        );
+        let out3 = exec_direct(
+            store.as_hooked_backend(),
+            EXECUTOR,
+            "cmd:unpark3-ok",
+            OP_TASKS_PIPELINE_CONTROL,
+            DoorClass::TwoWay,
+            unpark3,
+        )
+        .await
+        .expect("unpark_all 3 unique stays TwoWay");
+        assert_eq!(out3["ok"], json!(true));
+        assert_eq!(out3["receipt"]["door"], json!("two_way"));
+        assert_eq!(out3["detail"]["unparked_count"], json!(3));
+
+        // Active-Owner-approved agent:lead succeeds on reset_breaker and unpark_all (4 unique).
+        let unpark4_agent = json!({
+            "action": "unpark_all",
+            "task_ids": ["task-p4", "task-p5", "task-p6", "task-p7"],
+        });
+        for (slug, params) in [("reset", &reset_params), ("unpark4", &unpark4_agent)] {
+            let cid = format!("cmd:ow-agent-ok-{slug}");
+            let aid = format!("approval:{cid}");
+            put_approval_raw(
+                &mem,
+                "human:alice",
+                &aid,
+                json!({
+                    "kind": "command_approval",
+                    "status": "approved",
+                    "command_id": cid,
+                    "op": OP_TASKS_PIPELINE_CONTROL,
+                    "params_sha256": sha256_hex_json(params),
+                }),
+            );
+            queue_cmd_raw(
+                &mem,
+                "agent:lead",
+                &cid,
+                OP_TASKS_PIPELINE_CONTROL,
+                DoorClass::OneWay,
+                params,
+                Some(json!({ "approved_by": "human:alice", "approval_ref": aid })),
+            );
+            let out = exec_direct(
+                store.as_hooked_backend(),
+                EXECUTOR,
+                &cid,
+                OP_TASKS_PIPELINE_CONTROL,
+                DoorClass::OneWay,
+                params.clone(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("agent OneWay {slug} failed: {e:?}"));
+            assert_eq!(out["ok"], json!(true));
+            assert_eq!(out["receipt"]["door"], json!("one_way"));
+        }
+
+        // Inline active-Owner OneWay succeeds on reset_breaker and unpark_all (4 unique);
+        // inline Admin OneWay fails closed.
+        let unpark4_inline = json!({
+            "action": "unpark_all",
+            "task_ids": ["task-p8", "task-p9", "task-p10", "task-p11"],
+        });
+        queue_cmd_raw(
+            &mem,
+            "human:admin",
+            "cmd:ow-inline-admin",
+            OP_TASKS_PIPELINE_CONTROL,
+            DoorClass::OneWay,
+            &reset_params,
+            Some(json!({ "approved_by": "human:admin", "approval_ref": "inline-ok" })),
+        );
+        spy.reset_trace();
+        assert_approval_err(
+            exec_direct(
+                store.as_hooked_backend(),
+                EXECUTOR,
+                "cmd:ow-inline-admin",
+                OP_TASKS_PIPELINE_CONTROL,
+                DoorClass::OneWay,
+                reset_params.clone(),
+            )
+            .await,
+            None,
+            "inline admin reset_breaker",
+        );
+        assert_eq!(spy.commits(), 0);
+
+        for (slug, params) in [("reset", &reset_params), ("unpark4", &unpark4_inline)] {
+            let cid = format!("cmd:ow-inline-ok-{slug}");
+            queue_cmd_raw(
+                &mem,
+                "human:alice",
+                &cid,
+                OP_TASKS_PIPELINE_CONTROL,
+                DoorClass::OneWay,
+                params,
+                Some(json!({ "approved_by": "human:alice", "approval_ref": "inline-ok" })),
+            );
+            let out = exec_direct(
+                store.as_hooked_backend(),
+                EXECUTOR,
+                &cid,
+                OP_TASKS_PIPELINE_CONTROL,
+                DoorClass::OneWay,
+                params.clone(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("inline Owner {slug} failed: {e:?}"));
+            assert_eq!(out["ok"], json!(true));
+            assert_eq!(out["receipt"]["door"], json!("one_way"));
+        }
+
+        // Direct CommandHandler::execute with ctx.door == OneWay on normally-TwoWay ops runs
+        // verify_pinned_one_way_approval (rejects missing/unpinned approval, accepts valid inline).
+        for (slug, op, params) in four_two_way_ops("task-ow-1") {
+            let unapp_id = format!("cmd:direct-ow-unapp-{slug}");
+            queue_cmd_raw(
+                &mem,
+                "human:alice",
+                &unapp_id,
+                op,
+                DoorClass::OneWay,
+                &params,
+                None,
+            );
+            spy.reset_trace();
+            assert_approval_err(
+                exec_direct(
+                    store.as_hooked_backend(),
+                    EXECUTOR,
+                    &unapp_id,
+                    op,
+                    DoorClass::OneWay,
+                    params.clone(),
+                )
+                .await,
+                None,
+                &format!("direct OneWay unapproved {slug}"),
+            );
+            assert_eq!(spy.commits(), 0);
+
+            // Also reject cmd.door == OneWay invoked with ctx.door == TwoWay (door mismatch).
+            spy.reset_trace();
+            assert_approval_err(
+                exec_direct(
+                    store.as_hooked_backend(),
+                    EXECUTOR,
+                    &unapp_id,
+                    op,
+                    DoorClass::TwoWay,
+                    params.clone(),
+                )
+                .await,
+                None,
+                &format!("direct door mismatch {slug}"),
+            );
+            assert_eq!(spy.commits(), 0);
+
+            let ok_id = format!("cmd:direct-ow-ok-{slug}");
+            queue_cmd_raw(
+                &mem,
+                "human:alice",
+                &ok_id,
+                op,
+                DoorClass::OneWay,
+                &params,
+                Some(json!({ "approved_by": "human:alice", "approval_ref": "inline-ok" })),
+            );
+            let out = exec_direct(
+                store.as_hooked_backend(),
+                EXECUTOR,
+                &ok_id,
+                op,
+                DoorClass::OneWay,
+                params,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("direct OneWay inline {slug} failed: {e:?}"));
+            assert_eq!(out["ok"], json!(true));
+        }
+    }
+
+    #[tokio::test]
+    async fn ec3_self_executor_peer_agent_and_provenance_tamper() {
+        let (mem, spy, store) = new_spy_store();
+        seed_members(
+            &mem,
+            &[
+                ("human:alice", "owner", "active"),
+                ("human:bob", "member", "active"),
+            ],
+        );
+        create_task_node(&store, "task-auth-1", "todo", "Self/peer target");
+        create_task_node(&store, "task-self-nudge", "todo", "Self nudge target");
+        seed_parked_task(&store, "task-self-parked");
+
+        // Unapproved peer agents fail closed on all four TwoWay ops.
+        for (prefix, peer) in [("peer-lead", "agent:lead"), ("peer-owned", "agent:bob--w1")] {
+            assert_denied_across_all_four_ops(&mem, &spy, &store, prefix, peer, None, true).await;
+        }
+
+        // Unapproved self executor fails closed on TwoWay tasks.pipeline.control.
+        for (slug, params) in [
+            ("pause", json!({ "action": "pause_dispatch" })),
+            ("resume", json!({ "action": "resume_dispatch" })),
+            (
+                "unpark",
+                json!({ "action": "unpark_task", "task_id": "task-self-parked" }),
+            ),
+            (
+                "repark",
+                json!({ "action": "repark_task", "task_id": "task-auth-1" }),
+            ),
+            (
+                "unpark-all-1",
+                json!({ "action": "unpark_all", "task_ids": ["task-self-parked"] }),
+            ),
+        ] {
+            let cid = format!("cmd:self-pipe-{slug}");
+            queue_cmd_raw(
+                &mem,
+                EXECUTOR,
+                &cid,
+                OP_TASKS_PIPELINE_CONTROL,
+                DoorClass::TwoWay,
+                &params,
+                None,
+            );
+            spy.reset_trace();
+            assert_approval_err(
+                exec_direct(
+                    store.as_hooked_backend(),
+                    EXECUTOR,
+                    &cid,
+                    OP_TASKS_PIPELINE_CONTROL,
+                    DoorClass::TwoWay,
+                    params,
+                )
+                .await,
+                None,
+                &format!("self pipeline {slug}"),
+            );
+            assert_eq!(spy.commits(), 0);
+            assert_no_domain_reads(&spy, &format!("self pipeline {slug}"));
+        }
+
+        // Revoked self executor fails closed on all four ops.
+        spy.set_node_override(
+            EXECUTOR,
+            Some(actor_node(EXECUTOR, &["actor", " DISABLED "], false)),
+        );
+        assert_denied_across_all_four_ops(
+            &mem,
+            &spy,
+            &store,
+            "self-revoked",
+            EXECUTOR,
+            Some("disabled/revoked"),
+            true,
+        )
+        .await;
+        spy.clear_overrides();
+
+        // Non-revoked self executor succeeds on TwoWay tasks.{organize,nudge,triage}.
+        let exec = executor_for(store.clone());
+        let stop = CancellationToken::new();
+        let self_caller = Caller::new(EXECUTOR);
+        for (cid, op, params) in [
+            (
+                "cmd:self-org",
+                OP_TASKS_ORGANIZE,
+                json!({ "action": "run", "dry_run": true }),
+            ),
+            (
+                "cmd:self-nudge",
+                OP_TASKS_NUDGE,
+                json!({ "task_id": "task-self-nudge" }),
+            ),
+            ("cmd:self-triage", OP_TASKS_TRIAGE, json!({ "action": "list" })),
+        ] {
+            queue_two_way(&store, &self_caller, cid, op, params);
+            let outcome = exec
+                .process_command(cid, &stop)
+                .await
+                .expect("process self command");
+            assert!(
+                matches!(outcome, CommandProcessOutcome::Executed { .. }),
+                "{cid}: expected Executed, got {outcome:?}"
+            );
+            assert_eq!(
+                store.node_get(cid).unwrap().unwrap().body["result"]["ok"],
+                json!(true)
+            );
+        }
+
+        // Self-owned TwoWay command patched pre-claim by third-party human:bob fails closed.
+        let triage_params = json!({ "action": "list" });
+        queue_cmd_raw(
+            &mem,
+            EXECUTOR,
+            "cmd:preclaim-bob",
+            OP_TASKS_TRIAGE,
+            DoorClass::TwoWay,
+            &triage_params,
+            None,
+        );
+        put_cmd_raw(
+            &mem,
+            "human:bob",
+            "cmd:preclaim-bob",
+            &["agent_command", "status:queued"],
+            json!({
+                "op": OP_TASKS_TRIAGE,
+                "door": "two_way",
+                "params": triage_params,
+                "created_at_ms": NOW_MS,
+            }),
+        );
+        spy.reset_trace();
+        assert_approval_err(
+            exec_direct(
+                store.as_hooked_backend(),
+                EXECUTOR,
+                "cmd:preclaim-bob",
+                OP_TASKS_TRIAGE,
+                DoorClass::TwoWay,
+                triage_params.clone(),
+            )
+            .await,
+            Some("unauthorized actor before claim"),
+            "pre-claim human:bob patch",
+        );
+        assert_eq!(spy.commits(), 0);
+
+        // Post-claim client_op_id tamper fails closed.
+        put_cmd_raw(
+            &mem,
+            "human:alice",
+            "cmd:tamper-opid",
+            &["agent_command", "status:queued"],
+            json!({
+                "op": OP_TASKS_PIPELINE_CONTROL,
+                "door": "two_way",
+                "params": { "action": "pause_dispatch" },
+                "client_op_id": "op-1",
+                "created_at_ms": NOW_MS,
+            }),
+        );
+        put_cmd_raw(
+            &mem,
+            EXECUTOR,
+            "cmd:tamper-opid",
+            &["agent_command", "status:running"],
+            json!({
+                "op": OP_TASKS_PIPELINE_CONTROL,
+                "door": "two_way",
+                "params": { "action": "pause_dispatch" },
+                "client_op_id": "op-2",
+                "claimed_by": EXECUTOR,
+                "created_at_ms": NOW_MS,
+            }),
+        );
+        spy.reset_trace();
+        assert_approval_err(
+            exec_direct(
+                store.as_hooked_backend(),
+                EXECUTOR,
+                "cmd:tamper-opid",
+                OP_TASKS_PIPELINE_CONTROL,
+                DoorClass::TwoWay,
+                json!({ "action": "pause_dispatch" }),
+            )
+            .await,
+            Some("pinned command fields"),
+            "post-claim client_op_id tamper",
+        );
+        assert_eq!(spy.commits(), 0);
+
+        // Post-claim params tamper fails closed.
+        queue_cmd_raw(
+            &mem,
+            "human:alice",
+            "cmd:tamper-params",
+            OP_TASKS_PIPELINE_CONTROL,
+            DoorClass::TwoWay,
+            &json!({ "action": "resume_dispatch" }),
+            None,
+        );
+        put_cmd_raw(
+            &mem,
+            EXECUTOR,
+            "cmd:tamper-params",
+            &["agent_command", "status:running"],
+            json!({
+                "op": OP_TASKS_PIPELINE_CONTROL,
+                "door": "two_way",
+                "params": { "action": "pause_dispatch" },
+                "claimed_by": EXECUTOR,
+                "created_at_ms": NOW_MS,
+            }),
+        );
+        spy.reset_trace();
+        assert_approval_err(
+            exec_direct(
+                store.as_hooked_backend(),
+                EXECUTOR,
+                "cmd:tamper-params",
+                OP_TASKS_PIPELINE_CONTROL,
+                DoorClass::TwoWay,
+                json!({ "action": "pause_dispatch" }),
+            )
+            .await,
+            Some("pinned command fields"),
+            "post-claim params tamper",
+        );
+        assert_eq!(spy.commits(), 0);
+
+        // Post-claim non-status tag delta fails closed (even when tags snapshot stays unchanged).
+        queue_cmd_raw(
+            &mem,
+            "human:alice",
+            "cmd:tamper-delta",
+            OP_TASKS_TRIAGE,
+            DoorClass::TwoWay,
+            &triage_params,
+            None,
+        );
+        put_cmd_raw(
+            &mem,
+            EXECUTOR,
+            "cmd:tamper-delta",
+            &["agent_command", "status:claimed"],
+            json!({
+                "op": OP_TASKS_TRIAGE,
+                "door": "two_way",
+                "params": triage_params,
+                "claimed_by": EXECUTOR,
+                "created_at_ms": NOW_MS,
+            }),
+        );
+        mem.commit_with_meta(
+            EXECUTOR,
+            &[],
+            &[
+                CommitOp::RemoveTags {
+                    id: "cmd:tamper-delta".into(),
+                    tags: vec!["status:claimed".into()],
+                    actor: EXECUTOR.into(),
+                },
+                CommitOp::AddTags {
+                    id: "cmd:tamper-delta".into(),
+                    tags: vec!["status:running".into()],
+                    actor: EXECUTOR.into(),
+                },
+            ],
+            &CommitMeta::default(),
+        )
+        .expect("swap status tag");
+        spy.set_force_non_status_delta_for(Some("cmd:tamper-delta"));
+        spy.reset_trace();
+        assert_approval_err(
+            exec_direct(
+                store.as_hooked_backend(),
+                EXECUTOR,
+                "cmd:tamper-delta",
+                OP_TASKS_TRIAGE,
+                DoorClass::TwoWay,
+                triage_params.clone(),
+            )
+            .await,
+            Some("non-status tags"),
+            "post-claim non-status delta",
+        );
+        assert_eq!(spy.commits(), 0);
+        spy.clear_overrides();
+
+        // body_omitted: true fails closed (both oversized real NodePut and flagged event payload).
+        let huge_params = json!({
+            "action": "list",
+            "note": "x".repeat(MAX_NODE_PUT_INLINE_BODY_BYTES + 64),
+        });
+        queue_cmd_raw(
+            &mem,
+            "human:alice",
+            "cmd:body-omitted-real",
+            OP_TASKS_TRIAGE,
+            DoorClass::TwoWay,
+            &huge_params,
+            None,
+        );
+        spy.reset_trace();
+        assert_approval_err(
+            exec_direct(
+                store.as_hooked_backend(),
+                EXECUTOR,
+                "cmd:body-omitted-real",
+                OP_TASKS_TRIAGE,
+                DoorClass::TwoWay,
+                huge_params,
+            )
+            .await,
+            Some("body_omitted"),
+            "oversized body_omitted",
+        );
+        queue_cmd_raw(
+            &mem,
+            "human:alice",
+            "cmd:body-omitted-flag",
+            OP_TASKS_TRIAGE,
+            DoorClass::TwoWay,
+            &triage_params,
+            None,
+        );
+        spy.set_omit_body_for(Some("cmd:body-omitted-flag"));
+        spy.reset_trace();
+        assert_approval_err(
+            exec_direct(
+                store.as_hooked_backend(),
+                EXECUTOR,
+                "cmd:body-omitted-flag",
+                OP_TASKS_TRIAGE,
+                DoorClass::TwoWay,
+                triage_params.clone(),
+            )
+            .await,
+            Some("body_omitted"),
+            "flagged body_omitted",
+        );
+        spy.clear_overrides();
+
+        // > 500-event history: a third-party tamper past event 500 is still caught via pagination.
+        queue_cmd_raw(
+            &mem,
+            EXECUTOR,
+            "cmd:over-500",
+            OP_TASKS_TRIAGE,
+            DoorClass::TwoWay,
+            &triage_params,
+            None,
+        );
+        let noise: Vec<CommitOp> = (0..505)
+            .map(|i| CommitOp::EmitEvent {
+                kind: "test.noise".into(),
+                actor: EXECUTOR.into(),
+                target: "cmd:over-500".into(),
+                payload: json!({ "i": i }),
+            })
+            .collect();
+        mem.commit(&[], &noise).expect("emit >500 noise events");
+        put_cmd_raw(
+            &mem,
+            "human:bob",
+            "cmd:over-500",
+            &["agent_command", "status:queued"],
+            json!({
+                "op": OP_TASKS_TRIAGE,
+                "door": "two_way",
+                "params": triage_params,
+                "created_at_ms": NOW_MS,
+            }),
+        );
+        spy.reset_trace();
+        assert_approval_err(
+            exec_direct(
+                store.as_hooked_backend(),
+                EXECUTOR,
+                "cmd:over-500",
+                OP_TASKS_TRIAGE,
+                DoorClass::TwoWay,
+                triage_params,
+            )
+            .await,
+            Some("unauthorized actor before claim"),
+            ">500-event tamper",
+        );
+        assert!(
+            spy.event_queries() >= 2,
+            "expected paginated event queries, got {}",
+            spy.event_queries()
+        );
+        assert_eq!(spy.commits(), 0);
+    }
+
+    #[tokio::test]
+    async fn ec4_invalid_executor_ordering_and_pause_state_fallback() {
+        let (mem, spy, store) = new_spy_store();
+        seed_members(&mem, &[("human:alice", "owner", "active")]);
+        create_task_node(&store, "task-ec4-1", "todo", "EC4 target");
+
+        // Invalid ctx.agent_principal fails with E_INVALID_COMMAND before provenance reads/writes.
+        for bad_principal in [
+            "store",
+            " store ",
+            "",
+            "   ",
+            "human",
+            "human:",
+            "agent:",
+            "role:owner",
+            "human:a:b",
+            "agent:bad name",
+        ] {
+            for (slug, op, params) in four_two_way_ops("task-ec4-1") {
+                spy.reset_trace();
+                let err = exec_direct(
+                    store.as_hooked_backend(),
+                    bad_principal,
+                    "cmd:does-not-exist",
+                    op,
+                    DoorClass::TwoWay,
+                    params,
+                )
+                .await
+                .expect_err(&format!("{bad_principal:?}/{slug}: expected E_INVALID_COMMAND"));
+                assert_eq!(
+                    err.code, E_INVALID_COMMAND,
+                    "{bad_principal:?}/{slug}: got {err:?}"
+                );
+                assert_eq!(spy.commits(), 0, "{bad_principal:?}/{slug}: unexpected write");
+                assert!(
+                    spy.node_reads().is_empty() && spy.event_queries() == 0,
+                    "{bad_principal:?}/{slug}: expected 0 reads before caller validation"
+                );
+            }
+        }
+
+        // Authorized tasks.triage defer without proposal_id still returns E_INVALID_COMMAND.
+        let defer_missing = json!({ "action": "defer" });
+        queue_cmd_raw(
+            &mem,
+            "human:alice",
+            "cmd:defer-missing",
+            OP_TASKS_TRIAGE,
+            DoorClass::TwoWay,
+            &defer_missing,
+            None,
+        );
+        spy.reset_trace();
+        let defer_err = exec_direct(
+            store.as_hooked_backend(),
+            EXECUTOR,
+            "cmd:defer-missing",
+            OP_TASKS_TRIAGE,
+            DoorClass::TwoWay,
+            defer_missing,
+        )
+        .await
+        .expect_err("expected E_INVALID_COMMAND");
+        assert_eq!(defer_err.code, E_INVALID_COMMAND);
+        assert_eq!(spy.commits(), 0);
+
+        // Authorized Owner pause_dispatch executed by an agent on a hooked store falls back from
+        // policy:swarm.task_dispatch.pause to state:<agent>:swarm.task_dispatch.pause as executor.
+        let mut protected_rules = impromptu_core::state::host_protected_writes_rules();
+        protected_rules
+            .protected_node_id_prefixes
+            .push("policy:".to_string());
+        let protected_store = store
+            .clone()
+            .with_protected_writes(impromptu_store::ProtectedWrites::from(protected_rules));
+        let pause_params = json!({ "action": "pause_dispatch", "reason": "maint" });
+        queue_cmd_raw(
+            &mem,
+            "human:alice",
+            "cmd:agent-fallback",
+            OP_TASKS_PIPELINE_CONTROL,
+            DoorClass::TwoWay,
+            &pause_params,
+            None,
+        );
+        spy.reset_trace();
+        let out = exec_direct(
+            protected_store.as_hooked_backend(),
+            EXECUTOR,
+            "cmd:agent-fallback",
+            OP_TASKS_PIPELINE_CONTROL,
+            DoorClass::TwoWay,
+            pause_params.clone(),
+        )
+        .await
+        .expect("agent pause_dispatch fallback");
+        assert_eq!(out["ok"], json!(true));
+        assert_eq!(out["detail"]["state_id"], json!(AGENT_STATE_PAUSE));
+        assert_eq!(out["receipt"]["actor"], json!(EXECUTOR));
+        assert!(mem.node_get(POLICY_PAUSE).unwrap().is_none());
+        let state_node = mem
+            .node_get(AGENT_STATE_PAUSE)
+            .unwrap()
+            .expect("agent state pause node");
+        assert_eq!(state_node.owner, EXECUTOR);
+        assert_eq!(state_node.body["paused"], json!(true));
+        assert!(
+            spy.commit_callers().iter().all(|c| c == EXECUTOR),
+            "expected commits as {EXECUTOR}, got {:?}",
+            spy.commit_callers()
+        );
+
+        // Human executor hitting PermissionDenied/Vetoed/Validation on policy pause returns
+        // E_HANDLER_FAILED without reading or writing state:human:alice:swarm.task_dispatch.pause.
+        for (slug, err) in [
+            ("perm", CommitError::PermissionDenied("denied".into())),
+            (
+                "veto",
+                CommitError::Vetoed {
+                    func: "guard".into(),
+                    reason: "blocked".into(),
+                },
+            ),
+            ("val", CommitError::Validation("invalid".into())),
+        ] {
+            let cid = format!("cmd:human-exec-{slug}");
+            queue_cmd_raw(
+                &mem,
+                "human:alice",
+                &cid,
+                OP_TASKS_PIPELINE_CONTROL,
+                DoorClass::TwoWay,
+                &pause_params,
+                None,
+            );
+            spy.clear_overrides();
+            spy.set_commit_error(POLICY_PAUSE, err);
+            spy.reset_trace();
+            let res_err = exec_direct(
+                store.as_hooked_backend(),
+                "human:alice",
+                &cid,
+                OP_TASKS_PIPELINE_CONTROL,
+                DoorClass::TwoWay,
+                pause_params.clone(),
+            )
+            .await
+            .expect_err(&format!("human-exec/{slug}: expected E_HANDLER_FAILED"));
+            assert_eq!(
+                res_err.code, E_HANDLER_FAILED,
+                "human-exec/{slug}: got {res_err:?}"
+            );
+            assert!(
+                !spy.node_reads().iter().any(|id| id == ALICE_STATE_PAUSE),
+                "human-exec/{slug}: unexpectedly read {ALICE_STATE_PAUSE}"
+            );
+            assert!(
+                !spy.committed_node_ids()
+                    .iter()
+                    .any(|id| id == ALICE_STATE_PAUSE),
+                "human-exec/{slug}: unexpectedly wrote {ALICE_STATE_PAUSE}"
+            );
+            assert!(mem.node_get(ALICE_STATE_PAUSE).unwrap().is_none());
+            assert!(mem.node_get(POLICY_PAUSE).unwrap().is_none());
+        }
     }
 }
 
