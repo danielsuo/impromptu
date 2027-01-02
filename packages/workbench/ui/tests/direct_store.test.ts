@@ -3725,4 +3725,161 @@ describe('workbench Direct-Store adapter (Option B)', () => {
       tr.close();
     }
   });
+
+  it('rebinds outbox ui_read_markers TablePut to authenticated /api/auth/status principal with single-flight, abort, 403, and epoch guards', async () => {
+    const mkRmOp = (principal: string, scopeKey: string, seq: number, pkOverride?: string, idOverride?: string) => {
+      const pk = pkOverride ?? `rm:${Buffer.byteLength(principal, 'utf8')}:${principal}:${scopeKey}`;
+      return {
+        TablePut: {
+          table: 'ui_read_markers',
+          pk,
+          values: { id: idOverride ?? pk, principal, scope_key: scopeKey, last_read_seq: seq },
+          silent: true,
+        },
+      };
+    };
+    const mkOpId = (n: number): string => `01a2d423-0000-7000-8000-${String(n).padStart(12, '0')}`;
+
+    let authCalls = 0;
+    let authMode: 'owner' | 'alice' | 'bob' | 'missing' | 'fail' = 'owner';
+    let commitStatus = 200;
+    let holdAuth: (() => void) | null = null;
+    let onAuthStart: (() => void) | null = null;
+    let shouldHoldAuth = false;
+    const authSignals: Array<AbortSignal | undefined> = [];
+    const committed: Array<{ readonly preconditions: unknown[]; readonly ops: Array<Record<string, unknown>> }> = [];
+
+    const client = createImpClient({
+      fetch: async (input, init) => {
+        const u = String(input);
+        if (u.endsWith('/api/auth/status')) {
+          authCalls += 1;
+          authSignals.push(init?.signal ?? undefined);
+          const mode = authMode;
+          if (shouldHoldAuth) {
+            shouldHoldAuth = false;
+            const gate = new Promise<void>((r) => { holdAuth = r; });
+            onAuthStart?.();
+            onAuthStart = null;
+            await gate;
+          }
+          if (mode === 'fail') throw new TypeError('offline');
+          if (mode === 'missing') return jsonRes({ authenticated: true });
+          return jsonRes({ authenticated: true, principal: `human:${mode}`, read_only: false });
+        }
+        if (u.endsWith('/api/v1/commit')) {
+          committed.push(JSON.parse(String(init?.body ?? '{}')) as { preconditions: unknown[]; ops: Array<Record<string, unknown>> });
+          if (commitStatus === 403) return jsonRes({ ok: false, code: 'E_PERMISSION_DENIED', error: 'permission denied' }, 403);
+          if (commitStatus === 401) return jsonRes({ ok: false, code: 'E_UNAUTHORIZED', error: 'unauthorized' }, 401);
+          return jsonRes({ ok: true, head_seq: committed.length });
+        }
+        return jsonRes({ error: 'unexpected' }, 500);
+      },
+      createEventSource: () => ({ onopen: null, onerror: null, addEventListener() {}, close() {} }),
+    });
+    const binding = bindDirectStoreConfig(client, { stores: [{ id: 'primary', url: '/stores/primary' }], activeStoreId: 'primary' });
+    const ac = new AbortController();
+    const tr = createDirectStoreSyncTransport({ client, binding, signal: ac.signal });
+    try {
+      // 1. Non-read-marker, malformed PK, mismatched id, and TableVersion-pinned commits skip /api/auth/status and stay untouched.
+      const rNode = await tr.commit({ storeId: 'primary', clientOpId: mkOpId(1), preconditions: [], ops: [{ PutNode: { id: 'n1', body: { ok: true } } }] }, ac.signal);
+      assert.equal(rNode.ok, true);
+      const rBad = await tr.commit({
+        storeId: 'primary',
+        clientOpId: mkOpId(2),
+        preconditions: [{ TableVersion: { table: 'ui_read_markers', pk: 'rm:12:human:tester:pinned', expected: 3 } }],
+        ops: [
+          mkRmOp('human:tester', 'main', 1, 'rm:1'),
+          mkRmOp('human:tester', 'main', 2, undefined, 'rm:wrong'),
+          mkRmOp('human:tester', 'pinned', 3),
+        ],
+      }, ac.signal);
+      assert.equal(rBad.ok, true);
+      assert.equal(authCalls, 0, 'non-rebindable commits must not probe /api/auth/status');
+      assert.deepEqual(
+        committed[1]!.ops.map((o) => (o['TablePut'] as { pk: unknown }).pk),
+        [{ Text: 'rm:1' }, { Text: 'rm:12:human:tester:main' }, { Text: 'rm:12:human:tester:pinned' }],
+      );
+
+      // 2. Transient failure and missing principal leave op untouched and are not cached.
+      authMode = 'fail';
+      assert.equal((await tr.commit({ storeId: 'primary', clientOpId: mkOpId(3), preconditions: [], ops: [mkRmOp('human:tester', 'main', 4)] }, ac.signal)).ok, true);
+      assert.deepEqual((committed[2]!.ops[0]!['TablePut'] as { pk: unknown }).pk, { Text: 'rm:12:human:tester:main' });
+      authMode = 'missing';
+      assert.equal((await tr.commit({ storeId: 'primary', clientOpId: mkOpId(4), preconditions: [], ops: [mkRmOp('human:tester', 'main', 5)] }, ac.signal)).ok, true);
+      assert.deepEqual((committed[3]!.ops[0]!['TablePut'] as { pk: unknown }).pk, { Text: 'rm:12:human:tester:main' });
+      assert.equal(authCalls, 2, 'null /api/auth/status results must not be cached');
+
+      // 3. Concurrent commits single-flight; aborting caller A does not abort caller B; display name rebinds to human:owner.
+      authMode = 'owner';
+      shouldHoldAuth = true;
+      const started1 = new Promise<void>((r) => { onAuthStart = r; });
+      const acA = new AbortController();
+      const pA = tr.commit({ storeId: 'primary', clientOpId: mkOpId(5), preconditions: [], ops: [mkRmOp('human:tester', 'main', 6)] }, acA.signal);
+      const pB = tr.commit({ storeId: 'default', clientOpId: mkOpId(6), preconditions: [], ops: [mkRmOp('human:tester', 'thread:t1', 7)] }, ac.signal);
+      await started1;
+      acA.abort();
+      const rA = await pA;
+      assert.equal(rA.ok, false);
+      if (!rA.ok) { assert.equal(rA.kind, 'network'); assert.equal(rA.sent, false); }
+      assert.equal(authSignals[2]?.aborted, false, 'aborting one waiter must keep shared probe alive');
+      holdAuth!();
+      const rB = await pB;
+      assert.equal(rB.ok, true);
+      assert.equal(authCalls, 3, 'concurrent primary/default commits share one /api/auth/status probe');
+      assert.deepEqual(committed[4]!.ops[0], {
+        TablePut: {
+          table: 'ui_read_markers',
+          pk: { Text: 'rm:11:human:owner:thread:t1' },
+          values: {
+            id: { Text: 'rm:11:human:owner:thread:t1' },
+            principal: { Text: 'human:owner' },
+            scope_key: { Text: 'thread:t1' },
+            last_read_seq: { Int: 7 },
+          },
+          silent: true,
+        },
+      });
+
+      // 4. Subsequent commit reuses cached principal (0 extra GETs), including UTF-8 byte-length display handles.
+      assert.equal((await tr.commit({ storeId: 'primary', clientOpId: mkOpId(7), preconditions: [], ops: [mkRmOp('human:rené', 'main', 8)] }, ac.signal)).ok, true);
+      assert.equal(authCalls, 3, 'cached principal avoids duplicate /api/auth/status GETs');
+      assert.deepEqual((committed[5]!.ops[0]!['TablePut'] as { pk: unknown }).pk, { Text: 'rm:11:human:owner:main' });
+
+      // 5. 403 invalidates the cached principal so the next commit re-probes.
+      commitStatus = 403;
+      const r403 = await tr.commit({ storeId: 'primary', clientOpId: mkOpId(8), preconditions: [], ops: [mkRmOp('human:tester', 'main', 9)] }, ac.signal);
+      assert.equal(r403.ok, false);
+      commitStatus = 200;
+      authMode = 'alice';
+      assert.equal((await tr.commit({ storeId: 'primary', clientOpId: mkOpId(9), preconditions: [], ops: [mkRmOp('human:tester', 'main', 10)] }, ac.signal)).ok, true);
+      assert.equal(authCalls, 4, '403 clears cached read-marker principal');
+      assert.deepEqual((committed[7]!.ops[0]!['TablePut'] as { pk: unknown }).pk, { Text: 'rm:11:human:alice:main' });
+
+      // 6. pauseAuth()/resumeAuth() blocks a late-resolving probe from committing or leaking into the new epoch.
+      tr.pauseAuth();
+      tr.resumeAuth();
+      authMode = 'alice';
+      shouldHoldAuth = true;
+      const started2 = new Promise<void>((r) => { onAuthStart = r; });
+      const pStale = tr.commit({ storeId: 'primary', clientOpId: mkOpId(10), preconditions: [], ops: [mkRmOp('human:tester', 'main', 11)] }, ac.signal);
+      await started2;
+      const releaseStale = holdAuth!;
+      const committedBefore = committed.length;
+      tr.pauseAuth();
+      tr.resumeAuth();
+      authMode = 'bob';
+      releaseStale();
+      const rStale = await pStale;
+      assert.equal(rStale.ok, false);
+      if (!rStale.ok) { assert.equal(rStale.kind, 'auth_required'); assert.equal(rStale.sent, false); }
+      assert.equal(committed.length, committedBefore, 'stale-epoch probe must not send commit');
+      assert.equal((await tr.commit({ storeId: 'primary', clientOpId: mkOpId(11), preconditions: [], ops: [mkRmOp('human:tester', 'main', 12)] }, ac.signal)).ok, true);
+      assert.equal(authCalls, 6, 'new epoch re-probes /api/auth/status instead of reusing stale principal');
+      assert.deepEqual((committed[8]!.ops[0]!['TablePut'] as { pk: unknown }).pk, { Text: 'rm:9:human:bob:main' });
+    } finally {
+      ac.abort();
+      tr.close();
+    }
+  });
 });

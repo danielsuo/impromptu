@@ -49,6 +49,7 @@ import {
   type UserNavRailSyncHost,
   asStr,
   asTrim,
+  awaitWithAbort,
   clearAuthRebootstrapFlag,
   directStoreRead,
   encodeSqlVal,
@@ -457,18 +458,161 @@ const wireOpToRust = (op: CommitOp): unknown => {
 };
 
 
+const READ_MARKERS_TABLE = 'ui_read_markers';
+const RM_UTF8 = new TextEncoder();
+
+interface ReadMarkerPrincipalSlot {
+  readonly epoch: number;
+  principal?: string;
+  inflight?: Promise<string | null>;
+  ac?: AbortController;
+  waiters: number;
+}
+
+// Keyed by the per-transport `tripAuth` closure so cached principals stay
+// isolated per transport instance and are garbage-collected with it.
+const rmPrincipalCache = new WeakMap<object, Map<string, ReadMarkerPrincipalSlot>>();
+
+function readMarkerRowPk(principal: string, scopeKey: string): string {
+  return `rm:${RM_UTF8.encode(principal).byteLength}:${principal}:${scopeKey}`;
+}
+
+function isRebindableReadMarkerOp(op: CommitOp, preconditions: readonly Precondition[]): boolean {
+  if (!('TablePut' in op)) return false;
+  const tp = op.TablePut;
+  if (tp.table !== READ_MARKERS_TABLE || typeof tp.pk !== 'string') return false;
+  const principal = tp.values['principal'];
+  const scopeKey = tp.values['scope_key'];
+  if (typeof principal !== 'string' || !principal || typeof scopeKey !== 'string' || !scopeKey) return false;
+  if (tp.pk !== readMarkerRowPk(principal, scopeKey)) return false;
+  if (Object.hasOwn(tp.values, 'id') && tp.values['id'] !== tp.pk) return false;
+  // Never rebind a row pinned by a TableVersion precondition from another PK.
+  return !preconditions.some(
+    (p) => 'TableVersion' in p && p.TableVersion.table === READ_MARKERS_TABLE && p.TableVersion.pk === tp.pk,
+  );
+}
+
+function rebindReadMarkerOp(
+  op: CommitOp,
+  preconditions: readonly Precondition[],
+  authPrincipal: string,
+): CommitOp {
+  if (!isRebindableReadMarkerOp(op, preconditions) || !('TablePut' in op)) return op;
+  const tp = op.TablePut;
+  const scopeKey = tp.values['scope_key'];
+  if (tp.values['principal'] === authPrincipal || typeof scopeKey !== 'string') return op;
+  const nextPk = readMarkerRowPk(authPrincipal, scopeKey);
+  return {
+    TablePut: {
+      ...tp,
+      pk: nextPk,
+      values: {
+        ...tp.values,
+        ...(Object.hasOwn(tp.values, 'id') ? { id: nextPk } : {}),
+        principal: authPrincipal,
+      },
+    },
+  };
+}
+
+// Outbox read markers may be queued under the static `[ui].user_name` display
+// handle (including while offline), whereas Direct-Store enforces self-PK
+// ownership against the authenticated caller principal from `/api/auth/status`.
+async function resolveReadMarkerPrincipal(opts: {
+  readonly client: ImpClient;
+  readonly binding: DirectStoreBinding;
+  readonly storeId: string;
+  readonly storeKey: string;
+  readonly cacheOwner: object;
+  readonly epoch: number;
+  readonly getAuthEpoch: () => number;
+  readonly signal: AbortSignal;
+}): Promise<string | null> {
+  const { client, binding, storeId, storeKey, cacheOwner, epoch, getAuthEpoch, signal } = opts;
+  if (signal.aborted) return null;
+  let byStore = rmPrincipalCache.get(cacheOwner);
+  if (!byStore) {
+    byStore = new Map();
+    rmPrincipalCache.set(cacheOwner, byStore);
+  }
+  const map = byStore;
+  let slot = map.get(storeKey);
+  if (slot && slot.epoch === epoch && slot.principal !== undefined) return slot.principal;
+  if (!slot || slot.epoch !== epoch || !slot.inflight) {
+    if (slot && slot.epoch !== epoch) slot.ac?.abort();
+    const ac = new AbortController();
+    const next: ReadMarkerPrincipalSlot = { epoch, ac, waiters: 0 };
+    next.inflight = resolveDirectHumanPrincipal(client, binding, storeId, ac.signal).then((p) => {
+      delete next.inflight;
+      delete next.ac;
+      if (map.get(storeKey) !== next) return p;
+      if (p !== null && getAuthEpoch() === epoch) next.principal = p;
+      else map.delete(storeKey);
+      return p;
+    });
+    slot = next;
+    map.set(storeKey, next);
+  }
+  const active = slot;
+  const inflight = active.inflight!;
+  active.waiters += 1;
+  let released = false;
+  return awaitWithAbort(inflight, signal, () => {
+    if (released) return;
+    released = true;
+    active.waiters -= 1;
+    if (active.waiters <= 0 && active.inflight) {
+      if (map.get(storeKey) === active) map.delete(storeKey);
+      active.ac?.abort();
+    }
+  }).catch(() => null);
+}
+
 export async function commitTransportDirect(
   client: ImpClient,
   binding: DirectStoreBinding,
   req: TransportCommitRequest,
   signal: AbortSignal,
   tripAuth: () => void,
+  getAuthEpoch: () => number,
 ): Promise<TransportCommitResult> {
+  const wantStore = req.storeId.trim();
+  const storeKey = wantStore && wantStore !== 'default' ? wantStore : binding.activeStoreId;
+  const hasRm = req.ops.some((op) => isRebindableReadMarkerOp(op, req.preconditions));
+  let commitOps = req.ops;
+  if (hasRm) {
+    if (signal.aborted) {
+      return { ok: false, kind: 'network', message: 'Aborted', sent: false };
+    }
+    const epoch = getAuthEpoch();
+    if (epoch < 0) {
+      return { ok: false, kind: 'auth_required', message: 'Authentication required', sent: false };
+    }
+    const authPrincipal = await resolveReadMarkerPrincipal({
+      client,
+      binding,
+      storeId: req.storeId,
+      storeKey,
+      cacheOwner: tripAuth,
+      epoch,
+      getAuthEpoch,
+      signal,
+    });
+    if (signal.aborted) {
+      return { ok: false, kind: 'network', message: 'Aborted', sent: false };
+    }
+    if (getAuthEpoch() !== epoch) {
+      return { ok: false, kind: 'auth_required', message: 'Authentication required', sent: false };
+    }
+    if (authPrincipal) {
+      commitOps = req.ops.map((op) => rebindReadMarkerOp(op, req.preconditions, authPrincipal));
+    }
+  }
   const res = await directStoreCommit(client, binding, {
     storeId: req.storeId,
     clientOpId: req.clientOpId,
     preconditions: req.preconditions.map(wirePreToRust),
-    ops: req.ops.map(wireOpToRust),
+    ops: commitOps.map(wireOpToRust),
     signal,
   });
   if (res.ok) {
@@ -489,7 +633,12 @@ export async function commitTransportDirect(
       ...(res.deduped ? { deduplicated: true } : {}),
     };
   }
-  if (res.kind === 'auth_required') tripAuth();
+  if (res.kind === 'auth_required') {
+    rmPrincipalCache.delete(tripAuth);
+    tripAuth();
+  } else if (hasRm && res.status === 403) {
+    rmPrincipalCache.get(tripAuth)?.delete(storeKey);
+  }
   return {
     ok: false,
     kind: res.kind ?? 'backend',

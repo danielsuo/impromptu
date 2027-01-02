@@ -811,11 +811,11 @@ const eventTableHint = (target: string, payload: Record<string, unknown>): strin
   return (sep >= 0 ? clean.slice(0, sep) : clean).trim();
 };
 
-const awaitWithAbort = <T>(
+export function awaitWithAbort<T>(
   promise: Promise<T>,
   signal: AbortSignal,
   onCallerAbort: () => void,
-): Promise<T> => {
+): Promise<T> {
   if (signal.aborted) {
     promise.catch(() => {});
     onCallerAbort();
@@ -832,7 +832,7 @@ const awaitWithAbort = <T>(
       (e) => { signal.removeEventListener('abort', onAbort); reject(e); },
     );
   });
-};
+}
 
 const DEFAULT_QUOTA_TOP_STALE_AFTER_MS = 900_000;
 const QUOTA_TOP_FUTURE_SKEW_MS = 60_000;
@@ -1815,7 +1815,7 @@ export function createDirectStoreSyncTransport(opts: {
       if (authPaused) {
         return { ok: false, kind: 'auth_required', message: 'Authentication required', sent: false };
       }
-      return ops.commitTransportDirect(client, binding, req, signal, tripAuth);
+      return ops.commitTransportDirect(client, binding, req, signal, tripAuth, () => (authPaused ? -1 : authProbeGen));
     },
     async probeOp(storeId: string, clientOpId: string, signal: AbortSignal): Promise<OpProbeResult> {
       if (authPaused) throw makeAuthErr();

@@ -4,7 +4,7 @@
 // validation (`packages/swarm` `require_canonical_write_edge_kind`).
 
 import assert from 'node:assert/strict';
-import { type ChildProcess, spawn } from 'node:child_process';
+import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
@@ -187,7 +187,22 @@ describe('real-server thread reply canonical replies_to edge & legacy outbox ret
     }
   `);
 
+  // Let live in-flight outbox writes (e.g. quiet ui_read_markers) settle before
+  // reloading/navigating so the next load does not emit a 404 /api/v1/ops/<id> probe.
+  const drainLiveOutbox = async (label: string, destroy = false): Promise<void> => {
+    await waitFor(label, () => ev<boolean>(`
+      const wb = window.__impWorkbench;
+      const st = wb?.state;
+      if (!st) return ${destroy ? 'false' : 'true'};
+      const ob = st.outbox?.peek?.();
+      if (!Array.isArray(ob) || ob.length !== 0) return false;
+      if (${destroy ? 'true' : 'false'}) wb.destroy?.();
+      return true;
+    `));
+  };
+
   const gotoThread = async (): Promise<void> => {
+    await drainLiveOutbox('live outbox drained before navigate');
     await cdp.send('Page.navigate', { url: `${baseUrl}/?thread=${rootId}&filter=unread` });
     await waitFor('thread pane ready & targeted', () => ev<boolean>(`
       const wb = window.__impWorkbench;
@@ -235,6 +250,15 @@ describe('real-server thread reply canonical replies_to edge & legacy outbox ret
       IMP_REPO_ROOT: REPO_ROOT,
       IMP_UI_ASSETS_ROOT: REPO_ROOT,
     });
+    // Colocated `store_http` skips solo-owner bootstrap on remote-RPC sockets;
+    // seed the active solo owner before opening the DB via `imp serve state --listen`.
+    const dbPath = join(srvTmp, 'data', 'store.db');
+    const seed = spawnSync(
+      IMP_BIN,
+      ['state', '--config', cfg, '--state', dbPath, 'seed', '--owner', 'human:owner'],
+      { cwd: REPO_ROOT, env, encoding: 'utf8' },
+    );
+    assert.equal(seed.status, 0, `imp state seed failed: ${seed.stdout}${seed.stderr}`);
     // Start a real `imp serve state --listen` daemon so `oop.swarm` registers its
     // live `store.commit.before` hook (standalone colocated `store_http` is passive).
     const sockPath = join(srvTmp, 'data', 'store.sock');
@@ -250,7 +274,7 @@ describe('real-server thread reply canonical replies_to edge & legacy outbox ret
     }
     assert.equal(existsSync(sockPath), true, `state socket did not appear: ${stateLog}`);
     let log = '';
-    srv = spawn(IMP_BIN, ['serve', 'ui', '--config', cfg, '--state', join(srvTmp, 'data', 'store.db'), '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'], {
+    srv = spawn(IMP_BIN, ['serve', 'ui', '--config', cfg, '--state', dbPath, '--bind', '127.0.0.1', '--port', String(port), '--no-auth', '--no-hot-reload'], {
       cwd: REPO_ROOT, env: { ...env, IMP_STORE_SOCKET: sockPath }, stdio: ['ignore', 'pipe', 'pipe'],
     });
     srv.stdout?.on('data', (c: Buffer) => { log += c.toString('utf8'); });
@@ -379,11 +403,7 @@ describe('real-server thread reply canonical replies_to edge & legacy outbox ret
 
     // 2. Drain & dispose the live page state so background read-marker/retire saves cannot
     //    clobber IDB, then persist failed + unsent queued legacy `reply_to` entries and reload.
-    await waitFor('live outbox drained before IDB seed', () => ev<boolean>(`
-      const ob = window.__impWorkbench?.state?.outbox?.peek?.();
-      return Array.isArray(ob) && ob.length === 0;
-    `));
-    await ev(`window.__impWorkbench?.destroy?.();`);
+    await drainLiveOutbox('live outbox drained before IDB seed', true);
     const legacyFailedId = 'msg-legacy-idb-failed';
     const legacyFailedOp = '01a29fff-0000-7000-8000-000000000001';
     const legacyQueuedId = 'msg-legacy-idb-queued';
@@ -492,6 +512,7 @@ describe('real-server thread reply canonical replies_to edge & legacy outbox ret
     await capture('02_retried_sent_443x862.png');
 
     // Reload to prove zero resurrection of the dismissed legacy failed slot.
+    await drainLiveOutbox('live outbox drained before reload');
     await cdp.send('Page.reload', { ignoreCache: true });
     await waitFor('thread reloaded cleanly after retry', () => ev<boolean>(`
       const th = document.querySelector('[data-widget="swarm.thread"]');

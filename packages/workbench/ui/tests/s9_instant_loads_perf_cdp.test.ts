@@ -328,6 +328,7 @@ async function startProxiedImpServer(
   configToml: string,
   extraArgs: readonly string[] = ['--no-auth', '--no-hot-reload'],
   extraEnv: Readonly<Record<string, string>> = {},
+  seedOwners: readonly string[] = [],
 ): Promise<LiveServerHandle> {
   const tmp = mkdtempSync(join(resolveTmpParent(), 'imp-s9-srv-'));
   for (const sub of ['home', 'xdg', 'state', 'data']) {
@@ -351,13 +352,22 @@ async function startProxiedImpServer(
     ...extraEnv,
   });
   if (env['IMP_UI_ASSETS_ROOT'] === '') delete env['IMP_UI_ASSETS_ROOT'];
+  const dbPath = join(tmp, 'data', 'store.db');
+  for (const owner of seedOwners) {
+    const seed = spawnSync(
+      impBin,
+      ['state', '--config', cfgPath, '--state', dbPath, 'seed', '--owner', owner],
+      { cwd: REPO_ROOT, env, encoding: 'utf8' },
+    );
+    assert.equal(seed.status, 0, `imp state seed --owner ${owner} failed: ${seed.stdout}${seed.stderr}`);
+  }
   let srvLog = '';
   const srv: ChildProcess = spawn(
     impBin,
     [
       'serve', 'ui',
       '--config', cfgPath,
-      '--state', join(tmp, 'data', 'store.db'),
+      '--state', dbPath,
       '--bind', '127.0.0.1',
       '--port', String(upstreamPort),
       ...extraArgs,
@@ -1277,6 +1287,9 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
       ].join('\n'),
       ['--no-hot-reload'],
       { IMP_UI_TOKEN: authToken },
+      // External proxy SSO fails closed for unlisted principals, and IMP_UI_TOKEN
+      // binds to human:owner on a shared (S > 1) store, so roster all three.
+      ['human:owner', 'human:alice', 'human:bob'],
     );
     try {
       const aliceHdrs = { 'x-auth-request-email': 'alice@example.com' };
