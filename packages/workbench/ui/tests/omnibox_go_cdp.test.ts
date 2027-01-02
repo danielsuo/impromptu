@@ -687,6 +687,8 @@ describe('omnibox > Go trigger & channel > sigil (real-server CDP, task-311)', {
       assert.deepEqual(disOmni, { mode: 'commands', pending: null, bare: 'true', leaked: [] });
       assert.deepEqual(errors, [], `unexpected disabled-plugin errors: ${errors.join(' | ')}`);
     } finally {
+      // Leave offSrv before stopping it, or its SW answers a background asset fetch with a 503 in the next test.
+      await cdp.send('Page.navigate', { url: 'about:blank' }).catch(() => undefined);
       await offSrv.stop();
     }
   });

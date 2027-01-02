@@ -9581,6 +9581,24 @@ describe('W4 packages/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP
           const fs = Array.from(scope.querySelectorAll('.swarm-embed-slot > imp-frame'));
           throw new Error('waitFramesReady timeout: got ' + fs.length + '/' + expected + ' [' + fs.map((f) => f.title + ':' + f.status).join(',') + ']');
         };
+        // Ready frames whose identity, position & size held still for 250 ms and 10 painted frames.
+        const waitPoolSettled = async (scope, expected) => {
+          const dl = Date.now() + 8000;
+          let prev = '';
+          let since = performance.now();
+          let painted = 0;
+          while (Date.now() < dl) {
+            const fs = await waitFramesReady(scope, expected);
+            const sig = fs.map((f) => {
+              const r = f.getBoundingClientRect();
+              return (f.querySelector('iframe')?.getAttribute('src') || '') + '@' + Math.round(r.top) + '+' + Math.round(r.height);
+            }).join('|');
+            if (sig !== prev) { prev = sig; since = performance.now(); painted = 0; }
+            else if (++painted >= 10 && performance.now() - since >= 250) return;
+            await new Promise((r) => requestAnimationFrame(() => r()));
+          }
+          throw new Error('waitPoolSettled timeout: ' + prev);
+        };
 
         const t0 = Date.now() - 120_000;
         const nodes = [
@@ -9656,8 +9674,7 @@ describe('W4 packages/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP
         const h = createHarness({ nodes, edges });
         const mFeed = await h.mountWidget('swarm.feed', feedHost, { view: 'chat', channel: 'general', q: '', focus: '', thread: '' });
         const mThread = await h.mountWidget('swarm.thread', threadHost, { view: 'chat', channel: 'general', thread: '' });
-        await waitFramesReady(stage, 8);
-        await wait(260);
+        await waitPoolSettled(stage, 8);
         samplePeak();
 
         const multiRow = feedHost.querySelector('[data-message-id="eb-20"]');
@@ -9672,7 +9689,7 @@ describe('W4 packages/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP
         }
 
         window.__t6744 = {
-          stage, feedHost, threadHost, h, mFeed, mThread, peakMo, samplePeak, wait, waitFramesReady,
+          stage, feedHost, threadHost, h, mFeed, mThread, peakMo, samplePeak, wait, waitFramesReady, waitPoolSettled,
           getPeak: () => ({ peakChatFrames, peakChatIframes }),
           srcBySlot, heightByMsg, baseStats,
         };
@@ -9731,7 +9748,7 @@ describe('W4 packages/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP
         peakChatIframes: number;
       }>(`(async () => {
         const S = window.__t6744;
-        const { stage, feedHost, threadHost, h, wait, waitFramesReady } = S;
+        const { stage, feedHost, threadHost, h, wait, waitFramesReady, waitPoolSettled } = S;
 
         // Open split thread on eb-21 (root has 1 embed + 4 reply embeds = 5 thread embeds).
         S.mThread.paramsSig.set({ view: 'chat', channel: 'general', thread: 'eb-21' });
@@ -9740,8 +9757,7 @@ describe('W4 packages/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP
           const dlT = Date.now() + 6000;
           while (Date.now() < dlT && threadHost.querySelectorAll('.swarm-embed-slot > imp-frame').length < 4) await wait(20);
         }
-        await waitFramesReady(stage, 8);
-        await wait(220);
+        await waitPoolSettled(stage, 8);
         S.samplePeak();
 
         const splitThreadFrames = Array.from(threadHost.querySelectorAll('.swarm-embed-slot > imp-frame'));
@@ -9798,8 +9814,9 @@ describe('W4 packages/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP
         // Release hover/focus & open foreground aux://kn-html-6744 reader dialog: exempt (9th frame in dialog), 0 chat evictions/reloads.
         hoverFrame.parentElement.dispatchEvent(new PointerEvent('pointerleave', { bubbles: true }));
         document.activeElement?.blur?.();
-        await wait(60);
-        await waitFramesReady(stage, 8);
+        // Mounting/eviction above corrects row heights, and the resulting scroll unpins the off-screen activated
+        // card a few frames later. Wait for that swap to land, or the dialog gets blamed for it on a slow runner.
+        await waitPoolSettled(stage, 8);
         const preDialogSrcs = Array.from(stage.querySelectorAll('.swarm-embed-slot > imp-frame'), (f) => f.querySelector('iframe')?.getAttribute('src'));
         const auxChip = feedHost.querySelector('[data-aux-id="kn-html-6744"]');
         auxChip.click();

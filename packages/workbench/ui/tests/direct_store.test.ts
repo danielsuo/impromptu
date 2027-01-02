@@ -3661,6 +3661,121 @@ describe('workbench Direct-Store adapter (Option B)', () => {
     tr.close();
   });
 
+  it('re-reads quota_top when a commit lands between the cold seed and the SSE hello', async () => {
+    const { signal } = await import('@imp/core/reactive');
+    const { fetchSettingsValuesDirect } = await import('../direct_store.ts');
+
+    const nowMs = 1_750_000_000_000;
+    const binding = {
+      config: { stores: [{ id: 'main', url: 'http://127.0.0.1:19992' }], activeStoreId: 'main' },
+      activeStoreId: 'main',
+      basePath: '',
+    };
+    const headline = (pct: number) => ({
+      id: 'quota-top:primary', tags: ['state', 'quota_top'], version: 1, updated_at: nowMs, deleted: false,
+      body: { kind: 'quota_top', updated_at_ms: nowMs, quota_top: { pct, window: '5m', health: 'ok', ts_ms: nowMs, stale_after_ms: 900_000 } },
+    });
+    let standaloneReads = 0;
+    const hello: Array<(ev: MessageEvent<string>) => void> = [];
+    const dsClient = createImpClient({
+      fetch: async (_input, init) => {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+        const read = body?.read ?? body;
+        if (read?.Snapshot) {
+          return jsonRes({ head_seq: 200, result: { Snapshot: { seq: 200, results: [{ Node: null }, { Nodes: [] }, { Nodes: [] }, { Nodes: [] }] } } });
+        }
+        if (read?.Nodes?.tags?.includes('quota_top')) {
+          standaloneReads += 1;
+          return jsonRes({ head_seq: 203, result: { Nodes: [headline(12.5)] } });
+        }
+        return jsonRes({ error: 'unexpected' }, 404);
+      },
+      createEventSource: () => ({
+        onopen: null,
+        onerror: null,
+        addEventListener(type, fn) { if (type === 'hello') hello.push(fn as (ev: MessageEvent<string>) => void); },
+        close() {},
+      }),
+    });
+    const cs = signal<Readonly<Record<string, unknown>> | null>(null);
+    const ac = new AbortController();
+    const tr = createDirectStoreSyncTransport({
+      client: dsClient, binding, signal: ac.signal, now: () => nowMs, chromeSummary: cs,
+      sync: signal({ storeId: 'main', phase: 'live', authRequired: false }),
+    });
+    tr.connect({ storeId: 'main', sinceSeq: 0 }, () => {}, ac.signal);
+    // Seeded (empty) at seq 200. The headline commits at 203, then the stream opens at head 203 without replaying it.
+    await fetchSettingsValuesDirect(dsClient, binding);
+    const sayHello = (head: number): void => {
+      for (const fn of hello) fn({ data: JSON.stringify({ head_seq: head, store_uid: 'uid-c', schema_version: 1, events_floor_seq: 1 }) } as MessageEvent<string>);
+    };
+    sayHello(200);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(standaloneReads, 0, 'an up-to-date seed needs no extra read');
+    sayHello(203);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(standaloneReads, 1);
+    assert.equal(((cs.peek()?.['extras'] as Record<string, unknown>)?.['quota_top'] as Record<string, unknown>)?.['pct'], 12.5);
+    ac.abort();
+    tr.close();
+  });
+
+  it('re-reads quota_top when a store reset discards the read in flight', async () => {
+    const { signal } = await import('@imp/core/reactive');
+
+    const nowMs = 1_750_000_000_000;
+    const binding = {
+      config: { stores: [{ id: 'main', url: 'http://127.0.0.1:19992' }], activeStoreId: 'main' },
+      activeStoreId: 'main',
+      basePath: '',
+    };
+    let reads = 0;
+    let releaseFirst!: () => void;
+    const firstHeld = new Promise<void>((r) => { releaseFirst = r; });
+    const listeners = new Map<string, Array<(ev: MessageEvent<string>) => void>>();
+    const dsClient = createImpClient({
+      fetch: async (_input, init) => {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+        const read = body?.read ?? body;
+        if (!read?.Nodes?.tags?.includes('quota_top')) return jsonRes({ error: 'unexpected' }, 404);
+        reads += 1;
+        if (reads === 1) await firstHeld;
+        return jsonRes({
+          head_seq: 20,
+          result: { Nodes: [{
+            id: 'quota-top:primary', tags: ['state', 'quota_top'], version: 1, updated_at: nowMs, deleted: false,
+            body: { kind: 'quota_top', updated_at_ms: nowMs, quota_top: { pct: 0, window: '5m', health: 'ok', ts_ms: nowMs, stale_after_ms: 900_000 } },
+          }] },
+        });
+      },
+      createEventSource: () => ({
+        onopen: null,
+        onerror: null,
+        addEventListener(type, fn) { listeners.set(type, [...(listeners.get(type) ?? []), fn as (ev: MessageEvent<string>) => void]); },
+        close() {},
+      }),
+    });
+    const cs = signal<Readonly<Record<string, unknown>> | null>(null);
+    const ac = new AbortController();
+    const tr = createDirectStoreSyncTransport({
+      client: dsClient, binding, signal: ac.signal, now: () => nowMs, chromeSummary: cs,
+      sync: signal({ storeId: 'main', phase: 'live', authRequired: false }),
+    });
+    tr.connect({ storeId: 'main', sinceSeq: 0 }, () => {}, ac.signal);
+    const say = (type: string, data: Record<string, unknown>): void => {
+      for (const fn of listeners.get(type) ?? []) fn({ data: JSON.stringify(data) } as MessageEvent<string>);
+    };
+    // A client with an older schema hint gets `hello` and then `resync` back to back, while the read for `hello` is out.
+    say('hello', { head_seq: 20, store_uid: 'uid-c', schema_version: 2, events_floor_seq: 1 });
+    say('resync', { reason: 'schema_changed', head_seq: 20, store_uid: 'uid-c', schema_version: 2 });
+    releaseFirst();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(reads, 2);
+    assert.equal(((cs.peek()?.['extras'] as Record<string, unknown>)?.['quota_top'] as Record<string, unknown>)?.['pct'], 0);
+    ac.abort();
+    tr.close();
+  });
+
   it('does not emit unhandled rejections or strand quota_top inflight when /api/v1/read omits result', async () => {
     const { signal } = await import('@imp/core/reactive');
     const { fetchBootstrapDirect, fetchSettingsValuesDirect } = await import('../direct_store.ts');
