@@ -5039,12 +5039,31 @@ done
             .filter(|e| e.kind == EVENT_AGENT_PAGED_IN && e.target == "agent:reviewer")
             .count()
     };
+    // `agent.paged_in` is committed before the relay records the wake that caused it, and a sweep
+    // overlapping that gap correctly skips page-out as `Busy`. `relay_wake_deliver` takes the same
+    // paging lock the in-flight relay holds (already-relayed wakes are no-ops), so awaiting it for
+    // every reviewer wake guarantees they are all recorded before the simulated clock jumps.
+    let settle_reviewer_wakes = |since: u64| {
+        let (bridge, st) = (&bridge, &st);
+        async move {
+            let wakes: Vec<_> = st
+                .events_since(since, None)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.kind == EVENT_WAKE_DELIVER && e.target == "agent:reviewer")
+                .collect();
+            assert!(!wakes.is_empty(), "expected reviewer wakes after seq {since}");
+            for ev in &wakes {
+                bridge.relay_wake_deliver(ev).await.unwrap();
+            }
+        }
+    };
 
     // --- Cycle 1: idle page-out -> `task_update(in_review)` with `reviewers` omitted ---
     assert!(bridge.run_watchdog_sweep_once(&mut wd, t0).await.unwrap().paged_out.is_empty());
     let before_po1 = st.head_seq().unwrap();
     let rep1 = bridge.run_watchdog_sweep_once(&mut wd, t0 + 30 * 60_000).await.unwrap();
-    assert_eq!(rep1.paged_out, vec!["reviewer"]);
+    assert_eq!(rep1.paged_out, vec!["reviewer"], "skipped={:?}", rep1.skipped);
     assert!(!sh.is_running("reviewer"));
     let rev_po1 = actor_get(&st, "reviewer").unwrap().unwrap();
     assert!(rev_po1.offline && is_paged_out_actor(&rev_po1));
@@ -5160,6 +5179,7 @@ done
     assert!(cur1 < wake1.seq, "cursor {cur1} must stay before wake1.seq {}", wake1.seq);
     assert!(!sh.is_running("rev-crashed") && !sh.is_running("rev-retired"));
 
+    settle_reviewer_wakes(before_rev1).await;
     // --- Cycle 2: fresh idle timer + explicit `reviewers` + rapid `store_reply` ---
     // Must NOT immediately re-page-out at `t0 + 31m` or `t0 + 60m` (`page_idle_since` reset).
     assert!(
@@ -5169,7 +5189,7 @@ done
         bridge.run_watchdog_sweep_once(&mut wd, t0 + 60 * 60_000).await.unwrap().paged_out.is_empty()
     );
     let rep2 = bridge.run_watchdog_sweep_once(&mut wd, t0 + 61 * 60_000).await.unwrap();
-    assert_eq!(rep2.paged_out, vec!["reviewer"]);
+    assert_eq!(rep2.paged_out, vec!["reviewer"], "skipped={:?}", rep2.skipped);
     assert!(!sh.is_running("reviewer"));
     // Attach a `store`-sourced `paged_out` tag to verify the trusted host fallback clears it too
     // under default `ProtectedWrites` without blocking Cycle 3's idle page-out.
@@ -5235,12 +5255,13 @@ done
         .unwrap();
     assert!(watcher_cursor_get(&st, "agent:reviewer").unwrap().unwrap() < first_wake2.seq);
 
+    settle_reviewer_wakes(before_rev2).await;
     // --- Cycle 3: `store_reply(to=["role:reviewer"])` alone ---
     assert!(
         bridge.run_watchdog_sweep_once(&mut wd, t0 + 62 * 60_000).await.unwrap().paged_out.is_empty()
     );
     let rep3 = bridge.run_watchdog_sweep_once(&mut wd, t0 + 92 * 60_000).await.unwrap();
-    assert_eq!(rep3.paged_out, vec!["reviewer"]);
+    assert_eq!(rep3.paged_out, vec!["reviewer"], "skipped={:?}", rep3.skipped);
     reply_in_store(
         &st,
         &lead,
@@ -5310,6 +5331,8 @@ done
         .await,
         "rev-nocursor did not auto-page in"
     );
+    // Wait out the in-flight relay (see `settle_reviewer_wakes`) so page-in has cleared `paged_out`.
+    bridge.relay_wake_deliver(&nc_wake).await.unwrap();
     let expected_nc_cursor = nc_wake.payload["source_seq"]
         .as_u64()
         .filter(|&s| s > 0 && s < nc_wake.seq)
@@ -5401,11 +5424,13 @@ done
         Some(json!({ "principal": "reviewer", "delete": false })),
     )
     .unwrap();
+    // `offline` is the exit hook's last write; restarting before it lands would be overwritten.
     assert!(
         wait_for(Duration::from_secs(5), || {
             !sh.is_running("reviewer")
                 && actor_get(&st, "reviewer").ok().flatten().is_some_and(|a| {
-                    a.meta.get(META_MANUALLY_STOPPED) == Some(&json!(true))
+                    a.offline
+                        && a.meta.get(META_MANUALLY_STOPPED) == Some(&json!(true))
                         && !is_paged_out_actor(&a)
                         && !a.tags.iter().any(|t| t == "paged_out" || t == "status:starting")
                 })
