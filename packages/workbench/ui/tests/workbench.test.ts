@@ -11092,4 +11092,21 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
       rc.dispose();
     }
   });
+
+  it('pushes history on Settings sub-section navigation and routes workbench.navigate({ view: "servers" }) to host switcher', () => {
+    const shellSrc = readFileSync(resolve(WB_UI, 'shell.ts'), 'utf8');
+    assert.match(
+      shellSrc,
+      /setSection:\s*\(section\)\s*=>\s*\{\s*if\s*\(params\.peek\(\)\.view\s*===\s*'settings'\)\s*setParams\(\{\s*section\s*\},\s*\{\s*history:\s*section\s*\?\s*'push'\s*:\s*'replace'\s*\}\);\s*\}/,
+      'Settings setSection must push history for non-empty sub-sections and replace only when clearing',
+    );
+    const navIdx = shellSrc.indexOf("'workbench.navigate'");
+    assert.ok(navIdx >= 0, 'workbench.navigate command must exist');
+    const navSlice = shellSrc.slice(navIdx, navIdx + 600);
+    assert.match(
+      navSlice,
+      /if\s*\(isHostServersView\(rawView\)\)\s*\{\s*platformAdapter\.openInstanceSwitcher\(\);\s*return;\s*\}/,
+      'workbench.navigate must dispatch host Servers view to platformAdapter.openInstanceSwitcher()',
+    );
+  });
 });

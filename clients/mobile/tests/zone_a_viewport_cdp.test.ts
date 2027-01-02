@@ -719,6 +719,10 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
       assert.equal(backInfo.exists, true, `switcher Back button visible @ ${vp.width}x${vp.height}`);
       assert.equal(backInfo.label, 'Back to Home Lab');
       assert.ok(backInfo.w + 0.5 >= 44 && backInfo.h + 0.5 >= 44, `switcher Back >= 44x44 @ ${vp.width}`);
+      const activeEntryBorderW = await cdp.eval<string>(
+        `(() => { const e = document.querySelector('.imp-za-server-entry[data-active="true"]'); return e ? getComputedStyle(e).borderInlineStartWidth : 'missing'; })()`,
+      );
+      assert.equal(activeEntryBorderW, '0px', `active server entry must not draw a duplicate left accent bar beside imp-row @ ${vp.width}`);
       if (vp.fullFlows) {
         const pid = '11111111-1111-4111-8111-111111111111';
         await cdp.eval(`window.dispatchEvent(new CustomEvent('imp:zone-a', { detail: { type: 'switcher_opened', activePairingId: '${pid}' } }))`);

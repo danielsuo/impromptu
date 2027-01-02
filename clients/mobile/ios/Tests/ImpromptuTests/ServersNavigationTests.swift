@@ -3,6 +3,7 @@ import Foundation
 import ImpromptuIOSCore
 import Network
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 import WebKit
 import XCTest
 
@@ -94,10 +95,67 @@ private final class RecordingZoneAHandler: NSObject, WKScriptMessageHandlerWithR
     }
 }
 
+private final class FailingListCredentialStore: CredentialStore, @unchecked Sendable {
+    private let inner = InMemoryCredentialStore()
+    private let lock = NSLock()
+    private var shouldFailList = false
+
+    func setFailList(_ fail: Bool) {
+        lock.lock()
+        shouldFailList = fail
+        lock.unlock()
+    }
+
+    func load(pairingId: String) throws -> PairingCredentials? { try inner.load(pairingId: pairingId) }
+    func save(_ credentials: PairingCredentials) throws { try inner.save(credentials) }
+    func delete(pairingId: String) throws { try inner.delete(pairingId: pairingId) }
+    func listPairingIds() throws -> [String] {
+        lock.lock()
+        let fail = shouldFailList
+        lock.unlock()
+        if fail {
+            throw NSError(domain: NSOSStatusErrorDomain, code: -25308) // errSecInteractionNotAllowed
+        }
+        return try inner.listPairingIds()
+    }
+}
+
+private final class StubEndedPanRecognizer: UIPanGestureRecognizer {
+    private let stubState: UIGestureRecognizer.State
+    private let stubTranslation: CGPoint
+    private let stubVelocity: CGPoint
+
+    init(state: UIGestureRecognizer.State, translation: CGPoint, velocity: CGPoint) {
+        self.stubState = state
+        self.stubTranslation = translation
+        self.stubVelocity = velocity
+        super.init(target: nil, action: nil)
+    }
+
+    override var state: UIGestureRecognizer.State {
+        get { stubState }
+        set {}
+    }
+
+    override func translation(in view: UIView?) -> CGPoint { stubTranslation }
+    override func velocity(in view: UIView?) -> CGPoint { stubVelocity }
+}
+
 private final class ServersNavTracker: NSObject, WKNavigationDelegate, WKUIDelegate {
     private(set) var finished = false
     private(set) var failure: Error?
+    private(set) var terminated = false
     private(set) var finishCount = 0
+
+    func begin() {
+        finished = false
+        failure = nil
+        terminated = false
+    }
+
+    var stateDescription: String {
+        "finished=\(finished) finishCount=\(finishCount) terminated=\(terminated) failure=\(failure.map { String(describing: $0) } ?? "nil")"
+    }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         finished = true
@@ -115,6 +173,10 @@ private final class ServersNavTracker: NSObject, WKNavigationDelegate, WKUIDeleg
     ) {
         failure = error
     }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        terminated = true
+    }
 }
 
 /// Minimal loopback static server serving bundled `ui-bundle/` assets and counting `GET /` loads
@@ -129,6 +191,7 @@ private final class ServersTestLoopbackServer: @unchecked Sendable {
     private var listener: NWListener?
     private var indexHTML = Data()
     private var indexLoads = 0
+    private var missing: [String] = []
 
     init(bundleRoot: URL, assetHash: String, seedJS: Data) throws {
         self.bundleRoot = bundleRoot.resolvingSymlinksInPath()
@@ -163,6 +226,12 @@ private final class ServersTestLoopbackServer: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return indexLoads
+    }
+
+    var missingPaths: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return missing
     }
 
     func start() async throws -> UInt16 {
@@ -295,6 +364,11 @@ private final class ServersTestLoopbackServer: @unchecked Sendable {
                 return
             }
         }
+        lock.lock()
+        if missing.count < 32, !missing.contains(path) {
+            missing.append(path)
+        }
+        lock.unlock()
         send(404, "Not Found", "application/json", Data("{\"error\":\"not found\"}".utf8), headOnly, conn)
     }
 
@@ -328,13 +402,16 @@ private final class ServersTestLoopbackServer: @unchecked Sendable {
             "Content-Type: \(mime)",
             "Content-Length: \(body.count)",
             "Cache-Control: no-store",
+            "Access-Control-Allow-Origin: *",
             "Connection: close",
             "",
             "",
         ].joined(separator: "\r\n")
         var payload = Data(hdr.utf8)
         if !headOnly { payload.append(body) }
-        conn.send(content: payload, completion: .contentProcessed { _ in conn.cancel() })
+        conn.send(content: payload, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+            conn.cancel()
+        })
     }
 
     private static func mime(_ ext: String) -> String {
@@ -405,10 +482,59 @@ final class ServersNavigationTests: XCTestCase {
         add(att)
     }
 
-    private func waitForJS(_ wv: WKWebView, _ expr: String, timeout: TimeInterval = 20) async -> Bool {
+    private final class EvalOnceBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done = false
+        func claim() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !done else { return false }
+            done = true
+            return true
+        }
+    }
+
+    private func evalJSBounded<T: Sendable>(
+        _ wv: WKWebView,
+        _ expr: String,
+        timeout: TimeInterval = 10,
+        as type: T.Type
+    ) async -> T? {
+        await withCheckedContinuation { (cont: CheckedContinuation<T?, Never>) in
+            let once = EvalOnceBox()
+            let nanos = UInt64(max(0.1, timeout) * 1_000_000_000)
+            let timer = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: nanos)
+                if once.claim() { cont.resume(returning: nil) }
+            }
+            wv.evaluateJavaScript(expr) { value, _ in
+                timer.cancel()
+                let typed = value as? T
+                if once.claim() { cont.resume(returning: typed) }
+            }
+        }
+    }
+
+    private func waitForJS(
+        _ wv: WKWebView,
+        _ expr: String,
+        timeout: TimeInterval = 20,
+        nav: ServersNavTracker? = nil
+    ) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            if let ok = try? await wv.evaluateJavaScript(expr) as? Bool, ok {
+            if let nav {
+                if nav.failure != nil || nav.terminated {
+                    return false
+                }
+                if !nav.finished {
+                    try? await Task.sleep(nanoseconds: 80_000_000)
+                    continue
+                }
+            }
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { break }
+            if await evalJSBounded(wv, expr, timeout: min(10, remaining), as: Bool.self) == true {
                 return true
             }
             try? await Task.sleep(nanoseconds: 80_000_000)
@@ -696,16 +822,19 @@ final class ServersNavigationTests: XCTestCase {
             return ["state": "opened_online", "registry": zoneAHandler.registry]
         }
 
+        zaNav.begin()
+        zbNav.begin()
         zaWV.load(URLRequest(url: try XCTUnwrap(URL(string: "capacitor://localhost/index.html"))))
         zbWV.load(URLRequest(url: try XCTUnwrap(URL(string: "\(origin)/"))))
 
         let zbBooted = await waitForJS(
             zbWV,
             "Boolean(window.__ready && document.querySelector('.imp-wb-topbar [data-action=\"reload-ui\"] svg') && document.querySelector('#imp-wb-feedback-btn svg.imp-wb-fb-bug-svg'))",
-            timeout: 45
+            timeout: 60,
+            nav: zbNav
         )
-        let zbErrs = (try? await zbWV.evaluateJavaScript("JSON.stringify(window.__errs || [])") as? String) ?? "[]"
-        XCTAssertTrue(zbBooted, "Zone B failed to boot: errs=\(zbErrs)")
+        let zbErrs = await evalJSBounded(zbWV, "JSON.stringify(window.__errs || [])", timeout: 5, as: String.self) ?? "<timeout>"
+        XCTAssertTrue(zbBooted, "Zone B failed to boot: nav=\(zbNav.stateDescription) errs=\(zbErrs) missing=\(server.missingPaths)")
         guard zbBooted else { return }
 
         _ = try? await zbWV.callAsyncJavaScript("""
@@ -783,7 +912,7 @@ final class ServersNavigationTests: XCTestCase {
         }
 
         // 3. Reveal Zone A Servers view (even on RED before-fix so the screenshot is captured).
-        let zaBooted = await waitForJS(zaWV, "document.getElementById('imp-root')?.dataset.zoneAReady === '1' && document.getElementById('imp-root')?.dataset.zoneAView === 'switcher'", timeout: 30)
+        let zaBooted = await waitForJS(zaWV, "document.getElementById('imp-root')?.dataset.zoneAReady === '1' && document.getElementById('imp-root')?.dataset.zoneAView === 'switcher'", timeout: 30, nav: zaNav)
         let zaErrs = (try? await zaWV.evaluateJavaScript("JSON.stringify(window.__zaErrs || [])") as? String) ?? "[]"
         XCTAssertTrue(zaBooted, "Zone A failed to boot to switcher: errs=\(zaErrs)")
         guard zaBooted else { return }
@@ -895,6 +1024,21 @@ final class ServersNavigationTests: XCTestCase {
         XCTAssertEqual(zbHandler.ops.filter { $0 == "openInstanceSwitcher" }.count, beforeCount + 1)
         let stillView = try await zbWV.evaluateJavaScript("window.__impWorkbench.inspect().view") as? String
         XCTAssertEqual(stillView, initialView)
+
+        // 6. workbench.navigate({ view: 'servers' }) also opens the host switcher without redirecting.
+        zbWV.isHidden = false
+        let beforeCmdCount = zbHandler.ops.filter { $0 == "openInstanceSwitcher" }.count
+        _ = try await zbWV.callAsyncJavaScript(
+            "await window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'servers' });",
+            arguments: [:], in: nil, contentWorld: .page
+        )
+        let d5 = Date().addingTimeInterval(5)
+        while Date() < d5 && zbHandler.ops.filter({ $0 == "openInstanceSwitcher" }).count == beforeCmdCount {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(zbHandler.ops.filter { $0 == "openInstanceSwitcher" }.count, beforeCmdCount + 1)
+        let afterCmdView = try await zbWV.evaluateJavaScript("window.__impWorkbench.inspect().view") as? String
+        XCTAssertEqual(afterCmdView, initialView)
     }
 
     func testWebOnlyHostWithoutSwitcherCapabilityOmitsServersView() async throws {
@@ -943,10 +1087,14 @@ final class ServersNavigationTests: XCTestCase {
             prevKey?.makeKeyAndVisible()
         }
 
+        nav.begin()
         wv.load(URLRequest(url: try XCTUnwrap(URL(string: "\(origin)/"))))
-        let booted = await waitForJS(wv, "Boolean(window.__ready && document.querySelector('#imp-wb-nav-customize'))", timeout: 45)
-        XCTAssertTrue(booted)
-        guard booted else { return }
+        let booted = await waitForJS(wv, "Boolean(window.__ready && document.querySelector('#imp-wb-nav-customize'))", timeout: 60, nav: nav)
+        if !booted {
+            let errs = await evalJSBounded(wv, "JSON.stringify(window.__errs || [])", timeout: 5, as: String.self) ?? "<timeout>"
+            XCTFail("Web-only Zone B failed to boot: nav=\(nav.stateDescription) errs=\(errs) missing=\(server.missingPaths)")
+            return
+        }
 
         _ = try await wv.evaluateJavaScript("document.querySelector('#imp-wb-nav-customize')?.click(); true")
         let open = await waitForJS(wv, "Boolean(document.querySelector('[data-part=\"nav-customize-overlay\"][open]'))", timeout: 10)
@@ -1088,6 +1236,385 @@ final class ServersNavigationTests: XCTestCase {
         manager.destroySlot(pairingId: pairingId)
         XCTAssertFalse(manager.canResumeWarmSlot(pairingId: pairingId))
         XCTAssertNil(manager.resumeWarmSlot(pairingId: pairingId))
+        try? await WKWebsiteDataStore.remove(forIdentifier: pairingUUID)
+    }
+
+    func testZoneBSwipeBackWalksHistoryAndNeverHijacksToServers() async throws {
+        // 1. Real RootViewController gesture contract: Zone A keeps its 1-finger back gesture and
+        //    disables WKWebView back-forward swipe; Zone B container must have ZERO 1-finger
+        //    edge/pan recognizers so 1-finger swipe-back never dumps to Servers (even at root).
+        let scene = try await activeWindowScene()
+        let prevKey = scene.windows.first(where: \.isKeyWindow)
+        let root = RootViewController(configuration: AppConfiguration.current())
+        root.loadViewIfNeeded()
+        XCTAssertFalse(root.zoneAWebView.allowsBackForwardNavigationGestures, "Zone A must keep WKWebView back-forward swipe disabled")
+        let zoneBHost = try XCTUnwrap(
+            root.view.subviews.first(where: { $0 !== root.zoneAWebView && $0.accessibilityIdentifier != "imp-ui-bundle-banner" }),
+            "Expected Zone B container subview"
+        )
+        let zoneBPans = (zoneBHost.gestureRecognizers ?? []).compactMap { $0 as? UIPanGestureRecognizer }
+        let singleFingerPans = zoneBPans.filter { $0.minimumNumberOfTouches <= 1 }
+        XCTAssertTrue(
+            singleFingerPans.isEmpty,
+            "Zone B must have zero 1-finger pan/edge gesture recognizers hijacking swipe-back to Servers, found: \(singleFingerPans)"
+        )
+        let twoFingerEscape = try XCTUnwrap(
+            zoneBPans.first(where: { $0.minimumNumberOfTouches == 2 }),
+            "Zone B must retain a non-spoofable 2-finger left-edge escape pan"
+        )
+        XCTAssertEqual(twoFingerEscape.maximumNumberOfTouches, 2)
+        XCTAssertFalse(twoFingerEscape.delaysTouchesBegan)
+        XCTAssertFalse(root.gestureRecognizerShouldBegin(twoFingerEscape), "Must reject < 2 touches")
+        XCTAssertFalse(root.gestureRecognizer(twoFingerEscape, shouldBeRequiredToFailBy: UIPanGestureRecognizer()))
+        XCTAssertTrue(root.gestureRecognizer(twoFingerEscape, shouldRecognizeSimultaneouslyWith: UIPanGestureRecognizer()))
+        XCTAssertFalse(RootViewController.shouldBeginZoneBEscapePan(touchStartXs: [8], velocity: CGPoint(x: 500, y: 0)))
+        XCTAssertFalse(RootViewController.shouldBeginZoneBEscapePan(touchStartXs: [12, 120], velocity: CGPoint(x: 500, y: 0)))
+        XCTAssertFalse(RootViewController.shouldBeginZoneBEscapePan(touchStartXs: [12, 24], velocity: CGPoint(x: 40, y: 300)))
+        XCTAssertFalse(RootViewController.shouldBeginZoneBEscapePan(touchStartXs: [12, 24], velocity: CGPoint(x: -400, y: 0)))
+        XCTAssertTrue(RootViewController.shouldBeginZoneBEscapePan(touchStartXs: [12, 36], velocity: CGPoint(x: 400, y: 20)))
+
+        // 2. Real InstanceViewManager Zone B slot + real bundled Workbench:
+        //    allowsBackForwardNavigationGestures must be enabled, multi-step navigation
+        //    (Chat -> Thread -> Settings -> Updates) must walk backward cleanly via WKWebView.goBack()
+        //    without reloading or exiting to Zone A, and canGoBack must be false at root.
+        let testBundle = Bundle(for: Self.self)
+        let seedURL = try XCTUnwrap(testBundle.url(forResource: "visual_matrix_seed", withExtension: "mjs"))
+        let pluginsURL = try XCTUnwrap(testBundle.url(forResource: "visual_matrix_plugins", withExtension: "json"))
+        let bundleRoot = try XCTUnwrap(Bundle.main.resourceURL?.appendingPathComponent("ui-bundle", isDirectory: true))
+        let assetMf = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: bundleRoot.appendingPathComponent("ui/dist/asset_manifest.json"))) as? [String: Any]
+        )
+        let assetHash = try XCTUnwrap(assetMf["asset_manifest_hash"] as? String)
+        let rawPlugins = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: pluginsURL)) as? [[String: Any]])
+        let enabled = rawPlugins.compactMap { $0["manifestEntry"] as? [String: Any] }
+        let mvp: [String: Any] = [
+            "ok": true, "ui_version": assetHash, "asset_manifest_hash": assetHash,
+            "shell_url": "/shell.html", "user_name": "tester", "viewer_principal": "human:tester",
+            "auth_required": false, "feedback_destination": true, "disabled": [], "enabled": enabled,
+        ]
+        let mvpJSON = String(decoding: try JSONSerialization.data(withJSONObject: mvp, options: [.sortedKeys]), as: UTF8.self)
+            .replacingOccurrences(of: "<", with: "\\u003c")
+
+        let server = try ServersTestLoopbackServer(bundleRoot: bundleRoot, assetHash: assetHash, seedJS: Data(contentsOf: seedURL))
+        let port = try await server.start()
+        defer { server.stop() }
+        let origin = "http://127.0.0.1:\(port)"
+        server.setIndexHTML(makeZoneBHTML(origin: origin, assetHash: assetHash, mvpJSON: mvpJSON))
+
+        let serverURL = try NormalizedServerURL.parse(origin, requireExplicitScheme: true)
+        let pairingUUID = UUID()
+        let pairingId = pairingUUID.uuidString.lowercased()
+        let instance = SavedInstance(
+            pairingId: pairingId,
+            instanceId: Self.instA,
+            baseURL: serverURL.baseURLString,
+            displayName: "Home Lab",
+            handshake: CachedHandshake(
+                protocolVersion: 1,
+                minProtocolVersion: 1,
+                uiVersion: "7c3a91e4f0b28d11",
+                authModes: ["device_pair"],
+                capabilities: []
+            )
+        )
+        let credStore = InMemoryCredentialStore()
+        let regStore = try InMemoryRegistryStore()
+        try regStore.save(InstanceRegistry(activePairingId: pairingId, instances: [instance]))
+        let partitions = WebKitPartitionManager()
+        let coordinator = PairingCoordinator(
+            apiClient: ImpromptuAPIClient(transport: URLSessionHTTPTransport(), appVersion: "0.0.1"),
+            credentialStore: credStore,
+            registryStore: regStore,
+            partitionManager: partitions
+        )
+
+        let window = UIWindow(windowScene: scene)
+        let vc = UIViewController()
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+        vc.view.addSubview(host)
+        window.rootViewController = vc
+        window.makeKeyAndVisible()
+        Self.retainedWindows.append(window)
+
+        let manager = InstanceViewManager(coordinator: coordinator, hostContainer: host)
+        partitions.attach(manager: manager)
+        defer {
+            manager.destroySlot(pairingId: pairingId)
+            window.isHidden = true
+            prevKey?.makeKeyAndVisible()
+        }
+
+        await manager.openOnline(
+            instance: instance,
+            serverURL: serverURL,
+            entryURL: try XCTUnwrap(URL(string: "\(origin)/?view=chat")),
+            session: nil,
+            route: nil
+        )
+        let slotWV = try XCTUnwrap(Self.findWebView(in: host))
+        XCTAssertTrue(
+            slotWV.allowsBackForwardNavigationGestures,
+            "Zone B WKWebView must enable native allowsBackForwardNavigationGestures for 1-finger swipe-back"
+        )
+        let warmDeadline = Date().addingTimeInterval(30)
+        while Date() < warmDeadline && !manager.canResumeWarmSlot(pairingId: pairingId) {
+            try await Task.sleep(nanoseconds: 80_000_000)
+        }
+        XCTAssertTrue(manager.canResumeWarmSlot(pairingId: pairingId), "Zone B slot must finish loading")
+        let booted = await waitForJS(slotWV, "Boolean(window.__ready && window.__impWorkbench)", timeout: 60)
+        XCTAssertTrue(booted, "Zone B Workbench failed to boot: missing=\(server.missingPaths)")
+        guard booted else { return }
+
+        XCTAssertFalse(slotWV.canGoBack, "Root view must start with canGoBack == false")
+        _ = try await slotWV.evaluateJavaScript("window.__histSentinel = 'no-reload'; true")
+
+        // Navigate Chat -> Thread -> Settings -> Updates.
+        _ = try await slotWV.callAsyncJavaScript(
+            "await window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: 'msg-1' });",
+            arguments: [:], in: nil, contentWorld: .page
+        )
+        let onThread = await waitForJS(slotWV, "new URLSearchParams(location.search).get('thread') === 'msg-1'", timeout: 10)
+        XCTAssertTrue(onThread)
+        _ = try await slotWV.callAsyncJavaScript(
+            "await window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'settings' });",
+            arguments: [:], in: nil, contentWorld: .page
+        )
+        let onSettings = await waitForJS(slotWV, "window.__impWorkbench.inspect().view === 'settings' && !new URLSearchParams(location.search).get('section')", timeout: 10)
+        XCTAssertTrue(onSettings)
+        _ = try await slotWV.callAsyncJavaScript(
+            "await window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'settings', section: 'updates' });",
+            arguments: [:], in: nil, contentWorld: .page
+        )
+        let onUpdates = await waitForJS(slotWV, "new URLSearchParams(location.search).get('section') === 'updates'", timeout: 10)
+        XCTAssertTrue(onUpdates)
+        XCTAssertTrue(slotWV.canGoBack)
+
+        // Walk backward: Updates -> Settings -> Thread -> Chat.
+        slotWV.goBack()
+        let backSettings = await waitForJS(slotWV, "window.__impWorkbench.inspect().view === 'settings' && !new URLSearchParams(location.search).get('section')", timeout: 10)
+        XCTAssertTrue(backSettings, "Back from Settings->Updates must return to Settings")
+        slotWV.goBack()
+        let backThread = await waitForJS(slotWV, "window.__impWorkbench.inspect().view === 'chat' && new URLSearchParams(location.search).get('thread') === 'msg-1'", timeout: 10)
+        XCTAssertTrue(backThread, "Back from Settings must return to Chat thread")
+        slotWV.goBack()
+        let backChat = await waitForJS(slotWV, "window.__impWorkbench.inspect().view === 'chat' && !new URLSearchParams(location.search).get('thread')", timeout: 10)
+        XCTAssertTrue(backChat, "Back from Thread must return to Chat feed")
+        XCTAssertFalse(slotWV.canGoBack, "At root Chat view, canGoBack must be false")
+        XCTAssertEqual(manager.activePairingId, pairingId, "Zone B must remain active (never dumped to Servers)")
+        XCTAssertEqual(server.indexLoadCount, 1, "Back navigation must not reload Zone B")
+        let sentinel = try await slotWV.evaluateJavaScript("window.__histSentinel") as? String
+        XCTAssertEqual(sentinel, "no-reload")
+
+        // 3. Jetsam must synchronously invalidate warmResumeMode so a blank WKWebView is never resumed.
+        slotWV.navigationDelegate?.webViewWebContentProcessDidTerminate?(slotWV)
+        XCTAssertFalse(
+            manager.canResumeWarmSlot(pairingId: pairingId),
+            "webViewWebContentProcessDidTerminate must synchronously clear warmResumeMode"
+        )
+
+        manager.destroySlot(pairingId: pairingId)
+        try? await WKWebsiteDataStore.remove(forIdentifier: pairingUUID)
+    }
+
+    func testZoneASwitcherQueryReloadStaysOnSwitcherWithoutAutoOpen() async throws {
+        let wwwRoot = try XCTUnwrap(Bundle.main.resourceURL?.appendingPathComponent(ImpromptuConstants.bundledZoneADirectory, isDirectory: true))
+        let nowMs = EpochClock.nowMs()
+        let handler = RecordingZoneAHandler(
+            registry: makeSampleRegistry(nowMs: nowMs, autoOpen: true),
+            credentialPairingIds: [Self.pairA],
+            handshake: makeSampleHandshake()
+        )
+        let scene = try await activeWindowScene()
+        let prevKey = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        let vc = UIViewController()
+        window.rootViewController = vc
+        window.makeKeyAndVisible()
+        Self.retainedWindows.append(window)
+
+        let ucc = WKUserContentController()
+        ucc.addScriptMessageHandler(handler, contentWorld: .page, name: ImpromptuConstants.zoneAHandlerName)
+        ucc.addUserScript(WKUserScript(
+            source: """
+            window.__zaErrs = [];
+            window.__zaViews = [];
+            window.addEventListener('error', (e) => window.__zaErrs.push(String(e.message || e)), true);
+            window.addEventListener('unhandledrejection', (e) => window.__zaErrs.push('rej:' + String(e.reason)));
+            new MutationObserver(() => {
+              const v = document.getElementById('imp-root')?.dataset.zoneAView;
+              if (v && window.__zaViews[window.__zaViews.length - 1] !== v) window.__zaViews.push(v);
+            }).observe(document.documentElement, { subtree: true, attributes: true, attributeFilter: ['data-zone-a-view'] });
+            """,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
+        let cfg = WebViewShell.makeConfiguration(dataStore: .nonPersistent(), userContentController: ucc)
+        cfg.setURLSchemeHandler(ZoneASchemeHandler(wwwRoot: wwwRoot), forURLScheme: ImpromptuConstants.zoneAScheme)
+        let nav = ServersNavTracker()
+        let pinner = PinnedWebViewScrollDelegate()
+        let wv = WebViewShell.makeWebView(configuration: cfg, surfaceColor: .black, navigationDelegate: nav, uiDelegate: nav, scrollPinner: pinner)
+        wv.translatesAutoresizingMaskIntoConstraints = true
+        wv.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        vc.view.addSubview(wv)
+        defer {
+            WebViewShell.teardown(wv, handlerNames: [ImpromptuConstants.zoneAHandlerName], scrollPinner: pinner)
+            window.isHidden = true
+            prevKey?.makeKeyAndVisible()
+        }
+
+        nav.begin()
+        wv.load(URLRequest(url: try XCTUnwrap(URL(string: "capacitor://localhost/index.html?view=switcher"))))
+        let ready = await waitForJS(
+            wv,
+            "document.getElementById('imp-root')?.dataset.zoneAReady === '1'",
+            timeout: 30,
+            nav: nav
+        )
+        let errs = await evalJSBounded(wv, "JSON.stringify(window.__zaErrs || [])", timeout: 5, as: String.self) ?? "<timeout>"
+        XCTAssertTrue(ready, "Zone A ?view=switcher failed to boot: nav=\(nav.stateDescription) errs=\(errs)")
+        guard ready else { return }
+
+        XCTAssertEqual(errs, "[]", "Zone A must boot with 0 JS errors")
+        XCTAssertTrue(handler.openCalls.isEmpty, "?view=switcher reload must NOT auto-open out of Servers even with auto_open_last_instance=true")
+        let view = await evalJSBounded(wv, "document.getElementById('imp-root')?.dataset.zoneAView || ''", timeout: 5, as: String.self)
+        XCTAssertEqual(view, "switcher")
+        let views = await evalJSBounded(wv, "JSON.stringify(window.__zaViews || [])", timeout: 5, as: String.self) ?? "[]"
+        XCTAssertFalse(views.contains("onboarding"), "Must not flash onboarding during ?view=switcher reload: \(views)")
+        let hasBack = await evalJSBounded(wv, "Boolean(document.querySelector('[data-testid=\"switcher-back-btn\"]'))", timeout: 5, as: Bool.self)
+        XCTAssertEqual(hasBack, true)
+        let entryBorder = await evalJSBounded(
+            wv,
+            "getComputedStyle(document.querySelector('.imp-za-server-entry[data-active=\"true\"]')).borderInlineStartWidth",
+            timeout: 5,
+            as: String.self
+        )
+        XCTAssertEqual(entryBorder, "0px", "Active server entry must not draw a duplicate left accent bar")
+        // Wait for the background refreshStatuses() probe so the active server badge is live (Online, not stale Offline).
+        let sawOnline = await waitForJS(wv, "document.querySelector('[data-testid=\"open-server-\(Self.pairA)\"]')?.textContent?.includes('Online') === true", timeout: 5)
+        XCTAssertTrue(sawOnline, "Background refreshStatuses() must update active server badge to Online after ?view=switcher reload")
+        try await capturePNG(wv, name: "04-zone-a-servers-switcher-reload.png")
+    }
+
+    func testRootViewControllerEscapeKeychainErrorAndInactiveFallback() async throws {
+        let bundleRoot = try XCTUnwrap(Bundle.main.resourceURL?.appendingPathComponent("ui-bundle", isDirectory: true))
+        let server = try ServersTestLoopbackServer(bundleRoot: bundleRoot, assetHash: "0000000000000000", seedJS: Data())
+        let port = try await server.start()
+        defer { server.stop() }
+        let origin = "http://127.0.0.1:\(port)"
+        server.setIndexHTML("<!doctype html><html><body><div id='ok'>ok</div><script>window.__ok = true;</script></body></html>")
+
+        let serverURL = try NormalizedServerURL.parse(origin, requireExplicitScheme: true)
+        let pairingUUID = UUID()
+        let pairingA = pairingUUID.uuidString.lowercased()
+        let pairingB = UUID().uuidString.lowercased()
+        let handshake = CachedHandshake(
+            protocolVersion: 1, minProtocolVersion: 1, uiVersion: "7c3a91e4f0b28d11",
+            authModes: ["device_pair"], capabilities: []
+        )
+        let instA = SavedInstance(
+            pairingId: pairingA, instanceId: Self.instA, baseURL: serverURL.baseURLString,
+            displayName: "Home Lab", handshake: handshake
+        )
+        let instB = SavedInstance(
+            pairingId: pairingB, instanceId: "inst_0123456789abcdef0123456789abcdef",
+            baseURL: "https://work.example.ts.net", displayName: "Work Lab", handshake: handshake
+        )
+        let registry = InstanceRegistry(
+            activePairingId: pairingA,
+            instances: [instA, instB],
+            prefs: RegistryPrefs(autoOpenLastInstance: false)
+        )
+        let credStore = FailingListCredentialStore()
+        let nowMs = EpochClock.nowMs()
+        try credStore.save(PairingCredentials(
+            pairingId: pairingA, origin: serverURL.origin.serialized, basePath: serverURL.basePath,
+            instanceId: Self.instA, deviceId: "dev_test", principal: "human:tester",
+            scopes: ["read", "write"], accessToken: "tok_a", accessExpiresAtMs: nowMs + 3_600_000,
+            refreshToken: "tok_r", refreshExpiresAtMs: nowMs + 86_400_000
+        ))
+        let regStore = try InMemoryRegistryStore(initial: registry)
+
+        let root = RootViewController(
+            configuration: AppConfiguration.current(),
+            credentialStore: credStore,
+            registryStore: regStore
+        )
+        // 1. Before viewDidLoad (zoneAReady == false), a transient Keychain error must NOT emit registry_updated([]).
+        credStore.setFailList(true)
+        await root.emitRegistryUpdated(registry)
+        XCTAssertTrue(root.pendingZoneAEvents.isEmpty, "Transient Keychain error must not synthesize empty credentialPairingIds")
+        credStore.setFailList(false)
+        await root.emitRegistryUpdated(registry)
+        XCTAssertEqual(root.pendingZoneAEvents.count, 1)
+
+        // 2. Mount RootViewController with an active Zone B slot and verify accessibilityPerformEscape
+        //    steps back inside Zone B before exiting to Zone A at root.
+        let scene = try await activeWindowScene()
+        let prevKey = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        window.rootViewController = root
+        window.makeKeyAndVisible()
+        Self.retainedWindows.append(window)
+        defer {
+            root.instanceManager.destroySlot(pairingId: pairingA)
+            window.isHidden = true
+            prevKey?.makeKeyAndVisible()
+        }
+
+        await root.instanceManager.openOnline(
+            instance: instA, serverURL: serverURL,
+            entryURL: try XCTUnwrap(URL(string: "\(origin)/?view=chat")),
+            session: nil, route: nil
+        )
+        root.showZoneB()
+        let warmDeadline = Date().addingTimeInterval(15)
+        while Date() < warmDeadline && !root.instanceManager.canResumeWarmSlot(pairingId: pairingA) {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(root.instanceManager.canResumeWarmSlot(pairingId: pairingA))
+        let slotWV = try XCTUnwrap(Self.findWebView(in: root.zoneBContainer))
+        _ = try await slotWV.evaluateJavaScript("history.pushState(null, '', '/?view=settings'); true")
+        XCTAssertTrue(root.instanceManager.canGoBackInActiveSlot)
+
+        // First escape steps back inside Zone B (stays in Zone B, NOT Zone A!).
+        XCTAssertTrue(root.accessibilityPerformEscape())
+        XCTAssertFalse(root.zoneBContainer.isHidden, "Escape with in-app history must stay in Zone B")
+        let backToChat = await waitForJS(slotWV, "location.search === '?view=chat'", timeout: 5)
+        XCTAssertTrue(backToChat)
+        XCTAssertFalse(root.instanceManager.canGoBackInActiveSlot)
+
+        // Second escape (at root) exits to Zone A as the VoiceOver escape hatch.
+        XCTAssertTrue(root.accessibilityPerformEscape())
+        XCTAssertTrue(root.zoneBContainer.isHidden)
+        XCTAssertEqual(root.resumablePairingId, pairingA)
+
+        // 3. Inactive server B fallback while Zone A is shown must preserve resumablePairingId == A.
+        root.instanceViewManager(
+            root.instanceManager,
+            didFallback: pairingB,
+            reason: .authRequired,
+            registry: registry,
+            revoked: false
+        )
+        XCTAssertEqual(root.resumablePairingId, pairingA, "Inactive server fallback must not clear active server's resumable slot")
+
+        // 4. Resume Zone B and verify completed 2-finger escape pan opens Zone A with allowResume=true,
+        //    and a deferred Zone A jetsam reloads with ?view=switcher.
+        XCTAssertEqual(root.instanceManager.resumeWarmSlot(pairingId: pairingA), .online)
+        root.showZoneB()
+        root.webViewWebContentProcessDidTerminate(root.zoneAWebView)
+        let endedPan = StubEndedPanRecognizer(state: .ended, translation: CGPoint(x: 120, y: 0), velocity: CGPoint(x: 200, y: 0))
+        root.handleEscapeEdgePan(endedPan)
+        XCTAssertTrue(root.zoneBContainer.isHidden)
+        XCTAssertEqual(root.resumablePairingId, pairingA)
+        let reloadDeadline = Date().addingTimeInterval(10)
+        while Date() < reloadDeadline && root.zoneAWebView.url?.query != "view=switcher" {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(root.zoneAWebView.url?.query, "view=switcher", "Deferred Zone A reload on showZoneA(allowResume: true) must load ?view=switcher")
+
+        root.instanceManager.destroySlot(pairingId: pairingA)
         try? await WKWebsiteDataStore.remove(forIdentifier: pairingUUID)
     }
 

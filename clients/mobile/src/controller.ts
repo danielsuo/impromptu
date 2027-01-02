@@ -300,6 +300,8 @@ export function resolveActiveBackInstance(
   return null;
 }
 
+const OPEN_CANCELLED_REASON = 'Open request was cancelled.';
+
 export class ZoneAController {
   readonly #bridge: ZoneAHostBridge;
   readonly #now: () => number;
@@ -315,6 +317,7 @@ export class ZoneAController {
   readonly #onRegisterOidcCredential: ((pairingId: string, exchange: OidcExchangeSuccess) => Promise<void> | void) | undefined;
   readonly #listeners = new Set<(state: ZoneAState) => void>();
   readonly #credentialIds = new Set<string>();
+  readonly #missingCredentialIds = new Set<string>();
   readonly #statuses = new Map<string, InstanceStatus>();
   readonly #offlineBootFailed = new Set<string>();
   readonly #revokedStoresByPairing = new Map<string, Set<string>>();
@@ -346,6 +349,8 @@ export class ZoneAController {
   #heldPairingGen = 0;
   #probeGen = 0;
   #openGen = 0;
+  #booting = false;
+  #pendingSwitcherOpen: { readonly activePairingId: string | null } | null = null;
   #pushModeGen = new Map<string, number>();
   #pushModeBase = new Map<string, PushRegistrationMeta>();
   #disposed = false;
@@ -525,7 +530,20 @@ export class ZoneAController {
     for (const id of [...this.#wakeDeltaSinceByPairing.keys()]) {
       if (!validIds.has(id)) this.#wakeDeltaSinceByPairing.delete(id);
     }
+    for (const id of [...this.#missingCredentialIds]) {
+      if (!validIds.has(id)) {
+        this.#missingCredentialIds.delete(id);
+      } else if (credentialIds !== undefined && this.#credentialIds.has(id)) {
+        this.#missingCredentialIds.delete(id);
+        if (this.#statuses.get(id) === 'Re-pair required') {
+          this.#statuses.delete(id);
+        }
+      }
+    }
     for (const missingId of rec.missingCredentialIds) {
+      if (this.#statuses.get(missingId) !== 'Re-pair required') {
+        this.#missingCredentialIds.add(missingId);
+      }
       this.#statuses.set(missingId, 'Re-pair required');
       if (this.#openedPairingId === missingId) {
         this.#openedPairingId = null;
@@ -636,6 +654,8 @@ export class ZoneAController {
 
   /** Cold-boot Zone A: load Tier 2 registry, reconcile Tier 1 slots, and route (§2.4). */
   async boot(): Promise<void> {
+    this.#booting = true;
+    this.#pendingSwitcherOpen = null;
     this.#view = 'loading';
     this.#emit();
     try {
@@ -645,14 +665,23 @@ export class ZoneAController {
         await this.#bridge.saveRegistry(this.#registry);
       }
     } catch (err) {
+      this.#booting = false;
+      this.#pendingSwitcherOpen = null;
       this.#registry = createEmptyRegistry();
       this.#credentialIds.clear();
+      this.#missingCredentialIds.clear();
       this.#notice = {
         tone: 'danger',
         message: `Could not read saved servers: ${err instanceof Error ? err.message : String(err)}`,
       };
       this.#view = 'onboarding';
       this.#emit();
+      return;
+    }
+    this.#booting = false;
+    const pendingSwitcher = this.#takePendingSwitcherOpen();
+    if (pendingSwitcher !== null) {
+      this.#applySwitcherOpened(pendingSwitcher.activePairingId);
       return;
     }
 
@@ -1598,6 +1627,16 @@ export class ZoneAController {
     if (this.#registry.prefs.biometric_lock && !this.#biometricUnlocked) {
       const ok = await this.unlockBiometric('Unlock to open your paired Impromptu server');
       if (!ok) return;
+      const fresh = this.#registry.instances.find((i) => i.pairing_id === targetId);
+      if (!fresh) return;
+      if (
+        this.#openedPairingId !== targetId ||
+        !this.#credentialIds.has(targetId) ||
+        isBlockedForOfflineBoot(this.#computeStatus(fresh))
+      ) {
+        await this.openInstance(targetId);
+        return;
+      }
     }
     const gen = ++this.#openGen;
     this.#openingPairingId = targetId;
@@ -1741,6 +1780,7 @@ export class ZoneAController {
 
     if (probe.status === 'sso_required') {
       this.#openingPairingId = null;
+      this.#missingCredentialIds.delete(pairingId);
       this.#statuses.set(pairingId, 'Re-pair required');
       this.#setStatusCard({
         pairingId,
@@ -1891,13 +1931,22 @@ export class ZoneAController {
       return;
     }
 
+    if (res.state === 'fallback' && res.reason === OPEN_CANCELLED_REASON) {
+      if (this.#view === 'loading') {
+        this.showSwitcher();
+      } else {
+        this.#emit();
+      }
+      return;
+    }
+
     await this.#handleFallback(
       pairingId,
       res.reason ?? (wasOfflineAttempt ? 'Cached offline shell could not be loaded.' : 'Could not open server.'),
     );
   }
 
-  async #handleFallback(pairingId: string, reason: string): Promise<void> {
+  async #handleFallback(pairingId: string, reason: string, showCard = true): Promise<void> {
     this.#offlineBootFailed.add(pairingId);
     if (this.#openedPairingId === pairingId) {
       this.#openedPairingId = null;
@@ -1909,11 +1958,17 @@ export class ZoneAController {
     }
     const inst = this.#registry.instances.find((i) => i.pairing_id === pairingId);
     if (!inst) {
-      this.showSwitcher();
+      if (showCard) this.showSwitcher();
+      else this.#emit();
       return;
     }
     if (reason === 'auth_required') {
+      this.#missingCredentialIds.delete(pairingId);
       this.#statuses.set(pairingId, 'Re-pair required');
+      if (!showCard) {
+        this.#emit();
+        return;
+      }
       this.#setStatusCard(
         this.#buildRepairCard(
           inst,
@@ -1924,11 +1979,19 @@ export class ZoneAController {
     }
     if (reason === 'identity_mismatch') {
       this.#statuses.set(pairingId, 'Identity changed');
+      if (!showCard) {
+        this.#emit();
+        return;
+      }
       this.#setStatusCard(this.#buildIdentityCard(inst));
       return;
     }
     if (reason === 'protocol_skew') {
       this.#statuses.set(pairingId, 'Update needed');
+      if (!showCard) {
+        this.#emit();
+        return;
+      }
       const compat = evaluateProtocolCompatibility(inst.handshake);
       this.#setStatusCard(
         compat.status !== 'compatible'
@@ -1951,6 +2014,10 @@ export class ZoneAController {
       return;
     }
     this.#statuses.set(pairingId, 'Offline');
+    if (!showCard) {
+      this.#emit();
+      return;
+    }
     this.#setStatusCard(this.#buildOfflineCard(inst, reason));
   }
 
@@ -1989,6 +2056,7 @@ export class ZoneAController {
           } else if (res.status === 'legacy') {
             this.#statuses.set(inst.pairing_id, 'Update needed');
           } else if (res.status === 'sso_required') {
+            this.#missingCredentialIds.delete(inst.pairing_id);
             this.#statuses.set(inst.pairing_id, 'Re-pair required');
           } else if (!isBlockedForOfflineBoot(this.#statuses.get(inst.pairing_id))) {
             this.#statuses.set(inst.pairing_id, 'Offline');
@@ -2203,10 +2271,15 @@ export class ZoneAController {
         return;
       }
       case 'instance_fallback': {
-        this.#openGen += 1;
-        this.#openingPairingId = null;
-        const { changed } = this.#applyRegistry(event.registry);
         const fbKey = event.pairingId.toLowerCase();
+        const isOpeningThis = this.#openingPairingId === fbKey;
+        const otherOpening = this.#openingPairingId !== null && !isOpeningThis;
+        const otherOpened = this.#openedPairingId !== null && this.#openedPairingId !== fbKey;
+        if (!otherOpening) {
+          this.#openGen += 1;
+          this.#openingPairingId = null;
+        }
+        const { changed } = this.#applyRegistry(event.registry);
         if (
           event.reason === 'identity_mismatch' ||
           !this.#registry.instances.some((i) => i.pairing_id === fbKey)
@@ -2217,7 +2290,7 @@ export class ZoneAController {
         if (changed) {
           await this.#bridge.saveRegistry(this.#registry);
         }
-        await this.#handleFallback(event.pairingId, event.reason);
+        await this.#handleFallback(fbKey, event.reason, !this.#booting && !otherOpening && (isOpeningThis || !otherOpened));
         return;
       }
       case 'pair_uri':
@@ -2289,24 +2362,38 @@ export class ZoneAController {
       case 'switcher_opened': {
         this.#openGen += 1;
         this.#openingPairingId = null;
-        if (event.activePairingId) {
-          const id = event.activePairingId.toLowerCase();
-          const inst = this.#registry.instances.find((i) => i.pairing_id === id);
-          if (inst && this.#credentialIds.has(id) && !isBlockedForOfflineBoot(this.#computeStatus(inst))) {
-            if (this.#openedPairingId !== id) this.#openedMode = null;
-            this.#openedPairingId = id;
-          } else {
-            this.#openedPairingId = null;
-            this.#openedMode = null;
-          }
-        } else {
-          this.#openedPairingId = null;
-          this.#openedMode = null;
+        if (this.#booting) {
+          this.#pendingSwitcherOpen = { activePairingId: event.activePairingId };
+          return;
         }
-        this.showSwitcher();
+        this.#applySwitcherOpened(event.activePairingId);
         return;
       }
     }
+  }
+
+  #takePendingSwitcherOpen(): { readonly activePairingId: string | null } | null {
+    const pending = this.#pendingSwitcherOpen;
+    this.#pendingSwitcherOpen = null;
+    return pending;
+  }
+
+  #applySwitcherOpened(activePairingId: string | null): void {
+    if (activePairingId) {
+      const id = activePairingId.toLowerCase();
+      const inst = this.#registry.instances.find((i) => i.pairing_id === id);
+      if (inst && this.#credentialIds.has(id) && !isBlockedForOfflineBoot(this.#computeStatus(inst))) {
+        if (this.#openedPairingId !== id) this.#openedMode = null;
+        this.#openedPairingId = id;
+      } else {
+        this.#openedPairingId = null;
+        this.#openedMode = null;
+      }
+    } else {
+      this.#openedPairingId = null;
+      this.#openedMode = null;
+    }
+    this.showSwitcher();
   }
 
   // ── Live UI asset bundle hot-reload (versioned + SHA-256 verified) ──
@@ -2665,6 +2752,7 @@ export class ZoneAController {
       this.#emit();
     }
     if (postWake.authExpired) {
+      this.#missingCredentialIds.delete(key);
       this.#statuses.set(key, 'Re-pair required');
       this.#emit();
       return { ok: false, reason: 'Device session expired during wake sync.' };

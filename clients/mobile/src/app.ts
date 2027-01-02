@@ -1493,7 +1493,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     row.setAttribute('aria-label', `Open ${name}`);
     row.dataset['testid'] = `open-server-${inst.pairing_id}`;
     row.addEventListener('imp-action', () => {
-      if (isActive && state.openedPairingId === inst.pairing_id) {
+      if (state.openedPairingId === inst.pairing_id) {
         void controller.resumeInstance(inst.pairing_id);
       } else {
         void controller.openInstance(inst.pairing_id);

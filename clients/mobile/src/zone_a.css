@@ -735,14 +735,8 @@
     flex-direction: column;
     gap: var(--imp-space-2);
     padding-block: var(--imp-space-3);
-    padding-inline-start: var(--imp-space-2);
-    border-inline-start: 2px solid transparent;
     border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
     min-inline-size: 0;
-  }
-
-  .imp-za-server-entry[data-active='true'] {
-    border-inline-start-color: var(--imp-accent);
   }
 
   .imp-za-server-head {

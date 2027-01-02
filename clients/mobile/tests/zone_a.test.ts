@@ -2666,12 +2666,38 @@ describe('sync_web.sh determinism & clients/mobile/src token/primitive purity', 
     assert.match(
       rootVc,
       /UIScreenEdgePanGestureRecognizer/,
-      'RootViewController must retain non-spoofable native left-edge escape gesture',
+      'RootViewController must retain Zone A left-edge back gesture',
+    );
+    assert.equal(
+      /UIScreenEdgePanGestureRecognizer\([^)]*handleEscapeEdgePan/.test(rootVc),
+      false,
+      'Zone B must not attach a 1-finger UIScreenEdgePanGestureRecognizer that hijacks swipe-back to Servers',
+    );
+    assert.match(
+      rootVc,
+      /escapePan\.minimumNumberOfTouches\s*=\s*2/,
+      'RootViewController must retain a non-spoofable 2-finger native left-edge escape gesture on Zone B',
     );
     assert.match(
       rootVc,
       /override\s+func\s+accessibilityPerformEscape\(\)\s*->\s*Bool/,
       'RootViewController must support VoiceOver accessibilityPerformEscape back to Zone A',
+    );
+    assert.match(
+      rootVc,
+      /instanceManager\.goBackInActiveSlot\(\)/,
+      'accessibilityPerformEscape must step back inside Zone B history before exiting to Zone A',
+    );
+    assert.equal(
+      /listCredentialPairingIds\(\)\)\s*\?\?\s*\[\]/.test(rootVc),
+      false,
+      'emitRegistryUpdated must never synthesize [] on a transient Keychain error',
+    );
+    const ivmSwift = readFileSync(resolve(MOBILE_DIR, 'ios/App/InstanceViewManager.swift'), 'utf8');
+    assert.match(
+      ivmSwift,
+      /allowsBackForwardNavigationGestures:\s*true/,
+      'Zone B WKWebView must enable native allowsBackForwardNavigationGestures',
     );
     assert.equal(existsSync(resolve(MOBILE_DIR, 'ios/App/EmbeddedDemoServer.swift')), false, 'EmbeddedDemoServer.swift must stay deleted');
     const shellSwift = readFileSync(resolve(MOBILE_DIR, 'ios/App/WebViewShell.swift'), 'utf8');
@@ -4192,6 +4218,193 @@ describe('Servers view Back/exit & warm resume', () => {
       });
       assert.equal(ctrl.state.view, 'onboarding');
       assert.equal(resolveActiveBackInstance(ctrl.state), null);
+    } finally {
+      ctrl.dispose();
+    }
+  });
+
+  it('defers switcher_opened during boot() without flashing onboarding or auto-opening out of Servers', async () => {
+    const initial = makeRegistry([makeSavedInstance({ display_name: 'Home Lab' })], PAIR_A);
+    assert.equal(initial.prefs.auto_open_last_instance, true);
+    const opens: string[] = [];
+    let releaseLoad!: () => void;
+    const gate = new Promise<void>((r) => {
+      releaseLoad = r;
+    });
+    const base = createFakeZoneABridge({
+      storage: new MemoryStorage(),
+      initialRegistry: initial,
+      initialCredentialPairingIds: [PAIR_A],
+      onOpenInstance: async (args) => {
+        opens.push(args.pairingId);
+        return { state: 'opened_online' };
+      },
+    });
+    const bridge = {
+      ...base,
+      async loadRegistry() {
+        await gate;
+        return base.loadRegistry();
+      },
+    };
+    const ctrl = new ZoneAController({ bridge, now: () => NOW, autoOpenOnBoot: true });
+    const seenViews: string[] = [];
+    ctrl.subscribe((s) => seenViews.push(s.view));
+    try {
+      const bootPromise = ctrl.boot();
+      // Native didFinish flushes switcher_opened while loadRegistry() is still suspended.
+      await ctrl.handleNativeEvent({ type: 'switcher_opened', activePairingId: PAIR_A });
+      assert.equal(ctrl.state.view, 'loading', 'must not flash onboarding on empty pre-boot registry');
+      releaseLoad();
+      await bootPromise;
+      assert.equal(seenViews.includes('onboarding'), false, `unexpected onboarding flash: ${seenViews.join(' -> ')}`);
+      assert.equal(ctrl.state.view, 'switcher');
+      assert.equal(ctrl.state.openedPairingId, PAIR_A);
+      assert.equal(resolveActiveBackInstance(ctrl.state)?.pairing_id, PAIR_A);
+      assert.deepEqual(opens, [], 'must not bounce out of Servers via auto_open_last_instance');
+    } finally {
+      ctrl.dispose();
+    }
+  });
+
+  it('clears missing-credential-only Re-pair required when credentials return, while preserving auth_required', async () => {
+    const instA = makeSavedInstance({ pairing_id: PAIR_A, instance_id: INST_A, display_name: 'Home Lab' });
+    const instB = makeSavedInstance({
+      pairing_id: PAIR_B,
+      instance_id: INST_B,
+      base_url: 'https://work.example.ts.net',
+      display_name: 'Work Lab',
+      handshake: { ...instA.handshake },
+    });
+    const initial = makeRegistry([instA, instB], PAIR_A);
+    const bridge = createFakeZoneABridge({
+      storage: new MemoryStorage(),
+      initialRegistry: initial,
+      initialCredentialPairingIds: [PAIR_A, PAIR_B],
+    });
+    const ctrl = new ZoneAController({ bridge, now: () => NOW, autoOpenOnBoot: false });
+    try {
+      await ctrl.boot();
+      // Mark B with a genuine auth_required while A is healthy.
+      await ctrl.handleNativeEvent({
+        type: 'instance_fallback',
+        pairingId: PAIR_B,
+        reason: 'auth_required',
+        registry: initial,
+      });
+      ctrl.showSwitcher();
+      assert.equal(ctrl.state.statuses[PAIR_B], 'Re-pair required');
+
+      // Transient empty credential list flags A as missing-credential Re-pair required.
+      await ctrl.handleNativeEvent({ type: 'registry_updated', registry: initial, credentialPairingIds: [] });
+      assert.equal(ctrl.state.statuses[PAIR_A], 'Re-pair required');
+      assert.equal(resolveActiveBackInstance(ctrl.state), null);
+
+      // Restoring credentials restores A (and Back button) while keeping B's genuine auth_required.
+      await ctrl.handleNativeEvent({ type: 'registry_updated', registry: initial, credentialPairingIds: [PAIR_A, PAIR_B] });
+      assert.notEqual(ctrl.state.statuses[PAIR_A], 'Re-pair required');
+      assert.equal(resolveActiveBackInstance(ctrl.state)?.pairing_id, PAIR_A);
+      assert.equal(ctrl.state.statuses[PAIR_B], 'Re-pair required');
+    } finally {
+      ctrl.dispose();
+    }
+  });
+
+  it('ignores cancelled instance.open fallback and scopes inactive-server fallback away from active server', async () => {
+    const shellMeta = {
+      warmed_ui_version: '7c3a91e4f0b28d11',
+      asset_manifest_hash: '4e8b12c9a03f7715',
+      schema_version: 1,
+      warmed_at: NOW - 60_000,
+      asset_count: 42,
+      decoded_bytes: 512_000,
+      needs_rewarm: false,
+    };
+    const instA = makeSavedInstance({ pairing_id: PAIR_A, instance_id: INST_A, display_name: 'Home Lab', offline_shell: shellMeta });
+    const instB = makeSavedInstance({
+      pairing_id: PAIR_B,
+      instance_id: INST_B,
+      base_url: 'https://work.example.ts.net',
+      display_name: 'Work Lab',
+      offline_shell: shellMeta,
+    });
+    const initial = makeRegistry([instA, instB], PAIR_A);
+    let nextOpen: 'ok' | 'cancelled' = 'ok';
+    const bridge = createFakeZoneABridge({
+      storage: new MemoryStorage(),
+      initialRegistry: initial,
+      initialCredentialPairingIds: [PAIR_A, PAIR_B],
+      onOpenInstance: async () => {
+        if (nextOpen === 'cancelled') {
+          return { state: 'fallback', reason: 'Open request was cancelled.' };
+        }
+        return { state: 'opened_online' };
+      },
+    });
+    const ctrl = new ZoneAController({ bridge, now: () => NOW, autoOpenOnBoot: false });
+    try {
+      await ctrl.boot();
+      await ctrl.handleNativeEvent({ type: 'switcher_opened', activePairingId: PAIR_A });
+      assert.equal(ctrl.state.openedPairingId, PAIR_A);
+
+      // Cancelled open must NOT poison offlineBootFailed, wipe offline_shell, or show "Server offline".
+      nextOpen = 'cancelled';
+      await ctrl.resumeInstance(PAIR_A);
+      assert.equal(ctrl.state.view, 'switcher');
+      assert.equal(ctrl.state.statusCard, null);
+      assert.deepEqual(ctrl.state.offlineBootFailedIds, []);
+      assert.notEqual(ctrl.state.registry.instances.find((i) => i.pairing_id === PAIR_A)?.offline_shell, null);
+
+      // Inactive server B's auth_required marks B without replacing Servers list or dropping A's Back target.
+      await ctrl.handleNativeEvent({
+        type: 'instance_fallback',
+        pairingId: PAIR_B,
+        reason: 'auth_required',
+        registry: initial,
+      });
+      assert.equal(ctrl.state.view, 'switcher');
+      assert.equal(ctrl.state.statusCard, null);
+      assert.equal(ctrl.state.statuses[PAIR_B], 'Re-pair required');
+      assert.equal(ctrl.state.openedPairingId, PAIR_A);
+      assert.equal(resolveActiveBackInstance(ctrl.state)?.pairing_id, PAIR_A);
+    } finally {
+      ctrl.dispose();
+    }
+  });
+
+  it('re-checks warm-resume eligibility after biometric unlock await', async () => {
+    const initial = {
+      ...makeRegistry([makeSavedInstance({ display_name: 'Home Lab' })], PAIR_A),
+      prefs: { ...makeRegistry([], null).prefs, biometric_lock: true },
+    };
+    const opens: Array<{ pairingId: string; mode: string }> = [];
+    let releaseBio!: (ok: boolean) => void;
+    const base = createFakeZoneABridge({
+      storage: new MemoryStorage(),
+      initialRegistry: initial,
+      initialCredentialPairingIds: [PAIR_A],
+      onOpenInstance: async (args) => {
+        opens.push({ pairingId: args.pairingId, mode: args.mode ?? 'auto' });
+        return { state: 'opened_online' };
+      },
+    });
+    const bridge = {
+      ...base,
+      unlockBiometric: () => new Promise<{ readonly unlocked: boolean }>((r) => {
+        releaseBio = (unlocked) => r({ unlocked });
+      }),
+    };
+    const ctrl = new ZoneAController({ bridge, now: () => NOW, autoOpenOnBoot: false });
+    try {
+      await ctrl.boot();
+      await ctrl.handleNativeEvent({ type: 'switcher_opened', activePairingId: PAIR_A });
+      const resuming = ctrl.resumeInstance(PAIR_A);
+      // Credential disappears while Face ID prompt is open.
+      await ctrl.handleNativeEvent({ type: 'registry_updated', registry: initial, credentialPairingIds: [] });
+      releaseBio(true);
+      await resuming;
+      assert.deepEqual(opens, [], 'must not call instance.open(mode=auto) after credential revocation during biometric prompt');
+      assert.equal(ctrl.state.statuses[PAIR_A], 'Re-pair required');
     } finally {
       ctrl.dispose();
     }

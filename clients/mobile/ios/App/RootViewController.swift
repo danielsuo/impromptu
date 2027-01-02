@@ -8,7 +8,7 @@ import WebKit
 /// Root container hosting the trusted bundled Zone A shell (`capacitor://localhost`),
 /// the isolated Zone B `InstanceViewManager`, and the always-reachable native escape hatch.
 @MainActor
-final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply, InstanceViewManagerDelegate, BackgroundEngineHostDelegate, NativeIntakeHost {
+final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply, UIGestureRecognizerDelegate, InstanceViewManagerDelegate, BackgroundEngineHostDelegate, NativeIntakeHost {
     private let configuration: AppConfiguration
     private let backgroundEngine: BackgroundEngineController
     private let coordinator: PairingCoordinator
@@ -19,7 +19,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private let directStoreCoordinator: DirectStoreAppCoordinator
     private let nativeIntakeController: NativeIntakeController
     private let networkMonitor = NetworkEnvironmentMonitor()
-    private let zoneBContainer = UIView()
+    let zoneBContainer = UIView()
+    private(set) var zoneBEscapePan: UIPanGestureRecognizer?
     private let uiBundleBannerView = UIView(frame: .zero)
     private let uiBundleBannerLabel = UILabel()
     private let uiBundleReloadButton = UIButton(type: .system)
@@ -27,7 +28,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private lazy var ssoController = SSOAuthController(presenter: self)
     private let zoneAScrollPinner = PinnedWebViewScrollDelegate()
     private var downloadCoordinator: WebViewDownloadCoordinator!
-    private var instanceManager: InstanceViewManager!
+    private(set) var instanceManager: InstanceViewManager!
     private let bundledZoneARootURL = Bundle.main.resourceURL?
         .appendingPathComponent(ImpromptuConstants.bundledZoneADirectory, isDirectory: true)
         .standardizedFileURL
@@ -46,7 +47,9 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private var zoneAEnteredAutoOpenForCurrentLoad = false
     private var zoneABootWatchdogTask: Task<Void, Never>?
     private var zoneAReloadPendingOnShow = false
-    private var pendingZoneAEvents: [ZoneANativeEvent] = []
+    private var zoneAPendingSwitcherOpen = false
+    private var zoneACurrentLoadOpensSwitcher = false
+    private(set) var pendingZoneAEvents: [ZoneANativeEvent] = []
     private var pendingIncomingURLs: [URL] = []
     private struct ActiveOpen {
         let token: UInt64
@@ -61,7 +64,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private var lastMemoryWarningUptime: TimeInterval?
     private var currentOpenToken: UInt64 = 0
     private var activeOpen: ActiveOpen?
-    private var resumablePairingId: String?
+    private(set) var resumablePairingId: String?
     private var awaitingInitialPathForColdLaunch = false
     private var showingManualUIBundleFeedback = false
     private var uiBundleBannerHideTask: Task<Void, Never>?
@@ -72,7 +75,9 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         liveActivityManager: LiveActivityManager? = nil,
         backgroundEngine: BackgroundEngineController? = nil,
         uiBundleManager: UIBundleManager? = nil,
-        uiBundleChannelConfig: UIBundleChannelConfig? = nil
+        uiBundleChannelConfig: UIBundleChannelConfig? = nil,
+        credentialStore: (any CredentialStore)? = nil,
+        registryStore: (any RegistryStore)? = nil
     ) {
         let engine = backgroundEngine ?? .shared
         let liveManager = liveActivityManager ?? .shared
@@ -80,8 +85,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         self.backgroundEngine = engine
         self.liveActivityManager = liveManager
         let partitionManager = WebKitPartitionManager()
-        let credentialStore = engine.credentialStore
-        let registryStore = engine.registryStore
+        let credentialStore = credentialStore ?? engine.credentialStore
+        let registryStore = registryStore ?? engine.registryStore
         self.zoneATheme = (try? registryStore.load().prefs.theme) ?? RegistryPrefs().theme
         let apiClient = engine.apiClient
         self.coordinator = PairingCoordinator(
@@ -331,12 +336,17 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         zoneBContainer.isHidden = true
         view.addSubview(zoneBContainer)
 
-        // Non-spoofable native left-edge swipe returning straight to Zone A (specs/mobile-native.md),
-        // complementing Workbench's `Servers` navigation view (`ImpHost.openInstanceSwitcher`)
-        // without floating native chrome over topbar buttons.
-        let edgePan = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleEscapeEdgePan(_:)))
-        edgePan.edges = .left
-        zoneBContainer.addGestureRecognizer(edgePan)
+        // Non-spoofable native two-finger left-edge swipe returning straight to Zone A
+        // (specs/mobile-native.md), complementing Workbench's `Servers` navigation view
+        // (`ImpHost.openInstanceSwitcher`) without floating native chrome or hijacking
+        // single-finger left-edge swipe-back inside Zone B's WKWebView (even at root).
+        let escapePan = UIPanGestureRecognizer(target: self, action: #selector(handleEscapeEdgePan(_:)))
+        escapePan.minimumNumberOfTouches = 2
+        escapePan.maximumNumberOfTouches = 2
+        escapePan.delaysTouchesBegan = false
+        escapePan.delegate = self
+        zoneBContainer.addGestureRecognizer(escapePan)
+        self.zoneBEscapePan = escapePan
 
         NSLayoutConstraint.activate([
             zoneBContainer.topAnchor.constraint(equalTo: view.topAnchor),
@@ -469,17 +479,32 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
            zoneALoadedVersion == resolution.version,
            zoneALoadedRootURL == resolution.rootURL {
             zoneAReloadPendingOnShow = false
+            if zoneAPendingSwitcherOpen {
+                zoneAPendingSwitcherOpen = false
+                emitZoneAEvent(.switcherOpened(activePairingId: resumablePairingId))
+            }
             return
         }
         if resolution.source == .hotReload {
             try? await uiBundleManager.beginBootAttempt(uiVersion: resolution.version, surface: .zoneA)
             guard zoneAResolveGeneration == resolveGen else { return }
         }
-        loadZoneA(from: resolution)
+        let openSwitcher = zoneAPendingSwitcherOpen || (zoneBContainer.isHidden && resumablePairingId != nil)
+        loadZoneA(from: resolution, openSwitcher: openSwitcher)
     }
 
-    private func loadZoneA(from resolution: ZoneARootResolution) {
-        guard let url = URL(string: "capacitor://localhost/index.html") else { return }
+    private func removePendingSwitcherOpenedEvents() {
+        pendingZoneAEvents.removeAll {
+            if case .switcherOpened = $0 { return true }
+            return false
+        }
+    }
+
+    private func loadZoneA(from resolution: ZoneARootResolution, openSwitcher: Bool = false) {
+        let urlString = openSwitcher
+            ? "capacitor://localhost/index.html?view=switcher"
+            : "capacitor://localhost/index.html"
+        guard let url = URL(string: urlString) else { return }
         zoneALoadGeneration &+= 1
         let gen = zoneALoadGeneration
         zoneABootWatchdogTask?.cancel()
@@ -487,10 +512,16 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         zoneAReady = false
         zoneANativeIntakeReady = false
         zoneACurrentLoadCommitted = false
+        zoneACurrentLoadOpensSwitcher = openSwitcher
         nativeIntakeController.markZoneAReset()
         zoneADidLoadRegistryForCurrentLoad = false
         zoneAEnteredAutoOpenForCurrentLoad = false
         zoneAReloadPendingOnShow = false
+        if openSwitcher {
+            zoneAPendingSwitcherOpen = false
+            removePendingSwitcherOpenedEvents()
+            pendingZoneAEvents.append(.switcherOpened(activePairingId: resumablePairingId))
+        }
         zoneALoadedSource = resolution.source
         zoneALoadedVersion = resolution.version
         zoneALoadedRootURL = resolution.rootURL
@@ -587,6 +618,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         zoneACurrentLoadCommitted = false
         zoneAReady = false
         zoneANativeIntakeReady = false
+        let preserveSwitcher = zoneACurrentLoadOpensSwitcher
         nativeIntakeController.markZoneAReset()
         Task { @MainActor [weak self] in
             guard let self,
@@ -607,11 +639,14 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             if nextResolution.source == .hotReload, nextResolution.version == expectedVersion {
                 // Fail closed straight to immutable Bundle.main/www if rollback could not
                 // advance away from the failing version, so Zone A can never loop or brick.
-                self.loadZoneA(from: ZoneARootResolution(
-                    rootURL: self.bundledZoneARootURL,
-                    source: .bundled,
-                    version: current.bundledVersion
-                ))
+                self.loadZoneA(
+                    from: ZoneARootResolution(
+                        rootURL: self.bundledZoneARootURL,
+                        source: .bundled,
+                        version: current.bundledVersion
+                    ),
+                    openSwitcher: preserveSwitcher && self.zoneBContainer.isHidden
+                )
             } else {
                 if nextResolution.source == .hotReload {
                     try? await self.uiBundleManager.beginBootAttempt(
@@ -621,7 +656,10 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                     guard self.zoneALoadGeneration == recoveryGen,
                           self.zoneAResolveGeneration == resolveGen else { return }
                 }
-                self.loadZoneA(from: nextResolution)
+                self.loadZoneA(
+                    from: nextResolution,
+                    openSwitcher: preserveSwitcher && self.zoneBContainer.isHidden
+                )
             }
             if let rolledBack {
                 self.emitZoneAEvent(.uiBundleUpdated(status: rolledBack))
@@ -679,8 +717,10 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         ) { _ in }
     }
 
-    private func showZoneB() {
+    func showZoneB() {
         resumablePairingId = nil
+        zoneAPendingSwitcherOpen = false
+        removePendingSwitcherOpenedEvents()
         zoneAWebView?.endEditing(true)
         zoneBContainer.isHidden = false
         view.bringSubviewToFront(zoneBContainer)
@@ -693,7 +733,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         nativeIntakeController.scheduleFlush()
     }
 
-    private func showZoneA(allowResume: Bool = false) {
+    func showZoneA(allowResume: Bool = false) {
         zoneBContainer.endEditing(true)
         let candidate = allowResume ? instanceManager.activePairingId : nil
         cancelActiveOpen(advanceToken: true)
@@ -701,8 +741,13 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             instanceManager.canResumeWarmSlot(pairingId: $0) ? $0.lowercased() : nil
         }
         instanceManager.deactivateActiveSlot()
+        let willReloadZoneA = zoneAReloadPendingOnShow
+        zoneAPendingSwitcherOpen = allowResume && willReloadZoneA
+        if !allowResume {
+            removePendingSwitcherOpenedEvents()
+        }
         hideZoneBContainer()
-        if allowResume {
+        if allowResume && !willReloadZoneA {
             emitZoneAEvent(.switcherOpened(activePairingId: resumablePairingId))
         }
     }
@@ -1052,7 +1097,41 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     // MARK: - Native Escape Hatch (specs/mobile-native.md)
 
-    @objc private func handleEscapeEdgePan(_ recognizer: UIScreenEdgePanGestureRecognizer) {
+    static let escapeEdgeWidth: CGFloat = 44
+
+    static func shouldBeginZoneBEscapePan(touchStartXs: [CGFloat], velocity: CGPoint) -> Bool {
+        guard touchStartXs.count == 2 else { return false }
+        guard velocity.x > 0, velocity.x > abs(velocity.y) else { return false }
+        return touchStartXs.allSatisfy { $0 <= escapeEdgeWidth }
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === zoneBEscapePan,
+              let pan = gestureRecognizer as? UIPanGestureRecognizer else {
+            return true
+        }
+        let count = pan.numberOfTouches
+        guard count == 2 else { return false }
+        let translationX = pan.translation(in: view).x
+        let startXs = (0..<count).map { pan.location(ofTouch: $0, in: view).x - translationX }
+        return Self.shouldBeginZoneBEscapePan(touchStartXs: startXs, velocity: pan.velocity(in: view))
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        false
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        gestureRecognizer === zoneBEscapePan
+    }
+
+    @objc func handleEscapeEdgePan(_ recognizer: UIPanGestureRecognizer) {
         guard recognizer.state == .ended else { return }
         let translation = recognizer.translation(in: view).x
         let velocity = recognizer.velocity(in: view).x
@@ -1062,7 +1141,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     @objc private func handleZoneABackEdgePan(_ recognizer: UIScreenEdgePanGestureRecognizer) {
-        guard recognizer.state == .ended, zoneBContainer.isHidden, resumablePairingId != nil else { return }
+        guard recognizer.state == .ended, zoneBContainer.isHidden else { return }
         let translation = recognizer.translation(in: view).x
         let velocity = recognizer.velocity(in: view).x
         if translation > 72 || velocity > 450 {
@@ -1075,37 +1154,54 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private func resumeActiveWorkspaceFromZoneA() async {
         guard zoneBContainer.isHidden,
               activeOpen == nil,
-              let pairingId = resumablePairingId,
-              instanceManager.canResumeWarmSlot(pairingId: pairingId),
               let webView = zoneAWebView else {
             return
         }
         let probe = """
         const root = document.getElementById('imp-root');
-        if (!root || root.dataset.zoneAView !== 'switcher') return false;
-        return !document.querySelector('imp-dialog[open], imp-confirm-gate[open], imp-menu[open], imp-sheet[open], imp-drawer[open], imp-popover[open], imp-select[open]');
+        if (!root) return 'none';
+        if (document.querySelector('imp-dialog[open], imp-confirm-gate[open], imp-menu[open], imp-sheet[open], imp-drawer[open], imp-popover[open], imp-select[open]')) return 'none';
+        if (root.dataset.zoneAView === 'switcher') return 'switcher';
+        const back = document.querySelector('[data-testid="header-back"]:not([disabled])');
+        if (back) { back.click(); return 'subview'; }
+        return 'none';
         """
-        guard let canExit = (try? await webView.callAsyncJavaScript(probe, arguments: [:], in: nil, contentWorld: .page)) as? Bool,
-              canExit,
+        guard let action = (try? await webView.callAsyncJavaScript(probe, arguments: [:], in: nil, contentWorld: .page)) as? String,
+              action == "switcher",
               zoneBContainer.isHidden,
-              activeOpen == nil,
-              resumablePairingId == pairingId,
-              await coordinator.canResumeWarm(pairingId: pairingId) != nil,
-              zoneBContainer.isHidden,
-              activeOpen == nil,
-              resumablePairingId == pairingId,
-              instanceManager.resumeWarmSlot(pairingId: pairingId) != nil else {
+              activeOpen == nil else {
             return
         }
-        showZoneB()
+        if let pairingId = resumablePairingId,
+           instanceManager.canResumeWarmSlot(pairingId: pairingId),
+           let registry = await coordinator.canResumeWarm(pairingId: pairingId),
+           !registry.prefs.biometricLock,
+           zoneBContainer.isHidden,
+           activeOpen == nil,
+           resumablePairingId == pairingId,
+           instanceManager.resumeWarmSlot(pairingId: pairingId) != nil {
+            showZoneB()
+            return
+        }
+        guard zoneBContainer.isHidden, activeOpen == nil else { return }
+        // Route through Zone A's Back button when biometricLock is enabled (so Face ID cannot be
+        // bypassed after a mid-session toggle) or when the warm slot was evicted under memory pressure.
+        let clickBack = """
+        const btn = document.querySelector('[data-testid="switcher-back-btn"]:not([disabled])');
+        if (btn) btn.click();
+        """
+        _ = try? await webView.callAsyncJavaScript(clickBack, arguments: [:], in: nil, contentWorld: .page)
     }
 
     override func accessibilityPerformEscape() -> Bool {
         if !zoneBContainer.isHidden {
+            if instanceManager.goBackInActiveSlot() {
+                return true
+            }
             showZoneA(allowResume: true)
             return true
         }
-        if let pairingId = resumablePairingId, instanceManager.canResumeWarmSlot(pairingId: pairingId) {
+        if resumablePairingId != nil {
             Task { @MainActor [weak self] in
                 await self?.resumeActiveWorkspaceFromZoneA()
             }
@@ -2151,9 +2247,11 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
     #endif
 
-    private func emitRegistryUpdated(_ registry: InstanceRegistry) async {
+    func emitRegistryUpdated(_ registry: InstanceRegistry) async {
         instanceManager.refreshInstanceMetadata(from: registry)
-        let credIds = (try? await coordinator.listCredentialPairingIds()) ?? []
+        // Never synthesize `[]` on a transient Keychain error (e.g. errSecInteractionNotAllowed):
+        // doing so marks every paired server `Re-pair required` and hides the Servers Back button.
+        guard let credIds = try? await coordinator.listCredentialPairingIds() else { return }
         emitZoneAEvent(.registryUpdated(registry: registry, credentialPairingIds: credIds))
     }
 
@@ -2442,7 +2540,11 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             }
         }
         guard isForeground else { return }
-        showZoneA()
+        if !zoneBContainer.isHidden {
+            showZoneA()
+        } else if activeOpen?.pairingId == key {
+            cancelActiveOpen(advanceToken: true)
+        }
         emitZoneAEvent(.instanceFallback(pairingId: pairingId, reason: reason.wireValue, registry: registry))
     }
 
@@ -2514,8 +2616,16 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             }
             await self.clearStaleDirectStoreSessions(remaining: result.registry)
             await self.emitRegistryUpdated(result.registry)
-            if self.instanceManager.activePairingId == nil && !self.instanceManager.hasActiveEphemeralHost {
+            let key = pairingId.lowercased()
+            if self.resumablePairingId == key {
+                self.resumablePairingId = nil
+            }
+            if !self.zoneBContainer.isHidden
+                && self.instanceManager.activePairingId == nil
+                && !self.instanceManager.hasActiveEphemeralHost {
                 self.showZoneA()
+            } else if self.activeOpen?.pairingId == key {
+                self.cancelActiveOpen(advanceToken: true)
             }
         }
     }

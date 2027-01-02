@@ -36,7 +36,8 @@ enum WebViewShell {
         surfaceColor: UIColor,
         navigationDelegate: WKNavigationDelegate,
         uiDelegate: WKUIDelegate,
-        scrollPinner: PinnedWebViewScrollDelegate
+        scrollPinner: PinnedWebViewScrollDelegate,
+        allowsBackForwardNavigationGestures: Bool = false
     ) -> WKWebView {
         let wv = WKWebView(frame: .zero, configuration: configuration)
         wv.translatesAutoresizingMaskIntoConstraints = false
@@ -44,7 +45,7 @@ enum WebViewShell {
         wv.uiDelegate = uiDelegate
         scrollPinner.attach(to: wv)
         wv.scrollView.delegate = scrollPinner
-        wv.allowsBackForwardNavigationGestures = false
+        wv.allowsBackForwardNavigationGestures = allowsBackForwardNavigationGestures
         wv.scrollView.contentInsetAdjustmentBehavior = .never
         wv.scrollView.keyboardDismissMode = .interactive
         wv.scrollView.bounces = false

@@ -16452,6 +16452,10 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         const cur = params.peek();
         const reg = pageRegistry.peek();
         const rawView = typeof args['view'] === 'string' ? args['view'].trim().toLowerCase() : '';
+        if (isHostServersView(rawView)) {
+          platformAdapter.openInstanceSwitcher();
+          return;
+        }
         const hasTarget = rawView.length > 0 && isValidPageId(rawView);
         const aliasHit = hasTarget ? reg.aliasById.get(rawView) : undefined;
         const targetView: WorkbenchViewId = hasTarget
@@ -20509,7 +20513,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           },
           setQuery: (q) => { if (params.peek().view === 'settings') setParams({ q }, { history: 'replace' }); },
           setModifiedOnly: (on) => { if (params.peek().view === 'settings') setParams({ modified: on ? '1' : '' }, { history: 'replace' }); },
-          setSection: (section) => { if (params.peek().view === 'settings') setParams({ section }, { history: 'replace' }); },
+          setSection: (section) => { if (params.peek().view === 'settings') setParams({ section }, { history: section ? 'push' : 'replace' }); },
           onSnapshotCommitted: (snap, changedPaths) => {
             latestSettingsValues = null;
             settingsCommitGen += 1;

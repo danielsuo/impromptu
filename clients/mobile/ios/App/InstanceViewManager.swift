@@ -337,7 +337,8 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             surfaceColor: launchSurface,
             navigationDelegate: self,
             uiDelegate: self,
-            scrollPinner: scrollPinner
+            scrollPinner: scrollPinner,
+            allowsBackForwardNavigationGestures: true
         )
 
         let touchRecognizer = TouchActivationRecognizer { [weak self] in
@@ -802,6 +803,17 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         webView?.resetKeyboardScrollOffsetIfUnzoomed()
     }
 
+    var canGoBack: Bool {
+        webView?.canGoBack == true
+    }
+
+    @discardableResult
+    func goBack() -> Bool {
+        guard let webView, webView.canGoBack else { return false }
+        webView.goBack()
+        return true
+    }
+
     func updateConstraints(_ constraints: HostConstraints) {
         if constraints != latestConstraints {
             installBootstrapScript(
@@ -931,6 +943,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         case let .fallbackAndClearShell(reason):
             cancelWatchdog()
             isOfflineBootActive = false
+            loadedFromCachedShell = false
             nativeIntakeState.invalidate()
             webView?.stopLoading()
             if !isOptimisticBootActive {
@@ -1193,13 +1206,19 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         nativeIntakeState.invalidate()
         let gen = bootGeneration
+        let wasOnline = hasCompletedOnlineLoad
+        let wasCachedShell = loadedFromCachedShell
+        let wasOptimistic = isOptimisticBootActive
+        // Clear synchronously so `warmResumeMode` cannot resume a blank jetsammed WKWebView
+        // before the async recovery task runs (or across `await`s).
+        hasCompletedOnlineLoad = false
+        loadedFromCachedShell = false
         Task { @MainActor [weak self] in
             guard let self, let owner = self.owner, self.webView === webView else { return }
             let online = owner.currentEnvironment().isSatisfied
-            if self.hasCompletedOnlineLoad && !self.isOptimisticBootActive {
-                self.hasCompletedOnlineLoad = false
+            if wasOnline && !wasOptimistic {
                 if online {
-                    if self.loadedFromCachedShell {
+                    if wasCachedShell {
                         await owner.reloadSlotOnline(self)
                     } else {
                         self.nativeIntakeState.beginOnlineLoad()
@@ -1209,9 +1228,6 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
                     await owner.handleOnlineLoadFailed(for: self, tlsFailed: false)
                 }
                 return
-            }
-            if self.hasCompletedOnlineLoad {
-                self.hasCompletedOnlineLoad = false
             }
             // Unpromoted cached-shell slots (including optimistic boots or transient-5xx offline
             // sessions while NWPath is satisfied) recover via the single cached reload before fallback.
@@ -1759,6 +1775,23 @@ final class InstanceViewManager {
         #endif
         guard let id = activePairingId, let slot = slots[id] else { return }
         slot.resetKeyboardScrollOffsetIfUnzoomed()
+    }
+
+    var canGoBackInActiveSlot: Bool {
+        #if DEBUG
+        if let debugLiveSlot { return debugLiveSlot.canGoBack }
+        #endif
+        guard let id = activePairingId, let slot = slots[id] else { return false }
+        return slot.canGoBack
+    }
+
+    @discardableResult
+    func goBackInActiveSlot() -> Bool {
+        #if DEBUG
+        if let debugLiveSlot { return debugLiveSlot.goBack() }
+        #endif
+        guard let id = activePairingId, let slot = slots[id] else { return false }
+        return slot.goBack()
     }
 
     func updateConstraints(_ constraints: HostConstraints) {
