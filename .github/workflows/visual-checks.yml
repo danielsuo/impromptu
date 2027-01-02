@@ -282,8 +282,26 @@ jobs:
           SIM_VER="$(printf '%s' "${SIM_INFO}" | cut -f3)"
           echo "[ios-sim] Selected ${SIM_NAME} (iOS ${SIM_VER}, ${SIM_UDID})"
 
-          xcrun simctl boot "${SIM_UDID}" 2>/dev/null || true
-          xcrun simctl bootstatus "${SIM_UDID}" -b
+          # Compile before booting, so the build and the simulator do not compete for the CPU.
+          TEST_ARGS=(
+            -project clients/mobile/ios/Impromptu.xcodeproj
+            -scheme Impromptu
+            -configuration Debug
+            -sdk iphonesimulator
+            -destination "platform=iOS Simulator,id=${SIM_UDID}"
+            -only-testing:ImpromptuTests
+            -collect-test-diagnostics never
+            -derivedDataPath "${RUNNER_TEMP}/DerivedData"
+            MODULE_CACHE_DIR="${HOME}/Library/Developer/Xcode/DerivedData/ModuleCache.noindex"
+            ARCHS=arm64
+            CARGO_PROFILE_DEV_DEBUG=0
+            IMP_SKIP_WEB_SYNC=1
+            IMP_SKIP_BUNDLE_SYNC=1
+            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_REQUIRED=NO
+          )
+          xcodebuild build-for-testing "${TEST_ARGS[@]}"
+          ./clients/mobile/ios/scripts/prepare_simulator.sh "${SIM_UDID}"
 
           python3 clients/mobile/scripts/ci_spawn_watch.py "${OUT_DIR}" > "${OUT_DIR}/spawn.log" 2>&1 &
           WATCH_PID=$!
@@ -292,23 +310,7 @@ jobs:
           set +e
           TEST_RUNNER_IMP_IOS_VISUAL_OUT="${MATRIX_DIR}" \
             SIMCTL_CHILD_IMP_IOS_VISUAL_OUT="${MATRIX_DIR}" \
-            xcodebuild test \
-            -project clients/mobile/ios/Impromptu.xcodeproj \
-            -scheme Impromptu \
-            -configuration Debug \
-            -sdk iphonesimulator \
-            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
-            -only-testing:ImpromptuTests \
-            -collect-test-diagnostics never \
-            -resultBundlePath "${XCRESULT}" \
-            -derivedDataPath "${RUNNER_TEMP}/DerivedData" \
-            MODULE_CACHE_DIR="${HOME}/Library/Developer/Xcode/DerivedData/ModuleCache.noindex" \
-            ARCHS=arm64 \
-            CARGO_PROFILE_DEV_DEBUG=0 \
-            IMP_SKIP_WEB_SYNC=1 \
-            IMP_SKIP_BUNDLE_SYNC=1 \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO 2>&1 | tee "${LOG_FILE}"
+            xcodebuild test -resultBundlePath "${XCRESULT}" "${TEST_ARGS[@]}" 2>&1 | tee "${LOG_FILE}"
           TEST_RC="${PIPESTATUS[0]}"
           kill "${WATCH_PID}" 2>/dev/null || true
           echo "=== spawn.log"; cat "${OUT_DIR}/spawn.log"

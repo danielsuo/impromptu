@@ -511,26 +511,28 @@ jobs:
           SIM_UDID="$(printf '%s' "${SIM_INFO}" | cut -f1)"
           SIM_NAME="$(printf '%s' "${SIM_INFO}" | cut -f2)"
           SIM_VER="$(printf '%s' "${SIM_INFO}" | cut -f3)"
-          # Wait for boot to finish: on a still-booting simulator, WebKit launches stall for minutes.
-          xcrun simctl boot "${SIM_UDID}" 2>/dev/null || true
-          xcrun simctl bootstatus "${SIM_UDID}" -b
-          echo "[ios-sim] Running ImpromptuTests on ${SIM_NAME} (iOS ${SIM_VER}, ${SIM_UDID})"
-          xcodebuild test \
-            -project clients/mobile/ios/Impromptu.xcodeproj \
-            -scheme Impromptu \
-            -configuration Debug \
-            -sdk iphonesimulator \
-            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
-            -only-testing:ImpromptuTests \
-            -collect-test-diagnostics never \
-            -derivedDataPath "${RUNNER_TEMP}/DerivedData" \
-            MODULE_CACHE_DIR="${HOME}/Library/Developer/Xcode/DerivedData/ModuleCache.noindex" \
-            ARCHS=arm64 \
-            CARGO_PROFILE_DEV_DEBUG=0 \
-            IMP_SKIP_WEB_SYNC=1 \
-            IMP_SKIP_BUNDLE_SYNC=1 \
-            CODE_SIGNING_ALLOWED=NO \
+          # Compile before booting, so the build and the simulator do not compete for the CPU.
+          TEST_ARGS=(
+            -project clients/mobile/ios/Impromptu.xcodeproj
+            -scheme Impromptu
+            -configuration Debug
+            -sdk iphonesimulator
+            -destination "platform=iOS Simulator,id=${SIM_UDID}"
+            -only-testing:ImpromptuTests
+            -collect-test-diagnostics never
+            -derivedDataPath "${RUNNER_TEMP}/DerivedData"
+            MODULE_CACHE_DIR="${HOME}/Library/Developer/Xcode/DerivedData/ModuleCache.noindex"
+            ARCHS=arm64
+            CARGO_PROFILE_DEV_DEBUG=0
+            IMP_SKIP_WEB_SYNC=1
+            IMP_SKIP_BUNDLE_SYNC=1
+            CODE_SIGNING_ALLOWED=NO
             CODE_SIGNING_REQUIRED=NO
+          )
+          xcodebuild build-for-testing "${TEST_ARGS[@]}"
+          ./clients/mobile/ios/scripts/prepare_simulator.sh "${SIM_UDID}"
+          echo "[ios-sim] Running ImpromptuTests on ${SIM_NAME} (iOS ${SIM_VER}, ${SIM_UDID})"
+          xcodebuild test "${TEST_ARGS[@]}"
 
       - name: Prune first-party Rust artifacts before cache save
         if: steps.rust_cache.outputs.cache-hit != 'true'
@@ -777,26 +779,28 @@ jobs:
           SIM_UDID="$(printf '%s' "${SIM_INFO}" | cut -f1)"
           SIM_NAME="$(printf '%s' "${SIM_INFO}" | cut -f2)"
           SIM_VER="$(printf '%s' "${SIM_INFO}" | cut -f3)"
-          # Wait for boot to finish: on a still-booting simulator, WebKit launches stall for minutes.
-          xcrun simctl boot "${SIM_UDID}" 2>/dev/null || true
-          xcrun simctl bootstatus "${SIM_UDID}" -b
-          echo "[ios-sim] Running ImpromptuTests on ${SIM_NAME} (iOS ${SIM_VER}, ${SIM_UDID})"
-          xcodebuild test \
-            -project clients/mobile/ios/Impromptu.xcodeproj \
-            -scheme Impromptu \
-            -configuration Debug \
-            -sdk iphonesimulator \
-            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
-            -only-testing:ImpromptuTests \
-            -collect-test-diagnostics never \
-            -derivedDataPath "${RUNNER_TEMP}/DerivedData" \
-            MODULE_CACHE_DIR="${HOME}/Library/Developer/Xcode/DerivedData/ModuleCache.noindex" \
-            ARCHS=arm64 \
-            CARGO_PROFILE_DEV_DEBUG=0 \
-            IMP_SKIP_WEB_SYNC=1 \
-            IMP_SKIP_BUNDLE_SYNC=1 \
-            CODE_SIGNING_ALLOWED=NO \
+          # Compile before booting, so the build and the simulator do not compete for the CPU.
+          TEST_ARGS=(
+            -project clients/mobile/ios/Impromptu.xcodeproj
+            -scheme Impromptu
+            -configuration Debug
+            -sdk iphonesimulator
+            -destination "platform=iOS Simulator,id=${SIM_UDID}"
+            -only-testing:ImpromptuTests
+            -collect-test-diagnostics never
+            -derivedDataPath "${RUNNER_TEMP}/DerivedData"
+            MODULE_CACHE_DIR="${HOME}/Library/Developer/Xcode/DerivedData/ModuleCache.noindex"
+            ARCHS=arm64
+            CARGO_PROFILE_DEV_DEBUG=0
+            IMP_SKIP_WEB_SYNC=1
+            IMP_SKIP_BUNDLE_SYNC=1
+            CODE_SIGNING_ALLOWED=NO
             CODE_SIGNING_REQUIRED=NO
+          )
+          xcodebuild build-for-testing "${TEST_ARGS[@]}"
+          ./clients/mobile/ios/scripts/prepare_simulator.sh "${SIM_UDID}"
+          echo "[ios-sim] Running ImpromptuTests on ${SIM_NAME} (iOS ${SIM_VER}, ${SIM_UDID})"
+          xcodebuild test "${TEST_ARGS[@]}"
 
       - name: Re-check supersede before starting TestFlight archive & upload
         if: steps.supersede.outputs.superseded != 'true' && steps.secrets_check.outputs.configured == 'true'
