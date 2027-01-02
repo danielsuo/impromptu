@@ -15746,8 +15746,10 @@ export function mountTasksDetail(
               ? formatBlockedByTasks(unresolvedCount)
               : (detail.readiness_reason || (t.status === 'blocked' ? 'Blocked' : 'Waiting on prerequisites')));
     addMeta('Readiness', readyText);
-    if (detail.evidence && detail.evidence.commands.length === 0 && !t.is_container) {
-      addMeta('Checks', 'None set, so Impromptu has tested nothing itself');
+    if (!t.is_container) {
+      // Always one row, so the card keeps its height when the full detail replaces the seed.
+      const n = detail.evidence?.commands.length;
+      addMeta('Checks', n === undefined ? '—' : n > 0 ? `${n} set` : 'None set');
     }
     if (detail.readiness_unblocks_count > 0) {
       addMeta('Unblocks', `${detail.readiness_unblocks_count} task${detail.readiness_unblocks_count === 1 ? '' : 's'}`);
