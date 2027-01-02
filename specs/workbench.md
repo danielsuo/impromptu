@@ -1637,7 +1637,9 @@ export interface SettingsPatchRequest {
     place (`0` reload, `0` toast). Non-CSS frontend changes (across SSE `hello`
     / `frontend_reload`, foreground `visibilitychange` `/api/version` resume,
     Service Worker `UPDATE_READY`, and iOS shell warming) NEVER auto-reload
-    even when `[ui].hot_reload = true`; instead they deduplicate into a single
+    even when `[ui].hot_reload = true` (sole exception: a development server on
+    a live `IMP_UI_ASSETS_ROOT` overlay, whose open pages flush drafts and
+    reload once per build on `GET /api/ui/events`); instead they deduplicate into a single
     persistent (`duration: 0`), non-focus-stealing `"Update available"`
     `<imp-toast>` with `Refresh` and `×` (`>= 44×44 px` coarse/mobile hit
     targets, LTR/RTL, avoiding omnibox/bottombar overlap). Dismissing is sticky

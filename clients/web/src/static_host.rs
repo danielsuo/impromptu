@@ -36,6 +36,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, OriginalUri, Path as AxumPath, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
@@ -201,6 +202,9 @@ pub struct StaticUiConfig {
     pub feedback_github_repo: Option<String>,
     /// Optional sanitized solo-owner display name exposed on `/api/mvp/plugins` (`None` on shared rosters).
     pub user_name: Option<String>,
+    /// Streams `frontend_reload` on `GET /api/ui/events` so open pages follow `ui_assets_root`
+    /// rebuilds. Development only: ignored without an overlay root.
+    pub live_reload: bool,
 }
 impl Default for StaticUiConfig {
     fn default() -> Self {
@@ -216,9 +220,15 @@ impl Default for StaticUiConfig {
             feedback_default_destination: FeedbackDestination::Github,
             feedback_github_repo: None,
             user_name: None,
+            live_reload: false,
         }
     }
 }
+
+/// Overlay poll interval per `GET /api/ui/events` subscriber (longer than the overlay cache TTL).
+const UI_EVENTS_POLL: Duration = Duration::from_millis(250);
+/// Shell marker that tells Workbench to subscribe to `GET /api/ui/events`.
+const LIVE_RELOAD_META: &str = "<meta name=\"imp-live-reload\" content=\"1\">";
 
 /// Validated non-secret feedback routing metadata surfaced on `/config.json` and `/api/mvp/plugins`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -335,6 +345,8 @@ pub struct StaticUiHostBuilder {
     tailscale_unix_upstream: Option<(String, PathBuf, zeroize::Zeroizing<String>)>,
 }
 impl StaticUiHostBuilder {
+    /// Streams overlay rebuilds to open pages (see [`StaticUiConfig::live_reload`]).
+    pub fn live_reload(mut self, on: bool) -> Self { self.config.live_reload = on; self }
     /// Registers one embedded asset (e.g. `"index.html"`, `"imp-frame.html"`, `"assets/<h>/a.js"`).
     pub fn embedded_asset(mut self, path: impl Into<String>, bytes: impl Into<Bytes>) -> Self { self.embedded.push((path.into(), bytes.into())); self }
     /// Registers multiple embedded static assets.
@@ -410,6 +422,7 @@ impl StaticUiHostBuilder {
             let c = std::fs::canonicalize(d).map_err(|e| StaticUiHostError::InvalidConfig(format!("ui_dir {}: {e}", d.display())))?;
             c.is_dir().then_some(c).ok_or_else(|| StaticUiHostError::InvalidConfig("ui_dir is not a directory".into()))
         }).transpose()?;
+        let live_reload = cfg.live_reload && cfg.ui_assets_root.is_some();
         let overlay_cfg = cfg.ui_assets_root.map(|root| plugin_assets::validate_overlay_config(root, cfg.ui_assets_plugin_subdirs)).transpose()?;
         let stores = proxy::validate_stores(cfg.default_stores, &cfg.proxy_stores, &base_path)?;
         proxy::validate_default_store(cfg.default_store.as_deref(), &stores)?;
@@ -477,7 +490,7 @@ impl StaticUiHostBuilder {
             })
             .transpose()?;
         Ok(StaticUiHost { state: Arc::new(HostState {
-            base_path, ui_dir, overlay, boot_id, probe_json, embedded, embedded_plugins,
+            base_path, ui_dir, overlay, live_reload, boot_id, probe_json, embedded, embedded_plugins,
             embedded_packed_plugins,
             shell_csp, shell_csp_connect, shell_script_hashes, pair_csp_connect,
             stores, default_store: cfg.default_store, hello_json, config_json, version_json,
@@ -527,6 +540,7 @@ impl StaticUiHost {
             .route("/llms.txt", get(|State(s): State<Arc<HostState>>, m: Method, h: HeaderMap| async move { serve_dist_doc(&s, &m, &h, "llms.txt", "text/plain; charset=utf-8", try_embedded_ui_assets_bundle().map(|b| b.llms_txt)).await }))
             .route("/custom-elements.json", get(|State(s): State<Arc<HostState>>, m: Method, h: HeaderMap| async move { serve_dist_doc(&s, &m, &h, "custom-elements.json", "application/json", try_embedded_ui_assets_bundle().map(|b| b.custom_elements_json)).await }))
             .route("/api/mvp/plugins", get(plugin_assets::handle_mvp_plugins)).route("/api/version", get(handle_version))
+            .route("/api/ui/events", get(handle_ui_events))
             .route("/healthz", get(handle_probe)).route("/readyz", get(handle_probe))
             .route("/config.json", get(handle_config)).route("/api/hello", get(handle_hello))
             .route("/.well-known/impromptu", get(handle_hello))
@@ -589,7 +603,7 @@ struct CachedMvpPlugins {
 }
 
 pub(super) struct HostState {
-    base_path: String, ui_dir: Option<PathBuf>, overlay: Option<plugin_assets::OverlayState>,
+    base_path: String, ui_dir: Option<PathBuf>, overlay: Option<plugin_assets::OverlayState>, live_reload: bool,
     boot_id: String, probe_json: Bytes, embedded: HashMap<String, (Bytes, HeaderValue)>,
     embedded_plugins: plugin_assets::EmbeddedPlugins,
     embedded_packed_plugins: BTreeMap<(String, String), Arc<plugin_assets::CachedPluginEsmPack>>,
@@ -628,6 +642,34 @@ async fn handle_version(State(s): State<Arc<HostState>>) -> Response {
     let body = plugin_assets::refresh_overlay(&s).await.map_or_else(|| s.version_json.clone(), |ov| ov.version_json.clone());
     let mut r = json_resp(StatusCode::OK, body);
     r.headers_mut().insert(header::VARY, HeaderValue::from_static("Cookie, Authorization")); r
+}
+/// Streams the served UI build ID (`frontend_reload`) on connect and after each settled overlay
+/// rebuild. `404` unless live reload is active, so production hosts hold no extra connections.
+async fn handle_ui_events(State(s): State<Arc<HostState>>) -> Response {
+    if !s.live_reload { return StatusCode::NOT_FOUND.into_response(); }
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(1);
+    tokio::spawn(async move {
+        let (mut sent, mut seen) = (None::<String>, None::<String>);
+        loop {
+            let ver = plugin_assets::refresh_overlay(&s).await
+                .map_or_else(|| s.manifest.ui_version.clone(), |ov| ov.manifest.ui_version.clone());
+            // Compilers emit files one by one: announce a build only once two polls agree on it.
+            if seen.as_ref() == Some(&ver) && sent.as_ref() != Some(&ver) {
+                let data = serde_json::json!({ "ui_version": ver }).to_string();
+                if tx.send(Ok(Event::default().event("frontend_reload").data(data))).await.is_err() { return; }
+                sent = Some(ver.clone());
+            }
+            seen = Some(ver);
+            tokio::select! {
+                () = tx.closed() => return,
+                () = tokio::time::sleep(UI_EVENTS_POLL) => {}
+            }
+        }
+    });
+    let mut r = Sse::new(tokio_stream::wrappers::ReceiverStream::new(rx)).keep_alive(KeepAlive::default()).into_response();
+    let h = r.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store, no-transform"));
+    h.insert("x-accel-buffering", HeaderValue::from_static("no")); r
 }
 fn json_resp(status: StatusCode, body: Bytes) -> Response {
     (status, [(header::CONTENT_TYPE, JSON_MIME), (header::CACHE_CONTROL, "no-store"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], body).into_response()
@@ -1608,6 +1650,12 @@ async fn serve_resolved_asset(state: &Arc<HostState>, method: &Method, headers: 
                         out_bytes = upgraded;
                         changed |= im_changed;
                     }
+                }
+            }
+            if state.live_reload {
+                if let Some(txt) = std::str::from_utf8(&out_bytes).ok().filter(|t| is_static_shell_html(t) && t.contains("</head>")) {
+                    out_bytes = Bytes::from(txt.replacen("</head>", &format!("{LIVE_RELOAD_META}\n</head>"), 1));
+                    changed = true;
                 }
             }
             shell_extra_script_hashes = extra_script_hashes;

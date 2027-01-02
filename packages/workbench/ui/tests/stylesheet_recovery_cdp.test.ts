@@ -331,9 +331,7 @@ describe('workbench stylesheet recovery & atomic overlay swap (CDP)', { skip: SK
     const verAfter = (await (await fetch(`${baseUrl}/api/version`)).json()) as { ui_build_id: string };
     assert.equal(verAfter.ui_build_id.slice(0, 8), verBefore.ui_build_id.slice(0, 8), 'CSS-only overlay keeps non-CSS prefix');
     assert.notEqual(verAfter.ui_build_id, verBefore.ui_build_id);
-    // StaticUiHost does not run a BFF fs-watcher SSE push (`hot_reload_watching: false`);
-    // trigger the foreground/online resume `/api/version` check so hotReload detects the swap.
-    await ev(`window.dispatchEvent(new Event('online'));`);
+    // The open page learns about the swap from `GET /api/ui/events`; nothing is triggered here.
 
     const afterSwap = await waitStyled('post-swap', (p) => p.marker === 'swapped-v2' && p.wbPending === 0 && p.wbLinks === expectedWbLinks);
     await cdp.send('Network.setBypassServiceWorker', { bypass: false });
@@ -363,6 +361,29 @@ describe('workbench stylesheet recovery & atomic overlay swap (CDP)', { skip: SK
     assert.notEqual(afterSwap.wbHref.split('?')[0], beforeSwap.wbHref.split('?')[0], 'workbench stylesheet rotated to new sha16');
     assert.equal(afterSwap.wbLinks, expectedWbLinks);
     assert.equal(afterSwap.overflowPx, 0);
+    assert.deepEqual(pageErrors, []);
+  });
+
+  it('reloads an untouched open page by itself, once per build, when served JavaScript changes', async () => {
+    const shellJs = join(relB, 'packages', 'workbench', 'ui', 'dist', 'shell.js');
+    const original = readFileSync(shellJs, 'utf8');
+    for (const marker of ['js-v1', 'js-v2']) {
+      const before = await ev<number>('return performance.timeOrigin;');
+      const t0 = Date.now();
+      writeFileSync(shellJs, `${original}\nglobalThis.__impLiveMarker = '${marker}';\n`);
+      let seen = '';
+      while (seen !== marker && Date.now() - t0 < 15_000) {
+        await new Promise((r) => setTimeout(r, 50));
+        seen = await ev<string>(`return globalThis.__impLiveMarker || '';`).catch(() => '');
+      }
+      assert.equal(seen, marker, `page did not pick up ${marker} by itself`);
+      console.log(`    ${marker} on screen ${Date.now() - t0} ms after the file was written`);
+      await waitStyled(`after ${marker}`);
+      const loadedAt = await ev<number>('return performance.timeOrigin;');
+      assert.notEqual(loadedAt, before);
+      await new Promise((r) => setTimeout(r, 2_000));
+      assert.equal(await ev<number>('return performance.timeOrigin;'), loadedAt, 'no reload loop');
+    }
     assert.deepEqual(pageErrors, []);
   });
 });

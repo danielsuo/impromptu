@@ -450,8 +450,10 @@ fn build_static_host(
     base_path: &str,
     ui_assets_root: Option<PathBuf>,
     plugin_subdirs: &[PathBuf],
+    live_reload: bool,
 ) -> Result<StaticUiHost, String> {
     build_static_host_builder(plan, explicit_config, base_path, ui_assets_root, plugin_subdirs)?
+        .live_reload(live_reload)
         .build()
         .map_err(|e| e.to_string())
 }
@@ -854,7 +856,7 @@ mod storeless {
         shutdown: CancellationToken,
     ) -> Result<(std::net::SocketAddr, StorelessUiHandle), String> {
         let addrs = impromptu::resolve_static_bind_addrs(&plan.listen, plan.allow_remote).await?;
-        let host = build_static_host(plan, cfg_ref, base_path, ui_assets_root_from_env(), &[])?;
+        let host = build_static_host(plan, cfg_ref, base_path, ui_assets_root_from_env(), &[], false)?;
         let listener = TcpListener::bind(addrs.as_slice())
             .await
             .map_err(|e| format!("failed to bind static imp ui '{}': {e}", plan.listen))?;
@@ -1036,6 +1038,7 @@ mod colocated {
         ui_dir: Option<PathBuf>,
         ui_assets_root: Option<PathBuf>,
         plugin_subdirs: Vec<PathBuf>,
+        live_reload: bool,
     }
 
     const MAX_AUTH_REWRITE_BODY_BYTES: usize = 64 * 1024;
@@ -1488,6 +1491,7 @@ mod colocated {
             &launch.base_path,
             launch.ui_assets_root.clone(),
             &launch.plugin_subdirs,
+            launch.live_reload,
         )
         {
             Ok(h) => h,
@@ -1611,6 +1615,8 @@ mod colocated {
             ui_dir: ui_cfg.frontend_dir.as_deref().and_then(impromptu_core::config::resolve_path),
             ui_assets_root: ui_assets_root_from_env(),
             plugin_subdirs: preset.config.ui_assets_plugin_subdirs.clone(),
+            live_reload: !args.no_hot_reload
+                && (args.hot_reload || ui_cfg.hot_reload.unwrap_or(true)),
         };
         let shutdown = CancellationToken::new();
         let mut handle = start_colocated_ui(&launch, shutdown.clone()).await?;
@@ -1688,6 +1694,7 @@ mod colocated {
                 ui_dir: pc.frontend_dir.clone(),
                 ui_assets_root: pc.ui_assets_root.clone(),
                 plugin_subdirs: pc.ui_assets_plugin_subdirs.clone(),
+                live_reload: false,
             }
         } else {
             let auth_token = impromptu_ui::resolve_ui_auth_token(None, cfg_ref)?;
@@ -1724,6 +1731,7 @@ mod colocated {
                     .and_then(impromptu_core::config::resolve_path),
                 ui_assets_root: ui_assets_root_from_env(),
                 plugin_subdirs: preset.config.ui_assets_plugin_subdirs.clone(),
+                live_reload: false,
             }
         };
         if idle {

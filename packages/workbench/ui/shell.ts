@@ -6861,6 +6861,17 @@ export function createHotReloadController(opts: HotReloadControllerOptions): Hot
   };
 }
 
+/** Reads the build ID from a `/api/ui/events` `frontend_reload` payload, or `null` if malformed. */
+export function parseLiveReloadEvent(data: unknown): string | null {
+  if (typeof data !== 'string') return null;
+  try {
+    const d: unknown = JSON.parse(data);
+    return (isRecord(d) && trimStr(d['ui_version'])) || null;
+  } catch {
+    return null;
+  }
+}
+
 export function createMemoryUrlDriver(initialSearch = ''): WorkbenchUrlDriver {
   let current = new URLSearchParams(initialSearch.startsWith('?') ? initialSearch.slice(1) : initialSearch);
   const stack: string[] = [current.toString()];
@@ -9428,6 +9439,20 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   });
 
   const liveSync = options.connectEvents !== false && options.backend === undefined;
+  // Development only: the server sets this marker when it serves UI sources from disk
+  // (`IMP_UI_ASSETS_ROOT`), so an open page follows each rebuild without a click.
+  if (liveSync && readMetaContent(doc, 'imp-live-reload') === '1') {
+    client.openSse('/api/ui/events', { signal: ac.signal }).addEventListener('frontend_reload', (ev: Event) => {
+      const ver = parseLiveReloadEvent((ev as MessageEvent).data);
+      if (!ver || ac.signal.aborted || signedOut) return;
+      if (hotReload.handleServerBuild(ver) !== 'prompted') return;
+      // One automatic reload per build: a page still on the old build afterwards keeps the prompt.
+      const key = wbStorageKey(instanceId, 'liveReloadBuildId');
+      if (!safeSessionStorage || readStorageKey(safeSessionStorage, key) === ver) return;
+      writeStorageKey(safeSessionStorage, key, ver);
+      void hotReload.manualReload();
+    });
+  }
   const canFetchManifestForCss =
     options.loadPlugins !== false && (liveSync || typeof options.backend?.fetchPluginManifest === 'function');
   const cssRecovery = createStylesheetRecoveryController({
