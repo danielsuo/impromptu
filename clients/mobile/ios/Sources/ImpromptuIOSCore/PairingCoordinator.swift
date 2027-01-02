@@ -548,12 +548,22 @@ public actor PairingCoordinator {
             proxyHeaders: current.proxyHeaders,
             storeMountPrefix: storeMount
         )
-        guard generations[pairingId, default: 0] == generation, !Task.isCancelled else {
+        // The server has already retired the old refresh token, so keep the rotated pair even if
+        // this task was cancelled; abort only on disconnect/re-pair (generation bump).
+        guard generations[pairingId, default: 0] == generation else {
             throw AuthError.cancelled
         }
         guard pair.instanceId == expectedInstanceId,
               PrincipalHash.compute(pair.principal) == PrincipalHash.compute(current.principal) else {
             throw AuthError.identityMismatch
+        }
+        // The notification extension shares this Keychain slot. If it rotated while this reply was
+        // delayed, its pair is the newer one and must not be overwritten.
+        guard let latest = try credentialStore.load(pairingId: pairingId), !latest.requiresRepair else {
+            throw AuthError.cancelled
+        }
+        guard latest.refreshToken == current.refreshToken else {
+            return latest
         }
         let now = nowMs()
         let rotated = PairingCredentials(

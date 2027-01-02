@@ -670,10 +670,12 @@ jobs:
             # --all-features activates non-default additive features (such as
             # impromptu_store/sqlite and impromptu_swarm/store) per mutated
             # package without failing on crates that lack those features.
+            # A fixed --timeout also caps the unmutated baseline, and the imp/ suite
+            # alone needs about 4 minutes; scale from the measured baseline instead.
             REQUIRE_CARGO_MUTANTS=1 ./tools/verify/mutants.sh \
               --all-features \
               --in-diff "${DIFF_FILE}" \
-              --timeout 120 \
+              --timeout-multiplier 2 \
               --output "${OUT_DIR}" || MUT_RC=$?
           elif [[ "${EVENT_NAME}" == "workflow_dispatch" && "${RUN_FULL}" == "false" ]]; then
             cargo mutants --list --all-features
@@ -701,7 +703,7 @@ jobs:
               -p impromptu_store_http \
               -p impromptu_services \
               --shard "${SHARD}" \
-              --timeout 120 \
+              --timeout-multiplier 2 \
               --output "${OUT_DIR}" || MUT_RC=$?
           fi
 

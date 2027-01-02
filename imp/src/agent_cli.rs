@@ -2329,15 +2329,18 @@ pub async fn run_agent_cli_with_runner(
         redact_store_url_secrets(pool.primary().base_url()),
         pool.secondary_ids()
     );
-    emit_agent_line(fmt, &ready_json, &ready_text);
 
     if once {
+        emit_agent_line(fmt, &ready_json, &ready_text);
         release_actor_lease_best_effort(&pool, &boot_id, fencing_token).await;
         return Ok(());
     }
 
+    // Arm SIGINT/SIGTERM before announcing `ready`: a supervisor may stop the agent as soon as
+    // it reads that line, and an unhandled signal would skip the actor lease release.
     let shutdown = CancellationToken::new();
     let sig_task = spawn_signal_shutdown(&shutdown);
+    emit_agent_line(fmt, &ready_json, &ready_text);
 
     if let Some(ref r) = runner {
         r.start(&pool, &boot_id, &shutdown).await;

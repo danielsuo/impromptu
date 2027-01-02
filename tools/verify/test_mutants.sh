@@ -62,7 +62,19 @@ if [[ "${1:-}" == "mutants" && "${2:-}" == "--version" ]]; then
   echo "cargo-mutants 25.0.0"
   exit 0
 fi
+if [[ "${1:-}" == "build" ]]; then
+  printf '%s\n' "$*" >> "${TEST_LOG_DIR}/build.log"
+  printf '%s\n' "${CARGO_TARGET_DIR:-}" > "${TEST_LOG_DIR}/build_target"
+  if [[ "${TEST_FAIL_BUILD:-0}" == "1" ]]; then exit 101; fi
+  mkdir -p "${CARGO_TARGET_DIR}/debug"
+  : > "${CARGO_TARGET_DIR}/debug/impromptu-fs"
+  exit 0
+fi
 printf '%s\n' "$*" >> "${TEST_LOG_DIR}/cargo.log"
+printf '%s\n' "${CARGO_TARGET_DIR:-}" > "${TEST_LOG_DIR}/mutants_target"
+if [[ -f "${CARGO_TARGET_DIR:-}/debug/impromptu-fs" ]]; then
+  : > "${TEST_LOG_DIR}/saw_prebuilt_bin"
+fi
 prev=""
 for arg in "$@"; do
   if [[ "${prev}" == "--in-diff" ]]; then
@@ -104,6 +116,7 @@ run_case() {
     TEST_LOG_DIR="${log_dir}" \
     CARGO_TARGET_DIR="${base}/target" \
     RUN_CARGO_MUTANTS=1 \
+    TEST_FAIL_BUILD="${TEST_FAIL_BUILD:-0}" \
     bash "${repo}/tools/verify/mutants.sh" "$@" >"${log_dir}/stdout" 2>"${log_dir}/stderr" || rc=$?
   return "${rc}"
 }
@@ -385,6 +398,55 @@ if run_case "no_vcs" "repo"; then
 else
   fail "no VCS case failed: $(cat "${TMP_ROOT}/no_vcs/logs/stderr")"
 fi
+
+# 10. mutation runs prebuild workspace binaries into a private target dir that
+#     cargo-mutants reuses and that is removed afterwards (never the caller's).
+setup_case "prebuild" "repo"
+if run_case "prebuild" "repo" --all-features --profile mutants -p impromptu --timeout 120; then
+  logs="${TMP_ROOT}/prebuild/logs"
+  target="$(cat "${logs}/build_target")"
+  assert_eq "prebuild builds every workspace bin with caller features/profile" \
+    "$(cat "${logs}/build.log")" "build --workspace --bins --all-features --profile mutants"
+  assert_eq "cargo mutants shares the prebuilt target dir" "$(cat "${logs}/mutants_target")" "${target}"
+  if [[ -e "${logs}/saw_prebuilt_bin" && -n "${target}" && ! -e "${target}" \
+    && "${target}" != "${TMP_ROOT}/prebuild/target" ]]; then
+    pass "prebuilt bins visible to cargo mutants; private target dir removed"
+  else
+    fail "prebuilt target dir mishandled: [${target}]"
+  fi
+else
+  fail "prebuild case failed: $(cat "${TMP_ROOT}/prebuild/logs/stderr")"
+fi
+
+# 11. --list skips the prebuild; failed prebuilds and parallel jobs fail closed.
+setup_case "list_only" "repo"
+if run_case "list_only" "repo" --list --all-features && [[ ! -e "${TMP_ROOT}/list_only/logs/build.log" ]]; then
+  pass "--list skips the prebuild"
+else
+  fail "--list ran a prebuild or failed"
+fi
+setup_case "build_fail" "repo"
+if TEST_FAIL_BUILD=1 run_case "build_fail" "repo" -p impromptu; then
+  fail "failed prebuild unexpectedly succeeded"
+elif [[ -s "${TMP_ROOT}/build_fail/logs/build.log" && ! -e "${TMP_ROOT}/build_fail/logs/cargo.log" ]]; then
+  pass "failed prebuild fails closed before cargo mutants"
+else
+  fail "failed prebuild did not stop cargo mutants"
+fi
+jobs_case=0
+for spec in "-j 4" "-j4" "--jobs 4" "--jobs=4"; do
+  jobs_case=$((jobs_case + 1))
+  name="jobs_${jobs_case}"
+  setup_case "${name}" "repo"
+  # shellcheck disable=SC2086
+  if run_case "${name}" "repo" ${spec} -p impromptu; then
+    fail "parallel jobs (${spec}) unexpectedly accepted"
+  elif [[ ! -e "${TMP_ROOT}/${name}/logs/cargo.log" ]]; then
+    pass "parallel jobs (${spec}) rejected before running"
+  else
+    fail "parallel jobs (${spec}) reached cargo mutants"
+  fi
+done
 
 echo "=== [test_mutants] ${PASS} passed, ${FAIL} failed ==="
 [[ "${FAIL}" -eq 0 ]]

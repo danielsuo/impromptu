@@ -629,6 +629,11 @@ struct DeviceRecord {
     refresh_expires_at_ms: i64,
     #[serde(default)]
     retired_refresh_tokens: Vec<RetiredRefresh>,
+    /// Hash of the refresh token that was exchanged for the current pair, kept
+    /// only until the client proves it received that pair by using it. While
+    /// set, this one retired token may be exchanged again (lost response).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unconfirmed_predecessor_hash: Option<String>,
     #[serde(default)]
     revocation_gen: u64,
     revoked_at_ms: Option<i64>,
@@ -1580,6 +1585,7 @@ fn revoke_device_in_db(db: &mut DeviceDb, device_id: &str, now_ms: i64, reason: 
         dev.revocation_gen = dev.revocation_gen.saturating_add(1);
         dev.refresh_token_hash.clear();
         dev.retired_refresh_tokens.clear();
+        dev.unconfirmed_predecessor_hash = None;
         db.revocation_gen = db.revocation_gen.saturating_add(1);
     }
     db.access_tokens.retain(|t| t.device_id != device_id);
@@ -2334,6 +2340,7 @@ impl DeviceAuthStore {
             refresh_token_hash: refresh_hash,
             refresh_expires_at_ms,
             retired_refresh_tokens: Vec::new(),
+            unconfirmed_predecessor_hash: None,
             revocation_gen: 1,
             revoked_at_ms: None,
             revoke_reason: None,
@@ -2465,6 +2472,7 @@ impl DeviceAuthStore {
             refresh_token_hash: refresh_hash,
             refresh_expires_at_ms,
             retired_refresh_tokens: Vec::new(),
+            unconfirmed_predecessor_hash: None,
             revocation_gen: 1,
             revoked_at_ms: None,
             revoke_reason: None,
@@ -2926,6 +2934,7 @@ impl DeviceAuthStore {
             refresh_token_hash: refresh_hash,
             refresh_expires_at_ms,
             retired_refresh_tokens: Vec::new(),
+            unconfirmed_predecessor_hash: None,
             revocation_gen: 1,
             revoked_at_ms: None,
             revoke_reason: None,
@@ -3084,6 +3093,7 @@ impl DeviceAuthStore {
             refresh_token_hash: String::new(),
             refresh_expires_at_ms,
             retired_refresh_tokens: Vec::new(),
+            unconfirmed_predecessor_hash: None,
             revocation_gen: 1,
             revoked_at_ms: None,
             revoke_reason: None,
@@ -3126,8 +3136,11 @@ impl DeviceAuthStore {
     }
 
     /// Atomically rotates a device's refresh and access tokens, honoring a 10s
-    /// in-memory-only idempotent grace window and immediately revoking the
-    /// entire `device_id` on any replay outside that window.
+    /// in-memory-only idempotent grace window. Outside that window the
+    /// immediately preceding token may be exchanged again only while its
+    /// replacement pair has never been used (the response was lost); that
+    /// replacement is then retired. Any other replay immediately revokes the
+    /// entire `device_id`.
     pub fn refresh_token(
         &self,
         raw_refresh_token: &str,
@@ -3264,7 +3277,24 @@ impl DeviceAuthStore {
             }
         }
 
-        if let Some(idx) = active_idx {
+        let in_grace = inner.grace_cache.get(supplied_hash).is_some_and(|g| {
+            now_ms < g.grace_until_ms && now_ms < g.access_expires_at_ms
+        });
+        let lost_response_idx = retired_idx.filter(|&idx| {
+            let dev = &inner.db.devices[idx];
+            !in_grace
+                && dev.revoked_at_ms.is_none()
+                && dev
+                    .unconfirmed_predecessor_hash
+                    .as_deref()
+                    .is_some_and(|h| ct_eq(h.as_bytes(), sh_bytes))
+                && dev
+                    .retired_refresh_tokens
+                    .iter()
+                    .any(|r| now_ms < r.expires_at_ms && ct_eq(r.hash.as_bytes(), sh_bytes))
+        });
+
+        if let Some(idx) = active_idx.or(lost_response_idx) {
             let (is_revoked, is_expired, subject, scopes, old_hash, old_exp) = {
                 let dev = &inner.db.devices[idx];
                 (
@@ -3311,11 +3341,12 @@ impl DeviceAuthStore {
             {
                 let dev = &mut inner.db.devices[idx];
                 dev.retired_refresh_tokens.push(RetiredRefresh {
-                    hash: old_hash.clone(),
+                    hash: old_hash,
                     rotated_at_ms: now_ms,
                     expires_at_ms: old_exp,
                 });
                 dev.refresh_token_hash = new_refresh_hash.clone();
+                dev.unconfirmed_predecessor_hash = Some(supplied_hash.to_string());
                 dev.refresh_expires_at_ms = refresh_expires_at_ms;
                 dev.last_seen_ms = now_ms;
             }
@@ -3330,7 +3361,7 @@ impl DeviceAuthStore {
 
             inner.grace_cache.retain(|_, g| g.device_id != device_id);
             inner.grace_cache.insert(
-                old_hash,
+                supplied_hash.to_string(),
                 GraceEntry {
                     device_id: device_id.clone(),
                     grace_until_ms: now_ms.saturating_add(REFRESH_GRACE_WINDOW_MS),
@@ -3729,6 +3760,41 @@ impl DeviceAuthStore {
         self.authenticate_token_at(raw_token, DOMAIN_WEB_DEVICE, true, self.now_ms())
     }
 
+    /// Durably ends the lost-response retry allowance once the client uses the
+    /// rotated access token, so any later replay of the old token revokes the
+    /// device. Writes at most once per rotation and fails closed.
+    fn confirm_rotation(
+        &self,
+        inner: &mut StoreInner,
+        device_id: &str,
+        access_hash: &str,
+        now_ms: i64,
+    ) -> Result<(), DeviceAuthError> {
+        let pending = |db: &DeviceDb| {
+            db.devices
+                .iter()
+                .any(|d| d.device_id == device_id && d.unconfirmed_predecessor_hash.is_some())
+        };
+        if !pending(&inner.db) {
+            return Ok(());
+        }
+        let _flock = self.reload_under_exclusive_lock(inner, now_ms)?;
+        if !find_token_ct(&inner.db.access_tokens, access_hash)
+            .is_some_and(|t| t.device_id == device_id && now_ms < t.expires_at_ms)
+        {
+            return Err(DeviceAuthError::Unauthorized("access token superseded"));
+        }
+        if !pending(&inner.db) {
+            return Ok(());
+        }
+        for dev in &mut inner.db.devices {
+            if dev.device_id == device_id {
+                dev.unconfirmed_predecessor_hash = None;
+            }
+        }
+        self.persist_locked(inner, now_ms)
+    }
+
     fn authenticate_token_at(
         &self,
         raw_token: &str,
@@ -3756,6 +3822,15 @@ impl DeviceAuthStore {
             }
             (tok.device_id.clone(), tok.expires_at_ms)
         };
+        // Only a bearer token proves the rotated pair arrived: session cookies
+        // can predate the rotation.
+        if !is_session
+            && self
+                .confirm_rotation(&mut inner, &device_id, &target_hash, now_ms)
+                .is_err()
+        {
+            return None;
+        }
         let (principal, scopes, dev_gen, is_external_sso) = {
             let dev = inner.db.devices.iter().find(|d| d.device_id == device_id)?;
             if dev.revoked_at_ms.is_some() || now_ms >= dev.refresh_expires_at_ms {
