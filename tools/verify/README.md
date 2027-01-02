@@ -258,6 +258,8 @@ is missing from the map, or when a finding is not in `accepted`. Findings cover
 dead or covered controls, failed requests, console errors, missing accessible
 names, leaked `undefined`/`NaN`, sideways overflow, and dialogs that ignore
 Escape. Fix a finding before accepting it; an accepted entry needs a reason.
+The `App Map` workflow runs the gate for desktop and phone on every push to
+`main`, every pull request, and nightly.
 
 Limits: the run has no agent host, microphone, or native shell, and it cannot
 look inside the sandboxed Computer frame. Agent replies come from fixtures in

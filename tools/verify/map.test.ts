@@ -355,6 +355,7 @@ describe('map', () => {
     const finding = {code: 'dead_control', route: 'view=tasks&task=task-1', viewport: '1280x800', path: [], detail: 'Row 12', source: 'p/ui/a.ts:7'} as const;
     const key = findingKey(finding);
     assert.equal(key, 'dead_control|tasks|p/ui/a.ts|Row #');
+    assert.match(findingKey({...finding, code: 'failed_api', detail: 'POST /api/v1/commit returned 409'}), /v#\/commit returned 409$/);
     const report = {
       viewports: ['1280x800'], items: [{status: 'exercised'}, {status: 'seen'}], unmapped: [], findings: [finding],
     } as unknown as ExploreReport;

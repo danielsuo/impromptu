@@ -178,7 +178,8 @@ export function distFileForUrl(repoRoot: string, path: string): string | null {
   let cands: string[] = [];
   let base = web;
   if (plug) {
-    base = join(repoRoot, 'packages', plug[1]!);
+    // The `agents` package lives at the repository root.
+    base = plug[1] === 'agents' ? join(repoRoot, 'agent') : join(repoRoot, 'packages', plug[1]!);
     cands = [resolve(base, plug[2]!)];
   } else {
     const m = /^\/assets\/[0-9a-f]{16}\/ui\/(theme|core|components|shell)\/(.+)\.js$/.exec(path);

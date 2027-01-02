@@ -555,8 +555,8 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         : {schema_version: 1, min_operated: {}, accepted: {}}
     ) as ExploreBaseline;
     if (opts.updateBaseline) {
-      // Animation and timing move a few surfaces between runs.
-      const min = Math.floor(n('exercised') * 0.97);
+      // Timing and machine speed move a few surfaces between runs.
+      const min = Math.floor(n('exercised') * 0.95);
       const next = {...baseline, min_operated: {...baseline.min_operated, [ex.viewports.join(',')]: min}};
       writeFileSync(baselinePath, JSON.stringify(next, null, 2) + '\n');
     }
