@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "min_operated": {
+    "390x844": 684,
+    "1280x800": 756
+  },
+  "accepted": {}
+}

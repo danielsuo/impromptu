@@ -713,6 +713,87 @@ pub fn origin_message_ids(store: &dyn StoreBackend, node_id: &str) -> Result<Vec
     Ok(out)
 }
 
+/// One message a person wrote that led to a task, with its full unedited text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginalMessage {
+    pub message_id: String,
+    pub author: String,
+    pub text: String,
+}
+
+/// Maximum `subtask_of` hops searched for a person's message when a task links none itself.
+const MAX_ORIGINAL_REQUEST_HOPS: usize = 8;
+
+/// Returns the verbatim messages a person wrote that led to `task`, oldest context first: the
+/// thread's opening message (so a short follow-up like "yes, do that" keeps its meaning), then
+/// each linked origin message. Authorship comes from the node owner, never from `body.author`, so
+/// an agent's message is never presented as the person's words. Subtasks without a linked message
+/// inherit their nearest ancestor's.
+pub fn original_messages_for(
+    store: &dyn StoreBackend,
+    task: &Node,
+) -> Result<Vec<OriginalMessage>, String> {
+    let mut cur = task.clone();
+    let mut seen_tasks = BTreeSet::from([cur.id.clone()]);
+    for _ in 0..=MAX_ORIGINAL_REQUEST_HOPS {
+        let mut ids: Vec<String> = cur
+            .body
+            .as_object()
+            .and_then(|b| body_origin_ref(b, "origin_message_id"))
+            .into_iter()
+            .collect();
+        for mid in origin_message_ids(store, &cur.id)? {
+            if !ids.contains(&mid) {
+                ids.push(mid);
+            }
+        }
+        let mut out: Vec<OriginalMessage> = Vec::new();
+        for mid in ids {
+            let Some(msg) = store.node_get(&mid)?.filter(|n| !n.deleted) else {
+                continue;
+            };
+            let root = (!msg.has_tag(DIFF_COMMENT_TAG))
+                .then(|| walk_to_thread_root(store, msg.clone()))
+                .flatten();
+            for node in root.into_iter().chain([msg]) {
+                if !is_human_principal(&node.owner) || out.iter().any(|m| m.message_id == node.id) {
+                    continue;
+                }
+                let text = ["body", "text", "prompt"]
+                    .into_iter()
+                    .find_map(|k| node.body.get(k).and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty());
+                if let Some(text) = text {
+                    out.push(OriginalMessage {
+                        message_id: node.id.clone(),
+                        author: node.owner.clone(),
+                        text: text.to_string(),
+                    });
+                }
+            }
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
+        let parent = store
+            .edge_list_kind(Some(&cur.id), None, Some(EDGE_KIND_SUBTASK_OF))?
+            .into_iter()
+            .find_map(|e| e.dst.strip_prefix("node:").map(|s| s.trim().to_string()));
+        let Some(next) = parent
+            .filter(|p| seen_tasks.insert(p.clone()))
+            .map(|p| store.node_get(&p))
+            .transpose()?
+            .flatten()
+            .filter(|n| !n.deleted)
+        else {
+            break;
+        };
+        cur = next;
+    }
+    Ok(Vec::new())
+}
+
 fn compact_message_snippet(node: &Node) -> Option<String> {
     let raw = ["title", "body", "text", "prompt"]
         .into_iter()

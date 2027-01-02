@@ -244,6 +244,8 @@ Two different numbers come out of it, and they answer different questions:
   control with real input events, and follows menus, dialogs, and panes up to
   `--max-depth`. Each rendered control is traced back to the source line that
   created it, so a control the extractor missed is listed rather than ignored.
+  Computer, Chief of Staff, Diff, Flywheel, and Views are switched on for the
+  run, after checking that a default config leaves them off.
 
 ```sh
 ./tools/verify/map.sh extract --explore --filter tasks --out /tmp/map   # one page
@@ -258,6 +260,8 @@ is missing from the map, or when a finding is not in `accepted`. Findings cover
 dead or covered controls, failed requests, console errors, missing accessible
 names, leaked `undefined`/`NaN`, sideways overflow, and dialogs that ignore
 Escape. Fix a finding before accepting it; an accepted entry needs a reason.
+The `App Map` workflow runs the gate for desktop and phone on every push to
+`main`, every pull request, and nightly.
 
 Limits: the run has no agent host, microphone, or native shell, and it cannot
 look inside the sandboxed Computer frame. Agent replies come from fixtures in

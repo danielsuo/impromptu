@@ -253,6 +253,11 @@ function createDiffCommandTransport(client: DiffClientLike, storeBase: string): 
   };
 }
 
+export function base64Bytes(b64: string): Uint8Array {
+  return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+}
+
+/** Runs one `diff.*` command and returns its result, joining results sent in several parts. */
 async function runDiffAgentCommand(
   client: DiffClientLike,
   storeBase: string,
@@ -297,8 +302,18 @@ async function runDiffAgentCommand(
       code: errCode,
     });
   }
+  let data: unknown = outcome.result ?? {};
+  const parts = isObj(data) ? data['result_parts'] : 0;
+  if (isObj(data) && isSafeInt(parts) && parts > 0) {
+    const bytes: Uint8Array[] = [];
+    for (let index = 0; index < parts; index++) {
+      const r = await runDiffAgentCommand(client, storeBase, { op: 'diff.result_part', door: 'read', params: { result_id: asStr(data['result_id']), index }, signal: sig });
+      bytes.push(base64Bytes(isObj(r.data) ? asStr(r.data['data']) : ''));
+    }
+    data = JSON.parse(await new Blob(bytes as BlobPart[]).text());
+  }
   return {
-    data: outcome.result ?? {},
+    data,
     headSeq: outcome.headSeq ?? dispatched.commit.headSeq,
     deduped: Boolean(dispatched.commit.deduplicated),
   };

@@ -87,6 +87,14 @@ imp pkg disable views
 imp up --detach
 ```
 
+Diff shows uncommitted work in one Git repository. Name it in your config file:
+
+```toml
+[plugins.diff]
+enabled = true
+repo_root = "/path/to/your/repo"
+```
+
 ### Examples
 
 ```sh

@@ -8,10 +8,10 @@
 // reset between states. Nothing outside the temporary directory is touched.
 // Runtime: Node.js >= 22.18 (native erasable TypeScript).
 
-import {type ChildProcess, execFileSync, spawn} from 'node:child_process';
-import {copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync} from 'node:fs';
+import {type ChildProcess, spawn} from 'node:child_process';
+import {copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync} from 'node:fs';
 import {createServer, request as httpRequest, type IncomingMessage, type ServerResponse} from 'node:http';
-import {extname, join, resolve} from 'node:path';
+import {join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
 import {allocPort, type SeededHostHooks, type StartedHost} from './map_cdp.ts';
@@ -70,7 +70,9 @@ async function startServer(repoRoot: string, impBin: string, dir: string, plugin
   writeFileSync(
     cfg,
     '[ui]\ndeveloper_mode = true\nuser_name = "tester"\n' +
-      plugins.map((p) => `\n[plugins.${p}]\nenabled = true\n`).join(''),
+      plugins.map((p) => `\n[${p === 'cos' ? 'packages' : 'plugins'}.${p}]\nenabled = true\n`).join('') +
+      // Computer's tools need their allowlist policy, as `imp pkg enable computer` writes it.
+      (plugins.includes('computer') ? '\n[plugins.computer_policy]\nenabled = true\n' : ''),
     {mode: 0o600},
   );
   const env: NodeJS.ProcessEnv = {};
@@ -128,20 +130,22 @@ export function uiPlugins(repoRoot: string): string[] {
     .sort();
 }
 
-const OPTIONAL_SHA = '0123456789abcdef';
+/** Pages that ship switched off until the user enables them. */
+export const OPT_IN_PAGES: readonly string[] = ['computer', 'cos', 'diff', 'flywheel', 'views'];
 
-/**
- * Packages whose UI the `imp` binary does not serve by default (for example
- * Views and Diff). Their pages are added to the plugin list the same way
- * their own browser tests do, so the map covers every page in the tree.
- */
-function optionalPlugins(repoRoot: string, served: ReadonlySet<string>): Array<{name: string; pkgDir: string; manifestEntry: unknown}> {
-  const out = execFileSync(
-    process.env['PYTHON3_BIN']?.trim() || 'python3',
-    [join(repoRoot, 'tools', 'verify', '_visual_checks.py'), 'emit-plugins', '--root', repoRoot, '--sha', OPTIONAL_SHA],
-    {encoding: 'utf8'},
-  );
-  return (JSON.parse(out) as Array<{name: string; pkgDir: string; manifestEntry: unknown}>).filter((p) => !served.has(p.name));
+/** Returns what is wrong with the served pages, given the packages that ship UI. */
+export function pageServingProblems(all: readonly string[], byDefault: ReadonlySet<string>, enabled: ReadonlySet<string>): string[] {
+  return [
+    ...OPT_IN_PAGES.filter((p) => byDefault.has(p)).map((p) => `${p} must be off by default, but a default config serves it`),
+    ...all.filter((p) => !OPT_IN_PAGES.includes(p) && !byDefault.has(p)).map((p) => `${p} is missing from a default config`),
+    ...all.filter((p) => !enabled.has(p)).map((p) => `${p} is not served even when enabled`),
+  ];
+}
+
+async function servedPlugins(port: number): Promise<Set<string>> {
+  const res = await fetch(`http://127.0.0.1:${port}/api/mvp/plugins`);
+  const m = (await res.json()) as {enabled?: Array<{name: string}>};
+  return new Set((m.enabled ?? []).map((p) => p.name));
 }
 
 /** Builds the seeded Store once; workers copy it. */
@@ -155,9 +159,14 @@ export async function buildGoldenStore(repoRoot: string, impBin: string, tmpPare
       createSeededApi(o: Record<string, unknown>): SeedSource;
     };
     const src = seed.createSeededApi({sha: '0123456789abcdef', mvpManifest: {enabled: []}, now});
-    const srv = await startServer(repoRoot, impBin, dir, uiPlugins(repoRoot));
+    const plugins = uiPlugins(repoRoot);
+    const plain = await startServer(repoRoot, impBin, join(dir, 'default'), []);
+    const byDefault = await servedPlugins(plain.port).finally(() => stop(plain.proc));
+    const srv = await startServer(repoRoot, impBin, dir, plugins);
     let owners: Map<string, string>;
     try {
+      const wrong = pageServingProblems(plugins, byDefault, await servedPlugins(srv.port));
+      if (wrong.length > 0) throw new Error(`Wrong pages served: ${wrong.join('; ')}`);
       owners = await seedExploreStore(`http://127.0.0.1:${srv.port}`, src, now);
     } finally {
       await stop(srv.proc);
@@ -178,7 +187,8 @@ export function distFileForUrl(repoRoot: string, path: string): string | null {
   let cands: string[] = [];
   let base = web;
   if (plug) {
-    base = join(repoRoot, 'packages', plug[1]!);
+    // The `agents` package lives at the repository root.
+    base = plug[1] === 'agents' ? join(repoRoot, 'agent') : join(repoRoot, 'packages', plug[1]!);
     cands = [resolve(base, plug[2]!)];
   } else {
     const m = /^\/assets\/[0-9a-f]{16}\/ui\/(theme|core|components|shell)\/(.+)\.js$/.exec(path);
@@ -230,12 +240,6 @@ export async function startStoreHost(
     dirty = true;
     spare ??= load();
     spare.catch(() => {});
-  };
-  const shipped = (await (await fetch(`http://127.0.0.1:${srv.port}/api/mvp/plugins`)).json()) as {enabled?: Array<{name: string}>};
-  const extra = optionalPlugins(repoRoot, new Set((shipped.enabled ?? []).map((p) => p.name)));
-  const withExtra = (json: string): string => {
-    const m = JSON.parse(json) as {enabled?: unknown[]};
-    return JSON.stringify({...m, enabled: [...(m.enabled ?? []), ...extra.map((p) => p.manifestEntry)]}).replace(/</g, '\\u003c');
   };
 
   const forward = (req: IncomingMessage, res: ServerResponse, body: Buffer, patch?: (raw: Buffer, head: Record<string, unknown>) => Promise<Buffer>): void => {
@@ -320,27 +324,6 @@ export async function startStoreHost(
         res.end(js);
         return;
       }
-      const opt = new RegExp(`^/plugin-assets/([a-z0-9_-]+)/${OPTIONAL_SHA}/(ui/.+)$`).exec(path);
-      const owner = opt && extra.find((p) => p.name === opt[1]);
-      if (owner) {
-        const file = resolve(owner.pkgDir, opt[2]!);
-        if (!file.startsWith(`${owner.pkgDir}/`) || !existsSync(file)) {
-          res.writeHead(404);
-          res.end();
-          return;
-        }
-        const type = {'.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml'}[extname(file)];
-        res.writeHead(200, {'content-type': type ?? 'application/octet-stream', 'cache-control': 'max-age=86400, immutable'});
-        res.end(readFileSync(file));
-        return;
-      }
-      if (path === '/api/mvp/plugins') {
-        forward(req, res, body, async (raw, head) => {
-          delete head['etag'];
-          return Buffer.from(withExtra(raw.toString('utf8')));
-        });
-        return;
-      }
       if (path === '/' || path === '/index.html') {
         forward(req, res, body, async (raw, head) => {
           // The app's own CSP pins the bundled import map, which is replaced.
@@ -355,7 +338,6 @@ export async function startStoreHost(
           return Buffer.from(
             html
               .replace(/<link rel="modulepreload"[^>]*>/g, '')
-              .replace(/(<script[^>]*id="imp-mvp-plugins"[^>]*>)([\s\S]*?)<\/script>/, (_all, open: string, json: string) => `${open}${withExtra(json)}</script>`)
               // Normally attached by the lazy component chunk.
               .replace(/(<link[^>]*\/ui\/bundle\.css[^>]*>)/, `$1<link rel="stylesheet" href="${ui}/components-extra.css" data-imp-ui-extra-bundle="1">`)
               .replace(/(<script type="importmap"[^>]*>)[\s\S]*?<\/script>/, (_all, open: string) => `${open}${JSON.stringify({imports})}</script>`),
