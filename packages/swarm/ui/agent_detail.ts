@@ -140,6 +140,8 @@ export interface AgentDetailModel {
   readonly historicalOnly: boolean;
   readonly isHuman?: boolean;
   readonly isSelf?: boolean;
+  readonly displayName?: string;
+  readonly bio?: string;
   readonly isPool?: boolean;
   readonly poolLifecycle?: RolePoolLifecycle;
   readonly poolCommand?: string;
@@ -951,7 +953,16 @@ export function createAgentDetailView(
   metaEl.className = 'swarm-agent-detail-meta';
   metaEl.dataset['part'] = 'meta';
 
-  summary.append(nameRow, metaEl);
+  const bioEl = doc.createElement('p');
+  bioEl.className = 'swarm-agent-detail-meta';
+  bioEl.dataset['part'] = 'bio';
+  if (bioEl.style) {
+    bioEl.style.whiteSpace = 'pre-line';
+    bioEl.style.overflowWrap = 'anywhere';
+  }
+  bioEl.hidden = true;
+
+  summary.append(nameRow, metaEl, bioEl);
 
   let currentActiveTarget: AgentNavTarget | null = null;
   const activeEl = doc.createElement('p');
@@ -1151,11 +1162,15 @@ export function createAgentDetailView(
     loader.sync(bodyLoad, workingSec.sec);
     loader.setState({ hasContent: true, loading: bodyLoad, offlineEmpty: false, hasFilter: false });
 
-    if (avatar.name !== m.id) avatar.name = m.id;
+    const wantAvName = (isHuman && m.displayName) || m.id;
+    if (avatar.name !== wantAvName) avatar.name = wantAvName;
     if (m.avatar && avatar.src !== m.avatar) avatar.src = m.avatar;
     else if (!m.avatar && avatar.src) avatar.src = '';
     const wantAvStatus = isHuman ? undefined : m.avatarStatus;
     if (avatar.status !== wantAvStatus) avatar.status = wantAvStatus;
+    const wantBio = isHuman ? (m.bio ?? '').trim() : '';
+    bioEl.hidden = !wantBio;
+    if (bioEl.textContent !== wantBio) bioEl.textContent = wantBio;
 
     const handle = `@${m.id}`;
     if (nameEl.textContent !== handle) {

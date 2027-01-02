@@ -1552,3 +1552,218 @@ async fn composite_read_authorizer_enforces_can_read_target_and_fails_closed() {
         }
     }
 }
+
+#[tokio::test]
+async fn human_profile_commit_http_self_only_403_and_validation_400() {
+    use impromptu_store::backend::canonical_store_members_table_spec;
+    use impromptu_store::{SqlVal, StoreBackendExt};
+    use std::collections::BTreeMap;
+
+    let http = client();
+    let sha = "c".repeat(64);
+    let post_commit = |base: String, tok: &'static str, body: Value| {
+        let http = http.clone();
+        async move {
+            http.post(format!("{base}/api/v1/commit"))
+                .bearer_auth(tok)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    // (1) Solo S=1: `human:owner` can create and patch their own profile, invalid values return 400.
+    let solo_backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    let solo_store = Store::from_backend(Arc::clone(&solo_backend));
+    solo_store.seed_owner("human:owner").unwrap();
+    let solo_auth = Arc::new(DigestTokenAuthBackend::new("inst-prof-solo"));
+    solo_auth
+        .insert(
+            "tok-owner",
+            TokenGrant::bearer(Principal::parse("human:owner").unwrap(), AuthScope::Owner),
+        )
+        .unwrap();
+    let solo_handle = spawn(
+        StoreHttpServer::builder(solo_backend)
+            .auth_backend(solo_auth)
+            .build()
+            .unwrap(),
+    )
+    .await;
+    let solo_base = solo_handle.base_url();
+
+    let ok_solo = post_commit(
+        solo_base.clone(),
+        "tok-owner",
+        json!({
+            "preconditions": [{ "NodeVersion": { "id": "human:owner", "expected": 0 } }],
+            "ops": [{
+                "PutNode": {
+                    "id": "human:owner",
+                    "tags": ["actor", "human"],
+                    "owner": "human:owner",
+                    "body": {
+                        "display_name": "Alex Rivera",
+                        "handle": "alex",
+                        "title": "Engineer",
+                        "bio": "Hello\nworld",
+                        "avatar": format!("/stores/default/api/v1/blobs/{sha}"),
+                    }
+                }
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(ok_solo.status(), StatusCode::OK, "{}", ok_solo.text().await.unwrap());
+
+    for bad_patch in [
+        json!({ "display_name": "" }),
+        json!({ "display_name": "   " }),
+        json!({ "display_name": "x".repeat(129) }),
+        json!({ "handle": "BAD" }),
+        json!({ "handle": "a--b" }),
+        json!({ "title": "x".repeat(129) }),
+        json!({ "bio": "x".repeat(501) }),
+        json!({ "avatar": "javascript:alert(1)" }),
+        json!({ "avatar": format!("https://example.test/api/v1/blobs/{sha}") }),
+    ] {
+        let resp = post_commit(
+            solo_base.clone(),
+            "tok-owner",
+            json!({
+                "ops": [{
+                    "PatchNode": {
+                        "id": "human:owner",
+                        "patch": bad_patch,
+                        "actor": "human:owner",
+                    }
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_patch}");
+    }
+    solo_handle.shutdown().await.unwrap();
+
+    // (2) Shared S>=2: Alice (owner), Carol (admin), Bob (member), Dave (guest), worker (agent).
+    let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    backend.ensure_table_spec(&canonical_store_members_table_spec()).unwrap();
+    for (p, role) in [
+        ("human:alice", "owner"),
+        ("human:carol", "admin"),
+        ("human:bob", "member"),
+        ("human:dave", "guest"),
+    ] {
+        backend
+            .commit(
+                &[],
+                &[CommitOp::TablePut {
+                    table: "store_members".into(),
+                    pk: SqlVal::Text(p.into()),
+                    values: BTreeMap::from([
+                        ("principal".into(), SqlVal::Text(p.into())),
+                        ("role".into(), SqlVal::Text(role.into())),
+                        ("status".into(), SqlVal::Text("active".into())),
+                        ("joined_at_ms".into(), SqlVal::Int(1)),
+                        ("updated_at_ms".into(), SqlVal::Int(1)),
+                    ]),
+                    actor: "store".into(),
+                    silent: false,
+                }],
+            )
+            .unwrap();
+    }
+    let auth = Arc::new(DigestTokenAuthBackend::new("inst-prof-shared"));
+    for (tok, principal, scope) in [
+        ("tok-alice", "human:alice", AuthScope::Owner),
+        ("tok-carol", "human:carol", AuthScope::Peer),
+        ("tok-bob", "human:bob", AuthScope::Peer),
+        ("tok-dave", "human:dave", AuthScope::ReadOnly),
+        ("tok-worker", "agent:w1", AuthScope::Peer),
+    ] {
+        auth.insert(tok, TokenGrant::bearer(Principal::parse(principal).unwrap(), scope))
+            .unwrap();
+    }
+    let handle = spawn(
+        StoreHttpServer::builder(Arc::clone(&backend))
+            .auth_backend(auth)
+            .build()
+            .unwrap(),
+    )
+    .await;
+    let base = handle.base_url();
+
+    // Alice and Bob can each create/update their own profile.
+    for (tok, who, name) in [
+        ("tok-alice", "human:alice", "Alice Chen"),
+        ("tok-bob", "human:bob", "Bob Patel"),
+    ] {
+        let resp = post_commit(
+            base.clone(),
+            tok,
+            json!({
+                "preconditions": [{ "NodeVersion": { "id": who, "expected": 0 } }],
+                "ops": [{
+                    "PutNode": {
+                        "id": who,
+                        "tags": ["actor", "human"],
+                        "owner": who,
+                        "body": { "display_name": name }
+                    }
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "{who}: {}", resp.text().await.unwrap());
+    }
+
+    // Every non-self caller (Member, Admin, Owner, Guest, agent) gets 403 trying to mutate
+    // another user's profile; Guest also gets 403 on self.
+    for (tok, actor, target) in [
+        ("tok-bob", "human:bob", "human:alice"),
+        ("tok-carol", "human:carol", "human:alice"),
+        ("tok-alice", "human:alice", "human:bob"),
+        ("tok-dave", "human:dave", "human:alice"),
+        ("tok-dave", "human:dave", "human:dave"),
+        ("tok-worker", "agent:w1", "human:alice"),
+    ] {
+        let resp = post_commit(
+            base.clone(),
+            tok,
+            json!({
+                "ops": [{
+                    "PatchNode": {
+                        "id": target,
+                        "patch": { "display_name": "Overwritten" },
+                        "actor": actor,
+                    }
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{actor} -> {target}");
+    }
+
+    // Owner Alice also cannot wipe Bob's profile via PutNode, while Bob's & Alice's names remain intact.
+    let wipe = post_commit(
+        base.clone(),
+        "tok-alice",
+        json!({
+            "ops": [{
+                "PutNode": {
+                    "id": "human:bob",
+                    "tags": ["actor", "human"],
+                    "owner": "human:bob",
+                    "body": {}
+                }
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(wipe.status(), StatusCode::FORBIDDEN);
+    assert_eq!(backend.node_get("human:alice").unwrap().unwrap().body["display_name"], "Alice Chen");
+    assert_eq!(backend.node_get("human:bob").unwrap().unwrap().body["display_name"], "Bob Patel");
+
+    handle.shutdown().await.unwrap();
+}

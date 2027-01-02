@@ -128,7 +128,9 @@ import type {
   ProviderSetupOverview,
   UpdatePolicy,
 } from './provider_onboarding';
+import { resolveMessageAuthorProfile, watchDocumentAuthorProfiles } from '@imp/components/message_helpers';
 import type { CloudLauncherStep, CloudSettingsAction, CloudSettingsApi, MountedCloudSettings } from './cloud_launcher';
+import type { MountedProfileSettings, ProfileSettingsApi } from './profile_settings';
 import type { MountedSpacesSettings, SpacesSettingsApi } from './spaces_settings';
 import type { MountedVersionsSection, VersionsApi, VersionsModule, WorkbenchVersionsOptions } from './versions';
 
@@ -2517,6 +2519,40 @@ const NAVIGATION_SECTION_ALIASES: ReadonlySet<string> = new Set([
   'ui.nav_rail',
 ]);
 export const CONFIG_NOTICES_SECTION_ID = 'config-notices';
+export const PROFILE_SECTION_ID = 'profile';
+const PROFILE_SECTION_ALIASES: ReadonlySet<string> = new Set([
+  PROFILE_SECTION_ID,
+  'account',
+  'identity',
+  'user-profile',
+]);
+
+export function matchesProfileFilter(
+  query: string,
+  modifiedOnly: boolean,
+  sectionFilter = '',
+  displayName = '',
+): boolean {
+  if (modifiedOnly) return false;
+  const sec = sectionFilter.trim().toLowerCase();
+  if (sec && !PROFILE_SECTION_ALIASES.has(sec) && sec !== 'general') {
+    return false;
+  }
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  if ('profile account identity display name username handle bio title avatar photo principal'.includes(q)) {
+    return true;
+  }
+  return Boolean(displayName) && displayName.toLowerCase().includes(q);
+}
+
+export interface WorkbenchProfileSettingsOptions {
+  readonly api?: ProfileSettingsApi;
+  readonly getViewer?: () => string;
+  readonly getPrincipal?: () => string;
+  readonly getStoreId?: () => string | undefined;
+}
+
 export const SPACES_SECTION_ID = 'spaces';
 const SPACES_SECTION_ALIASES: ReadonlySet<string> = new Set([
   SPACES_SECTION_ID,
@@ -2867,6 +2903,7 @@ export interface WorkbenchSettingsOptions {
   readonly offlineShell?: WorkbenchOfflineShellOptions;
   readonly offlineStorage?: WorkbenchOfflineStorageOptions;
   readonly notifications?: WorkbenchNotificationsOptions;
+  readonly profile?: WorkbenchProfileSettingsOptions | false;
   readonly spaces?: WorkbenchSpacesSettingsOptions;
   readonly cloud?: WorkbenchCloudSettingsOptions | false;
   readonly permissions?: WorkbenchPermissionsOptions | false;
@@ -3139,6 +3176,7 @@ const VERSIONS_EXCLUDED_SECTIONS = new Set([
   'appearance', 'ui',
   ...PROVIDER_EXPLICIT_SECTIONS,
   ...REMOTE_ACCESS_SECTION_ALIASES,
+  ...PROFILE_SECTION_ALIASES,
   ...SPACES_SECTION_ALIASES,
   ...CLOUD_SECTION_ALIASES,
   ...PERMISSIONS_SECTION_ALIASES,
@@ -3152,6 +3190,7 @@ const PROVIDER_EXCLUDED_SECTIONS = new Set([
   'ui',
   ...VERSIONS_EXPLICIT_SECTIONS,
   ...REMOTE_ACCESS_SECTION_ALIASES,
+  ...PROFILE_SECTION_ALIASES,
   ...SPACES_SECTION_ALIASES,
   ...CLOUD_SECTION_ALIASES,
   ...PERMISSIONS_SECTION_ALIASES,
@@ -3161,6 +3200,7 @@ const PROVIDER_EXCLUDED_SECTIONS = new Set([
   CONFIG_NOTICES_SECTION_ID, 'notices', 'warnings', 'unmodeled',
 ]);
 const DISC_KEY_DEVICES = 'cat:paired-devices';
+const DISC_KEY_PROFILE = 'cat:profile';
 const DISC_KEY_SPACES = 'cat:spaces';
 const DISC_KEY_CLOUD = 'cat:cloud';
 const DISC_KEY_PERMISSIONS = 'cat:permissions';
@@ -3537,6 +3577,14 @@ export function buildSettingsSearchItems(
 }
 
 const SETTINGS_EDITOR_CSS = `@layer widgets {
+  [data-section-id='profile'] > .imp-wb-disc-head .imp-wb-disc-cue[data-part='disc-status'] {
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    max-inline-size: 55%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   body[data-wb-settings-head='1'] > .imp-toast-region {
     inset-block-start: calc(var(--imp-space-1) + max(var(--_toast-t, 0px), var(--imp-inset-top), var(--_wb-settings-head-b, 0px)));
     inset-inline-start: calc(var(--imp-space-4) + var(--_s, 0px));
@@ -5928,6 +5976,38 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   let versionsCtrl: MountedVersionsSection | null = null;
   let versionsLoading: Promise<MountedVersionsSection | null> | null = null;
 
+  const profileCfg = opts.profile === false ? null : (opts.profile ?? null);
+  const hasProfile = Boolean(profileCfg && (profileCfg.api || boundClient));
+  const profileSection = doc.createElement('section');
+  profileSection.id = PROFILE_SECTION_ID;
+  profileSection.className = 'imp-wb-settings-cat';
+  profileSection.hidden = !hasProfile;
+  profileSection.dataset['part'] = 'profile';
+  profileSection.dataset['sectionId'] = PROFILE_SECTION_ID;
+  const profileDisc = hasProfile
+    ? createSettingsDisclosure(doc, {
+        host: profileSection,
+        key: DISC_KEY_PROFILE,
+        level: 1,
+        title: 'Profile',
+        onBeforeCollapse: anchorStickyCollapse,
+        onToggle: (next) => {
+          setDiscOpen(DISC_KEY_PROFILE, next);
+          syncProfile();
+          measureSticky();
+        },
+        signal: opts.signal,
+      })
+    : null;
+  let profileCtrl: MountedProfileSettings | null = null;
+  let profileLoading: Promise<MountedProfileSettings | null> | null = null;
+  let profileCueOverride: string | null = null;
+  if (hasProfile) {
+    watchDocumentAuthorProfiles(doc, () => {
+      if (!opts.signal.aborted) syncProfileCue();
+    }, opts.signal);
+  }
+
   const hasSpaces = Boolean(opts.spaces);
   const spacesSection = doc.createElement('section');
   spacesSection.id = SPACES_SECTION_ID;
@@ -6191,7 +6271,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     schedStickyMeasure();
   };
 
-  const tailSections: HTMLElement[] = [];
+  const tailSections: HTMLElement[] = [profileSection];
   if (navigationSection) tailSections.push(navigationSection);
   tailSections.push(permissionsSection, spacesSection, cloudSection);
   if (notificationsSection) tailSections.push(notificationsSection);
@@ -11410,6 +11490,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     modBtn.setAttribute('aria-pressed', modOnly ? 'true' : 'false');
     syncFilterScope();
     renderDevices(false);
+    syncProfile();
     syncPermissions();
     syncSpaces();
     syncCloud();
@@ -11690,7 +11771,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       clearLazySections();
       invalidatedPaths.clear();
       content.replaceChildren();
-      if (isDevicesSectionVisible() || !permissionsSection.hidden || !spacesSection.hidden || !cloudSection.hidden || !versionsSection.hidden || !providersSection.hidden || (navigationSection !== null && !navigationSection.hidden) || (notificationsSection !== null && !notificationsSection.hidden) || (offlineShellSection !== null && !offlineShellSection.hidden) || !noticesSection.hidden) {
+      if (isDevicesSectionVisible() || !profileSection.hidden || !permissionsSection.hidden || !spacesSection.hidden || !cloudSection.hidden || !versionsSection.hidden || !providersSection.hidden || (navigationSection !== null && !navigationSection.hidden) || (notificationsSection !== null && !notificationsSection.hidden) || (offlineShellSection !== null && !offlineShellSection.hidden) || !noticesSection.hidden) {
         content.hidden = true;
         delete content.dataset['empty'];
         return;
@@ -12382,6 +12463,82 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       providersDisc.setCues({});
     }
   }
+  function readProfileCueName(): string {
+    if (profileCueOverride !== null) return profileCueOverride;
+    const ref = profileCfg?.getPrincipal?.()?.trim() || profileCfg?.getViewer?.()?.trim() || 'human:owner';
+    return resolveMessageAuthorProfile(doc, ref)?.displayName ?? '';
+  }
+
+  function syncProfileCue(): void {
+    if (!profileDisc) return;
+    const name = readProfileCueName();
+    profileDisc.setCues(name ? { status: name } : {});
+  }
+
+  function ensureProfile(): Promise<MountedProfileSettings | null> {
+    if (profileCtrl) return Promise.resolve(profileCtrl);
+    if (!hasProfile || !profileDisc || !profileCfg || opts.signal.aborted) {
+      return Promise.resolve(null);
+    }
+    if (!profileLoading) {
+      const cfg = profileCfg;
+      profileLoading = import('./profile_settings.js')
+        .then((mod) => {
+          if (opts.signal.aborted) return null;
+          const api = cfg.api ?? (boundClient
+            ? mod.createDirectProfileSettingsApi(boundClient, {
+                ...(cfg.getStoreId ? { getStoreId: cfg.getStoreId } : {}),
+              })
+            : null);
+          if (!api) return null;
+          profileCtrl = mod.mountProfileSettings(profileDisc.panel, {
+            api,
+            ...(cfg.getViewer ? { getViewer: cfg.getViewer } : {}),
+            isOffline: () => opts.offline?.peek() === true || opts.syncPhase?.peek() === 'offline',
+            onCues: (cues) => {
+              profileCueOverride = cues.status ?? '';
+              syncProfileCue();
+            },
+            onLayout: schedStickyMeasure,
+            signal: opts.signal,
+          });
+          profileCtrl.sync(profileDisc.isOpen());
+          schedStickyMeasure();
+          return profileCtrl;
+        })
+        .catch(() => {
+          profileLoading = null;
+          if (!opts.signal.aborted && profileDisc.isOpen()) {
+            setDiscPlaceholder(profileDisc, 'Could not load profile settings.');
+          }
+          return null;
+        });
+    }
+    return profileLoading;
+  }
+
+  function syncProfile(): void {
+    if (!hasProfile || !profileDisc || opts.signal.aborted) {
+      profileSection.hidden = true;
+      return;
+    }
+    const visible = matchesProfileFilter(
+      opts.query.peek(),
+      opts.modifiedOnly.peek(),
+      opts.section.peek(),
+      readProfileCueName(),
+    );
+    profileSection.hidden = !visible;
+    syncProfileCue();
+    const open = visible && isDiscOpen(DISC_KEY_PROFILE);
+    profileDisc.setOpen(open);
+    if (profileCtrl) {
+      profileCtrl.sync(open);
+    } else if (open) {
+      void ensureProfile();
+    }
+  }
+
   function ensureSpaces(): Promise<MountedSpacesSettings | null> {
     if (spacesCtrl) return Promise.resolve(spacesCtrl);
     if (!hasSpaces || !spacesDisc || !opts.spaces || opts.signal.aborted) {
@@ -12633,6 +12790,9 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     else providersDisc?.setCues({});
     if (cloudCtrl) cloudCtrl.reset();
     else cloudDisc?.setCues({});
+    if (profileCtrl) profileCtrl.reset();
+    else profileDisc?.setCues({});
+    profileCueOverride = null;
     resetPermissions();
     resetNotifications();
     resetOfflineStorage();

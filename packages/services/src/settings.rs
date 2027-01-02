@@ -6,13 +6,16 @@ mod scopes;
 pub(crate) use scopes::is_admin_editable_store_settings_body;
 pub use scopes::{
     classify_setting_scope, merge_scoped_settings_layers, patch_store_settings, patch_user_prefs,
-    read_store_settings, read_user_prefs, require_host_operator, require_host_operator_context,
-    resolve_effective_settings, user_prefs_node_id, ChannelAclInput, EffectiveSettingsView,
-    ScopedSettingsError, SettingScope, SettingsScope, StoreSettingsAccess, StoreSettingsView,
-    UserNavRailPrefs, UserNotificationPrefs, UserPrefs, UserPrefsView, UserShortcutPrefs,
-    MAX_STORE_SETTINGS_BYTES, MAX_USER_PREFS_BYTES, STORE_SETTINGS_NODE_ID,
-    STORE_SETTINGS_TAG_KIND_POLICY, USER_PREFS_STATE_KEY, USER_PREFS_TAG_STATE,
-    USER_PREFS_TAG_VISIBILITY_SELF,
+    patch_user_profile, read_store_settings, read_user_prefs, read_user_profile,
+    require_host_operator, require_host_operator_context, resolve_effective_settings,
+    user_prefs_node_id, ChannelAclInput, EffectiveSettingsView, ScopedSettingsError, SettingScope,
+    SettingsScope, StoreSettingsAccess, StoreSettingsView, UserNavRailPrefs,
+    UserNotificationPrefs, UserPrefs, UserPrefsView, UserProfile, UserProfileView,
+    UserShortcutPrefs, MAX_PROFILE_AVATAR_BYTES, MAX_PROFILE_BIO_CHARS,
+    MAX_PROFILE_DISPLAY_NAME_CHARS, MAX_PROFILE_HANDLE_BYTES, MAX_PROFILE_TITLE_CHARS,
+    MAX_STORE_SETTINGS_BYTES, MAX_USER_PREFS_BYTES, MAX_USER_PROFILE_BYTES,
+    STORE_SETTINGS_NODE_ID, STORE_SETTINGS_TAG_KIND_POLICY, USER_PREFS_STATE_KEY,
+    USER_PREFS_TAG_STATE, USER_PREFS_TAG_VISIBILITY_SELF,
 };
 
 use impromptu_core::redact::{

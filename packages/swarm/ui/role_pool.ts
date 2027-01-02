@@ -936,6 +936,9 @@ export function projectHumanDetail(input: ProjectHumanDetailInput): AgentDetailM
   };
 
   let displayName = '';
+  let profileHandle = '';
+  let actorTitle = '';
+  let bio = '';
   let avatar = '';
   let actorRole = '';
   let actorSeenMs: number | null = null;
@@ -956,6 +959,9 @@ export function projectHumanDetail(input: ProjectHumanDetailInput): AgentDetailM
     const b = n.body;
     const meta = isObj(b['meta']) ? b['meta'] : null;
     displayName ||= asStr(b['display_name'] ?? b['displayName'] ?? b['name'] ?? meta?.['name']);
+    profileHandle ||= asStr(b['handle']);
+    actorTitle ||= asStr(b['title']);
+    bio ||= asStr(b['bio']);
     avatar ||= asStr(b['avatar'] ?? meta?.['avatar']);
     actorRole ||= asStr(b['role'] ?? meta?.['role']) || tagValue(n.tags, 'role:');
     const seen = parseTs(b['heartbeat_ms'] ?? meta?.['heartbeat_ms'] ?? b['last_seen_ms']) ?? (n.updated_at > 0 ? n.updated_at : null);
@@ -1108,13 +1114,16 @@ export function projectHumanDetail(input: ProjectHumanDetailInput): AgentDetailM
     ? Math.max(actorSeenMs, latestMsgMs)
     : (latestMsgMs ?? actorSeenMs);
   const cleanName = displayName && displayName.toLowerCase() !== id.toLowerCase() ? displayName : '';
+  const cleanHandle = profileHandle && profileHandle.toLowerCase() !== id.toLowerCase() ? profileHandle : '';
   const aliasList = Array.from(aliases);
   return enrichHumanDetail({
     ...base('not-found'),
     kind: 'ready',
     avatar,
-    role: [cleanName, `human:${id}`].filter(Boolean).join(' · '),
-    host: [actorRole, aliasList.length > 0 ? `alias ${aliasList.join(', ')}` : ''].filter(Boolean).join(' · '),
+    ...(cleanName ? { displayName: cleanName } : {}),
+    ...(bio ? { bio } : {}),
+    role: [cleanName, cleanHandle ? `@${cleanHandle}` : '', `human:${id}`].filter(Boolean).join(' · '),
+    host: [actorTitle, actorRole, aliasList.length > 0 ? `alias ${aliasList.join(', ')}` : ''].filter(Boolean).join(' · '),
     lastSeenMs,
     workingOn: workingOn.slice(0, maxItems),
     activity: history.slice(0, maxItems),

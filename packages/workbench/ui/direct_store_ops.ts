@@ -1266,7 +1266,8 @@ function sameRawNavRail(a: Record<string, unknown> | null, b: Record<string, unk
   return true;
 }
 
-async function resolveDirectHumanAuth(
+/** Resolves the authenticated `human:*` principal and `read_only` flag from `/api/auth/status`. */
+export async function resolveDirectHumanAuth(
   client: ImpClient,
   binding: DirectStoreBinding,
   storeId?: string,

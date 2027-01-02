@@ -112,6 +112,7 @@ export type {
   WorkbenchOfflineShellOptions,
   WorkbenchOfflineStorageOptions,
   WorkbenchOfflineStorageSnapshot,
+  WorkbenchProfileSettingsOptions,
   WorkbenchSettingsApi,
   WorkbenchSettingsOptions,
   WorkbenchSpacesSettingsOptions,

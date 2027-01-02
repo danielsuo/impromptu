@@ -468,6 +468,26 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
       },
     });
 
+    const openSettingsSection = (section: string): void => {
+      const applyLocal = (): void => {
+        const win = doc.defaultView;
+        if (!win) return;
+        try {
+          const url = new URL(win.location.href);
+          url.searchParams.set('view', 'settings');
+          url.searchParams.set('section', section);
+          for (const k of ['agent', 'human', 'focus']) url.searchParams.delete(k);
+          win.history.pushState(win.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+        } catch { /* opaque/non-history environment */ }
+      };
+      const args = { view: 'settings', section, agent: '', human: '', focus: '' };
+      let p: Promise<Awaited<ReturnType<typeof ctx.dispatch>>>;
+      try { p = Promise.resolve(untrack(() => ctx.dispatch('workbench.navigate', args))); }
+      catch (err) { p = Promise.reject(err); }
+      void p.then((res) => { if (!res || (!res.ok && res.code === 'E_NOT_FOUND')) applyLocal(); }).catch(applyLocal);
+      if (doc.defaultView) doc.dispatchEvent(new CustomEvent('imp-navigate', { bubbles: true, detail: args }));
+    };
+
     const crud = createAgentCrudController(doc, sig, {
       api,
       isOffline,
@@ -481,25 +501,7 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
       onInspect: openAgentDetail,
       onMention: mentionAgent,
       onOpenQuota: openModelQuota,
-      onOpenProviders: () => {
-        const applyLocal = (): void => {
-          const win = doc.defaultView;
-          if (!win) return;
-          try {
-            const url = new URL(win.location.href);
-            url.searchParams.set('view', 'settings');
-            url.searchParams.set('section', 'providers');
-            for (const k of ['agent', 'human', 'focus']) url.searchParams.delete(k);
-            win.history.pushState(win.history.state, '', `${url.pathname}${url.search}${url.hash}`);
-          } catch { /* opaque/non-history environment */ }
-        };
-        const args = { view: 'settings', section: 'providers', agent: '', human: '', focus: '' };
-        let p: Promise<Awaited<ReturnType<typeof ctx.dispatch>>>;
-        try { p = Promise.resolve(untrack(() => ctx.dispatch('workbench.navigate', args))); }
-        catch (err) { p = Promise.reject(err); }
-        void p.then((res) => { if (!res || (!res.ok && res.code === 'E_NOT_FOUND')) applyLocal(); }).catch(applyLocal);
-        if (doc.defaultView) doc.dispatchEvent(new CustomEvent('imp-navigate', { bubbles: true, detail: args }));
-      },
+      onOpenProviders: () => openSettingsSection('providers'),
       getLifecycleMenuItems: (agent) =>
         lifecycle.menuItems(resolveRosterLifecycle(agent.isPool ? agent.nodeId : agent.id, viewModel.peek())),
     });
@@ -610,7 +612,7 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
       onMessage: mentionAgent,
       onOpenModel: openModelQuota,
       onOpenTarget: openDetailTarget,
-      onOpenSettings: () => { navigateSwarm(doc, bus, ctx, { view: 'settings', agent: '', human: '', focus: '' }); },
+      onOpenSettings: () => openSettingsSection('profile'),
       onOpenAgent: openAgentDetail,
       onOpenHuman: openHumanDetail,
       getProfileContext,

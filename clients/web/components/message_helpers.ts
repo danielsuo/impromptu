@@ -383,28 +383,239 @@ export function attachSurfaceLongPress(
 }
 
 const GENERIC_HUMAN_AUTHOR_RE = /^(?:human|owner|local|user|you)$/i;
+const NON_HUMAN_AUTHOR_PFX_RE = /^(?:agent|system|store|role|node):/i;
+const PROFILE_BLOB_MARKER = '/api/v1/blobs/';
+const PROFILE_BLOB_HEX_RE = /^[0-9a-f]{64}$/i;
+const PROFILE_PATH_SEG_RE = /^[A-Za-z0-9._-]+$/;
+const MAX_PROFILE_AVATAR_LEN = 256;
+
+/** Editable display profile projected from a canonical `human:<id>` actor node. */
+export interface AuthorProfile {
+  readonly displayName?: string;
+  readonly handle?: string;
+  readonly title?: string;
+  readonly bio?: string;
+  readonly avatar?: string;
+  readonly version?: number;
+}
+
+/** Minimal actor-node shape accepted by {@link syncDocumentAuthorProfiles}. */
+export interface AuthorProfileNodeLike {
+  readonly id: string;
+  readonly tags?: readonly string[];
+  readonly body?: Readonly<Record<string, unknown>>;
+  readonly version?: number;
+  readonly deleted?: boolean;
+}
+
+interface AuthorOverride {
+  readonly profile: AuthorProfile | null;
+  readonly minVersion: number;
+}
+
+interface DocAuthorState {
+  base: Map<string, AuthorProfile>;
+  overrides: Map<string, AuthorOverride>;
+  ownerAlias: string;
+  sig: string;
+  listeners: Set<() => void>;
+}
+
+const docAuthors = new WeakMap<Document, DocAuthorState>();
+
+const cleanAuthorHandle = (v: string): string =>
+  v.trim().replace(/^@+/, '').split('@')[0]!.toLowerCase().replace(/[^a-z0-9._-]/g, '');
+
+const trimOpt = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+
+/** Returns `true` iff `raw` is a same-origin Store blob path matching CSP `img-src 'self'`. */
+export function isSafeProfileAvatarPath(raw: string): boolean {
+  if (typeof raw !== 'string' || !raw || raw.length > MAX_PROFILE_AVATAR_LEN || raw !== raw.trim()) return false;
+  const idx = raw.lastIndexOf(PROFILE_BLOB_MARKER);
+  if (idx < 0) return false;
+  const digest = raw.slice(idx + PROFILE_BLOB_MARKER.length);
+  if (!PROFILE_BLOB_HEX_RE.test(digest)) return false;
+  const prefix = raw.slice(0, idx);
+  if (!prefix) return true;
+  if (!prefix.startsWith('/')) return false;
+  const segs = prefix.slice(1).split('/');
+  return segs.length >= 2
+    && segs[segs.length - 2] === 'stores'
+    && segs.every((seg) => seg !== '.' && seg !== '..' && PROFILE_PATH_SEG_RE.test(seg));
+}
+
+function getDocAuthorState(doc: Document): DocAuthorState {
+  let st = docAuthors.get(doc);
+  if (!st) {
+    st = { base: new Map(), overrides: new Map(), ownerAlias: '', sig: '', listeners: new Set() };
+    docAuthors.set(doc, st);
+  }
+  return st;
+}
+
+function encodeProfile(p: AuthorProfile | null | undefined): string {
+  if (!p) return '';
+  return `${p.displayName ?? ''}\x01${p.handle ?? ''}\x01${p.title ?? ''}\x01${p.bio ?? ''}\x01${p.avatar ?? ''}\x01${p.version ?? ''}`;
+}
+
+function flushDocAuthors(st: DocAuthorState): void {
+  const keys = new Set<string>([...st.base.keys(), ...st.overrides.keys()]);
+  const parts: string[] = [st.ownerAlias];
+  for (const k of Array.from(keys).sort()) {
+    const eff = st.overrides.has(k) ? st.overrides.get(k)!.profile : st.base.get(k);
+    if (eff) parts.push(`${k}\x02${encodeProfile(eff)}`);
+  }
+  const nextSig = parts.join('\x03');
+  if (nextSig === st.sig) return;
+  st.sig = nextSig;
+  for (const fn of Array.from(st.listeners)) fn();
+}
+
+/**
+ * Syncs the Document-scoped human author profile map from live `actor` nodes.
+ * `ownerAlias` binds a non-generic viewer handle (e.g. `[ui].user_name`) to `human:owner`
+ * only on solo Stores or when the authenticated principal is `human:owner`.
+ */
+export function syncDocumentAuthorProfiles(
+  doc: Document,
+  nodes: readonly AuthorProfileNodeLike[],
+  ownerAlias = '',
+): void {
+  const next = new Map<string, AuthorProfile>();
+  const seenVersions = new Map<string, number>();
+  for (const n of nodes) {
+    if (!n || n.deleted || typeof n.id !== 'string' || !n.id.startsWith('human:')) continue;
+    if (n.tags && (n.tags.includes('message') || n.tags.includes('task') || n.tags.includes('goal'))) continue;
+    const key = cleanAuthorHandle(n.id.slice(6));
+    if (!key) continue;
+    const ver = typeof n.version === 'number' && Number.isSafeInteger(n.version) && n.version > 0 ? n.version : 0;
+    if (ver > 0) seenVersions.set(key, Math.max(seenVersions.get(key) ?? 0, ver));
+    const b = n.body;
+    if (!b || typeof b !== 'object') continue;
+    const displayName = trimOpt(b['display_name']);
+    const handle = trimOpt(b['handle']);
+    const title = trimOpt(b['title']);
+    const bio = trimOpt(b['bio']);
+    const rawAv = trimOpt(b['avatar']);
+    const avatar = rawAv && isSafeProfileAvatarPath(rawAv) ? rawAv : '';
+    if (!displayName && !handle && !title && !bio && !avatar) continue;
+    next.set(key, {
+      ...(displayName ? { displayName } : {}),
+      ...(handle ? { handle } : {}),
+      ...(title ? { title } : {}),
+      ...(bio ? { bio } : {}),
+      ...(avatar ? { avatar } : {}),
+      ...(ver > 0 ? { version: ver } : {}),
+    });
+  }
+  const cleanAlias = cleanAuthorHandle(ownerAlias);
+  const effAlias = cleanAlias && !GENERIC_HUMAN_AUTHOR_RE.test(cleanAlias) ? cleanAlias : '';
+  const prev = docAuthors.get(doc);
+  if (!prev && next.size === 0 && !effAlias) return;
+  const st = prev ?? getDocAuthorState(doc);
+  st.base = next;
+  st.ownerAlias = effAlias;
+  for (const [k, ov] of Array.from(st.overrides.entries())) {
+    const sv = seenVersions.get(k);
+    if (sv !== undefined && sv >= ov.minVersion) st.overrides.delete(k);
+  }
+  flushDocAuthors(st);
+}
+
+/**
+ * Applies or clears a `0 ms` optimistic human profile override on `doc`.
+ * Pass `undefined` to remove the override (rollback), or `null` to optimistically clear it.
+ */
+export function setDocumentAuthorProfileOverride(
+  doc: Document,
+  principal: string,
+  profile: AuthorProfile | null | undefined,
+  minVersion = Number.POSITIVE_INFINITY,
+  ownerAlias?: string,
+): void {
+  const raw = typeof principal === 'string' ? principal.trim() : '';
+  if (!raw || NON_HUMAN_AUTHOR_PFX_RE.test(raw)) return;
+  const key = cleanAuthorHandle(raw.replace(/^human:/i, ''));
+  if (!key) return;
+  const st = getDocAuthorState(doc);
+  if (profile === undefined) st.overrides.delete(key);
+  else st.overrides.set(key, { profile, minVersion });
+  if (ownerAlias !== undefined && key === 'owner') {
+    const ca = cleanAuthorHandle(ownerAlias);
+    st.ownerAlias = ca && !GENERIC_HUMAN_AUTHOR_RE.test(ca) ? ca : '';
+  }
+  flushDocAuthors(st);
+}
+
+/** Clears all Document-scoped human author profiles and optimistic overrides (e.g. on sign-out). */
+export function clearDocumentAuthorProfiles(doc: Document): void {
+  const st = docAuthors.get(doc);
+  if (!st) return;
+  st.base.clear();
+  st.overrides.clear();
+  st.ownerAlias = '';
+  flushDocAuthors(st);
+}
+
+/** Subscribes `fn` to Document-scoped human author profile changes until `signal` aborts. */
+export function watchDocumentAuthorProfiles(doc: Document, fn: () => void, signal: AbortSignal): void {
+  if (signal.aborted) return;
+  const st = getDocAuthorState(doc);
+  st.listeners.add(fn);
+  signal.addEventListener('abort', () => { st.listeners.delete(fn); }, { once: true });
+}
+
+function readViewerFallbackHandle(doc: Document): string {
+  const u = cleanAuthorHandle(doc.querySelector('meta[name="imp-user-name"]')?.getAttribute('content') ?? '');
+  return u && !GENERIC_HUMAN_AUTHOR_RE.test(u) ? u : 'user';
+}
+
+/** Resolves the active human {@link AuthorProfile} for `raw`, returning `null` for non-human authors. */
+export function resolveMessageAuthorProfile(doc: Document, raw: string, nonHuman = false): AuthorProfile | null {
+  if (nonHuman) return null;
+  const st = docAuthors.get(doc);
+  if (!st || (st.base.size === 0 && st.overrides.size === 0)) return null;
+  const s = (typeof raw === 'string' ? raw : '').trim();
+  if (!s || /\s/.test(s) || NON_HUMAN_AUTHOR_PFX_RE.test(s)) return null;
+  const bare = /^human:/i.test(s) ? s.slice(6) : s;
+  if (bare.includes(':')) return null;
+  const h = cleanAuthorHandle(bare);
+  if (!h) return null;
+  const lookup = (k: string): AuthorProfile | null =>
+    st.overrides.has(k) ? st.overrides.get(k)!.profile : (st.base.get(k) ?? null);
+  if (GENERIC_HUMAN_AUTHOR_RE.test(h)) {
+    if (h === 'owner') return lookup('owner');
+    const fb = readViewerFallbackHandle(doc);
+    if (fb !== 'user') {
+      const hit = lookup(fb);
+      if (hit !== null || st.overrides.has(fb)) return hit;
+    }
+    return fb === 'user' || Boolean(st.ownerAlias) ? lookup('owner') : null;
+  }
+  const direct = lookup(h);
+  if (direct !== null || st.overrides.has(h)) return direct;
+  if (st.ownerAlias && h === st.ownerAlias) return lookup('owner');
+  return null;
+}
 
 /** Formats a message author handle for display, stripping principal prefixes and `@domain` suffixes. */
-export function displayMessageAuthor(doc: Document, raw: string): string {
+export function displayMessageAuthor(doc: Document, raw: string, nonHuman = false): string {
   const s = (typeof raw === 'string' ? raw : '').trim();
   if (!s || /\s/.test(s)) return s;
-  const clean = (v: string): string => v.trim().replace(/^@+/, '').split('@')[0]!.toLowerCase().replace(/[^a-z0-9._-]/g, '');
-  const fallback = (): string => {
-    const u = clean(doc.querySelector('meta[name="imp-user-name"]')?.getAttribute('content') ?? '');
-    return u && !GENERIC_HUMAN_AUTHOR_RE.test(u) ? u : 'user';
-  };
+  const prof = resolveMessageAuthorProfile(doc, s, nonHuman);
+  if (prof?.displayName) return prof.displayName;
   if (s.includes(':')) {
     if (/^human:/i.test(s)) {
-      const h = clean(s.slice(6));
-      return !h || GENERIC_HUMAN_AUTHOR_RE.test(h) ? fallback() : h;
+      const h = cleanAuthorHandle(s.slice(6));
+      return !h || GENERIC_HUMAN_AUTHOR_RE.test(h) ? readViewerFallbackHandle(doc) : h;
     }
     if (/^(?:agent|system|store):/i.test(s)) return s.replace(/^(?:agent|system|store):/i, '') || s;
   }
   if (s.includes('@')) {
-    const h = clean(s);
-    return h ? (GENERIC_HUMAN_AUTHOR_RE.test(h) ? fallback() : h) : s;
+    const h = cleanAuthorHandle(s);
+    return h ? (GENERIC_HUMAN_AUTHOR_RE.test(h) ? readViewerFallbackHandle(doc) : h) : s;
   }
-  return GENERIC_HUMAN_AUTHOR_RE.test(s) ? fallback() : s;
+  return GENERIC_HUMAN_AUTHOR_RE.test(s) ? readViewerFallbackHandle(doc) : s;
 }
 
 const authorBoundSig = new WeakMap<HTMLElement, AbortSignal>();

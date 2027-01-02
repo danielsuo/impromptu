@@ -6,7 +6,13 @@ import { type ImpAvatar, defineAvatar } from './avatar';
 import { type ImpBadge, defineBadge } from './badge';
 import { type IconName, defineIcon } from './icon';
 import { type ImpMarkdown, defineMarkdown } from './markdown';
-import { attachMessageSelectScope, displayMessageAuthor, syncMessageAuthor } from './message_helpers';
+import {
+  attachMessageSelectScope,
+  displayMessageAuthor,
+  resolveMessageAuthorProfile,
+  syncMessageAuthor,
+  watchDocumentAuthorProfiles,
+} from './message_helpers';
 import { emitImp, makeEl, makeIcon, upgradeProps } from './omnibox';
 
 export type MessageStatus = 'sending' | 'sent' | 'streaming' | 'failed' | 'edited';
@@ -91,6 +97,7 @@ export class ImpMessage extends HTMLElement {
     const ac = (this._ac = new AbortController());
     if (!this.hasAttribute('role')) this.setAttribute('role', 'article');
     this._ensureChrome(ac.signal); this._sync();
+    watchDocumentAuthorProfiles(this.ownerDocument, () => { if (this._ac) this._syncAuthor(); }, ac.signal);
     this._drivable = attachDrivable(this, {
       kind: 'message', label: () => this.author ? `Message from ${this.author}` : 'Message', tainted: () => this.tainted,
       state: () => ({ author: this.author, status: this.status, pending: this.pending, tainted: this.tainted, replyCount: this.replyCount }),
@@ -157,14 +164,21 @@ export class ImpMessage extends HTMLElement {
     const itemKey = this.dataset['key'] ?? (this.id || undefined);
     emitImp(this, 'imp-action', { id, ...(itemKey !== undefined ? { itemKey } : {}) });
   }
+  private _syncAuthor(): void {
+    if (!this._head) return;
+    const kind = this.closest?.('[data-author-kind]')?.getAttribute('data-author-kind');
+    const nonHuman = this.authorBadge.trim() === 'Agent' || kind === 'agent' || kind === 'system';
+    const prof = resolveMessageAuthorProfile(this.ownerDocument, this.author, nonHuman);
+    const author = prof?.displayName || displayMessageAuthor(this.ownerDocument, this.author, nonHuman);
+    this._av!.name = author || '–'; this._av!.src = this.avatar || prof?.avatar || '';
+    this._authorEl = syncMessageAuthor(this, this._av!, this._authorEl!, author, this.authorInteractive, this._ac?.signal ?? null, () => this._emit('author'));
+  }
   private _sync(): void {
     if (!this._head) return;
-    const author = displayMessageAuthor(this.ownerDocument, this.author);
     const st = this.status;
     const pend = this.pending || st === 'sending';
     const taint = this.tainted, failed = st === 'failed', streaming = st === 'streaming', replies = this.replyCount;
-    this._av!.name = author || '–'; this._av!.src = this.avatar;
-    this._authorEl = syncMessageAuthor(this, this._av!, this._authorEl!, author, this.authorInteractive, this._ac?.signal ?? null, () => this._emit('author'));
+    this._syncAuthor();
     const badge = this.authorBadge.trim();
     if (this._authorB!.textContent !== badge) this._authorB!.textContent = badge;
     this._authorB!.hidden = !badge;

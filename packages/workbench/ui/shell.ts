@@ -127,6 +127,7 @@ import type { FeedScrollState } from '@imp/components/feed';
 import { type FrameChordEventDetail, type FrameHostBridge, type ImpFrame } from '@imp/components/frame';
 import { defineIcon } from '@imp/components/icon';
 import { defineMarkdown } from '@imp/components/markdown';
+import { clearDocumentAuthorProfiles, syncDocumentAuthorProfiles } from '@imp/components/message_helpers';
 import { isInHorizontalScroller } from '@imp/components/nav_stack';
 import { findPageSearch, installComposerFocusRestoreGuard, isImeComposing, prefersEnterNewline, registerPageSearchHost, resolveEnterKeyAction, shouldSuppressAutoFocus } from '@imp/components/omnibox';
 import { createScopeFilterOps, recoverFilterFocus } from '@imp/components/omnibox_search';
@@ -10812,6 +10813,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             });
             if (uidRotated) {
               agentQuotaDigests.clear();
+              clearDocumentAuthorProfiles(doc);
               resetChromeSummary();
               clearBadgeCache();
               approvals?.reset();
@@ -11339,6 +11341,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     if (signedOut || ac.signal.aborted) return;
     signedOut = true;
     viewerPrincipal = '';
+    clearDocumentAuthorProfiles(doc);
     catalogUpdateCount.value = 0;
     serverUpdatingSig.value = false;
     clearBadgeCache({ disable: true });
@@ -13166,6 +13169,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     if (nextStoreId === lastAttachmentStoreId) return;
     lastAttachmentStoreId = nextStoreId;
     untrack(() => {
+      clearDocumentAuthorProfiles(doc);
       clearBadgeCache({ disable: true });
       resetPrefetchHints();
       mruRoute = '';
@@ -18998,6 +19002,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       if (signedOut) return;
       signedOut = true;
       viewerPrincipal = '';
+      clearDocumentAuthorProfiles(doc);
       catalogUpdateCount.value = 0;
       serverUpdatingSig.value = false;
       clearBadgeCache({ disable: true });
@@ -20480,6 +20485,11 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             disable: async () => (await ensurePushController()).disable(),
             setMode: async (mode) => (await ensurePushController()).setMode(mode),
           },
+          profile: {
+            getViewer: () => viewerUserName.peek(),
+            getPrincipal: () => viewerPrincipal,
+            getStoreId: () => state.sync.peek().storeId || storeId,
+          },
           spaces: {
             spaces: spacesSignal,
             linkedWorkbenches: linkedWorkbenchesSignal,
@@ -20854,6 +20864,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     }
   });
   ac.signal.addEventListener('abort', stopSettingsRehydrate, { once: true });
+  ac.signal.addEventListener('abort', () => clearDocumentAuthorProfiles(doc), { once: true });
   const bootQ = (tags: string[], limit?: number) =>
     state.query({ kind: 'nodes', tags, ...(limit ? { limit } : {}) }, { signal: ac.signal });
   if (liveSync) {
@@ -20870,12 +20881,18 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     }, { signal: ac.signal });
     ac.signal.addEventListener('abort', effect(() => {
       const q = mQ.value;
-      if (ac.signal.aborted) return;
+      if (ac.signal.aborted || signedOut) return;
       if (q.asOfSeq > lastSeq.peek()) lastSeq.value = q.asOfSeq;
-      if (explicitMentions.peek() || (q.completeness !== 'complete' && !q.items.length)) return;
+      if (q.completeness !== 'complete' && !q.items.length) return;
+      const includeHumans = spacesSignal.peek().some((s) => s.isShared);
+      syncDocumentAuthorProfiles(
+        doc,
+        q.items,
+        viewerPrincipal === 'human:owner' || (!viewerPrincipal && !includeHumans) ? viewerUserName.value : '',
+      );
+      if (explicitMentions.peek()) return;
       agentMentionNodeIds.clear();
       const raw: MentionCandidate[] = [];
-      const includeHumans = spacesSignal.peek().some((s) => s.isShared);
       for (const n of q.items) {
         if (!n.deleted && n.tags.includes('actor') && n.tags.includes('agent')) {
           const p = parseAgentMention(n);

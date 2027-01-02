@@ -391,6 +391,17 @@ pub struct ActorBody {
     pub meta: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heartbeat_ms: Option<i64>,
+    /// Editable human profile fields preserved verbatim across actor upserts/heartbeats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
 }
 
 /// Hydrated view over an Actor [`Node`] and its optional `working_on` edge target.
@@ -1472,6 +1483,7 @@ fn build_actor_body(
             spec: json!({}),
             meta: json!({}),
             heartbeat_ms: None,
+            ..Default::default()
         });
     if body.spec.is_null() {
         body.spec = json!({});
@@ -1924,6 +1936,7 @@ pub fn actor_create_agent(
         spec: Value::Object(spec),
         meta: json!({ "status": TAG_OFFLINE }),
         heartbeat_ms: None,
+        ..Default::default()
     };
     let mut ops = vec![CommitOp::PutNode {
         id: Some(actor_id.clone()),
@@ -2507,4 +2520,48 @@ pub fn next_worker_principal<'a>(
     extra: impl IntoIterator<Item = &'a str>,
 ) -> Result<String, String> {
     next_agent_principal(store, &AgentTypeId::worker(), extra)
+}
+
+#[cfg(test)]
+mod profile_preservation_tests {
+    use super::*;
+
+    #[test]
+    fn build_actor_body_preserves_human_profile_fields_and_omits_when_unset() {
+        let avatar = format!("/api/v1/blobs/{}", "a".repeat(64));
+        let existing = Node {
+            id: "human:alice".into(),
+            tags: vec![TAG_ACTOR.into(), TAG_HUMAN.into()],
+            owner: "human:alice".into(),
+            body: json!({
+                "display_name": "Alice Chen",
+                "handle": "alice.c",
+                "title": "Staff Engineer",
+                "bio": "Building tools.\nLine two.",
+                "avatar": avatar,
+                "meta": { "paged_out": false },
+            }),
+            version: 2,
+            updated_at: 100,
+            deleted: false,
+        };
+        let req = ActorUpsertReq {
+            meta: Some(json!({ "paged_out": true })),
+            ..Default::default()
+        };
+        let next = build_actor_body(true, 200, Some(&existing), &req, Vec::new()).unwrap();
+        let encoded = serde_json::to_value(&next).unwrap();
+        assert_eq!(encoded["display_name"], "Alice Chen");
+        assert_eq!(encoded["handle"], "alice.c");
+        assert_eq!(encoded["title"], "Staff Engineer");
+        assert_eq!(encoded["bio"], "Building tools.\nLine two.");
+        assert_eq!(encoded["avatar"], avatar);
+        assert_eq!(encoded["meta"]["paged_out"], true);
+
+        let empty = build_actor_body(false, 200, None, &ActorUpsertReq::default(), Vec::new()).unwrap();
+        let empty_json = serde_json::to_value(&empty).unwrap();
+        for key in ["display_name", "handle", "title", "bio", "avatar"] {
+            assert!(empty_json.get(key).is_none(), "unset {key} must be omitted");
+        }
+    }
 }

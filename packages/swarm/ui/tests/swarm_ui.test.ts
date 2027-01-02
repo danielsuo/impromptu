@@ -10729,6 +10729,29 @@ describe('Author/avatar & @mention profile routing + human/ephemeral profiles (t
     assert.equal(selfByOwner.id, 'alex');
     assert.equal(selfByOwner.role, 'Alex Rivera · human:alex');
     assert.equal(selfByOwner.host, 'alias human:owner');
+    assert.equal(selfByOwner.displayName, 'Alex Rivera');
+    assert.equal(selfByOwner.bio, undefined);
+
+    const richHuman = projectHumanDetail({
+      requested: 'human:alex',
+      actorNodes: [mk('human:alex', ['actor', 'human'], 'human:alex', {
+        display_name: 'Alex Rivera',
+        handle: 'alex.r',
+        title: 'Systems Engineer',
+        bio: 'Building calm tools.\nLine two.',
+      }, now - 4_000)],
+      messageNodes: [],
+      messagesById: new Map(),
+      workNodes: [],
+      edges: [],
+      loading: false,
+      offline: false,
+      selfId: 'alex',
+      cleanPreview: cleanPreviewText,
+    });
+    assert.equal(richHuman.role, 'Alex Rivera · @alex.r · human:alex');
+    assert.equal(richHuman.host, 'Systems Engineer');
+    assert.equal(richHuman.bio, 'Building calm tools.\nLine two.');
     assert.deepEqual(selfByOwner.activity.map((a) => a.key), ['msg:m-root', 'msg:m-legacy']);
     assert.equal(selfByOwner.activity[0]!.subtitle, '1 reply');
     assert.deepEqual(selfByOwner.activity[0]!.target, { threadId: 'm-root', focusId: 'm-root', channel: '' });

@@ -892,6 +892,16 @@ impl ProtectedWrites {
                         Some(nid) => lookup_active_node(nid, &staged_nodes, state).await?,
                         None => None,
                     };
+                    if let Some(nid) = clean_id {
+                        check_human_actor_profile_write(
+                            nid,
+                            caller,
+                            is_store,
+                            existing.as_ref().map(|cur| &cur.body),
+                            body,
+                            false,
+                        )?;
+                    }
 
                     match &existing {
                         None => {
@@ -1089,6 +1099,14 @@ impl ProtectedWrites {
                     } else {
                         lookup_active_node(nid, &staged_nodes, state).await?
                     };
+                    check_human_actor_profile_write(
+                        nid,
+                        caller,
+                        is_store,
+                        existing.as_ref().map(|cur| &cur.body),
+                        patch,
+                        true,
+                    )?;
                     if nid == model::HOST_SEAL_KEY_NODE_ID
                         && !existing
                             .as_ref()
@@ -1689,6 +1707,160 @@ fn deny(msg: String) -> CommitError {
     } else {
         CommitError::PermissionDenied(format!("{PERMISSION_DENIED_PREFIX}{msg}"))
     }
+}
+
+/// Self-owned editable profile fields on canonical `human:<id>` actor nodes.
+const HUMAN_PROFILE_FIELDS: &[&str] = &["display_name", "handle", "title", "bio", "avatar"];
+const MAX_HUMAN_PROFILE_DISPLAY_NAME_CHARS: usize = 128;
+const MAX_HUMAN_PROFILE_HANDLE_BYTES: usize = 32;
+const MAX_HUMAN_PROFILE_TITLE_CHARS: usize = 128;
+const MAX_HUMAN_PROFILE_BIO_CHARS: usize = 500;
+const MAX_HUMAN_PROFILE_AVATAR_BYTES: usize = 256;
+const HUMAN_PROFILE_BLOB_MARKER: &str = "/api/v1/blobs/";
+const HUMAN_PROFILE_BLOB_SHA256_LEN: usize = 64;
+
+fn is_valid_human_profile_avatar_path(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > MAX_HUMAN_PROFILE_AVATAR_BYTES || raw != raw.trim() {
+        return false;
+    }
+    let Some((prefix, digest)) = raw.rsplit_once(HUMAN_PROFILE_BLOB_MARKER) else {
+        return false;
+    };
+    if digest.len() != HUMAN_PROFILE_BLOB_SHA256_LEN
+        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return false;
+    }
+    if prefix.is_empty() {
+        return true;
+    }
+    let Some(rest) = prefix.strip_prefix('/') else {
+        return false;
+    };
+    let segs: Vec<&str> = rest.split('/').collect();
+    segs.len() >= 2
+        && segs[segs.len() - 2] == "stores"
+        && segs.iter().all(|seg| {
+            !seg.is_empty()
+                && *seg != "."
+                && *seg != ".."
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
+}
+
+fn validate_human_profile_text(
+    field: &str,
+    raw: &str,
+    max_chars: usize,
+    allow_newline: bool,
+) -> Result<(), CommitError> {
+    if raw.chars().any(|c| c.is_control() && !(allow_newline && c == '\n')) {
+        return Err(CommitError::Validation(format!(
+            "profile field '{field}' must not contain control characters"
+        )));
+    }
+    if raw.trim().is_empty() {
+        return Err(CommitError::Validation(format!(
+            "profile field '{field}' must not be empty"
+        )));
+    }
+    if raw.chars().count() > max_chars {
+        return Err(CommitError::Validation(format!(
+            "profile field '{field}' exceeds {max_chars} characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_human_profile_field(
+    field: &str,
+    val: &serde_json::Value,
+) -> Result<(), CommitError> {
+    let Some(raw) = val.as_str() else {
+        return Err(CommitError::Validation(format!(
+            "profile field '{field}' must be a string"
+        )));
+    };
+    match field {
+        "display_name" => {
+            validate_human_profile_text(field, raw, MAX_HUMAN_PROFILE_DISPLAY_NAME_CHARS, false)
+        }
+        "title" => validate_human_profile_text(field, raw, MAX_HUMAN_PROFILE_TITLE_CHARS, false),
+        "bio" => validate_human_profile_text(field, raw, MAX_HUMAN_PROFILE_BIO_CHARS, true),
+        "handle" => {
+            if raw.contains(OWNER_HANDLE_DELIM)
+                || !is_valid_handle_segment(raw, MAX_HUMAN_PROFILE_HANDLE_BYTES)
+            {
+                return Err(CommitError::Validation(format!(
+                    "profile field 'handle' must be 1..={MAX_HUMAN_PROFILE_HANDLE_BYTES} lowercase bytes matching [a-z0-9]([a-z0-9._-]*[a-z0-9])? without '{OWNER_HANDLE_DELIM}'"
+                )));
+            }
+            Ok(())
+        }
+        "avatar" => {
+            if !is_valid_human_profile_avatar_path(raw) {
+                return Err(CommitError::Validation(
+                    "profile field 'avatar' must be a same-origin Store blob path (/api/v1/blobs/<sha256> or [/prefix]/stores/<id>/api/v1/blobs/<sha256>)".into(),
+                ));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Enforces strict self-only ownership (only `caller == nid` or internal `"store"`, never a
+/// non-self `Owner`/`Admin`/`Member`/`agent:*`) and field validation for editable profile fields
+/// on `human:<id>` actor nodes. Unchanged fields on `PutNode` pass through so administrative
+/// non-profile updates and legacy rows stay intact; `null` in RFC 7396 `PatchNode` clears a field.
+fn check_human_actor_profile_write(
+    nid: &str,
+    caller: &str,
+    is_store: bool,
+    existing_body: Option<&serde_json::Value>,
+    incoming: &serde_json::Value,
+    is_patch: bool,
+) -> Result<(), CommitError> {
+    if !nid.starts_with("human:") {
+        return Ok(());
+    }
+    let is_self_or_store = is_store || caller == nid;
+    if is_patch {
+        let Some(map) = incoming.as_object() else {
+            return Ok(());
+        };
+        for field in HUMAN_PROFILE_FIELDS {
+            let Some(val) = map.get(*field) else {
+                continue;
+            };
+            if !is_self_or_store {
+                return Err(deny(format!(
+                    "caller '{caller}' cannot modify profile field '{field}' on actor node '{nid}'"
+                )));
+            }
+            if !val.is_null() {
+                validate_human_profile_field(field, val)?;
+            }
+        }
+        return Ok(());
+    }
+    for field in HUMAN_PROFILE_FIELDS {
+        let prev = existing_body.and_then(|b| b.get(*field));
+        let next = incoming.get(*field);
+        if prev != next {
+            if !is_self_or_store {
+                return Err(deny(format!(
+                    "caller '{caller}' cannot modify profile field '{field}' on actor node '{nid}'"
+                )));
+            }
+            if let Some(val) = next {
+                validate_human_profile_field(field, val)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_op_actor(caller: &str, actor: &str, is_store: bool) -> Result<(), CommitError> {
@@ -2446,5 +2618,148 @@ mod store_members_guard_tests {
                 assert!(matches!(res, Err(CommitError::PermissionDenied(_))), "{res:?}");
             }
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn human_actor_profile_fields_are_self_only_and_validated() {
+        let pw = ProtectedWrites::default();
+        let tags = BTreeSet::new();
+        let sha = "b".repeat(64);
+        let existing_alice = json!({
+            "id": "human:alice",
+            "tags": ["actor", "human", "role:member"],
+            "owner": "human:alice",
+            "body": { "display_name": "Alice", "bio": "Keep me" },
+            "version": 1,
+            "updated_at": 10,
+            "deleted": false,
+        });
+        let sf: Option<StateFn> = Some(Arc::new(move |key: String| -> BoxFut<Result<Option<Value>, String>> {
+            let out = if key == "node:human:alice" {
+                Ok(Some(existing_alice.clone()))
+            } else {
+                Ok(None)
+            };
+            Box::pin(async move { out })
+        }));
+
+        // Owner `human:bob` may update non-profile fields/tags when preserving Alice's profile,
+        // but cannot overwrite, patch, or wipe any profile field on `human:alice`.
+        pw.validate_commit_inner(
+            "human:bob",
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("human:alice".into()),
+                tags: vec!["actor".into(), "human".into(), "role:member".into()],
+                owner: "human:alice".into(),
+                body: json!({ "display_name": "Alice", "bio": "Keep me", "meta": { "ok": true } }),
+            }],
+            &tags,
+            &sf,
+            CommitPrivilege::Owner,
+        )
+        .await
+        .expect("owner preserving identical profile fields succeeds");
+
+        for bad_op in [
+            CommitOp::PutNode {
+                id: Some("human:alice".into()),
+                tags: vec!["actor".into(), "human".into()],
+                owner: "human:alice".into(),
+                body: json!({}),
+            },
+            CommitOp::PutNode {
+                id: Some("human:alice".into()),
+                tags: vec!["actor".into(), "human".into()],
+                owner: "human:alice".into(),
+                body: json!({ "display_name": "Evil", "bio": "Keep me" }),
+            },
+            CommitOp::PatchNode {
+                id: "human:alice".into(),
+                patch: json!({ "display_name": null }),
+                actor: "human:bob".into(),
+            },
+            CommitOp::PatchNode {
+                id: "human:alice".into(),
+                patch: json!({ "title": "Spoof" }),
+                actor: "human:bob".into(),
+            },
+        ] {
+            let res = pw
+                .validate_commit_inner("human:bob", &[], &[bad_op], &tags, &sf, CommitPrivilege::Owner)
+                .await;
+            assert!(matches!(res, Err(CommitError::PermissionDenied(_))), "{res:?}");
+        }
+
+        // Self `human:alice` can patch valid fields (including proxied blob avatar with base path)
+        // and clear via null, while invalid values and PutNode nulls fail validation.
+        pw.validate_commit_inner(
+            "human:alice",
+            &[],
+            &[CommitOp::PatchNode {
+                id: "human:alice".into(),
+                patch: json!({
+                    "display_name": "Alice Chen",
+                    "handle": "alice_1",
+                    "title": "Engineer",
+                    "bio": null,
+                    "avatar": format!("/imp/stores/team-a/api/v1/blobs/{sha}"),
+                }),
+                actor: "human:alice".into(),
+            }],
+            &tags,
+            &sf,
+            CommitPrivilege::None,
+        )
+        .await
+        .expect("self valid profile patch succeeds");
+
+        for bad_patch in [
+            json!({ "display_name": "" }),
+            json!({ "display_name": "   " }),
+            json!({ "display_name": "x".repeat(129) }),
+            json!({ "display_name": "a\nb" }),
+            json!({ "handle": "bad--id" }),
+            json!({ "handle": "UPPER" }),
+            json!({ "title": "x".repeat(129) }),
+            json!({ "bio": "x".repeat(501) }),
+            json!({ "avatar": "javascript:alert(1)" }),
+            json!({ "avatar": format!("//evil.test/stores/a/api/v1/blobs/{sha}") }),
+            json!({ "avatar": format!("/stores/../api/v1/blobs/{sha}") }),
+            json!({ "avatar": format!("/other/api/v1/blobs/{sha}") }),
+        ] {
+            let res = pw
+                .validate_commit_inner(
+                    "human:alice",
+                    &[],
+                    &[CommitOp::PatchNode {
+                        id: "human:alice".into(),
+                        patch: bad_patch.clone(),
+                        actor: "human:alice".into(),
+                    }],
+                    &tags,
+                    &sf,
+                    CommitPrivilege::None,
+                )
+                .await;
+            assert!(matches!(res, Err(CommitError::Validation(_))), "{bad_patch}: {res:?}");
+        }
+
+        let put_null = pw
+            .validate_commit_inner(
+                "human:alice",
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("human:alice".into()),
+                    tags: vec!["actor".into(), "human".into()],
+                    owner: "human:alice".into(),
+                    body: json!({ "display_name": null }),
+                }],
+                &tags,
+                &None,
+                CommitPrivilege::None,
+            )
+            .await;
+        assert!(matches!(put_null, Err(CommitError::Validation(_))), "{put_null:?}");
     }
 }

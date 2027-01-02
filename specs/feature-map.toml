@@ -740,12 +740,12 @@ category = "ui_page"
 tier = "core_keep"
 status = "implemented"
 priority = 1
-paths = ["packages/workbench/ui/spaces_settings.ts", "packages/workbench/ui/versions.ts", "packages/workbench/plugin.toml"]
+paths = ["packages/workbench/ui/profile_settings.ts", "packages/workbench/ui/spaces_settings.ts", "packages/workbench/ui/versions.ts", "packages/workbench/plugin.toml"]
 owner_ref = "packages/workbench"
 route = "/?view=settings"
 [feature.test_layers]
 l1_unit = ["packages/services/tests/settings_patch_test.rs", "packages/services/tests/shortcuts_test.rs", "imp/tests/settings_schema_parity_test.rs"]
-l2_ui = ["packages/workbench/ui/tests/settings_visual_cdp.test.ts", "packages/workbench/ui/tests/spaces_settings_cdp.test.ts", "packages/workbench/ui/tests/versions_cdp.test.ts"]
+l2_ui = ["packages/workbench/ui/tests/profile_settings_cdp.test.ts", "packages/workbench/ui/tests/settings_visual_cdp.test.ts", "packages/workbench/ui/tests/spaces_settings_cdp.test.ts", "packages/workbench/ui/tests/versions_cdp.test.ts"]
 l3_e2e = "na"
 
 [[feature]]

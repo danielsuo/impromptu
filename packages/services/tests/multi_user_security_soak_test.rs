@@ -114,7 +114,12 @@ fn register_human_actor(store: &Store, caller: &Caller, id: &str) {
             NodePutReq {
                 id: Some(id.to_string()),
                 tags: vec!["actor".into(), "human".into()],
-                body: json!({ "display_name": id }),
+                // Editable profile fields (such as `display_name`) are self-only on `human:*`.
+                body: if caller.principal == id {
+                    json!({ "display_name": id })
+                } else {
+                    json!({})
+                },
                 expected_version: None,
             },
         )

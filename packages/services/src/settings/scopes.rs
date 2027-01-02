@@ -32,10 +32,10 @@ use impromptu_core::plugin::is_valid_plugin_ident;
 use impromptu_core::redact::{redact_secrets, REDACTED, REDACTED_PEM};
 use impromptu_core::state::{
     apply_json_merge_patch, cas_conflict, format_state_node_id,
-    is_human_principal, node_visibility_markers, normalize_tag,
+    is_human_principal, is_valid_handle_segment, node_visibility_markers, normalize_tag,
     redact_uri_passwords_in_text, validate_caller_principal, validate_id, Caller, CommitError,
     CommitOp, Precondition, StoreBackend, StoreBackendExt, DEFAULT_HUMAN_PRINCIPAL, MAX_TAG_LEN,
-    OMITTED_ACTOR, PERMISSION_DENIED_PREFIX, STORE_META_NODE_ID,
+    OMITTED_ACTOR, OWNER_HANDLE_DELIM, PERMISSION_DENIED_PREFIX, STORE_META_NODE_ID,
 };
 use super::{is_secret_setting_key, scrub_nested_secrets};
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,18 @@ pub const STORE_SETTINGS_NODE_ID: &str = "policy:store.settings";
 pub const STORE_SETTINGS_TAG_KIND_POLICY: &str = "kind:policy";
 /// Maximum serialized JSON byte size for a user preferences patch or persisted document.
 pub const MAX_USER_PREFS_BYTES: usize = 64 * 1024;
+/// Maximum serialized JSON byte size for a user profile patch.
+pub const MAX_USER_PROFILE_BYTES: usize = 16 * 1024;
+/// Maximum character count for an editable human profile `display_name`.
+pub const MAX_PROFILE_DISPLAY_NAME_CHARS: usize = 128;
+/// Maximum byte length for an editable human profile `handle`.
+pub const MAX_PROFILE_HANDLE_BYTES: usize = 32;
+/// Maximum character count for an editable human profile `title`.
+pub const MAX_PROFILE_TITLE_CHARS: usize = 128;
+/// Maximum character count for an editable human profile `bio`.
+pub const MAX_PROFILE_BIO_CHARS: usize = 500;
+/// Maximum byte length for an editable human profile `avatar` Store blob path.
+pub const MAX_PROFILE_AVATAR_BYTES: usize = 256;
 /// Maximum serialized JSON byte size for a store settings patch or persisted document.
 pub const MAX_STORE_SETTINGS_BYTES: usize = 64 * 1024;
 
@@ -561,6 +573,42 @@ pub struct UserPrefsView {
     pub prefs: UserPrefs,
 }
 
+const USER_PROFILE_KEYS: &[&str] = &["display_name", "handle", "title", "bio", "avatar"];
+const USER_PROFILE_REQUIRED_TAGS: &[&str] = &["actor", "human"];
+const PROFILE_BLOB_PATH_MARKER: &str = "/api/v1/blobs/";
+const PROFILE_BLOB_SHA256_LEN: usize = 64;
+
+/// Validated editable human profile fields persisted on the canonical `human:<id>` actor node.
+///
+/// Kept strictly separate from the immutable `human:<id>` principal ID, `store_members` RBAC,
+/// and `body.{user_name,name,role,status}` so audience counting, mention routing, and role tags
+/// never drift.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UserProfile {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bio: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+}
+
+/// Authenticated human caller's view of their own `human:<id>` profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserProfileView {
+    pub scope: SettingScope,
+    pub principal: String,
+    pub node_id: String,
+    pub version: u64,
+    pub writable: bool,
+    pub profile: UserProfile,
+}
+
 /// Visibility tier applied to a [`StoreSettingsView`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -812,6 +860,142 @@ pub fn patch_user_prefs(
         version: new_ver,
         writable: true,
         prefs: next_prefs,
+    })
+}
+
+/// Reads the authenticated human caller's own editable profile from their `human:<id>` actor node.
+///
+/// Authenticated `Guest` callers receive a read-only view (`writable = false`); non-human,
+/// unauthenticated, revoked, unlisted, and untrusted callers receive
+/// [`ScopedSettingsError::Forbidden`].
+pub fn read_user_profile(
+    config_path: Option<&Path>,
+    store: &dyn StoreBackend,
+    untrusted: bool,
+    caller: &Caller,
+) -> Result<UserProfileView, ScopedSettingsError> {
+    let paths = [config_path, store.path()];
+    let auth = authorize_user_profile(config_path, store, untrusted, caller, None, &paths)?;
+    let (version, _tags, profile) = load_user_profile_node(store, &auth.principal, &paths)?;
+    Ok(UserProfileView {
+        scope: SettingScope::User,
+        node_id: auth.principal.clone(),
+        principal: auth.principal,
+        version,
+        writable: auth.role != ScopedHumanRole::Guest,
+        profile,
+    })
+}
+
+/// Applies an RFC 7396 JSON Merge Patch to the authenticated human caller's own `human:<id>`
+/// actor node profile fields with `expected_version` CAS.
+///
+/// Fails closed with [`ScopedSettingsError::Forbidden`] (403) when `target_principal` names any
+/// principal other than the authenticated caller (even for `Owner`/`Admin`), or when the caller
+/// is a `Guest`, non-human, revoked, unlisted, or untrusted. Existing actor tags, `owner`, and
+/// non-profile body fields are preserved via `PatchNode` (adding missing `actor`/`human` tags).
+pub fn patch_user_profile(
+    config_path: Option<&Path>,
+    store: &dyn StoreBackend,
+    untrusted: bool,
+    caller: &Caller,
+    target_principal: Option<&str>,
+    patch: &Value,
+    expected_version: Option<u64>,
+) -> Result<UserProfileView, ScopedSettingsError> {
+    let paths = [config_path, store.path()];
+    let auth =
+        authorize_user_profile(config_path, store, untrusted, caller, target_principal, &paths)?;
+    if auth.role == ScopedHumanRole::Guest {
+        return Err(ScopedSettingsError::Forbidden(
+            "permission denied: guest callers cannot modify user profiles".into(),
+        ));
+    }
+    check_json_size(patch, MAX_USER_PROFILE_BYTES, "user profile patch")
+        .map_err(|e| invalid_err(&e, &paths))?;
+    let norm_patch = normalize_user_profile_patch(patch).map_err(|e| invalid_err(&e, &paths))?;
+
+    let node_id = auth.principal.clone();
+    let (cur_ver, cur_tags, cur_profile) = load_user_profile_node(store, &node_id, &paths)?;
+    check_expected_version(&node_id, expected_version, cur_ver, &paths)?;
+    if norm_patch.is_empty() {
+        return Ok(UserProfileView {
+            scope: SettingScope::User,
+            principal: auth.principal,
+            node_id,
+            version: cur_ver,
+            writable: true,
+            profile: cur_profile,
+        });
+    }
+
+    let mut merged = serde_json::to_value(&cur_profile)
+        .map_err(|_| ScopedSettingsError::Store("failed to encode user profile".into()))?;
+    let patch_val = Value::Object(norm_patch);
+    apply_json_merge_patch(&mut merged, &patch_val).map_err(|e| invalid_err(&e, &paths))?;
+    let next_profile: UserProfile = serde_json::from_value(merged.clone())
+        .map_err(|e| invalid_err(&e.to_string(), &paths))?;
+
+    let mut ops = Vec::with_capacity(2);
+    if cur_ver == 0 {
+        if merged.as_object().is_none_or(Map::is_empty) {
+            return Ok(UserProfileView {
+                scope: SettingScope::User,
+                principal: auth.principal,
+                node_id,
+                version: 0,
+                writable: true,
+                profile: next_profile,
+            });
+        }
+        ops.push(CommitOp::PutNode {
+            id: Some(node_id.clone()),
+            tags: USER_PROFILE_REQUIRED_TAGS.iter().map(|t| (*t).to_string()).collect(),
+            owner: auth.principal.clone(),
+            body: merged,
+        });
+    } else {
+        ops.push(CommitOp::PatchNode {
+            id: node_id.clone(),
+            patch: patch_val,
+            actor: auth.principal.clone(),
+        });
+        let missing: Vec<String> = USER_PROFILE_REQUIRED_TAGS
+            .iter()
+            .filter(|want| !cur_tags.iter().any(|t| t.eq_ignore_ascii_case(want)))
+            .map(|t| (*t).to_string())
+            .collect();
+        if !missing.is_empty() {
+            ops.push(CommitOp::AddTags {
+                id: node_id.clone(),
+                tags: missing,
+                actor: auth.principal.clone(),
+            });
+        }
+    }
+
+    let pre = [Precondition::NodeVersion {
+        id: node_id.clone(),
+        expected: cur_ver,
+    }];
+    let meta = commit_meta_for_context(&auth.tctx, None);
+    let res = store
+        .commit_with_meta(&auth.caller.principal, &pre, &ops, &meta)
+        .map_err(|e| map_commit_error(e, &paths))?;
+    let new_ver = res
+        .nodes
+        .iter()
+        .filter(|n| n.id == node_id)
+        .map(|n| n.version)
+        .max()
+        .map_or_else(|| committed_node_version(store, &res.nodes, &node_id, &paths), Ok)?;
+    Ok(UserProfileView {
+        scope: SettingScope::User,
+        principal: auth.principal,
+        node_id,
+        version: new_ver,
+        writable: true,
+        profile: next_profile,
     })
 }
 
@@ -1404,6 +1588,139 @@ fn authorize_user_prefs(
     check_state_namespace(&node_id, p).map_err(|e| map_commit_error(e, paths))?;
     let auth = resolve_scoped_human_auth(config_path, store, false, caller, paths)?;
     Ok((auth, node_id))
+}
+
+fn authorize_user_profile(
+    config_path: Option<&Path>,
+    store: &dyn StoreBackend,
+    untrusted: bool,
+    caller: &Caller,
+    target_principal: Option<&str>,
+    paths: &[Option<&Path>],
+) -> Result<ScopedHumanAuth, ScopedSettingsError> {
+    if untrusted {
+        return Err(ScopedSettingsError::Forbidden(
+            "permission denied: untrusted caller cannot access user profile".into(),
+        ));
+    }
+    let auth = resolve_scoped_human_auth(config_path, store, false, caller, paths)?;
+    if let Some(target) = target_principal {
+        let clean = target.trim();
+        if !is_canonical_human(clean) || clean != auth.principal {
+            return Err(ScopedSettingsError::Forbidden(
+                "permission denied: callers may only modify their own user profile".into(),
+            ));
+        }
+    }
+    Ok(auth)
+}
+
+fn load_user_profile_node(
+    store: &dyn StoreBackend,
+    principal: &str,
+    paths: &[Option<&Path>],
+) -> Result<(u64, Vec<String>, UserProfile), ScopedSettingsError> {
+    let Some(node) = store
+        .node_get(principal)
+        .map_err(|e| store_err(&e, paths))?
+        .filter(|n| !n.deleted)
+    else {
+        return Ok((0, Vec::new(), UserProfile::default()));
+    };
+    let read_opt = |key: &str| -> Option<String> {
+        node.body
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let profile = UserProfile {
+        display_name: read_opt("display_name"),
+        handle: read_opt("handle"),
+        title: read_opt("title"),
+        bio: read_opt("bio"),
+        avatar: read_opt("avatar").filter(|s| is_valid_profile_avatar_path(s)),
+    };
+    Ok((node.version, node.tags, profile))
+}
+
+fn is_valid_profile_avatar_path(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > MAX_PROFILE_AVATAR_BYTES || raw != raw.trim() {
+        return false;
+    }
+    let Some((prefix, digest)) = raw.rsplit_once(PROFILE_BLOB_PATH_MARKER) else {
+        return false;
+    };
+    if digest.len() != PROFILE_BLOB_SHA256_LEN || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    if prefix.is_empty() {
+        return true;
+    }
+    let Some(rest) = prefix.strip_prefix('/') else {
+        return false;
+    };
+    let segs: Vec<&str> = rest.split('/').collect();
+    segs.len() >= 2
+        && segs[segs.len() - 2] == "stores"
+        && segs.iter().all(|seg| {
+            !seg.is_empty()
+                && *seg != "."
+                && *seg != ".."
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
+}
+
+fn normalize_user_profile_patch(patch: &Value) -> Result<Map<String, Value>, String> {
+    let Some(map) = patch.as_object() else {
+        return Err("user profile patch must be a JSON object".into());
+    };
+    let mut out = Map::with_capacity(map.len());
+    for (key, val) in map {
+        if !USER_PROFILE_KEYS.contains(&key.as_str()) {
+            return Err(format!("unknown or disallowed user profile field '{key}'"));
+        }
+        if val.is_null() {
+            out.insert(key.clone(), Value::Null);
+            continue;
+        }
+        let Some(raw) = val.as_str() else {
+            return Err(format!("{key} must be a string or null"));
+        };
+        let clean = match key.as_str() {
+            "display_name" => {
+                validate_bounded_text(key, raw, MAX_PROFILE_DISPLAY_NAME_CHARS, false)?
+            }
+            "title" => validate_bounded_text(key, raw, MAX_PROFILE_TITLE_CHARS, false)?,
+            "bio" => validate_bounded_text(key, raw, MAX_PROFILE_BIO_CHARS, true)?,
+            "handle" => {
+                let trimmed = raw.trim();
+                if trimmed.contains(OWNER_HANDLE_DELIM)
+                    || !is_valid_handle_segment(trimmed, MAX_PROFILE_HANDLE_BYTES)
+                {
+                    return Err(format!(
+                        "handle must be 1..={MAX_PROFILE_HANDLE_BYTES} lowercase bytes matching [a-z0-9]([a-z0-9._-]*[a-z0-9])? without '{OWNER_HANDLE_DELIM}'"
+                    ));
+                }
+                trimmed.to_string()
+            }
+            "avatar" => {
+                let trimmed = raw.trim();
+                if !is_valid_profile_avatar_path(trimmed) {
+                    return Err(
+                        "avatar must be a same-origin Store blob path (/api/v1/blobs/<sha256> or [/prefix]/stores/<id>/api/v1/blobs/<sha256>)".into(),
+                    );
+                }
+                trimmed.to_string()
+            }
+            _ => unreachable!("checked against USER_PROFILE_KEYS"),
+        };
+        out.insert(key.clone(), Value::String(clean));
+    }
+    Ok(out)
 }
 
 fn check_state_namespace(id: &str, caller: &str) -> Result<(), CommitError> {
@@ -2474,5 +2791,217 @@ mod m23_scope_tests {
         )
         .unwrap();
         assert!(p2.prefs.nav_rail.is_none());
+    }
+
+    #[test]
+    fn user_profile_solo_and_shared_self_only_rbac_and_validation() {
+        let sha = "a".repeat(64);
+        let avatar_direct = format!("/api/v1/blobs/{sha}");
+        let avatar_proxied = format!("/stores/default/api/v1/blobs/{sha}");
+
+        // (a) Solo S=1 `human:owner` creates, reads, updates, and clears own profile without
+        //     altering `store_members`.
+        let solo = in_memory_store();
+        solo.seed_owner("human:owner").unwrap();
+        let owner = Caller::human("owner").unwrap();
+        let empty = read_user_profile(None, &solo, false, &owner).unwrap();
+        assert_eq!(empty.principal, "human:owner");
+        assert_eq!(empty.version, 0);
+        assert!(empty.writable);
+        assert_eq!(empty.profile, UserProfile::default());
+
+        let saved = patch_user_profile(
+            None,
+            &solo,
+            false,
+            &owner,
+            Some("human:owner"),
+            &json!({
+                "display_name": "  Alex Rivera  ",
+                "handle": "alex.r",
+                "title": "  Systems Engineer ",
+                "bio": "Building calm tools.\nSecond line.",
+                "avatar": avatar_proxied,
+            }),
+            Some(0),
+        )
+        .unwrap();
+        assert_eq!(saved.version, 1);
+        assert_eq!(saved.profile.display_name.as_deref(), Some("Alex Rivera"));
+        assert_eq!(saved.profile.handle.as_deref(), Some("alex.r"));
+        assert_eq!(saved.profile.title.as_deref(), Some("Systems Engineer"));
+        assert_eq!(saved.profile.bio.as_deref(), Some("Building calm tools.\nSecond line."));
+        assert_eq!(saved.profile.avatar.as_deref(), Some(avatar_proxied.as_str()));
+        assert_eq!(read_user_profile(None, &solo, false, &owner).unwrap(), saved);
+        assert!(is_store_owner_caller(&solo, "human:owner").unwrap());
+
+        // Stale CAS version returns Conflict (409).
+        assert!(matches!(
+            patch_user_profile(None, &solo, false, &owner, None, &json!({ "display_name": "Stale" }), Some(0)),
+            Err(ScopedSettingsError::Conflict(_))
+        ));
+
+        // Clearing optional/all fields via RFC 7396 null works (supports Undo/Reset).
+        let cleared = patch_user_profile(
+            None,
+            &solo,
+            false,
+            &owner,
+            None,
+            &json!({ "display_name": null, "handle": null, "title": null, "bio": null, "avatar": null }),
+            Some(saved.version),
+        )
+        .unwrap();
+        assert_eq!(cleared.profile, UserProfile::default());
+
+        // (b) Shared S>=2: Alice (Owner), Carol (Admin), Bob (Member), Dave (Guest), agent.
+        let (_tmp, cfg_path, store, _cfg_seed) = seed_store();
+        let alice = Caller::human("alice").unwrap();
+        let carol = Caller::human("carol").unwrap();
+        let bob = Caller::human("bob").unwrap();
+        let dave = Caller::human("dave").unwrap();
+        let worker = Caller::agent("w1").unwrap();
+
+        // Pre-seed `human:bob` owned by `store` with only `kind:human` + `role:member` + extra body.
+        store
+            .commit_as(
+                &Caller::store(),
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("human:bob".into()),
+                    tags: vec!["kind:human".into(), "role:member".into()],
+                    owner: "store".into(),
+                    body: json!({ "meta": { "keep": true } }),
+                }],
+            )
+            .unwrap();
+
+        let alice_p = patch_user_profile(
+            Some(&cfg_path),
+            &store,
+            false,
+            &alice,
+            None,
+            &json!({ "display_name": "Alice Chen", "avatar": avatar_direct }),
+            Some(0),
+        )
+        .unwrap();
+        assert_eq!(alice_p.profile.display_name.as_deref(), Some("Alice Chen"));
+
+        let bob_p = patch_user_profile(
+            Some(&cfg_path),
+            &store,
+            false,
+            &bob,
+            Some("human:bob"),
+            &json!({ "display_name": "Bob Patel", "title": "Designer" }),
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(bob_p.profile.display_name.as_deref(), Some("Bob Patel"));
+        let bob_node = store.node_get("human:bob").unwrap().unwrap();
+        assert_eq!(bob_node.owner, "store");
+        assert!(bob_node.has_tag("role:member"));
+        assert!(bob_node.has_tag("actor") && bob_node.has_tag("human"));
+        assert_eq!(bob_node.body["meta"]["keep"], true);
+
+        // Cross-user updates fail closed with 403 for Member, Admin, AND Owner, both via
+        // `patch_user_profile` and raw `Store::commit_as`.
+        for (caller, target) in [
+            (&bob, "human:alice"),
+            (&carol, "human:alice"),
+            (&alice, "human:bob"),
+        ] {
+            let err = patch_user_profile(
+                Some(&cfg_path),
+                &store,
+                false,
+                caller,
+                Some(target),
+                &json!({ "display_name": "Spoofed" }),
+                None,
+            )
+            .unwrap_err();
+            assert!(matches!(err, ScopedSettingsError::Forbidden(_)), "{caller:?} -> {target}: {err:?}");
+            assert_eq!(err.http_status(), 403);
+
+            let raw_err = store
+                .commit_as(
+                    caller,
+                    &[],
+                    &[CommitOp::PatchNode {
+                        id: target.into(),
+                        patch: json!({ "display_name": "Spoofed" }),
+                        actor: caller.principal.clone(),
+                    }],
+                )
+                .unwrap_err();
+            assert!(matches!(raw_err, CommitError::PermissionDenied(_)), "{caller:?} -> {target}: {raw_err:?}");
+        }
+
+        // Guest can read (writable=false) but cannot write; agent and untrusted are rejected (403).
+        let dave_view = read_user_profile(Some(&cfg_path), &store, false, &dave).unwrap();
+        assert!(!dave_view.writable);
+        for (caller, untrusted) in [(&dave, false), (&worker, false), (&alice, true)] {
+            let err = patch_user_profile(
+                Some(&cfg_path),
+                &store,
+                untrusted,
+                caller,
+                None,
+                &json!({ "display_name": "Nope" }),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(err.http_status(), 403, "{caller:?} untrusted={untrusted}: {err:?}");
+        }
+
+        // (c) Validation rejects empty, whitespace-only, oversized, control-char, unsafe avatar,
+        //     invalid handle, and disallowed/RBAC-sensitive keys.
+        let bad_patches = [
+            json!("not-an-object"),
+            json!({ "display_name": "" }),
+            json!({ "display_name": "   " }),
+            json!({ "display_name": 42 }),
+            json!({ "display_name": "a".repeat(MAX_PROFILE_DISPLAY_NAME_CHARS + 1) }),
+            json!({ "display_name": "Alice\nChen" }),
+            json!({ "display_name": "Alice\u{0000}Chen" }),
+            json!({ "handle": "" }),
+            json!({ "handle": "Alice" }),
+            json!({ "handle": "alice--bot" }),
+            json!({ "handle": "-alice" }),
+            json!({ "handle": "a".repeat(MAX_PROFILE_HANDLE_BYTES + 1) }),
+            json!({ "title": "   " }),
+            json!({ "title": "a".repeat(MAX_PROFILE_TITLE_CHARS + 1) }),
+            json!({ "title": "Eng\nLead" }),
+            json!({ "bio": "   " }),
+            json!({ "bio": "a".repeat(MAX_PROFILE_BIO_CHARS + 1) }),
+            json!({ "bio": "hi\r\nthere" }),
+            json!({ "avatar": "javascript:alert(1)" }),
+            json!({ "avatar": "data:image/png;base64,AAAA" }),
+            json!({ "avatar": format!("https://example.test/api/v1/blobs/{sha}") }),
+            json!({ "avatar": format!("//example.test/stores/default/api/v1/blobs/{sha}") }),
+            json!({ "avatar": format!("/stores/../api/v1/blobs/{sha}") }),
+            json!({ "avatar": format!("/api/v1/blobs/{sha}?x=1") }),
+            json!({ "avatar": "/api/v1/blobs/not-a-sha" }),
+            json!({ "role": "owner" }),
+            json!({ "status": "offline" }),
+            json!({ "user_name": "spoof" }),
+            json!({ "name": "spoof" }),
+            json!({ "principal": "human:bob" }),
+        ];
+        for bad in bad_patches {
+            let err = patch_user_profile(
+                Some(&cfg_path),
+                &store,
+                false,
+                &alice,
+                None,
+                &bad,
+                Some(alice_p.version),
+            )
+            .unwrap_err();
+            assert!(matches!(err, ScopedSettingsError::Invalid(_)), "expected invalid for {bad}, got {err:?}");
+        }
     }
 }
