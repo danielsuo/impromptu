@@ -30,8 +30,9 @@ use crate::wire::{
 use crate::generate_random_uid as generate_store_uid;
 use impromptu_core::redact::{redact_json, redact_secrets};
 use impromptu_core::state::{
-    is_human_principal, resolve_command_backend, sha256_hex_json, Caller, EventFilter, EventQuery,
-    StoreBackend, StoreBackendExt, StoreEvent, StoreEventKind,
+    is_human_principal, load_and_verify_command_provenance, resolve_command_backend,
+    verify_active_human_owner, verify_pinned_one_way_approval, verify_principal_not_revoked,
+    Caller, PolicyRole, StoreBackend, StoreBackendExt,
 };
 use impromptu_core::tool::DoorClass;
 use schemars::JsonSchema;
@@ -235,102 +236,51 @@ async fn require_session(
     cmd_store_blocking(move || require_session_sync(&c, &s, aid.as_deref())).await
 }
 
-/// Verifies server-stamped provenance and owner authorization for mutating `session.*` commands:
-/// requires a live Store `cmd:*` node owned by a `human:*` principal or the executing
-/// `ctx.agent_principal` itself, with zero third-party `agent:*` mutations in its event log.
-async fn verify_mutating_session_caller(
+/// Verifies server-stamped provenance and caller authorization for `session.*` commands:
+/// requires a live Store `cmd:*` node matching `(op, raw_params)` owned by either an active,
+/// non-revoked human Store `Owner` or the non-revoked executing `ctx.agent_principal` itself.
+///
+/// Whenever `ctx.door` or `cmd.door` is [`DoorClass::OneWay`], also enforces
+/// [`verify_pinned_one_way_approval`] with a [`PolicyRole::Owner`] floor so a non-`Owner` human
+/// cannot rewrite an agent-owned `one_way` command under a weaker approval node.
+async fn verify_session_caller(
     store: &Arc<dyn StoreBackend>,
     ctx: &CommandContext,
     op: &'static str,
-) -> Result<(), AgentCommandError> {
+    raw_params: &Value,
+) -> Result<AgentCommandNode, AgentCommandError> {
     let st = Arc::clone(store);
-    let command_id = ctx.command_id.clone();
-    let agent_principal = ctx.agent_principal.clone();
-    cmd_store_blocking(move || {
-        verify_mutating_session_caller_sync(st.as_ref(), &command_id, &agent_principal, op)
-    })
-    .await
+    let ctx = ctx.clone();
+    let params = raw_params.clone();
+    cmd_store_blocking(move || verify_session_caller_sync(st.as_ref(), &ctx, op, &params)).await
 }
 
-fn verify_mutating_session_caller_sync(
+fn verify_session_caller_sync(
     store: &dyn StoreBackend,
-    command_id: &str,
-    agent_principal: &str,
+    ctx: &CommandContext,
     op: &str,
-) -> Result<(), AgentCommandError> {
-    let node = store
-        .node_get(command_id)
-        .map_err(|e| AgentCommandError::new(E_APPROVAL_REQUIRED, e))?
-        .filter(|n| !n.deleted)
-        .ok_or_else(|| {
-            AgentCommandError::new(
-                E_APPROVAL_REQUIRED,
-                format!("mutating command '{command_id}' ({op}) missing Store command node"),
-            )
-        })?;
-    if !is_human_principal(&node.owner) && node.owner != agent_principal {
+    raw_params: &Value,
+) -> Result<AgentCommandNode, AgentCommandError> {
+    let cmd = load_and_verify_command_provenance(store, ctx, op, raw_params)?;
+    let owner = cmd.owner.trim();
+    let executor = ctx.agent_principal.trim();
+    if is_human_principal(owner) {
+        verify_active_human_owner(store, owner)?;
+    } else if !executor.is_empty() && owner == executor {
+        verify_principal_not_revoked(store, owner)?;
+    } else {
         return Err(AgentCommandError::new(
             E_APPROVAL_REQUIRED,
-            format!(
-                "mutating command '{command_id}' ({op}) owned by '{}' cannot mutate '{agent_principal}' (requires human:* or self)",
-                node.owner
-            ),
+            redact_secrets(&format!(
+                "command '{}' ({op}) owned by '{owner}' cannot access '{executor}' (requires active human:* Store Owner or self)",
+                cmd.id
+            )),
         ));
     }
-
-    let events = store
-        .events_query(EventQuery {
-            since_seq: 0,
-            any_of: vec![EventFilter {
-                targets: vec![command_id.to_string()],
-                ..Default::default()
-            }],
-            limit: Some(500),
-            ..Default::default()
-        })
-        .map_err(|e| AgentCommandError::new(E_APPROVAL_REQUIRED, e))?;
-    let mutating: Vec<&StoreEvent> = events
-        .iter()
-        .filter(|ev| {
-            ev.kind == StoreEventKind::NodePut.as_str()
-                || ev.kind == StoreEventKind::NodeDeleted.as_str()
-                || ev.kind == StoreEventKind::NodeTagsAdded.as_str()
-                || ev.kind == StoreEventKind::NodeTagsRemoved.as_str()
-        })
-        .collect();
-    if mutating.is_empty() {
-        return Err(AgentCommandError::new(
-            E_APPROVAL_REQUIRED,
-            format!("mutating command '{command_id}' ({op}) lacks server-stamped commit provenance"),
-        ));
+    if ctx.door == DoorClass::OneWay || cmd.door == DoorClass::OneWay {
+        verify_pinned_one_way_approval(store, ctx, &cmd, op, raw_params, PolicyRole::Owner)?;
     }
-    if mutating.iter().any(|ev| {
-        ev.actor != node.owner && ev.actor != agent_principal && !is_human_principal(&ev.actor)
-    }) {
-        return Err(AgentCommandError::new(
-            E_APPROVAL_REQUIRED,
-            format!(
-                "mutating command '{command_id}' ({op}) was modified by third-party agent before claim"
-            ),
-        ));
-    }
-    if is_human_principal(&node.owner) {
-        let has_owner_put = mutating.iter().any(|ev| {
-            ev.kind == StoreEventKind::NodePut.as_str()
-                && ev.actor == node.owner
-                && ev.payload.get("version").and_then(Value::as_u64) == Some(1)
-        });
-        if !has_owner_put {
-            return Err(AgentCommandError::new(
-                E_APPROVAL_REQUIRED,
-                format!(
-                    "human-owned command '{command_id}' ({op}) lacks version-1 NodePut by '{}'",
-                    node.owner
-                ),
-            ));
-        }
-    }
-    Ok(())
+    Ok(cmd)
 }
 
 /// Resolves and validates `session_id` + `agent_id` + optional `principal` consistency BEFORE any
@@ -359,128 +309,56 @@ async fn resolve_validated_session_with_principal(
     Ok(Some(rec))
 }
 
-/// Verifies fail-closed `OneWay` door enforcement and `op` + `params_sha256` pinning against the
-/// Store `cmd:*` node and its referenced `approval:*` / `inbox:*` node.
-async fn verify_session_one_way_pinning(
+/// Verifies pinned [`DoorClass::OneWay`] approval with a [`PolicyRole::Owner`] floor for an
+/// already-verified [`AgentCommandNode`] on the blocking Store pool.
+async fn verify_session_one_way_approval(
     store: &Arc<dyn StoreBackend>,
     ctx: &CommandContext,
+    cmd: &AgentCommandNode,
     expected_op: &'static str,
     raw_params: &Value,
-) -> Result<(), AgentCommandError> {
-    if ctx.door != DoorClass::OneWay {
-        return Err(AgentCommandError::new(
-            E_APPROVAL_REQUIRED,
-            format!(
-                "command '{}' ({expected_op}) requires DoorClass::OneWay approval",
-                ctx.command_id
-            ),
-        ));
-    }
+) -> Result<String, AgentCommandError> {
     let st = Arc::clone(store);
-    let command_id = ctx.command_id.clone();
-    let raw = raw_params.clone();
+    let ctx = ctx.clone();
+    let cmd = cmd.clone();
+    let params = raw_params.clone();
     cmd_store_blocking(move || {
-        verify_session_one_way_pinning_sync(st.as_ref(), &command_id, expected_op, &raw)
+        verify_pinned_one_way_approval(
+            st.as_ref(),
+            &ctx,
+            &cmd,
+            expected_op,
+            &params,
+            PolicyRole::Owner,
+        )
     })
     .await
 }
 
-fn verify_session_one_way_pinning_sync(
-    store: &dyn StoreBackend,
-    command_id: &str,
-    expected_op: &str,
+/// Verifies command provenance, non-revoked `cmd.owner`, and pinned [`DoorClass::OneWay`]
+/// approval with a [`PolicyRole::Owner`] floor on the blocking Store pool.
+async fn verify_session_one_way_command(
+    store: &Arc<dyn StoreBackend>,
+    ctx: &CommandContext,
+    expected_op: &'static str,
     raw_params: &Value,
-) -> Result<(), AgentCommandError> {
-    let node = store
-        .node_get(command_id)
-        .map_err(|e| AgentCommandError::new(E_APPROVAL_REQUIRED, e))?
-        .filter(|n| !n.deleted)
-        .ok_or_else(|| {
-            AgentCommandError::new(
-                E_APPROVAL_REQUIRED,
-                format!(
-                    "one_way command '{command_id}' ({expected_op}) missing Store command node",
-                ),
-            )
-        })?;
-    let edges = store
-        .edge_list_kind(Some(command_id), None, Some("assigned_to"))
-        .map_err(|e| AgentCommandError::new(E_APPROVAL_REQUIRED, e))?;
-    let cmd = AgentCommandNode::from_node_and_edges(&node, &edges)
-        .map_err(|e| AgentCommandError::new(E_APPROVAL_REQUIRED, e))?;
-    let Some(ref appr) = cmd.approval else {
-        return Err(AgentCommandError::new(
-            E_APPROVAL_REQUIRED,
-            format!("one_way command '{command_id}' missing approval metadata"),
-        ));
-    };
-    let approved_by = appr.approved_by.trim();
-    if !is_human_principal(approved_by) {
-        return Err(AgentCommandError::new(
-            E_APPROVAL_REQUIRED,
-            format!(
-                "one_way command '{command_id}' approved_by '{approved_by}' must be human:*",
-            ),
-        ));
-    }
-    let ref_id = appr.approval_ref.trim();
-    let ref_is_store_node = ref_id.starts_with("inbox:")
-        || ref_id.starts_with("approval:")
-        || ref_id.starts_with("node:");
-    let lookup_id = ref_id.strip_prefix("node:").unwrap_or(ref_id);
-    let anode = store
-        .node_get(lookup_id)
-        .map_err(|e| AgentCommandError::new(E_APPROVAL_REQUIRED, e))?
-        .filter(|n| !n.deleted);
-    let Some(anode) = anode else {
-        if ref_is_store_node || !is_human_principal(&cmd.owner) || cmd.owner != approved_by {
-            return Err(AgentCommandError::new(
-                E_APPROVAL_REQUIRED,
-                format!(
-                    "one_way command '{command_id}' missing referenced approval node '{lookup_id}'",
-                ),
-            ));
-        }
-        return Ok(());
-    };
-    let pinned_op = anode
-        .body
-        .get("op")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            AgentCommandError::new(
-                E_APPROVAL_REQUIRED,
-                format!("approval node '{lookup_id}' must pin 'op' for '{expected_op}'"),
-            )
-        })?;
-    if pinned_op != expected_op {
-        return Err(AgentCommandError::new(
-            E_APPROVAL_REQUIRED,
-            format!("approval node '{lookup_id}' op '{pinned_op}' != '{expected_op}'"),
-        ));
-    }
-    let pinned_sha = anode
-        .body
-        .get("params_sha256")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            AgentCommandError::new(
-                E_APPROVAL_REQUIRED,
-                format!("approval node '{lookup_id}' must pin 'params_sha256' for '{expected_op}'"),
-            )
-        })?;
-    let actual_sha = sha256_hex_json(raw_params);
-    if !pinned_sha.eq_ignore_ascii_case(&actual_sha) {
-        return Err(AgentCommandError::new(
-            E_APPROVAL_REQUIRED,
-            format!("approval node '{lookup_id}' params_sha256 mismatch"),
-        ));
-    }
-    Ok(())
+) -> Result<String, AgentCommandError> {
+    let st = Arc::clone(store);
+    let ctx = ctx.clone();
+    let params = raw_params.clone();
+    cmd_store_blocking(move || {
+        let cmd = load_and_verify_command_provenance(st.as_ref(), &ctx, expected_op, &params)?;
+        verify_principal_not_revoked(st.as_ref(), &cmd.owner)?;
+        verify_pinned_one_way_approval(
+            st.as_ref(),
+            &ctx,
+            &cmd,
+            expected_op,
+            &params,
+            PolicyRole::Owner,
+        )
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -533,11 +411,23 @@ impl CommandHandler for SessionStartHandler {
                 return Err(AgentCommandError::new(E_CANCELLED, "session.start cancelled"));
             }
             validate_caller_principal(ctx)?;
-            verify_mutating_session_caller(&ctx_store, ctx, OP_SESSION_START).await?;
+            let cmd = verify_session_caller(&ctx_store, ctx, OP_SESSION_START, &params).await?;
             let raw_params = params.clone();
             let req: SessionStartParams = parse_params(params)?;
-            if !req.mcp_mounts.is_empty() {
-                verify_session_one_way_pinning(&ctx_store, ctx, OP_SESSION_START, &raw_params).await?;
+            // `verify_session_caller` already verified pinned OneWay approval once when either
+            // door is OneWay; call it here on non-OneWay doors to reject unapproved mcp_mounts
+            // without issuing a duplicate approval-node read.
+            if !req.mcp_mounts.is_empty()
+                && (ctx.door != DoorClass::OneWay || cmd.door != DoorClass::OneWay)
+            {
+                verify_session_one_way_approval(
+                    &ctx_store,
+                    ctx,
+                    &cmd,
+                    OP_SESSION_START,
+                    &raw_params,
+                )
+                .await?;
             }
             let mode = req
                 .mode
@@ -789,7 +679,7 @@ impl CommandHandler for SessionStopHandler {
                 return Err(AgentCommandError::new(E_CANCELLED, "session.stop cancelled"));
             }
             validate_caller_principal(ctx)?;
-            verify_session_one_way_pinning(&ctx_store, ctx, OP_SESSION_STOP, &params).await?;
+            verify_session_one_way_command(&ctx_store, ctx, OP_SESSION_STOP, &params).await?;
 
             let req: SessionStopParams = parse_params(params)?;
             let sid_opt = validate_opt_session_id(req.session_id.as_deref())?;
@@ -923,7 +813,7 @@ impl CommandHandler for SessionRestartHandler {
                 return Err(AgentCommandError::new(E_CANCELLED, "session.restart cancelled"));
             }
             validate_caller_principal(ctx)?;
-            verify_mutating_session_caller(&ctx_store, ctx, OP_SESSION_RESTART).await?;
+            verify_session_caller(&ctx_store, ctx, OP_SESSION_RESTART, &params).await?;
             let req: SessionRestartParams = parse_params(params)?;
             let sid = validate_session_id(&req.session_id)?;
             let agent_id_opt = validate_opt_agent_id(req.agent_id.as_deref())?;
@@ -1048,7 +938,7 @@ impl CommandHandler for SessionPauseHandler {
                 return Err(AgentCommandError::new(E_CANCELLED, "session.pause cancelled"));
             }
             validate_caller_principal(ctx)?;
-            verify_mutating_session_caller(&ctx_store, ctx, OP_SESSION_PAUSE).await?;
+            verify_session_caller(&ctx_store, ctx, OP_SESSION_PAUSE, &params).await?;
             let req: SessionPauseParams = parse_params(params)?;
             let sid_opt = validate_opt_session_id(req.session_id.as_deref())?;
             let agent_id_opt = validate_opt_agent_id(req.agent_id.as_deref())?;
@@ -1151,7 +1041,7 @@ impl CommandHandler for SessionResumeHandler {
                 return Err(AgentCommandError::new(E_CANCELLED, "session.resume cancelled"));
             }
             validate_caller_principal(ctx)?;
-            verify_mutating_session_caller(&ctx_store, ctx, OP_SESSION_RESUME).await?;
+            verify_session_caller(&ctx_store, ctx, OP_SESSION_RESUME, &params).await?;
             let req: SessionResumeParams = parse_params(params)?;
             let sid_opt = validate_opt_session_id(req.session_id.as_deref())?;
             let agent_id_opt = validate_opt_agent_id(req.agent_id.as_deref())?;
@@ -1245,10 +1135,12 @@ impl CommandHandler for SessionStatusHandler {
         params: Value,
     ) -> RefFut<'a, AgentCommandResult> {
         Box::pin(async move {
+            let ctx_store = resolve_command_backend(&ctx.store);
             if ctx.cancellation.is_cancelled() {
                 return Err(AgentCommandError::new(E_CANCELLED, "session.status cancelled"));
             }
             validate_caller_principal(ctx)?;
+            verify_session_caller(&ctx_store, ctx, OP_SESSION_STATUS, &params).await?;
             let req: SessionStatusParams = parse_params(params)?;
             let sid_opt = validate_opt_session_id(req.session_id.as_deref())?;
             let agent_id_opt = validate_opt_agent_id(req.agent_id.as_deref())?;
@@ -1389,7 +1281,7 @@ impl CommandHandler for SessionSendMessageHandler {
                 ));
             }
             validate_caller_principal(ctx)?;
-            verify_mutating_session_caller(&ctx_store, ctx, OP_SESSION_SEND_MESSAGE).await?;
+            verify_session_caller(&ctx_store, ctx, OP_SESSION_SEND_MESSAGE, &params).await?;
             let req: SessionSendMessageParams = parse_params(params)?;
             let sid = validate_session_id(&req.session_id)?;
             let agent_id_opt = validate_opt_agent_id(req.agent_id.as_deref())?;
@@ -1546,7 +1438,7 @@ impl CommandHandler for SessionTurnCancelHandler {
                 return Err(AgentCommandError::new(E_CANCELLED, "session.turn_cancel cancelled"));
             }
             validate_caller_principal(ctx)?;
-            verify_mutating_session_caller(&ctx_store, ctx, OP_SESSION_TURN_CANCEL).await?;
+            verify_session_caller(&ctx_store, ctx, OP_SESSION_TURN_CANCEL, &params).await?;
             let req: SessionTurnCancelParams = parse_params(params)?;
             let sid = validate_session_id(&req.session_id)?;
             let agent_id_opt = validate_opt_agent_id(req.agent_id.as_deref())?;

@@ -2556,6 +2556,7 @@ async fn standing_stall_watchdog_pauses_on_permission_clears_on_progress_and_can
     let work = tmp.path().join("ws");
     std::fs::create_dir_all(&work).unwrap();
     let store = make_store();
+    store.seed_owner("human:owner").unwrap();
     let human = Caller::human("owner").unwrap();
     let router = Caller::agent("router").unwrap();
     store

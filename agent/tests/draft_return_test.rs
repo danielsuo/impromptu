@@ -901,6 +901,8 @@ async fn run_session_cmd(
 #[tokio::test]
 async fn session_commands_turn_cancel_and_steer_wire_queued_inputs_and_partial_output() {
     let store = strict_queued_store();
+    store.seed_owner(ALICE).unwrap();
+    store.seed_owner(BOB).unwrap();
     let coord = Arc::new(
         AgentCoordinator::new(
             Arc::new(store.clone()),
