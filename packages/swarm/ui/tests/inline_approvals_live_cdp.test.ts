@@ -100,15 +100,15 @@ def send(obj):
     sys.stdout.write(json.dumps(obj) + "\\n")
     sys.stdout.flush()
 
-def ask_perm(req_id, cmd, desc, turn):
+def ask_perm(req_id, cmd, desc, turn, tool_name="Bash", tool_input=None):
     send({
         "type": "control_request",
         "request_id": req_id,
         "request": {
             "subtype": "can_use_tool",
-            "tool_name": "Bash",
+            "tool_name": tool_name,
             "tool_use_id": f"tu_{PID}_{req_id}",
-            "input": {"command": cmd, "description": desc},
+            "input": tool_input if tool_input is not None else {"command": cmd, "description": desc},
         },
     })
     for rline in sys.stdin:
@@ -171,6 +171,16 @@ for line in sys.stdin:
         elif "RULE_AFTER_REVOKE" in raw:
             behavior, _ = ask_perm(f"perm_rr_{turn}", ${JSON.stringify(CMD_TW_2)}, "Create scratch dir again", turn)
             finish(turn, f"FAKE_REPLY pid={PID} mode=rule_after_revoke behavior={behavior}")
+        elif "EDIT_NEEDS_YOU" in raw:
+            behavior, _ = ask_perm(f"perm_eny_{turn}", "Edit scratch/a.txt", "Edit file", turn, "Edit", {"file_path": "scratch/a.txt", "old_string": "a", "new_string": "b"})
+            finish(turn, f"FAKE_REPLY pid={PID} mode=edit_needs_you behavior={behavior}")
+        elif "TURBO_EDIT_AND_BASH" in raw:
+            be, _ = ask_perm(f"perm_te_{turn}", "Edit scratch/a.txt", "Edit file in turbo", turn, "Edit", {"file_path": "scratch/a.txt", "old_string": "a", "new_string": "b"})
+            bb, _ = ask_perm(f"perm_tb_{turn}", ${JSON.stringify(CMD_TW_2)}, "Run shell in turbo", turn)
+            finish(turn, f"FAKE_REPLY pid={PID} mode=turbo_both edit={be} bash={bb}")
+        elif "EDIT_AFTER_TURBO" in raw:
+            behavior, _ = ask_perm(f"perm_eat_{turn}", "Edit scratch/a.txt", "Edit file after turbo", turn, "Edit", {"file_path": "scratch/a.txt", "old_string": "a", "new_string": "b"})
+            finish(turn, f"FAKE_REPLY pid={PID} mode=edit_after_turbo behavior={behavior}")
         else:
             behavior, detail = ask_perm(f"perm_{turn}", ${JSON.stringify(CMD_TEXT)}, ${JSON.stringify(CMD_DESC)}, turn)
             finish(turn, f"FAKE_REPLY pid={PID} turn={turn} behavior={behavior} detail={detail}")
@@ -863,6 +873,96 @@ describe('Live imp up inline permission Decision Card & sticky approval bar CDP'
         const txt = document.querySelector('.swarm-thread')?.textContent || '';
         return pending === 0 && (txt.includes('mode=rule_after_revoke behavior=deny') || document.querySelectorAll('.swarm-thread [data-part="thread-permission-resolved"]').length === 7);
       `));
+
+      // ── Step 8: Pending Edit permission flips `Needs you` (incl. cold reload on feed) & clears on deny ──
+      await mob.sendMsg('EDIT_NEEDS_YOU');
+      await waitFor('Edit permission pending on mobile thread', 15_000, () => mob.ev<boolean>(
+        `return document.querySelectorAll('.swarm-thread [data-part="thread-permission-card"]').length === 1;`,
+      ));
+      const feedUrl = `${new URL(uiUrl).origin}/?view=chat`;
+      await cdp('Page.navigate', { url: feedUrl }, dsk.sessionId);
+      const dskNeedsYou = await waitFor('desktop cold-reloaded feed flips Needs you + bar + Brief badge', 20_000, () => dsk.ev<Record<string, unknown> | null>(`
+        const pills = [...document.querySelectorAll('.swarm-wait-pill .swarm-wait-label')].map((e) => e.textContent?.trim() || '');
+        const bar = document.querySelector('[data-part="approval-bar"]');
+        const barVis = Boolean(bar && !bar.hidden && bar.getBoundingClientRect().height > 0);
+        const brief = document.querySelector('[data-slot-id="brief"]')?.getAttribute('aria-label')
+          || document.querySelector('[aria-label*="to decide"]')?.getAttribute('aria-label') || '';
+        if (!pills.includes('Needs you') || !barVis || !brief.includes('to decide')) return null;
+        return { pills, barVis, brief };
+      `));
+      assert.ok((dskNeedsYou['pills'] as string[]).includes('Needs you'));
+      await dsk.shot('09_desktop_feed_needs_you.png');
+
+      await mob.click('.swarm-thread [data-part="thread-permission-card"] [data-action="deny"]');
+      await waitFor('Edit deny clears Needs you + bar + Brief badge on desktop feed', 20_000, () => dsk.ev<boolean>(`
+        const pills = [...document.querySelectorAll('.swarm-wait-pill .swarm-wait-label')].map((e) => e.textContent?.trim() || '');
+        const bar = document.querySelector('[data-part="approval-bar"]');
+        const barVis = Boolean(bar && !bar.hidden && bar.getBoundingClientRect().height > 0);
+        const brief = document.querySelector('[data-slot-id="brief"]')?.getAttribute('aria-label')
+          || document.querySelector('[aria-label*="to decide"]')?.getAttribute('aria-label') || '';
+        return !pills.includes('Needs you') && !barVis && !brief.includes('to decide');
+      `));
+      await waitFor('Edit deny resolved on mobile thread', 20_000, () => mob.ev<boolean>(
+        `return document.querySelectorAll('.swarm-thread [data-part="thread-permission-card"]').length === 0
+          && ((document.querySelector('.swarm-thread')?.textContent || '').includes('mode=edit_needs_you behavior=deny')
+            || document.querySelectorAll('.swarm-thread [data-part="thread-permission-resolved"]').length === 8);`,
+      ));
+
+      // ── Step 9: Live Turbo (all) toggle auto-allows Edit + mutating Bash with zero restart ──
+      const setAutonomy = async (value: string, label: string) => {
+        await cdp('Page.navigate', { url: settingsUrl }, dsk.sessionId);
+        await waitFor(`${label} cat:permissions`, 15_000, () => dsk.ev<boolean>(`
+          const b = document.querySelector('[data-disc-key="cat:permissions"]');
+          return Boolean(b && b.getBoundingClientRect().height > 0);
+        `));
+        await dsk.click('[data-disc-key="cat:permissions"]');
+        await waitFor(`${label} autonomy select ready`, 15_000, () => dsk.ev<boolean>(`
+          const sel = document.querySelector('[data-part="permissions-default-select"]');
+          return Boolean(sel && !sel.disabled);
+        `));
+        await dsk.ev<void>(`
+          const sel = document.querySelector('[data-part="permissions-default-select"]');
+          sel.scrollIntoView({ block: 'center' });
+          sel.value = ${JSON.stringify(value)};
+          sel.dispatchEvent(new CustomEvent('imp-change', { bubbles: true, detail: { value: ${JSON.stringify(value)} } }));
+        `);
+        await waitFor(`${label} autonomy saved`, 15_000, () => dsk.ev<boolean>(`
+          const sel = document.querySelector('[data-part="permissions-default-select"]');
+          const err = document.querySelector('[data-part="permissions-error"]');
+          return Boolean(sel && !sel.disabled && sel.value === ${JSON.stringify(value)} && (!err || err.hidden));
+        `));
+      };
+      await setAutonomy('auto_allow_all', 'enable turbo');
+      await dsk.shot('10_desktop_settings_turbo.png');
+      // Reload Settings to prove policy:tool_access.rules persisted in Store.
+      await cdp('Page.navigate', { url: settingsUrl }, dsk.sessionId);
+      await waitFor('turbo reload cat:permissions', 15_000, () => dsk.ev<boolean>(`
+        const b = document.querySelector('[data-disc-key="cat:permissions"]');
+        return Boolean(b && b.getBoundingClientRect().height > 0);
+      `));
+      await dsk.click('[data-disc-key="cat:permissions"]');
+      await waitFor('turbo persisted across reload', 15_000, () => dsk.ev<boolean>(`
+        const sel = document.querySelector('[data-part="permissions-default-select"]');
+        return Boolean(sel && !sel.disabled && sel.value === 'auto_allow_all');
+      `));
+
+      await mob.sendMsg('TURBO_EDIT_AND_BASH');
+      await waitFor('Turbo auto-allows Edit + Bash with zero prompt', 20_000, () => mob.ev<boolean>(`
+        const pending = document.querySelectorAll('.swarm-thread [data-part="thread-permission-card"]').length;
+        const txt = document.querySelector('.swarm-thread')?.textContent || '';
+        return pending === 0 && txt.includes('mode=turbo_both edit=allow bash=allow');
+      `));
+
+      // Toggle back to Read-only -> Edit immediately prompts again.
+      await setAutonomy('auto_allow_read_only', 'disable turbo');
+      await mob.sendMsg('EDIT_AFTER_TURBO');
+      await waitFor('Edit re-gated after disabling Turbo', 15_000, () => mob.ev<boolean>(
+        `return document.querySelectorAll('.swarm-thread [data-part="thread-permission-card"]').length === 1;`,
+      ));
+      await mob.click('.swarm-thread [data-part="thread-permission-card"] [data-action="deny"]');
+      await waitFor('Edit after Turbo denied', 20_000, () => mob.ev<boolean>(
+        `return document.querySelectorAll('.swarm-thread [data-part="thread-permission-card"]').length === 0;`,
+      ));
 
       assert.deepEqual(pageErrors, []);
     } finally {

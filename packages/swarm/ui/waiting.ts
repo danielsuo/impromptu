@@ -359,11 +359,11 @@ export function parseActiveWaitsSnapshot(raw: unknown): ActiveWaitsSnapshot | nu
 
 /** Canonical `ScopedDeltaFilter` paired with `isWaitingRelevantDelta` (keeps `agent:*` wait-tag transitions). */
 const WAITING_SCOPED_FILTER = frz({
-  prefixes: 'task: task- proposal: goal: goal- triage: inbox: wait: approval: approve: decision: msg: post-'.split(' '),
+  prefixes: 'task: task- proposal: goal: goal- triage: inbox: inbox- inbox_ wait: approval: approve: decision: msg: post-'.split(' '),
   excludePrefixes: 'presence: wm: read_marker: trace: telemetry: heartbeat: quota: usage:'.split(' '),
   tags: 'waiting: attention: inbox input_request task proposal task_proposal goal tool_access_request approval review decision triage flywheel_triage'.split(' '),
   edgeKinds: [...WAIT_EDGES],
-  eventKinds: ['wait.'],
+  eventKinds: ['wait.', 'decision.', 'tool_access.'],
 });
 
 const JSON_ACCEPT = 'application/json';
@@ -642,16 +642,20 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
 
   const handleDelta = (ev: AnyWaitDeltaEvent, agentWaitTags: Map<string, string>, bump = true): void => {
     if (disabled) return;
+    let inboxEv = false;
     if (ev.kind === 'delta') {
       const seq = 'lastSeq' in ev ? nonNeg(ev.lastSeq) : 0;
       const dVers = new Map<string, { readonly v: number; readonly hasWait: boolean; readonly waitDelta: boolean }>();
       const waitEvs: Array<readonly [Extract<SyncDeltaOp, { kind: 'emit_event' }>, string]> = [];
       const waitEvIds = new Set<string>();
       for (const op of ev.ops) {
-        if (op.kind === 'emit_event' && (op.eventKind === 'wait.opened' || op.eventKind === 'wait.resolved')) {
-          const nid = refId(str(op.payload?.['node_id']) || str(op.target));
-          if (nid) waitEvIds.add(nid);
-          waitEvs.push([op, nid]);
+        if (op.kind === 'emit_event') {
+          const ek = op.eventKind;
+          if (ek === 'wait.opened' || ek === 'wait.resolved') {
+            const nid = refId(str(op.payload?.['node_id']) || str(op.target));
+            if (nid) waitEvIds.add(nid);
+            waitEvs.push([op, nid]);
+          } else if (ek.startsWith('decision.') || ek.startsWith('tool_access.')) inboxEv = true;
         } else if (op.kind === 'set_tags' || op.kind === 'put_node' || op.kind === 'delete_node') {
           const put = op.kind === 'put_node', src = put ? op.node : op, id = src.id, v = nonNeg(src.version);
           if (!id || !v) continue;
@@ -682,7 +686,7 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
         if (nextOvs) state.value = frz({ ...cur, overrides: nextOvs });
       }
     }
-    if (bump && isWaitingRelevantDelta(ev, trackedOf(), agentWaitTags)) deltaVersion.value = deltaVersion.peek() + 1;
+    if (bump && (isWaitingRelevantDelta(ev, trackedOf(), agentWaitTags) || inboxEv)) deltaVersion.value = deltaVersion.peek() + 1;
   };
 
   const attachStoreDelta: WaitingStore['attachStoreDelta'] = (subscribe, sig) => {
@@ -1035,7 +1039,7 @@ export function projectWaiting(input: ProjectWaitingInput): WaitingProjection {
     const ws = waitsFor(id);
     if (!ws.length) continue;
     if (e.kind === 'message' || hasMsg(id)) addMsg(id, ws, e.threadId, e.channel);
-    else if (isWorkTag(e.kind)) {
+    else {
       for (const mid of e.linkedMessageIds) {
         addWork(mid, id, ws, false, e.linkedChannels?.[mid] ?? e.channel);
       }

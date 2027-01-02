@@ -22,7 +22,8 @@ use crate::store_util::{
     parse_after_event, read_edges, read_node, read_nodes, read_state_typed, statuses_of,
 };
 use crate::tool_access_wait::{
-    build_explicit_wait_claim_op, is_brokered_inbox_interaction_node, is_tool_access_request_node,
+    build_explicit_wait_claim_op, is_any_tool_access_request_node,
+    is_brokered_inbox_interaction_node, is_tool_access_request_node,
     tool_access_event_inbox_id, EVENT_TOOL_ACCESS_REQUESTED, EVENT_TOOL_ACCESS_RESOLVED,
 };
 use impromptu_core::{Event, StateFn};
@@ -4317,7 +4318,7 @@ async fn resolve_fallback_human_target_async(
     if ev.kind == "elevation.requested"
         || inbox_kind.eq_ignore_ascii_case("elevation_request")
         || ev.kind == EVENT_TOOL_ACCESS_REQUESTED
-        || is_tool_access_request_node(node)
+        || is_any_tool_access_request_node(node)
     {
         return None;
     }
@@ -5723,7 +5724,26 @@ pub fn list_active_waits(store: &dyn StoreBackend) -> Result<ActiveWaitsSnapshot
                     work_links.insert(id.clone(), links);
                 }
             }
-            ActiveWaitNodeKind::Other => {}
+            ActiveWaitNodeKind::Other => {
+                if let Some(Some(node)) = node_cache.get(id) {
+                    if node.has_tag("inbox") {
+                        let mut links = collect_work_link_ids(node, &[]);
+                        for tag in &node.tags {
+                            if let Some(raw) = tag.strip_prefix("thread:") {
+                                if let Some(tid) = strip_node_handle(raw) {
+                                    if tid != node.id {
+                                        links.insert(tid);
+                                    }
+                                }
+                            }
+                        }
+                        if !links.is_empty() {
+                            frontier.extend(links.iter().cloned());
+                            work_links.insert(id.clone(), links);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -5786,8 +5806,21 @@ pub fn list_active_waits(store: &dyn StoreBackend) -> Result<ActiveWaitsSnapshot
 
     let mut items = Vec::with_capacity(active.len());
     for (node_id, version, kind, waiting_on) in active {
-        let thread_id =
-            if kind == ActiveWaitNodeKind::Message { resolve_root(&node_id) } else { None };
+        let thread_id = match kind {
+            ActiveWaitNodeKind::Message => resolve_root(&node_id),
+            ActiveWaitNodeKind::Other => node_cache
+                .get(&node_id)
+                .and_then(Option::as_ref)
+                .filter(|n| n.has_tag("inbox"))
+                .and_then(|n| {
+                    non_empty_str(&n.body, "thread_id")
+                        .or_else(|| non_empty_str(&n.body, "origin_thread_id"))
+                        .or_else(|| n.tags.iter().find_map(|t| t.strip_prefix("thread:")))
+                        .and_then(strip_node_handle)
+                })
+                .map(|tid| resolve_root(&tid).unwrap_or(tid)),
+            ActiveWaitNodeKind::Task | ActiveWaitNodeKind::Goal => None,
+        };
         let linked_message_ids: Vec<String> = if let Some(mut links) = work_links.remove(&node_id) {
             links.retain(|id| {
                 node_cache.get(id).and_then(Option::as_ref).is_some_and(is_wait_message_node)
@@ -5809,7 +5842,7 @@ pub fn list_active_waits(store: &dyn StoreBackend) -> Result<ActiveWaitsSnapshot
         let mut linked_channels = BTreeMap::new();
         let channel = match kind {
             ActiveWaitNodeKind::Message => Some(msg_channel(&node_id, thread_id.as_deref())),
-            ActiveWaitNodeKind::Task | ActiveWaitNodeKind::Goal => {
+            ActiveWaitNodeKind::Task | ActiveWaitNodeKind::Goal | ActiveWaitNodeKind::Other => {
                 if !linked_message_ids.is_empty() {
                     let mut per_link = BTreeMap::new();
                     let mut distinct = BTreeSet::new();
@@ -5830,9 +5863,6 @@ pub fn list_active_waits(store: &dyn StoreBackend) -> Result<ActiveWaitsSnapshot
                 } else {
                     node_cache.get(&node_id).and_then(Option::as_ref).and_then(wait_node_channel)
                 }
-            }
-            ActiveWaitNodeKind::Other => {
-                node_cache.get(&node_id).and_then(Option::as_ref).and_then(wait_node_channel)
             }
         };
         let attention_reason = node_cache

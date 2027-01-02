@@ -387,7 +387,10 @@ export {
 const TERMINAL_TASK_STATUS = new Set(['done', 'archived', 'cancelled']);
 const TERMINAL_BINDING_PHASES = new Set(['landed', 'cancelled', 'canceled']);
 const NON_PENDING_TRIAGE_TAGS = new Set(['triage:resolved', 'triage:accepted', 'triage:rejected', 'triage:deferred']);
-const TERMINAL_INBOX_TAGS = new Set(['status:responded', 'status:resolved', 'status:cancelled', 'status:archived']);
+const TERMINAL_INBOX_TAGS = new Set([
+  'status:responded', 'status:resolved', 'status:cancelled', 'status:archived',
+  'status:expired', 'status:approved', 'status:denied', 'status:rejected',
+]);
 const APPROVAL_INBOX_KINDS = new Set(['tool_access_request', 'approval_request', 'agent_permission', 'elevation_request', 'confirm_request']);
 const OPEN_DECISION_STATUS = new Set(['', 'open', 'clarifying']);
 import {
@@ -397,6 +400,7 @@ import {
   allowBriefInbox,
   allowBriefTask,
   appendBriefContributors,
+  isChatPermissionInbox,
   isNoticeDismissed,
   isStandingLeadActor,
   isUserChatTask,
@@ -427,6 +431,73 @@ function isOpenInboxNode(n: StoreRawNode): boolean {
   if (dsStrOf(b['status'], 'pending') !== 'pending' || b['resolved'] === true) return false;
   if (n.tags.some((t) => TERMINAL_INBOX_TAGS.has(t))) return false;
   return OPEN_DECISION_STATUS.has(dsStrOf(b['decision_status']).trim().toLowerCase());
+}
+
+export function openInboxClearResp(n: StoreRawNode): Response | null {
+  return isOpenInboxNode(n)
+    ? jsonResp(409, { ok: false, code: 'E_LINKED_DECISION_OPEN', decision_id: n.id, error: 'Resolve or cancel linked decision first' })
+    : null;
+}
+
+/** Projects Direct-Store waiting items across tasks, messages, and open permission inbox nodes. */
+export function buildWaitingItems(
+  tasks: readonly StoreRawNode[],
+  msgs: readonly StoreRawNode[],
+  inbox: readonly StoreRawNode[],
+  mapRawNodeToWire: (n: StoreRawNode) => Record<string, unknown>,
+  nodeChannelOf: (n: StoreRawNode) => string,
+  extractWaitingOnFromNode: (n: StoreRawNode) => Record<string, unknown>[],
+): Record<string, unknown>[] {
+  const items: Record<string, unknown>[] = [];
+  const clean = (v: unknown): string => dsStrOf(v).trim().replace(/^node:/, '');
+  const taskById = new Map<string, StoreRawNode>();
+  for (const n of tasks) taskById.set(n.id, n);
+  for (const n of [...tasks, ...msgs]) {
+    const waits = extractWaitingOnFromNode(n);
+    if (!waits.length) continue;
+    const isTask = n.tags.includes('task');
+    const tid = dsStrOf(n.body['thread_id']).trim();
+    const links = isTask
+      ? [...new Set([tid, dsStrOf(n.body['origin_message_id']).trim(), dsStrOf(n.body['message_id']).trim()].filter(Boolean))]
+      : [];
+    items.push({
+      ...mapRawNodeToWire(n),
+      node_id: n.id,
+      kind: isTask ? 'task' : 'message',
+      channel: nodeChannelOf(n),
+      ...(tid ? { thread_id: tid } : {}),
+      ...(links.length ? { linked_message_ids: links } : {}),
+      waiting_on: waits,
+    });
+  }
+  for (const n of inbox) {
+    if (!isOpenInboxNode(n)) continue;
+    const b = n.body;
+    const ik = dsStrOf(b['inbox_kind'], n.tags.find((t) => t.startsWith('inbox_kind:'))?.slice(11) ?? '').trim().toLowerCase();
+    const kind: BriefDecideKind = APPROVAL_INBOX_KINDS.has(ik) ? 'approval' : 'decision';
+    const taskId = clean(b['task_id']);
+    if (!isChatPermissionInbox(n, kind, Boolean(taskId), false)) continue;
+    const tk = taskId ? taskById.get(taskId) : undefined;
+    const tagTid = clean(n.tags.find((t) => t.startsWith('thread:'))?.slice(7));
+    const tid = clean(b['thread_id']) || clean(b['origin_thread_id']) || tagTid;
+    const tkLink = tk ? (clean(tk.body['thread_id']) || clean(tk.body['origin_message_id']) || clean(tk.body['message_id'])) : '';
+    const link = tid || clean(b['origin_message_id']) || clean(b['message_id']) || tkLink;
+    const rawWaits = extractWaitingOnFromNode(n);
+    const waits = rawWaits.some((w) => w['kind'] === 'human' || w['wait_target'] === 'role:human')
+      ? rawWaits
+      : [{ kind: 'role', id: 'human', wait_target: 'role:human' }];
+    const hasCh = Boolean(dsStrOf(b['channel']).trim() || n.tags.some((t) => t.startsWith('channel:') && t.length > 8));
+    items.push({
+      ...mapRawNodeToWire(n),
+      node_id: n.id,
+      kind: 'other',
+      channel: hasCh ? nodeChannelOf(n) : (tk ? nodeChannelOf(tk) : 'main'),
+      ...(tid ? { thread_id: tid } : {}),
+      ...(link ? { linked_message_ids: [link] } : {}),
+      waiting_on: waits,
+    });
+  }
+  return items;
 }
 
 function isPendingTriageBinding(bn: StoreRawNode): boolean {

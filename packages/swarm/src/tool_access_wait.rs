@@ -225,8 +225,31 @@ pub(crate) fn is_brokered_inbox_interaction_node(node: &Node) -> bool {
             && non_empty_str(&node.body, "session_id").is_some())
 }
 
+/// Returns `true` for canonical brokered `inbox` `decision_request` nodes representing a tool
+/// permission request (`blocked_kind == "tool_access_request"`).
+pub(crate) fn is_brokered_tool_access_decision_node(node: &Node) -> bool {
+    if node.deleted
+        || !node.has_tag(TAG_INBOX)
+        || node.has_tag(TAG_TASK)
+        || node.has_tag(TAG_GOAL)
+        || node.has_tag(TAG_KNOWLEDGE)
+    {
+        return false;
+    }
+    non_empty_str(&node.body, "inbox_kind")
+        .is_some_and(|k| k.eq_ignore_ascii_case(INBOX_KIND_DECISION_REQUEST))
+        && non_empty_str(&node.body, "blocked_kind")
+            .is_some_and(|k| k.eq_ignore_ascii_case(INBOX_KIND_TOOL_ACCESS_REQUEST))
+}
+
+/// Returns `true` for either a legacy `tool_access_request` inbox node or a brokered
+/// `decision_request` with `blocked_kind == "tool_access_request"`.
+pub(crate) fn is_any_tool_access_request_node(node: &Node) -> bool {
+    is_tool_access_request_node(node) || is_brokered_tool_access_decision_node(node)
+}
+
 pub(crate) fn is_pending_tool_access_request_node(node: &Node) -> bool {
-    is_tool_access_request_node(node)
+    is_any_tool_access_request_node(node)
         && !node_should_clear_waits(&node.tags, &node.body)
         && is_pending_inbox_node(node)
 }
@@ -542,7 +565,7 @@ async fn handle_tool_access_requested(
     let Some(inbox) = read_node(sf, &inbox_id).await?.filter(|n| !n.deleted) else {
         return Ok(None);
     };
-    if !is_tool_access_request_node(&inbox) {
+    if !is_any_tool_access_request_node(&inbox) {
         return Ok(None);
     }
     if node_should_clear_waits(&inbox.tags, &inbox.body) {
@@ -917,14 +940,17 @@ pub(crate) async fn reconcile_tool_access_after_commit(
     };
     match ev.kind.as_str() {
         EVENT_TOOL_ACCESS_REQUESTED => handle_tool_access_requested(&ev, sf).await,
-        EVENT_TOOL_ACCESS_RESOLVED => {
+        EVENT_TOOL_ACCESS_RESOLVED
+        | EVENT_DECISION_ANSWERED
+        | "decision.resolved"
+        | "decision.closed" => {
             let Some(inbox_id) = tool_access_event_inbox_id(&ev) else {
                 return Ok(None);
             };
             let inbox = read_node(sf, &inbox_id).await?.filter(|n| !n.deleted);
             let actor = ev.actor.trim();
             if let Some(ref node) = inbox {
-                if !is_tool_access_request_node(node) {
+                if !is_any_tool_access_request_node(node) {
                     return Ok(None);
                 }
                 if !node_should_clear_waits(&node.tags, &node.body)
@@ -951,7 +977,7 @@ pub(crate) async fn reconcile_tool_access_after_commit(
             let Some(node) = read_node(sf, &ev.target).await?.filter(|n| !n.deleted) else {
                 return Ok(None);
             };
-            if is_tool_access_request_node(&node) {
+            if is_any_tool_access_request_node(&node) {
                 if !node_should_clear_waits(&node.tags, &node.body) {
                     return Ok(None);
                 }
@@ -1003,9 +1029,15 @@ pub(crate) async fn reconcile_tool_access_after_commit(
             else {
                 return Ok(None);
             };
-            let Some(node) = read_node(sf, &node_id).await?.filter(is_active_task_node) else {
+            let Some(node) = read_node(sf, &node_id).await?.filter(|n| !n.deleted) else {
                 return Ok(None);
             };
+            if ev.kind == "decision.requested" && is_brokered_tool_access_decision_node(&node) {
+                return handle_tool_access_requested(&ev, sf).await;
+            }
+            if !is_active_task_node(&node) {
+                return Ok(None);
+            }
             if !is_open_decision_event(&ev, &node) {
                 return Ok(None);
             }

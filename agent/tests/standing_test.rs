@@ -3309,9 +3309,59 @@ async fn standing_durable_permission_rules_rbac_and_turbo() {
         PolicyEvaluation::Immediate(ref d) if d.verdict == InteractionVerdict::Deny
     ));
 
+    // Default-gated native tools (e.g. `Edit`, `file_change`, `acp_tool`) auto-allow under Turbo
+    // on a `two_way = allow` lead policy, while `PolicyAction::Deny` doors and explicit
+    // `always_ask_tools` still win, and resetting Turbo re-gates them (unlike `store_reply`).
+    let mk_tool = |tool: &str, door: DoorClass| InteractionRequest {
+        interaction_id: format!("ix-tool-{tool}"),
+        title: format!("Allow {tool}?"),
+        timeout_ms: None,
+        payload: InteractionPayload::Permission {
+            tool_name: tool.into(),
+            door,
+            scope: None,
+            input_preview: json!({}),
+            reason: None,
+        },
+    };
+    let lead_pol = AgentToolPolicy {
+        read_only: PolicyAction::Allow,
+        two_way: PolicyAction::Allow,
+        one_way: PolicyAction::Ask,
+        ..Default::default()
+    };
+    for tool in ["Edit", "Write", "file_change", "permissions", "edit_file", "acp_tool"] {
+        assert!(
+            matches!(
+                coord.inbox_broker().evaluate_policy_in_workspace(&sid, &lead_pol, &mk_tool(tool, DoorClass::TwoWay), Some(&work)),
+                PolicyEvaluation::Immediate(ref d) if d.verdict == InteractionVerdict::AllowOnce
+                    && d.decided_by.as_deref() == Some("policy:auto_allow_all")
+            ),
+            "Turbo must auto-allow {tool}"
+        );
+    }
+    let deny_door_pol = AgentToolPolicy { two_way: PolicyAction::Deny, ..lead_pol.clone() };
+    assert!(matches!(
+        coord.inbox_broker().evaluate_policy_in_workspace(&sid, &deny_door_pol, &mk_tool("Edit", DoorClass::TwoWay), Some(&work)),
+        PolicyEvaluation::Immediate(ref d) if d.verdict == InteractionVerdict::Deny
+    ));
+    let ask_edit_pol = AgentToolPolicy { always_ask_tools: vec!["Edit".into()], ..lead_pol.clone() };
+    assert!(matches!(
+        coord.inbox_broker().evaluate_policy_in_workspace(&sid, &ask_edit_pol, &mk_tool("Edit", DoorClass::TwoWay), Some(&work)),
+        PolicyEvaluation::RequiresInbox
+    ));
+
     // 6. Reset default_policy and revoke `r-tw-main` -> next `cargo test` in #main prompts again.
     set_default_permission_policy(store.as_ref(), &human, None).unwrap();
     revoke_permission_rule(store.as_ref(), &human, "r-tw-main").unwrap();
+    assert!(matches!(
+        coord.inbox_broker().evaluate_policy_in_workspace(&sid, &lead_pol, &mk_tool("Edit", DoorClass::TwoWay), Some(&work)),
+        PolicyEvaluation::RequiresInbox
+    ));
+    assert!(matches!(
+        coord.inbox_broker().evaluate_policy_in_workspace(&sid, &lead_pol, &mk_tool("store_reply", DoorClass::TwoWay), Some(&work)),
+        PolicyEvaluation::Immediate(ref d) if d.verdict == InteractionVerdict::AllowOnce
+    ));
     let w6 = emit_wake(
         &store,
         &router,

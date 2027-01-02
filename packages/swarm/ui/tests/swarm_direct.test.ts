@@ -3808,4 +3808,156 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
     poolStopStatus = 500;
     assert.equal((await directMod.swarmDirectFetch(dsClient, '/api/roles/pools'))?.status, 500);
   });
+
+  it('includes open pending permission inbox nodes in /api/waiting, attaches waiting_on on /api/feed, and guards bare clear with 409 decision_id', async () => {
+    const inboxNodes: Array<Record<string, unknown>> = [
+      {
+        id: 'inbox-s1-perm-untagged',
+        owner: 'agent:lead',
+        tags: ['inbox', 'decision:v1', 'inbox_kind:decision_request', 'status:pending', 'attention:decision', 'thread:msg-1'],
+        body: {
+          inbox_kind: 'decision_request',
+          blocked_kind: 'tool_access_request',
+          status: 'pending',
+          decision_status: 'open',
+          agent_id: 'lead-claude',
+          origin: 'agent:claude',
+          thread_id: 'msg-1',
+          origin_message_id: 'reply-unopened',
+          channel: 'ops',
+        },
+        version: 1,
+        updated_at: 2000,
+      },
+      {
+        id: 'inbox-s1-perm-shared',
+        owner: 'agent:lead',
+        tags: ['inbox', 'decision:v1', 'inbox_kind:decision_request', 'status:pending', 'waiting:role:owner', 'thread:msg-2'],
+        body: {
+          inbox_kind: 'decision_request',
+          blocked_kind: 'tool_access_request',
+          status: 'pending',
+          decision_status: 'open',
+          agent_id: 'lead-codex',
+          origin: 'agent:codex',
+          thread_id: 'msg-2',
+          channel: 'main',
+        },
+        version: 2,
+        updated_at: 2100,
+      },
+      {
+        id: 'inbox-s1-perm-task',
+        owner: 'agent:worker1',
+        tags: ['inbox', 'status:pending', 'inbox_kind:tool_access_request', 'waiting:human:alice'],
+        body: {
+          inbox_kind: 'tool_access_request',
+          status: 'pending',
+          principal: 'agent:worker1',
+          task_id: 'task-9',
+        },
+        version: 1,
+        updated_at: 2200,
+      },
+      {
+        id: 'inbox-s1-perm-expired',
+        owner: 'agent:lead',
+        tags: ['inbox', 'status:pending', 'status:expired'],
+        body: { inbox_kind: 'decision_request', blocked_kind: 'tool_access_request', status: 'pending', thread_id: 'msg-3' },
+        version: 2,
+        updated_at: 2300,
+      },
+      {
+        id: 'inbox-s1-perm-answered',
+        owner: 'agent:lead',
+        tags: ['inbox', 'status:pending'],
+        body: { inbox_kind: 'decision_request', blocked_kind: 'tool_access_request', status: 'pending', decision_status: 'answered', thread_id: 'msg-4' },
+        version: 2,
+        updated_at: 2400,
+      },
+      {
+        id: 'inbox-s1-plain-dec',
+        owner: 'agent:lead',
+        tags: ['inbox', 'decision:v1', 'status:pending'],
+        body: { inbox_kind: 'decision_request', status: 'pending', decision_status: 'open', thread_id: 'msg-5' },
+        version: 1,
+        updated_at: 2500,
+      },
+      {
+        id: 'inbox_decision_fw_1',
+        owner: 'agent:flywheel',
+        tags: ['inbox', 'status:pending'],
+        body: { inbox_kind: 'decision_request', blocked_kind: 'tool_access_request', status: 'pending', source: 'flywheel', thread_id: 'msg-6' },
+        version: 1,
+        updated_at: 2600,
+      },
+    ];
+    let inboxPages = 0;
+    const dsClient = {
+      baseUrl: '/stores/s1',
+      directStore: { mode: 'direct' as const, storeBaseUrl: '/stores/s1', storeId: 's1', principal: 'human:alice' },
+      async fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+        const p = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, 'http://localhost').pathname;
+        const rawBody = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+        if (p === '/config.json') {
+          return new Response(JSON.stringify({ mode: 'static', default_store: 's1', stores: [{ id: 's1', url: '/stores/s1', label: 'S1' }] }), { status: 200 });
+        }
+        if (p.endsWith('/api/v1/query')) {
+          const q = rawBody['query'] as { tag?: string; require_tags?: string[] };
+          if (q.tag === 'task') {
+            return new Response(JSON.stringify({ result: { items: [{ node: { id: 'task-9', owner: 'agent:lead', tags: ['task'], body: { status: 'in_progress', origin_message_id: 'msg-9', channel: 'dev' }, version: 1, updated_at: 1000 }, out_edges: [] }], exhausted: true } }), { status: 200 });
+          }
+          if (q.tag === 'message') {
+            return new Response(JSON.stringify({ result: { items: [{ node: { id: 'msg-1', owner: 'human:alice', tags: ['message', 'waiting:human:alice'], body: { text: 'hi', channel: 'main', created_at: 1000 }, version: 1, updated_at: 1000 }, out_edges: [] }], exhausted: true } }), { status: 200 });
+          }
+          if (q.tag === 'inbox') {
+            inboxPages++;
+            assert.deepEqual(q.require_tags, ['status:pending']);
+            return new Response(JSON.stringify({ result: { items: inboxNodes.map((node) => ({ node, out_edges: [] })), exhausted: true } }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ result: { items: [], exhausted: true } }), { status: 200 });
+        }
+        if (p.endsWith('/api/v1/read')) {
+          const rd = (rawBody['read'] ?? rawBody) as Record<string, unknown>;
+          if ('Node' in rd) {
+            const id = (rd['Node'] as { id: string }).id;
+            const found = inboxNodes.find((n) => n['id'] === id) ?? null;
+            return new Response(JSON.stringify({ result: { Node: found } }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ result: { TableRows: [] } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: `unexpected ${p}` }), { status: 404 });
+      },
+    } as unknown as import('@imp/core/host/client').ImpClient;
+
+    const wRes = await directMod.swarmDirectFetch(dsClient, '/api/waiting');
+    assert.equal(wRes?.status, 200);
+    assert.equal(inboxPages, 1, '/api/waiting must query [inbox, status:pending]');
+    const wItems = ((await wRes!.json()) as { items: Array<Record<string, unknown>> }).items;
+    const byId = new Map(wItems.map((it) => [String(it['node_id']), it]));
+    assert.deepEqual([...byId.keys()].sort(), ['inbox-s1-perm-shared', 'inbox-s1-perm-task', 'inbox-s1-perm-untagged', 'msg-1']);
+    assert.equal(byId.get('inbox-s1-perm-untagged')!['kind'], 'other');
+    assert.equal(byId.get('inbox-s1-perm-untagged')!['channel'], 'ops');
+    assert.deepEqual(byId.get('inbox-s1-perm-untagged')!['linked_message_ids'], ['msg-1'], 'must anchor to thread root without double-counting unopened reply');
+    assert.deepEqual(byId.get('inbox-s1-perm-untagged')!['waiting_on'], [{ kind: 'role', id: 'human', wait_target: 'role:human' }]);
+    assert.deepEqual(byId.get('inbox-s1-perm-shared')!['waiting_on'], [{ kind: 'role', id: 'human', wait_target: 'role:human' }]);
+    assert.deepEqual(byId.get('inbox-s1-perm-task')!['linked_message_ids'], ['msg-9']);
+    assert.equal(byId.get('inbox-s1-perm-task')!['channel'], 'dev');
+    assert.deepEqual(byId.get('inbox-s1-perm-task')!['waiting_on'], [{ kind: 'human', id: 'alice', wait_target: 'human:alice' }]);
+
+    const fRes = await directMod.swarmDirectFetch(dsClient, '/api/feed?channel=main');
+    assert.equal(fRes?.status, 200);
+    const posts = ((await fRes!.json()) as { posts: Array<Record<string, unknown>> }).posts;
+    assert.deepEqual(posts[0]!['waiting_on'], [{ kind: 'human', id: 'alice', wait_target: 'human:alice' }]);
+
+    const clrRes = await directMod.swarmDirectFetch(dsClient, '/api/nodes/inbox-s1-perm-untagged/waiting', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ remove: ['role:human'], reason: 'cleared' }),
+    });
+    assert.equal(clrRes?.status, 409);
+    const clrBody = await clrRes!.json() as Record<string, unknown>;
+    assert.equal(clrBody['decision_id'], 'inbox-s1-perm-untagged');
+    assert.equal(clrBody['code'], 'E_LINKED_DECISION_OPEN');
+  });
 });

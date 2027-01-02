@@ -2245,3 +2245,155 @@ fn paused_resumable_decision_answered_wakes_owner_once_while_live_stays_silent()
         .collect();
     assert!(spoof_wakes.is_empty(), "spoofed/already-resolved must not wake: {spoof_wakes:?}");
 }
+
+#[test]
+fn brokered_permission_decision_opens_owner_wait_links_thread_propagates_task_and_clears() {
+    let st = setup_swarm_store(vec!["wake_router".into()], 60_000);
+    register_human(&st, "owner");
+    register_human(&st, "alice");
+    register_agent(&st, "lead", &["lead"]);
+    st.node_put(
+        &human("alice"),
+        NodePutReq {
+            id: Some("msg-root".into()),
+            tags: vec!["message".into(), "channel:ops".into()],
+            body: json!({ "text": "please edit foo", "channel": "ops", "author": "human:alice" }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    create_task(&st, "task-perm", "Edit foo", TaskStatus::InProgress, 1);
+    set_working_on(&st, &agent("lead"), Some("task-perm")).unwrap();
+
+    let open_perm = |id: &str, iid: &str, with_task: bool| {
+        let mut body = json!({
+            "inbox_kind": "decision_request",
+            "blocked_kind": "tool_access_request",
+            "status": "pending",
+            "decision_status": "open",
+            "attention_reason": "decision",
+            "request_id": id,
+            "interaction_id": iid,
+            "session_id": "asess-1",
+            "agent_id": "lead-claude",
+            "runtime_id": "claude",
+            "principal": "agent:lead",
+            "requested_by": "agent:lead",
+            "thread_id": "msg-root",
+            "origin_message_id": "msg-root",
+            "channel": "ops",
+        });
+        if with_task {
+            body["task_id"] = json!("task-perm");
+        }
+        let mut ev_payload = body.clone();
+        ev_payload["node_id"] = json!(id);
+        ev_payload["handles"] = json!(["role:human", "agent:lead", format!("node:{id}")]);
+        st.commit_as(
+            &agent("lead"),
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some(id.into()),
+                    owner: "agent:lead".into(),
+                    tags: vec![
+                        "inbox".into(),
+                        "decision:v1".into(),
+                        "inbox_kind:decision_request".into(),
+                        "status:pending".into(),
+                        "attention:decision".into(),
+                        "thread:msg-root".into(),
+                    ],
+                    body,
+                },
+                CommitOp::EmitEvent {
+                    kind: "decision.requested".into(),
+                    actor: "agent:lead".into(),
+                    target: id.into(),
+                    payload: ev_payload,
+                },
+            ],
+        )
+        .unwrap();
+    };
+
+    // 1. Open brokered permission -> solo fallback is waiting:human:owner (not origin author alice),
+    //    list_active_waits links it to msg-root in channel ops, and linked active task gets wait.
+    open_perm("inbox-asess-1-p1", "p1", true);
+    let inbox = st.node_get("inbox-asess-1-p1").unwrap().unwrap();
+    assert_eq!(
+        collect_waiting_tags(&inbox.tags),
+        BTreeSet::from(["waiting:human:owner".to_string()]),
+        "brokered permission must fall back to waiting:human:owner on solo store"
+    );
+    let task = st.node_get("task-perm").unwrap().unwrap();
+    assert_eq!(
+        collect_waiting_tags(&task.tags),
+        BTreeSet::from(["waiting:human:owner".to_string()]),
+        "brokered permission must propagate wait to linked active task"
+    );
+    assert_eq!(classify_human_attention(&task), Some(AttentionReason::Decision));
+    let snap = list_active_waits(&st).unwrap();
+    let item = snap.items.iter().find(|i| i.node_id == "inbox-asess-1-p1").expect("inbox in list_active_waits");
+    assert_eq!(item.thread_id.as_deref(), Some("msg-root"));
+    assert_eq!(item.linked_message_ids, vec!["msg-root".to_string()]);
+    assert_eq!(item.channel.as_deref(), Some("ops"));
+
+    // 2. Answer via decision.answered -> clears both inbox and task waits.
+    let mut answered = inbox.body.clone();
+    answered["status"] = json!("responded");
+    answered["decision_status"] = json!("answered");
+    answered["resolved_by"] = json!("human:owner");
+    st.commit_as(
+        &human_caller(),
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some("inbox-asess-1-p1".into()),
+                owner: inbox.owner.clone(),
+                tags: vec!["inbox".into(), "decision:v1".into(), "status:responded".into(), "waiting:human:owner".into()],
+                body: answered,
+            },
+            CommitOp::EmitEvent {
+                kind: "decision.answered".into(),
+                actor: "human:owner".into(),
+                target: "inbox-asess-1-p1".into(),
+                payload: json!({ "node_id": "inbox-asess-1-p1", "status": "responded", "decision_status": "answered", "actor": "human:owner" }),
+            },
+        ],
+    )
+    .unwrap();
+    assert!(collect_waiting_tags(&st.node_get("inbox-asess-1-p1").unwrap().unwrap().tags).is_empty());
+    assert!(collect_waiting_tags(&st.node_get("task-perm").unwrap().unwrap().tags).is_empty());
+    assert!(list_active_waits(&st).unwrap().items.is_empty());
+
+    // 3. Open second permission and expire/cancel via decision.closed -> clears cleanly.
+    open_perm("inbox-asess-1-p2", "p2", true);
+    assert!(!collect_waiting_tags(&st.node_get("task-perm").unwrap().unwrap().tags).is_empty());
+    let inbox2 = st.node_get("inbox-asess-1-p2").unwrap().unwrap();
+    let mut closed = inbox2.body.clone();
+    closed["status"] = json!("cancelled");
+    closed["decision_status"] = json!("cancelled");
+    st.commit_as(
+        &agent("lead"),
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some("inbox-asess-1-p2".into()),
+                owner: inbox2.owner.clone(),
+                tags: vec!["inbox".into(), "decision:v1".into(), "status:cancelled".into(), "waiting:human:owner".into()],
+                body: closed,
+            },
+            CommitOp::EmitEvent {
+                kind: "decision.closed".into(),
+                actor: "agent:lead".into(),
+                target: "inbox-asess-1-p2".into(),
+                payload: json!({ "node_id": "inbox-asess-1-p2", "status": "cancelled", "decision_status": "cancelled" }),
+            },
+        ],
+    )
+    .unwrap();
+    assert!(collect_waiting_tags(&st.node_get("inbox-asess-1-p2").unwrap().unwrap().tags).is_empty());
+    assert!(collect_waiting_tags(&st.node_get("task-perm").unwrap().unwrap().tags).is_empty());
+    assert!(list_active_waits(&st).unwrap().items.is_empty());
+}

@@ -668,6 +668,56 @@ impl Swarm {
     }
 }
 
+/// Standalone `store.commit.after` hook plugin that registers only `swarm.waiting_reconcile`
+/// (for local non-distributed Store writers such as a supervised SQLite standing `lead` that do
+/// not host `WakeRouter` in-process).
+#[cfg(feature = "store")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WaitingReconcile;
+
+#[cfg(feature = "store")]
+impl impromptu_core::Plugin for WaitingReconcile {
+    fn name(&self) -> &str {
+        "waiting_reconcile"
+    }
+
+    fn register(&self, ctx: &mut impromptu_core::Context) -> Result<(), String> {
+        use impromptu_core::FuncContractExt as _;
+        let waiting_reconcile = impromptu_core::annotate_contract(
+            impromptu_core::Func::on(
+                "swarm.waiting_reconcile",
+                [impromptu_core::state::EVENT_STORE_COMMIT_AFTER],
+                |inp: impromptu_core::Input, state: Option<impromptu_core::StateFn>| async move {
+                    let Some(sf) = state else {
+                        return Ok(impromptu_core::Output::default());
+                    };
+                    tool_access_wait::append_waiting_reconcile_events(
+                        &inp.event.payload,
+                        &inp.event.meta,
+                        &sf,
+                        impromptu_core::Output::default(),
+                    )
+                    .await
+                },
+            ),
+            "Reconcile waiting:* tags from services request/resolve events, human thread replies, and terminal closes when wake_router is disabled.",
+            &[],
+            &[
+                "node:*",
+                "edges?*",
+                "tag_entries:*",
+                commit_policy::STATE_STORE_MEMBERS_GLOB,
+                tool_access_wait::STATE_WAITING_AOD_GLOB,
+            ],
+            &[tool_access_wait::STATE_WAITING_AOD_GLOB],
+            &["store"],
+        );
+        // Human thread-reply auto-clear also queries active waiting and legacy goal nodes.
+        ctx.func(waiting_reconcile.with_contract("", &[], &["nodes?*"], &[], &[]));
+        Ok(())
+    }
+}
+
 #[cfg(feature = "store")]
 impl impromptu_core::Plugin for Swarm {
     fn name(&self) -> &str {
@@ -749,38 +799,7 @@ impl impromptu_core::Plugin for Swarm {
             ),
         );
         if !(self.is_group_enabled(WAKE_ROUTER_NAME) && self.wake_router.enabled) {
-            use impromptu_core::FuncContractExt as _;
-            let waiting_reconcile = impromptu_core::annotate_contract(
-                impromptu_core::Func::on(
-                    "swarm.waiting_reconcile",
-                    [impromptu_core::state::EVENT_STORE_COMMIT_AFTER],
-                    |inp: impromptu_core::Input, state: Option<impromptu_core::StateFn>| async move {
-                        let Some(sf) = state else {
-                            return Ok(impromptu_core::Output::default());
-                        };
-                        tool_access_wait::append_waiting_reconcile_events(
-                            &inp.event.payload,
-                            &inp.event.meta,
-                            &sf,
-                            impromptu_core::Output::default(),
-                        )
-                        .await
-                    },
-                ),
-                "Reconcile waiting:* tags from services request/resolve events, human thread replies, and terminal closes when wake_router is disabled.",
-                &[],
-                &[
-                    "node:*",
-                    "edges?*",
-                    "tag_entries:*",
-                    commit_policy::STATE_STORE_MEMBERS_GLOB,
-                    tool_access_wait::STATE_WAITING_AOD_GLOB,
-                ],
-                &[tool_access_wait::STATE_WAITING_AOD_GLOB],
-                &["store"],
-            );
-            // Human thread-reply auto-clear also queries active waiting and legacy goal nodes.
-            ctx.func(waiting_reconcile.with_contract("", &[], &["nodes?*"], &[], &[]));
+            WaitingReconcile.register(ctx)?;
         }
         let groups: [&dyn impromptu_core::Plugin; 7] = [
             &self.actor_liveness,

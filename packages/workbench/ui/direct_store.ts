@@ -1027,11 +1027,61 @@ interface QuotaTopSeed {
   readonly seq: number;
 }
 
+interface ApprovalSeed {
+  readonly ids: readonly string[];
+  readonly seq: number;
+}
+
 interface QuotaTopBindingHub {
   readonly seeds: Map<string, QuotaTopSeed>;
   readonly inflight: Map<string, Promise<void>>;
   readonly listeners: Set<(storeId: string, nodes: readonly unknown[], seq: number) => void>;
+  readonly approvalSeeds: Map<string, ApprovalSeed>;
+  readonly approvalListeners: Set<(storeId: string, ids: readonly string[], seq: number) => void>;
   gen: number;
+}
+
+const TERMINAL_APPROVAL_TAGS = new Set([
+  'status:responded', 'status:resolved', 'status:cancelled', 'status:archived',
+  'status:expired', 'status:approved', 'status:denied', 'status:rejected',
+]);
+
+function isOpenPermissionInboxNode(n: unknown): boolean {
+  if (!isObj(n) || n['deleted'] === true || !isObj(n['body'])) return false;
+  const tags = Array.isArray(n['tags']) ? n['tags'] : [];
+  if (!tags.includes('inbox') || !tags.includes('status:pending')) return false;
+  if (tags.some((t) => typeof t === 'string' && TERMINAL_APPROVAL_TAGS.has(t))) return false;
+  const b = n['body'];
+  if ((asTrim(b['status']) || 'pending') !== 'pending' || b['resolved'] === true) return false;
+  const ds = asTrim(b['decision_status']).toLowerCase();
+  if (ds && ds !== 'open' && ds !== 'clarifying') return false;
+  const kind = (asTrim(b['inbox_kind']) || asTrim(b['kind'])).toLowerCase();
+  return kind === 'tool_access_request'
+    || kind === 'agent_permission'
+    || (kind === 'decision_request' && asTrim(b['blocked_kind']).toLowerCase() === 'tool_access_request');
+}
+
+function mergeOpenApprovalsIntoChromeSummary(
+  prev: Readonly<Record<string, unknown>> | null,
+  storeId: string,
+  count: number,
+  seq: number,
+): Readonly<Record<string, unknown>> | null {
+  const sameStore = Boolean(prev && prev['storeId'] === storeId);
+  if (!sameStore && count === 0) return null;
+  if (sameStore && prev?.['openApprovals'] === count) return prev;
+  const prevSeq = sameStore && typeof prev?.['seq'] === 'number' && Number.isFinite(prev['seq']) ? prev['seq'] : 0;
+  const prevExtras = sameStore && prev && isObj(prev['extras']) ? prev['extras'] : null;
+  return Object.freeze({
+    seq: Math.max(prevSeq, seq),
+    storeId,
+    waitingCount: sameStore && typeof prev?.['waitingCount'] === 'number' ? prev['waitingCount'] : 0,
+    waitingForMeCount: sameStore && typeof prev?.['waitingForMeCount'] === 'number' ? prev['waitingForMeCount'] : 0,
+    openApprovals: count,
+    activeTasks: sameStore && typeof prev?.['activeTasks'] === 'number' ? prev['activeTasks'] : 0,
+    tasks: sameStore && isObj(prev?.['tasks']) ? prev['tasks'] : null,
+    ...(prevExtras ? { extras: prevExtras } : {}),
+  });
 }
 
 const quotaTopHubs = new WeakMap<DirectStoreBinding, QuotaTopBindingHub>();
@@ -1039,18 +1089,40 @@ const quotaTopHubs = new WeakMap<DirectStoreBinding, QuotaTopBindingHub>();
 function getQuotaTopHub(binding: DirectStoreBinding): QuotaTopBindingHub {
   let hub = quotaTopHubs.get(binding);
   if (!hub) {
-    hub = { seeds: new Map(), inflight: new Map(), listeners: new Set(), gen: 0 };
+    hub = { seeds: new Map(), inflight: new Map(), listeners: new Set(), approvalSeeds: new Map(), approvalListeners: new Set(), gen: 0 };
     quotaTopHubs.set(binding, hub);
   }
   return hub;
 }
 
-/** Shares a piggybacked `quota_top` Snapshot slot with sync transports on the same binding. */
+function publishApprovalSeed(
+  binding: DirectStoreBinding,
+  storeId: string | undefined,
+  rawNodes: readonly unknown[],
+  seq: number,
+): void {
+  const sid = resolveStoreEntry(binding, storeId).entry.id;
+  const hub = getQuotaTopHub(binding);
+  const prev = hub.approvalSeeds.get(sid);
+  if (prev && prev.seq > seq) return;
+  const ids: string[] = [];
+  for (const n of rawNodes) {
+    if (isOpenPermissionInboxNode(n)) {
+      const id = asTrim((n as Record<string, unknown>)['id']);
+      if (id) ids.push(id);
+    }
+  }
+  hub.approvalSeeds.set(sid, { ids, seq });
+  for (const fn of hub.approvalListeners) fn(sid, ids, seq);
+}
+
+/** Shares piggybacked `quota_top` (and optional pending-inbox) Snapshot slots with sync transports on the same binding. */
 function trackQuotaTopSnapshot(
   binding: DirectStoreBinding,
   storeId: string | undefined,
   readPromise: Promise<{ readonly result: Record<string, unknown>; readonly asOfSeq: number }>,
   slotIdx: number,
+  approvalSlotIdx?: number,
 ): void {
   const sid = resolveStoreEntry(binding, storeId).entry.id;
   const hub = getQuotaTopHub(binding);
@@ -1059,9 +1131,13 @@ function trackQuotaTopSnapshot(
     if (hub.gen !== gen || !isObj(result)) return;
     const snap = isObj(result['Snapshot']) ? result['Snapshot'] : {};
     const results = Array.isArray(snap['results']) ? snap['results'] : [];
+    const seq = isSafeInt(snap['seq']) ? snap['seq'] : asOfSeq;
+    if (approvalSlotIdx !== undefined) {
+      const aSlot = results[approvalSlotIdx];
+      if (isObj(aSlot) && Array.isArray(aSlot['Nodes'])) publishApprovalSeed(binding, sid, aSlot['Nodes'], seq);
+    }
     const slot = results[slotIdx];
     if (!isObj(slot) || !Array.isArray(slot['Nodes'])) return;
-    const seq = isSafeInt(snap['seq']) ? snap['seq'] : asOfSeq;
     const prev = hub.seeds.get(sid);
     if (prev && prev.seq > seq) return;
     hub.seeds.set(sid, { nodes: slot['Nodes'], seq });
@@ -1312,12 +1388,47 @@ export function createDirectStoreSyncTransport(opts: {
     emitQuotaTopSnapshot(sid, st, seq);
   };
   const quotaTopHub = getQuotaTopHub(binding);
+  const approvalsByStore = new Map<string, { ids: Set<string>; seq: number }>();
+  const getApprovalState = (sid: string): { ids: Set<string>; seq: number } => {
+    let st = approvalsByStore.get(sid);
+    if (!st) {
+      st = { ids: new Set(), seq: 0 };
+      approvalsByStore.set(sid, st);
+    }
+    return st;
+  };
+  const emitOpenApprovals = (sid: string, st: { ids: Set<string>; seq: number }, seq: number): void => {
+    if (seq > st.seq) st.seq = seq;
+    const cs = opts.chromeSummary;
+    if (!cs || closed || authPaused || opts.signal?.aborted) return;
+    const s = opts.sync?.peek();
+    if (s?.phase === 'offline' || s?.authRequired === true || s?.phase === 'paused_auth') return;
+    const activeSid = (s?.storeId ?? '').trim() || binding.activeStoreId || 'default';
+    if (canonicalStoreId(activeSid) !== canonicalStoreId(sid)) return;
+    const prev = cs.peek();
+    const next = mergeOpenApprovalsIntoChromeSummary(prev, activeSid, st.ids.size, st.seq);
+    if (next !== prev) cs.value = next;
+  };
+  const seedApprovals = (storeId: string, ids: readonly string[], seq: number): void => {
+    const sid = canonicalStoreId(storeId);
+    const st = getApprovalState(sid);
+    if (st.seq > seq) return;
+    st.ids = new Set(ids);
+    emitOpenApprovals(sid, st, seq);
+  };
   const onQuotaTopHubSeed = (sid: string, nodes: readonly unknown[], seq: number): void => {
     if (!closed && !authPaused && !opts.signal?.aborted) seedQuotaTop(sid, nodes, seq);
   };
+  const onApprovalHubSeed = (sid: string, ids: readonly string[], seq: number): void => {
+    if (!closed && !authPaused && !opts.signal?.aborted) seedApprovals(sid, ids, seq);
+  };
   if (hasQuotaTopSink) {
     quotaTopHub.listeners.add(onQuotaTopHubSeed);
-    opts.signal?.addEventListener('abort', () => quotaTopHub.listeners.delete(onQuotaTopHubSeed), { once: true });
+    if (opts.chromeSummary) quotaTopHub.approvalListeners.add(onApprovalHubSeed);
+    opts.signal?.addEventListener('abort', () => {
+      quotaTopHub.listeners.delete(onQuotaTopHubSeed);
+      quotaTopHub.approvalListeners.delete(onApprovalHubSeed);
+    }, { once: true });
   }
   const refreshQuotaTop = (storeId: string, minSeq: number, scheduleFollowup: boolean): void => {
     if (!hasQuotaTopSink || closed || paused || authPaused || opts.signal?.aborted) return;
@@ -1482,8 +1593,12 @@ export function createDirectStoreSyncTransport(opts: {
               quotaTopHub.gen++;
               quotaTopHub.seeds.delete(sid);
               quotaTopHub.inflight.delete(sid);
+              quotaTopHub.approvalSeeds.delete(sid);
+              if (approvalsByStore.delete(sid)) emitOpenApprovals(sid, { ids: new Set(), seq: 0 }, 0);
               refreshQuotaTop(sid, headSeq, false);
             } else if (st.latestSeq === 0) {
+              const aSeed = opts.chromeSummary ? quotaTopHub.approvalSeeds.get(sid) : undefined;
+              if (aSeed) seedApprovals(sid, aSeed.ids, aSeed.seq);
               const seed = quotaTopHub.seeds.get(sid);
               if (seed && seed.seq >= headSeq) {
                 seedQuotaTop(sid, seed.nodes, seed.seq);
@@ -1555,6 +1670,8 @@ export function createDirectStoreSyncTransport(opts: {
               quotaTopHub.gen++;
               quotaTopHub.seeds.delete(sid);
               quotaTopHub.inflight.delete(sid);
+              quotaTopHub.approvalSeeds.delete(sid);
+              if (approvalsByStore.delete(sid)) emitOpenApprovals(sid, { ids: new Set(), seq: 0 }, 0);
             }
             refreshQuotaTop(sid, isSafeInt(p['head_seq']) ? p['head_seq'] : 0, false);
           }
@@ -1617,6 +1734,13 @@ export function createDirectStoreSyncTransport(opts: {
               }
               emitQuotaTopSnapshot(sid, st, p['seq']);
             }
+            if (opts.chromeSummary && (n.tags.includes('inbox') || approvalsByStore.get(sid)?.ids.has(n.id))) {
+              const ast = getApprovalState(sid);
+              const open = isOpenPermissionInboxNode(n);
+              const had = ast.ids.has(n.id);
+              if (open && !had) { ast.ids.add(n.id); emitOpenApprovals(sid, ast, p['seq']); }
+              else if (!open && had) { ast.ids.delete(n.id); emitOpenApprovals(sid, ast, p['seq']); }
+            }
           }
         } else if (kind === 'node.deleted') {
           const id = asStr(payload['id']) || target.replace(/^node:/, '');
@@ -1626,6 +1750,8 @@ export function createDirectStoreSyncTransport(opts: {
               const st = getQuotaTopState(sid);
               if (st.nodes.delete(id)) emitQuotaTopSnapshot(sid, st, p['seq']);
             }
+            const ast = opts.chromeSummary ? approvalsByStore.get(sid) : undefined;
+            if (ast?.ids.delete(id)) emitOpenApprovals(sid, ast, p['seq']);
           }
         } else if (kind.startsWith('node.tags_')) {
           const id = asStr(payload['id']) || target.replace(/^node:/, '');
@@ -1642,6 +1768,10 @@ export function createDirectStoreSyncTransport(opts: {
             });
             if (hasQuotaTopSink && (nextTags.includes('quota_top') || getQuotaTopState(sid).nodes.has(id))) {
               refreshQuotaTop(sid, p['seq'], false);
+            }
+            const ast = opts.chromeSummary ? approvalsByStore.get(sid) : undefined;
+            if (ast && (!nextTags.includes('inbox') || !nextTags.includes('status:pending') || nextTags.some((t) => TERMINAL_APPROVAL_TAGS.has(t))) && ast.ids.delete(id)) {
+              emitOpenApprovals(sid, ast, p['seq']);
             }
           }
         } else if (kind.startsWith('edge.') && isObj(payload)) {
@@ -1708,6 +1838,8 @@ export function createDirectStoreSyncTransport(opts: {
       quotaTopHub.gen++;
       quotaTopHub.seeds.clear();
       quotaTopHub.inflight.clear();
+      quotaTopHub.approvalSeeds.clear();
+      approvalsByStore.clear();
       clearAllQuotaTopState();
     },
     reopen() {
@@ -1719,7 +1851,7 @@ export function createDirectStoreSyncTransport(opts: {
       authProbeGen++;
       if (!paused && !closed && lastHandler) connectMany(lastCursors, lastHandler, opts.signal ?? new AbortController().signal);
     },
-    close() { closed = true; authProbeGen++; stopStreams(); tableBuckets.clear(); quotaTopHub.listeners.delete(onQuotaTopHubSeed); clearAllQuotaTopState(); },
+    close() { closed = true; authProbeGen++; stopStreams(); tableBuckets.clear(); quotaTopHub.listeners.delete(onQuotaTopHubSeed); quotaTopHub.approvalListeners.delete(onApprovalHubSeed); approvalsByStore.clear(); clearAllQuotaTopState(); },
     async read<Q extends TransportReadQuery>(storeId: string, query: Q, signal: AbortSignal): Promise<ReadResultFor<Q>> {
       if (authPaused) throw makeAuthErr();
       try {
@@ -1848,13 +1980,15 @@ export async function fetchBootstrapDirect(
   reads.push({ Nodes: { tags: ['ui_construction'], limit: 64 } });
   const qIdx = reads.length;
   reads.push({ Nodes: { tags: ['quota_top'], limit: 4 } });
+  const aIdx = reads.length;
+  reads.push({ Nodes: { tags: ['inbox', 'status:pending'], limit: 50 } });
   const readPromise = directStoreRead<Record<string, unknown>>(
     client,
     binding,
     { Snapshot: { reads } },
     { ...(opts?.storeId ? { storeId: opts.storeId } : {}), ...(opts?.signal ? { signal: opts.signal } : {}) },
   );
-  trackQuotaTopSnapshot(binding, opts?.storeId, readPromise, qIdx);
+  trackQuotaTopSnapshot(binding, opts?.storeId, readPromise, qIdx, aIdx);
   const { result, asOfSeq } = await readPromise;
   const snap = isObj(result['Snapshot']) ? result['Snapshot'] : {};
   const results = Array.isArray(snap['results']) ? snap['results'] : [];
@@ -1881,14 +2015,17 @@ export async function fetchPendingApprovalsDirect(
   storeId: string,
   signal: AbortSignal,
 ): Promise<{ readonly ok: boolean; readonly status: number; readonly items: readonly Record<string, unknown>[] }> {
+  const hub = getQuotaTopHub(binding);
+  const gen = hub.gen;
   try {
-    const { result } = await directStoreRead<Record<string, unknown>>(
+    const { result, asOfSeq } = await directStoreRead<Record<string, unknown>>(
       client,
       binding,
       { Nodes: { tags: ['inbox', 'status:pending'], limit: 50 } },
       { storeId, signal },
     );
     const rawNodes = Array.isArray(result['Nodes']) ? result['Nodes'] : [];
+    if (!signal.aborted && hub.gen === gen) publishApprovalSeed(binding, storeId, rawNodes, asOfSeq);
     const items: Record<string, unknown>[] = [];
     for (const n of rawNodes) {
       if (!isObj(n) || n['deleted'] === true || !isObj(n['body'])) continue;

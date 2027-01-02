@@ -2369,6 +2369,7 @@ describe('Workbench Settings lazy mounting & containment (task-329)', () => {
     // Switch default autonomy to Turbo (all), then back to configured default (clears override to null).
     sel.value = 'auto_allow_all';
     sel.dispatchEvent(new Event('imp-change'));
+    assert.equal(sel.value, 'auto_allow_all', 'autonomy selector must stay optimistic while save is in flight');
     await flush();
     assert.equal(storePolicy, 'auto_allow_all');
     assert.equal(saves[2]!.expected, 3);

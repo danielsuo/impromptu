@@ -543,3 +543,21 @@ fn sandbox_profile_for_rule_derives_tightest_fail_closed_profile() {
         }
     );
 }
+
+#[test]
+fn default_gated_tool_names_match_case_insensitively_and_exclude_mcp_coordination_tools() {
+    use impromptu_permissions::policy::{
+        is_default_gated_tool_name, is_known_shell_tool_name, KNOWN_DEFAULT_GATED_TOOL_NAMES,
+    };
+    for name in KNOWN_DEFAULT_GATED_TOOL_NAMES {
+        assert_eq!(*name, name.to_ascii_lowercase(), "entry must be lowercase: {name}");
+        assert!(is_default_gated_tool_name(name));
+        assert!(!is_known_shell_tool_name(name), "must stay disjoint from shell tools: {name}");
+    }
+    for mixed in ["Edit", " MultiEdit ", "Write", "NotebookEdit", "CronDelete", "file_change", "permissions", "acp_tool", "ask_fg_permission"] {
+        assert!(is_default_gated_tool_name(mixed), "expected gated: {mixed}");
+    }
+    for allowed in ["store_reply", "store_conversation", "set_waiting_on", "task_create", "task_update", "cron_trigger_delete", "Read", "Bash", ""] {
+        assert!(!is_default_gated_tool_name(allowed), "must not be default-gated: {allowed}");
+    }
+}

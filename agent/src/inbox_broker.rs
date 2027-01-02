@@ -17,10 +17,11 @@ pub use crate::inbox_decision::{
 };
 use crate::permission_policy::{
     classify_shell_permission, effective_permission_class, evaluate_permission_rules,
-    is_provably_read_only_shell_command, is_workspace_scoped_non_destructive_shell_command,
-    verify_permission_rules_node, AgentPermissionPolicy, PermissionRuleRequest,
-    PermissionRulesDoc, RuleEffect, ShellPermissionMatch, DECIDED_BY_AUTO_ALLOW_RULE_PREFIX,
-    DECIDED_BY_DENY_RULE_PREFIX, DECIDED_BY_POLICY_TIMEOUT, PERMISSION_RULES_NODE_ID,
+    is_default_gated_tool_name, is_provably_read_only_shell_command,
+    is_workspace_scoped_non_destructive_shell_command, verify_permission_rules_node,
+    AgentPermissionPolicy, PermissionRuleRequest, PermissionRulesDoc, RuleEffect,
+    ShellPermissionMatch, DECIDED_BY_AUTO_ALLOW_RULE_PREFIX, DECIDED_BY_DENY_RULE_PREFIX,
+    DECIDED_BY_POLICY_TIMEOUT, PERMISSION_RULES_NODE_ID,
 };
 use crate::wire::{
     agent_origin, AgentToolPolicy, DoorClass, ElicitationMode, InteractionDecision,
@@ -395,6 +396,7 @@ struct BrokerState {
     default_timeout_ms: u64,
     permission_policy: AgentPermissionPolicy,
     cached_rules: Option<CachedPermissionRules>,
+    last_rules_err: Option<String>,
     pending: BTreeMap<String, PendingEntry>,
     opening: BTreeMap<String, String>,
     always_allow: BTreeMap<String, BTreeSet<String>>,
@@ -894,8 +896,29 @@ impl InboxBroker {
         }
         // Fail closed to Inbox if the durable rules node cannot be read or fails provenance/schema
         // verification, so tampering or corruption can never grant Allow or bypass a Deny rule.
-        let Ok(rules_doc) = self.load_cached_permission_rules() else {
-            return PolicyEvaluation::RequiresInbox;
+        let rules_doc = match self.load_cached_permission_rules() {
+            Ok(doc) => {
+                lock_or_recover(&self.state).last_rules_err = None;
+                doc
+            }
+            Err(err) => {
+                let redacted = redact_secrets(&err);
+                let should_log = {
+                    let mut g = lock_or_recover(&self.state);
+                    if g.last_rules_err.as_deref() == Some(redacted.as_str()) {
+                        false
+                    } else {
+                        g.last_rules_err = Some(redacted.clone());
+                        true
+                    }
+                };
+                if should_log {
+                    eprintln!(
+                        "[inbox_broker] failing closed to Inbox for '{PERMISSION_RULES_NODE_ID}': {redacted}"
+                    );
+                }
+                return PolicyEvaluation::RequiresInbox;
+            }
         };
         let workspace_root = ctx.workspace_root;
         let shell_match = classify_shell_permission(tool_name, scope.as_deref(), input_preview);
@@ -1049,6 +1072,9 @@ impl InboxBroker {
                     return PolicyEvaluation::Immediate(Box::new(InteractionDecision::allow_once(
                         &req.interaction_id,
                     )));
+                }
+                if is_default_gated_tool_name(tool_name) {
+                    return PolicyEvaluation::RequiresInbox;
                 }
                 match door_action {
                     PolicyAction::Allow => PolicyEvaluation::Immediate(Box::new(

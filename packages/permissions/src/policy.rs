@@ -1012,6 +1012,48 @@ pub fn is_known_shell_tool_name(tool_name: &str) -> bool {
     KNOWN_SHELL_TOOL_NAMES.contains(&lower.as_str())
 }
 
+/// Canonical lowercase native file-edit, memory-write, permission-grant, and opaque ACP tool
+/// identifiers gated behind Inbox approval by default when `two_way = allow` (so loopback MCP
+/// coordination tools never stall), while still yielding to durable human `Allow` rules,
+/// session-scoped `always_allow` grants, and opt-in `AgentPermissionPolicy::AutoAllowAll` (Turbo).
+///
+/// Unlike explicit user `AgentToolPolicy::always_ask_tools` entries (which always prompt even in
+/// Turbo), these names are checked *after* `Deny` rules, `always_ask_tools`, `Allow` rules,
+/// `AutoAllowAll`, and session grants.
+pub const KNOWN_DEFAULT_GATED_TOOL_NAMES: &[&str] = &[
+    "edit",
+    "edit_file",
+    "multiedit",
+    "multi_edit",
+    "write",
+    "write_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "sed_file",
+    "client_create_file",
+    "client_edit_file",
+    "notebook_edit",
+    "notebookedit",
+    "crondelete",
+    "file_change",
+    "permissions",
+    "memory_write",
+    "apply_patch",
+    "patch_file",
+    "create_file",
+    "ask_permission",
+    "ask_custom_permission",
+    "ask_fg_permission",
+    "acp_tool",
+];
+
+/// Returns `true` when `tool_name` is a default-gated native mutating/permission/ACP tool name.
+pub fn is_default_gated_tool_name(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    KNOWN_DEFAULT_GATED_TOOL_NAMES.contains(&lower.as_str())
+}
+
 /// Classifies a permission request's `(tool_name, scope, input_preview)` as a shell invocation.
 ///
 /// Fails closed: MCP-scoped permissions are never auto-allowed as shell commands, and any

@@ -2481,6 +2481,7 @@ impl crate::agent_cli::AgentCommandRunner for RunnerHandle {
                     if sync_stop.is_cancelled() {
                         return;
                     }
+                    let mut last_stamp = sync_cfg.as_deref().and_then(cfg_file_stamp);
                     sync_enabled_agent_runtimes(
                         &host_c,
                         &coord,
@@ -2489,6 +2490,25 @@ impl crate::agent_cli::AgentCommandRunner for RunnerHandle {
                         &sync_stop,
                     )
                     .await;
+                    if let Some(wp) = sync_cfg {
+                        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+                        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                () = sync_stop.cancelled() => break,
+                                _ = tick.tick() => {
+                                    reload_coordinator_permission_policy(
+                                        &wp,
+                                        &mut last_stamp,
+                                        &coord,
+                                        "imp agent",
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
                 });
                 impromptu_core::lock_or_recover(&tasks).push(handle);
                 (Some(sup), Some(host))
@@ -6080,48 +6100,16 @@ fn build_standing_lead_config(
     });
     // Default standing `lead` to `two_way = allow` so loopback MCP coordination tools
     // (`store_reply`, `set_waiting_on`, `task_create`, `task_update`) never deadlock on an
-    // Inbox approval while replying, while keeping `one_way` and native file-edit tools gated
-    // on `ask`. Native shell tools are gated by `[plugins.agents].permission_policy` inside
-    // `InboxBroker` (default `auto_allow_read_only`, prompting on mutating/unknown/empty calls).
-    // Explicit `[agents.lead.tool_policy]` overrides (including `always_ask_tools`) always win.
+    // Inbox approval while replying, while keeping `one_way` gated on `ask`. Native shell,
+    // file-edit, memory-write, permission-grant, and opaque ACP tools are gated by default
+    // inside `InboxBroker` (`KNOWN_SHELL_TOOL_NAMES` / `KNOWN_DEFAULT_GATED_TOOL_NAMES`) so
+    // durable human `Allow` rules, session grants, and opt-in Turbo (`auto_allow_all`) take
+    // effect immediately without a restart. Explicit `[agents.lead.tool_policy]` overrides
+    // (including `always_ask_tools`, which always prompts even in Turbo) always win.
     let default_lead_tool_policy = || impromptu_agents::wire::AgentToolPolicy {
         read_only: impromptu_agents::wire::PolicyAction::Allow,
         two_way: impromptu_agents::wire::PolicyAction::Allow,
         one_way: impromptu_agents::wire::PolicyAction::Ask,
-        always_ask_tools: [
-            "Edit",
-            "MultiEdit",
-            "Write",
-            "NotebookEdit",
-            "CronDelete",
-            "file_change",
-            "permissions",
-            "edit",
-            "edit_file",
-            "multiedit",
-            "multi_edit",
-            "write",
-            "write_file",
-            "write_to_file",
-            "replace_file_content",
-            "multi_replace_file_content",
-            "sed_file",
-            "client_create_file",
-            "client_edit_file",
-            "notebook_edit",
-            "notebookedit",
-            "memory_write",
-            "apply_patch",
-            "patch_file",
-            "create_file",
-            "ask_permission",
-            "ask_custom_permission",
-            "ask_fg_permission",
-            "acp_tool",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect(),
         ..Default::default()
     };
     let lead_agent_id = if let Some(prof) = cfg.agents.get_mut("lead") {
@@ -6268,6 +6256,73 @@ fn stamp_lead_actor_runtime(
     Err("CAS contention recording agent:lead pid".to_string())
 }
 
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents"
+))]
+fn cfg_file_stamp(p: &Path) -> Option<(Option<std::time::SystemTime>, u64)> {
+    std::fs::metadata(p)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| (m.modified().ok(), m.len()))
+}
+
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents"
+))]
+async fn reload_coordinator_permission_policy(
+    wp: &Path,
+    last_stamp: &mut Option<(Option<std::time::SystemTime>, u64)>,
+    coordinator: &impromptu_agents::AgentCoordinator,
+    label: &str,
+) {
+    let next_stamp = cfg_file_stamp(wp);
+    if next_stamp == *last_stamp {
+        return;
+    }
+    *last_stamp = next_stamp;
+    let wp_c = wp.to_path_buf();
+    let reloaded = tokio::task::spawn_blocking(move || {
+        let p = wp_c.is_file().then_some(wp_c.as_path());
+        let root = impromptu_services::plugin_setup::load_merged_config_root(p, None)?;
+        let parsed = match root {
+            Some(map) => {
+                impromptu_agents::AgentsConfigSet::from_root_value(&serde_json::Value::Object(map))
+                    .map_err(|e| e.to_string())?
+            }
+            None => impromptu_agents::AgentsConfigSet::default(),
+        };
+        Ok::<_, String>((
+            parsed.coordinator.permission_policy,
+            parsed.coordinator.default_interaction_timeout_ms,
+        ))
+    })
+    .await;
+    match reloaded {
+        Ok(Ok((perm_policy, timeout_ms))) => {
+            let inbox = coordinator.inbox_broker();
+            inbox.set_permission_policy(perm_policy);
+            inbox.set_default_timeout_ms(timeout_ms);
+        }
+        Ok(Err(err)) => {
+            eprintln!(
+                "[{label}] ignoring invalid config reload: {}",
+                impromptu_core::redact::redact_secrets(&err)
+            );
+        }
+        Err(_) => {}
+    }
+}
+
 /// Runs a dedicated supervised `agent:lead` process backed by an `agent_runtime = 1` provider
 /// (`claude`, `codex`, `acp`, or derived `agy`/`opencode`/`muse`) against the host-opened local
 /// SQLite store so `StandingSupervisor` can register `role:lead` via `delegated_tags` and shut
@@ -6332,7 +6387,18 @@ pub(crate) async fn run_supervised_standing_lead(
     } else {
         let server_auth =
             impromptu_store::StoreServerAuth::from_env().with_config_path(cfg_owned.clone());
-        Arc::new(open_sqlite_http_store(store_raw, false, server_auth).await?)
+        let local_store = open_sqlite_http_store(store_raw, false, server_auth).await?;
+        if !local_store.backend().is_remote_rpc()
+            && !local_store.backend().is_distributed()
+            && std::env::var_os(crate::supervise::ENV_SUPERVISOR_WAKE_ROUTER)
+                .is_none_or(|v| v != "1")
+        {
+            // SQLite `.after` hooks run only in the committing process, and the supervised
+            // standing lead omits `WakeRouter`; install `WaitingReconcile` so brokered
+            // `decision.requested`/`decision.closed` commits emit `waiting:*` and `wait.*`.
+            local_store.install_hook_plugin(&impromptu_swarm::WaitingReconcile)?;
+        }
+        Arc::new(local_store)
     };
     let store_for_coord = Arc::clone(&store);
     let coordinator = tokio::task::spawn_blocking(move || {
@@ -6500,13 +6566,7 @@ pub(crate) async fn run_supervised_standing_lead(
         let _ = std::io::stdout().flush();
 
         let cfg_watch_path = cfg_path.map(Path::to_path_buf);
-        let cfg_stamp = |p: &Path| {
-            std::fs::metadata(p)
-                .ok()
-                .filter(|m| m.is_file())
-                .map(|m| (m.modified().ok(), m.len()))
-        };
-        let mut last_cfg_stamp = cfg_watch_path.as_deref().and_then(cfg_stamp);
+        let mut last_cfg_stamp = cfg_watch_path.as_deref().and_then(cfg_file_stamp);
         let mut last_cfg_check = std::time::Instant::now();
         let mut health = tokio::time::interval(std::time::Duration::from_millis(250));
         health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -6524,41 +6584,13 @@ pub(crate) async fn run_supervised_standing_lead(
                     if let Some(ref wp) = cfg_watch_path {
                         if last_cfg_check.elapsed() >= std::time::Duration::from_secs(1) {
                             last_cfg_check = std::time::Instant::now();
-                            let next_stamp = cfg_stamp(wp);
-                            if next_stamp != last_cfg_stamp {
-                                last_cfg_stamp = next_stamp;
-                                let wp_c = wp.clone();
-                                let reloaded = tokio::task::spawn_blocking(move || {
-                                    let p = wp_c.is_file().then_some(wp_c.as_path());
-                                    let root = impromptu_services::plugin_setup::load_merged_config_root(p, None)?;
-                                    let parsed = match root {
-                                        Some(map) => impromptu_agents::AgentsConfigSet::from_root_value(
-                                            &serde_json::Value::Object(map),
-                                        )
-                                        .map_err(|e| e.to_string())?,
-                                        None => impromptu_agents::AgentsConfigSet::default(),
-                                    };
-                                    Ok::<_, String>((
-                                        parsed.coordinator.permission_policy,
-                                        parsed.coordinator.default_interaction_timeout_ms,
-                                    ))
-                                })
-                                .await;
-                                match reloaded {
-                                    Ok(Ok((perm_policy, timeout_ms))) => {
-                                        let inbox = coordinator.inbox_broker();
-                                        inbox.set_permission_policy(perm_policy);
-                                        inbox.set_default_timeout_ms(timeout_ms);
-                                    }
-                                    Ok(Err(err)) => {
-                                        eprintln!(
-                                            "[standing lead] ignoring invalid config reload: {}",
-                                            impromptu_core::redact::redact_secrets(&err)
-                                        );
-                                    }
-                                    Err(_) => {}
-                                }
-                            }
+                            reload_coordinator_permission_policy(
+                                wp,
+                                &mut last_cfg_stamp,
+                                &coordinator,
+                                "standing lead",
+                            )
+                            .await;
                         }
                     }
                 }
@@ -6712,8 +6744,10 @@ mod standing_lead_config_tests {
         assert_eq!(policy.two_way, PolicyAction::Allow);
         assert_eq!(policy.one_way, PolicyAction::Ask);
 
+        let store = std::sync::Arc::new(impromptu_store::in_memory_store());
+        store.seed_owner("human:owner").unwrap();
         let broker = InboxBroker::new(
-            std::sync::Arc::new(impromptu_store::in_memory_store()),
+            std::sync::Arc::clone(&store),
             impromptu_store::Caller::agent("lead").unwrap(),
             300_000,
         );
@@ -6815,6 +6849,127 @@ mod standing_lead_config_tests {
                 &mk_shell("Bash", DoorClass::TwoWay, "which imp gcloud")
             ),
             PolicyEvaluation::RequiresInbox
+        ));
+
+        // Regression (Turbo / auto_allow_all): toggling Store-backed Turbo on a live standing
+        // lead immediately auto-allows default-gated file-edit, permission, ACP, and mutating
+        // shell tools without restarting, while explicit `always_ask_tools` and `Deny` rules
+        // still win, and clearing Turbo immediately re-gates them.
+        let human = impromptu_store::Caller::human("owner").unwrap();
+        let mk_native = |tool: &str, door: DoorClass| InteractionRequest {
+            interaction_id: format!("ix-turbo-{tool}"),
+            title: format!("Allow {tool}?"),
+            timeout_ms: None,
+            payload: InteractionPayload::Permission {
+                tool_name: tool.to_string(),
+                door,
+                scope: None,
+                input_preview: json!({}),
+                reason: None,
+            },
+        };
+        let turbo_tools = [
+            ("Edit", DoorClass::TwoWay),
+            ("MultiEdit", DoorClass::TwoWay),
+            ("Write", DoorClass::TwoWay),
+            ("NotebookEdit", DoorClass::TwoWay),
+            ("CronDelete", DoorClass::TwoWay),
+            ("file_change", DoorClass::TwoWay),
+            ("permissions", DoorClass::OneWay),
+            ("edit_file", DoorClass::TwoWay),
+            ("write_to_file", DoorClass::TwoWay),
+            ("replace_file_content", DoorClass::TwoWay),
+            ("apply_patch", DoorClass::TwoWay),
+            ("create_file", DoorClass::TwoWay),
+            ("ask_permission", DoorClass::TwoWay),
+            ("acp_tool", DoorClass::TwoWay),
+        ];
+        impromptu_agents::set_default_permission_policy(
+            store.as_ref(),
+            &human,
+            Some(impromptu_agents::AgentPermissionPolicy::AutoAllowAll),
+        )
+        .unwrap();
+        for (tool, door) in turbo_tools {
+            assert!(
+                matches!(
+                    broker.evaluate_policy("sid-1", policy, &mk_native(tool, door)),
+                    PolicyEvaluation::Immediate(ref d)
+                        if d.verdict == InteractionVerdict::AllowOnce
+                            && d.decided_by.as_deref() == Some("policy:auto_allow_all")
+                ),
+                "Turbo must auto-allow default standing lead tool '{tool}'"
+            );
+        }
+        assert!(matches!(
+            broker.evaluate_policy(
+                "sid-1",
+                policy,
+                &mk_shell("Bash", DoorClass::TwoWay, "touch foo")
+            ),
+            PolicyEvaluation::Immediate(ref d)
+                if d.verdict == InteractionVerdict::AllowOnce
+                    && d.decided_by.as_deref() == Some("policy:auto_allow_all")
+        ));
+        assert!(matches!(
+            broker.evaluate_policy(
+                "sid-1",
+                &explicit_ask,
+                &mk_shell("Bash", DoorClass::TwoWay, "touch foo")
+            ),
+            PolicyEvaluation::RequiresInbox
+        ));
+        let mut explicit_edit_ask = policy.clone();
+        explicit_edit_ask.always_ask_tools.push("Edit".to_string());
+        assert!(matches!(
+            broker.evaluate_policy("sid-1", &explicit_edit_ask, &mk_native("Edit", DoorClass::TwoWay)),
+            PolicyEvaluation::RequiresInbox
+        ));
+        impromptu_agents::save_permission_rule(
+            store.as_ref(),
+            &human,
+            impromptu_agents::PermissionRule {
+                id: "r-deny-write".into(),
+                effect: impromptu_agents::RuleEffect::Deny,
+                what: vec![impromptu_agents::ActionMatcher::Tool("Write".into())],
+                where_scopes: vec![],
+                when: impromptu_agents::RuleLifetime::Always,
+                created_at_ms: 1_000,
+                created_by: human.principal.clone(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            broker.evaluate_policy("sid-1", policy, &mk_native("Write", DoorClass::TwoWay)),
+            PolicyEvaluation::Immediate(ref d)
+                if d.verdict == InteractionVerdict::Deny
+                    && d.decided_by.as_deref() == Some("policy:deny_rule:r-deny-write")
+        ));
+        impromptu_agents::set_default_permission_policy(store.as_ref(), &human, None).unwrap();
+        assert!(matches!(
+            broker.evaluate_policy("sid-1", policy, &mk_native("Edit", DoorClass::TwoWay)),
+            PolicyEvaluation::RequiresInbox
+        ));
+        // A durable human Allow rule on a default-gated tool also takes effect outside Turbo.
+        impromptu_agents::save_permission_rule(
+            store.as_ref(),
+            &human,
+            impromptu_agents::PermissionRule {
+                id: "r-allow-edit".into(),
+                effect: impromptu_agents::RuleEffect::Allow,
+                what: vec![impromptu_agents::ActionMatcher::Tool("Edit".into())],
+                where_scopes: vec![],
+                when: impromptu_agents::RuleLifetime::Always,
+                created_at_ms: 1_001,
+                created_by: human.principal.clone(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            broker.evaluate_policy("sid-1", policy, &mk_native("Edit", DoorClass::TwoWay)),
+            PolicyEvaluation::Immediate(ref d)
+                if d.verdict == InteractionVerdict::AllowOnce
+                    && d.decided_by.as_deref() == Some("policy:auto_allow_rule:r-allow-edit")
         ));
 
         // Explicit [agents.lead] without tool_policy also gets the default; explicit tool_policy wins.

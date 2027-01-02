@@ -3882,4 +3882,139 @@ describe('workbench Direct-Store adapter (Option B)', () => {
       tr.close();
     }
   });
+
+  it('tracks brokered and legacy pending permission requests in chromeSummary.openApprovals across bootstrap, fetchPendingApprovalsDirect, and SSE without double-counting waitingForMeCount', async () => {
+    const { signal } = await import('@imp/core/reactive');
+    const { fetchBootstrapDirect, fetchPendingApprovalsDirect } = await import('../direct_store.ts');
+    const sseHandlers = new Map<string, Array<(ev: MessageEvent<string>) => void>>();
+    const brokered = {
+      id: 'inbox-s1-perm1',
+      owner: 'agent:lead',
+      tags: ['inbox', 'decision:v1', 'status:pending', 'attention:decision'],
+      version: 1,
+      updated_at: 1000,
+      deleted: false,
+      body: { inbox_kind: 'decision_request', blocked_kind: 'tool_access_request', status: 'pending', decision_status: 'open' },
+    };
+    const legacy = {
+      id: 'inbox-aod-1',
+      owner: 'agent:worker1',
+      tags: ['inbox', 'status:pending'],
+      version: 1,
+      updated_at: 1001,
+      deleted: false,
+      body: { inbox_kind: 'tool_access_request', status: 'pending', tool: 'run_shell_command' },
+    };
+    const plainDec = {
+      id: 'inbox-dec-1',
+      owner: 'agent:lead',
+      tags: ['inbox', 'decision:v1', 'status:pending'],
+      version: 1,
+      updated_at: 1002,
+      deleted: false,
+      body: { inbox_kind: 'decision_request', status: 'pending', decision_status: 'open' },
+    };
+    let pendingInbox: unknown[] = [brokered, plainDec];
+    let inboxSeq = 12;
+    const dsClient = createImpClient({
+      fetch: async (input, init) => {
+        const u = String(input);
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+        const read = body?.read ?? body;
+        if (u.endsWith('/api/v1/read') && read?.Snapshot) {
+          const reads = read.Snapshot.reads as Array<{ Nodes?: { tags?: string[] } }>;
+          return jsonRes({
+            head_seq: 10,
+            result: {
+              Snapshot: {
+                seq: 10,
+                results: reads.map((r) => (r.Nodes?.tags?.includes('inbox') ? { Nodes: pendingInbox } : { Nodes: [] })),
+              },
+            },
+          });
+        }
+        if (u.endsWith('/api/v1/read') && read?.Nodes?.tags?.includes('inbox')) {
+          return jsonRes({ head_seq: inboxSeq, result: { Nodes: pendingInbox } }, 200, { 'x-imp-store-seq': String(inboxSeq) });
+        }
+        if (u.endsWith('/api/v1/read') && read?.Nodes?.tags?.includes('quota_top')) {
+          return jsonRes({ head_seq: 10, result: { Nodes: [] } });
+        }
+        return jsonRes({ error: 'unexpected' }, 404);
+      },
+      createEventSource: () => ({
+        onopen: null,
+        onerror: null,
+        addEventListener(type, fn) {
+          const arr = sseHandlers.get(type) ?? [];
+          arr.push(fn as (ev: MessageEvent<string>) => void);
+          sseHandlers.set(type, arr);
+        },
+        close() {},
+      }),
+    });
+    const binding = bindDirectStoreConfig(dsClient, { stores: [{ id: 'main', url: '/stores/main' }], activeStoreId: 'main' });
+    const liveCs = signal<Readonly<Record<string, unknown>> | null>(null);
+    const syncSig = signal({ storeId: binding.activeStoreId, phase: 'live', authRequired: false });
+    const ac = new AbortController();
+    await fetchBootstrapDirect(dsClient, binding, { includeMessages: false });
+    const tr = createDirectStoreSyncTransport({
+      client: dsClient,
+      binding,
+      signal: ac.signal,
+      chromeSummary: liveCs,
+      sync: syncSig,
+    });
+    try {
+      tr.connect({ storeId: binding.activeStoreId, sinceSeq: 0 }, () => {}, ac.signal);
+      for (const fn of sseHandlers.get('hello') ?? []) {
+        fn({ data: JSON.stringify({ head_seq: 10, store_uid: 'uid-1', schema_version: 1 }) } as MessageEvent<string>);
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(liveCs.peek()?.['openApprovals'], 1, 'bootstrap must seed brokered permission into openApprovals');
+      assert.equal(liveCs.peek()?.['waitingForMeCount'], 0, 'must not double-count into waitingForMeCount');
+
+      // fetchPendingApprovalsDirect returns only legacy tool_access_request items while updating openApprovals to 2.
+      pendingInbox = [brokered, legacy, plainDec];
+      const appr = await fetchPendingApprovalsDirect(dsClient, binding, binding.activeStoreId, ac.signal);
+      assert.equal(appr.ok, true);
+      assert.deepEqual(appr.items.map((i) => i['id']), ['inbox-aod-1']);
+      assert.equal(liveCs.peek()?.['openApprovals'], 2);
+
+      // Stale read (x-imp-store-seq: 5 < 12) must not clobber newer openApprovals count.
+      pendingInbox = [];
+      inboxSeq = 5;
+      await fetchPendingApprovalsDirect(dsClient, binding, binding.activeStoreId, ac.signal);
+      assert.equal(liveCs.peek()?.['openApprovals'], 2);
+
+      // SSE resolve (node.put -> status:responded) and delete drop openApprovals cleanly to 0.
+      const emit = (data: Record<string, unknown>) => {
+        for (const fn of sseHandlers.get('store_event') ?? []) {
+          fn({ data: JSON.stringify(data) } as MessageEvent<string>);
+        }
+      };
+      emit({
+        seq: 13,
+        kind: 'node.put',
+        target: 'inbox-s1-perm1',
+        payload: {
+          node: {
+            ...brokered,
+            version: 2,
+            tags: ['inbox', 'decision:v1', 'status:responded'],
+            body: { ...brokered.body, status: 'responded', decision_status: 'answered' },
+          },
+        },
+      });
+      assert.equal(liveCs.peek()?.['openApprovals'], 1);
+      emit({ seq: 14, kind: 'node.deleted', target: 'inbox-aod-1', payload: { id: 'inbox-aod-1' } });
+      assert.equal(liveCs.peek()?.['openApprovals'], 0);
+      emit({ seq: 15, kind: 'node.put', target: 'inbox-s1-perm2', payload: { node: { ...brokered, id: 'inbox-s1-perm2' } } });
+      assert.equal(liveCs.peek()?.['openApprovals'], 1);
+      emit({ seq: 16, kind: 'node.tags_removed', target: 'inbox-s1-perm2', payload: { id: 'inbox-s1-perm2', version: 2, tags: ['inbox', 'status:expired'] } });
+      assert.equal(liveCs.peek()?.['openApprovals'], 0);
+    } finally {
+      ac.abort();
+      tr.close();
+    }
+  });
 });

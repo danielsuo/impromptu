@@ -47,6 +47,7 @@ export function mountPermissionsSettingsPanel(
   let loading = false;
   let busy = false;
   let revokingId: string | null = null;
+  let pendingPolicy: AgentPermissionPolicyId | null = null;
   let error = '';
   let loadGen = 0;
   let resetGen = 0;
@@ -86,7 +87,7 @@ export function mountPermissionsSettingsPanel(
       const next = select.value;
       if (!isPermissionPolicyId(next) || busy) return;
       const stored = next === configuredPolicy() ? null : next;
-      void mutate((cur) => ({ defaultPolicy: stored, rules: cur.rules }), null);
+      void mutate((cur) => ({ defaultPolicy: stored, rules: cur.rules }), null, next);
     }, { signal: sig });
     defRow.append(defMeta, select);
 
@@ -123,7 +124,7 @@ export function mountPermissionsSettingsPanel(
     }
     const d = dom;
     if (!d) return;
-    const effPolicy = snap?.defaultPolicy ?? configuredPolicy();
+    const effPolicy = pendingPolicy ?? snap?.defaultPolicy ?? configuredPolicy();
     if (d.select.value !== effPolicy) d.select.value = effPolicy;
     d.select.disabled = busy || !snap;
     d.err.hidden = !error;
@@ -211,11 +212,13 @@ export function mountPermissionsSettingsPanel(
       readonly rules: readonly SavedPermissionRule[];
     },
     targetId: string | null,
+    optimisticPolicy: AgentPermissionPolicyId | null = null,
   ): Promise<void> => {
     if (busy || sig.aborted) return;
     const rGen = resetGen;
     busy = true;
     revokingId = targetId;
+    pendingPolicy = optimisticPolicy;
     error = '';
     paint();
     try {
@@ -245,6 +248,7 @@ export function mountPermissionsSettingsPanel(
       if (!sig.aborted && rGen === resetGen) {
         busy = false;
         revokingId = null;
+        pendingPolicy = null;
         paint();
         opts.onLayout();
       }
@@ -277,6 +281,7 @@ export function mountPermissionsSettingsPanel(
       loading = false;
       busy = false;
       revokingId = null;
+      pendingPolicy = null;
       error = '';
       opts.onCues({});
       if (dom) paint();

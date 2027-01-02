@@ -2477,4 +2477,102 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
     assert.equal(activated.length, 0);
     store.reset();
   });
+
+  it('projects thread-linked pending permission inbox nodes (kind: other) as Needs you, subscribes to inbox-/decision. deltas, and clears on resolve', async () => {
+    const snap = waiting.parseActiveWaitsSnapshot({
+      as_of_seq: 10,
+      items: [
+        {
+          node_id: 'inbox-s1-perm1',
+          version: 1,
+          kind: 'other',
+          channel: 'ops',
+          thread_id: 'msg-root',
+          linked_message_ids: ['msg-root'],
+          waiting_on: [wt('role', 'human', 500)],
+        },
+        {
+          node_id: 'inbox-s1-unbound',
+          version: 1,
+          kind: 'other',
+          channel: 'main',
+          linked_message_ids: [],
+          waiting_on: [wt('role', 'human', 600)],
+        },
+      ],
+    });
+    assert.ok(snap);
+    const store = waiting.createWaitingStore();
+    store.applySnapshot(snap);
+    const proj = waiting.projectWaiting({
+      messagesById: new Map([['msg-root', { id: 'msg-root' }]]),
+      storeState: store.state.value,
+      selfId: 'alice',
+    });
+    const tw = proj.byThread.get('msg-root');
+    assert.ok(tw && tw.length === 1, 'linked inbox permission must flip thread waiting');
+    assert.equal(tw[0]!.isMe, true);
+    assert.equal(waiting.formatWaitingLabel(tw[0]!), 'Needs you');
+    assert.deepEqual([...(proj.viewerByThread.get('msg-root') ?? [])], ['msg-root']);
+    assert.equal(proj.viewerIds.has('msg-root'), true);
+    assert.equal(proj.channelByThread?.get('msg-root'), 'ops');
+    assert.equal(proj.byThread.has('inbox-s1-unbound'), false, 'unbound inbox must not invent a thread row');
+
+    // Scoped delta filter covers `inbox-`/`inbox_` IDs and `decision.`/`tool_access.` events,
+    // and resolving the permission clears Needs you cleanly.
+    let capturedFilter: { prefixes?: readonly string[]; eventKinds?: readonly string[] } | null = null;
+    let emitDelta: ((ev: unknown) => void) | null = null;
+    let fetches = 0;
+    let items: Record<string, unknown>[] = [];
+    const ac = new AbortController();
+    const { signal: mkSig } = await import('@imp/core/reactive.js');
+    const w2 = waiting.createWaitingStore({
+      fastDebounceMs: 0,
+      minIntervalMs: 0,
+      api: {
+        async listActive() {
+          fetches++;
+          return waiting.parseActiveWaitsSnapshot({ as_of_seq: 10 + fetches, items });
+        },
+        async clearNode({ nodeId }) {
+          return { nodeId, version: 1, changed: false, waitingOn: [] };
+        },
+      },
+    });
+    w2.applySnapshot(snap);
+    w2.watch({
+      doc: { visibilityState: 'visible', addEventListener() {}, querySelector: () => null } as unknown as Document,
+      ctx: {
+        state: { sync: mkSig({ phase: 'live', storeId: 'default', storeEpoch: 1 }) } as never,
+        signal: ac.signal,
+        owner: undefined as never,
+        subscribeScopedDelta(filter, fn) {
+          capturedFilter = filter as typeof capturedFilter;
+          emitDelta = fn as (ev: unknown) => void;
+          return () => {};
+        },
+      },
+      nodeQueries: [],
+    });
+    assert.ok(capturedFilter?.prefixes?.includes('inbox-'), 'filter must include inbox- prefix');
+    assert.ok(capturedFilter?.prefixes?.includes('inbox_'), 'filter must include inbox_ prefix');
+    assert.ok(capturedFilter?.eventKinds?.includes('decision.'), 'filter must include decision. events');
+    assert.ok(capturedFilter?.eventKinds?.includes('tool_access.'), 'filter must include tool_access. events');
+    emitDelta!({
+      kind: 'delta',
+      storeId: 'default',
+      lastSeq: 11,
+      ops: [{ kind: 'emit_event', eventKind: 'decision.answered', target: 'inbox-s1-perm1', payload: { node_id: 'inbox-s1-perm1' } }],
+    });
+    await sleep(30);
+    assert.ok(fetches >= 1, 'decision.answered delta must refresh /api/waiting');
+    const cleared = waiting.projectWaiting({
+      messagesById: new Map([['msg-root', { id: 'msg-root' }]]),
+      storeState: w2.state.value,
+      selfId: 'alice',
+    });
+    assert.equal(cleared.byThread.size, 0);
+    assert.equal(cleared.viewerIds.size, 0);
+    ac.abort();
+  });
 });

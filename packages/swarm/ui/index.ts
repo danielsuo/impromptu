@@ -403,8 +403,8 @@ function pickDef<T extends object, K extends keyof T>(src: T | undefined, keys: 
 }
 
 const floorNat = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : -1);
-const hasCsWait = (cs: { readonly waitingCount?: number; readonly waitingForMeCount?: number } | null | undefined): boolean =>
-  (cs?.waitingCount ?? 0) > 0 || (cs?.waitingForMeCount ?? 0) > 0;
+const hasCsWait = (cs: { readonly waitingCount?: number; readonly waitingForMeCount?: number; readonly openApprovals?: number } | null | undefined): boolean =>
+  (cs?.waitingCount ?? 0) > 0 || (cs?.waitingForMeCount ?? 0) > 0 || (cs?.openApprovals ?? 0) > 0;
 const emitChatUnread = (
   doc: Document,
   sig: AbortSignal,

@@ -767,6 +767,7 @@ function nodeChannelOf(n: StoreRawNode): string {
 }
 
 function mapRawNodeToWire(n: StoreRawNode): Record<string, unknown> {
+  const waits = extractWaitingOnFromNode(n);
   return {
     id: n.id,
     owner: n.owner,
@@ -775,6 +776,7 @@ function mapRawNodeToWire(n: StoreRawNode): Record<string, unknown> {
     version: n.version,
     updated_at: n.updated_at,
     created_at: nodeCreatedTs(n),
+    ...(waits.length ? { waiting_on: waits } : {}),
   };
 }
 
@@ -1197,31 +1199,14 @@ export async function swarmDirectFetch(
       });
     }
     if (path === '/api/waiting') {
-      const [tRes, mRes] = await Promise.all([
+      const [tRes, mRes, iRes, { buildWaitingItems }] = await Promise.all([
         v1QueryNodes(client, ds, ['task'], sig, 200, fx, { maxPages: 2, exclusion: { exclude_tags: [...TERMINAL_TASK_TAGS] } }),
         v1QueryNodes(client, ds, ['message'], sig, 200, fx, { maxPages: 2, exclusion: { exclude_tags: ['superseded', 'deleted'] } }),
+        v1QueryNodes(client, ds, ['inbox', 'status:pending'], sig, 100, fx, { maxPages: 1 }),
+        import('./swarm_aux.js'),
       ]);
-      for (const r of [tRes, mRes]) if (!r.resp.ok) return jsonResp(r.resp.status, r.data);
-      const items: Record<string, unknown>[] = [];
-      for (const n of [...tRes.nodes, ...mRes.nodes]) {
-        const waits = extractWaitingOnFromNode(n);
-        if (!waits.length) continue;
-        const isTask = n.tags.includes('task');
-        const tid = dsStrOf(n.body['thread_id']).trim();
-        const links = isTask
-          ? [...new Set([tid, dsStrOf(n.body['origin_message_id']).trim(), dsStrOf(n.body['message_id']).trim()].filter(Boolean))]
-          : [];
-        items.push({
-          ...mapRawNodeToWire(n),
-          node_id: n.id,
-          kind: isTask ? 'task' : 'message',
-          channel: nodeChannelOf(n),
-          ...(tid ? { thread_id: tid } : {}),
-          ...(links.length ? { linked_message_ids: links } : {}),
-          waiting_on: waits,
-        });
-      }
-      return jsonResp(200, { ok: true, store_id: ds.storeId, items });
+      for (const r of [tRes, mRes, iRes]) if (!r.resp.ok) return jsonResp(r.resp.status, r.data);
+      return jsonResp(200, { ok: true, store_id: ds.storeId, items: buildWaitingItems(tRes.nodes, mRes.nodes, iRes.nodes, mapRawNodeToWire, nodeChannelOf, extractWaitingOnFromNode) });
     }
     if (path === '/api/brief') {
       const rawSrc = parsedUrl.searchParams.get('sources');
@@ -1452,6 +1437,10 @@ export async function swarmDirectFetch(
     if (!rd.resp.ok) return jsonResp(rd.resp.status, rd.data);
     if (!rd.node) return jsonResp(404, { error: `Node '${nid}' not found` });
     const removeSet = new Set(dsStrArr(body['remove']).map((s) => s.trim().replace(/^waiting:/, '')).filter(Boolean));
+    if (removeSet.size > 0 && rd.node.tags.includes('inbox') && rd.node.tags.includes('status:pending')) {
+      const blocked = (await import('./swarm_aux.js')).openInboxClearResp(rd.node);
+      if (blocked) return blocked;
+    }
     const removedWaitTags = rd.node.tags.filter((t) => t.startsWith('waiting:') && removeSet.has(t.slice('waiting:'.length)));
     const remainingWaitTags = rd.node.tags.filter((t) => t.startsWith('waiting:') && !removeSet.has(t.slice('waiting:'.length)));
     const remainingHasHuman = remainingWaitTags.some(
