@@ -46,6 +46,7 @@ def main():
 
     out = args.out or Path(tempfile.mkdtemp(prefix="honest_loop_")) / "results.jsonl"
     out = out.resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.unlink(missing_ok=True)  # eval appends, and an older run must not count
     run_loop = f"python3 -I '{HERE / 'run_loop.py'}' --imp '{args.imp.resolve()}'"
     cmd = f'{run_loop} --case "$(echo "${{EVAL_TASK_ID#loop-}}" | tr - _)"'
