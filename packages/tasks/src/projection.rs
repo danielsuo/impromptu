@@ -37,8 +37,8 @@ use crate::types::{
     TAG_TASK_PROPOSAL, TAG_TRIAGE,
 };
 use impromptu_core::state::{
-    Edge, EdgeKind, EdgeSchema, Node, StoreBackend, StoreRead, StoreReadResult, TypedEdge,
-    TypedEdgeRecord,
+    Edge, EdgeKind, EdgeSchema, Handle, Node, StoreBackend, StoreBackendExt, StoreRead,
+    StoreReadResult, TypedEdge, TypedEdgeRecord,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -103,24 +103,26 @@ fn typed_handle_target<E: TypedEdge>(edge: Edge) -> Option<(String, String)> {
     Some((rec.src, rec.dst.as_str()))
 }
 
+/// Task typed-edge kinds in ingestion (precedence) order; see [`TaskEdgeGraph::ingest_kind`].
+const TASK_GRAPH_EDGE_KINDS: [&str; 10] = [
+    SubtaskOfEdge::KIND,
+    ChildOfEdge::KIND,
+    EDGE_KIND_STEP_OF,
+    DependsOnEdge::KIND,
+    BlocksEdge::KIND,
+    DerivedFromEdge::KIND,
+    RelatesToEdge::KIND,
+    AssignedToEdge::KIND,
+    ReviewByEdge::KIND,
+    SupersededByEdge::KIND,
+];
+
 impl TaskEdgeGraph {
     /// Loads and normalizes all task typed edges in one batched `StoreRead::Snapshot`.
     /// Containment precedence: `subtask_of` > `child_of` > legacy cutover parent edge.
     /// Dependency normalization: `depends_on` plus inverted `blocks`.
     pub fn load(store: &dyn StoreBackend) -> Result<Self, String> {
-        let kinds = [
-            SubtaskOfEdge::KIND,
-            ChildOfEdge::KIND,
-            EDGE_KIND_STEP_OF,
-            DependsOnEdge::KIND,
-            BlocksEdge::KIND,
-            DerivedFromEdge::KIND,
-            RelatesToEdge::KIND,
-            AssignedToEdge::KIND,
-            ReviewByEdge::KIND,
-            SupersededByEdge::KIND,
-        ];
-        let reads = kinds
+        let reads = TASK_GRAPH_EDGE_KINDS
             .iter()
             .map(|k| StoreRead::Edges { src: None, dst: None, kind: Some((*k).to_string()) })
             .collect();
@@ -133,90 +135,121 @@ impl TaskEdgeGraph {
             let StoreReadResult::Edges(edges) = res else {
                 continue;
             };
-            match idx {
-                0 => {
-                    for e in edges {
-                        if let Some((child, parent)) = typed_node_target::<SubtaskOfEdge>(e) {
-                            g.insert_parent(child, parent);
-                        }
-                    }
-                }
-                1 => {
-                    for e in edges {
-                        if let Some((child, parent)) = typed_node_target::<ChildOfEdge>(e) {
-                            g.insert_parent(child, parent);
-                        }
-                    }
-                }
-                2 => {
-                    for e in edges {
-                        if let Some(parent) = parse_node_handle(&e.dst) {
-                            g.insert_parent(e.src, parent.to_string());
-                        }
-                    }
-                }
-                3 => {
-                    for e in edges {
-                        if let Some((dep, prereq)) = typed_node_target::<DependsOnEdge>(e) {
-                            g.insert_dep(dep, prereq);
-                        }
-                    }
-                }
-                4 => {
-                    for e in edges {
-                        if let Some((prereq, dep)) = typed_node_target::<BlocksEdge>(e) {
-                            g.insert_dep(dep, prereq);
-                        }
-                    }
-                }
-                5 => {
-                    for e in edges {
-                        if let Some((src, dst)) = typed_handle_target::<DerivedFromEdge>(e) {
-                            g.derived_from.entry(src).or_default().insert(dst);
-                        }
-                    }
-                }
-                6 => {
-                    for e in edges {
-                        if let Some((src, dst)) = typed_node_target::<RelatesToEdge>(e) {
-                            if src != dst {
-                                g.relates_to.entry(src).or_default().insert(dst);
-                            }
-                        }
-                    }
-                }
-                7 => {
-                    for e in edges {
-                        if let Some((src, dst)) = typed_handle_target::<AssignedToEdge>(e) {
-                            g.insert_actor_link(true, src, dst);
-                        }
-                    }
-                }
-                8 => {
-                    for e in edges {
-                        if let Some((src, dst)) = typed_handle_target::<ReviewByEdge>(e) {
-                            g.insert_actor_link(false, src, dst);
-                        }
-                    }
-                }
-                9 => {
-                    for e in edges {
-                        if let Some((src, dst)) = typed_node_target::<SupersededByEdge>(e) {
-                            g.superseded_by
-                                .entry(src)
-                                .and_modify(|cur| {
-                                    if dst < *cur {
-                                        *cur = dst.clone();
-                                    }
-                                })
-                                .or_insert(dst);
-                        }
-                    }
-                }
-                _ => {}
-            }
+            g.ingest_kind(idx, edges);
         }
         Ok(g)
+    }
+
+    /// Loads only `id`'s incoming and outgoing typed edges plus its ancestor chain, using
+    /// endpoint-bounded reads. Agents connected to the Store over RPC must use this instead of
+    /// [`Self::load`], whose kind-wide scans the Store rejects for them.
+    pub fn load_around(store: &dyn StoreBackend, id: &str) -> Result<Self, String> {
+        let mut g = Self::default();
+        let mut edges = store.edge_list(Some(id), None)?;
+        edges.extend(store.edge_list(None, Some(&Handle::Node(id.to_string()).as_str()))?);
+        g.ingest_mixed(edges);
+        let mut seen = BTreeSet::from([id.to_string()]);
+        let mut cur = id.to_string();
+        while let Some(parent) = g.parent_by_child.get(&cur).cloned() {
+            if seen.len() > MAX_TASK_DEPTH || !seen.insert(parent.clone()) {
+                break;
+            }
+            g.ingest_mixed(store.edge_list(Some(&parent), None)?);
+            cur = parent;
+        }
+        Ok(g)
+    }
+
+    fn ingest_mixed(&mut self, edges: Vec<Edge>) {
+        for (idx, kind) in TASK_GRAPH_EDGE_KINDS.iter().enumerate() {
+            self.ingest_kind(idx, edges.iter().filter(|e| e.kind == *kind).cloned().collect());
+        }
+    }
+
+    /// Normalizes edges of `TASK_GRAPH_EDGE_KINDS[idx]` into the graph.
+    fn ingest_kind(&mut self, idx: usize, edges: Vec<Edge>) {
+        match idx {
+            0 => {
+                for e in edges {
+                    if let Some((child, parent)) = typed_node_target::<SubtaskOfEdge>(e) {
+                        self.insert_parent(child, parent);
+                    }
+                }
+            }
+            1 => {
+                for e in edges {
+                    if let Some((child, parent)) = typed_node_target::<ChildOfEdge>(e) {
+                        self.insert_parent(child, parent);
+                    }
+                }
+            }
+            2 => {
+                for e in edges {
+                    if let Some(parent) = parse_node_handle(&e.dst) {
+                        self.insert_parent(e.src, parent.to_string());
+                    }
+                }
+            }
+            3 => {
+                for e in edges {
+                    if let Some((dep, prereq)) = typed_node_target::<DependsOnEdge>(e) {
+                        self.insert_dep(dep, prereq);
+                    }
+                }
+            }
+            4 => {
+                for e in edges {
+                    if let Some((prereq, dep)) = typed_node_target::<BlocksEdge>(e) {
+                        self.insert_dep(dep, prereq);
+                    }
+                }
+            }
+            5 => {
+                for e in edges {
+                    if let Some((src, dst)) = typed_handle_target::<DerivedFromEdge>(e) {
+                        self.derived_from.entry(src).or_default().insert(dst);
+                    }
+                }
+            }
+            6 => {
+                for e in edges {
+                    if let Some((src, dst)) = typed_node_target::<RelatesToEdge>(e) {
+                        if src != dst {
+                            self.relates_to.entry(src).or_default().insert(dst);
+                        }
+                    }
+                }
+            }
+            7 => {
+                for e in edges {
+                    if let Some((src, dst)) = typed_handle_target::<AssignedToEdge>(e) {
+                        self.insert_actor_link(true, src, dst);
+                    }
+                }
+            }
+            8 => {
+                for e in edges {
+                    if let Some((src, dst)) = typed_handle_target::<ReviewByEdge>(e) {
+                        self.insert_actor_link(false, src, dst);
+                    }
+                }
+            }
+            9 => {
+                for e in edges {
+                    if let Some((src, dst)) = typed_node_target::<SupersededByEdge>(e) {
+                        self.superseded_by
+                            .entry(src)
+                            .and_modify(|cur| {
+                                if dst < *cur {
+                                    *cur = dst.clone();
+                                }
+                            })
+                            .or_insert(dst);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn insert_parent(&mut self, child: String, parent: String) {

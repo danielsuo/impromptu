@@ -181,7 +181,7 @@ export async function awaitCommandResult(t: CommandAwaitTransport, sId: string, 
     const ac = new AbortController(), sg = ac.signal,
       end = (fn: (v: never) => void, v: unknown) => !sg.aborted && (clearTimeout(pt), clearTimeout(dt), ac.abort(), fn(v as never)),
       ab = () => end(no, abErr()),
-      dt = setTimeout(() => end(no, O.assign(new Error(id), { status: 504, code: 'E_COMMAND_TIMEOUT' })), M.max(1, dl - Date.now())),
+      dt = setTimeout(() => end(no, O.assign(new Error('No agent answered in time'), { status: 504, code: 'E_COMMAND_TIMEOUT' })), M.max(1, dl - Date.now())),
       step = (im0?: 1): void => {
         if (sg.aborted || g.aborted) return;
         clearTimeout(pt);

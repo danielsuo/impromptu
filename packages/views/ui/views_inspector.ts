@@ -832,6 +832,7 @@ export async function runViewsDirectAction(
     const vr = await dispatchProtocolVerb(transport, {
       storeId: io.storeId || 'default',
       verb: req.method,
+      assignee: 'agent:lead',
       target_ref: typeof req.args['target_ref'] === 'string' ? req.args['target_ref'] : '',
       expected_rev: Number(req.args['expected_rev']),
       params: (isPlainObject(req.args['params']) ? req.args['params'] : {}) as JsonObject,
@@ -853,6 +854,7 @@ export async function runViewsDirectAction(
   await dispatchCommand(transport, {
     storeId: io.storeId || 'default',
     op: req.method,
+    assignee: 'agent:lead',
     door,
     params,
     clientOpId: req.clientOpId,

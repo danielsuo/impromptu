@@ -1101,6 +1101,8 @@ final class ServersNavigationTests: XCTestCase {
             return
         }
 
+        let navShown = await waitForRendered(wv, ["#imp-wb-nav-customize"])
+        XCTAssertTrue(navShown, "The Views button must be on screen before it is clicked")
         _ = try await wv.evaluateJavaScript("document.querySelector('#imp-wb-nav-customize')?.click(); true")
         let open = await waitForJS(wv, "Boolean(document.querySelector('[data-part=\"nav-customize-overlay\"][open]'))", timeout: 10)
         XCTAssertTrue(open)
@@ -1709,6 +1711,20 @@ final class ServersNavigationTests: XCTestCase {
         return wv.convert(CGRect(x: n[0], y: n[1], width: n[2], height: n[3]), to: nil)
     }
 
+    /// Workbench keeps its chrome hidden until plugins register, which can be after `__ready`.
+    private func waitForRendered(_ wv: WKWebView, _ selectors: [String], timeout: TimeInterval = 30) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            var missing = false
+            for selector in selectors where !missing {
+                missing = await pageRect(wv, selector) == nil
+            }
+            if !missing { return true }
+            try? await Task.sleep(nanoseconds: 80_000_000)
+        }
+        return false
+    }
+
     private func waitUntil(_ timeout: TimeInterval, _ condition: @MainActor () -> Bool) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
@@ -1807,9 +1823,10 @@ final class ServersNavigationTests: XCTestCase {
             "if (window.__settle) await window.__settle(document.body, { includeBody: true, animTimeoutMs: 500 });",
             arguments: [:], in: nil, contentWorld: .page
         )
+        let chrome = ["#pane-topbar", "#pane-bottombar", ".imp-wb-omnibox"]
+        _ = await waitForRendered(page, chrome + ["#imp-wb-nav-customize"])
         try captureWindowPNG(window, name: "05-embed-before.png")
 
-        let chrome = ["#pane-topbar", "#pane-bottombar", ".imp-wb-omnibox"]
         var before: [String: CGRect] = [:]
         for selector in chrome {
             before[selector] = await pageRect(page, selector)

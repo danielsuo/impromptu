@@ -373,6 +373,7 @@ describe('packages/workbench/ui/pages.ts — declarative [[ui.pages]] registry &
     assert.equal(staleChat.params['thread'], '');
     assert.equal(staleChat.params['channel'], '');
     assert.equal(staleChat.shouldReplaceUrl, true);
+    assert.equal(staleChat.unavailableView, 'chat');
     assert.equal(
       wb.serializeWorkbenchParams(new URLSearchParams('?view=chat&thread=m1&channel=ops&utm=1'), staleChat.params, noSwarm).toString(),
       'utm=1',
@@ -391,6 +392,9 @@ describe('packages/workbench/ui/pages.ts — declarative [[ui.pages]] registry &
     assert.equal(staleGuardrails.params['focus'], '');
     assert.equal(staleGuardrails.params['tab'], '');
     assert.equal(staleGuardrails.shouldReplaceUrl, true);
+    assert.equal(staleGuardrails.unavailableView, 'guardrails');
+    assert.equal(wb.parseWorkbenchRoute(new URLSearchParams('?view=chat'), { pages: noModels }).unavailableView, '');
+    assert.equal(wb.parseWorkbenchRoute(new URLSearchParams(''), { pages: noModels }).unavailableView, '');
     // Configured `default_view = "guardrails"` gracefully falls back when `models` is disabled, and resolves when enabled.
     assert.equal(wb.resolveDefaultPageId(noModels, 'guardrails'), 'chat');
     assert.deepEqual(wb.resolveDefaultPage(make1pRegistry(), 'guardrails'), {

@@ -132,6 +132,7 @@ describe('models Direct-Store adapter (Option B)', () => {
         if (u === 'http://127.0.0.1:7710/api/v1/commit') {
           commits.push({ raw, body: b });
           assert.equal(b.ops?.[0]?.PutNode?.body?.op, 'models.refresh');
+          assert.ok(b.ops?.some((o: { PutEdge?: { dst?: string; kind?: string } }) => o.PutEdge?.kind === 'assigned_to' && o.PutEdge.dst === 'agent:lead'), 'refresh is addressed to the lead');
           return jsonRes({ head_seq: 32, nodes: [] }, 200);
         }
         return jsonRes({ error: `unexpected ${u}` }, 500);

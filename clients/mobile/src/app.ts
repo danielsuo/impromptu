@@ -463,16 +463,33 @@ function category(doc: Document, label: string, tone?: 'info' | 'ok' | 'warn'): 
   return sec;
 }
 
-function transportBadge(doc: Document, baseUrl: string): ImpBadge {
+/** How a saved server is reached; `insecure` marks unencrypted HTTP on the local network. */
+function transportInfo(baseUrl: string): { readonly label: string; readonly insecure: boolean } {
   const parsed = normalizeServerUrl(baseUrl, { requireExplicitScheme: true });
-  if (parsed.ok && parsed.value.isCleartextLan) {
-    return badge(doc, 'Cleartext LAN HTTP', 'warn', { dot: true, size: 'sm' });
-  }
-  if (parsed.ok && isTailscaleHostKind(parsed.value.hostKind)) {
-    return badge(doc, 'HTTPS · Tailscale', 'ok', { size: 'sm' });
-  }
-  return badge(doc, 'HTTPS · TLS', 'ok', { size: 'sm' });
+  if (parsed.ok && parsed.value.isCleartextLan) return { label: 'Cleartext LAN HTTP', insecure: true };
+  if (parsed.ok && isTailscaleHostKind(parsed.value.hostKind)) return { label: 'HTTPS · Tailscale', insecure: false };
+  return { label: 'HTTPS · TLS', insecure: false };
 }
+
+function transportBadge(doc: Document, baseUrl: string): ImpBadge {
+  const { label, insecure } = transportInfo(baseUrl);
+  return badge(doc, label, insecure ? 'warn' : 'ok', { dot: insecure, size: 'sm' });
+}
+
+/** `host[:port][/path]` for compact rows; the scheme is covered by the insecure badge. */
+function compactAddress(baseUrl: string): string {
+  return baseUrl.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+}
+
+function pushModeValue(inst: SavedInstance): PushMode | 'off' {
+  return inst.push.enabled && inst.push.mode ? inst.push.mode : 'off';
+}
+
+const PUSH_MODE_LABEL: Readonly<Record<PushMode | 'off', string>> = {
+  off: 'Off',
+  e2ee: 'Encrypted (E2EE)',
+  wake: 'Wake only',
+};
 
 function kvRow(doc: Document, label: string, value: string, mono = false): [HTMLElement, HTMLElement] {
   const dt = el(doc, 'dt', 'imp-za-kv-key', label);
@@ -671,6 +688,128 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     dlg.open = true;
   }
 
+  /** Small dialog opened from a server's menu, with one button that closes it. */
+  function openServerDialog(
+    inst: SavedInstance,
+    opts: {
+      readonly title: string;
+      readonly description: string;
+      readonly closeLabel: string;
+      readonly testId: string;
+      readonly body: HTMLElement;
+    },
+    trigger?: HTMLElement | null,
+  ): ImpDialog {
+    closeOverlays();
+    prepareDialogOpener(trigger);
+    const dlg = doc.createElement('imp-dialog') as ImpDialog;
+    dlg.dataset['testid'] = opts.testId;
+    dlg.setAttribute('size', 'sm');
+    dlg.setAttribute('title', opts.title);
+    dlg.setAttribute('description', opts.description);
+    const teardown = (): void => {
+      if (!dlg.isConnected) return;
+      dlg.remove();
+      resetWindowScroll();
+      // A state change while the dialog was open rebuilds the rows, so the opener may be gone.
+      if (trigger && !trigger.isConnected) {
+        root
+          .querySelector<HTMLElement>(`[data-testid="server-menu-${inst.pairing_id}"]`)
+          ?.focus({ preventScroll: true });
+      }
+    };
+    const actions = el(doc, 'div', 'imp-za-dialog-actions');
+    actions.dataset['slot'] = 'actions';
+    actions.append(
+      button(
+        doc,
+        opts.closeLabel,
+        () => {
+          dlg.open = false;
+          teardown();
+        },
+        { variant: 'primary', testId: `${opts.testId}-close` },
+      ),
+    );
+    dlg.append(opts.body, actions);
+    dlg.addEventListener('imp-close', (ev) => {
+      if (ev.target === dlg) teardown();
+    });
+    overlayHost.appendChild(dlg);
+    dlg.open = true;
+    return dlg;
+  }
+
+  function openPushDialog(inst: SavedInstance, trigger?: HTMLElement | null): void {
+    const name = effectiveDisplayName(inst);
+    const sel = selectControl(doc, {
+      options: (['off', ...supportedPushModes(inst)] as const).map((m) => ({ value: m, label: PUSH_MODE_LABEL[m] })),
+      value: pushModeValue(inst),
+      ariaLabel: `Push notifications for ${name}`,
+      testId: `push-mode-${inst.pairing_id}`,
+      onChange: (v) => {
+        if (v !== 'off' && v !== 'e2ee' && v !== 'wake') return;
+        fld.removeAttribute('error');
+        void controller.setPushMode(inst.pairing_id, v).then(() => {
+          // The change can be refused or rolled back; show what is actually in effect.
+          const { registry, notice } = controller.state;
+          const current = registry.instances.find((i) => i.pairing_id === inst.pairing_id);
+          if (!current || !sel.isConnected || sel.value === pushModeValue(current)) return;
+          sel.value = pushModeValue(current);
+          fld.setAttribute('error', notice?.message ?? 'Push notifications could not be updated right now.');
+        });
+      },
+    });
+    const fld = field(doc, 'Delivery', sel, { hint: 'Transient encrypted relay forwarding when enabled.' });
+    openServerDialog(
+      inst,
+      {
+        title: 'Push notifications',
+        description: `Choose how ${name} notifies this device.`,
+        closeLabel: 'Done',
+        testId: 'push-dialog',
+        body: fld,
+      },
+      trigger,
+    );
+  }
+
+  function openServerDetailsDialog(inst: SavedInstance, status: InstanceStatus, trigger?: HTMLElement | null): void {
+    const refNow = now();
+    const sharedSpaceCount = inst.spaces?.filter((sp) => sp.is_shared).length ?? 0;
+    const dl = el(doc, 'dl', 'imp-za-kv');
+    dl.append(
+      ...kvRow(doc, 'Status', status),
+      ...kvRow(doc, 'Address', inst.base_url, true),
+      ...kvRow(doc, 'Connection', transportInfo(inst.base_url).label),
+      ...kvRow(
+        doc,
+        'Version',
+        `protocol v${inst.handshake.protocol_version} · UI ${shortVersion(inst.handshake.ui_version)}`,
+        true,
+      ),
+      ...(inst.principal ? kvRow(doc, 'Account', inst.principal) : []),
+      ...(sharedSpaceCount > 0 ? kvRow(doc, 'Shared spaces', String(sharedSpaceCount)) : []),
+      ...(supportedPushModes(inst).length > 0
+        ? kvRow(doc, 'Push notifications', PUSH_MODE_LABEL[pushModeValue(inst)])
+        : []),
+      ...(inst.queued_outbox_count > 0 ? kvRow(doc, 'Queued offline', String(inst.queued_outbox_count)) : []),
+      ...kvRow(doc, 'Connected', formatRelativeTime(inst.last_connected_at, { now: refNow })),
+      ...kvRow(doc, 'Last active', formatRelativeTime(inst.last_active_at, { now: refNow })),
+    );
+    openServerDialog(
+      inst,
+      {
+        title: effectiveDisplayName(inst),
+        description: 'Runs in its own isolated storage and credential partition.',
+        closeLabel: 'Close',
+        testId: 'server-details',
+        body: dl,
+      },
+      trigger,
+    );
+  }
+
   function openReportDialog(inst?: SavedInstance, trigger?: HTMLElement | null): void {
     closeOverlays();
     prepareDialogOpener(trigger);
@@ -787,6 +926,8 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     if (status === 'Re-pair required') {
       items.push({ id: 'repair', label: 'Re-pair server' });
     }
+    items.push({ id: 'details', label: 'Server details' });
+    if (supportedPushModes(inst).length > 0) items.push({ id: 'push', label: 'Push notifications' });
     items.push(
       { id: 'rename', label: 'Rename alias' },
       { id: 'report', label: 'Report content or issue' },
@@ -799,6 +940,8 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       menu.hide();
       menu.remove();
       if (id === 'repair') controller.showAddServer({ replacingPairingId: inst.pairing_id });
+      else if (id === 'details') openServerDetailsDialog(inst, status, anchor);
+      else if (id === 'push') openPushDialog(inst, anchor);
       else if (id === 'rename') openRenameDialog(inst, anchor);
       else if (id === 'report') openReportDialog(inst, anchor);
       else if (id === 'disconnect') promptDisconnect(inst, anchor);
@@ -1547,49 +1690,24 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       );
     }
 
-    const badges = el(doc, 'div', 'imp-za-badges');
-    badges.append(
-      transportBadge(doc, inst.base_url),
-      badge(doc, `v${inst.handshake.protocol_version} · ${shortVersion(inst.handshake.ui_version)}`, 'neutral', {
-        variant: 'outline',
-        size: 'sm',
-      }),
-    );
-    if (inst.principal) {
-      badges.appendChild(badge(doc, inst.principal, 'neutral', { size: 'sm' }));
-    }
-    const sharedSpaceCount = inst.spaces?.filter((sp) => sp.is_shared).length ?? 0;
-    if (sharedSpaceCount > 0) {
-      badges.appendChild(
-        badge(doc, `${sharedSpaceCount} shared`, 'info', { size: 'sm', className: 'imp-za-tabular' }),
-      );
-    }
-    const pushModes = supportedPushModes(inst);
-    if (pushModes.length > 0) {
-      badges.appendChild(
-        badge(doc, inst.push.enabled && inst.push.mode ? `Push: ${inst.push.mode}` : 'Push: off', 'info', {
-          size: 'sm',
-        }),
-      );
+    // One line of essentials; everything else is in the menu's Server details dialog.
+    const meta = el(doc, 'div', 'imp-za-server-meta');
+    const address = el(doc, 'span', 'imp-za-server-address', compactAddress(inst.base_url));
+    address.title = inst.base_url;
+    meta.appendChild(address);
+    if (transportInfo(inst.base_url).insecure) {
+      meta.appendChild(badge(doc, 'Insecure HTTP', 'warn', { dot: true, size: 'sm' }));
     }
     if (inst.queued_outbox_count > 0) {
-      badges.appendChild(
+      meta.appendChild(
         badge(doc, `${inst.queued_outbox_count} queued`, 'warn', { size: 'sm', className: 'imp-za-tabular' }),
       );
     }
-
-    const refNow = now();
-    const times = el(
-      doc,
-      'span',
-      'imp-za-server-times',
-      `Connected ${formatRelativeTime(inst.last_connected_at, { now: refNow })} · Active ${formatRelativeTime(inst.last_active_at, { now: refNow })}`,
+    meta.appendChild(
+      el(doc, 'span', 'imp-za-server-times', formatRelativeTime(inst.last_active_at, { now: now() })),
     );
-    main.append(titleLine, el(doc, 'span', 'imp-za-server-url', inst.base_url), badges, times);
-
-    const trail = icon(doc, 'chevron-right', 'sm');
-    trail.dataset['slot'] = 'trailing';
-    row.append(av, main, trail);
+    main.append(titleLine, meta);
+    row.append(av, main);
 
     const menuBtn = button(doc, 'Actions', () => openServerMenu(menuBtn, inst, status), {
       variant: 'ghost',
@@ -1603,41 +1721,15 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     head.append(row, menuBtn);
     entry.appendChild(head);
 
-    if (pushModes.length > 0 || status === 'Re-pair required') {
+    if (status === 'Re-pair required') {
       const sub = el(doc, 'div', 'imp-za-server-sub');
-      if (pushModes.length > 0) {
-        const optsList: SelectOption[] = [
-          { value: 'off', label: 'Off' },
-          ...pushModes.map((m) => ({ value: m, label: m === 'e2ee' ? 'Encrypted (E2EE)' : 'Wake only' })),
-        ];
-        const pushSel = selectControl(doc, {
-          options: optsList,
-          value: inst.push.enabled && inst.push.mode ? inst.push.mode : 'off',
-          ariaLabel: `Push notifications for ${name}`,
-          testId: `push-mode-${inst.pairing_id}`,
-          onChange: (v) => {
-            if (v === 'off' || v === 'e2ee' || v === 'wake') {
-              void controller.setPushMode(inst.pairing_id, v as PushMode | 'off');
-            }
-          },
-        });
-        const wrap = el(doc, 'div', 'imp-za-server-push');
-        wrap.appendChild(
-          field(doc, 'Push notifications', pushSel, {
-            hint: 'Transient encrypted relay forwarding when enabled.',
-          }),
-        );
-        sub.appendChild(wrap);
-      }
-      if (status === 'Re-pair required') {
-        sub.appendChild(
-          button(doc, 'Re-pair', () => controller.showAddServer({ replacingPairingId: inst.pairing_id }), {
-            variant: 'secondary',
-            leadingIcon: 'lock',
-            testId: `repair-${inst.pairing_id}`,
-          }),
-        );
-      }
+      sub.appendChild(
+        button(doc, 'Re-pair', () => controller.showAddServer({ replacingPairingId: inst.pairing_id }), {
+          variant: 'secondary',
+          leadingIcon: 'lock',
+          testId: `repair-${inst.pairing_id}`,
+        }),
+      );
       entry.appendChild(sub);
     }
 
@@ -1688,7 +1780,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
         btn.disabled = true;
         btn.setAttribute('aria-busy', 'true');
       }
-      btn.append(icon(doc, 'arrow-left', 'md'), el(doc, 'span', 'imp-za-back-label', 'Back'));
+      btn.append(icon(doc, 'arrow-left', 'md'));
       btn.addEventListener('click', () => {
         if (!btn.disabled) void controller.resumeInstance(backTarget.pairing_id);
       });

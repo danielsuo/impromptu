@@ -1385,6 +1385,9 @@ describe('Plugin-owned Workbench [[ui.pages]] live-server CDP suite (task-313)',
           return { view: p.view, search: location.search, thread: p.thread || '', agent: p.agent || '' };
         `);
         assert.deepEqual(loc, { view: 'tasks', search: '', thread: '', agent: '' }, `stale ${stale}`);
+        const slug = new URL(stale, srv.baseUrl).searchParams.get('view');
+        const notices = await ev<readonly string[]>(`return [...document.querySelectorAll('imp-toast')].map((t) => t.message + ' ' + t.description);`);
+        assert.deepEqual(notices, [`\u201c${slug}\u201d isn\u2019t available Showing Tasks instead.`], `notice for ${stale}`);
       }
 
       // Also verify popstate on a stale URL falls back cleanly without rendering a phantom pane.

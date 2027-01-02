@@ -10104,6 +10104,7 @@ async function executeTasksDirectStoreMutation(
     const dispatched = await dispatchCommand(cmdTransport, {
       storeId: cfg.storeId || 'default',
       op: 'tasks.pipeline.control',
+      assignee: 'agent:lead',
       door,
       params: ctrlParams as JsonObject,
       clientOpId,
@@ -10130,6 +10131,7 @@ async function executeTasksDirectStoreMutation(
       const dispatched = await dispatchCommand(cmdTransport, {
         storeId: cfg.storeId || 'default',
         op: 'tasks.nudge',
+        assignee: 'agent:lead',
         door: 'two_way',
         params: nudgeParams as JsonObject,
         clientOpId,

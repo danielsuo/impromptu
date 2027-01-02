@@ -8,7 +8,6 @@ import {defineStateCard as X} from '@imp/components/state_card.js';
 const L='imp-frame';
 let t=null;
 function J(){if(typeof customElements==='undefined'||customElements.get(L))return Promise.resolve();let p=t??=import('@imp/components/frame.js').catch(e=>{if(t===p)t=null;throw e});return p.then(()=>{})}
-export const PARADIGM_MODULE_V1 = 'imp.module@1';
 const h='imp.frame@1',C='mcp.app@2026-01-26',s='imp.doc@1',i='imp.view@1',Q='imp.markdown@1',Z='a2ui@1',_=64,$=/^[a-z0-9][\w-]{0,63}$/i,ee=/^[0-9a-f]{16}$/,te=/^[0-9a-f]{32}$/,ne=/^[a-z][a-z0-9_-]{0,31}\.[a-z][a-z0-9_-]{0,47}$/,re=/^[a-z][a-z0-9_-]{0,31}$/,ie=/^[a-z0-9](?:[a-z0-9.-]{0,30}[a-z0-9])?$/,se=/^[\w.-]+$/,oe=/\.m?js$/,H=/\.(?:[cm]?js|wasm|css|html?)$/i,P=/[\x00-\x1f\x7f]/,ue=/^[\w.:-]{1,128}$/,ae=/^(?:agent\.spawn|shell|plugin\.action)$|:\*$/,fe=new Set(['capabilities','reads','writes','tainted']),le=new Set([s,i,Q,Z]),ce='This sandboxed block loads when your connection is restored.',D=v=>v==='ring1a'||v==='ring1b',n=v=>v==='ring2'||v==='ring3a'||v==='ring3b';
 export const isPluginTrustRing = v=>D(v)||n(v);
 const T=v=>m(v)&&ee.test(v),N=v=>m(v)&&$.test(v)&&!r(v),f=e=>e.trim().toLowerCase().replace(/-/g,'_'),S=e=>!!(e&&e.trust==='first-party'&&D(e.ring)&&e.tainted!==!0),O=e=>!!(e&&e.trust==='sandboxed'&&n(e.ring)),R=e=>!!(e&&(e.ring==='ring3b'||e.tainted===!0)),o=e=>le.has(e);

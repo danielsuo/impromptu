@@ -907,7 +907,8 @@ async function dispatchFwCommand(
     door,
     params: params as JsonObject,
     clientOpId,
-    assignee: 'agent:flywheel',
+    // `task.decide` has no command handler: its write is the co-committed `extraOps`, so leave it unclaimed.
+    assignee: op === 'task.decide' ? 'agent:flywheel' : 'agent:lead',
     preconditions: preconditions as readonly Precondition[],
     extraOps: extraOps as readonly CommitOp[],
     ...(door === 'one_way' ? { approval: { approvedBy: normPrincipal } } : {}),
@@ -1072,10 +1073,11 @@ async function commitTriageNode(
     target_ref: rd.node.id,
     expected_rev: rd.node.version,
     door,
-    assignee: 'agent:flywheel',
+    assignee: 'agent:lead',
     clientOpId,
     nowMs: meta.tsMs,
-    params: { binding_id: bindingId, action, expected_version: rd.node.version, ...payload } as JsonObject,
+    // The co-committed `putOp` bumps the binding before the handler runs its own version check.
+    params: { binding_id: bindingId, action, ...payload, expected_version: rd.node.version + (needsCmd ? 1 : 0) } as JsonObject,
     ...(needsCmd ? { extraOps: [putOp] as unknown as readonly CommitOp[] } : { ops: [putOp] as unknown as readonly CommitOp[] }),
     ...(door === 'one_way' ? { confirmed: true, approval: { approvedBy: normPrincipal } } : {}),
   }, sig ?? new AbortController().signal);
@@ -1131,7 +1133,7 @@ export async function flywheelDirectMutate(
         target_ref: targetRef,
         expected_rev: expRevRaw,
         door,
-        assignee: 'agent:flywheel',
+        assignee: 'agent:lead',
         clientOpId,
         params: payload as JsonObject,
         extraOps: extraOps as unknown as readonly CommitOp[],

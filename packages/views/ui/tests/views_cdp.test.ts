@@ -3021,7 +3021,10 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
         const tinyFs = [];
         for (const c of chips) {
           const b = c.querySelector('.imp-chip-btn') || c;
-          const r = b.getBoundingClientRect();
+          // Chips paint a compact pill; ::after extends the tappable box to 44px.
+          const hit = getComputedStyle(b, '::after');
+          const box = b.getBoundingClientRect();
+          const r = { width: Math.max(box.width, parseFloat(hit.width) || 0), height: Math.max(box.height, parseFloat(hit.height) || 0) };
           if (r.width < 43.5 || r.height < 43.5) small.push(c.dataset.shortcutId + ':' + Math.round(r.width) + 'x' + Math.round(r.height));
           const fs = parseFloat(getComputedStyle(b).fontSize);
           if (fs < 11) tinyFs.push(fs);

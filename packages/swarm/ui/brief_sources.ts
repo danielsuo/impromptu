@@ -732,20 +732,20 @@ export async function commitBriefCanonicalAction(
       ...(fwAct === 'reject' ? { reason } : {}),
     };
     vr = await run({
-      verb: 'flywheel.triage', door, assignee: 'agent:flywheel', params,
+      verb: 'flywheel.triage', door, assignee: 'agent:lead', params,
       ...(door === 'one_way' && body['confirmed'] === true ? { confirmed: true, approval: { approvedBy: io.principal, approvedAtMs: io.tsMs } } : {}),
     });
   } else if (isDraft) {
     if (action === 'dismiss') {
       vr = await run({
-        verb: 'cos.control', assignee: 'agent:cos',
+        verb: 'cos.control', assignee: 'agent:lead',
         params: { action: 'reject_draft', draft_id: n.id, caller_principal: io.principal, provenance: 'directive', expected_version: expRev, reason },
       });
     } else if (isSnz) vr = await snz();
     else return errResp(400, E_UNSUP, 'Rejected drafts cannot be undismissed');
   } else if (isCommit) {
     vr = await run({
-      verb: 'cos.commitment.update', assignee: 'agent:cos',
+      verb: 'cos.commitment.update', assignee: 'agent:lead',
       params: {
         commitment_id: n.id, caller_principal: io.principal, provenance: 'directive', expected_version: expRev,
         ...(isSnz ? { snoozed_until_ms: snzVal } : { resolved_at_ms: action === 'dismiss' ? io.tsMs : null }),

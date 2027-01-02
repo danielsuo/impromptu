@@ -2103,18 +2103,6 @@ export function clampPageSplitRatio(n: unknown, fallback: number): number {
   return Math.round(Math.min(0.82, Math.max(0.28, v)) * 1000) / 1000;
 }
 
-/** Parses a stored `{"ratio": number}` split payload, falling back cleanly on missing or invalid JSON. */
-export function parseStoredSplitRatio(raw: string | null | undefined, fallback: number): number {
-  if (!raw) return fallback;
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!isRecord(parsed)) return fallback;
-    return clampPageSplitRatio(parsed['ratio'], fallback);
-  } catch {
-    return fallback;
-  }
-}
-
 /** Checks whether pane `index` is collapsed in either `ImpSplit`'s `boolean[]` or legacy `number[]` payloads. */
 export function isSplitPaneCollapsed(collapsed: unknown, index: number): boolean {
   if (!Array.isArray(collapsed)) return false;
@@ -2485,6 +2473,8 @@ export interface WorkbenchRouteResolution {
   readonly defaultPageId: string;
   /** True when the incoming URL used a stale/unknown `?view=`, an alias slug, unowned managed params, or a redundant default `view`. */
   readonly shouldReplaceUrl: boolean;
+  /** Requested `?view=` slug that no enabled page or alias claims (`''` when the route resolved). */
+  readonly unavailableView: string;
 }
 
 function normalizePageParamValue(
@@ -2548,7 +2538,7 @@ export function parseWorkbenchRoute(
   let resolvedView: string;
   let aliasParams: Readonly<Record<string, string>> = {};
   let shouldReplaceUrl = false;
-  let staleFallback = false;
+  let unavailableView = '';
 
   if (!hasView || !rawView) {
     resolvedView = fallbackId;
@@ -2575,7 +2565,7 @@ export function parseWorkbenchRoute(
     page = reg.byId.get(resolvedView);
     aliasParams = def.aliasParams;
     shouldReplaceUrl = true;
-    staleFallback = true;
+    unavailableView = rawView;
   }
 
   const owned = new Set<string>(page?.params ?? []);
@@ -2598,7 +2588,7 @@ export function parseWorkbenchRoute(
       continue;
     }
     if (page) {
-      if (!staleFallback && owned.has(k)) {
+      if (!unavailableView && owned.has(k)) {
         const trimmed = k === 'q' ? v : v.trim();
         if (trimmed || !(k in aliasParams)) values[k] = v;
       } else if (owned.has(k) || reg.managedParams.has(k) || Object.hasOwn(DEFAULT_WORKBENCH_PARAMS, k)) {
@@ -2617,7 +2607,7 @@ export function parseWorkbenchRoute(
     reg,
     page ? (passthroughKeys.length > 0 ? passthroughKeys : undefined) : passthroughKeys,
   );
-  return Object.freeze({ params, defaultPageId: fallbackId, shouldReplaceUrl });
+  return Object.freeze({ params, defaultPageId: fallbackId, shouldReplaceUrl, unavailableView });
 }
 
 export function parseWorkbenchParams(
@@ -6574,8 +6564,6 @@ function createInlineHttpDeviceAuthApi(client: ImpClient): WorkbenchDeviceAuthAp
 export const SW_VERSION_MISS_PARAM = '_imp_vmiss';
 const SW_VERSION_ID_RE = /^[A-Za-z0-9._-]{1,96}$/;
 
-/** Minimum hover/focus/highlight dwell before firing low-priority nav-chunk intent prefetch. */
-export const NAV_INTENT_DWELL_MS = 80;
 const EXPENSIVE_NAV_EFFECTIVE_TYPES: ReadonlySet<string> = new Set(['slow-2g', '2g', '3g']);
 
 export interface NavChunkPrefetchConnection {
@@ -13086,6 +13074,17 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     ),
   );
 
+  /** Says why a link landed on the default page (`specs/workbench.md` §7.3 #3). */
+  const notifyUnavailableView = (slug: string, shown: string): void => {
+    if (slug) toast({
+      title: `\u201c${slug}\u201d isn\u2019t available`,
+      description: `Showing ${pageRegistry.peek().byId.get(shown)?.title} instead.`,
+      tone: 'warn',
+      document: doc,
+    });
+  };
+  if (!deferAsyncManifestRoute) queueMicrotask(() => notifyUnavailableView(initialRoute.unavailableView, initialRoute.params.view));
+
   // Back (iOS edge swipe, app Back button) closes the topmost overlay first and keeps the page, matching
   // Android's CloseWatcher. Detail drawers and sheets that own route params still close through the route.
   urlDriver.subscribe(() => {
@@ -13130,6 +13129,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       syncMountedWidgetParams(parsed);
     }));
     if (popped) restoreViewScroll(parsed, popped, prev);
+    notifyUnavailableView(route.unavailableView, parsed.view);
   }, ac.signal);
 
   let omniboxRef: MountedWorkbenchOmnibox | null = null;
@@ -16582,6 +16582,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         } else {
           setParams({ ...patch, view: targetView }, { history });
         }
+        if (hasTarget && !aliasHit && !reg.byId.has(rawView)) notifyUnavailableView(rawView, targetView);
       },
       { category: 'Navigation', expose: INSPECT_EXPOSE },
     ),
@@ -16856,6 +16857,10 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       'Refresh',
       'Refresh the active Workbench surface.',
       async () => {
+        if (serversOpen.peek()) {
+          await embedSwitcher?.action('refresh');
+          return;
+        }
         readCache?.noteSseResync(state.sync.peek().storeId || storeId);
         const cur = params.peek().view;
         if (cur === SETTINGS_PAGE_ID) {
@@ -17554,6 +17559,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         }
         if (regChanged) pruneNavStack(nextReg, restored);
       }));
+      notifyUnavailableView(route.unavailableView, restored.view);
       return;
     }
     if (opts?.fromSettingsDefault && !hadExplicitView && navStack.peek().length === 0) {
