@@ -8,17 +8,14 @@ use crate::store::{
 };
 use crate::watch::validate_skill_name;
 use impromptu_core::state::{
-    is_human_principal, redact_uri_passwords_in_text,
-    resolve_command_backend, resolve_store_members_caller_auth, AgentCommandError,
-    AgentCommandNode, AgentCommandResult, Caller, CommandContext, CommandHandler,
-    CommandHandlerRegistry, CommitPrivilege, CommitProvenance, DefaultCommandHandlerRegistry,
-    EventFilter, EventQuery, Node, StoreBackend, StoreBackendExt, StoreEvent, StoreEventKind,
-    DEFAULT_HUMAN_PRINCIPAL, E_APPROVAL_REQUIRED, E_HANDLER_FAILED, E_INVALID_COMMAND,
+    is_human_principal, load_and_verify_command_provenance, redact_uri_passwords_in_text,
+    resolve_command_backend, verify_active_human_owner, AgentCommandError, AgentCommandResult,
+    Caller, CommandContext, CommandHandler, CommandHandlerRegistry, DefaultCommandHandlerRegistry,
+    StoreBackend, StoreBackendExt, E_APPROVAL_REQUIRED, E_HANDLER_FAILED, E_INVALID_COMMAND,
 };
 use impromptu_core::tool::DoorClass;
 use impromptu_core::RefFut;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -63,433 +60,22 @@ where
         .map_err(|e| err_failed(format!("skills command worker join error: {e}")))?
 }
 
-const PROVENANCE_PAGE_LIMIT: usize = 500;
-const PROVENANCE_MAX_PAGES: usize = 20;
-const REVOKED_PRINCIPAL_TAGS: &[&str] = &[
-    "status:suspended",
-    "role:revoked",
-    "rbac:denied",
-    "disabled",
-];
-
-fn is_mutating_node_event(ev: &StoreEvent) -> bool {
-    ev.kind == StoreEventKind::NodePut.as_str()
-        || ev.kind == StoreEventKind::NodeDeleted.as_str()
-        || ev.kind == StoreEventKind::NodeTagsAdded.as_str()
-        || ev.kind == StoreEventKind::NodeTagsRemoved.as_str()
-}
-
-fn node_is_revoked(node: &Node) -> bool {
-    !node.deleted
-        && node.tags.iter().any(|tag| {
-            let clean = tag.trim();
-            REVOKED_PRINCIPAL_TAGS
-                .iter()
-                .any(|rev| clean.eq_ignore_ascii_case(rev))
-        })
-}
-
-fn query_target_events_bounded(
-    store: &dyn StoreBackend,
-    target_id: &str,
-) -> Result<Vec<StoreEvent>, AgentCommandError> {
-    let mut out = Vec::new();
-    let mut since_seq = 0u64;
-    for _ in 0..PROVENANCE_MAX_PAGES {
-        let batch = store
-            .events_query(EventQuery {
-                since_seq,
-                any_of: vec![EventFilter {
-                    targets: vec![target_id.to_string()],
-                    ..Default::default()
-                }],
-                limit: Some(PROVENANCE_PAGE_LIMIT),
-                ..Default::default()
-            })
-            .map_err(|e| err_approval(format!("command provenance query failed: {e}")))?;
-        let count = batch.len();
-        if let Some(last) = batch.last() {
-            if last.seq <= since_seq {
-                return Err(err_approval(format!(
-                    "event history for '{target_id}' did not advance seq ({} <= {since_seq})",
-                    last.seq
-                )));
-            }
-            since_seq = last.seq;
-        }
-        out.extend(batch);
-        if count < PROVENANCE_PAGE_LIMIT {
-            return Ok(out);
-        }
-    }
-    Err(err_approval(format!(
-        "event history for '{target_id}' exceeded maximum bounded pages"
-    )))
-}
-
-fn verify_active_human_owner(
-    store: &dyn StoreBackend,
-    principal: &str,
-) -> Result<(), AgentCommandError> {
-    let p = principal.trim();
-    if !is_human_principal(p) {
-        return Err(err_approval(format!(
-            "principal '{p}' is not a canonical human:* principal"
-        )));
-    }
-    let actor_node = store
-        .node_get(p)
-        .map_err(|e| err_approval(format!("actor lookup failed: {e}")))?
-        .filter(|n| !n.deleted);
-    if actor_node.as_ref().is_some_and(node_is_revoked) {
-        return Err(err_approval(format!(
-            "human principal '{p}' is disabled/revoked"
-        )));
-    }
-    if let Some(auth) = resolve_store_members_caller_auth(store, p)
-        .map_err(|e| err_approval(format!("owner authorization failed: {e}")))?
-    {
-        let ok = auth.privilege == CommitPrivilege::Owner
-            && auth.provenance == Some(CommitProvenance::Directive);
-        if !ok {
-            return Err(err_approval(format!(
-                "human principal '{p}' is not an active Store Owner"
-            )));
-        }
-        return Ok(());
-    }
-    if p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
-        || !actor_node.is_some_and(|n| n.has_tag("role:owner"))
-    {
-        return Err(err_approval(format!(
-            "human principal '{p}' is not an active Store Owner"
-        )));
-    }
-    Ok(())
-}
-
-fn pinned_command_fields(body: &Value) -> (Value, Value, Value, Value) {
-    (
-        body.get("op").cloned().unwrap_or(Value::Null),
-        body.get("door").cloned().unwrap_or(Value::Null),
-        body.get("params").cloned().unwrap_or(Value::Null),
-        body.get("approval").cloned().unwrap_or(Value::Null),
-    )
-}
-
-fn required_put_body<'a>(
-    ev: &'a StoreEvent,
-    cmd_id: &str,
-) -> Result<&'a Value, AgentCommandError> {
-    if ev.payload.get("body_omitted").and_then(Value::as_bool) == Some(true) {
-        return Err(err_approval(format!(
-            "command '{cmd_id}' NodePut event has body_omitted=true"
-        )));
-    }
-    ev.payload
-        .get("body")
-        .filter(|b| b.is_object())
-        .ok_or_else(|| err_approval(format!("command '{cmd_id}' NodePut event missing body")))
-}
-
-fn body_claimed_by(body: &Value) -> Result<Option<&str>, &'static str> {
-    match body.get("claimed_by") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.trim()).filter(|t| !t.is_empty())),
-        Some(_) => Err("claimed_by must be a string or null"),
-    }
-}
-
-fn non_status_tags_from_slice(tags: &[String]) -> BTreeSet<String> {
-    tags.iter()
-        .filter(|t| !t.starts_with("status:"))
-        .cloned()
-        .collect()
-}
-
-fn required_event_non_status_tags(
-    ev: &StoreEvent,
-    cmd_id: &str,
-) -> Result<BTreeSet<String>, AgentCommandError> {
-    let arr = ev
-        .payload
-        .get("tags")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            err_approval(format!(
-                "command '{cmd_id}' event '{}' missing tags array",
-                ev.kind
-            ))
-        })?;
-    let mut out = BTreeSet::new();
-    for item in arr {
-        let tag = item.as_str().ok_or_else(|| {
-            err_approval(format!(
-                "command '{cmd_id}' event '{}' has non-string tag",
-                ev.kind
-            ))
-        })?;
-        if !tag.starts_with("status:") {
-            out.insert(tag.to_string());
-        }
-    }
-    Ok(out)
-}
-
-fn is_status_only_tag_delta(ev: &StoreEvent) -> bool {
-    let Some(arr) = ev.payload.get("delta").and_then(Value::as_array) else {
-        return false;
-    };
-    !arr.is_empty()
-        && arr
-            .iter()
-            .all(|item| item.as_str().is_some_and(|t| t.starts_with("status:")))
-}
-
 fn verify_human_admin_command_provenance(
     store: &dyn StoreBackend,
-    command_id: &str,
-    agent_principal: &str,
+    ctx: &CommandContext,
     op: &str,
     expected_params: &Value,
 ) -> Result<String, AgentCommandError> {
-    let node = store
-        .node_get(command_id)
-        .map_err(|e| err_approval(format!("command lookup failed: {e}")))?
-        .filter(|n| !n.deleted)
-        .ok_or_else(|| {
-            err_approval(format!(
-                "mutating command '{command_id}' ({op}) missing Store command node"
-            ))
-        })?;
-    let cmd = AgentCommandNode::from_node_and_edges(&node, &[]).map_err(err_approval)?;
+    let cmd = load_and_verify_command_provenance(store, ctx, op, expected_params)
+        .map_err(|e| err_approval(e.message))?;
     let owner = cmd.owner.trim().to_string();
     if !is_human_principal(&owner) {
         return Err(err_approval(format!(
-            "mutating command '{command_id}' ({op}) owned by '{owner}' requires human:* authorization"
+            "mutating command '{}' ({op}) owned by '{owner}' requires human:* authorization",
+            ctx.command_id
         )));
     }
-    if cmd.op != op || &cmd.params != expected_params {
-        return Err(err_approval(format!(
-            "command '{}' body does not match executed op/params",
-            cmd.id
-        )));
-    }
-
-    let events = query_target_events_bounded(store, &cmd.id)?;
-    let mut mutating: Vec<(&StoreEvent, u64)> = Vec::new();
-    for ev in &events {
-        if !is_mutating_node_event(ev) {
-            continue;
-        }
-        if ev.kind == StoreEventKind::NodeDeleted.as_str() {
-            return Err(err_approval(format!(
-                "command '{}' has NodeDeleted event in provenance history",
-                cmd.id
-            )));
-        }
-        let Some(ver) = ev.payload.get("version").and_then(Value::as_u64) else {
-            return Err(err_approval(format!(
-                "command '{}' has unversioned '{}' mutation event",
-                cmd.id, ev.kind
-            )));
-        };
-        if ver > cmd.version {
-            return Err(err_approval(format!(
-                "command '{}' has mutation event v{ver} past loaded v{}",
-                cmd.id, cmd.version
-            )));
-        }
-        mutating.push((ev, ver));
-    }
-    mutating.sort_by_key(|(ev, ver)| (*ver, ev.seq));
-    let has_contiguous_versions = !mutating.is_empty()
-        && mutating.len() as u64 == cmd.version
-        && mutating
-            .iter()
-            .enumerate()
-            .all(|(idx, (_, ver))| *ver == (idx as u64) + 1);
-    if !has_contiguous_versions {
-        return Err(err_approval(format!(
-            "command '{}' lacks complete server-stamped commit provenance through v{}",
-            cmd.id, cmd.version
-        )));
-    }
-
-    let (create_ev, create_ver) = mutating[0];
-    if create_ver != 1
-        || create_ev.kind != StoreEventKind::NodePut.as_str()
-        || create_ev.actor != owner
-        || create_ev
-            .payload
-            .get("owner")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            != Some(owner.as_str())
-    {
-        return Err(err_approval(format!(
-            "human-owned command '{}' ({op}) lacks version-1 NodePut by '{owner}'",
-            cmd.id
-        )));
-    }
-    let create_body = required_put_body(create_ev, &cmd.id)?;
-    if body_claimed_by(create_body)
-        .map_err(|e| err_approval(format!("command '{}' {e}", cmd.id)))?
-        .is_some()
-    {
-        return Err(err_approval(format!(
-            "command '{}' version-1 NodePut must not be pre-claimed",
-            cmd.id
-        )));
-    }
-
-    let mut pre_claim_pinned = pinned_command_fields(create_body);
-    let mut pre_claim_non_status_tags = required_event_non_status_tags(create_ev, &cmd.id)?;
-    let executor_actor = agent_principal.trim();
-    let mut in_post_claim = false;
-    let mut saw_claim_put = false;
-
-    for &(ev, _) in &mutating[1..] {
-        if !in_post_claim {
-            let is_put = ev.kind == StoreEventKind::NodePut.as_str();
-            let is_claimed_put = if is_put {
-                let body = required_put_body(ev, &cmd.id)?;
-                body_claimed_by(body)
-                    .map_err(|e| err_approval(format!("command '{}' {e}", cmd.id)))?
-                    .is_some()
-            } else {
-                false
-            };
-            let is_executor_status_tag = !is_put
-                && !executor_actor.is_empty()
-                && ev.actor == executor_actor
-                && is_status_only_tag_delta(ev);
-            let is_executor_claim_put =
-                is_claimed_put && !executor_actor.is_empty() && ev.actor == executor_actor;
-            if is_executor_claim_put || is_executor_status_tag {
-                in_post_claim = true;
-            } else if is_claimed_put {
-                return Err(err_approval(format!(
-                    "command '{}' claimed_by set by non-executor actor '{}'",
-                    cmd.id, ev.actor
-                )));
-            } else {
-                if ev.actor != owner {
-                    return Err(err_approval(format!(
-                        "human command '{}' ({op}) was mutated by non-owner actor before claim",
-                        cmd.id
-                    )));
-                }
-                if is_put {
-                    if ev
-                        .payload
-                        .get("owner")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        != Some(owner.as_str())
-                    {
-                        return Err(err_approval(format!(
-                            "command '{}' owner changed before claim",
-                            cmd.id
-                        )));
-                    }
-                    let body = required_put_body(ev, &cmd.id)?;
-                    pre_claim_pinned = pinned_command_fields(body);
-                }
-                pre_claim_non_status_tags = required_event_non_status_tags(ev, &cmd.id)?;
-                continue;
-            }
-        }
-
-        if executor_actor.is_empty() || ev.actor != executor_actor {
-            return Err(err_approval(format!(
-                "command '{}' was mutated by non-executor actor '{}' during execution",
-                cmd.id, ev.actor
-            )));
-        }
-        if ev.kind == StoreEventKind::NodePut.as_str() {
-            if ev
-                .payload
-                .get("owner")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                != Some(owner.as_str())
-            {
-                return Err(err_approval(format!(
-                    "command '{}' owner changed during claim/run",
-                    cmd.id
-                )));
-            }
-            let body = required_put_body(ev, &cmd.id)?;
-            let claimed_by = body_claimed_by(body)
-                .map_err(|e| err_approval(format!("command '{}' {e}", cmd.id)))?;
-            if claimed_by != Some(executor_actor) {
-                return Err(err_approval(format!(
-                    "command '{}' executor altered claimed_by during claim/run",
-                    cmd.id
-                )));
-            }
-            if pinned_command_fields(body) != pre_claim_pinned {
-                return Err(err_approval(format!(
-                    "command '{}' executor altered pinned command fields during claim/run",
-                    cmd.id
-                )));
-            }
-            if required_event_non_status_tags(ev, &cmd.id)? != pre_claim_non_status_tags {
-                return Err(err_approval(format!(
-                    "command '{}' executor altered non-status tags during claim/run",
-                    cmd.id
-                )));
-            }
-            saw_claim_put = true;
-        } else if ev.kind == StoreEventKind::NodeTagsAdded.as_str()
-            || ev.kind == StoreEventKind::NodeTagsRemoved.as_str()
-        {
-            if !is_status_only_tag_delta(ev)
-                || required_event_non_status_tags(ev, &cmd.id)? != pre_claim_non_status_tags
-            {
-                return Err(err_approval(format!(
-                    "command '{}' executor altered non-status tags during claim/run",
-                    cmd.id
-                )));
-            }
-        } else {
-            return Err(err_approval(format!(
-                "command '{}' unexpected event kind '{}' during claim/run",
-                cmd.id, ev.kind
-            )));
-        }
-    }
-
-    if in_post_claim && !saw_claim_put {
-        return Err(err_approval(format!(
-            "command '{}' has executor status tag mutation without claim NodePut",
-            cmd.id
-        )));
-    }
-    let live_claimed_by = body_claimed_by(&node.body)
-        .map_err(|e| err_approval(format!("command '{}' {e}", cmd.id)))?;
-    let expected_claimed_by = in_post_claim.then_some(executor_actor);
-    if live_claimed_by != expected_claimed_by {
-        return Err(err_approval(format!(
-            "command '{}' live claimed_by does not match provenance",
-            cmd.id
-        )));
-    }
-    if pinned_command_fields(&node.body) != pre_claim_pinned {
-        return Err(err_approval(format!(
-            "command '{}' live body does not match pinned pre-claim provenance",
-            cmd.id
-        )));
-    }
-    if non_status_tags_from_slice(&node.tags) != pre_claim_non_status_tags {
-        return Err(err_approval(format!(
-            "command '{}' live non-status tags do not match pre-claim provenance",
-            cmd.id
-        )));
-    }
-
-    verify_active_human_owner(store, &owner)?;
+    verify_active_human_owner(store, &owner).map_err(|e| err_approval(e.message))?;
     Ok(owner)
 }
 
@@ -537,14 +123,12 @@ impl CommandHandler for SkillsAddHandler {
         Box::pin(async move {
             // Resolve any thread-local hooked command backend before hopping to the blocking pool.
             let ctx_store = resolve_command_backend(&ctx.store);
-            let command_id = ctx.command_id.clone();
-            let agent_principal = ctx.agent_principal.clone();
+            let cmd_ctx = ctx.clone();
             let cfg_path = self.runtime.config_path.clone();
             run_command_blocking(move || {
                 let human_actor = verify_human_admin_command_provenance(
                     ctx_store.as_ref(),
-                    &command_id,
-                    &agent_principal,
+                    &cmd_ctx,
                     OP_SKILLS_ADD,
                     &params,
                 )?;
@@ -604,13 +188,11 @@ impl CommandHandler for SkillsRemoveHandler {
     ) -> RefFut<'a, AgentCommandResult> {
         Box::pin(async move {
             let ctx_store = resolve_command_backend(&ctx.store);
-            let command_id = ctx.command_id.clone();
-            let agent_principal = ctx.agent_principal.clone();
+            let cmd_ctx = ctx.clone();
             run_command_blocking(move || {
                 let human_actor = verify_human_admin_command_provenance(
                     ctx_store.as_ref(),
-                    &command_id,
-                    &agent_principal,
+                    &cmd_ctx,
                     OP_SKILLS_REMOVE,
                     &params,
                 )?;

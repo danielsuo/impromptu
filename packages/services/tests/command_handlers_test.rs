@@ -3,7 +3,7 @@ use impromptu_core::state::{
     CommitResult, DefaultCommandHandlerRegistry, Node, OpCompletion, OpReserveResult,
     OpStatusRecord, Precondition, SqlVal, StoreBackend, StoreEvent, StoreEventKind, StoreRead,
     StoreReadResult, StoreSubscription, TableSchema, TableSpec, E_APPROVAL_REQUIRED,
-    E_HANDLER_FAILED, E_INVALID_COMMAND, STORE_PRINCIPAL,
+    E_HANDLER_FAILED, E_INVALID_COMMAND, POLICY_RBAC, STORE_PRINCIPAL,
 };
 use impromptu_core::tool::DoorClass;
 use impromptu_store::policy::{
@@ -30,16 +30,17 @@ use impromptu_services::plugin_setup::{
     AuthProbeOutcome, BinaryProbeOutcome, RawRecipeOutput, RecipeExecutor, SetupProbe,
 };
 use impromptu_services::secrets::{
-    seal_host_envelope, HostSealPublicKey, SecretStore, SetSecretOptions, HOST_SEAL_KEY_NODE_ID,
+    seal_host_envelope, HostSealPublicKey, SecretStore, SetSecretOptions,
+    E_SEALED_ENVELOPE_INVALID, E_SEALED_FORBIDDEN, HOST_SEAL_KEY_NODE_ID,
     HOST_SEAL_KEY_WRITER_PRINCIPAL,
 };
 use impromptu_services::{
     plugin_setup_node_id, register_services_command_handlers, PluginCommandRuntime,
     OP_PLUGIN_DELETE, OP_PLUGIN_GROUP_CONFIG, OP_PLUGIN_GROUP_TOGGLE, OP_PLUGIN_RESTART,
     OP_PLUGIN_SETUP_AUTH, OP_PLUGIN_SETUP_AUTH_CANCEL, OP_PLUGIN_SETUP_INSTALL,
-    OP_PLUGIN_SETUP_UNINSTALL, OP_PLUGIN_SETUP_VERIFY, OP_PLUGIN_TOGGLE, OP_SETUP_AUTH_STATUS,
-    OP_SETUP_LIST, OP_SETUP_MODELS, OP_SETUP_SECRET_DELETE, OP_SETUP_SECRET_SET_SEALED,
-    OP_SETUP_TOGGLE_PLUGIN,
+    OP_PLUGIN_SETUP_UNINSTALL, OP_PLUGIN_SETUP_VERIFY, OP_PLUGIN_TOGGLE,
+    OP_SETUP_AUTH_CALLBACK_SEALED, OP_SETUP_AUTH_STATUS, OP_SETUP_LIST, OP_SETUP_MODELS,
+    OP_SETUP_SECRET_DELETE, OP_SETUP_SECRET_SET_SEALED, OP_SETUP_TOGGLE_PLUGIN,
     PLUGIN_SETUP_NODE_TAG,
 };
 use impromptu_store::{sha256_hex_json, Caller, CommitOp, Handle, MemoryBackend, NodeQuery, Store};
@@ -714,6 +715,7 @@ struct OverlayBackend {
     events_overrides: Mutex<BTreeMap<String, EventsOverride>>,
     fail_store_members: Mutex<Option<String>>,
     event_query_calls: Mutex<usize>,
+    node_get_calls: Mutex<BTreeMap<String, usize>>,
 }
 
 impl OverlayBackend {
@@ -724,6 +726,7 @@ impl OverlayBackend {
             events_overrides: Mutex::new(BTreeMap::new()),
             fail_store_members: Mutex::new(None),
             event_query_calls: Mutex::new(0),
+            node_get_calls: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -759,6 +762,14 @@ impl OverlayBackend {
 
     fn event_query_calls(&self) -> usize {
         *self.event_query_calls.lock().unwrap()
+    }
+
+    fn reset_node_get_calls(&self) {
+        self.node_get_calls.lock().unwrap().clear();
+    }
+
+    fn node_get_calls(&self, id: &str) -> usize {
+        self.node_get_calls.lock().unwrap().get(id).copied().unwrap_or(0)
     }
 
     fn ensure_members(&self) {
@@ -930,6 +941,12 @@ impl StoreBackend for OverlayBackend {
 
     fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
         if let StoreRead::Node { ref id } = req {
+            *self
+                .node_get_calls
+                .lock()
+                .unwrap()
+                .entry(id.clone())
+                .or_insert(0) += 1;
             if let Some(ov) = self.node_overrides.lock().unwrap().get(id).cloned() {
                 return match ov {
                     NodeOverride::Node(n) => Ok(StoreReadResult::Node(Some(n))),
@@ -1316,12 +1333,12 @@ async fn m2_2a29_ec1_multi_user_roles_revocation_and_single_user_parity() {
             assert_all_two_way(&h, &format!("{tag_label}-rev-{idx}"), "human:alice", false).await;
         }
 
-        // Deleted tombstone carrying revocation tags is ignored.
+        // Deleted actor-node tombstone fails closed on populated store_members.
         h.overlay.set_node_override(
             "human:alice",
             NodeOverride::Node(raw_actor_node("human:alice", &REVOKED_TAG_VARIANTS, true)),
         );
-        assert_all_two_way(&h, &format!("{tag_label}-tomb"), "human:alice", true).await;
+        assert_all_two_way(&h, &format!("{tag_label}-tomb"), "human:alice", false).await;
         h.overlay.clear_node_override("human:alice");
     }
 
@@ -1376,7 +1393,7 @@ async fn m2_2a29_ec1_multi_user_roles_revocation_and_single_user_parity() {
         "human:alice",
         NodeOverride::Node(raw_actor_node("human:alice", &["disabled"], true)),
     );
-    assert_all_two_way(&h_solo, "solo-tomb", "human:alice", true).await;
+    assert_all_two_way(&h_solo, "solo-tomb", "human:alice", false).await;
     h_solo.overlay.clear_node_override("human:alice");
 
     // Backend read errors fail closed (actor node, store_members, store:meta, events).
@@ -3949,5 +3966,817 @@ label = "{key}"{opt}
     assert_eq!(
         impromptu_services::plugin_config::read_explicit_default_model(&root).as_deref(),
         Some("claude/sonnet")
+    );
+}
+
+#[tokio::test]
+async fn shared_provenance_ec1_client_op_id_door_and_strict_actor() {
+    let h = SvcHarness::new();
+    h.overlay.seed_member("human:alice", "owner", "active");
+    let handler = h.reg.resolve(OP_PLUGIN_SETUP_VERIFY).unwrap();
+    let params = json!({ "plugin": "demo" });
+
+    // Unchanged client_op_id (present, absent, or null) succeeds after executor claim.
+    for (slug, cid) in [
+        ("present", Some(json!("op-keep-1"))),
+        ("absent", None),
+        ("null", Some(Value::Null)),
+    ] {
+        let cmd_id = format!("cmd:sp-cid-ok-{slug}");
+        let mut body = json!({
+            "op": OP_PLUGIN_SETUP_VERIFY,
+            "door": "two_way",
+            "params": params,
+        });
+        if let Some(v) = cid {
+            body["client_op_id"] = v;
+        }
+        h.raw_queue("human:alice", &cmd_id, body);
+        simulate_executor_claim(&h.overlay, &cmd_id);
+        let mut ctx = h.direct_ctx(&cmd_id, OP_PLUGIN_SETUP_VERIFY, DoorClass::TwoWay);
+        if slug == "present" {
+            ctx.client_op_id = Some("op-keep-1".into());
+        }
+        handler
+            .execute(&ctx, params.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{cmd_id} should succeed: {e:?}"));
+    }
+
+    // Post-claim client_op_id tampering (mutate, inject, or clear) fails closed.
+    for (slug, initial, patched) in [
+        ("mutate", Some(json!("op-1")), json!("op-2")),
+        ("inject", None, json!("op-injected")),
+        ("clear", Some(json!("op-1")), Value::Null),
+    ] {
+        let cmd_id = format!("cmd:sp-cid-tamper-{slug}");
+        let mut body = json!({
+            "op": OP_PLUGIN_SETUP_VERIFY,
+            "door": "two_way",
+            "params": params,
+        });
+        if let Some(v) = initial {
+            body["client_op_id"] = v;
+        }
+        h.raw_queue("human:alice", &cmd_id, body);
+        simulate_executor_claim(&h.overlay, &cmd_id);
+        h.overlay
+            .inner
+            .commit_with_meta(
+                "agent:worker-svc",
+                &[],
+                &[CommitOp::PatchNode {
+                    id: cmd_id.clone(),
+                    patch: json!({ "client_op_id": patched }),
+                    actor: "agent:worker-svc".into(),
+                }],
+                &CommitMeta::default(),
+            )
+            .expect("patch client_op_id");
+        let err = handler
+            .execute(
+                &h.direct_ctx(&cmd_id, OP_PLUGIN_SETUP_VERIFY, DoorClass::TwoWay),
+                params.clone(),
+            )
+            .await
+            .expect_err(&format!("{cmd_id} must reject client_op_id tamper"));
+        assert_eq!(err.code, E_APPROVAL_REQUIRED, "{cmd_id}: {err:?}");
+        assert!(
+            err.message.contains("pinned command fields"),
+            "{cmd_id}: {err:?}"
+        );
+    }
+
+    // Live node.body client_op_id divergence without matching event fails closed.
+    let drift_id = "cmd:sp-cid-live-drift";
+    h.raw_queue(
+        "human:alice",
+        drift_id,
+        json!({
+            "op": OP_PLUGIN_SETUP_VERIFY,
+            "door": "two_way",
+            "params": params,
+            "client_op_id": "op-orig",
+        }),
+    );
+    let mut drifted = h.store.node_get(drift_id).unwrap().unwrap();
+    drifted.body["client_op_id"] = json!("op-drifted");
+    h.overlay
+        .set_node_override(drift_id, NodeOverride::Node(drifted));
+    let err = handler
+        .execute(
+            &h.direct_ctx(drift_id, OP_PLUGIN_SETUP_VERIFY, DoorClass::TwoWay),
+            params.clone(),
+        )
+        .await
+        .expect_err("live client_op_id drift must fail");
+    assert_eq!(err.code, E_APPROVAL_REQUIRED, "{err:?}");
+    assert!(
+        err.message.contains("live body does not match pinned"),
+        "{err:?}"
+    );
+    h.overlay.clear_node_override(drift_id);
+
+    // cmd.door != ctx.door fails closed on Read and TwoWay commands.
+    for (slug, op, node_door, ctx_door, op_params) in [
+        ("tw-vs-read", OP_PLUGIN_SETUP_VERIFY, "two_way", DoorClass::Read, params.clone()),
+        ("read-vs-tw", OP_PLUGIN_SETUP_VERIFY, "read", DoorClass::TwoWay, params.clone()),
+        ("tw-vs-ow", OP_PLUGIN_SETUP_VERIFY, "two_way", DoorClass::OneWay, params.clone()),
+        ("list-vs-tw", OP_SETUP_LIST, "read", DoorClass::TwoWay, json!({})),
+    ] {
+        let cmd_id = format!("cmd:sp-door-{slug}");
+        h.raw_queue(
+            "human:alice",
+            &cmd_id,
+            json!({ "op": op, "door": node_door, "params": op_params }),
+        );
+        let err = h
+            .reg
+            .resolve(op)
+            .unwrap()
+            .execute(&h.direct_ctx(&cmd_id, op, ctx_door), op_params)
+            .await
+            .expect_err(&format!("{cmd_id} must reject door mismatch"));
+        assert_eq!(err.code, E_APPROVAL_REQUIRED, "{cmd_id}: {err:?}");
+        assert!(
+            err.message.contains("does not match context door"),
+            "{cmd_id}: {err:?}"
+        );
+    }
+
+    // Whitespace-padded ev.actor fails closed with non-canonical actor error.
+    let pad_id = "cmd:sp-padded-actor";
+    h.raw_queue_two_way("human:alice", pad_id, OP_PLUGIN_SETUP_VERIFY, &params);
+    for padded in [" human:alice", "human:alice ", "\thuman:alice\t"] {
+        h.overlay.set_events_override(
+            pad_id,
+            EventsOverride::Replace(vec![StoreEvent {
+                seq: 1,
+                kind: StoreEventKind::NodePut.as_str().into(),
+                actor: padded.into(),
+                target: pad_id.into(),
+                payload: json!({
+                    "id": pad_id,
+                    "tags": ["agent_command", "status:queued"],
+                    "owner": "human:alice",
+                    "version": 1,
+                    "body": {
+                        "op": OP_PLUGIN_SETUP_VERIFY,
+                        "door": "two_way",
+                        "params": params,
+                    },
+                }),
+                created_at: 1,
+                client_op_id: None,
+            }]),
+        );
+        let err = handler
+            .execute(
+                &h.direct_ctx(pad_id, OP_PLUGIN_SETUP_VERIFY, DoorClass::TwoWay),
+                params.clone(),
+            )
+            .await
+            .expect_err(&format!("padded actor {padded:?} must fail"));
+        assert_eq!(err.code, E_APPROVAL_REQUIRED, "{padded:?}: {err:?}");
+        assert!(
+            err.message.contains("non-canonical actor"),
+            "{padded:?}: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn shared_provenance_ec2_single_read_approval_and_door_classes() {
+    let h = SvcHarness::new();
+    seed_standard_roster(&h.overlay);
+    let now_ms = h.store.now_ms();
+
+    // All 17 registered services handlers preserve their expected door classes.
+    let expected_doors = [
+        (OP_PLUGIN_SETUP_INSTALL, DoorClass::OneWay),
+        (OP_PLUGIN_SETUP_UNINSTALL, DoorClass::OneWay),
+        (OP_PLUGIN_SETUP_VERIFY, DoorClass::TwoWay),
+        (OP_PLUGIN_SETUP_AUTH, DoorClass::TwoWay),
+        (OP_PLUGIN_SETUP_AUTH_CANCEL, DoorClass::TwoWay),
+        (OP_PLUGIN_TOGGLE, DoorClass::TwoWay),
+        (OP_PLUGIN_RESTART, DoorClass::TwoWay),
+        (OP_PLUGIN_DELETE, DoorClass::OneWay),
+        (OP_PLUGIN_GROUP_TOGGLE, DoorClass::TwoWay),
+        (OP_PLUGIN_GROUP_CONFIG, DoorClass::TwoWay),
+        (OP_SETUP_LIST, DoorClass::Read),
+        (OP_SETUP_AUTH_STATUS, DoorClass::Read),
+        (OP_SETUP_TOGGLE_PLUGIN, DoorClass::TwoWay),
+        (OP_SETUP_SECRET_SET_SEALED, DoorClass::TwoWay),
+        (OP_SETUP_SECRET_DELETE, DoorClass::OneWay),
+        (OP_SETUP_AUTH_CALLBACK_SEALED, DoorClass::TwoWay),
+        (OP_SETUP_MODELS, DoorClass::TwoWay),
+    ];
+    for (op, door) in expected_doors {
+        let handler = h.reg.resolve(op).unwrap_or_else(|| panic!("missing {op}"));
+        assert_eq!(handler.min_door(), door, "{op} door mismatch");
+    }
+
+    // All 4 OneWay ops read the approval node exactly once and enforce Owner min_approver_role.
+    for (slug, op, params) in [
+        (
+            "install",
+            OP_PLUGIN_SETUP_INSTALL,
+            json!({ "plugin": "demo", "binary": "demo-cli" }),
+        ),
+        (
+            "uninstall",
+            OP_PLUGIN_SETUP_UNINSTALL,
+            json!({ "plugin": "demo", "binary": "demo-cli" }),
+        ),
+        ("delete", OP_PLUGIN_DELETE, json!({ "plugin": "demo" })),
+        (
+            "sec-del",
+            OP_SETUP_SECRET_DELETE,
+            json!({ "plugin": "demo", "key": "DEMO_API_TOKEN" }),
+        ),
+    ] {
+        let handler = h.reg.resolve(op).unwrap();
+        let sha = sha256_hex_json(&params);
+
+        let ok_cmd = format!("cmd:sp-ow-ok-{slug}");
+        let ok_appr = format!("approval:{ok_cmd}");
+        commit_raw_approval(
+            &h.overlay,
+            "human:alice",
+            &ok_appr,
+            json!({ "command_id": ok_cmd, "op": op, "params_sha256": sha }),
+        );
+        h.raw_queue(
+            "agent:peer",
+            &ok_cmd,
+            json!({
+                "op": op,
+                "door": "one_way",
+                "params": params,
+                "approval": { "approved_by": "human:alice", "approval_ref": ok_appr },
+            }),
+        );
+        h.overlay.reset_node_get_calls();
+        handler
+            .execute(&h.direct_ctx(&ok_cmd, op, DoorClass::OneWay), params.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{ok_cmd} should succeed: {e:?}"));
+        assert_eq!(
+            h.overlay.node_get_calls(&ok_appr),
+            1,
+            "{op} must perform exactly one node_get on approval node"
+        );
+        assert_eq!(
+            h.overlay.node_get_calls(POLICY_RBAC),
+            0,
+            "{op} must not read policy:rbac when store_members is populated"
+        );
+        if op == OP_PLUGIN_DELETE {
+            h.reseed_demo_plugin();
+        }
+
+        for (kind, role, nested) in [
+            ("top-member", "member", false),
+            ("top-admin", "admin", false),
+            ("nested-member", "member", true),
+            ("nested-admin", "admin", true),
+        ] {
+            let bad_cmd = format!("cmd:sp-ow-{slug}-{kind}");
+            let bad_appr = format!("approval:{bad_cmd}");
+            let appr_body = if nested {
+                json!({
+                    "command_id": bad_cmd,
+                    "op": op,
+                    "params_sha256": sha,
+                    "approval_policy": {
+                        "rule": "first",
+                        "min_approver_role": role,
+                        "candidate_approvers": ["human:alice"],
+                    },
+                })
+            } else {
+                json!({
+                    "command_id": bad_cmd,
+                    "op": op,
+                    "params_sha256": sha,
+                    "min_approver_role": role,
+                })
+            };
+            commit_raw_approval(&h.overlay, "human:alice", &bad_appr, appr_body);
+            if nested {
+                commit_raw_vote(&h.overlay, &bad_appr, "human:alice", op, &sha, now_ms);
+            }
+            h.raw_queue(
+                "agent:peer",
+                &bad_cmd,
+                json!({
+                    "op": op,
+                    "door": "one_way",
+                    "params": params,
+                    "approval": { "approved_by": "human:alice", "approval_ref": bad_appr },
+                }),
+            );
+            h.overlay.reset_node_get_calls();
+            let err = handler
+                .execute(&h.direct_ctx(&bad_cmd, op, DoorClass::OneWay), params.clone())
+                .await
+                .expect_err(&format!("{bad_cmd} must reject min_approver_role < owner"));
+            assert_eq!(err.code, E_APPROVAL_REQUIRED, "{bad_cmd}: {err:?}");
+            assert_eq!(
+                h.overlay.node_get_calls(&bad_appr),
+                1,
+                "{bad_cmd} must perform exactly one node_get on approval node"
+            );
+        }
+    }
+
+    // plugin.setup.auth and plugin.setup.auth.cancel stay TwoWay (no OneWay approval) and
+    // require an active human Owner.
+    for (slug, op, params) in [
+        (
+            "auth",
+            OP_PLUGIN_SETUP_AUTH,
+            json!({ "plugin": "demo", "action": "device_login" }),
+        ),
+        ("cancel", OP_PLUGIN_SETUP_AUTH_CANCEL, json!({ "plugin": "demo" })),
+    ] {
+        let handler = h.reg.resolve(op).unwrap();
+        for (idx, denied) in ["human:admin", "human:member", "agent:peer"]
+            .into_iter()
+            .enumerate()
+        {
+            let cmd_id = format!("cmd:sp-{slug}-deny-{idx}");
+            h.raw_queue_two_way(denied, &cmd_id, op, &params);
+            let err = handler
+                .execute(&h.direct_ctx(&cmd_id, op, DoorClass::TwoWay), params.clone())
+                .await
+                .expect_err(&format!("{cmd_id} must reject {denied}"));
+            assert_eq!(err.code, E_APPROVAL_REQUIRED, "{cmd_id}: {err:?}");
+        }
+        let ok_id = format!("cmd:sp-{slug}-owner");
+        h.raw_queue_two_way("human:alice", &ok_id, op, &params);
+        match handler
+            .execute(&h.direct_ctx(&ok_id, op, DoorClass::TwoWay), params)
+            .await
+        {
+            Ok(_) => {}
+            Err(e) if op == OP_PLUGIN_SETUP_AUTH_CANCEL => {
+                assert_eq!(e.code, E_INVALID_COMMAND, "{ok_id}: {e:?}");
+            }
+            Err(e) => panic!("{ok_id} failed: {e:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn shared_provenance_ec3_pre_claim_actor_delta_and_body_omitted() {
+    let h = SvcHarness::new();
+    seed_standard_roster(&h.overlay);
+
+    // Non-owner human:* mutating a store-owned or agent-owned Read/TwoWay command pre-claim
+    // fails on provenance (not merely the non-human owner check).
+    for (owner_slug, owner) in [("store", STORE_PRINCIPAL), ("agent", "agent:peer")] {
+        for (op_slug, op, door_str, door, params) in [
+            ("read", OP_SETUP_LIST, "read", DoorClass::Read, json!({})),
+            (
+                "tw",
+                OP_PLUGIN_SETUP_VERIFY,
+                "two_way",
+                DoorClass::TwoWay,
+                json!({ "plugin": "demo" }),
+            ),
+        ] {
+            let cmd_id = format!("cmd:sp-pre-{owner_slug}-{op_slug}");
+            h.raw_queue(
+                owner,
+                &cmd_id,
+                json!({ "op": op, "door": door_str, "params": params }),
+            );
+            h.overlay
+                .inner
+                .commit_with_meta(
+                    "human:alice",
+                    &[],
+                    &[CommitOp::PatchNode {
+                        id: cmd_id.clone(),
+                        patch: json!({ "note": "human-edit" }),
+                        actor: "human:alice".into(),
+                    }],
+                    &CommitMeta::default(),
+                )
+                .expect("human pre-claim patch");
+            let err = h
+                .reg
+                .resolve(op)
+                .unwrap()
+                .execute(&h.direct_ctx(&cmd_id, op, door), params)
+                .await
+                .expect_err(&format!("{cmd_id} must fail"));
+            assert_eq!(err.code, E_APPROVAL_REQUIRED, "{cmd_id}: {err:?}");
+            assert!(
+                err.message.contains("mutated by unauthorized actor before claim"),
+                "{cmd_id} must fail on provenance, got: {err:?}"
+            );
+        }
+    }
+
+    // Human attaching approval to an agent-owned OneWay command pre-claim succeeds.
+    let ow_params = json!({ "plugin": "demo", "binary": "demo-cli" });
+    let ow_sha = sha256_hex_json(&ow_params);
+    let ow_cmd = "cmd:sp-pre-agent-ow-ok";
+    let ow_appr = "approval:cmd:sp-pre-agent-ow-ok";
+    h.raw_queue(
+        "agent:peer",
+        ow_cmd,
+        json!({ "op": OP_PLUGIN_SETUP_INSTALL, "door": "one_way", "params": ow_params }),
+    );
+    commit_raw_approval(
+        &h.overlay,
+        "human:alice",
+        ow_appr,
+        json!({
+            "command_id": ow_cmd,
+            "op": OP_PLUGIN_SETUP_INSTALL,
+            "params_sha256": ow_sha,
+        }),
+    );
+    h.overlay
+        .inner
+        .commit_with_meta(
+            "human:alice",
+            &[],
+            &[CommitOp::PatchNode {
+                id: ow_cmd.into(),
+                patch: json!({
+                    "approval": { "approved_by": "human:alice", "approval_ref": ow_appr }
+                }),
+                actor: "human:alice".into(),
+            }],
+            &CommitMeta::default(),
+        )
+        .expect("human attach approval");
+    h.reg
+        .resolve(OP_PLUGIN_SETUP_INSTALL)
+        .unwrap()
+        .execute(
+            &h.direct_ctx(ow_cmd, OP_PLUGIN_SETUP_INSTALL, DoorClass::OneWay),
+            ow_params,
+        )
+        .await
+        .expect("human-attached approval on agent OneWay command should succeed");
+
+    // Malformed / non-status post-claim tag deltas and body_omitted: true fail closed.
+    let vparams = json!({ "plugin": "demo" });
+    let verify_handler = h.reg.resolve(OP_PLUGIN_SETUP_VERIFY).unwrap();
+    let delta_id = "cmd:sp-bad-delta";
+    h.raw_queue_two_way("human:alice", delta_id, OP_PLUGIN_SETUP_VERIFY, &vparams);
+    let mut v3 = h.store.node_get(delta_id).unwrap().unwrap();
+    v3.version = 3;
+    v3.tags = vec!["agent_command".into(), "status:running".into()];
+    v3.body["claimed_by"] = json!("agent:worker-svc");
+    h.overlay
+        .set_node_override(delta_id, NodeOverride::Node(v3));
+    for bad_delta in [
+        json!([]),
+        json!("status:running"),
+        json!([123]),
+        json!(["note:extra"]),
+        json!(["status:running", "role:owner"]),
+    ] {
+        h.overlay.set_events_override(
+            delta_id,
+            EventsOverride::Replace(vec![
+                StoreEvent {
+                    seq: 1,
+                    kind: StoreEventKind::NodePut.as_str().into(),
+                    actor: "human:alice".into(),
+                    target: delta_id.into(),
+                    payload: json!({
+                        "id": delta_id,
+                        "tags": ["agent_command", "status:queued"],
+                        "owner": "human:alice",
+                        "version": 1,
+                        "body": {
+                            "op": OP_PLUGIN_SETUP_VERIFY,
+                            "door": "two_way",
+                            "params": vparams,
+                        },
+                    }),
+                    created_at: 1,
+                    client_op_id: None,
+                },
+                StoreEvent {
+                    seq: 2,
+                    kind: StoreEventKind::NodePut.as_str().into(),
+                    actor: "agent:worker-svc".into(),
+                    target: delta_id.into(),
+                    payload: json!({
+                        "id": delta_id,
+                        "tags": ["agent_command", "status:claimed"],
+                        "owner": "human:alice",
+                        "version": 2,
+                        "body": {
+                            "op": OP_PLUGIN_SETUP_VERIFY,
+                            "door": "two_way",
+                            "params": vparams,
+                            "claimed_by": "agent:worker-svc",
+                        },
+                    }),
+                    created_at: 2,
+                    client_op_id: None,
+                },
+                StoreEvent {
+                    seq: 3,
+                    kind: StoreEventKind::NodeTagsAdded.as_str().into(),
+                    actor: "agent:worker-svc".into(),
+                    target: delta_id.into(),
+                    payload: json!({
+                        "id": delta_id,
+                        "tags": ["agent_command", "status:running"],
+                        "delta": bad_delta,
+                        "version": 3,
+                    }),
+                    created_at: 3,
+                    client_op_id: None,
+                },
+            ]),
+        );
+        let err = verify_handler
+            .execute(
+                &h.direct_ctx(delta_id, OP_PLUGIN_SETUP_VERIFY, DoorClass::TwoWay),
+                vparams.clone(),
+            )
+            .await
+            .expect_err(&format!("bad delta {bad_delta} must fail"));
+        assert_eq!(err.code, E_APPROVAL_REQUIRED, "{bad_delta}: {err:?}");
+    }
+    h.overlay.clear_node_override(delta_id);
+    h.overlay
+        .set_events_override(delta_id, EventsOverride::OmitBody);
+    let omit_err = verify_handler
+        .execute(
+            &h.direct_ctx(delta_id, OP_PLUGIN_SETUP_VERIFY, DoorClass::TwoWay),
+            vparams,
+        )
+        .await
+        .expect_err("body_omitted must fail");
+    assert_eq!(omit_err.code, E_APPROVAL_REQUIRED, "{omit_err:?}");
+    assert!(omit_err.message.contains("body_omitted"), "{omit_err:?}");
+}
+
+#[tokio::test]
+async fn shared_provenance_ec4_sealed_errors_tombstones_and_uniform_roster() {
+    let vparams = json!({ "plugin": "demo" });
+    let dummy_sealed = json!({ "invalid": true });
+
+    // Empty roster (S = 0, no role:owner tag, no policy:rbac) fails closed.
+    let h_empty = SvcHarness::new();
+    let verify_empty = h_empty.reg.resolve(OP_PLUGIN_SETUP_VERIFY).unwrap();
+    for (idx, who) in ["human:alice", "human:owner", "human:OWNER"]
+        .into_iter()
+        .enumerate()
+    {
+        let cmd_id = format!("cmd:sp-empty-{idx}");
+        h_empty.raw_queue_two_way(who, &cmd_id, OP_PLUGIN_SETUP_VERIFY, &vparams);
+        let err = verify_empty
+            .execute(
+                &h_empty.direct_ctx(&cmd_id, OP_PLUGIN_SETUP_VERIFY, DoorClass::TwoWay),
+                vparams.clone(),
+            )
+            .await
+            .expect_err(&format!("empty roster must deny {who}"));
+        assert_eq!(err.code, E_APPROVAL_REQUIRED, "{who}: {err:?}");
+    }
+
+    // Enabled policy:rbac roster is honored when store_members is empty, and overrides the
+    // role:owner actor-node tag fallback (which applies only when both are absent).
+    h_empty.overlay.seed_actor_node("human:tagged", &["role:owner"]);
+    h_empty.overlay.set_node_override(
+        POLICY_RBAC,
+        NodeOverride::Node(Node {
+            id: POLICY_RBAC.into(),
+            tags: vec!["policy".into()],
+            owner: STORE_PRINCIPAL.into(),
+            body: json!({
+                "enabled": true,
+                "roster": {
+                    "owners": ["human:alice", "human:owner"],
+                    "members": { "human:bob": "admin" },
+                },
+            }),
+            version: 1,
+            updated_at: 1,
+            deleted: false,
+        }),
+    );
+    for (idx, who, expect_ok) in [
+        (0, "human:alice", true),
+        (1, "human:owner", true),
+        (2, "human:OWNER", false),
+        (3, "human:bob", false),
+        (4, "human:tagged", false),
+    ] {
+        let cmd_id = format!("cmd:sp-rbac-{idx}");
+        h_empty.raw_queue_two_way(who, &cmd_id, OP_PLUGIN_SETUP_VERIFY, &vparams);
+        let res = verify_empty
+            .execute(
+                &h_empty.direct_ctx(&cmd_id, OP_PLUGIN_SETUP_VERIFY, DoorClass::TwoWay),
+                vparams.clone(),
+            )
+            .await;
+        if expect_ok {
+            assert!(res.is_ok(), "rbac roster should allow {who}: {res:?}");
+        } else {
+            assert_eq!(
+                res.unwrap_err().code,
+                E_APPROVAL_REQUIRED,
+                "rbac roster should deny {who}"
+            );
+        }
+    }
+
+    // Populated store_members performs 0 policy:rbac reads and maps sealed-op denials to
+    // E_SEALED_FORBIDDEN (403) vs E_APPROVAL_REQUIRED for tampered provenance / non-human owners.
+    let h_pop = SvcHarness::new();
+    seed_standard_roster(&h_pop.overlay);
+    h_pop
+        .overlay
+        .set_node_override(POLICY_RBAC, NodeOverride::Err("must not read rbac".into()));
+    h_pop.raw_queue_two_way("human:alice", "cmd:sp-pop-verify", OP_PLUGIN_SETUP_VERIFY, &vparams);
+    h_pop.overlay.reset_node_get_calls();
+    h_pop
+        .reg
+        .resolve(OP_PLUGIN_SETUP_VERIFY)
+        .unwrap()
+        .execute(
+            &h_pop.direct_ctx("cmd:sp-pop-verify", OP_PLUGIN_SETUP_VERIFY, DoorClass::TwoWay),
+            vparams.clone(),
+        )
+        .await
+        .expect("populated owner should succeed without reading policy:rbac");
+    assert_eq!(h_pop.overlay.node_get_calls(POLICY_RBAC), 0);
+
+    // Lowercase alias deleted tombstone also fails closed for mixed-case principal.
+    h_pop.overlay.seed_member("human:AliceMix", "owner", "active");
+    h_pop.overlay.set_node_override(
+        "human:alicemix",
+        NodeOverride::Node(raw_actor_node("human:alicemix", &[], true)),
+    );
+    h_pop.raw_queue_two_way("human:AliceMix", "cmd:sp-lc-tomb", OP_PLUGIN_SETUP_VERIFY, &vparams);
+    assert_eq!(
+        h_pop
+            .reg
+            .resolve(OP_PLUGIN_SETUP_VERIFY)
+            .unwrap()
+            .execute(
+                &h_pop.direct_ctx("cmd:sp-lc-tomb", OP_PLUGIN_SETUP_VERIFY, DoorClass::TwoWay),
+                vparams,
+            )
+            .await
+            .unwrap_err()
+            .code,
+        E_APPROVAL_REQUIRED
+    );
+
+    for (slug, op) in [
+        ("sec", OP_SETUP_SECRET_SET_SEALED),
+        ("cb", OP_SETUP_AUTH_CALLBACK_SEALED),
+    ] {
+        let handler = h_pop.reg.resolve(op).unwrap();
+        let make_ctx = |cmd_id: &str| {
+            let mut ctx = h_pop.direct_ctx(cmd_id, op, DoorClass::TwoWay);
+            ctx.client_op_id = Some(format!("op-{cmd_id}"));
+            ctx
+        };
+
+        for (idx, who) in ["human:admin", "human:revoked", "human:owner", "human:OWNER"]
+            .into_iter()
+            .enumerate()
+        {
+            let cmd_id = format!("cmd:sp-sealed-{slug}-deny-{idx}");
+            h_pop.raw_queue_two_way(who, &cmd_id, op, &dummy_sealed);
+            h_pop.overlay.reset_node_get_calls();
+            let err = handler
+                .execute(&make_ctx(&cmd_id), dummy_sealed.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, E_SEALED_FORBIDDEN, "{cmd_id} ({who}): {err:?}");
+            assert_eq!(
+                err.details.as_ref().and_then(|d| d.get("status")),
+                Some(&json!(403)),
+                "{cmd_id}: {err:?}"
+            );
+            assert_eq!(h_pop.overlay.node_get_calls(POLICY_RBAC), 0);
+        }
+
+        // Deleted tombstone (even without revocation tags) -> E_SEALED_FORBIDDEN (403).
+        let alice_cmd = format!("cmd:sp-sealed-{slug}-alice");
+        h_pop.raw_queue_two_way("human:alice", &alice_cmd, op, &dummy_sealed);
+        h_pop.overlay.set_node_override(
+            "human:alice",
+            NodeOverride::Node(raw_actor_node("human:alice", &[], true)),
+        );
+        let tomb_err = handler
+            .execute(&make_ctx(&alice_cmd), dummy_sealed.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(tomb_err.code, E_SEALED_FORBIDDEN, "{alice_cmd}: {tomb_err:?}");
+        assert_eq!(
+            tomb_err.details.as_ref().and_then(|d| d.get("status")),
+            Some(&json!(403))
+        );
+        h_pop.overlay.clear_node_override("human:alice");
+
+        // Tampered provenance (post-claim client_op_id change) and non-human owner ->
+        // E_APPROVAL_REQUIRED.
+        let tamper_cmd = format!("cmd:sp-sealed-{slug}-tamper");
+        h_pop.raw_queue(
+            "human:alice",
+            &tamper_cmd,
+            json!({
+                "op": op,
+                "door": "two_way",
+                "params": dummy_sealed,
+                "client_op_id": "op-a",
+            }),
+        );
+        simulate_executor_claim(&h_pop.overlay, &tamper_cmd);
+        h_pop
+            .overlay
+            .inner
+            .commit_with_meta(
+                "agent:worker-svc",
+                &[],
+                &[CommitOp::PatchNode {
+                    id: tamper_cmd.clone(),
+                    patch: json!({ "client_op_id": "op-b" }),
+                    actor: "agent:worker-svc".into(),
+                }],
+                &CommitMeta::default(),
+            )
+            .expect("tamper sealed client_op_id");
+        assert_eq!(
+            handler
+                .execute(&make_ctx(&tamper_cmd), dummy_sealed.clone())
+                .await
+                .unwrap_err()
+                .code,
+            E_APPROVAL_REQUIRED
+        );
+
+        let agent_cmd = format!("cmd:sp-sealed-{slug}-agent");
+        h_pop.raw_queue_two_way("agent:peer", &agent_cmd, op, &dummy_sealed);
+        assert_eq!(
+            handler
+                .execute(&make_ctx(&agent_cmd), dummy_sealed.clone())
+                .await
+                .unwrap_err()
+                .code,
+            E_APPROVAL_REQUIRED
+        );
+    }
+
+    // Explicitly rostered exact human:owner passes sealed auth (while human:OWNER stays 403).
+    h_pop.overlay.seed_member("human:owner", "owner", "active");
+    let sec_handler = h_pop.reg.resolve(OP_SETUP_SECRET_SET_SEALED).unwrap();
+    h_pop.raw_queue_two_way(
+        "human:owner",
+        "cmd:sp-sealed-rostered-owner",
+        OP_SETUP_SECRET_SET_SEALED,
+        &dummy_sealed,
+    );
+    let mut owner_ctx = h_pop.direct_ctx(
+        "cmd:sp-sealed-rostered-owner",
+        OP_SETUP_SECRET_SET_SEALED,
+        DoorClass::TwoWay,
+    );
+    owner_ctx.client_op_id = Some("op-owner".into());
+    assert_eq!(
+        sec_handler
+            .execute(&owner_ctx, dummy_sealed.clone())
+            .await
+            .unwrap_err()
+            .code,
+        E_SEALED_ENVELOPE_INVALID
+    );
+    h_pop.raw_queue_two_way(
+        "human:OWNER",
+        "cmd:sp-sealed-upper-owner",
+        OP_SETUP_SECRET_SET_SEALED,
+        &dummy_sealed,
+    );
+    let mut upper_ctx = h_pop.direct_ctx(
+        "cmd:sp-sealed-upper-owner",
+        OP_SETUP_SECRET_SET_SEALED,
+        DoorClass::TwoWay,
+    );
+    upper_ctx.client_op_id = Some("op-upper".into());
+    assert_eq!(
+        sec_handler
+            .execute(&upper_ctx, dummy_sealed)
+            .await
+            .unwrap_err()
+            .code,
+        E_SEALED_FORBIDDEN
     );
 }

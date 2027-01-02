@@ -2307,15 +2307,13 @@ async fn m2_2a29_ec2_sealed_ops_owner_auth_revocation_and_error_codes() {
             let err = handler.execute(&ok_ctx, dummy_params.clone()).await.unwrap_err();
             assert_sealed_forbidden(&err, &format!("{op} revoked owner {rev_tag:?}"));
         }
-        // Deleted tombstone ignored on populated store_members.
+        // Deleted actor-node tombstone fails closed on populated store_members.
         overlay.set_node_override(
             "human:alice",
             SealedNodeOverride::Node(sealed_raw_actor_node("human:alice", &revoked_tags, true)),
         );
-        assert_eq!(
-            handler.execute(&ok_ctx, dummy_params.clone()).await.unwrap_err().code,
-            E_SEALED_ENVELOPE_INVALID
-        );
+        let err = handler.execute(&ok_ctx, dummy_params.clone()).await.unwrap_err();
+        assert_sealed_forbidden(&err, &format!("{op} deleted tombstone"));
         overlay.clear_node_override("human:alice");
 
         // Actor and store_members read errors -> 403 E_SEALED_FORBIDDEN.

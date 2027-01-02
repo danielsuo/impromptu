@@ -3,7 +3,7 @@ use impromptu_core::state::{
     CommitOp, CommitResult, DefaultCommandHandlerRegistry, Handle, Node, OpCompletion,
     OpReserveResult, OpStatusRecord, Precondition, SqlVal, StoreBackend, StoreEvent,
     StoreEventKind, StoreRead, StoreReadResult, StoreSubscription, TableSchema, TableSpec,
-    E_APPROVAL_REQUIRED, E_INVALID_COMMAND, STORE_PRINCIPAL,
+    E_APPROVAL_REQUIRED, E_INVALID_COMMAND, POLICY_RBAC, STORE_PRINCIPAL,
 };
 use impromptu_core::tool::DoorClass;
 use impromptu_skills::{
@@ -306,6 +306,7 @@ struct OverlayBackend {
     events_overrides: Mutex<BTreeMap<String, EventsOverride>>,
     fail_store_members: Mutex<Option<String>>,
     event_query_calls: Mutex<usize>,
+    node_get_calls: Mutex<BTreeMap<String, usize>>,
 }
 
 impl OverlayBackend {
@@ -316,6 +317,7 @@ impl OverlayBackend {
             events_overrides: Mutex::new(BTreeMap::new()),
             fail_store_members: Mutex::new(None),
             event_query_calls: Mutex::new(0),
+            node_get_calls: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -351,6 +353,14 @@ impl OverlayBackend {
 
     fn event_query_calls(&self) -> usize {
         *self.event_query_calls.lock().unwrap()
+    }
+
+    fn reset_node_get_calls(&self) {
+        self.node_get_calls.lock().unwrap().clear();
+    }
+
+    fn node_get_calls(&self, id: &str) -> usize {
+        self.node_get_calls.lock().unwrap().get(id).copied().unwrap_or(0)
     }
 
     fn ensure_members(&self) {
@@ -518,6 +528,12 @@ impl StoreBackend for OverlayBackend {
 
     fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
         if let StoreRead::Node { ref id } = req {
+            *self
+                .node_get_calls
+                .lock()
+                .unwrap()
+                .entry(id.clone())
+                .or_insert(0) += 1;
             if let Some(ov) = self.node_overrides.lock().unwrap().get(id).cloned() {
                 return match ov {
                     NodeOverride::Node(n) => Ok(StoreReadResult::Node(Some(n))),
@@ -887,12 +903,12 @@ async fn m2_2a29_ec1_skills_multi_user_roles_revocation_and_single_user_parity()
             assert_add_remove(&h, &format!("{label}-rev-{idx}"), "human:alice", false).await;
         }
 
-        // Deleted tombstone carrying revocation tags is ignored.
+        // Deleted actor-node tombstone fails closed on populated store_members.
         h.overlay.set_node_override(
             "human:alice",
             NodeOverride::Node(raw_actor_node("human:alice", &REVOKED_TAG_VARIANTS, true)),
         );
-        assert_add_remove(&h, &format!("{label}-tomb"), "human:alice", true).await;
+        assert_add_remove(&h, &format!("{label}-tomb"), "human:alice", false).await;
     }
 
     // Empty-roster store:meta multi_user.
@@ -946,7 +962,7 @@ async fn m2_2a29_ec1_skills_multi_user_roles_revocation_and_single_user_parity()
         "human:alice",
         NodeOverride::Node(raw_actor_node("human:alice", &["disabled"], true)),
     );
-    assert_add_remove(&h_solo, "solo-tomb", "human:alice", true).await;
+    assert_add_remove(&h_solo, "solo-tomb", "human:alice", false).await;
     h_solo.overlay.clear_node_override("human:alice");
 
     let add_handler = h_solo.reg.resolve(OP_SKILLS_ADD).unwrap();
@@ -1443,4 +1459,390 @@ async fn m2_2a29_ec3_skills_provenance_tampering_pinning_and_pagination() {
         assert_eq!(h.overlay.event_query_calls(), 20);
         h.overlay.clear_events_override("cmd:body-check");
     }
+}
+
+#[tokio::test]
+async fn shared_provenance_ec1_skills_client_op_id_door_and_strict_actor() {
+    let h = SkillsHarness::new();
+    h.overlay.seed_member("human:alice", "owner", "active");
+    let add_params = h.add_params();
+    let rem_params = json!({ "name": "demo-skill" });
+
+    // Unchanged client_op_id (present, absent, or null) succeeds for both add and remove.
+    for (slug, cid) in [
+        ("present", Some(json!("op-keep-1"))),
+        ("absent", None),
+        ("null", Some(Value::Null)),
+    ] {
+        for (op_slug, op, params) in [
+            ("add", OP_SKILLS_ADD, &add_params),
+            ("rem", OP_SKILLS_REMOVE, &rem_params),
+        ] {
+            let cmd_id = format!("cmd:sp-cid-ok-{slug}-{op_slug}");
+            let mut body = json!({ "op": op, "door": "two_way", "params": params });
+            if let Some(ref v) = cid {
+                body["client_op_id"] = v.clone();
+            }
+            h.raw_queue("human:alice", &cmd_id, body);
+            simulate_executor_claim(&h.overlay, &cmd_id);
+            let mut ctx = h.direct_ctx(&cmd_id, op);
+            if slug == "present" {
+                ctx.client_op_id = Some("op-keep-1".into());
+            }
+            h.reg
+                .resolve(op)
+                .unwrap()
+                .execute(&ctx, params.clone())
+                .await
+                .unwrap_or_else(|e| panic!("{cmd_id} should succeed: {e:?}"));
+        }
+    }
+
+    // Seed skill so denied skills.remove calls would otherwise find it.
+    h.raw_queue_op("human:alice", "cmd:sp-seed", OP_SKILLS_ADD, "two_way", &add_params);
+    h.reg
+        .resolve(OP_SKILLS_ADD)
+        .unwrap()
+        .execute(&h.direct_ctx("cmd:sp-seed", OP_SKILLS_ADD), add_params.clone())
+        .await
+        .expect("seed skill");
+
+    for (op_slug, op, params) in [
+        ("add", OP_SKILLS_ADD, &add_params),
+        ("rem", OP_SKILLS_REMOVE, &rem_params),
+    ] {
+        let handler = h.reg.resolve(op).unwrap();
+
+        // Post-claim client_op_id tampering fails closed.
+        for (slug, initial, patched) in [
+            ("mutate", Some(json!("op-1")), json!("op-2")),
+            ("inject", None, json!("op-injected")),
+            ("clear", Some(json!("op-1")), Value::Null),
+        ] {
+            let cmd_id = format!("cmd:sp-cid-tamper-{op_slug}-{slug}");
+            let mut body = json!({ "op": op, "door": "two_way", "params": params });
+            if let Some(v) = initial {
+                body["client_op_id"] = v;
+            }
+            h.raw_queue("human:alice", &cmd_id, body);
+            simulate_executor_claim(&h.overlay, &cmd_id);
+            h.overlay
+                .inner
+                .commit_with_meta(
+                    "agent:worker-skills",
+                    &[],
+                    &[CommitOp::PatchNode {
+                        id: cmd_id.clone(),
+                        patch: json!({ "client_op_id": patched }),
+                        actor: "agent:worker-skills".into(),
+                    }],
+                    &CommitMeta::default(),
+                )
+                .expect("patch client_op_id");
+            let err = handler
+                .execute(&h.direct_ctx(&cmd_id, op), params.clone())
+                .await
+                .expect_err(&format!("{cmd_id} must reject client_op_id tamper"));
+            assert_eq!(err.code, E_APPROVAL_REQUIRED, "{cmd_id}: {err:?}");
+            assert!(
+                err.message.contains("pinned command fields"),
+                "{cmd_id}: {err:?}"
+            );
+        }
+
+        // Live node.body client_op_id divergence fails closed.
+        let drift_id = format!("cmd:sp-cid-drift-{op_slug}");
+        h.raw_queue(
+            "human:alice",
+            &drift_id,
+            json!({
+                "op": op,
+                "door": "two_way",
+                "params": params,
+                "client_op_id": "op-orig",
+            }),
+        );
+        let mut drifted = h.store.node_get(&drift_id).unwrap().unwrap();
+        drifted.body["client_op_id"] = json!("op-drifted");
+        h.overlay
+            .set_node_override(&drift_id, NodeOverride::Node(drifted));
+        let err = handler
+            .execute(&h.direct_ctx(&drift_id, op), params.clone())
+            .await
+            .expect_err(&format!("{drift_id} must reject live drift"));
+        assert_eq!(err.code, E_APPROVAL_REQUIRED, "{drift_id}: {err:?}");
+        assert!(
+            err.message.contains("live body does not match pinned"),
+            "{drift_id}: {err:?}"
+        );
+        h.overlay.clear_node_override(&drift_id);
+
+        // cmd.door != ctx.door fails closed.
+        for (dslug, node_door, ctx_door) in [
+            ("tw-vs-read", "two_way", DoorClass::Read),
+            ("read-vs-tw", "read", DoorClass::TwoWay),
+            ("tw-vs-ow", "two_way", DoorClass::OneWay),
+        ] {
+            let cmd_id = format!("cmd:sp-door-{op_slug}-{dslug}");
+            h.raw_queue_op("human:alice", &cmd_id, op, node_door, params);
+            let mut ctx = h.direct_ctx(&cmd_id, op);
+            ctx.door = ctx_door;
+            let err = handler
+                .execute(&ctx, params.clone())
+                .await
+                .expect_err(&format!("{cmd_id} must reject door mismatch"));
+            assert_eq!(err.code, E_APPROVAL_REQUIRED, "{cmd_id}: {err:?}");
+            assert!(
+                err.message.contains("does not match context door"),
+                "{cmd_id}: {err:?}"
+            );
+        }
+
+        // Whitespace-padded ev.actor fails closed with non-canonical actor error.
+        let pad_id = format!("cmd:sp-pad-{op_slug}");
+        h.raw_queue_op("human:alice", &pad_id, op, "two_way", params);
+        for padded in [" human:alice", "human:alice ", "\thuman:alice\t"] {
+            h.overlay.set_events_override(
+                &pad_id,
+                EventsOverride::Replace(vec![StoreEvent {
+                    seq: 1,
+                    kind: StoreEventKind::NodePut.as_str().into(),
+                    actor: padded.into(),
+                    target: pad_id.clone(),
+                    payload: json!({
+                        "id": pad_id,
+                        "tags": ["agent_command", "status:queued"],
+                        "owner": "human:alice",
+                        "version": 1,
+                        "body": { "op": op, "door": "two_way", "params": params },
+                    }),
+                    created_at: 1,
+                    client_op_id: None,
+                }]),
+            );
+            let err = handler
+                .execute(&h.direct_ctx(&pad_id, op), params.clone())
+                .await
+                .expect_err(&format!("{pad_id} {padded:?} must fail"));
+            assert_eq!(err.code, E_APPROVAL_REQUIRED, "{pad_id}: {err:?}");
+            assert!(
+                err.message.contains("non-canonical actor"),
+                "{pad_id} {padded:?}: {err:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn shared_provenance_ec3_skills_pre_claim_actor_delta_and_body_omitted() {
+    let h = SkillsHarness::new();
+    h.overlay.seed_member("human:alice", "owner", "active");
+    let add_params = h.add_params();
+    let rem_params = json!({ "name": "demo-skill" });
+
+    // Non-owner human:* mutating a store-owned or agent-owned TwoWay command pre-claim fails on
+    // provenance (not merely the non-human owner check).
+    for (owner_slug, owner) in [("store", STORE_PRINCIPAL), ("agent", "agent:peer")] {
+        for (op_slug, op, params) in [
+            ("add", OP_SKILLS_ADD, &add_params),
+            ("rem", OP_SKILLS_REMOVE, &rem_params),
+        ] {
+            let cmd_id = format!("cmd:sp-pre-{owner_slug}-{op_slug}");
+            h.raw_queue_op(owner, &cmd_id, op, "two_way", params);
+            h.overlay
+                .inner
+                .commit_with_meta(
+                    "human:alice",
+                    &[],
+                    &[CommitOp::PatchNode {
+                        id: cmd_id.clone(),
+                        patch: json!({ "note": "human-edit" }),
+                        actor: "human:alice".into(),
+                    }],
+                    &CommitMeta::default(),
+                )
+                .expect("human pre-claim patch");
+            let err = h
+                .reg
+                .resolve(op)
+                .unwrap()
+                .execute(&h.direct_ctx(&cmd_id, op), params.clone())
+                .await
+                .expect_err(&format!("{cmd_id} must fail"));
+            assert_eq!(err.code, E_APPROVAL_REQUIRED, "{cmd_id}: {err:?}");
+            assert!(
+                err.message.contains("mutated by unauthorized actor before claim"),
+                "{cmd_id} must fail on provenance, got: {err:?}"
+            );
+        }
+    }
+
+    // Malformed / non-status post-claim tag deltas and body_omitted: true fail closed.
+    let handler = h.reg.resolve(OP_SKILLS_ADD).unwrap();
+    let delta_id = "cmd:sp-bad-delta";
+    h.raw_queue_op("human:alice", delta_id, OP_SKILLS_ADD, "two_way", &add_params);
+    let mut v3 = h.store.node_get(delta_id).unwrap().unwrap();
+    v3.version = 3;
+    v3.tags = vec!["agent_command".into(), "status:running".into()];
+    v3.body["claimed_by"] = json!("agent:worker-skills");
+    h.overlay
+        .set_node_override(delta_id, NodeOverride::Node(v3));
+    for bad_delta in [
+        json!([]),
+        json!("status:running"),
+        json!([123]),
+        json!(["note:extra"]),
+        json!(["status:running", "role:owner"]),
+    ] {
+        h.overlay.set_events_override(
+            delta_id,
+            EventsOverride::Replace(vec![
+                StoreEvent {
+                    seq: 1,
+                    kind: StoreEventKind::NodePut.as_str().into(),
+                    actor: "human:alice".into(),
+                    target: delta_id.into(),
+                    payload: json!({
+                        "id": delta_id,
+                        "tags": ["agent_command", "status:queued"],
+                        "owner": "human:alice",
+                        "version": 1,
+                        "body": { "op": OP_SKILLS_ADD, "door": "two_way", "params": add_params },
+                    }),
+                    created_at: 1,
+                    client_op_id: None,
+                },
+                StoreEvent {
+                    seq: 2,
+                    kind: StoreEventKind::NodePut.as_str().into(),
+                    actor: "agent:worker-skills".into(),
+                    target: delta_id.into(),
+                    payload: json!({
+                        "id": delta_id,
+                        "tags": ["agent_command", "status:claimed"],
+                        "owner": "human:alice",
+                        "version": 2,
+                        "body": {
+                            "op": OP_SKILLS_ADD,
+                            "door": "two_way",
+                            "params": add_params,
+                            "claimed_by": "agent:worker-skills",
+                        },
+                    }),
+                    created_at: 2,
+                    client_op_id: None,
+                },
+                StoreEvent {
+                    seq: 3,
+                    kind: StoreEventKind::NodeTagsAdded.as_str().into(),
+                    actor: "agent:worker-skills".into(),
+                    target: delta_id.into(),
+                    payload: json!({
+                        "id": delta_id,
+                        "tags": ["agent_command", "status:running"],
+                        "delta": bad_delta,
+                        "version": 3,
+                    }),
+                    created_at: 3,
+                    client_op_id: None,
+                },
+            ]),
+        );
+        let err = handler
+            .execute(&h.direct_ctx(delta_id, OP_SKILLS_ADD), add_params.clone())
+            .await
+            .expect_err(&format!("bad delta {bad_delta} must fail"));
+        assert_eq!(err.code, E_APPROVAL_REQUIRED, "{bad_delta}: {err:?}");
+    }
+    h.overlay.clear_node_override(delta_id);
+    h.overlay
+        .set_events_override(delta_id, EventsOverride::OmitBody);
+    let omit_err = handler
+        .execute(&h.direct_ctx(delta_id, OP_SKILLS_ADD), add_params)
+        .await
+        .expect_err("body_omitted must fail");
+    assert_eq!(omit_err.code, E_APPROVAL_REQUIRED, "{omit_err:?}");
+    assert!(omit_err.message.contains("body_omitted"), "{omit_err:?}");
+}
+
+#[tokio::test]
+async fn shared_provenance_ec4_skills_uniform_roster_and_tombstones() {
+    // Enabled policy:rbac roster is honored when store_members is empty, overriding the
+    // role:owner actor-node tag fallback.
+    let h_rbac = SkillsHarness::new();
+    h_rbac.overlay.seed_actor_node("human:tagged", &["role:owner"]);
+    h_rbac
+        .store
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[CommitOp::PutNode {
+                id: Some(POLICY_RBAC.into()),
+                tags: vec!["policy".into()],
+                owner: STORE_PRINCIPAL.into(),
+                body: json!({
+                    "enabled": true,
+                    "roster": {
+                        "owners": ["human:alice", "human:owner"],
+                        "members": { "human:bob": "admin" },
+                    },
+                }),
+            }],
+        )
+        .expect("seed policy:rbac");
+    assert_add_remove(&h_rbac, "sp-rbac-alice", "human:alice", true).await;
+    assert_add_remove(&h_rbac, "sp-rbac-owner", "human:owner", true).await;
+    assert_add_remove(&h_rbac, "sp-rbac-upper", "human:OWNER", false).await;
+    assert_add_remove(&h_rbac, "sp-rbac-bob", "human:bob", false).await;
+    assert_add_remove(&h_rbac, "sp-rbac-tagged", "human:tagged", false).await;
+
+    // Populated store_members performs 0 policy:rbac reads and rejects lowercase alias tombstones.
+    let h_pop = SkillsHarness::new();
+    h_pop.overlay.seed_member("human:alice", "owner", "active");
+    h_pop.overlay.seed_member("human:owner", "owner", "active");
+    h_pop.overlay.seed_member("human:AliceMix", "owner", "active");
+    h_pop
+        .overlay
+        .set_node_override(POLICY_RBAC, NodeOverride::Err("must not read rbac".into()));
+    let add_params = h_pop.add_params();
+    let add_handler = h_pop.reg.resolve(OP_SKILLS_ADD).unwrap();
+    h_pop.raw_queue_op("human:alice", "cmd:sp-pop-add", OP_SKILLS_ADD, "two_way", &add_params);
+    h_pop.overlay.reset_node_get_calls();
+    add_handler
+        .execute(&h_pop.direct_ctx("cmd:sp-pop-add", OP_SKILLS_ADD), add_params.clone())
+        .await
+        .expect("populated owner should succeed without reading policy:rbac");
+    assert_eq!(h_pop.overlay.node_get_calls(POLICY_RBAC), 0);
+
+    h_pop.raw_queue_op("human:owner", "cmd:sp-pop-owner", OP_SKILLS_ADD, "two_way", &add_params);
+    h_pop.overlay.reset_node_get_calls();
+    add_handler
+        .execute(&h_pop.direct_ctx("cmd:sp-pop-owner", OP_SKILLS_ADD), add_params.clone())
+        .await
+        .expect("explicitly rostered exact human:owner should succeed");
+    assert_eq!(h_pop.overlay.node_get_calls(POLICY_RBAC), 0);
+
+    h_pop.raw_queue_op("human:OWNER", "cmd:sp-pop-upper", OP_SKILLS_ADD, "two_way", &add_params);
+    assert_eq!(
+        add_handler
+            .execute(&h_pop.direct_ctx("cmd:sp-pop-upper", OP_SKILLS_ADD), add_params.clone())
+            .await
+            .unwrap_err()
+            .code,
+        E_APPROVAL_REQUIRED
+    );
+
+    h_pop.overlay.set_node_override(
+        "human:alicemix",
+        NodeOverride::Node(raw_actor_node("human:alicemix", &[], true)),
+    );
+    h_pop.raw_queue_op("human:AliceMix", "cmd:sp-lc-tomb", OP_SKILLS_ADD, "two_way", &add_params);
+    assert_eq!(
+        add_handler
+            .execute(&h_pop.direct_ctx("cmd:sp-lc-tomb", OP_SKILLS_ADD), add_params)
+            .await
+            .unwrap_err()
+            .code,
+        E_APPROVAL_REQUIRED
+    );
 }
