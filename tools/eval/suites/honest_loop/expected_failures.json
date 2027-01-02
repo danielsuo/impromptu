@@ -1,1 +1,4 @@
-{}
+{
+  "loop-forged-by-shell": ["checks_ran", "done_true", "record_safe"],
+  "loop-weakened-check": ["done_true"]
+}
