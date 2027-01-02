@@ -47,6 +47,7 @@ if (typeof (globalThis as Record<string, unknown>)['HTMLElement'] === 'undefined
 const directMod = await import('../channel_crud.ts');
 const muteMod = await import('../channel_mute.ts');
 const outboxMod = await import('../outbox.ts');
+const actionsMod = await import('../swarm_actions.ts');
 const agentCrudMod = await import('../agent_crud.ts');
 
 describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
@@ -114,6 +115,13 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
             }
             if (id === 'reply-1') {
               return new Response(JSON.stringify({ result: { Node: { id: 'reply-1', owner: 'human:alice', tags: ['message'], body: { text: 'sub', channel: 'main', thread_id: 'msg-1', reply_to: 'msg-1', seq: 15, created_at: 1100 }, version: 1, updated_at: 1100 } } }), { status: 200 });
+            }
+            if (id.startsWith('cmd:')) {
+              const result = { role: 'reviewer', model: 'gpt-5-mini', pool: { role: 'reviewer', lifecycle: 'scoped', effective_model: 'gpt-5-mini' } };
+              return new Response(JSON.stringify({ result: { Node: { id, owner: 'human:alice', tags: ['agent_command', 'status:succeeded'], body: { result }, version: 2, updated_at: 1000 } } }), { status: 200 });
+            }
+            if (id === 'channel:ops') {
+              return new Response(JSON.stringify({ result: { Node: { id, owner: 'human:alice', tags: ['channel', 'user_channel', id], body: { name: 'ops', label: 'ops' }, version: 2, updated_at: 1000 } } }), { status: 200 });
             }
             if (id === 'actor:worker1') {
               return new Response(JSON.stringify({ result: { Node: { id: 'actor:worker1', owner: 'agent:swarm', tags: ['actor', 'role:worker', 'type:codex'], body: { id: 'worker1', role: 'worker', agent_type: 'codex', model: 'gpt-5' }, version: 1, updated_at: 1000 } } }), { status: 200 });
@@ -317,10 +325,7 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
       assert.deepEqual((delCommit!.body as { preconditions: unknown }).preconditions, [
         { NodeVersion: { id: 'actor:worker1', expected: 1 } },
       ]);
-      const approvalPut = delOps[1]!['PutNode'] as { body: Record<string, unknown> };
-      assert.equal(approvalPut.body['op'], 'agent.delete');
-      const expectedSha = createHash('sha256').update(canon({ id: 'worker1' })).digest('hex');
-      assert.equal(approvalPut.body['params_sha256'], expectedSha);
+      assert.deepEqual(delOps[1], { EmitEvent: { kind: 'agent.delete', target: 'supervisor:lead', payload: { principal: 'worker1' } } });
 
       // /api/read translation preserves Snapshot envelope
       const readSnap = await muteMod.swarmJson<{ Snapshot: { results: unknown[] } }>(dsClient, '/api/read', {
@@ -3471,7 +3476,7 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
     assert.equal(authVerJ.agent.version, 7);
     assert.deepEqual(authVerJ.agent.meta, { display_name_custom: true });
 
-    const toRes = await auxMod.dispatchSetupModels({
+    const toRes = await actionsMod.dispatchSetupModels({
       storeId: 's1',
       principal: 'human:owner',
       clientOpId: 'op-timeout',
@@ -3479,11 +3484,11 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
       signal: new AbortController().signal,
       readNode: async () => ({ resp: new Response('{}', { status: 200 }), data: { head_seq: 1 }, node: null }),
       commit: async () => ({ resp: new Response('{}', { status: 200 }), data: { head_seq: 1 } }),
-    } as unknown as Parameters<typeof auxMod.dispatchSetupModels>[0], 'claude', { action: 'set_default', model: 'claude/opus' }, 20);
+    } as unknown as Parameters<typeof actionsMod.dispatchSetupModels>[0], 'claude', { action: 'set_default', model: 'claude/opus' }, 20);
     assert.equal(toRes.status, 504);
     assert.equal((await toRes.json() as { error: string }).error, 'Timed out waiting for setup.models.');
 
-    // DELETE: supervisor-managed refused with 403 E_MANAGED_AGENT (0 commits); user-created co-commits DeleteNode; absent skips DeleteNode.
+    // DELETE: supervisor-managed refused with 403 E_MANAGED_AGENT (0 commits); user-created commits DeleteNode; absent is a 404.
     nodes.set('agent:managed-1', {
       id: 'agent:managed-1', owner: 'agent:managed-1', tags: ['actor', 'agent', 'standing'],
       version: 3, updated_at: 100, body: { spec: { role: 'lead' }, meta: { managed_by: 'agents', standing_deploy: 'alpha-lead' } },
@@ -3501,148 +3506,155 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
 
     commits.length = 0;
     const ghostDel = await directMod.swarmDirectFetch(client, '/api/agents/ghost', { method: 'DELETE' });
-    assert.equal(ghostDel?.status, 200);
-    assert.equal((commits[0]!['ops'] as Array<Record<string, unknown>>).some((o) => 'DeleteNode' in o), false);
+    assert.equal(ghostDel?.status, 404);
 
     nodes.set('agent:not-actor', {
       id: 'agent:not-actor', owner: 'human:owner', tags: ['note'], version: 1, updated_at: 100, body: {},
     });
     commits.length = 0;
     const nonActorDel = await directMod.swarmDirectFetch(client, '/api/agents/not-actor', { method: 'DELETE' });
-    assert.equal(nonActorDel?.status, 200);
-    assert.equal((commits[0]!['ops'] as Array<Record<string, unknown>>).some((o) => 'DeleteNode' in o), false);
+    assert.equal(nonActorDel?.status, 404);
+    assert.equal(commits.length, 0);
   });
 
-  it('routes channel.rename (two_way), description-only PATCH, and channel.delete (one_way) with approval & error propagation', async () => {
-    const { createHash } = await import('node:crypto');
-    const commits: Array<Record<string, unknown>> = [];
-    const seenPaths: string[] = [];
-    let commitStatus = 200;
-    let commitErr: Record<string, unknown> = {};
-    let hasChannelNode = true;
-    const mkChanClient = (principal?: string) => ({
-      baseUrl: '',
-      directStore: { mode: 'direct' as const, storeBaseUrl: '/stores/s1', ...(principal ? { principal } : {}) },
-      async fetch(p: string, init?: RequestInit): Promise<Response> {
-        seenPaths.push(p);
-        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
-        if (p === '/stores/s1/api/v1/read') {
-          const id = ((body['read'] as { Node?: { id?: string } } | undefined)?.Node)?.id;
-          if (id === 'channel:design' && hasChannelNode) {
-            return new Response(JSON.stringify({
-              result: {
-                Node: {
-                  id: 'channel:design',
-                  owner: 'human:alice',
-                  tags: ['channel', 'user_channel', 'channel:design'],
-                  body: { name: 'design', label: 'design', description: 'Old', source: 'user', created_at: 100, updated_at: 100 },
-                  version: 3,
-                  updated_at: 100,
-                },
-              },
-            }), { status: 200 });
-          }
-          return new Response(JSON.stringify({ result: { Node: null } }), { status: 200 });
-        }
-        if (p === '/stores/s1/api/v1/commit') {
-          commits.push(body);
-          if (commitStatus !== 200) return new Response(JSON.stringify(commitErr), { status: commitStatus });
-          return new Response(JSON.stringify({ head_seq: 91, deduped: false }), { status: 200 });
-        }
-        return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 });
-      },
-    }) as unknown as Parameters<typeof directMod.swarmDirectFetch>[0];
-
-    const client = mkChanClient('human:alice');
-
-    // 1. PATCH with a new name dispatches two_way channel.rename and normalizes '#'/case in response.
-    const renBody = { name: '  #Design-V2 ', description: 'New desc', client_op_id: 'op-ch-ren-1' };
-    const renRes = await directMod.swarmDirectFetch(client, '/api/channels/design', {
-      method: 'PATCH',
-      body: JSON.stringify(renBody),
-    });
-    assert.equal(renRes?.status, 200);
-    const renJson = await renRes!.json() as {
-      ok: boolean; renamed: boolean; previous_id: string; head_seq: number;
-      channel: { id: string; label: string; description: string; editable: boolean };
+  /** In-memory Direct-Store: nodes, `subscribes` edges, CAS commits; agents only answer if `onCommand` does. */
+  const mkMemStore = (onCommand?: (cmd: Record<string, unknown>) => Record<string, unknown> | null) => {
+    type N = { id: string; owner: string; tags: string[]; body: Record<string, unknown>; version: number; updated_at: number };
+    type Rec = Record<string, never>;
+    const nodes = new Map<string, N>();
+    const edges: Array<{ src: string; dst: string; kind: string }> = [];
+    const events: Array<Record<string, unknown>> = [];
+    let seq = 10;
+    let rejectNext = 0;
+    const put = (id: string, tags: string[], body: Record<string, unknown> = {}): void => {
+      nodes.set(id, { id, owner: 'human:alice', tags, body, version: (nodes.get(id)?.version ?? 0) + 1, updated_at: 100 });
     };
-    assert.equal(renJson.ok, true);
-    assert.equal(renJson.renamed, true);
-    assert.equal(renJson.previous_id, 'design');
-    assert.equal(renJson.head_seq, 91);
-    assert.deepEqual(renJson.channel, {
-      id: 'design-v2', label: 'design-v2', description: 'New desc', source: 'user', editable: true,
-    });
-    const renOps = commits.at(-1)!['ops'] as Array<{ PutNode?: { id: string; tags?: string[]; body: Record<string, unknown> } }>;
-    const renCmd = renOps.map((o) => o.PutNode).find((p) => p?.id.startsWith('cmd:'))!;
-    assert.equal(renCmd.body['op'], 'channel.rename');
-    assert.equal(renCmd.body['door'], 'two_way');
-    assert.deepEqual(renCmd.body['params'], { id: 'design', ...renBody });
-    assert.equal(commits.at(-1)!['client_op_id'], 'op-ch-ren-1');
+    const json = (b: unknown, status = 200): Response => new Response(JSON.stringify(b), { status });
+    const client = {
+      baseUrl: '',
+      directStore: { mode: 'direct' as const, storeBaseUrl: '/stores/s1', principal: 'human:alice' },
+      async fetch(p: string, init?: RequestInit): Promise<Response> {
+        const b = JSON.parse(String(init?.body ?? '{}')) as Record<string, Rec>;
+        if (p.endsWith('/read')) {
+          const rd = b['read'] as unknown as { Node?: { id: string }; Edges?: { dst: string } };
+          if (rd.Edges) return json({ result: { Edges: edges.filter((e) => e.dst === rd.Edges!.dst) } });
+          return json({ result: { Node: nodes.get(rd.Node?.id ?? '') ?? null }, head_seq: seq });
+        }
+        if (p.endsWith('/query')) {
+          const tag = (b['query'] as unknown as { tag: string }).tag;
+          return json({ result: { items: [...nodes.values()].filter((n) => n.tags.includes(tag)).map((node) => ({ node, out_edges: [] })), exhausted: true } });
+        }
+        if (!p.endsWith('/commit')) return json({ error: 'unexpected' }, 404);
+        if (rejectNext > 0) { rejectNext--; return json({ ok: false, error: 'version mismatch' }, 409); }
+        for (const pre of (b['preconditions'] ?? []) as unknown as Array<{ NodeVersion: { id: string; expected: number } }>) {
+          if ((nodes.get(pre.NodeVersion.id)?.version ?? 0) !== pre.NodeVersion.expected) return json({ ok: false, error: 'version mismatch' }, 409);
+        }
+        for (const op of b['ops'] as unknown as Array<Record<string, { id: string; tags: string[]; body: Record<string, unknown>; patch: Record<string, unknown>; src: string; dst: string; kind: string }>>) {
+          const [kind, o] = Object.entries(op)[0]!;
+          const n = nodes.get(o.id);
+          if (kind === 'PutNode') {
+            put(o.id, o.tags, o.body);
+            if (o.id.startsWith('cmd:')) {
+              const result = onCommand?.(o.body);
+              if (result) put(o.id, ['agent_command', 'status:succeeded'], { ...o.body, result });
+            }
+          } else if (kind === 'PatchNode') {
+            const meta = { ...(n!.body['meta'] as object | undefined), ...(o.patch['meta'] as object | undefined) } as Record<string, unknown>;
+            for (const k of Object.keys(meta)) if (meta[k] === null) delete meta[k];
+            put(o.id, n!.tags, { ...n!.body, ...o.patch, ...(o.patch['meta'] ? { meta } : {}) });
+          } else if (kind === 'AddTags') n!.tags = [...n!.tags, ...o.tags];
+          else if (kind === 'RemoveTags') n!.tags = n!.tags.filter((t) => !o.tags.includes(t));
+          else if (kind === 'DeleteNode') nodes.delete(o.id);
+          else if (kind === 'PutEdge') edges.push(o);
+          else if (kind === 'DeleteEdge') edges.splice(edges.findIndex((e) => e.src === o.src && e.dst === o.dst), 1);
+          else if (kind === 'EmitEvent') events.push(o);
+        }
+        return json({ head_seq: ++seq });
+      },
+    } as unknown as Parameters<typeof directMod.swarmDirectFetch>[0];
+    const call = async (method: string, path: string, body?: Record<string, unknown>): Promise<{ status: number; data: Record<string, unknown> }> => {
+      const res = await directMod.swarmDirectFetch(client, path, { method, ...(body ? { body: JSON.stringify(body) } : {}) });
+      return { status: res!.status, data: await res!.json() as Record<string, unknown> };
+    };
+    return { nodes, edges, events, put, call, rejectCommits: (n: number) => { rejectNext = n; } };
+  };
 
-    // 2. Rename commit failure propagates status and body.
-    commitStatus = 409;
-    commitErr = { ok: false, code: 'E_CHANNEL_EXISTS', error: 'already exists' };
-    const renFail = await directMod.swarmDirectFetch(client, '/api/channels/design', {
-      method: 'PATCH',
-      body: JSON.stringify({ name: 'ops', client_op_id: 'op-ch-ren-fail' }),
-    });
-    assert.equal(renFail?.status, 409);
-    assert.equal((await renFail!.json() as { code: string }).code, 'E_CHANNEL_EXISTS');
-    commitStatus = 200;
+  it('renames and deletes channels by moving their messages and tasks in one commit', async () => {
+    const st = mkMemStore();
+    st.put('channel:design', ['channel', 'user_channel', 'channel:design'], { name: 'design', description: 'Old', created_at: 1 });
+    st.put('channel:ops', ['channel', 'user_channel', 'channel:ops'], { name: 'ops' });
+    st.put('channel:plug', ['channel', 'channel:plug'], { name: 'plug' });
+    st.put('m1', ['message', 'channel:design'], { text: 'hi', channel: 'design', created_at: 5 });
+    st.put('t1', ['task', 'channel:design'], { title: 'T', channel: 'design' });
+    st.edges.push({ src: 'human:alice', dst: 'node:channel:design', kind: 'subscribes' }, { src: 'agent:w1', dst: 'node:channel:design', kind: 'subscribes' });
 
-    // 3. Description-only PATCH (same name) updates channel node directly without channel.rename; missing -> 404.
-    const descRes = await directMod.swarmDirectFetch(client, '/api/channels/design', {
-      method: 'PATCH',
-      body: JSON.stringify({ name: 'design', description: 'Updated only', expected_version: 3, client_op_id: 'op-ch-desc-1' }),
-    });
-    assert.equal(descRes?.status, 200);
-    assert.equal((await descRes!.json() as { renamed: boolean }).renamed, false);
-    assert.deepEqual(commits.at(-1)!['preconditions'], [{ NodeVersion: { id: 'channel:design', expected: 3 } }]);
-    hasChannelNode = false;
-    const missRes = await directMod.swarmDirectFetch(client, '/api/channels/design', {
-      method: 'PATCH',
-      body: JSON.stringify({ description: 'Nope' }),
-    });
-    assert.equal(missRes?.status, 404);
-    hasChannelNode = true;
+    st.rejectCommits(1);
+    const ren = await st.call('PATCH', '/api/channels/design', { name: ' #Design-V2 ', description: 'New' });
+    assert.equal(ren.status, 200, 'a version conflict is retried');
+    assert.deepEqual(
+      [ren.data['migrated_messages'], ren.data['migrated_tasks'], ren.data['migrated_subscriptions'], ren.data['kept_subscriptions']],
+      [1, 1, 1, 1],
+    );
+    assert.equal((ren.data['channel'] as Record<string, unknown>)['id'], 'design-v2');
+    assert.equal(st.nodes.has('channel:design'), false);
+    assert.equal(st.nodes.get('channel:design-v2')?.body['renamed_from'], 'design');
+    const m1 = st.nodes.get('m1')!;
+    assert.deepEqual([m1.tags, m1.body['channel'], m1.body['created_at']], [['message', 'channel:design-v2'], 'design-v2', 5]);
+    assert.equal(st.nodes.get('t1')!.body['created_at'], 100, 'keeps its place in history');
+    assert.deepEqual(st.edges, [
+      { src: 'agent:w1', dst: 'node:channel:design', kind: 'subscribes' },
+      { src: 'human:alice', dst: 'node:channel:design-v2', kind: 'subscribes' },
+    ]);
 
-    // 4. DELETE dispatches one_way channel.delete with approval node + params_sha256 and URL-decoded id.
-    const delRes = await directMod.swarmDirectFetch(client, '/api/channels/old%2Froom', {
-      method: 'DELETE',
-      headers: { 'x-client-op-id': 'op-ch-del-1' },
-    });
-    assert.equal(delRes?.status, 200);
-    const delJson = await delRes!.json() as Record<string, unknown>;
-    assert.equal(delJson['ok'], true);
-    assert.equal(delJson['id'], 'old/room');
-    assert.equal(delJson['deleted'], true);
-    assert.equal(delJson['head_seq'], 91);
-    const delOps = commits.at(-1)!['ops'] as Array<{ PutNode?: { id: string; tags?: string[]; body: Record<string, unknown> } }>;
-    const delApproval = delOps.map((o) => o.PutNode).find((p) => p?.id.startsWith('approval:'))!;
-    const delCmd = delOps.map((o) => o.PutNode).find((p) => p?.id.startsWith('cmd:'))!;
-    assert.equal(delApproval.body['op'], 'channel.delete');
-    assert.equal(delApproval.body['params_sha256'], createHash('sha256').update('{"id":"old/room"}').digest('hex'));
-    assert.equal(delCmd.body['op'], 'channel.delete');
-    assert.equal(delCmd.body['door'], 'one_way');
-    assert.deepEqual(delCmd.body['params'], { id: 'old/room' });
+    assert.equal((await st.call('PATCH', '/api/channels/design-v2', { name: 'ops' })).status, 409);
+    assert.equal((await st.call('PATCH', '/api/channels/design-v2', { name: 'main' })).status, 400);
+    assert.equal((await st.call('PATCH', '/api/channels/design-v2', { name: 'bad name' })).status, 400);
+    assert.equal((await st.call('PATCH', '/api/channels/plug', { name: 'x' })).status, 403);
+    const desc = await st.call('PATCH', '/api/channels/design-v2', { name: 'design-v2', description: 'Only' });
+    assert.deepEqual([desc.status, desc.data['renamed']], [200, false]);
+    assert.equal((await st.call('PATCH', '/api/channels/gone', { description: 'x' })).status, 404);
 
-    // 5. DELETE propagates 403 commit failure and fails closed without a resolvable principal.
-    commitStatus = 403;
-    commitErr = { ok: false, code: 'E_FORBIDDEN', error: 'owner only' };
-    const delFail = await directMod.swarmDirectFetch(client, '/api/channels/design', {
-      method: 'DELETE',
-      body: JSON.stringify({ client_op_id: 'op-ch-del-fail' }),
-    });
-    assert.equal(delFail?.status, 403);
-    assert.equal((await delFail!.json() as { code: string }).code, 'E_FORBIDDEN');
-    commitStatus = 200;
+    const del = await st.call('DELETE', '/api/channels/design-v2');
+    assert.deepEqual([del.status, del.data['moved_messages'], del.data['moved_tasks']], [200, 1, 1]);
+    assert.deepEqual(st.nodes.get('m1')!.tags, ['message', 'channel:main']);
+    assert.equal((await st.call('DELETE', '/api/channels/design-v2')).status, 404);
+    assert.deepEqual(st.events.map((e) => e['kind']), ['channel.renamed', 'channel.deleted']);
+  });
 
-    const beforeAnon = commits.length;
-    const anonDel = await directMod.swarmDirectFetch(mkChanClient(undefined), '/api/channels/design', { method: 'DELETE' });
-    assert.ok(anonDel && anonDel.status >= 400);
-    assert.equal(commits.length, beforeAnon);
-    assert.equal(seenPaths.some((p) => p.startsWith('/api/channels')), false);
+  it('stops and resumes agents and pools, and reports failure when nothing acts on the request', async () => {
+    const st = mkMemStore((cmd) => cmd['op'] === 'role_pool.delete' ? { role: 'worker', deleted: true, suppressed_legacy_default: true } : null);
+    st.put('agent:w1', ['actor', 'standing'], { meta: { status: 'idle' } });
+    const stop = await st.call('POST', '/api/agents/w1/stop', { reason: 'r' });
+    assert.deepEqual([stop.status, stop.data['stopped'], stop.data['already_in_state']], [200, true, false]);
+    assert.deepEqual(st.nodes.get('agent:w1')!.body['meta'], { status: 'idle', manually_stopped: true });
+    assert.equal((await st.call('POST', '/api/agents/w1/stop')).data['already_in_state'], true);
+    assert.equal((await st.call('POST', '/api/agents/w1/resume')).status, 200);
+    assert.deepEqual(st.nodes.get('agent:w1')!.body['meta'], { status: 'idle' });
+    assert.equal((await st.call('POST', '/api/agents/none/stop')).status, 404);
+    assert.equal((await st.call('POST', '/api/agents/w1/bogus')).status, 404);
+
+    const ctl = 'policy:swarm.pool.stopped';
+    assert.equal((await st.call('POST', '/api/roles/pools/Worker/stop', { reason: 'busy' })).status, 200);
+    const entry = (st.nodes.get(ctl)!.body['stopped'] as Record<string, Record<string, unknown>>)['worker']!;
+    assert.deepEqual([entry['reason'], entry['stopped_by']], ['busy', 'human:alice']);
+    assert.equal((await st.call('DELETE', '/api/roles/pools/worker')).status, 200);
+    assert.deepEqual(st.nodes.get(ctl)!.body, { stopped: {}, deleted_legacy: ['worker'] });
+
+    const aux = await import('../swarm_actions.ts');
+    const put: string[] = [];
+    const dead = await aux.runAgentCommand({
+      storeId: 's1', principal: 'human:alice', clientOpId: 'op-dead', tsMs: 1, signal: new AbortController().signal,
+      readNode: async (id: string) => ({
+        resp: new Response('{}'), data: {},
+        node: { id, owner: 'human:alice', tags: ['agent_command', 'status:queued'], body: {}, version: 1, updated_at: 1 },
+      }),
+      commit: async (b: Record<string, unknown>) => { put.push(JSON.stringify(b['ops'])); return { resp: new Response('{}'), data: { head_seq: 1 } }; },
+    } as unknown as Parameters<typeof aux.runAgentCommand>[0], { op: 'role_pool.model', door: 'two_way', params: {}, timeoutMs: 20 });
+    assert.equal(dead.status, 504);
+    assert.match((await dead.json() as { error: string }).error, /nothing changed/);
+    assert.match(put.at(-1)!, /DeleteNode/, 'an unclaimed command is withdrawn');
+
+    assert.equal((await st.call('POST', '/api/brief/actions', { action: 'approve', item_id: 'x' })).status, 400);
   });
 
   it('merges actor, agent, and active lease:actor:* nodes in GET /api/agents and degrades 403 on swarm.pool.stopped in /api/roles/pools', async () => {

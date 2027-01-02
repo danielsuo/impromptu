@@ -64,9 +64,9 @@ pub use command_handlers::{
     actuate_flywheel_decision, register_flywheel_after_commit,
     register_flywheel_after_commit_with_runtime, register_flywheel_command_handlers,
     FlywheelCommandRuntime, FlywheelControlHandler, FlywheelDecisionActuation,
-    FlywheelDecisionAfterCommitHandler, FlywheelHealthRunHandler, FlywheelStatusHandler,
-    FlywheelTriageHandler, HANDLER_FLYWHEEL_DECISION_ACTUATOR, OP_FLYWHEEL_CONTROL,
-    OP_FLYWHEEL_HEALTH_RUN, OP_FLYWHEEL_STATUS, OP_FLYWHEEL_TRIAGE,
+    FlywheelDecisionAfterCommitHandler, FlywheelHealthFindingTriageHandler, FlywheelHealthRunHandler,
+    FlywheelStatusHandler, FlywheelTriageHandler, HANDLER_FLYWHEEL_DECISION_ACTUATOR,
+    OP_FLYWHEEL_CONTROL, OP_FLYWHEEL_HEALTH_FINDING_TRIAGE, OP_FLYWHEEL_HEALTH_RUN, OP_FLYWHEEL_STATUS, OP_FLYWHEEL_TRIAGE,
 };
 pub use config::{
     extract_flywheel_layers_from_root, normalize_instance_owner_principal, paths_alias_or_nest,

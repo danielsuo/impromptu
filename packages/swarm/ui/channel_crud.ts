@@ -805,7 +805,7 @@ export function createChannelCrudController(
       formDlg.title = `Edit > ${ch.label}`;
       formDlg.description = isRenameLocked()
         ? `Renaming is ${UNAVAILABLE_OFFLINE.toLowerCase()}; topic edits queue for sync.`
-        : 'Renaming moves existing messages, tasks, and subscriptions automatically.';
+        : 'Renaming moves existing messages and tasks. Agents following this channel need to follow it again.';
       nameInput.value = ch.id;
       descInput.value = ch.description;
       submitLabel.textContent = 'Save changes';
@@ -931,7 +931,6 @@ export function createChannelCrudController(
 export {
   type SwarmDirectStoreConfig,
   type SwarmResolvedDirectStore,
-  dispatchSwarmDirectCommand,
   probeSwarmDirectOp,
   resolveSwarmDirectStore,
   sha256HexCanonicalJson,

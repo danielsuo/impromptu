@@ -4315,6 +4315,7 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
     const { createHash } = await import('node:crypto');
     const fwOff = await import('../flywheel_offline.ts');
     const calls: Array<{ readonly method: string; readonly path: string; readonly body: unknown }> = [];
+    let leadError = '';
     let bindingRev = 'rev-1';
     const seenCommits = new Map<string, string>();
     const canon = (v: unknown): string => {
@@ -4350,6 +4351,10 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
           const rd = (rawBody as { readonly read: Record<string, unknown> }).read;
           if ('Node' in rd) {
             const id = (rd['Node'] as { readonly id: string }).id;
+            if (id.startsWith('cmd:')) {
+              const body = leadError ? { error: { code: 'E_APPROVAL_REQUIRED', message: leadError } } : { result: {} };
+              return new Response(JSON.stringify({ result: { Node: { id, owner: 'human:alice', tags: ['agent_command', leadError ? 'status:failed' : 'status:succeeded'], body, version: 2, updated_at: 1000 } } }), { status: 200 });
+            }
             if (id === 'flywheel_binding:b1') {
               return new Response(JSON.stringify({ result: { Node: { id: 'flywheel_binding:b1', owner: 'agent:flywheel', tags: ['flywheel_binding', 'triage:pending'], body: { binding_id: 'b1', status: 'pending', title: 'Fix drift', revision: bindingRev }, version: 2, updated_at: 1000 } } }), { status: 200 });
             }
@@ -4477,6 +4482,29 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
     assert.equal(assignedTo(acceptOps), 'agent:lead');
     const acceptCmd = acceptOps.map((o) => o['PutNode'] as { body?: Record<string, unknown> } | undefined).find((n) => n?.body?.['op'] === 'flywheel.triage');
     assert.equal((acceptCmd?.body?.['params'] as Record<string, unknown>)['expected_version'], 3);
+
+    // The lead refusing a committed command is a failure, and an accepted binding goes back to pending.
+    leadError = 'permission denied';
+    const refused = await fwOff.flywheelDirectFetch(dsClient, '/api/flywheel/triage/flywheel_binding%3Ab1/accept', {
+      method: 'POST',
+      body: JSON.stringify({ expected_revision: 'rev-2', client_op_id: 'triage-refused-1' }),
+    });
+    assert.equal(refused?.status, 400);
+    assert.match((await refused!.json() as { error: string }).error, /permission denied/);
+    const revert = calls.find((c) => (c.body as { client_op_id?: string } | null)?.client_op_id === 'triage-refused-1-revert')!.body as { preconditions: unknown; ops: Array<{ PutNode: { tags: string[] } }> };
+    assert.deepEqual(revert.preconditions, [{ NodeVersion: { id: 'flywheel_binding:b1', expected: 3 } }]);
+    assert.ok(revert.ops[0]!.PutNode.tags.includes('triage:pending'));
+    for (const [path, body, want] of [
+      ['control', { action: 'pause_train', lane: 'promote', reason: 'r' }, 400],
+      ['health/findings', { action: 'accept' }, 400],
+      ['health/run', {}, 400],
+      // The dispatcher obeys the co-committed pause node whatever the lead says.
+      ['control', { action: 'pause_dispatch', reason: 'r' }, 200],
+    ] as const) {
+      const res = await fwOff.flywheelDirectFetch(dsClient, `/api/flywheel/${path}`, { method: 'POST', body: JSON.stringify(body) });
+      assert.equal(res?.status, want, `${path} ${JSON.stringify(body)}`);
+    }
+    leadError = '';
 
     // 6. Fail-closed 404 on unsupported Direct-Store route, 401/403 propagation, & zero legacy monolith calls
     const unsup = await fwOff.flywheelDirectFetch(dsClient, '/api/flywheel/unknown');

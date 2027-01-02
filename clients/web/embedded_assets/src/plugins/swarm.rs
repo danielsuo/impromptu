@@ -188,6 +188,10 @@ pub const ASSETS: EmbeddedPluginAssetSlice = &[
         include_bytes!("../../../../../packages/swarm/ui/dist/search_tags.js"),
     ),
     (
+        "ui/dist/swarm_actions.js",
+        include_bytes!("../../../../../packages/swarm/ui/dist/swarm_actions.js"),
+    ),
+    (
         "ui/dist/swarm_aux.js",
         include_bytes!("../../../../../packages/swarm/ui/dist/swarm_aux.js"),
     ),
