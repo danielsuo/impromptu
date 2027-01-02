@@ -7245,7 +7245,7 @@ export function createHttpWorkbenchBackend(
     },
     getRawSettings: async (): Promise<RawSettingsResponse> => {
       const ds = await dsReady();
-      if (ds) ds.m.rejectRawSettingsDirect();
+      if (ds) return ds.m.readRawSettingsDirect(client, ds.b);
       return (await getSettingsJson('/api/settings/raw', false)) as RawSettingsResponse;
     },
     async patchSettings(baseHash: string, ops: readonly SettingsPatchOp[], patchOpts?: SettingsPatchOptions): Promise<SettingsPatchOutcome> {

@@ -1024,6 +1024,8 @@ describe(
           '--no-first-run',
           '--no-default-browser-check',
           '--disable-background-networking',
+          // Headless Linux Chrome reports no hover-capable pointer, and CDP media emulation cannot set one.
+          '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4',
           '--remote-debugging-port=0',
           `--user-data-dir=${profileDir}`,
           'about:blank',
@@ -4363,7 +4365,7 @@ describe(
         const art = document.querySelector('#pane-chat [data-message-id="msg-one"]');
         const im = art.querySelector(':scope > imp-message');
         const imBg = getComputedStyle(im).backgroundColor;
-        // Headless Linux Chrome may report (hover: none); also confirm @layer widgets suppresses an active @layer components :hover tint.
+        // Also confirm @layer widgets suppresses an active @layer components :hover tint.
         const probe = document.createElement('style');
         probe.textContent = '@layer components { @scope (imp-message) { :scope:hover { background-color: var(--imp-state-hover); } } }';
         document.head.appendChild(probe);
