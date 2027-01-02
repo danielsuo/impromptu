@@ -342,7 +342,7 @@ function mc(H: ImpPlot, ad: (...ns: Node[]) => void) {
 
   let fT = (): void => {
     let hd = el('thead'), hr = el('tr', '', '', hd), bd = el('tbody');
-    ['Series', p.x?.label ?? 'X', p.y?.label ?? 'Y'].forEach((s) => el('th', '', s, hr));
+    ['Series', p.x?.label ?? (p.x?.type === 'time' ? 'Time' : 'X'), p.y?.label ?? 'Y'].forEach((s) => el('th', '', s, hr));
     rows(200, (sk, x, y, xs0) => { let tr = el('tr', '', '', bd); [sk, xs0 ? fmt(x as number, p.x, xs) : `${x}`, fin(y) ? fmt(y, p.y, ys) : '—'].forEach((s) => el('td', '', s, tr)); });
     tb.replaceChildren(hd, bd);
   };

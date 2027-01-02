@@ -2211,7 +2211,10 @@ describe('agents.runtimes headless Chrome CDP suite', { skip: !CHROME && !REQUIR
         registerCommand() {},
         dispatch: async () => ({ ok: false }),
       }, { offlineCache: null, isOffline: () => true });
-      const emptyStateRendered = (emptyHost.textContent || '').includes('No sessions yet.');
+      for (let i = 0; i < 50 && emptyHost.querySelector('[data-testid="agents-loading"]'); i++) await new Promise((r) => setTimeout(r, 10));
+      // Offline with nothing cached: say so, never claim there are no sessions.
+      const emptyText = emptyHost.textContent || '';
+      const emptyStateRendered = Boolean(emptyHost.querySelector('[data-testid="agents-unavailable"]')) && !emptyText.includes('No sessions yet.');
       ac2.abort();
       return { wipedDom, wipedL1, emptyStateRendered };
     })()`);

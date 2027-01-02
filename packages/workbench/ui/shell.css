@@ -782,9 +782,11 @@
     transition: opacity var(--imp-duration-fast) var(--imp-ease-standard);
   }
 
-  .imp-wb-construct-tab:hover {
-    background: var(--imp-state-hover);
-    color: var(--imp-fg);
+  @media (hover: hover) and (pointer: fine) {
+    .imp-wb-construct-tab:hover {
+      background: var(--imp-state-hover);
+      color: var(--imp-fg);
+    }
   }
 
   .imp-wb-construct-tab[aria-selected='true'] {
@@ -886,10 +888,12 @@
     padding-inline: var(--imp-space-1);
   }
 
-  .imp-wb-construct-mode:hover,
-  .imp-wb-construct-close:hover {
-    background: var(--imp-state-hover);
-    color: var(--imp-fg);
+  @media (hover: hover) and (pointer: fine) {
+    .imp-wb-construct-mode:hover,
+    .imp-wb-construct-close:hover {
+      background: var(--imp-state-hover);
+      color: var(--imp-fg);
+    }
   }
 
   .imp-wb-construct-mode:active,

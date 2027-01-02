@@ -31,9 +31,11 @@
       transition-timing-function: var(--imp-ease-spring);
     }
 
-    [data-part='trigger']:hover:not(:disabled) {
-      background-color: var(--imp-state-hover);
-      color: var(--imp-fg);
+    @media (hover: hover) and (pointer: fine) {
+      [data-part='trigger']:hover:not(:disabled) {
+        background-color: var(--imp-state-hover);
+        color: var(--imp-fg);
+      }
     }
 
     [data-part='trigger']:active:not(:disabled) {
@@ -62,9 +64,11 @@
       border-color: transparent;
     }
 
-    :scope[data-tone='ok'] [data-part='trigger']:hover:not(:disabled) {
-      background-color: var(--imp-ok-soft);
-      color: var(--imp-on-ok-soft);
+    @media (hover: hover) and (pointer: fine) {
+      :scope[data-tone='ok'] [data-part='trigger']:hover:not(:disabled) {
+        background-color: var(--imp-ok-soft);
+        color: var(--imp-on-ok-soft);
+      }
     }
 
     :scope[data-tone='warn'] [data-part='trigger'],
@@ -74,10 +78,12 @@
       border-color: transparent;
     }
 
-    :scope[data-tone='warn'] [data-part='trigger']:hover:not(:disabled),
-    :scope[data-severity='warn'] [data-part='trigger']:hover:not(:disabled) {
-      background-color: var(--imp-warn-soft);
-      color: var(--imp-on-warn-soft);
+    @media (hover: hover) and (pointer: fine) {
+      :scope[data-tone='warn'] [data-part='trigger']:hover:not(:disabled),
+      :scope[data-severity='warn'] [data-part='trigger']:hover:not(:disabled) {
+        background-color: var(--imp-warn-soft);
+        color: var(--imp-on-warn-soft);
+      }
     }
 
     :scope[data-tone='danger'] [data-part='trigger'],
@@ -87,10 +93,12 @@
       border-color: transparent;
     }
 
-    :scope[data-tone='danger'] [data-part='trigger']:hover:not(:disabled),
-    :scope[data-severity='danger'] [data-part='trigger']:hover:not(:disabled) {
-      background-color: var(--imp-danger-soft);
-      color: var(--imp-on-danger-soft);
+    @media (hover: hover) and (pointer: fine) {
+      :scope[data-tone='danger'] [data-part='trigger']:hover:not(:disabled),
+      :scope[data-severity='danger'] [data-part='trigger']:hover:not(:disabled) {
+        background-color: var(--imp-danger-soft);
+        color: var(--imp-on-danger-soft);
+      }
     }
 
     [data-part='marker'] {
@@ -1063,13 +1071,17 @@
       cursor: pointer;
     }
 
-    [data-part='slot-title-btn']:hover {
-      color: var(--imp-accent);
+    @media (hover: hover) and (pointer: fine) {
+      [data-part='slot-title-btn']:hover {
+        color: var(--imp-accent);
+      }
     }
 
-    [data-part='transition-item']:hover {
-      border-color: var(--imp-border-strong);
-      background-color: var(--imp-surface-3);
+    @media (hover: hover) and (pointer: fine) {
+      [data-part='transition-item']:hover {
+        border-color: var(--imp-border-strong);
+        background-color: var(--imp-surface-3);
+      }
     }
 
     [data-part='slot-title-btn']:focus-visible,
@@ -1464,8 +1476,10 @@
       text-underline-offset: var(--imp-space-0h);
     }
 
-    [data-part='provider-source-link']:hover {
-      color: var(--imp-accent);
+    @media (hover: hover) and (pointer: fine) {
+      [data-part='provider-source-link']:hover {
+        color: var(--imp-accent);
+      }
     }
 
     [data-part='provider-source-link']:focus-visible {
@@ -1864,8 +1878,10 @@
       text-decoration: none;
     }
 
-    [data-part='source-link']:hover {
-      background-color: var(--imp-state-hover);
+    @media (hover: hover) and (pointer: fine) {
+      [data-part='source-link']:hover {
+        background-color: var(--imp-state-hover);
+      }
     }
 
     [data-part='source-link']:focus-visible {

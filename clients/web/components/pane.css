@@ -156,7 +156,9 @@
       font-weight: var(--imp-fw-medium);
       cursor: pointer;
     }
-    :scope[data-free-float] > [data-part='grab-bar'] > [data-part='dock']:hover { background: var(--imp-surface-3); }
+    @media (hover: hover) and (pointer: fine) {
+      :scope[data-free-float] > [data-part='grab-bar'] > [data-part='dock']:hover { background: var(--imp-surface-3); }
+    }
     :scope > [data-part='grab-bar'] > button:focus-visible {
       opacity: 1;
       outline: 2px solid var(--imp-focus-ring);

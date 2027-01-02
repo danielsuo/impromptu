@@ -163,9 +163,11 @@
     touch-action: manipulation;
   }
 
-  .imp-wb-fb-dest-btn:hover:not([aria-checked='true']) {
-    background-color: var(--imp-state-hover);
-    color: var(--imp-fg);
+  @media (hover: hover) and (pointer: fine) {
+    .imp-wb-fb-dest-btn:hover:not([aria-checked='true']) {
+      background-color: var(--imp-state-hover);
+      color: var(--imp-fg);
+    }
   }
 
   .imp-wb-fb-dest-btn[aria-checked='true'] {
@@ -233,8 +235,10 @@
     touch-action: manipulation;
   }
 
-  .imp-wb-fb-gh-link:hover {
-    background-color: var(--imp-accent-hover);
+  @media (hover: hover) and (pointer: fine) {
+    .imp-wb-fb-gh-link:hover {
+      background-color: var(--imp-accent-hover);
+    }
   }
 
   .imp-wb-fb-gh-link-secondary {
@@ -243,9 +247,11 @@
     color: var(--imp-fg);
   }
 
-  .imp-wb-fb-gh-link-secondary:hover {
-    border-color: var(--imp-border-strong);
-    background-color: var(--imp-state-hover);
+  @media (hover: hover) and (pointer: fine) {
+    .imp-wb-fb-gh-link-secondary:hover {
+      border-color: var(--imp-border-strong);
+      background-color: var(--imp-state-hover);
+    }
   }
 
   .imp-wb-fb-fields {
@@ -401,8 +407,10 @@
     touch-action: manipulation;
   }
 
-  .imp-wb-fb-shot-toggle:hover {
-    background-color: var(--imp-state-hover);
+  @media (hover: hover) and (pointer: fine) {
+    .imp-wb-fb-shot-toggle:hover {
+      background-color: var(--imp-state-hover);
+    }
   }
 
   .imp-wb-fb-shot-toggle:focus-visible {
@@ -528,10 +536,12 @@
     padding-inline: var(--imp-space-1);
   }
 
-  .imp-wb-fb-zoom-readout:hover:not([aria-disabled='true']),
-  .imp-wb-fb-zoom-toggle:hover:not([aria-disabled='true']):not([aria-expanded='true']):not([data-active='true']) {
-    border-color: var(--imp-border-strong);
-    background-color: var(--imp-state-hover);
+  @media (hover: hover) and (pointer: fine) {
+    .imp-wb-fb-zoom-readout:hover:not([aria-disabled='true']),
+    .imp-wb-fb-zoom-toggle:hover:not([aria-disabled='true']):not([aria-expanded='true']):not([data-active='true']) {
+      border-color: var(--imp-border-strong);
+      background-color: var(--imp-state-hover);
+    }
   }
 
   .imp-wb-fb-zoom-toggle:is([aria-expanded='true'], [data-active='true']) {
@@ -560,10 +570,12 @@
     color: var(--imp-fg-muted);
   }
 
-  .imp-wb-fb-icon-btn:hover:not([aria-disabled='true']):not([aria-pressed='true']) {
-    color: var(--imp-fg);
-    border-color: var(--imp-border-strong);
-    background-color: var(--imp-state-hover);
+  @media (hover: hover) and (pointer: fine) {
+    .imp-wb-fb-icon-btn:hover:not([aria-disabled='true']):not([aria-pressed='true']) {
+      color: var(--imp-fg);
+      border-color: var(--imp-border-strong);
+      background-color: var(--imp-state-hover);
+    }
   }
 
   .imp-wb-fb-icon-btn[aria-pressed='true'] {
@@ -831,9 +843,11 @@
     cursor: pointer;
   }
 
-  .imp-wb-fb-chip-remove:hover {
-    color: var(--imp-fg);
-    background-color: var(--imp-state-hover);
+  @media (hover: hover) and (pointer: fine) {
+    .imp-wb-fb-chip-remove:hover {
+      color: var(--imp-fg);
+      background-color: var(--imp-state-hover);
+    }
   }
 
   .imp-wb-fb-chip-remove:focus-visible {

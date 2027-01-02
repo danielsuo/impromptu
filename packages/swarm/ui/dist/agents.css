@@ -52,7 +52,7 @@
     }
 
     .swarm-agents-list {
-      padding: 0 0 calc(var(--imp-space-6) + var(--imp-reserve-bottom, 0px));
+      padding: var(--imp-space-1) 0 calc(var(--imp-space-6) + var(--imp-reserve-bottom, 0px));
     }
 
     imp-state-card {
@@ -67,7 +67,7 @@
       gap: var(--imp-space-3);
       max-inline-size: 52rem;
       margin-inline: auto;
-      padding: 0 var(--imp-space-4);
+      padding: var(--imp-space-0h) var(--imp-space-4);
     }
 
     .swarm-agent-row,
@@ -188,8 +188,10 @@
       font-size: var(--imp-fs-xs);
       text-align: start;
       cursor: pointer;
-      &:hover {
-        text-decoration: underline;
+      @media (hover: hover) and (pointer: fine) {
+        &:hover {
+          text-decoration: underline;
+        }
       }
     }
 

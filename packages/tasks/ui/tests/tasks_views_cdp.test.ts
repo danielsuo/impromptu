@@ -2500,7 +2500,7 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
           docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
         };
       })()`);
-      assert.ok(flowSnap.summary.includes('0 cut'), `Flow summary shows 0 cut edges: ${flowSnap.summary}`);
+      assert.ok(flowSnap.summary.includes('1 open dependency'), `Flow summary counts open dependencies: ${flowSnap.summary}`);
       assert.equal(flowSnap.svgHidden, true, 'Flow SVG connectors are aria-hidden="true"');
       assert.equal(flowSnap.docOv, 0, 'Flow desktop 0px horizontal overflow');
       if (flowSnap.simBtnExists) {

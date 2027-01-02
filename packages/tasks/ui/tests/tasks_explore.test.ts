@@ -2347,8 +2347,8 @@ describe('EX2 S2b — Scoped detail Neighborhood cache, code-unlocked hold, #mai
 
     const subEl = wsBlkSec.querySelector('.imp-tasks-ws-sub');
     assert.ok(subEl, 'line 2 sub text rendered');
-    assert.equal(subEl.textContent, '1 prom \u00b7 3 tasks blocked', 'line 2 reports promoting + blocked counts');
-    assert.equal(subEl.title, '1 prom \u00b7 3 tasks blocked', 'line 2 keeps full sub text accessible via title tooltip');
+    assert.equal(subEl.textContent, '1 promoting \u00b7 3 tasks blocked', 'line 2 reports promoting + blocked counts');
+    assert.equal(subEl.title, '1 promoting \u00b7 3 tasks blocked', 'line 2 keeps full sub text accessible via title tooltip');
 
     const wsDoneSec = board.el.querySelector('[data-workstream-id="ws-done"]');
     assert.ok(wsDoneSec, 'completed ws-done section rendered under horizon=all');

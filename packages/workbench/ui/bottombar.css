@@ -228,8 +228,10 @@
         min-inline-size: 0;
       }
 
-      button[data-slot-id]:hover:not(:disabled) {
-        background-color: var(--imp-state-hover);
+      @media (hover: hover) and (pointer: fine) {
+        button[data-slot-id]:hover:not(:disabled) {
+          background-color: var(--imp-state-hover);
+        }
       }
 
       &[data-active='true'] button[data-slot-id] {
@@ -305,9 +307,11 @@
       user-select: none;
     }
 
-    > .imp-wb-icon-btn:hover:not(:disabled):not([aria-disabled='true']) > .imp-wb-nav-label,
-    > .imp-wb-slot-host button[data-slot-id]:hover:not(:disabled) > .imp-wb-nav-label {
-      color: var(--imp-fg);
+    @media (hover: hover) and (pointer: fine) {
+      > .imp-wb-icon-btn:hover:not(:disabled):not([aria-disabled='true']) > .imp-wb-nav-label,
+      > .imp-wb-slot-host button[data-slot-id]:hover:not(:disabled) > .imp-wb-nav-label {
+        color: var(--imp-fg);
+      }
     }
 
     > .imp-wb-icon-btn[data-active='true'] > .imp-wb-nav-label,
@@ -867,14 +871,18 @@
     color: var(--imp-fg-muted);
   }
 
-  .imp-wb-nav-btn:hover:not(:disabled) {
-    background-color: var(--imp-state-hover);
-    color: var(--imp-fg);
+  @media (hover: hover) and (pointer: fine) {
+    .imp-wb-nav-btn:hover:not(:disabled) {
+      background-color: var(--imp-state-hover);
+      color: var(--imp-fg);
+    }
   }
 
-  .imp-wb-nav-btn[data-variant='primary']:hover:not(:disabled) {
-    background-color: var(--imp-accent-hover);
-    color: var(--imp-accent-fg);
+  @media (hover: hover) and (pointer: fine) {
+    .imp-wb-nav-btn[data-variant='primary']:hover:not(:disabled) {
+      background-color: var(--imp-accent-hover);
+      color: var(--imp-accent-fg);
+    }
   }
 
   .imp-wb-nav-btn:focus-visible {

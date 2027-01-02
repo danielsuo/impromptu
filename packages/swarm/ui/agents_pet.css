@@ -43,8 +43,10 @@
       min-block-size: var(--imp-control-xs);
     }
 
-    :scope:hover {
-      background: var(--imp-state-hover);
+    @media (hover: hover) and (pointer: fine) {
+      :scope:hover {
+        background: var(--imp-state-hover);
+      }
     }
 
     @media (pointer: coarse) {

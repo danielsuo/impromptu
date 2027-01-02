@@ -650,6 +650,23 @@ describe('packages/automations/ui — automations_api & SSE', () => {
     assert.equal(closed, true);
   });
 
+  it('replaces the loading line with an error when the first load fails', async () => {
+    const doc = new FakeDoc();
+    const root = doc.createElement('div');
+    doc.body.append(root);
+    const ac = new AbortController();
+    const handle = appMod.mountAutomationsView(
+      root as unknown as HTMLElement,
+      { signal: ac.signal, params: { peek: () => ({ view: 'automations' }), subscribe: () => () => {} } } as never,
+      { now: () => NOW, notify: () => {}, navigate: () => {}, subscribeStoreDelta: () => () => {}, fetch: async () => jsonResp({ error: 'database is locked' }, 500) },
+    );
+    await handle.refresh();
+    assert.equal(root.findAll((n) => n.textContent === 'Loading automations…').length, 0);
+    assert.ok(root.findAll((n) => n.textContent === 'Could not load automations').length > 0
+      || root.findAll((n) => n.getAttribute('title') === 'Could not load automations').length > 0);
+    ac.abort();
+  });
+
   it('mounts view and renders history + form drawers in pure Node without throwing', async () => {
     const doc = new FakeDoc();
     const root = doc.createElement('div');

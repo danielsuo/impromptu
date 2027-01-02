@@ -20,7 +20,7 @@
 - `ui/core/doors.js`: DoorError, can (+19)
 - `ui/core/drivable.js`: actOnDrivable, attachDrivable (+4)
 - `ui/core/floating.js`: attachFloating, computeFloatingPosition (+1)
-- `ui/core/focus.js`: announce, attachRovingFocus (+25)
+- `ui/core/focus.js`: announce, attachRovingFocus (+28)
 - `ui/core/format.js`: escapeApprovalText, formatBytes (+11)
 - `ui/core/gesture.js`: attachDrag, attachLongPress (+9)
 - `ui/core/host/client.js`: buildReadCoalesceKey, createFetchEventSource (+7)

@@ -74,6 +74,19 @@
     font-variant-numeric: tabular-nums lining-nums;
   }
 
+  .auto-sr-only {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .auto-loading imp-skeleton {
+    block-size: var(--imp-control-lg);
+    margin-block-end: var(--imp-space-1);
+  }
+
   .auto-summary,
   .auto-freshness {
     white-space: nowrap;
@@ -194,8 +207,10 @@
     contain: layout style;
   }
 
-  .auto-row:hover {
-    background-color: var(--imp-state-hover);
+  @media (hover: hover) and (pointer: fine) {
+    .auto-row:hover {
+      background-color: var(--imp-state-hover);
+    }
   }
 
   .auto-row.is-selected {
@@ -401,8 +416,10 @@
     user-select: none;
   }
 
-  .auto-details-summary:hover {
-    color: var(--imp-fg);
+  @media (hover: hover) and (pointer: fine) {
+    .auto-details-summary:hover {
+      color: var(--imp-fg);
+    }
   }
 
   .auto-details-body {
