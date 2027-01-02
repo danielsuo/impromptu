@@ -55,11 +55,11 @@ if [[ "${MODE}" == "--check" ]]; then
     echo "FAIL: packages/swarm/ui/dist is out of sync with packages/swarm/ui sources" >&2
     exit 1
   fi
-  echo "OK: packages/swarm/ui/dist verified (54 files)"
+  echo "OK: packages/swarm/ui/dist verified (55 files)"
 else
   rm -rf "${UI_DIR}/dist"
   mkdir -p "${UI_DIR}/dist"
   cp -R "${STAGE}/." "${UI_DIR}/dist/"
-  echo "OK: packages/swarm/ui/dist built (54 files)"
+  echo "OK: packages/swarm/ui/dist built (55 files)"
 fi
 
