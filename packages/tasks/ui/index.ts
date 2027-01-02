@@ -15570,9 +15570,10 @@ export function mountTasksDetail(
         nextDecInput = replyInput;
         const replyBtn = createBtnEl(doc, isChanges ? 'Send changes' : 'Reply', {
           variant: 'secondary',
-          disabled: mutating,
+          disabled: mutating || !decisionDraft.trim(),
           onClick: () => replyForm.requestSubmit(),
         });
+        replyInput.addEventListener('input', () => { replyBtn.disabled = mutating || !replyInput.value.trim(); }, { signal: sig });
         replyForm.addEventListener('submit', (ev) => {
           ev.preventDefault();
           const val = replyInput.value.trim();
@@ -15588,6 +15589,7 @@ export function mountTasksDetail(
             const liveInp = shell.querySelector<HTMLInputElement>('[data-part="decision-reply"]');
             if (liveInp) {
               liveInp.value = '';
+              liveInp.dispatchEvent(new Event('input', { bubbles: true }));
               if (shouldSuppressAutoFocus(doc.defaultView)) liveInp.blur();
             }
           };

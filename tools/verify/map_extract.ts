@@ -2607,6 +2607,11 @@ export function extractFromTypeScript(
         });
       }
 
+      if (callee?.kind === SK['Identifier'] && callee.text === 'bindButtonRole' && node.arguments[0]) {
+        const pressed = lookupBinding(targetKeyOf(node.arguments[0]));
+        if (pressed) pressed.role ??= 'button';
+      }
+
       if (callee?.kind === SK['PropertyAccessExpression'] && callee.name?.text) {
         const m = callee.name.text;
         const recv = unwrap(callee.expression);
@@ -2779,6 +2784,24 @@ export function extractFromTypeScript(
   const modals: ModalEntry[] = [...extraModals];
   const actions: ActionEntry[] = [...extraActions];
 
+  // Factories may wrap factories, so a template is completed before it is used.
+  const inherited = new Set<MutableElement>();
+  const inherit = (el: MutableElement): void => {
+    if (inherited.has(el)) return;
+    inherited.add(el);
+    const tpl = el.factory?.template;
+    if (!tpl || tpl === el) return;
+    inherit(tpl);
+    if (!el.action && tpl.action) {
+      el.action = tpl.action;
+      for (const v of tpl.actionVariants ?? []) el.actionVariants?.add(v);
+    }
+    if (!el.part && tpl.part) el.part = tpl.part;
+    if (!el.role && tpl.role) el.role = tpl.role;
+    if (tpl.hasHref) el.hasHref = true;
+    for (const c of tpl.classes) el.classes.add(c);
+    for (const ev of tpl.events) el.events.add(ev);
+  };
   for (const el of elements) {
     // Skip the template element inside a fixed-tag helper when concrete call
     // sites were already emitted with their specific labels/actions.
@@ -2790,18 +2813,7 @@ export function extractFromTypeScript(
       continue;
     }
 
-    const tpl = el.factory?.template;
-    if (tpl && tpl !== el) {
-      if (!el.action && tpl.action) {
-        el.action = tpl.action;
-        for (const v of tpl.actionVariants ?? []) el.actionVariants?.add(v);
-      }
-      if (!el.part && tpl.part) el.part = tpl.part;
-      if (!el.role && tpl.role) el.role = tpl.role;
-      if (tpl.hasHref) el.hasHref = true;
-      for (const c of tpl.classes) el.classes.add(c);
-      for (const ev of tpl.events) el.events.add(ev);
-    }
+    inherit(el);
 
     const selectors = buildSelectors(el);
     const label = pickElementLabel(el);
