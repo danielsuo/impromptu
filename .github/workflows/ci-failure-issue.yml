@@ -2,7 +2,7 @@ name: CI Failure Issue Filer
 
 on:
   workflow_run:
-    workflows: ["CI", "Coverage & Assurance", "iOS", "Visual Checks"]
+    workflows: ["CI", "Coverage & Assurance", "iOS", "Visual Checks", "Honest Loop"]
     types: [completed]
     branches: [main]
 

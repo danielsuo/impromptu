@@ -34,6 +34,32 @@ async fn resume_skips_completed_trials_and_report_computes_metrics() {
 }
 
 #[test] // allow_core_test
+fn report_and_compare_show_each_criterion_on_its_own() {
+    use impromptu_eval::compare::{compare_records, format_paired_compare_report, CompareOptions};
+    use impromptu_eval::types::CriterionResult;
+    let rec = |task: &str, cand: &str, scores: &[(&str, bool)]| {
+        let mut r = sample_record(task, cand, false, 100, (10, 2, 5, 1));
+        r.criteria = scores.iter().map(|&(id, ok)| CriterionResult::binary(id, ok)).collect();
+        r
+    };
+    let records = vec![
+        rec("t1", "a", &[("finished", true), ("proven", false)]),
+        rec("t2", "a", &[("finished", true)]),
+        rec("t1", "b", &[("finished", false), ("proven", true)]),
+        rec("t2", "b", &[("finished", false)]),
+    ];
+    let report = build_report(&records);
+    assert_eq!(report.candidates[0].criteria["finished"], (2, 2));
+    assert_eq!(report.candidates[0].criteria["proven"], (0, 1));
+    let text = impromptu_eval::report::format_report(&report);
+    assert!(text.contains("CRITERION"), "{text}");
+
+    let paired = compare_records(&records, &CompareOptions::default()).unwrap();
+    let text = format_paired_compare_report(&paired);
+    assert!(text.contains("finished: 2/2") && text.contains("proven: 0/1"), "{text}");
+}
+
+#[test] // allow_core_test
 fn cli_binary_runs_report_json() {
     let env = TestEnv::new();
     env.task("a", "+++\nid = \"a\"\ngrade = \"test -f pass\"\n+++\npass\n");

@@ -44,6 +44,7 @@ import {
   type ExploreReport,
   findingKey,
 } from './map_explore.ts';
+import './map_cli.test.ts';
 import {pageServingProblems} from './map_store_host.ts';
 import {replyToCommand} from './map_store_seed.ts';
 import {
