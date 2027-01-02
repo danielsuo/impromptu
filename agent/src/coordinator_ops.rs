@@ -370,7 +370,19 @@ impl AgentCoordinator {
         req: CreateSessionRequest,
         deploy_name: &str,
     ) -> Result<AgentSessionRecord, String> {
-        self.create_session_inner(req, None, Some(deploy_name.to_string()))
+        self.create_session_inner(req, None, Some(deploy_name.to_string()), true)
+            .await
+    }
+
+    /// Opens an ephemeral overflow session sharing the primary standing deployment's
+    /// byte-identical system prompt while leaving `standing_deploy = None` so closing it never
+    /// pauses or replaces the primary standing session.
+    pub(crate) async fn create_standing_overflow_session(
+        &self,
+        req: CreateSessionRequest,
+        parent_session_id: Option<String>,
+    ) -> Result<AgentSessionRecord, String> {
+        self.create_session_inner(req, parent_session_id, None, true)
             .await
     }
 

@@ -634,6 +634,7 @@ struct OpenLiveParams<'a> {
     enable_hook_bridge: Option<bool>,
     max_stop_continuations: u32,
     runtime_config: Value,
+    inject_standing_prompt: bool,
 }
 
 struct CoordinatorInner {
@@ -997,7 +998,8 @@ impl AgentCoordinator {
         req: CreateSessionRequest,
         parent_session_id: Option<String>,
     ) -> Result<AgentSessionRecord, String> {
-        self.create_session_inner(req, parent_session_id, None).await
+        self.create_session_inner(req, parent_session_id, None, false)
+            .await
     }
 
     async fn create_session_inner(
@@ -1005,6 +1007,7 @@ impl AgentCoordinator {
         req: CreateSessionRequest,
         parent_session_id: Option<String>,
         standing_deploy: Option<String>,
+        inject_standing_prompt: bool,
     ) -> Result<AgentSessionRecord, String> {
         let cwd = req_str("cwd", &req.cwd)?;
         let principal = clean(req.principal)
@@ -1055,6 +1058,7 @@ impl AgentCoordinator {
             enable_hook_bridge: req.enable_hook_bridge,
             max_stop_continuations: cc.max_stop_continuations,
             runtime_config: rcfg,
+            inject_standing_prompt,
         })
         .await
     }
@@ -1125,6 +1129,7 @@ impl AgentCoordinator {
             .registry
             .coordinator_config()
             .max_stop_continuations;
+        let inject_standing_prompt = rec.standing_deploy.is_some();
         let resumed = self
             .open_live(OpenLiveParams {
                 rec,
@@ -1139,6 +1144,7 @@ impl AgentCoordinator {
                 enable_hook_bridge,
                 max_stop_continuations: max_s,
                 runtime_config: rcfg,
+                inject_standing_prompt,
             })
             .await?;
         if !from_quota_wake {
@@ -1227,6 +1233,7 @@ impl AgentCoordinator {
             enable_hook_bridge: req.enable_hook_bridge,
             max_stop_continuations: max_s,
             runtime_config: rcfg,
+            inject_standing_prompt: false,
         })
         .await
     }
@@ -1553,6 +1560,7 @@ impl AgentCoordinator {
             enable_hook_bridge,
             max_stop_continuations,
             runtime_config,
+            inject_standing_prompt,
         } = params;
         let is_create = matches!(open_mode, SessionOpenMode::Create);
         let (sid, rid) = (rec.session_id.clone(), rec.runtime_id.clone());
@@ -1864,7 +1872,7 @@ impl AgentCoordinator {
             subscribed_hooks: effective_hooks,
             system_prompt_append: crate::standing::merge_standing_system_prompt(
                 p.system_prompt_append.as_deref(),
-                rec.standing_deploy.is_some()
+                (rec.standing_deploy.is_some() || inject_standing_prompt)
                     && p.mcp_capabilities.iter().any(|c| c == "swarm"),
             ),
             isolation: rec.isolation,

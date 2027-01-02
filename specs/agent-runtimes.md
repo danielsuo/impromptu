@@ -619,17 +619,27 @@ without visiting `/?view=runtimes`.
   protected standing and never retire, page out, or `proc://`-respawn it;
   `agent.stop`/`agent.start` toggle `meta.manually_stopped`, and closing an
   active standing session returns `409` (`invalid_session_state`) until stopped.
-- **Wakes, resume & shutdown:** Persists session binding and monotonic
-  `wake_cursor` in `state:agent:<principal>:agents.standing.<deploy>`. Watches
-  `wake.deliver` for `agent:<principal>`, suppresses self-authored wakes, queues
-  mid-turn wakes sequentially on the same session, and updates heartbeat plus
-  `active_turn`, `active_thread`, `consumed_wake_seq`, and `last_turn_done_ms`
-  (advancing the cursor only after clean completion). Resumes across child exit
-  or host restart via `SessionOpenMode::Resume { runtime_session_id }` with
-  bounded exponential backoff (falling back to a fresh session with a recorded
-  diagnostic only when the runtime lacks `resume` or reports a missing native
-  session), coordinates `quota_reset` auto-resume wakes, and marks the actor
-  `offline` + closes cleanly on shutdown.
+- **Wakes, resume & shutdown:** Persists session binding, monotonic
+  `wake_cursor`, and bounded out-of-order `completed_wake_seqs` in
+  `state:agent:<principal>:agents.standing.<deploy>`. Watches `wake.deliver` for
+  `agent:<principal>`, suppresses self-authored wakes, and dispatches
+  cache-first (`StandingDispatchPolicy`): steers same-thread human follow-ups
+  mid-turn into an active warm turn when `capabilities.steer` is true (never
+  while blocked on an interaction or stalled), coalesces queued same-thread
+  non-decision wakes in FIFO order into one turn on turn boundary, and routes
+  human wakes blocked past the responsiveness SLA (3s when waiting on an
+  interaction or stalled, 10s on a busy disjoint thread, 15s on a blocked same
+  thread) to a bounded, thread-affine warm overflow session pool (default cap 2,
+  120s idle reclaim, `standing_deploy = None`, identical system prompt). Updates
+  heartbeat plus `active_turn`, `active_thread`, `active_nodes`,
+  `consumed_wake_seq`, `fork_consumed_seqs`, and `last_turn_done_ms` (advancing
+  the contiguous cursor only below the oldest unfinished wake). Resumes across
+  child exit or host restart via
+  `SessionOpenMode::Resume { runtime_session_id }` with bounded exponential
+  backoff (falling back to a fresh session with a recorded diagnostic only when
+  the runtime lacks `resume` or reports a missing native session), coordinates
+  `quota_reset` auto-resume wakes, and marks the actor `offline` + closes
+  cleanly on shutdown.
 - **Lead MCP parity:** Binds the session's loopback MCP bridge to
   `Caller::agent(<principal>)` (rejecting `store` and `agent:agents`).
   `store_reply` accepts `body`/`text`, `thread_id`, `node_id`, inherited/`main`

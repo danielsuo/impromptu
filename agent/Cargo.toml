@@ -40,6 +40,10 @@ name = "standing_test"
 path = "tests/standing_test.rs"
 
 [[test]]
+name = "standing_dispatch_test"
+path = "tests/standing_dispatch_test.rs"
+
+[[test]]
 name = "maintenance_drain_test"
 path = "tests/maintenance_drain_test.rs"
 
