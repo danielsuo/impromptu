@@ -561,7 +561,10 @@ async fn refresh_rotation_grace_window_and_reuse_revokes_family() {
     assert_eq!(p2_grace.refresh_token, p2.refresh_token);
     assert_eq!(p2_grace.access_token, p2.access_token);
 
-    // Replaying p1.refresh_token AFTER grace window immediately revokes the whole device!
+    // Once the client has used p2, replaying p1.refresh_token AFTER the grace window
+    // immediately revokes the whole device!
+    dev.refresh_token_at(&p2.refresh_token, ip, dev.instance_id(), 16_000)
+        .unwrap();
     let replay_err = dev
         .refresh_token_at(
             &p1.refresh_token,
@@ -583,6 +586,91 @@ async fn refresh_rotation_grace_window_and_reuse_revokes_family() {
             11_000 + REFRESH_GRACE_WINDOW_MS + 2
         )
         .is_err());
+}
+
+#[tokio::test]
+async fn lost_refresh_response_can_be_retried_until_the_new_pair_is_used() {
+    let (dir, _op, dev) = setup_auth_and_store();
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let pair = || {
+        let offer = dev
+            .start_pairing_at(
+                PairStartInput {
+                    principal: "human:owner".into(),
+                    scope: DeviceScope::Owner,
+                    label: Some("Phone".into()),
+                    ttl_secs: 60,
+                    base_url: None,
+                    instance_id: dev.instance_id().into(),
+                },
+                now,
+            )
+            .unwrap();
+        dev.exchange_pairing_at(
+            PairExchangeInput {
+                code: offer.qr_code,
+                ..Default::default()
+            },
+            ip,
+            dev.instance_id(),
+            now,
+        )
+        .unwrap()
+    };
+    let refresh = |tok: &str, at: i64| dev.refresh_token_at(tok, ip, dev.instance_id(), at);
+    let late = REFRESH_GRACE_WINDOW_MS + 1;
+
+    // A session cookie minted before the rotation is not proof that the new pair arrived.
+    let p1 = pair();
+    let old_session = dev.create_session_at(&p1.device_id, now).unwrap();
+    let lost1 = refresh(&p1.refresh_token, now).unwrap();
+    assert!(dev
+        .authenticate(&AuthCredential::SessionCookie(old_session.session_token.into()))
+        .await
+        .is_ok());
+
+    // Two responses in a row are lost; the same old token still recovers, and each
+    // undelivered pair stops working.
+    let lost2 = refresh(&p1.refresh_token, now + late).unwrap();
+    assert_ne!(lost2.refresh_token, lost1.refresh_token);
+    let got = refresh(&p1.refresh_token, now + 2 * late).unwrap();
+    for dead in [&lost1, &lost2] {
+        assert!(dev
+            .authenticate(&AuthCredential::Bearer(dead.access_token.clone().into()))
+            .await
+            .is_err());
+    }
+
+    // Using the new pair ends the allowance, and that survives a server restart.
+    assert!(dev
+        .authenticate(&AuthCredential::Bearer(got.access_token.clone().into()))
+        .await
+        .is_ok());
+    let raw = std::fs::read_to_string(dev.db_path()).unwrap();
+    assert!(!raw.contains("unconfirmed_predecessor_hash"));
+    assert!(refresh(&p1.refresh_token, now + 3 * late).is_err());
+    assert!(refresh(&got.refresh_token, now + 3 * late).is_err());
+
+    // A late arrival of a superseded pair means two holders: revoke.
+    let q1 = pair();
+    let other = refresh(&q1.refresh_token, now).unwrap();
+    let q2 = refresh(&q1.refresh_token, now + late).unwrap();
+    assert!(refresh(&other.refresh_token, now + late).is_err());
+    assert!(refresh(&q2.refresh_token, now + late).is_err());
+
+    // Rotating onwards also proves receipt, and a token past its own expiry never recovers.
+    let r1 = pair();
+    let r2 = refresh(&r1.refresh_token, now).unwrap();
+    refresh(&r2.refresh_token, now + 1).unwrap();
+    assert!(refresh(&r1.refresh_token, now + late).is_err());
+    let s1 = pair();
+    refresh(&s1.refresh_token, now + 1_000).unwrap();
+    assert!(refresh(&s1.refresh_token, now + 2_592_000_000).is_err());
+    drop(dir);
 }
 
 #[tokio::test]
@@ -2543,6 +2631,18 @@ mod multi_user_refresh {
         let reuse_next = dev
             .refresh_token_at(&reuse_pair.refresh_token, ip, dev.instance_id(), past_ms)
             .unwrap();
+        // The client used the new pair, so a later replay of the old token is reuse.
+        assert!(dev
+            .authenticate(&AuthCredential::Bearer(reuse_next.access_token.clone().into()))
+            .await
+            .is_ok());
+        // Lost response: the new pair was never used, so a late HTTP retry recovers.
+        let lost_pair = issue_device(&dev, "human:alice", DeviceScope::Full);
+        dev.refresh_token_at(&lost_pair.refresh_token, ip, dev.instance_id(), past_ms)
+            .unwrap();
+        let lost_resp = post_refresh(&http, &base, &lost_pair.refresh_token).await;
+        assert_eq!(lost_resp.status(), StatusCode::OK);
+        assert!(!is_revoked(&dev, &lost_pair.device_id));
 
         fb.with_faults(|st| {
             st.fail_member_get = Some("MUST_NOT_READ");
