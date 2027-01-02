@@ -49,6 +49,13 @@
     contain: strict;
   }
 
+  .imp-wb-views > .imp-wb-servers-host {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    background: var(--imp-bg);
+  }
+
   .imp-wb-views [data-pane-inactive='true'] {
     content-visibility: hidden;
     contain: layout style paint;

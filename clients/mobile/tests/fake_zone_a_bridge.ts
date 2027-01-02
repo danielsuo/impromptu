@@ -453,6 +453,8 @@ export function createFakeZoneABridge(opts: FakeZoneABridgeOptions = {}): ZoneAH
           pinnedToBundled: pinnedBundle,
         } satisfies UiBundleStatus;
       }
+      case 'switcher.setFullscreen':
+        return { ok: true as const };
       default:
         throw new ZoneABridgeError('invalid_envelope', `Unsupported fake impZoneA op: ${String(envelope.op)}`);
     }
