@@ -2144,8 +2144,8 @@ describe('packages/swarm/ui Brief (task-417)', () => {
       assert.equal(await pRes, true);
       assert.equal(ctl.projected.peek()?.decide.some((d: { id: string }) => d.id === 'blocked:lane:promote'), true);
 
-      // 6) Leaving Brief mid-action (setActive(false)) releases BRIEF_DECIDE_EVENT -> null once a
-      //    non-resolving action settles (both 200 and error), instead of freezing the nav badge.
+      // 6) Leaving Brief mid-action (setActive(false)) keeps the nav count: nothing else supplies it,
+      //    and Store deltas go on refreshing it in the background.
       serverData = makeBlockedSnap({ taskVer: 5 });
       await ctl.refresh({ invalidate: true });
       badgeCounts.length = 0;
@@ -2159,10 +2159,11 @@ describe('packages/swarm/ui Brief (task-417)', () => {
       postGate.resolve(jsonRes(200, { ok: true, nudged: true, last_nudged_at_ms: NOW, cooldown_until_ms: cdUntil, node_version: 6 }));
       postGate = null;
       assert.equal(await pLeaveOk, true);
-      assert.equal(badgeCounts.at(-1), null, 'nudge 200 releases live nav badge after leaving Brief');
+      assert.equal(ctl.projected.peek()?.decide_count, 3);
+      assert.deepEqual(badgeCounts, [], 'nudge 200 keeps the count after leaving Brief');
 
       ctl.setActive(true);
-      assert.equal(badgeCounts.at(-1), 3, 're-entering Brief restores live nav badge');
+      assert.deepEqual(badgeCounts, [], 're-entering Brief does not flicker the nav badge');
       badgeCounts.length = 0;
       const leaveLane = ctl.projected.peek()!.decide.find((d: { id: string }) => d.id === 'blocked:lane:promote')!;
       const leaveKick = leaveLane.actions.find((a: { id: string }) => a.id === 'kick_train')!;
@@ -2174,7 +2175,7 @@ describe('packages/swarm/ui Brief (task-417)', () => {
       postGate = null;
       assert.equal(await pLeaveErr, false);
       assert.equal(ctl.getActionState(leaveLane, leaveKick, nowVal).state, 'idle');
-      assert.equal(badgeCounts.at(-1), null, 'kick_train error releases live nav badge after leaving Brief');
+      assert.deepEqual(badgeCounts, [], 'kick_train error keeps the count after leaving Brief');
     } finally {
       ac.abort();
     }

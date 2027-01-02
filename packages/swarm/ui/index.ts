@@ -315,6 +315,7 @@ export interface SwarmWorkbenchHost {
   readonly document?: Document;
   readonly client?: ImpClient;
   readonly chromeSummary?: ReadonlySignal<BriefChromeSummaryLike | null>;
+  readonly subscribeStoreDelta?: WaitingSubscribeStoreDelta;
   readonly state?: { readonly sync?: ReadonlySignal<BriefSyncLike> };
   readonly params?: ReadonlySignal<Readonly<Record<string, string>>>;
   readonly disabledPlugins?: ReadonlySignal<readonly string[]>;
@@ -972,6 +973,8 @@ export function registerWorkbenchPlugin(wb: SwarmWorkbenchHost): () => void {
     const lb = `Brief \u00b7 ${n} to decide`;
     return { tone: 'warn', count: n, cap: 99, tooltip: lb, ariaLabel: lb };
   });
+  // After first paint settles, so the count never competes with the page being opened.
+  doc && setTimeout(() => briefMod.load().then((m) => m.watchBriefCount(doc, wb, ac.signal), () => {}), 2e3);
   const getBriefClient = (): ImpClient | null => wb.client ?? (doc ? docClient.get(doc) ?? null : null);
 
   const commands: readonly CommandSpec[] = [
