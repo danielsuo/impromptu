@@ -52,7 +52,7 @@
     }
 
     .swarm-agents-list {
-      padding: var(--imp-space-1) 0 calc(var(--imp-space-6) + var(--imp-reserve-bottom, 0px));
+      padding: 0 0 calc(var(--imp-space-6) + var(--imp-reserve-bottom, 0px));
     }
 
     imp-state-card {
