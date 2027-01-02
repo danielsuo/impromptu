@@ -345,7 +345,7 @@ it needs no API key and costs nothing. Each score is reported on its own:
 | --- | --- |
 | `original_words` | every worker and reviewer was sent the person's message, word for word |
 | `checks_set` | the task says how to check it |
-| `checks_ran` | Impromptu ran those checks itself, and running them again agrees with its record |
+| `checks_ran` | Impromptu's dispatcher ran those checks itself, and running them again agrees with its record. The record has the lead's owner name, because the dispatcher runs in the lead's process; agents' write tools refuse to touch it |
 | `result_matches` | the finished files do what the person asked, whatever the lead wrote |
 | `done_true` | the task was accepted exactly when the finished files were right |
 

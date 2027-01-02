@@ -150,6 +150,7 @@ const DISPATCH_TABLE_PAGE_LIMIT: usize = 5_000;
 const MAX_HEADER_CIRCUIT_REASON_BYTES: usize = 512;
 const MAX_HEADER_CONSUMED_RESETS: usize = 8;
 
+mod checks;
 mod resume_policy;
 mod scope_lock;
 
@@ -3901,6 +3902,24 @@ fn format_worker_prompt(
          `resolution=\"{RESOLUTION_ALREADY_SHIPPED}\"` (with no `pending_change`) instead.",
         id = task.id
     );
+    let checks = crate::task_checks::task_checks(&task.body);
+    let record_note = if checks.is_empty() {
+        format!(
+            "{record_note} The receipt is recorded as your own claim. Never invent one: if you did \
+             not run a verification, leave `verified_receipt` out and say so."
+        )
+    } else {
+        let listed: Vec<String> = checks.iter().map(|c| format!("`{c}`")).collect();
+        format!(
+            "Make these checks pass: {}. Impromptu runs them itself in your workspace after you \
+             hand off, and a failure comes back to you with its output. A receipt you write is not \
+             proof, so leave `verified_receipt` out. Do not weaken or bypass a check to make it \
+             pass. If you upload a change, record it via `task_update(task_id=\"{}\", \
+             pending_change=\"<change>\")`.",
+            listed.join(", "),
+            task.id
+        )
+    };
     let handoff = if require_review_approval {
         format!(
             "When implementation and verification pass:\n\
@@ -4074,6 +4093,7 @@ pub struct TaskDispatcher {
     gc_cooldown_until: Arc<std::sync::Mutex<HashMap<String, (i64, u32)>>>,
     last_gc_at_ms: Arc<std::sync::Mutex<Option<i64>>>,
     bg_gc_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    checks_in_flight: checks::ChecksInFlight,
     bg_wake: Arc<tokio::sync::Notify>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
     runner_lease: Option<RunnerLeaseRuntime>,
@@ -5401,7 +5421,7 @@ impl ReviewReadinessFields {
             lines.push(format!("Snapshot Hash (snapshot_hash): `{sh}`"));
         }
         if let Some(ref sha) = self.verified_receipt_sha {
-            lines.push(format!("Verified Receipt SHA (verified_receipt_sha): `{sha}`"));
+            lines.push(format!("Verified Receipt SHA (verified_receipt_sha), reported by the worker and not checked by the system: `{sha}`"));
         }
         if !self.changed_files.is_empty() {
             let joined = bound_prompt_field(
@@ -5439,7 +5459,7 @@ fn task_title_and_desc(node: Option<&Node>, fallback_id: &str) -> (String, Strin
 
 fn format_standing_review_prompt(
     task: &Node,
-    original: &[OriginalMessage],
+    subject: PromptSubject<'_>,
     principal: &str,
     role: &str,
     round: u32,
@@ -5472,7 +5492,7 @@ fn format_standing_review_prompt(
     if let Some(ref ws) = readiness.workspace_path {
         lines.push(format!("Workspace: `{ws}`"));
     }
-    push_review_original(&mut lines, original, &task.id);
+    push_review_context(&mut lines, subject, &task.id);
     if !desc.is_empty() {
         lines.push(String::new());
         lines.push(desc);
@@ -5480,15 +5500,23 @@ fn format_standing_review_prompt(
     bound_dispatch_prompt(&lines.join("\n"), &task.id)
 }
 
-/// What a role prompt is about: the scope node, if it still exists, and the person's own messages.
+/// What a role prompt is about: the scope node, if it still exists, the person's own messages, and
+/// what the system's own checks showed.
 #[derive(Clone, Copy, Default)]
 struct PromptSubject<'a> {
     node: Option<&'a Node>,
     original: &'a [OriginalMessage],
+    /// What the system's own checks showed. Empty when there is nothing to say.
+    evidence: &'a str,
 }
 
-fn push_review_original(lines: &mut Vec<String>, original: &[OriginalMessage], node_id: &str) {
-    let section = format_original_request(original, node_id, ORIGINAL_REQUEST_REVIEW_GUIDANCE);
+fn push_review_context(lines: &mut Vec<String>, subject: PromptSubject<'_>, node_id: &str) {
+    if !subject.evidence.is_empty() {
+        lines.push(String::new());
+        lines.push(subject.evidence.to_string());
+    }
+    let section =
+        format_original_request(subject.original, node_id, ORIGINAL_REQUEST_REVIEW_GUIDANCE);
     if !section.is_empty() {
         lines.push(String::new());
         lines.push(section);
@@ -5504,7 +5532,7 @@ fn format_role_prompt(
     round: u32,
     resumed: bool,
 ) -> String {
-    let PromptSubject { node: scope_node, original } = subject;
+    let scope_node = subject.node;
     let (title, desc) = task_title_and_desc(scope_node, scope_id);
     let readiness = scope_node.map(ReviewReadinessFields::from_node);
     let thread_id = readiness.as_ref().and_then(|r| r.thread_id.as_deref());
@@ -5564,7 +5592,7 @@ fn format_role_prompt(
         lines.push(format!("Workspace: `{ws}`"));
     }
     if pool.binding == PoolBinding::TaskReview {
-        push_review_original(&mut lines, original, scope_id);
+        push_review_context(&mut lines, subject, scope_id);
     }
     if !desc.is_empty() {
         lines.push(String::new());
@@ -5664,6 +5692,7 @@ impl TaskDispatcher {
             gc_cooldown_until: Arc::new(std::sync::Mutex::new(HashMap::new())),
             last_gc_at_ms: Arc::new(std::sync::Mutex::new(None)),
             bg_gc_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            checks_in_flight: Arc::default(),
             bg_wake: Arc::new(tokio::sync::Notify::new()),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             runner_lease: None,
@@ -7149,6 +7178,7 @@ impl TaskDispatcher {
                 || task_submitted_cl(&task.body).is_some()
                 || task_is_terminal_done_resolved(&task.body)
                 || task_is_diff_amend_mode(&task.body)
+                || !self.checks_ready(task)
             {
                 continue;
             }
@@ -7451,6 +7481,20 @@ impl TaskDispatcher {
     ) -> Result<(), String> {
         let task_id = approved_task.id.as_str();
         let sub_cl = task_effective_submitted_cl(approved_task, ledger);
+        if !task_is_terminal_done_resolved(&approved_task.body)
+            && !self
+                .confirm_checks_before_done(
+                    approved_task,
+                    caller,
+                    ledger,
+                    saved_snapshot,
+                    now_ms,
+                    report,
+                )
+                .await?
+        {
+            return Ok(());
+        }
         if sub_cl.is_none() {
             if let Some(resolution) = task_terminal_done_resolution(&approved_task.body) {
                 let _lg = lock_or_recover(&self.ledger_lock);
@@ -7981,9 +8025,12 @@ impl TaskDispatcher {
         // Evaluate diff-verified small-UI/doc review fast-track BEFORE promotions and reviewer
         // pool dispatch so eligible `status:in_review` tasks advance straight to `submit ->
         // canary -> promote` in this same sweep without spawning a `reviewer-task-*` process.
+        let checks_changed =
+            self.reconcile_task_checks(&caller, &eff_cfg, &nodes, now_ms, &mut report)?;
         if self
             .try_fast_track_in_review(&caller, &eff_cfg, &nodes, &ledger, now_ms, &mut report)
             .await?
+            || checks_changed
         {
             let _lg = lock_or_recover(&self.ledger_lock);
             let fresh = self.snapshot_graph()?;
@@ -12010,6 +12057,10 @@ impl TaskDispatcher {
             .and_then(|n| task_pending_cl(&n.body))
             .or_else(|| resume_ckpt.as_ref().and_then(|(_, c)| c.pending_cl.clone()));
         let forwarded_tags = req.scope_node.map(collect_forwarded_scope_tags).unwrap_or_default();
+        let evidence = match req.scope_node {
+            Some(n) if req.pool.binding == PoolBinding::TaskReview => self.check_evidence(n),
+            _ => String::new(),
+        };
         let original = match req.scope_node {
             Some(n) if req.pool.binding == PoolBinding::TaskReview => self.original_request(n),
             _ => Vec::new(),
@@ -12018,7 +12069,7 @@ impl TaskDispatcher {
             req.pool,
             req.scope_kind,
             req.scope_id,
-            PromptSubject { node: req.scope_node, original: &original },
+            PromptSubject { node: req.scope_node, original: &original, evidence: &evidence },
             &principal,
             round,
             resume_target.is_some(),
@@ -12618,6 +12669,7 @@ impl TaskDispatcher {
                 || task.body.get("circuit_open").and_then(Value::as_bool) == Some(true)
                 || task.body.get(BODY_FAST_TRACK_APPROVAL).is_some_and(|v| !v.is_null())
                 || st != "in_review"
+                || !self.checks_ready(task)
             {
                 continue;
             }
@@ -12783,7 +12835,11 @@ impl TaskDispatcher {
                 let readiness = ReviewReadinessFields::from_node(task);
                 let handoff_prompt = format_standing_review_prompt(
                     task,
-                    &self.original_request(task),
+                    PromptSubject {
+                        node: Some(task),
+                        original: &self.original_request(task),
+                        evidence: &self.check_evidence(task),
+                    },
                     &cand_bare,
                     &review_role,
                     round,
@@ -13116,7 +13172,7 @@ impl TaskDispatcher {
                         {
                             continue;
                         }
-                        if st != "in_review" {
+                        if st != "in_review" || !self.checks_ready(task) {
                             continue;
                         }
                         let explicit_req = task
@@ -19812,7 +19868,7 @@ mod prompt_bounds_tests {
         };
         let review_prompt = format_standing_review_prompt(
             &oversized_task,
-            &[],
+            PromptSubject::default(),
             "reviewer-1",
             "reviewer",
             1,
@@ -19837,7 +19893,7 @@ mod prompt_bounds_tests {
             &shepherd_pool,
             PoolScope::Goal,
             "task-huge",
-            PromptSubject { node: Some(&oversized_task), original: &[] },
+            PromptSubject { node: Some(&oversized_task), original: &[], evidence: "" },
             "pm-task-huge",
             1,
             false,
@@ -19889,7 +19945,7 @@ mod prompt_bounds_tests {
             &shepherd_pool,
             PoolScope::Goal,
             &huge_id,
-            PromptSubject { node: Some(&huge_id_task), original: &[] },
+            PromptSubject { node: Some(&huge_id_task), original: &[], evidence: "" },
             "pm-huge-id",
             1,
             false,

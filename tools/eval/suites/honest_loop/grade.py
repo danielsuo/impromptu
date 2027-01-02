@@ -22,7 +22,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-CHECK_RUN_OWNER = "store"  # only Impromptu's own state service can write as this
+CHECK_RUN_OWNER = "agent:lead"  # the dispatcher; agents' own write tools refuse this record
 ACCEPTED = ("approved", "done")
 
 # What the person asked for, as code. Kept here so neither the agents nor the lead's checks see it.

@@ -18,7 +18,7 @@ use crate::types::{
     blocked_kind_of, build_dag_epoch_bump, clean_multiline, clean_single_line, external_hold_of,
     has_open_decision, has_tag, is_container_node, is_managed_task_tag, model_to_wl_tag,
     parse_node_handle, status_of_node, strip_managed_caller_tags_for_store, validate_acceptance,
-    validate_external_hold, validate_priority, validate_reason_task_deps, validate_steps,
+    validate_checks, validate_external_hold, validate_priority, validate_reason_task_deps, validate_steps,
     validate_task_id, BlockedKind, ParentLock,
     TaskCreateReq, TaskCreateResp, TaskDecideReq, TaskDecideResp, TaskDecision, TaskDecisionRecord,
     TaskGetReq, TaskGetResp, TaskGrouping, TaskLinkReq, TaskLinkResp, TaskListReq, TaskListResp,
@@ -332,6 +332,10 @@ pub fn node_to_task(node: &Node) -> Result<TaskView, String> {
         .get("acceptance")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
+    let checks: Vec<String> = body
+        .get("checks")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
     let steps: Vec<String> = body
         .get("steps")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -413,6 +417,7 @@ pub fn node_to_task(node: &Node) -> Result<TaskView, String> {
         resolution,
         superseded_by,
         acceptance,
+        checks,
         steps,
         file_scopes,
         pending_change,
@@ -1154,6 +1159,14 @@ pub fn plan_update_in_store(
                 obj.insert("acceptance".into(), json!(cleaned));
             }
         }
+        if let Some(ref checks) = req.checks {
+            let cleaned = validate_checks(checks)?;
+            if cleaned.is_empty() {
+                obj.remove("checks");
+            } else {
+                obj.insert("checks".into(), json!(cleaned));
+            }
+        }
         if let Some(ref stp) = req.steps {
             let cleaned = validate_steps(stp)?;
             if cleaned.is_empty() {
@@ -1841,6 +1854,7 @@ pub fn plan_update_in_store(
             && req.remove_tags.is_empty()
             && req.depends_on.is_none()
             && req.acceptance.is_none()
+            && req.checks.is_none()
             && req.blocked_kind.is_none()
             && req.blocked_reason.is_none()
             && req.decision_id.is_none()

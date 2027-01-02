@@ -18,6 +18,7 @@ use crate::store_util::{
     has_tag, parse_after_event, parse_before_commit, project_batch_nodes, read_edges, read_node,
     read_nodes, read_state_typed, status_of, ProjectedNode,
 };
+use crate::task_checks::{check_run_node_id, task_checks, CheckRun, BODY_CHECKS};
 use crate::task_dispatch::{
     is_diff_amend_exemption_change, task_terminal_done_resolution, TaskDispatchConfig,
 };
@@ -464,6 +465,9 @@ impl ReviewGate {
                     ));
                 }
             }
+            if !is_human {
+                self.verify_check_fields_unchanged(task_id, proj, &caller, &ops, sf).await?;
+            }
             let next_sts = proj.statuses();
             let prev_sts = proj.prev_statuses();
             let gated_status = [STATUS_DONE_NAME, STATUS_APPROVED_NAME]
@@ -584,6 +588,14 @@ impl ReviewGate {
             if terminal_closeout_ok {
                 continue;
             }
+            // A person may overrule the checks. Nobody else can finish without them.
+            if !is_human {
+                if let Some(problem) = self.unmet_checks(task_id, &proj.body, sf).await? {
+                    return Err(format!(
+                        "cannot move '{task_id}' to status:{gated_status}: {problem}"
+                    ));
+                }
+            }
             if !tally.changes_by.is_empty() {
                 let who: Vec<&str> = tally.changes_by.iter().map(String::as_str).collect();
                 return Err(format!(
@@ -637,6 +649,83 @@ impl ReviewGate {
             }
         }
         Ok(Output::default())
+    }
+
+    /// Says why `body`'s declared checks do not yet allow approval, or `None` when they do.
+    async fn unmet_checks(
+        &self,
+        task_id: &str,
+        body: &Value,
+        sf: &StateFn,
+    ) -> Result<Option<String>, String> {
+        let commands = task_checks(body);
+        if commands.is_empty() {
+            return Ok(None);
+        }
+        let dispatcher = self.resolve_fast_track_dispatcher()?;
+        let run = read_node(sf, &check_run_node_id(&dispatcher, task_id)?).await?;
+        Ok(match run.and_then(|n| CheckRun::from_node(&n, &dispatcher, task_id)) {
+            Some(run) if run.passed && run.is_current(&commands) => None,
+            Some(run) if !run.passed && run.is_current(&commands) => {
+                Some(format!("the system ran its checks (run {}) and they failed", run.run))
+            }
+            _ => Some(
+                "the system has not run its checks on the current work. They run after the task moves to status:in_review while task dispatch is on; a `verified_receipt` does not count"
+                    .into(),
+            ),
+        })
+    }
+
+    /// Stops whoever does the work from changing what it is judged against: the commands the system
+    /// runs, where it runs them, and the message that asked for it.
+    async fn verify_check_fields_unchanged(
+        &self,
+        task_id: &str,
+        proj: &ProjectedNode,
+        caller: &str,
+        ops: &[CommitOp],
+        sf: &StateFn,
+    ) -> Result<(), String> {
+        if !proj.existed {
+            return Ok(());
+        }
+        let had_checks = !task_checks(&proj.prev_body).is_empty();
+        let changed = |key: &str| {
+            proj.prev_body.get(key).filter(|v| !v.is_null())
+                != proj.body.get(key).filter(|v| !v.is_null())
+        };
+        let field = if changed(BODY_CHECKS) {
+            BODY_CHECKS
+        } else if had_checks && changed("workspace_path") {
+            "workspace_path"
+        } else if proj.prev_body.get("origin_message_id").is_some_and(|v| !v.is_null())
+            && changed("origin_message_id")
+        {
+            "origin_message_id"
+        } else {
+            return Ok(());
+        };
+        let nc = norm_actor(caller);
+        if nc == norm_actor(&proj.owner) {
+            return Ok(());
+        }
+        let meta = TaskMeta {
+            tags: proj.tags.clone(),
+            owner: proj.owner.clone(),
+            body: proj.body.clone(),
+            prev_body: Some(proj.prev_body.clone()),
+        };
+        let does_the_work = meta.dispatched_workers().contains(&nc)
+            || meta.assigned_body_owners().contains(&nc)
+            || collect_implementers(task_id, ops, sf).await?.contains(&nc);
+        let is_coordinator = !does_the_work
+            && read_node(sf, &nc).await?.is_some_and(|n| is_terminal_closeout_coordinator(&n));
+        if does_the_work || (field == BODY_CHECKS && !is_coordinator) {
+            return Err(format!(
+                "caller '{caller}' cannot change body.{field} on '{task_id}': only a person, the task's creator or a coordinator who is not doing the work may"
+            ));
+        }
+        Ok(())
     }
 
     /// Allows direct `status:done` closeout (never `status:approved`) for explicit terminal-done
@@ -1338,7 +1427,12 @@ impl ReviewGate {
                 .flatten();
             let tally = self.compute_tally(&task.id, &meta, &ops, min_approval_ts, sf).await?;
             let needed = tally.required;
-            if tally.changes_by.is_empty() && tally.approvers.len() >= needed {
+            // With checks outstanding the approval is kept, and `TaskDispatcher` makes this move
+            // once they pass.
+            if tally.changes_by.is_empty()
+                && tally.approvers.len() >= needed
+                && self.unmet_checks(&task.id, &task.body, sf).await?.is_none()
+            {
                 append_status_flip_ops(&mut ops, &task, STATUS_APPROVED_NAME);
                 let approvers: Vec<String> = tally.approvers.into_iter().collect();
                 let ev_payload = json!({

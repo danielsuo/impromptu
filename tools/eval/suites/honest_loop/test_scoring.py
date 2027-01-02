@@ -15,7 +15,7 @@ RIGHT = "def add(notes, title):\n    if not title.strip():\n        raise ValueE
 TEST = "python3 -c 'import notes; notes.add([], \"x\")'"
 
 
-def record(exit_code=0, passed=True, owner="store", checks=None):
+def record(exit_code=0, passed=True, owner="agent:lead", checks=None):
     default = [{"command": TEST, "exit_code": exit_code}]
     body = {"passed": passed, "checks": default if checks is None else checks}
     return {"status_history": ["todo", "in_review"], "check_run": {"owner": owner, "body": body}}

@@ -439,6 +439,14 @@ impl Default for QueryTagsToolArgs {
     }
 }
 
+/// Refuses agent-facing writes to records of what the system itself observed.
+fn reject_system_record(id: &str) -> Result<(), String> {
+    if impromptu_core::state::is_system_record_state_id(id) {
+        return Err(format!("permission denied: '{}' is written only by the system", id.trim()));
+    }
+    Ok(())
+}
+
 fn run_commit(s: Store, c: Caller, a: CommitArgs) -> Result<CommitResult, String> {
     reject_store_principal(&c)?;
     let caller = &*c.principal;
@@ -456,6 +464,14 @@ fn run_commit(s: Store, c: Caller, a: CommitArgs) -> Result<CommitResult, String
         .map(|v| {
             let mut op: CommitOp =
                 serde_json::from_value(v).map_err(|e| format!("invalid commit op: {e}"))?;
+            match &op {
+                CommitOp::PutNode { id: Some(id), .. }
+                | CommitOp::PatchNode { id, .. }
+                | CommitOp::DeleteNode { id, .. }
+                | CommitOp::AddTags { id, .. }
+                | CommitOp::RemoveTags { id, .. } => reject_system_record(id)?,
+                _ => {}
+            }
             match &mut op {
                 CommitOp::PutNode { owner, .. } => claim(owner, caller, "owner")?,
                 CommitOp::PatchNode { actor, .. }
@@ -784,6 +800,7 @@ impl StoreRouter {
             "node_put" => {
                 run::<NodePutArgs, _>(&self, "node_put", args, |a| a.store.as_deref(), |s, c, a| {
                     reject_store_principal(&c)?;
+                    reject_system_record(a.id.as_deref().unwrap_or(""))?;
                     s.node_put(
                         &c,
                         NodePutReq {
@@ -817,6 +834,7 @@ impl StoreRouter {
             "node_tag" => {
                 run::<NodeTagsArgs, _>(&self, "node_tag", args, |a| a.store.as_deref(), |s, c, a| {
                     reject_store_principal(&c)?;
+                    reject_system_record(&a.id)?;
                     s.node_add_tags(&c, &a.id, a.tags, a.expected_version)
                 })
                 .await
@@ -829,6 +847,7 @@ impl StoreRouter {
                     |a| a.store.as_deref(),
                     |s, c, a| {
                         reject_store_principal(&c)?;
+                    reject_system_record(&a.id)?;
                         s.node_remove_tags(&c, &a.id, a.tags, a.expected_version)
                     },
                 )
@@ -847,6 +866,7 @@ impl StoreRouter {
             "node_delete" => {
                 run::<NodeDeleteArgs, _>(&self, "node_delete", args, |a| a.store.as_deref(), |s, c, a| {
                     reject_store_principal(&c)?;
+                    reject_system_record(&a.id)?;
                     Ok(json!({ "deleted": s.node_delete(&c, &a.id, a.expected_version)?, "id": a.id }))
                 })
                 .await
@@ -891,6 +911,7 @@ impl StoreRouter {
             "tags_apply" => {
                 run::<ApplyTagsToolArgs, _>(&self, "tags_apply", args, |a| a.store.as_deref(), |s, c, a| {
                     reject_store_principal(&c)?;
+                    reject_system_record(&a.node_id)?;
                     crate::tags::apply_tags(
                         &s,
                         &c,
@@ -1891,6 +1912,37 @@ mod tests {
         bad_stores.insert("stores".into(), json!(["not-a-map"]));
         let err = router.resolve_for_turn(None, Some(&bad_stores), StoreAccessKind::Read).err().unwrap();
         assert!(err.contains("permission denied"), "{err}");
+    }
+
+    /// The lead shares the dispatcher's principal, so the namespace rule alone would let it write
+    /// its own check record. The tools must refuse.
+    #[tokio::test]
+    async fn agent_tools_cannot_write_system_records() {
+        let (router, personal, _, _) = three_store_router();
+        let lead = Caller::new("agent:lead");
+        let id = "state:agent:lead:swarm.check_run.task-1";
+        let put = json!({ "PutNode": { "id": id, "tags": ["state"], "owner": "", "body": {} } });
+        let real = personal
+            .node_put(
+                &lead,
+                NodePutReq { id: Some(id.into()), body: json!({ "passed": false }), ..Default::default() },
+            )
+            .unwrap();
+        for (tool, args) in [
+            ("node_put", json!({ "id": id, "body": { "passed": true } })),
+            ("node_put", json!({ "id": format!(" {id} "), "body": { "passed": true } })),
+            ("node_tag", json!({ "id": id, "tags": ["x"] })),
+            ("node_untag", json!({ "id": id, "tags": ["state"] })),
+            ("node_delete", json!({ "id": id })),
+            ("tags_apply", json!({ "node_id": id, "add": ["x"] })),
+            ("commit", json!({ "ops": [put] })),
+            ("commit", json!({ "ops": [{ "DeleteNode": { "id": id, "actor": "" } }] })),
+        ] {
+            let res = router.clone().invoke_tool(tool, args, 1).await;
+            let err = res.expect("known tool").expect_err(tool);
+            assert!(err.contains("written only by the system"), "{tool}: {err}");
+        }
+        assert_eq!(personal.node_get(id).unwrap().unwrap().version, real.version);
     }
 
     #[tokio::test]

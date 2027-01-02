@@ -77,6 +77,8 @@ mod store_rules;
 #[cfg(all(test, feature = "store"))]
 pub(crate) mod test_store_host;
 #[cfg(feature = "store")]
+pub mod task_checks;
+#[cfg(feature = "store")]
 pub mod task_dispatch;
 #[cfg(feature = "store")]
 mod tool_access_wait;

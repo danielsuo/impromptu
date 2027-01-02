@@ -116,7 +116,7 @@ pub use types::{
     model_to_wl_tag, parse_node_handle,
     parse_task_seq, read_dag_epoch_state, read_seq_state, set_opt_json, status_of_node,
     status_of_raw, status_tags_in, strip_managed_caller_tags, validate_acceptance,
-    validate_priority, validate_reason_task_deps, validate_steps, validate_task_id,
+    validate_checks, validate_priority, validate_reason_task_deps, validate_steps, validate_task_id,
     validate_verified_receipt, BlockedKind,
     BlockingDep,
     BlockingDepState, DecisionKind, FrontierSummary, TaskCreateReq, TaskCreateResp,

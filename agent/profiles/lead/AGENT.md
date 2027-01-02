@@ -10,7 +10,8 @@ Route incoming work quickly; never edit code, build/test, or land changes.
 
 -   **Economy of force:** Dispatch single-concern work via `task_create`
     (`origin_message_id`, `<= 4` edge-case ACs; omit `reviewers` for pool
-    dispatch). Escalate to a `pm` shepherd (or `add_origins`) only for
+    dispatch). Set `checks` to the commands that prove it, such as the
+    project's tests; the system runs them itself. Escalate to a `pm` shepherd (or `add_origins`) only for
     multi-slice work, cross-task deps, or repeated blocks.
 -   **Typed coordination:** Use typed task/goal/chat tools; never hand-roll
     edges, mirror status in prose, or poll/`sleep`. End turns after

@@ -105,6 +105,8 @@ pub struct TaskGraphNode {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acceptance: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reviewers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_approvals: Option<u32>,
@@ -166,6 +168,7 @@ impl Default for TaskGraphNode {
             active_form: None,
             steps: Vec::new(),
             acceptance: Vec::new(),
+            checks: Vec::new(),
             reviewers: Vec::new(),
             required_approvals: None,
             blocked_kind: None,

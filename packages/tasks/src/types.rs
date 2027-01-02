@@ -73,6 +73,8 @@ pub const METHOD_TASKS_MIGRATE: &str = "tasks/migrate";
 pub const MAX_TASK_DEPTH: usize = 8;
 pub const MAX_TASK_TITLE_CHARS: usize = 160;
 pub const MAX_TASK_SUMMARY_CHARS: usize = 1024;
+pub const MAX_TASK_CHECKS: usize = 10;
+pub const MAX_TASK_CHECK_CHARS: usize = 2_000;
 pub const MAX_TASK_DESCRIPTION_CHARS: usize = 65_536;
 pub const MAX_ACTIVE_FORM_CHARS: usize = 160;
 pub const MAX_TASK_STEPS: usize = 20;
@@ -1686,6 +1688,31 @@ pub fn validate_acceptance(items: &[String]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// Validates `checks`. Each command is kept exactly as written apart from outer whitespace, because
+/// whitespace inside a shell command can matter.
+pub fn validate_checks(items: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(items.len());
+    for raw in items {
+        let cmd = raw.trim();
+        if cmd.is_empty() {
+            return Err("checks: commands must not be empty".into());
+        }
+        if cmd.chars().any(|c| c.is_control() && c != '\t') {
+            return Err("checks: each command must be a single line without control characters".into());
+        }
+        if cmd.chars().count() > MAX_TASK_CHECK_CHARS {
+            return Err(format!("checks: a command is over {MAX_TASK_CHECK_CHARS} characters"));
+        }
+        if !out.iter().any(|c| c == cmd) {
+            out.push(cmd.to_string());
+        }
+    }
+    if out.len() > MAX_TASK_CHECKS {
+        return Err(format!("checks: at most {MAX_TASK_CHECKS} commands are allowed"));
+    }
+    Ok(out)
+}
+
 pub fn read_seq_state(node: Option<&Node>) -> (u64, u64, Option<String>) {
     match node.filter(|n| !n.deleted) {
         Some(n) => {
@@ -1840,6 +1867,9 @@ pub struct TaskView {
     pub superseded_by: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acceptance: Vec<String>,
+    /// Commands the system runs itself before the task can finish.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1944,6 +1974,10 @@ pub struct TaskCreateReq {
     pub origins: Vec<String>,
     #[serde(default, deserialize_with = "de_null_vec")]
     pub acceptance: Vec<String>,
+    /// Shell commands the system runs itself, in the worker's workspace, after the worker hands
+    /// the task off. Every one must exit 0 before the task can be reviewed or finished.
+    #[serde(default, deserialize_with = "de_null_vec")]
+    pub checks: Vec<String>,
     #[serde(default, deserialize_with = "de_null_vec")]
     #[schemars(schema_with = "schema_task_steps")]
     pub steps: Vec<String>,
@@ -2142,6 +2176,11 @@ pub struct TaskUpdateReq {
     pub depends_on: Option<Vec<String>>,
     #[serde(default)]
     pub acceptance: Option<Vec<String>>,
+    /// Shell commands the system runs itself, in the worker's workspace, after the worker hands
+    /// the task off. Every one must exit 0 before the task can be reviewed or finished.
+    /// The assigned worker can't change these. Pass `[]` to clear.
+    #[serde(default)]
+    pub checks: Option<Vec<String>>,
     #[serde(default)]
     #[schemars(schema_with = "schema_task_steps")]
     pub steps: Option<Vec<String>>,

@@ -14,7 +14,7 @@ use crate::schema::{
 use crate::types::{
     build_dag_epoch_bump, build_seq_put_op, clean_multiline, clean_single_line, has_tag,
     model_to_wl_tag, parse_node_handle, parse_task_seq, read_seq_state,
-    strip_managed_caller_tags_for_store, validate_acceptance, validate_external_hold,
+    strip_managed_caller_tags_for_store, validate_acceptance, validate_checks, validate_external_hold,
     validate_priority, validate_reason_task_deps, validate_steps, validate_task_id, BlockedKind,
     ParentLock,
     TaskCreateReq, TaskCreateResp, TaskStatus, EVENT_TASK_CREATED, MAX_ACTIVE_FORM_CHARS,
@@ -329,6 +329,7 @@ pub fn plan_create_in_store(
     let status = req.status.unwrap_or(TaskStatus::Todo);
     let priority = validate_priority(req.priority)?;
     let acceptance = validate_acceptance(&req.acceptance)?;
+    let checks = validate_checks(&req.checks)?;
     let steps = validate_steps(&req.steps)?;
     let active_form = match req.active_form.as_deref() {
         Some(s) if !s.trim().is_empty() => {
@@ -647,6 +648,9 @@ pub fn plan_create_in_store(
     }
     if !acceptance.is_empty() {
         body_obj.insert("acceptance".into(), json!(acceptance));
+    }
+    if !checks.is_empty() {
+        body_obj.insert("checks".into(), json!(checks));
     }
     if !steps.is_empty() {
         body_obj.insert("steps".into(), json!(steps));

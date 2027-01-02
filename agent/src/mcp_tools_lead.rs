@@ -186,6 +186,7 @@ pub(crate) fn exec_task_create(ctx: &McpCallContext, args: &Value) -> Result<Val
         }
     }
     let acceptance = opt_str_vec(args.get("acceptance"));
+    let checks = dedup_preserve(opt_str_vec(args.get("checks")));
     let file_scopes = dedup_preserve(opt_str_vec(args.get("file_scopes")));
     let id = format!("task-{}", &generate_store_uid()?[..12]);
     let mut tags = vec![
@@ -230,6 +231,9 @@ pub(crate) fn exec_task_create(ctx: &McpCallContext, args: &Value) -> Result<Val
     }
     if !acceptance.is_empty() {
         body.insert("acceptance".into(), json!(acceptance));
+    }
+    if !checks.is_empty() {
+        body.insert("checks".into(), json!(checks));
     }
     if !file_scopes.is_empty() {
         body.insert("file_scopes".into(), json!(file_scopes));
@@ -434,6 +438,12 @@ pub(super) fn task_tool_specs() -> Vec<McpToolSpec> {
                     "origin_message_id": { "type": ["string", "null"] },
                     "parent_id": { "type": ["string", "null"] },
                     "acceptance": { "type": ["array", "null"], "items": { "type": "string", "minLength": 1 } },
+                    "checks": {
+                        "type": ["array", "null"],
+                        "maxItems": 10,
+                        "items": { "type": "string", "minLength": 1, "maxLength": 2000 },
+                        "description": "Shell commands that prove the task works, such as the project's own test command. The system runs them itself in the worker's workspace after hand-off, and every one must exit 0 before review or done. Leave empty only when nothing can be run."
+                    },
                     "file_scopes": { "type": ["array", "null"], "items": { "type": "string", "minLength": 1 } },
                     "depends_on": { "type": ["array", "null"], "items": { "type": "string", "minLength": 1 } },
                     "tags": { "type": ["array", "null"], "items": { "type": "string", "minLength": 1 } }
@@ -462,6 +472,12 @@ pub(super) fn task_tool_specs() -> Vec<McpToolSpec> {
                     "origin_message_id": { "type": ["string", "null"] },
                     "parent_id": { "type": ["string", "null"] },
                     "acceptance": { "type": ["array", "null"], "items": { "type": "string", "minLength": 1 } },
+                    "checks": {
+                        "type": ["array", "null"],
+                        "maxItems": 10,
+                        "items": { "type": "string", "minLength": 1, "maxLength": 2000 },
+                        "description": "Shell commands that prove the task works, such as the project's own test command. The system runs them itself in the worker's workspace after hand-off, and every one must exit 0 before review or done. Leave empty only when nothing can be run."
+                    },
                     "file_scopes": { "type": ["array", "null"], "items": { "type": "string", "minLength": 1 } },
                     "depends_on": { "type": ["array", "null"], "items": { "type": "string", "minLength": 1 } },
                     "expected_version": { "type": ["integer", "null"], "minimum": 0 }
@@ -544,6 +560,10 @@ pub(super) fn task_tool_specs() -> Vec<McpToolSpec> {
                     }
                     if matches!(args.get("acceptance"), Some(Value::Array(_))) {
                         obj.insert("acceptance".into(), json!(opt_str_vec(args.get("acceptance"))));
+                    }
+                    if matches!(args.get("checks"), Some(Value::Array(_))) {
+                        let checks = dedup_preserve(opt_str_vec(args.get("checks")));
+                        obj.insert("checks".into(), json!(checks));
                     }
                     if matches!(args.get("file_scopes"), Some(Value::Array(_))) {
                         obj.insert(

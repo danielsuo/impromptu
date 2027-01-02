@@ -321,6 +321,7 @@ relates_to = { type = ["array", "null"], default = [], items = { type = "string"
 origin_message_id = { type = ["string", "null"] }
 origins = { type = ["array", "null"], default = [], items = { type = "string" } }
 acceptance = { type = ["array", "null"], default = [], items = { type = "string" } }
+checks = { type = ["array", "null"], default = [], maxItems = 10, items = { type = "string", minLength = 1, maxLength = 2000 }, description = "Shell commands that prove the task works, such as the project's own test command. The system runs them itself in the worker's workspace after hand-off, and every one must exit 0 before review or done. Leave empty only when nothing can be run." }
 steps = { type = ["array", "null"], default = [], maxItems = 20, items = { type = "string", maxLength = 200 } }
 active_form = { type = ["string", "null"], maxLength = 160 }
 blocked_kind = { anyOf = [{ type = "string", enum = ["dependency", "external", "parked", "owner"] }, { type = "null" }] }
@@ -364,6 +365,7 @@ add_tags = { type = ["array", "null"], default = [], items = { type = "string" }
 remove_tags = { type = ["array", "null"], default = [], items = { type = "string" } }
 depends_on = { type = ["array", "null"], items = { type = "string" } }
 acceptance = { type = ["array", "null"], items = { type = "string" } }
+checks = { type = ["array", "null"], maxItems = 10, items = { type = "string", minLength = 1, maxLength = 2000 }, description = "Shell commands that prove the task works, such as the project's own test command. The system runs them itself in the worker's workspace after hand-off, and every one must exit 0 before review or done. Leave empty only when nothing can be run." }
 steps = { type = ["array", "null"], maxItems = 20, items = { type = "string", maxLength = 200 } }
 active_form = { type = ["string", "null"], maxLength = 160 }
 blocked_kind = { anyOf = [{ type = "string", enum = ["dependency", "external", "parked", "owner"] }, { type = "null" }] }

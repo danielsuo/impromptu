@@ -41,6 +41,7 @@ workspace_mode = "isolated"
 [swarm.pools.worker.workspace]
 backend = "tempdir"
 source_cwd = "{src}"
+fork = true
 
 [swarm.pools.reviewer]
 lifecycle = "scoped"
@@ -159,7 +160,7 @@ def main():
         post_message(ready["store_url"], token, prompt)
         task, history = watch(db, args, out / "result")
         record = {"message": prompt, "task": task, "status_history": history}
-        record["check_run"] = (db.nodes(f"state:store:check_run.{task['id']}") or [None])[-1] if task else None
+        record["check_run"] = (db.nodes(f"state:agent:lead:swarm.check_run.{task['id']}") or [None])[-1] if task else None
         (out / "run.json").write_text(json.dumps(record, indent=1), encoding="utf-8")
     finally:
         subprocess.run(imp + ["down"], cwd=project, env=env, capture_output=True, timeout=60)

@@ -53,6 +53,9 @@ fn check_not_reserved_node(tags: &[String], existing: Option<&Node>) -> Result<(
 }
 
 fn check_not_reserved_node_id(id: &str) -> Result<(), String> {
+    if impromptu_core::state::is_system_record_state_id(id) {
+        return Err(format!("permission denied: '{id}' is written only by the system"));
+    }
     if crate::permission_policy::is_permission_rules_node_id(id) {
         return Err(format!(
             "permission denied: reserved policy node '{id}' cannot be mutated via generic store tool"

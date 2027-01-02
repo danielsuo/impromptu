@@ -347,7 +347,12 @@ existing `node_query`, `tags_query(prefix="waiting:")`, `TagPredicate`, and
     (`<= 1024` chars, optional), `description`, `status`, `priority` (`0..=4`,
     default `2`), `created_by`, `created_ms`, `updated_at_ms`,
     `stage_entered_ms` (falls back to `updated_at_ms`), `completed_at_ms` (set
-    on transition to `done`), `channel`, `acceptance`, `steps`, `active_form`,
+    on transition to `done`), `channel`, `acceptance`, `checks` (shell commands
+    `TaskDispatcher` runs itself in the worker's workspace after hand-off and
+    records at `state:<dispatcher>:swarm.check_run.<task_id>`; `ReviewGate`
+    refuses `approved` / `done` without a current pass unless a person
+    overrides, and a worker-written `verified_receipt` never counts), `steps`,
+    `active_form`,
     `active_form_at_ms`, `blocked_kind`
     (`dependency | external | parked | owner`, where an owner hold also sets
     `waiting:human:<id>` via `set_waiting_on` when `swarm` is active),

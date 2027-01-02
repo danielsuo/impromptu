@@ -1415,6 +1415,17 @@ pub fn is_owner_writable_store_state_id(id: &str) -> bool {
             .any(|k| k.target_id == clean)
 }
 
+/// Key prefix of the record the task dispatcher writes after it runs a task's declared checks.
+pub const STATE_CHECK_RUN_KEY_PREFIX: &str = "swarm.check_run.";
+
+/// Returns `true` for `state:<actor>:*` records of what the system itself observed. Agent-facing
+/// write tools must refuse these ids, or an agent sharing the recorder's principal could write its
+/// own evidence.
+pub fn is_system_record_state_id(id: &str) -> bool {
+    let id = id.trim();
+    id.starts_with("state:") && id.contains(&format!(":{STATE_CHECK_RUN_KEY_PREFIX}"))
+}
+
 fn is_non_empty_json_body(v: &Value) -> bool {
     match v {
         Value::Null => false,
