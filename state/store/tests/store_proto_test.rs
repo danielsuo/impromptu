@@ -468,12 +468,13 @@ async fn commit_hooks_before_veto_cas_overlay_after_nest_depth_sync_and_cursor_r
 
     // 4. Distributed multi-writer backend runs `.before` lock-free and retries <= 3 times on
     //    recorded-precondition CAS contention, then fails with `PreconditionFailed` when exceeded.
-    struct ContendedDistributed {
+    struct ContendedBackend {
         inner: MemoryBackend,
+        distributed: bool,
         inject_conflicts: AtomicUsize,
         commit_calls: AtomicUsize,
     }
-    impl StoreBackend for ContendedDistributed {
+    impl StoreBackend for ContendedBackend {
         fn read(&self, q: StoreRead) -> Result<StoreReadResult, String> {
             self.inner.read(q)
         }
@@ -511,39 +512,39 @@ async fn commit_hooks_before_veto_cas_overlay_after_nest_depth_sync_and_cursor_r
             self.inner.now_ms()
         }
         fn is_distributed(&self) -> bool {
-            true
+            self.distributed
         }
         fn advance_after_cursor(&self, seq: u64) -> Result<u64, String> {
             self.inner.advance_after_cursor(seq)
         }
     }
 
-    let dist_backend = Arc::new(ContendedDistributed {
+    let dist_backend = Arc::new(ContendedBackend {
         inner: MemoryBackend::new(),
+        distributed: true,
         inject_conflicts: AtomicUsize::new(2),
         commit_calls: AtomicUsize::new(0),
     });
     let dist_store = Store::from_backend(dist_backend.clone());
-    dist_store
-        .mutate_hook_context(|ctx| {
-            ctx.func(Func::on(
-                "cas_reader",
-                [EVENT_STORE_COMMIT_BEFORE],
-                |_inp, state| async move {
-                    let st = state.unwrap();
-                    let v = st("node:shared".into())
-                        .await?
-                        .and_then(|n| n.get("version").and_then(|x| x.as_u64()))
-                        .unwrap_or(0);
-                    let mut out = Output::default();
-                    out.state_patch
-                        .insert("observed_shared_v".into(), Some(json!({ "v": v })));
-                    Ok(out)
-                },
-            ));
-            Ok(())
-        })
-        .unwrap();
+    let add_cas_reader = |ctx: &mut impromptu_core::Context| {
+        ctx.func(Func::on(
+            "cas_reader",
+            [EVENT_STORE_COMMIT_BEFORE],
+            |_inp, state| async move {
+                let st = state.unwrap();
+                let v = st("node:shared".into())
+                    .await?
+                    .and_then(|n| n.get("version").and_then(|x| x.as_u64()))
+                    .unwrap_or(0);
+                let mut out = Output::default();
+                out.state_patch
+                    .insert("observed_shared_v".into(), Some(json!({ "v": v })));
+                Ok(out)
+            },
+        ));
+        Ok(())
+    };
+    dist_store.mutate_hook_context(add_cas_reader).unwrap();
     // 2 conflicts -> succeeds on attempt 3 (`MAX_DISTRIBUTED_BEFORE_RETRIES == 3`).
     dist_store
         .commit_async_as(
@@ -594,6 +595,37 @@ async fn commit_hooks_before_veto_cas_overlay_after_nest_depth_sync_and_cursor_r
         dist_backend.commit_calls.load(Ordering::SeqCst),
         MAX_DISTRIBUTED_BEFORE_RETRIES
     );
+
+    // 5. A local backend retries the same way: another store on it can bypass this store's gate.
+    let local_backend = Arc::new(ContendedBackend {
+        inner: MemoryBackend::new(),
+        distributed: false,
+        inject_conflicts: AtomicUsize::new(1),
+        commit_calls: AtomicUsize::new(0),
+    });
+    let local_store = Store::from_backend(local_backend.clone());
+    local_store.mutate_hook_context(add_cas_reader).unwrap();
+    let put = |id: &str| CommitOp::PutNode {
+        id: Some(id.into()),
+        tags: vec!["task".into()],
+        owner: worker.principal.clone(),
+        body: json!({}),
+    };
+    local_store.commit_async_as(&worker, &[], &[put("l-ok")]).await.unwrap();
+    assert_eq!(local_backend.commit_calls.load(Ordering::SeqCst), 2);
+
+    // A conflict on the caller's own precondition is returned at once, never retried.
+    local_backend.commit_calls.store(0, Ordering::SeqCst);
+    let own_conflict = local_store
+        .commit_async_as(
+            &worker,
+            &[Precondition::NodeVersion { id: "l-ok".into(), expected: 0 }],
+            &[put("l-ok")],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(own_conflict, CommitError::PreconditionFailed(_)));
+    assert_eq!(local_backend.commit_calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -2123,7 +2155,22 @@ async fn s0a1_table_version_recording_and_explicit_precedence() {
         ]
     );
 
-    // Concurrent mutation of versioned row fails with PreconditionFailed.
+    // Expected table versions sent to the backend, per commit attempt.
+    let attempt_tbl_versions = || -> Vec<Vec<u64>> {
+        let seen = spy.seen_pre.lock().unwrap();
+        seen.iter()
+            .map(|pre| {
+                pre.iter()
+                    .filter_map(|p| match p {
+                        Precondition::TableVersion { expected, .. } => Some(*expected),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+
+    // A concurrent mutation of a versioned row trips the recorded pin; the retry re-reads the row.
     *keys.lock().unwrap() = vec!["table:kv_ver?pk=k1".into()];
     *after_read.lock().unwrap() = Some(Box::new(|b| {
         b.commit(
@@ -2141,14 +2188,12 @@ async fn s0a1_table_version_recording_and_explicit_precedence() {
         )
         .unwrap();
     }));
-    let err = store
-        .commit_async_with_meta(&w1, &[], &[ping()], CommitMeta::default())
-        .await
-        .unwrap_err();
-    assert!(matches!(err, CommitError::PreconditionFailed(_)), "got {err:?}");
+    spy.seen_pre.lock().unwrap().clear();
+    store.commit_async_with_meta(&w1, &[], &[ping()], CommitMeta::default()).await.unwrap();
+    assert_eq!(attempt_tbl_versions(), vec![vec![1], vec![2]]);
 
     // Concurrent insert on absent row (versioned & unversioned) trips recorded `expected: 0`.
-    for tbl in ["kv_ver", "kv_unver"] {
+    for (tbl, retried) in [("kv_ver", vec![1]), ("kv_unver", vec![])] {
         *keys.lock().unwrap() = vec![format!("table:{tbl}?pk=new1")];
         *after_read.lock().unwrap() = Some(Box::new(move |b| {
             b.commit(
@@ -2166,11 +2211,9 @@ async fn s0a1_table_version_recording_and_explicit_precedence() {
             )
             .unwrap();
         }));
-        let err = store
-            .commit_async_with_meta(&w1, &[], &[ping()], CommitMeta::default())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, CommitError::PreconditionFailed(_)), "{tbl}: {err:?}");
+        spy.seen_pre.lock().unwrap().clear();
+        store.commit_async_with_meta(&w1, &[], &[ping()], CommitMeta::default()).await.unwrap();
+        assert_eq!(attempt_tbl_versions(), vec![vec![0], retried], "{tbl}");
     }
 
     // Explicit caller TableVersion stays first (and reports its conflict first),

@@ -639,26 +639,34 @@ describe('M2.1 @imp/core/prefetch speculative prefetch scheduler', () => {
       assert.equal(s1.stats().inFlight, 1);
       assert.equal(s2.stats().queued, 1);
 
-      // Cancel g1: AbortController aborts synchronously (< 1 ms) and immediately unblocks g2.
-      let abortElapsedMs = Infinity;
-      const t0 = performance.now();
-      signals.get('g1')!.addEventListener('abort', () => {
-        abortElapsedMs = performance.now() - t0;
-      });
+      // Cancel g1: AbortController aborts synchronously and immediately unblocks g2.
+      let abortedInsideCancel = false;
+      signals.get('g1')!.addEventListener('abort', () => { abortedInsideCancel = true; });
       assert.equal(s1.cancel('g1'), true);
+      assert.equal(abortedInsideCancel, true);
       assert.equal(signals.get('g1')!.aborted, true);
-      assert.ok(
-        abortElapsedMs < 1,
-        `AbortController latency ${abortElapsedMs.toFixed(3)} ms >= 1 ms`,
-      );
       assert.equal(s1.stats().aborted, 1);
       assert.deepEqual(started, ['g1', 'g2']);
 
-      // Route-change cancel() (no key) aborts all in-flight and queued jobs in < 1 ms.
-      const t1 = performance.now();
+      // Route-change cancel() (no key) aborts all in-flight and queued jobs.
       assert.equal(s2.cancel(), true);
-      assert.ok(performance.now() - t1 < 1);
       assert.equal(signals.get('g2')!.aborted, true);
+
+      // Both cancel forms take < 1 ms. The best of several samples measures the code, not a
+      // pause of a busy test machine.
+      for (const key of ['lat', undefined]) {
+        let bestMs = Infinity;
+        for (let i = 0; i < 20; i++) {
+          assert.equal(s1.lookahead('lat', mkLoader('lat')), true);
+          const sig = signals.get('lat')!;
+          assert.equal(sig.aborted, false);
+          const t0 = performance.now();
+          assert.equal(s1.cancel(key), true);
+          bestMs = Math.min(bestMs, performance.now() - t0);
+          assert.equal(sig.aborted, true);
+        }
+        assert.ok(bestMs < 1, `cancel(${key ?? ''}) latency ${bestMs.toFixed(3)} ms >= 1 ms`);
+      }
     } finally {
       s1.dispose();
       s2.dispose();

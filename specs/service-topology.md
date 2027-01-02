@@ -1005,9 +1005,9 @@ read-recording, write-overlay `StateFn`, (2) atomic `backend.commit_with_meta`
 merging recorded `NodeVersion`/`EdgeExists` preconditions, and (3)
 `store.commit.after` with monotonic `advance_after_cursor`. When
 `backend.is_distributed()` is `true` (as in `PostgresBackend`,
-`backend.rs:1070`), step 1 skips the local `commit_gate` mutex and retries up
-to `MAX_DISTRIBUTED_BEFORE_RETRIES = 3` on recorded-read CAS conflicts
-(`DEFAULT_MAX_COMMIT_DEPTH = 16`).
+`backend.rs:1070`), step 1 skips the local `commit_gate` mutex. Every backend
+retries up to `MAX_DISTRIBUTED_BEFORE_RETRIES = 3` on recorded-read CAS
+conflicts (`DEFAULT_MAX_COMMIT_DEPTH = 16`).
 
 At `HEAD`, however, several invariants live **outside** `StoreHooks` and would
 be bypassed if untrusted browsers or agents hit raw `POST /api/v1/commit`:

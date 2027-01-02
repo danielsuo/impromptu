@@ -1511,6 +1511,13 @@ done
     bin
 }
 
+/// Replaces a file the live supervisor is polling, so it can never read a half-written one.
+fn replace_file(path: &std::path::Path, contents: String) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, contents)?;
+    fs::rename(&tmp, path)
+}
+
 fn set_plugin_secret_stdin(
     imp_bin: &Path,
     dirs: (&Path, &Path, &Path, &Path),
@@ -1680,7 +1687,7 @@ async fn imp_up_agent_runtime_lead_handles_ui_message_wake_rotates_secret_and_st
     let lead_pid_sec1 = wait_for_new_ready_lead_pid(&sock, lead_pid1, Duration::from_secs(20)).await;
     assert!(!pid_is_alive(lead_pid1), "old lead pid {lead_pid1} leaked after secret set");
 
-    fs::write(
+    replace_file(
         &cfg_path,
         format!(
             "[plugins.claude]\nenabled = true\nbinary_path = \"{}\"\ncredential_mode = \"api_key\"\n",
@@ -1710,7 +1717,7 @@ async fn imp_up_agent_runtime_lead_handles_ui_message_wake_rotates_secret_and_st
 
     // Unrelated sibling secret + sibling toggle must NOT churn the live lead PID.
     set_plugin_secret_stdin(&imp_bin, dirs, "codex", "OPENAI_API_KEY", "test-codex-sibling-e2e");
-    fs::write(
+    replace_file(
         &cfg_path,
         format!(
             "[plugins.claude]\nenabled = true\nbinary_path = \"{}\"\ncredential_mode = \"api_key\"\n\n[plugins.codex]\nenabled = false\n",
@@ -1756,35 +1763,41 @@ async fn imp_up_agent_runtime_lead_handles_ui_message_wake_rotates_secret_and_st
     let create_txt = create_resp.text().await.unwrap();
     assert_eq!(create_st, StatusCode::OK, "create agent failed: {create_txt}");
 
-    let lead_ver = {
-        let store = impromptu::supervise::open_sqlite_store_at(&store_path, true)
+    let store = impromptu::supervise::open_sqlite_store_at(&store_path, true).await.unwrap();
+    let worker = store.node_get("agent:worker-ui-1").unwrap().expect("worker-ui-1");
+    assert_eq!(worker.body.pointer("/spec/model").and_then(Value::as_str), Some("claude/sonnet"));
+    assert!(!worker.tags.iter().any(|t| t == "offline"));
+    // The live lead also writes `agent:lead`, so re-read the version after a CAS conflict.
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let lead_ver = store.node_get("agent:lead").unwrap().expect("agent:lead").version;
+        let patch_resp = client
+            .post(format!("{ui_url}/stores/primary/api/v1/commit"))
+            .header("origin", &ui_url)
+            .header("sec-fetch-site", "same-origin")
+            .json(&serde_json::json!({
+                "client_op_id": format!("ui-patch-lead-7621-{attempt}"),
+                "preconditions": [{ "NodeVersion": { "id": "agent:lead", "expected": lead_ver } }],
+                "ops": [{
+                    "PatchNode": {
+                        "id": "agent:lead",
+                        "patch": { "spec": { "model": "claude/opus" }, "meta": { "model": "claude/opus" } }
+                    }
+                }]
+            }))
+            .send()
             .await
             .unwrap();
-        let worker = store.node_get("agent:worker-ui-1").unwrap().expect("worker-ui-1");
-        assert_eq!(worker.body.pointer("/spec/model").and_then(Value::as_str), Some("claude/sonnet"));
-        assert!(!worker.tags.iter().any(|t| t == "offline"));
-        store.node_get("agent:lead").unwrap().expect("agent:lead").version
-    };
-    let patch_resp = client
-        .post(format!("{ui_url}/stores/primary/api/v1/commit"))
-        .header("origin", &ui_url)
-        .header("sec-fetch-site", "same-origin")
-        .json(&serde_json::json!({
-            "client_op_id": "ui-patch-lead-7621",
-            "preconditions": [{ "NodeVersion": { "id": "agent:lead", "expected": lead_ver } }],
-            "ops": [{
-                "PatchNode": {
-                    "id": "agent:lead",
-                    "patch": { "spec": { "model": "claude/opus" }, "meta": { "model": "claude/opus" } }
-                }
-            }]
-        }))
-        .send()
-        .await
-        .unwrap();
-    let patch_st = patch_resp.status();
-    let patch_txt = patch_resp.text().await.unwrap();
-    assert_eq!(patch_st, StatusCode::OK, "patch agent:lead failed: {patch_txt}");
+        let patch_st = patch_resp.status();
+        let patch_txt = patch_resp.text().await.unwrap();
+        if patch_st == StatusCode::CONFLICT && attempt < 10 {
+            continue;
+        }
+        assert_eq!(patch_st, StatusCode::OK, "patch agent:lead failed: {patch_txt}");
+        break;
+    }
+    drop(store);
 
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
