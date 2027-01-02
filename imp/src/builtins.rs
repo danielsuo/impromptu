@@ -2913,6 +2913,8 @@ fn build_default_builtin_command_registry_with_services(
         impromptu_flywheel::register_flywheel_command_handlers(&mut reg, flywheel_rt)?;
     }
 
+    #[cfg(feature = "pkg-swarm")]
+    impromptu_swarm::register_swarm_command_handlers(&mut reg, cfg_path.clone())?;
     #[cfg(feature = "pkg-tasks")]
     impromptu_tasks::register_tasks_command_handlers(&mut reg)?;
     #[cfg(feature = "pkg-cos")]

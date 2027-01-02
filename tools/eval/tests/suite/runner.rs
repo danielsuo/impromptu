@@ -1,10 +1,11 @@
 //! Trial execution lifecycle, timeout/teardown, `env.exec`, and artifact contract tests.
 
-use crate::common::{cand, TestEnv};
+use crate::common::{cand, find_eval_binary, TestEnv};
 use impromptu_eval::{run_eval, EvalRecord, TaskKind};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 #[tokio::test]
 async fn lifecycle_runs_setup_candidate_grade_teardown_and_isolates_prompt() {
@@ -263,6 +264,43 @@ async fn rubric_and_grader_env_contract_exposes_kind_stdout_trajectory_and_rubri
     assert_eq!(fs::read_to_string(probe.join("code_env.txt")).unwrap(), "ok\n");
 }
 
+/// Graders run inside the trial workdir, so relative `--tasks`/`--out`/`--grid` paths (as in the
+/// README examples) must still reach them as usable paths.
+#[tokio::test]
+async fn relative_cli_paths_still_reach_grader_from_inside_workdir() {
+    let env = TestEnv::new();
+    let task_md = env.task(
+        "rel",
+        concat!(
+            "+++\nid = \"rel\"\nrubric = [\"r\"]\n",
+            "grade = \"\"\"grep -q hi \"$EVAL_CANDIDATE_STDOUT\" && test -f \"$EVAL_RUBRIC_FILE\" && ",
+            "test -f \"$EVAL_TASK_DIR/oracle.txt\" && ",
+            "echo '{\"criteria\":[{\"id\":\"intent\",\"passed\":true,\"score\":1.0}]}' > \"$EVAL_SCORE_FILE\"\"\"\"\n",
+            "+++\nSay hi.\n"
+        ),
+    );
+    fs::write(task_md.with_file_name("oracle.txt"), "x").unwrap();
+
+    for (flag, target) in [("--out", "./rel.jsonl"), ("--grid", "./rel_grid")] {
+        let out = Command::new(find_eval_binary())
+            .current_dir(env.tmp.path())
+            .args(["run", "--tasks", "./tasks", "--candidate", "c1=echo hi", flag, target])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{flag}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    let row = fs::read_to_string(env.tmp.path().join("rel.jsonl")).unwrap();
+    let cell =
+        fs::read_to_string(env.tmp.path().join("rel_grid/results/c1/rel/trial_1.json")).unwrap();
+    for raw in [row, cell] {
+        let rec: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(rec["passed"], true, "{rec}");
+        assert_eq!(rec["criteria"][0]["id"], "intent", "{rec}");
+        assert!(env.tmp.path().join(rec["artifact_dir"].as_str().unwrap()).is_dir(), "{rec}");
+    }
+}
+
 #[tokio::test]
 async fn candidate_env_is_cleared_and_cannot_spoof_runner_telemetry() {
     use crate::common::find_eval_binary;
@@ -292,8 +330,7 @@ async fn candidate_env_is_cleared_and_cannot_spoof_runner_telemetry() {
     let probe = env.mkdir("probe");
     let grid_dir = env.mkdir("grid");
     let tasks_dir = grid_dir.join("tasks");
-    let runner_ledger_line =
-        r#"{"event":"eval.telemetry","tokens_in":500,"tokens_cached":100,"tokens_out":80,"cost_usd":0.25,"turns":3}"#;
+    let runner_ledger_line = r#"{"event":"eval.telemetry","tokens_in":500,"tokens_cached":100,"tokens_out":80,"cost_usd":0.25,"turns":3}"#;
     crate::common::write_task(
         &tasks_dir,
         "iso-task",

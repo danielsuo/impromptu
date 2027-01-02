@@ -12,6 +12,7 @@ use crate::control::{
     ControlError, ControlFollowUp, ControlReq, TrainLane, POLICY_TASK_DISPATCH_PAUSE_ID,
     UNPARK_ALL_ONE_WAY_THRESHOLD,
 };
+use crate::health_findings::{handle_health_findings_triage, HealthFindingsTriageReq};
 use crate::health::{query_health_status, run_health_suites, HealthRunReq};
 use crate::promote_train::{
     plan_deduped_lead_alert, PromoteTrain, STATE_MERGE_TRAIN_KEY, STATE_PROMOTE_TRAIN_KEY,
@@ -46,6 +47,7 @@ pub const OP_FLYWHEEL_STATUS: &str = "flywheel.status";
 pub const OP_FLYWHEEL_CONTROL: &str = "flywheel.control";
 pub const OP_FLYWHEEL_HEALTH_RUN: &str = "flywheel.health.run";
 pub const OP_FLYWHEEL_TRIAGE: &str = "flywheel.triage";
+pub const OP_FLYWHEEL_HEALTH_FINDING_TRIAGE: &str = "flywheel.health.finding_triage";
 pub const HANDLER_FLYWHEEL_DECISION_ACTUATOR: &str = "flywheel.decision_actuator";
 
 const DEFAULT_DISPATCH_PAUSE_KEY: &str = "swarm.task_dispatch.pause";
@@ -738,6 +740,57 @@ impl CommandHandler for FlywheelTriageHandler {
                 ui_payload: None,
             };
             serde_json::to_value(out).map_err(|e| err_failed(format!("encode triage resp: {e}")))
+        })
+    }
+}
+
+/// `flywheel.health.finding_triage` (`DoorClass::TwoWay`, `specs/flywheel.md` §3.1): accepts,
+/// defers, or rejects health findings that have no triage binding yet. Accepting into an external
+/// executor needs the same pinned one-way approval as [`FlywheelTriageHandler`].
+pub struct FlywheelHealthFindingTriageHandler {
+    runtime: Arc<FlywheelCommandRuntime>,
+}
+
+impl CommandHandler for FlywheelHealthFindingTriageHandler {
+    fn op(&self) -> &str {
+        OP_FLYWHEEL_HEALTH_FINDING_TRIAGE
+    }
+
+    fn min_door(&self) -> DoorClass {
+        DoorClass::TwoWay
+    }
+
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a CommandContext,
+        params: Value,
+    ) -> RefFut<'a, AgentCommandResult> {
+        Box::pin(async move {
+            let op = OP_FLYWHEEL_HEALTH_FINDING_TRIAGE;
+            let ctx_store = resolve_command_backend(&ctx.store);
+            let cmd = load_and_verify_command(ctx_store.as_ref(), ctx, op, &params)?;
+            let req: HealthFindingsTriageReq =
+                serde_json::from_value(Value::Object(sanitize_transport_params(&params)?))
+                    .map_err(|e| err_invalid(format!("invalid {op} params: {e}")))?;
+            let cfg = self.runtime.config_snapshot();
+            let requires_one_way = req.action == TriageAction::Accept
+                && executor_requires_one_way(&cfg, req.executor.as_deref());
+            let caller = verify_human_or_one_way_caller(
+                ctx_store.as_ref(),
+                ctx,
+                &cmd,
+                op,
+                &params,
+                requires_one_way,
+            )?;
+            let store = ctx_store.clone();
+            tokio::task::spawn_blocking(move || {
+                handle_health_findings_triage(store.as_ref(), &caller, false, &cfg, &req)
+                    .map(|out| out.into_json(&cfg))
+                    .map_err(map_triage_err)
+            })
+            .await
+            .map_err(|e| err_failed(format!("{op} worker failed: {e}")))?
         })
     }
 }
@@ -1882,7 +1935,7 @@ pub fn register_flywheel_after_commit_with_runtime(
 }
 
 /// Registers all `flywheel.*` `CommandHandler`s (`flywheel.status`, `flywheel.control`,
-/// `flywheel.health.run`, `flywheel.triage`) on `registry`.
+/// `flywheel.health.run`, `flywheel.triage`, `flywheel.health.finding_triage`) on `registry`.
 pub fn register_flywheel_command_handlers(
     registry: &mut dyn CommandHandlerRegistry,
     runtime: Arc<FlywheelCommandRuntime>,
@@ -1896,7 +1949,10 @@ pub fn register_flywheel_command_handlers(
     registry.register(Arc::new(FlywheelHealthRunHandler {
         runtime: Arc::clone(&runtime),
     }))?;
-    registry.register(Arc::new(FlywheelTriageHandler { runtime }))?;
+    registry.register(Arc::new(FlywheelTriageHandler {
+        runtime: Arc::clone(&runtime),
+    }))?;
+    registry.register(Arc::new(FlywheelHealthFindingTriageHandler { runtime }))?;
     Ok(())
 }
 
