@@ -56,7 +56,7 @@ pub const DEMO_BASE_EPOCH_MS: i64 = 1_796_144_400_000;
 /// Human handle shown in Demo Mode (resolved to canonical single-user `human:owner` for writes).
 pub const DEMO_HUMAN_HANDLE: &str = "alex";
 const DEMO_CHANNEL: &str = "sudoku";
-const DEMO_OWNER_ID: &str = "human:owner";
+pub(crate) const DEMO_OWNER_ID: &str = "human:owner";
 /// Total timeline span of the seeded Sudoku narrative (`48 minutes`), ending at `DEMO_BASE_EPOCH_MS`.
 const DEMO_TIMELINE_SPAN_MS: i64 = 48 * 60_000;
 
@@ -172,9 +172,25 @@ pub fn register_demo_graph_schemas(reg: &mut GraphSchemaRegistry) -> Result<(), 
 }
 
 fn open_strict_seeded_store(path: &Path) -> Result<Arc<Store>, String> {
+    seed_owner_sqlite_path(path, DEMO_OWNER_ID)?;
     register_embedded_mobile_builtins();
     let store = open_store_path(path)?;
     Ok(Arc::new(store))
+}
+
+/// Seeds `principal` as an active `owner` row in the local SQLite store at `path`
+/// before opening it through the in-process `impromptu-store` RPC server
+/// (works uniformly with both unified `impromptu_store/sqlite` and split
+/// `--cfg=split_store_sqlite` builds with zero child-process spawning).
+pub fn seed_owner_sqlite_path(path: &Path, principal: &str) -> Result<(), String> {
+    #[cfg(not(split_store_sqlite))]
+    {
+        impromptu_store::seed_store_owner_path(path, principal)
+    }
+    #[cfg(split_store_sqlite)]
+    {
+        impromptu_store_sqlite::seed_store_owner_path(path, principal)
+    }
 }
 
 /// Generates a fresh, compact, WAL-checkpointed `demo.sqlite` (and optional
@@ -1161,6 +1177,23 @@ fn normalize_seeded_timestamps(db_path: &Path) -> Result<(), String> {
                 .execute(params![ts, id])
                 .map_err(|e| format!("update edge {id}: {e}"))?;
         }
+    }
+
+    // Normalize the `store_members` ORM table (`seed_owner` stamps live `now_ms`) so
+    // zero live build-clock epochs remain in `demo.sqlite`.
+    let has_store_members_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'store_members')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("check store_members table: {e}"))?;
+    if has_store_members_table {
+        conn.execute(
+            "UPDATE store_members SET joined_at_ms = ?1, updated_at_ms = ?1, updated_at = ?1",
+            params![start_ms],
+        )
+        .map_err(|e| format!("normalize store_members timestamps: {e}"))?;
     }
 
     // Normalize the `models` ORM table (`state/store` names ORM tables `spec.name` directly

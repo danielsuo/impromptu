@@ -8,7 +8,7 @@
 use crate::bundle::{parse_semver, sha256_hex, write_atomic_file, UI_BUNDLE_MANIFEST_FILE};
 use crate::seed::{
     build_strict_demo_schema_registry, hydrate_demo_runtime_state, remove_sqlite_sidecars,
-    DEMO_HUMAN_HANDLE,
+    DEMO_OWNER_ID,
 };
 use impromptu_core::config::load_config_json;
 use impromptu_core::pkg::is_proto_segment;
@@ -1043,7 +1043,7 @@ impl EmbeddedDemoServer {
         let store = impromptu_store::open_store_path(&prepared.store_path)?;
         let instance_id = generate_instance_id()?;
         let auth = Arc::new(DigestTokenAuthBackend::new(instance_id));
-        let principal = Principal::parse(&format!("human:{DEMO_HUMAN_HANDLE}"))?;
+        let principal = Principal::parse(DEMO_OWNER_ID)?;
         auth.insert(&auth_token, TokenGrant::bearer(principal, AuthScope::Owner))?;
         let store_server = StoreHttpServer::from_store(store)
             .auth_backend(auth)

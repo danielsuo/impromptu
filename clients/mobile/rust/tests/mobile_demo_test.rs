@@ -244,6 +244,62 @@ fn seeded_sudoku_demo_store_is_compact_valid_and_deterministic() {
     assert!(!tmp.path().join("a/demo.sqlite-shm").exists());
     assert!(manifest_a_path.is_file());
     assert_eq!(verify_seeded_demo_store(&db_a).expect("verify a"), expected);
+
+    // Seeded `store_members` carries exactly S = 1 active owner (`human:owner`) with
+    // deterministic timestamps inside the 48m narrative window and zero build-clock leakage.
+    let read_members = |db_path: &Path| -> Vec<(String, String, String, i64, i64, i64)> {
+        let conn = rusqlite::Connection::open(db_path).expect("open seeded sqlite");
+        let mut stmt = conn
+            .prepare(
+                "SELECT principal, role, status, joined_at_ms, updated_at_ms, updated_at \
+                 FROM store_members ORDER BY principal ASC",
+            )
+            .expect("prepare store_members");
+        stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .expect("query store_members")
+        .map(|r| r.expect("member row"))
+        .collect()
+    };
+    let members_a = read_members(&db_a);
+    let members_b = read_members(&db_b);
+    assert_eq!(
+        members_a, members_b,
+        "store_members rows and timestamps must be deterministic across seeded DBs"
+    );
+    assert_eq!(members_a.len(), 1, "solo demo store must stay S = 1");
+    let (principal, role, status, joined_at_ms, updated_at_ms, updated_at) = &members_a[0];
+    assert_eq!(principal, "human:owner");
+    assert_eq!(role, "owner");
+    assert_eq!(status, "active");
+    let band_start = impromptu_mobile::DEMO_BASE_EPOCH_MS - 48 * 60_000;
+    let band_end = impromptu_mobile::DEMO_BASE_EPOCH_MS;
+    for (col, ts) in [
+        ("joined_at_ms", *joined_at_ms),
+        ("updated_at_ms", *updated_at_ms),
+        ("updated_at", *updated_at),
+    ] {
+        assert!(
+            (band_start..=band_end).contains(&ts),
+            "store_members.{col} ({ts}) must lie in [{band_start}, {band_end}]"
+        );
+    }
+
+    // Confirm S = 1 resolves as StoreProfile::Personal (never flipped to Shared).
+    let reopened = impromptu_store::open_store_path(&db_a).expect("reopen seeded demo store");
+    assert_eq!(
+        impromptu_store::adapter::try_resolve_store_profile(&reopened, true, false, None, None)
+            .expect("resolve store profile"),
+        impromptu_core::state::StoreProfile::Personal
+    );
 }
 
 #[test]
@@ -390,7 +446,7 @@ async fn embedded_demo_server_serves_real_ui_persists_mutations_and_resets_clean
         );
     }
 
-    // Authenticated principal is human:alex via imp_ui_auth cookie bridge.
+    // Authenticated principal is canonical single-user `human:owner` via imp_ui_auth cookie bridge.
     let auth_st: Value = client
         .get(format!("{}/stores/default/api/auth/status", s.base_url))
         .header("Cookie", &cookie)
@@ -402,7 +458,9 @@ async fn embedded_demo_server_serves_real_ui_persists_mutations_and_resets_clean
         .json()
         .await
         .expect("auth status json");
-    assert_eq!(auth_st["principal"], json!("human:alex"));
+    assert_eq!(auth_st["principal"], json!("human:owner"));
+    assert_eq!(auth_st["scope"], json!("owner"));
+    assert_eq!(auth_st["read_only"], json!(false));
 
     // Seeded Sudoku tasks (5 total) via Direct-Store /stores/default/api/v1/read.
     let read_tasks = |base: String, ck: String| {
@@ -1028,6 +1086,8 @@ async fn offline_demo_to_remote_host_isolation_and_http_ota_bundle_e2e() {
     let remote_auth_dir = tmp.path().join("remote_auth");
     fs::create_dir_all(&remote_store_dir).expect("mkdir remote_store");
     let remote_db = remote_store_dir.join("store.db");
+    impromptu_mobile::seed::seed_owner_sqlite_path(&remote_db, "human:owner")
+        .expect("seed remote owner");
     let remote_store = impromptu_store::open_store_path(&remote_db).expect("open remote store");
     remote_store
         .commit(
