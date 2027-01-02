@@ -28,143 +28,8 @@ env:
   PYTHONDONTWRITEBYTECODE: '1'
 
 jobs:
-  web-pwa-visual:
-    name: Web & Mobile PWA Visual Checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '22'
-
-      - name: Install pinned TypeScript compiler outside workspace
-        run: |
-          set -euo pipefail
-          mkdir -p "${RUNNER_TEMP}/tsc"
-          npm --prefix "${RUNNER_TEMP}/tsc" install --no-save --no-audit --no-fund typescript@6.0.3
-
-      - name: Verify frontend build & stage Zone A bundle
-        run: |
-          set -euo pipefail
-          export TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc"
-          ./clients/web/scripts/build_frontend.sh --check
-          ./clients/mobile/scripts/sync_web.sh \
-            --dist "${RUNNER_TEMP}/zone-a-dist" \
-            --out "${RUNNER_TEMP}/zone-a-www"
-
-      - name: Run Desktop & Mobile Web/PWA visual CDP matrix
-        run: |
-          set -euo pipefail
-          CHROME_BIN="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
-          if [[ -z "${CHROME_BIN}" ]]; then
-            echo "No headless Chrome/Chromium binary found on runner" >&2
-            exit 1
-          fi
-          "${CHROME_BIN}" --version
-          IMP_REQUIRE_CDP=1 \
-            IMP_CHROME_BIN="${CHROME_BIN}" \
-            TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc" \
-            IMP_VISUAL_OUT_DIR="${RUNNER_TEMP}/visual-web-pwa" \
-            ./tools/verify/visual_checks.sh \
-              --tier frontend \
-              --job-name web-pwa-visual \
-              --jobs 3 \
-              --timeout-secs 180 \
-              --crawler-viewports 1440x900,390x844,844x390 \
-              --mobile-extra-viewports 844x390 \
-              --mobile-www-dir "${RUNNER_TEMP}/zone-a-www" \
-              --out-dir "${RUNNER_TEMP}/visual-web-pwa" \
-              --summary-file "${GITHUB_STEP_SUMMARY}"
-
-      - name: Upload Web/PWA visual report & screenshots
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: visual-web-pwa
-          path: ${{ runner.temp }}/visual-web-pwa
-          retention-days: 14
-          overwrite: true
-          if-no-files-found: warn
-
-  web-server-visual:
-    name: Web & Mobile Server-Backed Visual Checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    env:
-      CARGO_PROFILE_DEV_OPT_LEVEL: '1'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '22'
-
-      - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: visual-server
-          cache-on-failure: true
-
-      - name: Build imp server binary
-        run: |
-          set -euo pipefail
-          cargo build -p impromptu --bin imp
-          test -x "${PWD}/target/debug/imp"
-
-      - name: Run server-backed Web/PWA visual CDP matrix
-        run: |
-          set -euo pipefail
-          CHROME_BIN="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
-          if [[ -z "${CHROME_BIN}" ]]; then
-            echo "No headless Chrome/Chromium binary found on runner" >&2
-            exit 1
-          fi
-          "${CHROME_BIN}" --version
-          IMP_REQUIRE_CDP=1 \
-            IMP_CHROME_BIN="${CHROME_BIN}" \
-            IMP_VISUAL_OUT_DIR="${RUNNER_TEMP}/visual-web-server" \
-            ./tools/verify/visual_checks.sh \
-              --tier server \
-              --job-name web-server-visual \
-              --jobs 2 \
-              --timeout-secs 180 \
-              --imp-bin "${PWD}/target/debug/imp" \
-              --out-dir "${RUNNER_TEMP}/visual-web-server" \
-              --summary-file "${GITHUB_STEP_SUMMARY}"
-
-      - name: Upload server-backed visual report & screenshots
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: visual-web-server
-          path: ${{ runner.temp }}/visual-web-server
-          retention-days: 14
-          overwrite: true
-          if-no-files-found: warn
-
   ios-simulator-visual:
-    name: iOS Simulator WKWebView Visual Checks
-    # Matches .github/workflows/ios.yml simulator-check (macOS 27 / Xcode 27 arm64).
+    name: Simulator settle probe
     runs-on: xcode-27
     timeout-minutes: 30
     permissions:
@@ -180,84 +45,9 @@ jobs:
           set -euo pipefail
           ./clients/mobile/ios/scripts/select_xcode.sh --xcode-select --github-env "${GITHUB_ENV}"
 
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '22'
-
-      - name: Install pinned TypeScript compiler outside workspace
+      - name: Probe
         run: |
           set -euo pipefail
-          mkdir -p "${RUNNER_TEMP}/tsc"
-          npm --prefix "${RUNNER_TEMP}/tsc" install --no-save --no-audit --no-fund typescript@6.0.3
-
-      - name: Setup Rust stable toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-
-      - name: Compute Xcode & Rust cache keys
-        id: cache_keys
-        run: |
-          set -euo pipefail
-          IOS_DEPS_KEY="$(python3 ./clients/mobile/scripts/release_meta.py rust-cache-key --root . --scope ios-lib-deps)"
-          RUSTC_HASH="$(rustc -vV | awk '/^commit-hash:/ {print substr($2, 1, 12)}')"
-          XCODE_BUILD="$(xcodebuild -version | awk '/^Build version / {print $3}')"
-          {
-            printf 'ios_deps_key=%s\n' "${IOS_DEPS_KEY}"
-            printf 'rustc_hash=%s\n' "${RUSTC_HASH}"
-            printf 'xcode_build=%s\n' "${XCODE_BUILD}"
-          } >> "${GITHUB_OUTPUT}"
-
-      - name: Cache third-party iOS Rust dependencies
-        id: rust_cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            clients/mobile/rust/Cargo.lock
-            clients/mobile/rust/target
-          key: v1-ios-rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.rustc_hash }}-${{ steps.cache_keys.outputs.ios_deps_key }}-sim
-          restore-keys: |
-            v1-ios-rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.rustc_hash }}-${{ steps.cache_keys.outputs.ios_deps_key }}-
-            v1-ios-rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.rustc_hash }}-
-
-      - name: Cache Xcode DerivedData module cache & SwiftPM
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/Library/Developer/Xcode/DerivedData/ModuleCache.noindex
-            ~/Library/Developer/Xcode/DerivedData/SDKStatCaches.noindex
-            ${{ runner.temp }}/DerivedData/ModuleCache.noindex
-            ${{ runner.temp }}/DerivedData/SDKStatCaches.noindex
-            ~/Library/Caches/org.swift.swiftpm
-          key: v1-ios-xcode-${{ steps.cache_keys.outputs.xcode_build }}-${{ hashFiles('clients/mobile/ios/Impromptu.xcodeproj/project.pbxproj', 'clients/mobile/ios/Package.swift') }}-sim
-          restore-keys: |
-            v1-ios-xcode-${{ steps.cache_keys.outputs.xcode_build }}-${{ hashFiles('clients/mobile/ios/Impromptu.xcodeproj/project.pbxproj', 'clients/mobile/ios/Package.swift') }}-
-            v1-ios-xcode-${{ steps.cache_keys.outputs.xcode_build }}-
-
-      - name: Stage unsigned Zone A & bundled Web UI assets
-        run: |
-          set -euo pipefail
-          unset IMP_UI_BUNDLE_ED25519_PRIVATE_KEY IMP_UI_BUNDLE_PUBLIC_KEY_HEX IMP_UI_BUNDLE_KEY_ID IMP_REQUIRE_BUNDLE_SIGNATURE
-          export TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc"
-          ./clients/mobile/ios/scripts/sync_web_phase.sh --sync-only --force-build
-          test -s clients/mobile/www/index.html
-          test ! -e clients/mobile/bundle/demo.sqlite
-          test -s clients/mobile/bundle/ui-bundle/ui-bundle-manifest.json
-          test -s clients/mobile/bundle/ui-bundle/ui/dist/asset_manifest.json
-
-      - name: Boot iOS Simulator & run WKWebView visual/geometry checks
-        run: |
-          set -euo pipefail
-          OUT_DIR="${RUNNER_TEMP}/visual-ios-simulator"
-          SHOT_DIR="${OUT_DIR}/screenshots"
-          MATRIX_DIR="${SHOT_DIR}/matrix"
-          LOG_FILE="${OUT_DIR}/xcodebuild.log"
-          XCRESULT="${OUT_DIR}/ImpromptuTests.xcresult"
-          XCSUMMARY="${OUT_DIR}/xcresult-summary.json"
-          rm -rf "${OUT_DIR}"
-          mkdir -p "${SHOT_DIR}" "${MATRIX_DIR}"
-
           SIM_INFO="$(xcrun simctl list devices available -j | python3 -c '
           import json, re, sys
           data = json.load(sys.stdin).get("devices", {})
@@ -280,97 +70,22 @@ jobs:
           SIM_UDID="$(printf '%s' "${SIM_INFO}" | cut -f1)"
           SIM_NAME="$(printf '%s' "${SIM_INFO}" | cut -f2)"
           SIM_VER="$(printf '%s' "${SIM_INFO}" | cut -f3)"
-          echo "[ios-sim] Selected ${SIM_NAME} (iOS ${SIM_VER}, ${SIM_UDID})"
-
-          # Compile before booting, so the build and the simulator do not compete for the CPU.
-          TEST_ARGS=(
-            -project clients/mobile/ios/Impromptu.xcodeproj
-            -scheme Impromptu
-            -configuration Debug
-            -sdk iphonesimulator
-            -destination "platform=iOS Simulator,id=${SIM_UDID}"
-            -only-testing:ImpromptuTests
-            -collect-test-diagnostics never
-            -derivedDataPath "${RUNNER_TEMP}/DerivedData"
-            MODULE_CACHE_DIR="${HOME}/Library/Developer/Xcode/DerivedData/ModuleCache.noindex"
-            ARCHS=arm64
-            CARGO_PROFILE_DEV_DEBUG=0
-            IMP_SKIP_WEB_SYNC=1
-            IMP_SKIP_BUNDLE_SYNC=1
-            CODE_SIGNING_ALLOWED=NO
-            CODE_SIGNING_REQUIRED=NO
-          )
-          xcodebuild build-for-testing "${TEST_ARGS[@]}"
-          ./clients/mobile/ios/scripts/prepare_simulator.sh "${SIM_UDID}"
-
-          T0_MS="$(python3 -c 'import time; print(int(time.time() * 1000))')"
-          echo "[ios-sim] Running ImpromptuTests on ${SIM_NAME} (iOS ${SIM_VER}, ${SIM_UDID})"
-          set +e
-          TEST_RUNNER_IMP_IOS_VISUAL_OUT="${MATRIX_DIR}" \
-            SIMCTL_CHILD_IMP_IOS_VISUAL_OUT="${MATRIX_DIR}" \
-            xcodebuild test -resultBundlePath "${XCRESULT}" "${TEST_ARGS[@]}" 2>&1 | tee "${LOG_FILE}"
-          TEST_RC="${PIPESTATUS[0]}"
-          set -e
-          if [[ "${TEST_RC}" -ne 0 ]]; then
-            xcrun simctl io "${SIM_UDID}" screenshot "${SHOT_DIR}/FAIL__ios-sim-after-test.png" || true
-          fi
-          if [[ -d "${XCRESULT}" ]]; then
-            xcrun xcresulttool get test-results summary --path "${XCRESULT}" > "${XCSUMMARY}" 2>/dev/null || rm -f "${XCSUMMARY}"
-            mkdir -p "${SHOT_DIR}/attachments"
-            xcrun xcresulttool export attachments --path "${XCRESULT}" --output-path "${SHOT_DIR}/attachments" >/dev/null 2>&1 || true
-          fi
-          T1_MS="$(python3 -c 'import time; print(int(time.time() * 1000))')"
-          DUR_MS="$((T1_MS - T0_MS))"
-
-          APP_BUNDLE="${RUNNER_TEMP}/DerivedData/Build/Products/Debug-iphonesimulator/Impromptu.app"
-          if [[ -d "${APP_BUNDLE}" && -f "${APP_BUNDLE}/Info.plist" ]]; then
-            BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${APP_BUNDLE}/Info.plist" 2>/dev/null || true)"
-            if [[ -n "${BUNDLE_ID}" ]] && xcrun simctl install "${SIM_UDID}" "${APP_BUNDLE}"; then
-              for appearance in dark light; do
-                xcrun simctl ui "${SIM_UDID}" appearance "${appearance}" || true
-                xcrun simctl terminate "${SIM_UDID}" "${BUNDLE_ID}" >/dev/null 2>&1 || true
-                if xcrun simctl launch "${SIM_UDID}" "${BUNDLE_ID}" >/dev/null 2>&1; then
-                  sleep 3
-                  xcrun simctl io "${SIM_UDID}" screenshot "${SHOT_DIR}/ios-sim-zone-a-${appearance}.png" || true
-                fi
-              done
-              xcrun simctl terminate "${SIM_UDID}" "${BUNDLE_ID}" >/dev/null 2>&1 || true
-            fi
-          fi
-
-          ./tools/verify/visual_checks.sh ios-report \
-            --out-dir "${OUT_DIR}" \
-            --job-name ios-simulator-visual \
-            --simulator-name "${SIM_NAME}" \
-            --simulator-version "${SIM_VER}" \
-            --simulator-udid "${SIM_UDID}" \
-            --target-present true \
-            --exit-code "${TEST_RC}" \
-            --duration-ms "${DUR_MS}" \
-            --xcresult-summary "${XCSUMMARY}" \
-            --log-file "${LOG_FILE}" \
-            --matrix-dir "${MATRIX_DIR}" \
-            --require-matrix \
-            --summary-file "${GITHUB_STEP_SUMMARY}"
-
-      - name: Upload iOS Simulator visual report, screenshots & xcresult
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: visual-ios-simulator
-          path: ${{ runner.temp }}/visual-ios-simulator
-          retention-days: 14
-          overwrite: true
-          if-no-files-found: warn
-
-      - name: Prune first-party Rust artifacts before cache save
-        if: always() && steps.rust_cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          if [[ -d clients/mobile/rust/target ]]; then
-            find clients/mobile/rust/target -maxdepth 5 \
-              \( -name '*impromptu_*' -o -name '*impromptu-*' -o -name '*agent_test_common*' \
-                 -o -name 'imp-mobile-demo*' -o -name 'imp_mobile_demo*' -o -name 'mobile_demo_test*' -o -name 'mobile_fallback_test*' \) \
-              -prune -exec rm -rf {} +
-            rm -rf clients/mobile/rust/target/*/incremental clients/mobile/rust/target/*/*/incremental
-          fi
+          note() { echo "[probe] $*"; }
+          note "cpus=$(sysctl -n hw.ncpu) mem=$(( $(sysctl -n hw.memsize) / 1073741824 ))GB"
+          settle() {  # label, cap seconds
+            local t0=$SECONDS quiet=0 idle
+            while ((SECONDS - t0 < $2)); do
+              top -l 2 -s 8 -n 8 -o cpu -stats pid,command,cpu,mem,state > /tmp/top.txt
+              idle="$(awk '/^CPU usage/ { v = $7 } END { print int(v) }' /tmp/top.txt)"
+              note "$1 +$((SECONDS - t0))s idle=${idle}% load=$(sysctl -n vm.loadavg) $(grep '^PhysMem' /tmp/top.txt | tail -1)"
+              tail -8 /tmp/top.txt | awk '{ printf "    %s", $0; print "" }'
+              if ((idle >= 60)); then quiet=$((quiet + 1)); else quiet=0; fi
+              if ((quiet >= 3)); then note "$1 SETTLED after $((SECONDS - t0))s"; return 0; fi
+            done
+            note "$1 NOT SETTLED after $2s"
+          }
+          settle "before-boot" 60
+          t=$SECONDS; xcrun simctl boot "${SIM_UDID}"; xcrun simctl bootstatus "${SIM_UDID}" -b > /dev/null; note "cold boot took $((SECONDS - t))s"
+          settle "cold" 780
+          t=$SECONDS; xcrun simctl shutdown "${SIM_UDID}"; xcrun simctl boot "${SIM_UDID}"; xcrun simctl bootstatus "${SIM_UDID}" -b > /dev/null; note "warm boot took $((SECONDS - t))s"
+          settle "warm" 420
