@@ -1463,26 +1463,30 @@ async fn imp_store_http_postgres_17_e2e_and_rolling_restart_if_available() {
         Err(e) => panic!("spawn postgres replica A: {e}"),
     };
 
-    let seed_out = isolated_imp_cmd(&home, &state)
-        .args([
-            "state",
-            "seed",
-            "--backend",
-            "postgres",
-            "--scope",
-            "s1b_canary",
-            "--database-url-file",
-            &dsn_file_s,
-            "--owner",
-            "human:alice",
-        ])
-        .output()
-        .expect("run imp state seed for postgres");
-    assert!(
-        seed_out.status.success(),
-        "postgres seed failed: {}",
-        String::from_utf8_lossy(&seed_out.stderr)
-    );
+    // Seed only the `store_members` owner (not `imp state seed` `policy:*` docs) so the
+    // PostgreSQL 17 canary stays a pure domain-free Store matching the SQLite test above.
+    {
+        let dsn = cluster.dsn.clone();
+        let cfg_path = cfg.clone();
+        tokio::task::spawn_blocking(move || {
+            use impromptu_core::state::StoreServerBackendOpener as _;
+            let opener = impromptu_postgres_store::PostgresStoreOpener::new(
+                impromptu_postgres_store::PostgresStoreOptions::default()
+                    .with_config_path(Some(cfg_path)),
+            );
+            let opened = opener
+                .open_backend(&StoreOpenParams {
+                    target: dsn,
+                    scope: Some("s1b_canary".to_string()),
+                    ..Default::default()
+                })
+                .expect("open postgres scope for seed_store_owner");
+            impromptu_store::seed_store_owner(opened.backend.as_ref(), ALICE)
+                .expect("seed postgres owner");
+        })
+        .await
+        .expect("join postgres seed_store_owner");
+    }
 
     let rep_b = SpawnedStore::spawn(
         &home,

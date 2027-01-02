@@ -474,18 +474,17 @@ fn read_dispatch_pause_summary(store: &dyn StoreBackend) -> Result<Value, String
             "version": node.version,
         }));
     }
-    for owner in [impromptu_core::state::STORE_PRINCIPAL] {
-        if let Ok(lid) = format_state_node_id(owner, DEFAULT_DISPATCH_PAUSE_KEY) {
-            if let Some(node) = store.node_get(&lid)?.filter(|n| !n.deleted) {
-                return Ok(json!({
-                    "state_id": node.id,
-                    "paused": node.body.get("paused").and_then(Value::as_bool).unwrap_or(false),
-                    "reason": node.body.get("reason").cloned().unwrap_or(Value::Null),
-                    "updated_by": node.body.get("updated_by").cloned().unwrap_or(Value::Null),
-                    "updated_at_ms": node.body.get("updated_at_ms").cloned().unwrap_or(Value::Null),
-                    "version": node.version,
-                }));
-            }
+    let owner = impromptu_core::state::STORE_PRINCIPAL;
+    if let Ok(lid) = format_state_node_id(owner, DEFAULT_DISPATCH_PAUSE_KEY) {
+        if let Some(node) = store.node_get(&lid)?.filter(|n| !n.deleted) {
+            return Ok(json!({
+                "state_id": node.id,
+                "paused": node.body.get("paused").and_then(Value::as_bool).unwrap_or(false),
+                "reason": node.body.get("reason").cloned().unwrap_or(Value::Null),
+                "updated_by": node.body.get("updated_by").cloned().unwrap_or(Value::Null),
+                "updated_at_ms": node.body.get("updated_at_ms").cloned().unwrap_or(Value::Null),
+                "version": node.version,
+            }));
         }
     }
     Ok(json!({

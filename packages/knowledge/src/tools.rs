@@ -1341,13 +1341,9 @@ impl KnowledgeEngine {
             return Ok(!self.store.node_get(p)?.as_ref().is_some_and(node_is_revoked));
         }
         let caller_node = self.store.node_get(p)?.filter(|n| !n.deleted);
-        if caller_node
+        Ok(caller_node
             .as_ref()
-            .is_some_and(|n| n.has_tag("role:owner") && !node_is_revoked(n))
-        {
-            return Ok(true);
-        }
-        Ok(false)
+            .is_some_and(|n| n.has_tag("role:owner") && !node_is_revoked(n)))
     }
 
     fn ensure_node_visible(&self, node: &Node, kid: &KnowledgeId) -> Result<(), String> {
