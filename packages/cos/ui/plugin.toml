@@ -4,6 +4,7 @@
 name = "cos"
 version = "0.1.0"
 rpc_version = 1
+default_enabled = false
 description = "Chief of Staff 5-band executive attention cockpit and Tier-1 direct-Store fallback."
 
 [capabilities]

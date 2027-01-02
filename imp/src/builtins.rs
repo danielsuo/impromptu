@@ -693,11 +693,58 @@ const PERMISSIONS_MANIFEST_ONLY_ASSETS: EmbeddedUiAssetList = &[
     ("plugin.toml", include_bytes!("../../packages/permissions/plugin.toml")),
 ];
 
+/// Manifest-only placeholder for opt-in `computer` (full UI pack lives in `impromptu_ui_assets`).
+#[cfg(feature = "pkg-computer")]
+const COMPUTER_MANIFEST_ONLY_ASSETS: EmbeddedUiAssetList = &[
+    ("plugin.toml", include_bytes!("../../packages/computer/plugin.toml")),
+];
+
+/// Manifest-only placeholder for the opt-in `cos` package UI slot (full UI pack lives in
+/// `impromptu_ui_assets`).
+#[cfg(feature = "pkg-cos")]
+const COS_MANIFEST_ONLY_ASSETS: EmbeddedUiAssetList = &[
+    ("plugin.toml", include_bytes!("../../packages/cos/ui/plugin.toml")),
+];
+
+/// Manifest-only placeholder for opt-in `diff` (full UI pack lives in `impromptu_ui_assets`).
+#[cfg(feature = "pkg-diff")]
+const DIFF_MANIFEST_ONLY_ASSETS: EmbeddedUiAssetList = &[
+    ("plugin.toml", include_bytes!("../../packages/diff/plugin.toml")),
+];
+
+/// Manifest-only placeholder for opt-in `views` (full UI pack lives in `impromptu_ui_assets`;
+/// gated with `workbench`, whose shell hosts it, because `impromptu_views` is not linked here).
+#[cfg(feature = "pkg-workbench")]
+const VIEWS_MANIFEST_ONLY_ASSETS: EmbeddedUiAssetList = &[
+    ("plugin.toml", include_bytes!("../../packages/views/plugin.toml")),
+];
+
+/// UI packs that ship in the binary but stay off until the operator turns them on with
+/// `[plugins.<name>] enabled = true` (`[packages.cos] enabled = true` for `cos`).
+pub const OPT_IN_UI_PACKS: &[&str] = &["computer", "cos", "diff", "views"];
+
+/// Returns whether the operator explicitly enabled opt-in UI pack `plugin`.
+fn opt_in_ui_pack_enabled(
+    plugin: &str,
+    root: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> bool {
+    use impromptu_core::plugin::is_plugin_name_enabled_in_config as enabled;
+    if plugin != "cos" {
+        return enabled(root, "agent", plugin, false, None, None);
+    }
+    // `cos` is a v2 package: its page follows the package switch that also starts its engine.
+    let pkg = root.and_then(|r| r.get("packages")?.get("cos"));
+    let flag = |v: Option<&serde_json::Value>| v.and_then(serde_json::Value::as_bool);
+    flag(pkg.and_then(|p| p.get("enabled"))) == Some(true)
+        && flag(pkg.and_then(|p| p.get("slots")?.get("ui"))) != Some(false)
+        && enabled(root, "agent", plugin, true, None, None)
+}
+
 /// Returns compile-time embedded UI asset entries `(plugin_name, &[(rel_path, bytes)])` for OSS
 /// built-in plugins that ship v2 `/plugin-assets/<plugin>/<sha16>/*` modules.
 ///
 /// All first-party OSS UI plugins (`agents`, `automations`, `flywheel`, `models`, `permissions`,
-/// `speech2text`, `swarm`, `tasks`, `workbench`) live in the zero-dependency `impromptu_ui_assets`
+/// `speech2text`, `swarm`, `tasks`, `workbench`, and the opt-in [`OPT_IN_UI_PACKS`]) live in the zero-dependency `impromptu_ui_assets`
 /// leaf crate and carry only `plugin.toml` here so `impromptu` stays free of compiled frontend
 /// assets while [`resolve_oss_static_plugin_packs`] still evaluates manifest policy; UI hosts
 /// hydrate the full compiled pack at the binary boundary via
@@ -723,6 +770,14 @@ pub const fn oss_embedded_plugin_ui_assets() -> EmbeddedPluginUiAssetTable {
         ("automations", AUTOMATIONS_MANIFEST_ONLY_ASSETS),
         #[cfg(feature = "pkg-permissions")]
         ("permissions", PERMISSIONS_MANIFEST_ONLY_ASSETS),
+        #[cfg(feature = "pkg-computer")]
+        ("computer", COMPUTER_MANIFEST_ONLY_ASSETS),
+        #[cfg(feature = "pkg-cos")]
+        ("cos", COS_MANIFEST_ONLY_ASSETS),
+        #[cfg(feature = "pkg-diff")]
+        ("diff", DIFF_MANIFEST_ONLY_ASSETS),
+        #[cfg(feature = "pkg-workbench")]
+        ("views", VIEWS_MANIFEST_ONLY_ASSETS),
     ];
     ASSETS
 }
@@ -839,6 +894,9 @@ pub fn resolve_static_plugin_packs(
             })
             .transpose()?;
         let enabled = match raw_toml {
+            _ if OPT_IN_UI_PACKS.contains(&plugin) => {
+                opt_in_ui_pack_enabled(plugin, root_opt.as_ref())
+            }
             Some(raw) => {
                 let spec = plugin_spec_from_manifest_toml(plugin, raw, PathBuf::new(), &policy)
                     .map_err(|e| redact_secrets(&e))?;

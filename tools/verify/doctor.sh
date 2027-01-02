@@ -5655,7 +5655,13 @@ if plugins_dir.is_dir() or agent_dir.is_dir():
                 "could not parse `pub const ASSETS: EmbeddedPluginAssetSlice = &[...];` table",
             )
             continue
-        if not (pdir / "plugin.toml").is_file():
+        # v2 packages (`package.toml` + `[slots.ui]`) keep the UI manifest at `ui/plugin.toml`.
+        manifest_rel = (
+            "ui/plugin.toml"
+            if not (pdir / "plugin.toml").is_file() and (pdir / "package.toml").is_file()
+            else "plugin.toml"
+        )
+        if not (pdir / manifest_rel).is_file():
             add_finding(
                 "plugin-embedded-ui-assets",
                 rel_pack,
@@ -5668,14 +5674,15 @@ if plugins_dir.is_dir() or agent_dir.is_dir():
             if key in emb_paths:
                 add_finding("plugin-embedded-ui-assets", rel_pack, f"duplicate ASSETS key `{key}`")
             emb_paths.add(key)
-            expected_inc = f"../../../../../{prel}/{key}"
+            src_rel = manifest_rel if key == "plugin.toml" else key
+            expected_inc = f"../../../../../{prel}/{src_rel}"
             if inc != expected_inc:
                 add_finding(
                     "plugin-embedded-ui-assets",
                     rel_pack,
                     f"ASSETS key `{key}` embeds `{inc}` (expected `{expected_inc}`)",
                 )
-            elif not (pdir / key).is_file():
+            elif not (pdir / src_rel).is_file():
                 add_finding(
                     "plugin-embedded-ui-assets",
                     rel_pack,

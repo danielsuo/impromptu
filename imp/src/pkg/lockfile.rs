@@ -412,6 +412,25 @@ pub fn set_package_or_slot_enabled(
     write_toml_doc_atomic(cfg_path, &doc)
 }
 
+/// Writes `[plugins.<name>].enabled` for a compiled-in plugin and, when enabling, drops `name`
+/// from `[plugins].disabled`, which would otherwise win.
+pub fn set_builtin_plugin_enabled(
+    cfg_path: &Path,
+    name: &str,
+    enabled: bool,
+) -> Result<(), PkgError> {
+    let mut doc = read_toml_doc(cfg_path)?;
+    let plugins = ensure_table(doc.as_table_mut(), "plugins", "plugins")?;
+    if enabled {
+        if let Some(list) = plugins.get_mut("disabled").and_then(Item::as_array_mut) {
+            list.retain(|v| v.as_str() != Some(name));
+        }
+    }
+    ensure_table(plugins, name, &format!("plugins.{name}"))?
+        .insert("enabled", toml_edit::value(enabled));
+    write_toml_doc_atomic(cfg_path, &doc)
+}
+
 pub fn remove_package_config(cfg_path: &Path, name: &str) -> Result<bool, PkgError> {
     if !cfg_path.exists() {
         return Ok(false);

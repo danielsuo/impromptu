@@ -285,6 +285,13 @@ pub enum PkgCommand {
     Compat(DisabledCommandArgs),
 }
 
+/// Opt-in pages are read at startup, so say how to apply the change.
+fn print_restart_hint(rep: &crate::pkg::ToggleReport) {
+    if !rep.dry_run && crate::builtins::OPT_IN_UI_PACKS.contains(&rep.target.as_str()) {
+        println!("Restart Impromptu to apply: imp up --detach");
+    }
+}
+
 fn parse_ring_flag(raw: &str) -> Result<TrustRing, PkgError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "ring1a" => Ok(TrustRing::Ring1a),
@@ -712,6 +719,7 @@ pub async fn run_pkg_command(
             } else {
                 let t = super::style::Theme::stdout();
                 println!("{}", t.ok_line(&format!("Enabled {}", t.bold(&rep.affected.join(", ")))));
+                print_restart_hint(&rep);
             }
             Ok(())
         }
@@ -749,6 +757,7 @@ pub async fn run_pkg_command(
             } else {
                 let t = super::style::Theme::stdout();
                 println!("{}", t.ok_line(&format!("Disabled {}", t.bold(&rep.affected.join(", ")))));
+                print_restart_hint(&rep);
             }
             Ok(())
         }

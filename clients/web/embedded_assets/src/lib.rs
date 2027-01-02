@@ -109,7 +109,7 @@ mod tests {
 
     #[test]
     fn plugin_packs_are_sorted_non_empty_and_exact_match_only() {
-        assert_eq!(plugin_pack_count(), 12);
+        assert_eq!(plugin_pack_count(), 13);
         assert_eq!(plugin_pack_at(plugin_pack_count()), None);
 
         let mut names = Vec::with_capacity(plugin_pack_count());
