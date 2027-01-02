@@ -1193,6 +1193,9 @@ impl StoreBackend for SessionScopedBackend {
     fn is_remote_rpc(&self) -> bool {
         self.inner.is_remote_rpc()
     }
+    fn is_scope_bound(&self) -> bool {
+        self.inner.is_scope_bound()
+    }
     fn simulate_scratch(
         &self,
         known_tables: &[crate::backend::TableSpec],

@@ -67,6 +67,7 @@ try_read_table = { kind = "delegate", reason = "Delegates directly to try_read_t
 path = { kind = "na", reason = "Pure in-memory reference backend has no filesystem database path." }
 is_distributed = { kind = "na", reason = "Single-process mutex-serialized reference backend (returns false)." }
 is_remote_rpc = { kind = "na", reason = "In-process backend; commit hooks execute locally (returns false)." }
+is_scope_bound = { kind = "na", reason = "Raw storage backend holds no ScopeToken; Store binds and enforces it (returns false)." }
 cancel_reconnect = { kind = "na", reason = "In-process backend maintains no network or IPC reconnect loop." }
 mutable_tag_prefixes = { kind = "delegate", reason = "Raw backend delegates to host_protected_writes_rules(); Store and HookedStoreBackend report live policy." }
 explicit_caller = { kind = "na", reason = "Raw storage backend has no handle-bound default caller; Store and HookedStoreBackend expose with_caller." }
@@ -89,6 +90,7 @@ query_events_page = { kind = "delegate", reason = "Uses default_query_events_pag
 try_read_table = { kind = "delegate", reason = "Delegates directly to try_read_table_spec via TableSpec::from(schema)." }
 is_distributed = { kind = "na", reason = "Single-writer local SQLite WAL reference backend (returns false)." }
 is_remote_rpc = { kind = "na", reason = "In-process backend; commit hooks execute locally (returns false)." }
+is_scope_bound = { kind = "na", reason = "Raw storage backend holds no ScopeToken; Store binds and enforces it (returns false)." }
 cancel_reconnect = { kind = "na", reason = "Local SQLite file backend maintains no remote reconnect loop." }
 mutable_tag_prefixes = { kind = "delegate", reason = "Raw backend delegates to host_protected_writes_rules(); Store and HookedStoreBackend report live policy." }
 explicit_caller = { kind = "na", reason = "Raw storage backend has no handle-bound default caller; Store and HookedStoreBackend expose with_caller." }
@@ -117,6 +119,7 @@ deleted_node_tags = { kind = "na", reason = "Relies on inline node.deleted paylo
 advance_after_cursor = { kind = "na", reason = "Authoritative store server owns store.commit.after and its cursor." }
 advance_after_cursor_fenced = { kind = "na", reason = "Authoritative store server owns store.commit.after, its lease, and its cursor." }
 is_distributed = { kind = "na", reason = "Client proxy stays unhooked; server runs hooks with backing store flag." }
+is_scope_bound = { kind = "na", reason = "Client holds no ScopeToken; a scope-bound server refuses calls itself (returns false)." }
 explicit_caller = { kind = "na", reason = "RPC proxy carries session auth token; handle-bound default caller lives on Store and HookedStoreBackend." }
 
 [backends.RpcStoreBackend.pub_fns]
@@ -146,6 +149,7 @@ isolated_edge_kinds = { kind = "na", reason = "One-shot mirror/migration stdio p
 advance_after_cursor = { kind = "na", reason = "Authoritative store server owns store.commit.after and its cursor." }
 advance_after_cursor_fenced = { kind = "na", reason = "Authoritative store server owns store.commit.after, its lease, and its cursor." }
 is_distributed = { kind = "na", reason = "Client proxy stays unhooked; server runs hooks with backing store flag." }
+is_scope_bound = { kind = "na", reason = "Client holds no ScopeToken; a scope-bound server refuses calls itself (returns false)." }
 simulate_scratch = { kind = "na", reason = "One-shot mirror/migration stdio proxy never invokes scratch simulation." }
 simulate_scratch_empty = { kind = "na", reason = "One-shot mirror/migration stdio proxy never invokes empty scratch simulation." }
 open_sibling = { kind = "na", reason = "One-shot mirror/migration stdio proxy operates strictly on the opened source SQLite store." }
@@ -209,6 +213,7 @@ advance_after_cursor = { kind = "na", reason = "Stateless sink persists no after
 advance_after_cursor_fenced = { kind = "na", reason = "Stateless sink persists no leases or after_cursor (returns Backend error)." }
 is_distributed = { kind = "na", reason = "Stateless local sink is not distributed (returns false)." }
 is_remote_rpc = { kind = "na", reason = "Stateless local sink is not an RPC proxy (returns false)." }
+is_scope_bound = { kind = "na", reason = "Stateless local sink holds no ScopeToken (returns false)." }
 simulate_scratch = { kind = "na", reason = "Stateless sink does not support scratch simulation." }
 simulate_scratch_empty = { kind = "na", reason = "Stateless sink does not support empty scratch simulation." }
 file_action = { kind = "na", reason = "Stateless sink has no blob or file storage." }
@@ -235,6 +240,7 @@ try_read_table = { kind = "delegate", reason = "Delegates directly to try_read_t
 path = { kind = "na", reason = "Network/socket PostgreSQL backend has no local database file path." }
 after_cursor = { kind = "delegate", reason = "Delegates directly to read(StoreRead::AfterCursor) from store_meta." }
 is_remote_rpc = { kind = "na", reason = "Direct SQL backend; authoritative server runs hooks locally (returns false)." }
+is_scope_bound = { kind = "na", reason = "Raw storage backend holds no ScopeToken; Store binds and enforces it (returns false)." }
 open_sibling = { kind = "na", reason = "Single-namespace scoped PostgreSQL schema stores all tables together (Ok(None))." }
 mutable_tag_prefixes = { kind = "delegate", reason = "Raw backend delegates to host_protected_writes_rules(); Store and HookedStoreBackend report live policy." }
 explicit_caller = { kind = "na", reason = "Raw storage backend has no handle-bound default caller; Store and HookedStoreBackend expose with_caller." }

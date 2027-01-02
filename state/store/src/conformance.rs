@@ -1131,6 +1131,11 @@ fn check_metadata_and_error_codec(r: &mut Runner<'_>) -> Result<(), String> {
         &r.caps.is_remote_rpc,
         "is_remote_rpc()",
     )?;
+    eq(
+        &r.backend.is_scope_bound(),
+        &false,
+        "is_scope_bound() without a ScopeToken",
+    )?;
     let t0 = r.backend.now_ms();
     ensure(t0 > 0, format!("now_ms() must be positive, got {t0}"))?;
     r.tick();
