@@ -24,7 +24,8 @@ guards, bounded spill output, declarative `[tools]` / `[[sources]]`, and
     `env_passthrough`, and credential/kill guards via `src/guard.rs`).
 -   **`LoopBreaker` (`src/loop_breaker.rs`)**: Replay-safe failure-streak
     circuit breaker exposing both a standalone
-    `LoopBreaker::register(&mut Context)` hook and OOP `impromptu-shell`
+    `LoopBreaker::register(&mut Context)` hook and out-of-process
+    `impromptu-shell`
     callbacks with `loop_breaker.escalate` emissions.
 -   **Note**: `ToolPolicy` and `GetInput` (`get_input`) live in
     `packages/services/` (`packages/services/src/policy/`,

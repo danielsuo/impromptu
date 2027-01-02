@@ -41,7 +41,7 @@ ASCII identifiers:
     `JsonSchema`. On the commit boundary (`validate_put_edge_kind`, called from
     `validate_commit_inputs`, `ProtectedWrites`, and `Store::edge_put_kind`),
     every `CommitOp::PutEdge` with `kind: Some(...)` rejects empty, whitespace,
-    and malformed kinds across in-memory, SQLite, OOP `core::rpc`
+    and malformed kinds across in-memory, SQLite, out-of-process `core::rpc`
     (`store/commit`), and external `StoreBackend` implementations.
 -   **Legacy read/delete safety**: `validate_edge_kind` permits `None` and `""`
     on `StoreRead::Edges`, `Precondition::EdgeExists`, and

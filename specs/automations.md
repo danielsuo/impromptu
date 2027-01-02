@@ -118,7 +118,8 @@ from model-writable tool arguments):
     { run_id, context }` exclusively from `Context::trusted()["call_context"]`
     and fail closed with `Forbidden` if absent or `InvalidArguments` if
     malformed.
--   **OOP `core::rpc` propagation:** `packages/turn` forwards `"call_context"`
+-   **Out-of-process `core::rpc` propagation:** `packages/turn` forwards
+    `"call_context"`
     out-of-band via `FORWARDED_TRUSTED_KEYS` (never inside model-writable
     `args`). In `impromptu-codemode`, `PeerAgentInvoker` pre-checks
     `derive_child` locally (failing fast at depth `0` without an RPC) and sends
@@ -130,13 +131,15 @@ from model-writable tool arguments):
     `RunBudgetLedger` so sequential or concurrent sibling `agent.invoke` and
     `callable.run_program` calls carrying the same immutable
     `trusted["call_context"]` snapshot reserve and settle linearly without
-    double-spending (alongside `sandbox.rs`'s local sibling tracking). OOP
-    `PeerAgentInvoker` errors carry no `observed_usage`, so failed OOP calls
+    double-spending (alongside `sandbox.rs`'s local sibling tracking).
+    Out-of-process `PeerAgentInvoker` errors carry no `observed_usage`, so
+    failed out-of-process calls
     conservatively hold their reserved slice on the plugin side.
 -   **Non-reentrancy invariant:** `packages/turn`'s
     `ContextToolBridge::plugin_gate` holds a per-plugin mutex for the duration
-    of an active OOP `tool_execute` call. A child `Agent` invoked from inside an
-    OOP `tool_execute` that runs a nested `Program` `MUST` dispatch via
+    of an active out-of-process `tool_execute` call. A child `Agent` invoked
+    from inside an out-of-process `tool_execute` that runs a nested `Program`
+    `MUST` dispatch via
     `CallableExecutor` / `program_tool_func` or a fresh subagent
     `TurnRuntimeBridge` instance — never by re-entering the same parent
     `plugin_gate("codemode")`.

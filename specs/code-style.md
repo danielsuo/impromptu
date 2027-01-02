@@ -156,7 +156,8 @@ axioms:
             or LOC ratchets (structural, DAG, purity, security, and perf gates
             remain enforced).
 5.  **Feature- & Group-Disable Cleanliness**:
-    -   Users may disable any optional OOP bundle or Agent/Store plugin group
+    -   Users may disable any optional out-of-process bundle or Agent/Store
+        plugin group
         (`[plugins.<name_or_group>].enabled = false`), or UI surface
         (`[ui].enabled = false`).
     -   Never assume optional plugins are compiled in or active; disabled

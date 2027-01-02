@@ -493,7 +493,8 @@ with `0` default chords; users can bind any of them via config overrides (§5).
         `[[ui.shortcuts]]` permitted (both global-scoped and view/pane-scoped)
         plus runtime `WidgetContext.attachContext` and
         `pluginHost.registerShortcuts`.
-    -   **`Ring2` / `Ring3a` (external OOP / operator config-dir with effective
+    -   **`Ring2` / `Ring3a` (external out-of-process / operator config-dir with
+        effective
         `Capability::Widgets`):** Declarative `[[ui.shortcuts]]` permitted
         **only** when `when` logically entails the plugin's own page or block
         (i.e., `whenMayOverlap(when, "!(view.id in [<own_pages>] || pane.kind in
@@ -593,7 +594,8 @@ parent TOML table path for per-plugin shortcut overrides:
     `HelloParams.config` / `ConfigReloadParams` and
     `resolve_named_plugin_group`.
 -   First-party plugins (`WorkbenchConfig`, `Speech2TextConfig`, `TasksConfig`,
-    `FlywheelConfig`, `Swarm`) and strict third-party OOP plugins enforce
+    `FlywheelConfig`, `Swarm`) and strict third-party out-of-process plugins
+    enforce
     `#[serde(deny_unknown_fields)]` and JSON Schema
     `additionalProperties = false`. Placing a `shortcuts` sub-table directly
     under `[plugins.<name>]` without stripping it in `core/` would cause those
@@ -608,7 +610,7 @@ contract** with two clean placement options for owner sign-off in `OD-1`:
 
 | Option | TOML Paths | `core/` & `imp/` Delta | Trade-off |
 |---|---|---|---|
-| **`OD-1(A)` (Adopted)** | Options: `[ui.shortcuts]` (`preset`, `chord_timeout_ms`)<br>Per-plugin: `[ui.shortcuts.plugins.<name>]` (uniform for all plugins, including `workbench` and `views`) | **`0 LOC` in `core/` and `imp/`.** | Strictly plugin-modular (`[ui.shortcuts.plugins.workbench]`, `[ui.shortcuts.plugins.views]`, `[ui.shortcuts.plugins.tasks]`, ...), zero risk to `deny_unknown_fields` plugins or rollback binaries, keeps all UI shortcuts under `[ui.shortcuts.*]` (preserving `is_browser_only_ui_setting` fast path without restarting/reloading backend OOP plugin processes), and mounts each plugin's override field under `SettingOwner::plugin` in Settings. |
+| **`OD-1(A)` (Adopted)** | Options: `[ui.shortcuts]` (`preset`, `chord_timeout_ms`)<br>Per-plugin: `[ui.shortcuts.plugins.<name>]` (uniform for all plugins, including `workbench` and `views`) | **`0 LOC` in `core/` and `imp/`.** | Strictly plugin-modular (`[ui.shortcuts.plugins.workbench]`, `[ui.shortcuts.plugins.views]`, `[ui.shortcuts.plugins.tasks]`, ...), zero risk to `deny_unknown_fields` plugins or rollback binaries, keeps all UI shortcuts under `[ui.shortcuts.*]` (preserving `is_browser_only_ui_setting` fast path without restarting/reloading backend out-of-process plugin processes), and mounts each plugin's override field under `SettingOwner::plugin` in Settings. |
 | **`OD-1(B)` (Not chosen)** | Options: `[ui.shortcuts]`<br>Per-plugin: `[plugins.<name>.shortcuts]` | **1-line owner-approved edit** adding `"shortcuts"` to `PLUGIN_POLICY_KEYS` (`core/src/plugin/lifecycle.rs`) + carving it out from `is_plugin_host_policy_key` (`packages/services/src/settings.rs`, keeping `shortcuts` preserved as a child section on parent-section reset in `settings_patch.rs`) + `is_browser_only_ui_setting` match on `plugins.*.shortcuts`. | Co-locates a plugin's shortcut overrides directly next to `[plugins.<name>]` settings in `config.toml`; requires explicit `IMPROMPTU_OWNER_APPROVED_CORE=1` sign-off and two-step rollback awareness (older binaries without `"shortcuts"` in `PLUGIN_POLICY_KEYS` would reject a `config.toml` containing `[plugins.<name>.shortcuts]`). |
 
 <!-- mdformat on -->
@@ -916,7 +918,8 @@ succeeds in a single `PATCH` with `0` false `E_DUPLICATE_CHORD` errors.
         shared JSON golden fixture verifying 100% parity with `clients/web/core/key.ts`.
     -   `packages/<p>/ui/*` imports only `@imp/theme`, `@imp/core`,
         `@imp/components`, and `./*` — zero sibling plugin imports.
-2.  **OOP / sandboxed `<imp-frame>` bridge (`clients/web/src/frame.rs`,
+2.  **Out-of-process / sandboxed `<imp-frame>` bridge
+    (`clients/web/src/frame.rs`,
     `clients/web/components/frame.ts`, `clients/web/core/transports/frame.ts`):**
     -   Retire the mismatched `imp-frame-key` listener in `shell.ts`; handle
         `<imp-frame>`'s canonical `imp-frame-chord` event in one place at the
@@ -1079,7 +1082,7 @@ when = "view.id == 'tasks' && pane.kind == 'tasks.board'"
 title = "Search tasks"
 ```
 
-### 10.3 Third-Party / OOP Plugin (`notes/plugin.toml`, `Ring2`)
+### 10.3 Third-Party / Out-of-Process Plugin (`notes/plugin.toml`, `Ring2`)
 
 ```toml
 name = "notes"
@@ -1275,7 +1278,7 @@ checklist in review before landing:
 
 | ID | Decision | Options | Recommended Default |
 |---|---|---|---|
-| **`OD-1`** | **Per-plugin user override TOML path** | **(A)** `[ui.shortcuts.plugins.<name>]` — strictly plugin-modular (`SettingOwner::plugin`), **`0 LOC` in `core/` and `imp/`**, zero risk to `deny_unknown_fields` plugins or older rollback binaries, keeps browser-only shortcut hot-reload decoupled from OOP plugin reloads.<br>**(B)** `[plugins.<name>.shortcuts]` — co-located directly inside `[plugins.<name>]`; requires a 1-line owner-approved `"shortcuts"` addition to `PLUGIN_POLICY_KEYS` in `core/src/plugin/lifecycle.rs` (+ two-step rollback care before writing it to `config.toml`). | **(A)** for zero-`core/` safety & clean rollback; if co-location under `[plugins.<name>.shortcuts]` is strongly preferred ergonomically, **(B)** is a drop-in swap with identical inner grammar. |
+| **`OD-1`** | **Per-plugin user override TOML path** | **(A)** `[ui.shortcuts.plugins.<name>]` — strictly plugin-modular (`SettingOwner::plugin`), **`0 LOC` in `core/` and `imp/`**, zero risk to `deny_unknown_fields` plugins or older rollback binaries, keeps browser-only shortcut hot-reload decoupled from out-of-process plugin reloads.<br>**(B)** `[plugins.<name>.shortcuts]` — co-located directly inside `[plugins.<name>]`; requires a 1-line owner-approved `"shortcuts"` addition to `PLUGIN_POLICY_KEYS` in `core/src/plugin/lifecycle.rs` (+ two-step rollback care before writing it to `config.toml`). | **(A)** for zero-`core/` safety & clean rollback; if co-location under `[plugins.<name>.shortcuts]` is strongly preferred ergonomically, **(B)** is a drop-in swap with identical inner grammar. |
 | **`OD-2`** | **`minimal` default base shortcut set** | **(A)** Keep `minimal` strictly to `Mod+1..9` (pinned nav views), `Mod+Comma` (`Mod+,`, Settings), `Mod+p` (plain omnibox), `Mod+Shift+p` (omnibox `?` browse), `Mod+Shift+f` (feedback), `Mod+Period` (`when = "agent.driving"`), `F6`/`Shift+F6` (region cycle), and `Escape` — everything else via omnibox or opt-in `standard`/`vim`/`emacs`.<br>**(B)** Also include `?` (`key.show_help`) in `minimal`. | **(A)** — honors the omnibox-first philosophy while providing instant `Mod+,` Settings access (unbindable/rebindable in 1 line) and avoiding stealing `?` unless opted in. |
 | **`OD-3`** | **User override colliding with a lower-layer default** | **(A)** User wins automatically; displaced lower-layer default is shadowed with a `W_USER_SHADOWED_DEFAULT` notice (still reachable in omnibox) without forcing a manual `""` unbind.<br>**(B)** Fail closed (`E_DUPLICATE_CHORD`) until the user also explicitly unbinds the lower-layer default with `""`. | **(A)** — matches VS Code / Sublime muscle memory and eliminates two-step unbind-then-bind friction while still rejecting same-layer user-vs-user collisions fail-closed. |
 | **`OD-4`** | **Structured `{ chord, when, args }` user overrides in `K1`** | **(A)** Support string (`"g t"` / `""`), string array (`["a", "b"]`), and structured `{ chord, when?, args?, platform? }` from `K1` so power users can resolve cross-plugin conflicts by narrowing `when` rather than giving up a chord.<br>**(B)** Ship string + string-array only in `K1` and defer `{ chord, when }` to a follow-up. | **(A)** — small schema delta (`toml_edit` inline table) that unlocks real-world `when`-scoped disambiguation (e.g. `j`/`k` across views) on day one. |

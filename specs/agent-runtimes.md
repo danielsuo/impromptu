@@ -42,7 +42,7 @@ Companion specs: [`specs/plugin-setup.md`](plugin-setup.md) (declarative
 3. **Strict OSS purity:** Every file under `core/`, `packages/`, `specs/`, and
    `skills/` remains free of private enterprise paths, hosts, or provider
    identifiers (`copy.bara.sky:6-20`). Downstream monorepo overlays and
-   third-party out-of-process (OOP) plugins implement the identical
+   third-party out-of-process plugins implement the identical
    `[contracts] agent_runtime = 1` and `[setup]` contracts with zero references
    from OSS crates.
 
@@ -132,7 +132,7 @@ in `tools/verify/arch_ratchet.toml`), and
      `Serialize`, `Deserialize`, `schemars::JsonSchema`) and communicate at
      runtime strictly over `core::rpc` v1, `Event`s, and `Store` — never by
      calling internal router, policy, or coordinator state helpers directly.
-   - **100% OOP and polyglot parity:** `impromptu_models::wire` and
+   - **100% out-of-process and polyglot parity:** `impromptu_models::wire` and
      `impromptu_agents::wire` export canonical Draft 2020-12 JSON Schemas via
      `imp pkg schema`, so external plugins in any language speak the exact
      same wire contract without linking Rust.
@@ -147,7 +147,8 @@ All runtime plugins live directly in `packages/` (or configured external/overlay
 **Agent Runtimes** automatically from `[contracts] agent_runtime = 1`
 (mirroring `diff_provider = 1` in `packages/git/plugin.toml:11`). Built-in Rust
 runtime plugins link in-process over `core::rpc` duplex (zero extra supervisor
-process) and also support OOP execution (`distribution = "external-only"`).
+process) and also support out-of-process execution
+(`distribution = "external-only"`).
 
 ## 2. `[contracts] agent_runtime = 1` Wire & JSON Schema Contract
 
@@ -291,7 +292,7 @@ process, network, or vendor-CLI types):
 
 `impromptu_agents::wire::json_schema()` (surfaced through
 `imp pkg schema`) emits a self-contained Draft
-2020-12 bundle for OOP and non-Rust plugins:
+2020-12 bundle for out-of-process and non-Rust plugins:
 
 ```json
 {
@@ -913,7 +914,7 @@ distinct `effective_bucket_key`s:
 | **`packages/codex/`** | Peer plugin -> `codex` | Direct Rust JSON-RPC 2.0 stdio: pooled `codex app-server` (fallback `codex exec --json`) | `thread/{start,resume,fork,revert,archive,list,compact/start}`, native in-flight `turn/steer`, `turn/interrupt`; `item/*/requestApproval`, `item/tool/requestUserInput`, `mcpServer/elicitation/request`; `model/list`, `thread/tokenUsage/updated`, `account/rateLimits/{read,updated}`, `account/usage/read`; `authOverlay` multi-account; `~/.codex/{sessions,archived_sessions}/**/*.jsonl` scan |
 | **`packages/acp/`** | Peer plugin -> `agy` (`agy` ACP CLI), `gemini` (Gemini CLI), `opencode` (OpenCode CLI), + user profiles | Direct Rust ACP v1 JSON-RPC 2.0 stdio (`agy` ACP stdio, `gemini --acp` per `https://github.com/google-gemini/gemini-cli`, `opencode acp` per `https://opencode.ai/docs/cli/acp/`, custom ACP commands per `https://agentclientprotocol.com/`, and opt-in SHA-256-pinned ACP Registry) | Stable `session/{new,load,resume,list,delete,close,options,set_mode,set_config_option,set_title}`, `session/cancel`, `session/request_permission`, `elicitation/create`, `usage_update { used, size, cost }`; unstable `session/{fork,archive}`, `subagent_update`, `compaction_update`, `quota/{status,status_update}` when advertised; `[setup] require_any_binary = true` across preset CLIs |
 | **`muse`** (`packages/acp/` preset or `packages/muse/`) | Peer plugin -> `muse` | Meta Muse Code local CLI (`https://dev.meta.ai/products/muse-code`): built-in `packages/acp/` preset when ACP-capable, otherwise standalone Rust `packages/muse/` driver speaking its native CLI stdio protocol (zero Node.js dependency) | Same `[contracts] agent_runtime = 1` + `[setup]` + unified `impromptu_models::wire` usage/quota mapping. Distinct from [`specs/meta-muse.md`](meta-muse.md), which specifies an outbound personal cloud connector to a self-hosted swarm rather than a local coding CLI runtime |
-| **Downstream overlay & 3P OOP runtimes** | Peer plugins in external/overlay `[plugins].roots` -> runtime-declared presets | `[contracts] agent_runtime = 1` over `core::rpc` v1 (ACP v1 stdio or native CLI wire, in Rust via `impromptu_agents::wire` or any language via §2.4 JSON Schema) | Auto-join the **Agent Runtimes** Settings group, `Inbox` broker, loopback `impromptu` MCP/hook bridge, and shared `effective_bucket_key` quota governance (including shared enterprise capacity pools) with zero OSS-to-overlay imports and zero duplicate interaction brokers |
+| **Downstream overlay & 3P out-of-process runtimes** | Peer plugins in external/overlay `[plugins].roots` -> runtime-declared presets | `[contracts] agent_runtime = 1` over `core::rpc` v1 (ACP v1 stdio or native CLI wire, in Rust via `impromptu_agents::wire` or any language via §2.4 JSON Schema) | Auto-join the **Agent Runtimes** Settings group, `Inbox` broker, loopback `impromptu` MCP/hook bridge, and shared `effective_bucket_key` quota governance (including shared enterprise capacity pools) with zero OSS-to-overlay imports and zero duplicate interaction brokers |
 
 <!-- mdformat on -->
 <!-- enableFinding(LINE_OVER_80) -->

@@ -35,7 +35,8 @@ and normalized Store catalog/quota ORM (`models`, `quota_profiles`,
     `QuotaGuard` (`[plugins.quota_guard]`) enforcing 429 cooldowns, reset-window
     expiry, proactive budget warnings/failover, `quota.cleared` wakeups, and
     normalized `trace.quota_{cooldown,warning}` telemetry.
--   **Consolidated OOP Server (`src/oop_bin.rs`, `src/bin/impromptu_models.rs`,
+-   **Consolidated Out-of-Process Server (`src/oop_bin.rs`,
+    `src/bin/impromptu_models.rs`,
     `plugin.toml`)**: Out-of-process `impromptu-models` plugin serving `models`
     (`[models].cmd`, `"echo"`, virtual-model routing, `advisor`, `CatalogDelta`
     callbacks) and `quota_guard`, plus `[[objects]]` omnibox projection for

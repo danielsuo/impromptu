@@ -28,7 +28,7 @@ model providers (`packages/gemini` using `GEMINI_API_KEY` at
 runtimes (`claude`, `codex`, `acp`, `muse`), SaaS connectors (`packages/github`
 using `GITHUB_TOKEN` at `packages/github/plugin.toml:45`), local-binary tools
 (`packages/speech2text`), downstream overlay plugins, and third-party
-out-of-process (OOP) plugins:
+out-of-process plugins:
 
 1. **L0 `core/` (declarative schema, redaction & child-env boundary only):**
    - `core/src/plugin/manifest.rs:286` (`PluginManifest`) adds `setup:
@@ -368,7 +368,7 @@ description = "Shared with the peer `gemini` model provider plugin when granted.
 
 Uses `ModelDecl.schemes` (`core/src/plugin/protocol.rs:278-286`) and works
 identically for `packages/gemini`, `openai`, `anthropic`, `packages/github`, and
-third-party OOP connectors:
+third-party out-of-process connectors:
 
 ```toml
 name = "openai"
@@ -538,7 +538,7 @@ per-plugin lookup precedence:
    `shared = true` global keys (e.g. `OPENAI_API_KEY` shared by `openai` and
    `codex`), `granted_plugins` records the exact allowlist; granting an
    already-stored global secret to another plugin — and unconditionally for any
-   external or git-installed OOP plugin — requires explicit human
+   external or git-installed out-of-process plugin — requires explicit human
    `DoorClass::OneWay` confirmation (`Allow plugin '<id>' to receive <KEY>?`)
    so adding a plugin can never silently exfiltrate stored credentials.
 4. **Exact-literal runtime redaction:** Alongside pattern-based

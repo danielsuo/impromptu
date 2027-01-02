@@ -56,7 +56,7 @@ Pair with [`store.md`](./store.md),
 | **Idempotent** | A property of an operation whereby executing it multiple times with the same request identifier and payload produces the same state and outcome as executing it once. | Enforced via `client_op_id` and `Store`'s `op_dedupe` table. |
 | **Access control list (ACL) / RBAC** | An ACL specifies which principals may read or write a specific resource or scope; **role-based access control (RBAC)** assigns permissions through ordered roles (`Guest`, `Agent`, `Member`, `Admin`, `Owner`). | Enforced by `DeclarativePolicyEngine` and `SessionReadPolicy` `[HEAD]`. |
 | **CQRS (Command Query Responsibility Segregation)** | An architecture that separates an authoritative append-only write model from disposable, rebuildable read-index tables optimized for queries. | Plane 2 is the write model; Plane 3 index tables are rebuildable read views. |
-| **SSE / OOP / RPC** | **SSE** (Server-Sent Events) is a one-way HTTP stream pushing server events to clients; **OOP** (out-of-process) denotes a plugin running in a separate OS process; **RPC** (remote procedure call) is a typed request/response call across a process or network boundary. | `imp state` exposes HTTP/SSE and `core::rpc` v1. |
+| **SSE / Out-of-process / RPC** | **SSE** (Server-Sent Events) is a one-way HTTP stream pushing server events to clients; **out-of-process** denotes a plugin running in a separate OS process; **RPC** (remote procedure call) is a typed request/response call across a process or network boundary. | `imp state` exposes HTTP/SSE and `core::rpc` v1. |
 | **Tombstone / Existence oracle** | A **tombstone** is a stored marker recording that a node was deleted. An **existence oracle** is a response difference (such as HTTP `403` vs. `404`) that reveals to an unauthorized caller whether a hidden record exists. | Plane 2 forbids deletion; Plane 1b returns uniform opaque denials. |
 | **Fast-forward / Criss-cross merge** | A **fast-forward** update moves a `Label` only to an `Entry` whose `parent_ancestors` contain the previous head. A **criss-cross merge** is a DAG merge in which two branches share two or more incomparable deepest common ancestors (because each previously merged the other). | Handled in `LabelPredicate` (§4.6) and `join` (§5.3). |
 | **GC / Taint (silo-tainted)** | **GC** (garbage collection) reclaims unreferenced or expired objects. A **taint label** (including **silo-tainted** data derived from an isolated, restricted-access data source) marks a trace blob as bound to a strict ACL scope and non-extendable TTL. | Defined in `RetentionClass` (§4.8). |
@@ -179,7 +179,8 @@ academic measurement with its exact sample and scope:
     authorized attestors, and never advance a guarded `Label` onto a conflicted,
     unverified, or stale state.
 -   **`GOAL-5` (Backend parity):** Operate identically across `MemoryBackend`,
-    `SqliteBackend`, `PostgresBackend`, and remote `store_http` / OOP
+    `SqliteBackend`, `PostgresBackend`, and remote `store_http` /
+    out-of-process
     `[contracts] store = 1` backends (single-host embedded or multi-host
     distributed).
 -   **`GOAL-6` (Zero-disruption adoption):** Migrate incrementally from

@@ -250,7 +250,7 @@ Additional Rex server mechanisms verified from the binary and reference pages:
 | Never accept secrets in `argv` or log pairing URLs; restrict pairing start to trusted local/owner callers | **Adopt** | Preserves zero-secret-in-`argv`/history/logs and `devices.db` SHA-256-only storage. |
 | Support stock Camera app scanning, paste without camera prompt, wrong-QR detection, and auto-filled host label | **Adopt** | Unified `/pair#code=...` QR + `impromptu://pair?v=1&...` handoff + 8-char code covers Camera, browser, and in-app scanner. |
 | Non-clobbering HTTPS port selection (e.g. alternate port when `:443` is busy) | **Adopt** | Default `--https-port 443` for clean URLs, detect existing non-Impromptu `:443` mappings, and offer `--https-port 8443` or `--set-path`. |
-| Embed `tsnet` inside server and iOS app binaries | **Adapt** | Use the host's `tailscale` CLI (`tailscale serve`) and official Tailscale mobile app: avoids bundling a Go/WireGuard stack into Rust/Capacitor, keeps one tailnet node per host, and works identically for Safari/Chrome PWAs (which cannot use an app-embedded `tsnet`). Revisit as a standalone OOP helper only if user demand justifies it (§8). |
+| Embed `tsnet` inside server and iOS app binaries | **Adapt** | Use the host's `tailscale` CLI (`tailscale serve`) and official Tailscale mobile app: avoids bundling a Go/WireGuard stack into Rust/Capacitor, keeps one tailnet node per host, and works identically for Safari/Chrome PWAs (which cannot use an app-embedded `tsnet`). Revisit as a standalone out-of-process helper only if user demand justifies it (§8). |
 | Address-only Tailscale QR with zero app-layer credential | **Adapt** | Impromptu already ships revocable per-device auth (`clients/web/src/device_auth.rs`). Pairing via one-time fragment/URI code + 8-char short code takes one scan while protecting multi-user tailnets, shared hosts, and per-device scopes (`owner` vs. `read_only`). |
 | Accountless Tailcat DERP relay pairing (`relays.superlogical.com`) | **Adapt (Non-goal)** | Impromptu is self-hosted OSS with no vendor relay agreement; users without Tailscale use LAN, Caddy, Cloudflare Tunnel, or WireGuard (`mobile-native.md` §4.3). |
 | Enterprise MDM `device-policy.jsonc` / HKLM lockdown | **Adapt (Defer)** | Not needed for personal/team OSS M0–M3; operators control exposure declaratively in `0600` `config.toml` (`[ui]`). |
@@ -929,8 +929,10 @@ funnel_allow_paths = []                         # shipped; scoped paths only
     over Unix socket + `allow_users` (*recommended* — zero external daemon or Go
     code), or defer M3 entirely until multi-user team tailnets need zero-code
     sign-in on top of `imp pair`?
-3.  **Optional OOP `tsnet` helper plugin (future):** Confirm keeping embedded
+3.  **Optional out-of-process `tsnet` helper plugin (future):** Confirm keeping
+    embedded
     `tsnet` out of scope for M0–M3 (relying on the host and mobile Tailscale
-    apps), reserving a separate downloadable OOP helper only if users report
+    apps), reserving a separate downloadable out-of-process helper only if users
+    report
     environments where installing `tailscaled` is blocked (e.g. rootless
     containers without TUN).

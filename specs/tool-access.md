@@ -26,7 +26,8 @@ Impromptu already provides the core building blocks for capability gating:
     ceilings (failing closed to `DoorClass::Read` on invalid
     `IMP_TOOL_POLICY_MAX_DOOR` values), `one_way_allow`, and `confirm_one_way`
     (`GetInput::into_door_confirm`).
--   **Plugin boundary (`core/src/plugin/manifest.rs`)**: OOP plugins declare
+-   **Plugin boundary (`core/src/plugin/manifest.rs`)**: Out-of-process plugins
+    declare
     `[capabilities]` (`ManifestCapabilities`), while `PluginPolicyConfig`
     defaults `grant_manifest = false` (default-deny for untrusted third-party
     plugins).

@@ -84,7 +84,7 @@ Capability Servers:
   [Human Client] ────────────┬─────────────────► [imp state B] ──► Postgres B
   (PWA / iOS / CLI / bridge) │  (6 primitives)   [data schemas/ACLs | store]
      │ (client_accessible)   ▼
-     │                [imp state A] ───────────► SQLite / Postgres / OOP
+     │                [imp state A] ───────────► SQLite / Postgres / external
      │                [data schemas/ACLs | store_http+store]
      │                  ▲        ▲
      │   outbound-only  │        │ descriptors + durable pointers
@@ -101,7 +101,8 @@ Capability Servers:
     library (`StoreBackend`, SQLite/memory, local Unix-socket/stdio `core::rpc`,
     zero HTTP deps), and `state/http/` `[planned]` is its thin HTTP/SSE
     network transport wrapper over any `StoreBackend` (`sqlite`, `postgres`,
-    `memory`, and downstream-compiled distributed SQL or OOP `store/*`
+    `memory`, and downstream-compiled distributed SQL or out-of-process
+    `store/*`
     backends), kept separate so local/embedded callers do not pull in
     `axum`/`reqwest`. **Zero** `swarm`, `diff`, `views`, or `flywheel` imports
     live in either crate; both move to top-level `store/`
@@ -135,7 +136,8 @@ Capability Servers:
     symmetrically alongside it.
 4.  **`imp agent` (AI/tool & bridge agent peer)** — one independent agent
     process with a pluggable runtime (native `imp`, `claude`, `codex`, `acp`, or
-    downstream/OOP `agent_runtime = 1`, plus host/capability or bridge agents),
+    downstream/out-of-process `agent_runtime = 1`, plus host/capability or
+    bridge agents),
     connecting outbound-only to `1..N` `imp state` instances over the same
     HTTP/SSE protocol and coordinating via Store events, atomic CAS, and fenced
     leases. Agents may speak multiple dialects across `1..N` Stores, maintain
@@ -341,7 +343,7 @@ RBAC/ACL policies stored strictly as data inside the Store itself:
   │  └─────────────────────────┬──────────────────────────┘  │
   └────────────────────────────┼─────────────────────────────┘
                                ▼
-          SQLite / Postgres / memory / downstream or OOP
+          SQLite / Postgres / memory / downstream or out-of-process
 ```
 
 #### 6 Domain-Free Store Primitives + `auth/RBAC` Envelope
@@ -453,13 +455,14 @@ mapping to `StoreServerOpener` (`state/store/src/rpc_server.rs:221`):
 | `memory` | `MemoryBackend` (`state/store/src/memory.rs`), `MemoryStoreServerOpener` (`state/store/src/rpc_server.rs:336`) | `--backend memory` or `memory://` (tests & ephemeral single-process demos) | Single-process |
 | `postgres` | `PostgresBackend`, `PostgresStoreOpener` (`state/postgres/`, `tokio-postgres` + `rustls`) | `--backend postgres`, `IMP_POSTGRES_URL`, `IMP_POSTGRES_DIRECT_URL`, `[store.postgres]`, `--scope` | Yes (`is_distributed() == true`) |
 | Downstream-compiled | `StoreBackend` + `StoreServerOpener` + `register_extra_graph_schemas` (`imp/src/builtins.rs:743`) | Registered via `Agent::with_store_backend` `[planned]` (e.g. managed distributed SQL engines in downstream builds) | Backend-declared (`is_distributed()`) |
-| External OOP `store/*` | `StoreBackendKind::Plugin(name)` -> `impromptu-<name>-store` via `RpcStoreBackend` (`[contracts] store = 1`) | `--backend <name>` resolved from `[[stack]]` / `[plugins].paths`; speaks the 27 `store/*` RPCs (see single-hook rule below) | Backend-declared |
+| External out-of-process `store/*` | `StoreBackendKind::Plugin(name)` -> `impromptu-<name>-store` via `RpcStoreBackend` (`[contracts] store = 1`) | `--backend <name>` resolved from `[[stack]]` / `[plugins].paths`; speaks the 27 `store/*` RPCs (see single-hook rule below) | Backend-declared |
 
 <!-- mdformat on -->
 
 <!-- enableFinding(LINE_OVER_80) -->
 
-**Single-hook rule for OOP `store/*` backends:** in the 2026-12-25 baseline,
+**Single-hook rule for out-of-process `store/*` backends:** in the 2026-12-25
+baseline,
 `build_authoritative_store_inner` (`state/store/src/rpc_server.rs:184-188`)
 called `ensure_hooks` unconditionally (`state/store/src/store.rs:166-175`),
 unlike `Store::from_backend` (`store.rs:124-135`), which skips hooks when
@@ -469,9 +472,11 @@ unlike `Store::from_backend` (`store.rs:124-135`), which skips hooks when
 (`state/store/src/rpc_server/auth.rs:442-447,478-483`), `imp state` (and
 `rpc_server.rs`, landed in `S0a1`) skips `ensure_hooks` (and local
 `replay_after_cursor`/`start_periodic_cron_tick`) when
-`is_remote_rpc() == true`: an authoritative OOP `store/*` backend runs the full
+`is_remote_rpc() == true`: an authoritative out-of-process `store/*` backend
+runs the full
 `StoreHooks` policy set once while `imp state` enforces HTTP auth,
-`SessionReadPolicy` + `ReadAuthorizer`, and SSE filtering. An OOP backend that
+`SessionReadPolicy` + `ReadAuthorizer`, and SSE filtering. An out-of-process
+backend that
 instead wants `imp state` to run hooks must run unhooked in an explicit
 raw-storage mode `[planned]` (adding internal `store`-actor and
 `advance_after_cursor` support) or compile in via `StoreServerOpener`.
@@ -592,7 +597,7 @@ for `spawn` retirement) runs **one** agent unit over any registered runtime:
 | `claude` | `packages/claude/` (`Claude`, `ClaudeRuntime`, `impromptu-claude`) | `[contracts] agent_runtime = 1`, PGID-isolated stdio `stream-json` | Ephemeral `0600` MCP config + unified usage/quota |
 | `codex` | `packages/codex/` (`Codex`, `CodexRuntime`, `impromptu-codex`) | `[contracts] agent_runtime = 1`, `codex app-server` JSON-RPC 2.0 stdio | Resume/fork/steer/interrupt/revert + quota |
 | `acp` (or `acp:<preset>`) | `packages/acp/` (`Acp`, `AcpRuntime`, `BuiltinPreset`, `impromptu-acp`) | `[contracts] agent_runtime = 1`, ACP v1 stdio JSON-RPC 2.0 | Built-in presets: `agy`, `gemini`, `opencode`, `muse`, plus custom profiles |
-| Downstream / OOP | `agent/` (`AgentRegistry`, `AgentRuntime`, `RpcAgentRuntime`) | `[contracts] agent_runtime = 1` (`agent_runtime/*` RPCs + `agent.event`) | 9 methods in `wire.rs` + `agent_runtime/auth_status` in `rpc_runtime.rs` |
+| Downstream / out-of-process | `agent/` (`AgentRegistry`, `AgentRuntime`, `RpcAgentRuntime`) | `[contracts] agent_runtime = 1` (`agent_runtime/*` RPCs + `agent.event`) | 9 methods in `wire.rs` + `agent_runtime/auth_status` in `rpc_runtime.rs` |
 
 <!-- mdformat on -->
 
@@ -762,7 +767,7 @@ representation unifying `lease:<ns>:<key>` nodes (§4.1) with `multi-user.md`'s
 | [`instant-local-ui.md`](./instant-local-ui.md), [`offline.md`](./offline.md) | Latency budgets, `DomainRevTable`, IDB/outbox/SW mechanics, `op_dedupe` | Moving boot/rev/SSE to `store_http`/`imp state`, origin-bound multi-store IDB keys, leased `op_dedupe` (all backends) |
 | [`mobile-native.md`](./mobile-native.md), [`tailscale.md`](./tailscale.md) | Zone A/iOS/Android UX, QR pairing, `tailscale serve` onboarding | Direct mobile -> `imp state` pairing (skipping `imp ui`), `HelloResponse` v2 `role`, multi-replica `AuthBackend` |
 | [`diff-mode.md`](./diff-mode.md), [`plugin-setup.md`](./plugin-setup.md), [`model-usage-quota.md`](./model-usage-quota.md) | Diff/tour schemas, `[setup]` recipes & `SecretStore`, usage/quota schemas | Snapshot/context `agent_command` split, agent-local secrets (never plaintext in Store), rollup reads |
-| [`flywheel.md`](./flywheel.md), [`self-hosting-tiers.md`](./self-hosting-tiers.md), [`web.md`](./web.md) | Flywheel UX, `dev`/`stage`/`main` anti-brick promotion, OOP web egress | Cross-host `MergeTrain`/`PromoteTrain` leases, evicting `WorkspaceCleaner` & `LandingGate` `verify_submitted_cmd` from `imp state`, Capability Servers |
+| [`flywheel.md`](./flywheel.md), [`self-hosting-tiers.md`](./self-hosting-tiers.md), [`web.md`](./web.md) | Flywheel UX, `dev`/`stage`/`main` anti-brick promotion, out-of-process web egress | Cross-host `MergeTrain`/`PromoteTrain` leases, evicting `WorkspaceCleaner` & `LandingGate` `verify_submitted_cmd` from `imp state`, Capability Servers |
 
 <!-- mdformat on -->
 
@@ -932,7 +937,8 @@ Both `state/store/` (`impromptu_store`) and `state/http/`
 default, zero `axum`/`reqwest`, and zero dependencies in `STORE_FORBIDDEN`
 (`tools/verify/doctor.sh:1850`). Rather than pushing domain logic into
 `state/store/`, `state/http/`, `imp state`, or PostgreSQL-only SQL
-triggers (which break SQLite, `MemoryBackend`, and OOP-backend parity),
+triggers (which break SQLite, `MemoryBackend`, and out-of-process backend
+parity),
 `store` and `store_http` provide only the generic enforcement mechanism
 (`Principal::{Human, Agent}` `[planned]`, `store_members`, `SessionReadPolicy`,
 `ReadAuthorizer`, `CommitNormalizer`, `CommitValidator`, and declarative
@@ -1043,7 +1049,8 @@ To enforce all of these uniformly **without** violating Axiom 2's
     `packages/views`,
     `packages/tasks`, and `packages/flywheel` inside `imp state`) uniformly
     across
-    every backend (`Memory`, `Sqlite`, `Postgres`, and OOP `store/*`), keeping
+    every backend (`Memory`, `Sqlite`, `Postgres`, and out-of-process
+    `store/*`), keeping
     `imp state --http` 100% domain-free.
 2.  Expose two domain-free slots (`CommitNormalizer` & `CommitValidator` at
     `state/store/src/pipeline.rs`; pure, deterministic, `O(|ops|)`, zero I/O,
@@ -1166,9 +1173,10 @@ To enforce all of these uniformly **without** violating Axiom 2's
     -   **Subprocess boundary:** `imp state` runs **zero** LLM loops, spawns or
         supervises **zero** worker/agent processes, and performs **zero**
         workspace/VCS/hook subprocess spawns and zero workspace `std::fs` I/O.
-        The sole permitted child processes are operator-configured OOP `store/*`
+        The sole permitted child processes are operator-configured
+        out-of-process `store/*`
         backends (`state/store/src/rpc_backend.rs:704`), operator-configured
-        OOP `scope = "store"` plugins via `load_oop_store_plugins`
+        out-of-process `scope = "store"` plugins via `load_oop_store_plugins`
         (`state/store/src/rpc_server.rs:204`), and the opt-in bounded
         read-only `tailscale` probe above (`INV-TOPO-14`).
 
@@ -1233,7 +1241,8 @@ non-superuser, non-`BYPASSRLS` role, scoping rows to
 transaction-scoped `SET LOCAL` (safe under transaction-mode `PgBouncer`, unlike
 session-level `SET`). RLS is strictly defense-in-depth against a
 `scope`-isolation bug in SQL queries — never the primary ACL or invariant
-engine — so SQLite, `MemoryBackend`, and OOP backends keep 100% parity.
+engine — so SQLite, `MemoryBackend`, and out-of-process backends keep 100%
+parity.
 
 ### 2.4 Bounded Queries, Client-Side Views, Table Revisions & Blobs
 
@@ -2109,7 +2118,7 @@ or rebuilt.
 | `INV-TOPO-11` | `pg_notify` `> 8 KB`, `PgBouncer` drop, `LISTEN` outage, or event compaction | `NotifyPayload` is `{ scope, seq }` only; `direct_url` for `LISTEN` + `statement_cache_capacity = 0` on tx poolers; poll fallback (`250 ms`) in poll-only mode **and** during `LISTEN` reconnect backoff; atomic `Snapshot` check against `events_floor_seq` emits `resync` | `rpc_and_listen_test` with 1 MiB commit batch, simulated `LISTEN` failure during backoff, tx-pooler mode, and concurrent `prune_events_through` mid-drain |
 | `INV-TOPO-12` | Offline/degraded Store or zero `imp agent` online | Per-store `ConnectionState`; `two-way` queues in IDB outbox, `one-way` fails closed offline; `imp state` + `imp ui` stay 100% live with 0 agents; `store_changed` quarantines outbox | Chaos test killing all `imp agent`s and taking 1 of 2 `imp state`s offline; verify sibling live, cached diffs/views/traces readable, zero lost drafts |
 | `INV-TOPO-13` | Rolling-upgrade protocol skew or `imp state` trace bloat | `HelloResponse` `[min_protocol_version, protocol_version]` negotiation (`426` + per-store `"Update needed"`) with non-empty `"none"` sentinels for `ui_version`/`asset_manifest_hash` on `role: "store"` so v1 parsers reach `server_too_new`; traces live in separate short-TTL `tape` partition, never incrementing main `events.seq` | `N-1`/`N+1` handshake tests (incl. v1 TS/Swift parsers seeing `server_too_new`, not `unreachable`) + high-volume trace append asserting `StoreSyncMeta.head_seq` unchanged |
-| `INV-TOPO-14` | Kernel, domain-free Store, passive-server, or DAG erosion | `0 LOC` in `core/`; `state/store/` stays `default = []` & `STORE_FORBIDDEN`-clean; `state/store/`, `state/http/`, and `imp state` (plus post-promotion top-level `store/`, enforced as a 1-line `doctor.sh` directory rule) have `0` imports of `swarm`/`diff`/`views`/`flywheel` (and `0` deps on `impromptu_{services,postgres_store,feedback}`), `0` `--dialect` flags, `0` mounted domain plugins, and `0` server-side domain projections; `0` new `l2_sibling_dep_edges`; `imp state` runs `0` LLM loops, spawns/supervises `0` worker processes, and performs `0` workspace/VCS/hook subprocesses and `0` workspace `std::fs` I/O (only operator-configured OOP `store/*` backends and opt-in bounded read-only `tailscale` probe, §2.3); `imp ui` never talks to `imp state` directly (`ui_plugin_dep_count = 0`; legacy `ui_domain_api_loc` ratchet removed after cutover) | `tools/verify/doctor.sh --strict`, `imp inspect arch --check`, `tools/verify/arch_ratchet.toml`, `imp/tests/architecture_test.rs` |
+| `INV-TOPO-14` | Kernel, domain-free Store, passive-server, or DAG erosion | `0 LOC` in `core/`; `state/store/` stays `default = []` & `STORE_FORBIDDEN`-clean; `state/store/`, `state/http/`, and `imp state` (plus post-promotion top-level `store/`, enforced as a 1-line `doctor.sh` directory rule) have `0` imports of `swarm`/`diff`/`views`/`flywheel` (and `0` deps on `impromptu_{services,postgres_store,feedback}`), `0` `--dialect` flags, `0` mounted domain plugins, and `0` server-side domain projections; `0` new `l2_sibling_dep_edges`; `imp state` runs `0` LLM loops, spawns/supervises `0` worker processes, and performs `0` workspace/VCS/hook subprocesses and `0` workspace `std::fs` I/O (only operator-configured out-of-process `store/*` backends and opt-in bounded read-only `tailscale` probe, §2.3); `imp ui` never talks to `imp state` directly (`ui_plugin_dep_count = 0`; legacy `ui_domain_api_loc` ratchet removed after cutover) | `tools/verify/doctor.sh --strict`, `imp inspect arch --check`, `tools/verify/arch_ratchet.toml`, `imp/tests/architecture_test.rs` |
 | `INV-TOPO-15` | Private descendant Store / sub-swarm leaks into outer Store (or cross-store drift) | Bipartite `Stores <-> Actors` edges only (no direct store-to-store federation or distributed transactions); `mirror_children = false` by default, per-Store `TurnState`/`Tape`/memory partitioning, downward-clamped provenance, and distinct `store_uid`-scoped tokens; state crosses only via explicit actor reply or audited, redacted `store_promote` (§1.4, [`multi-user.md`](./multi-user.md)) | Two-store bridge-agent test verifying canary messages/tasks/tokens on private `imp state B` never appear on outer `imp state A` absent explicit reply or audited `store_promote` |
 
 <!-- mdformat on -->
@@ -2181,7 +2190,7 @@ boundaries (LOC caps were removed in favor of structural/DAG gates).
 |---|---|---|---|---|---|
 | **`S0`** | **Authoritative Store invariants & PG parity (`S0p`, `S0a1`, `S0a2`, `S0b1`, `S0b2`):** *`S0p` (landed):* native PG `query_tagged_page`/`query_incoming_tree`, `listen.rs` poll during reconnect backoff, and `(db, channel)` `ListenMux`. *`S0a1` (landed):* domain-free `CommitNormalizer` (`&mut [CommitOp]`), `CommitValidator` & `ReadAuthorizer` traits (`state/store/src/pipeline.rs`), `TableVersion` read recording, `node_deleted_payload` `owner`/visibility, and skipping `ensure_hooks` when `is_remote_rpc() == true`. *`S0a2` `[planned]`:* `lease_expires_at_ms` + `store/renew_op` on `op_dedupe` (all backends); `lease:store:after_loop` continuous leader tailer, `advance_after_cursor_fenced`, skip non-leader `after_tx`/`wait_drained()`, & reject/persist `.before` `out.emit`. *`S0b1` `[planned]`:* `lease:*` schema & declarative data-driven schema/ACL/transition policy rows stored inside the Store itself (`DiffPolicy`, `ViewsPolicy`, `swarm.brief.*`, `handle_post_commit` checks, `resolve_human_reply_waits_in_store` `.after` hook). *`S0b2` `[planned]`:* `Rbac` `ReadAuthorizer` (`ChannelAcl` reader, unified on `table:channel_acls`, `MultiUser` `owner_only`/`service_descriptor`/`plugins` write gates), `InboxNode` validation, move `WorkspaceCleaner` off `scope = "store"`, evict `LandingGate` `verify_submitted_cmd` (to `O(1)` out-of-band receipt), & gate off `is_store_host()` background-loop auto-start for `imp state` | `state/store/src/{backend,hooks,memory,pipeline,policy,rpc,rpc_server,rpc_server/auth,sqlite}.rs`, `state/postgres/src/{backend,listen,queries,schema}.rs`, `packages/services/src/{rbac,inbox}.rs`, `packages/swarm/src/{lib,conversation,reactions,read_markers,waiting,waiting_sync}.rs`, `packages/diff/src/policy.rs`, `packages/views/src/schema.rs`, `packages/flywheel/{plugin.toml,src/cleanup.rs,src/landing_gate.rs,src/lib.rs}`, `clients/web/src/flywheel_rpc.rs` | Additive; `clients/web/src/` keeps calling existing paths; `WorkspaceCleaner` stays callable via `flywheel/cleanup`; `verify_submitted_cmd` runs out-of-band in `MergeTrain`/`PromoteTrain` (legacy `--listen` keeps loop opt-in until `S2`) | `state/store/tests/{backend_parity_test,rpc_store_test,typed_graph_test}.rs`, `state/postgres/tests/{backend_parity_test,rpc_and_listen_test}.rs`, `packages/services/tests/rbac_elevations_test.rs`; `store.commit.before` count `<= 10` (toward `4`); `INV-TOPO-01,03,09,11` | `0 LOC` `core/`; `0 LOC` `imp/` |
 | **`S1`** | **Domain-free `store_http`, `HttpStoreBackend` & passive pure `imp state --http` (`S1a1`, `S1a2`, `S1b`):** *`S1a1` `[planned]`:* create 100% domain-free `state/http/` (`plugin.toml`, `StoreHttpServer`, `AuthBackend` `0600` locked JSON file + feature-gated PG `auth` schema using `tokio-postgres`/`tokio-postgres-rustls` directly or an `imp`-injected adapter — **not** `impromptu_postgres_store`, since `parse_cargo_package_and_deps` at `packages/services/src/contracts/arch.rs:881-893` counts optional deps toward `l2_sibling_dep_edges` and `postgres_store` is outside `L1_SUBSTRATE_CRATES` at `arch.rs:293-299` — shared SSE ring buffer, `0` `swarm`/`diff`/`views`/`flywheel` imports); extract `auth.rs`, `device_auth.rs`, `tailscale.rs` `/api/auth/*` (CLI probe behind opt-in `--enable-tailscale-probe`; `/pair` `302` redirect via `--ui-url`, zero HTML), `sse.rs`, `blobs.rs`, `rev_table.rs` into `store_http`; `HelloResponse` v2 (`role: "store" \| "ui"`, `"none"` sentinels, zero `"swarm"` special-casing). *`S1a2` `[planned]`:* outbound-only `HttpStoreBackend` (`is_remote_rpc() == true`), shared Store conformance, and 2-replica PG parity suite. *`S1b` `[planned]`:* `StoreBackendRegistry` `[planned]`; link `impromptu_store_http` into `imp/Cargo.toml`, and wire passive, 100% domain-free 6-primitive `imp state --http` (extending `EngineCommand::Store`, zero `--dialect` flag, zero mounted domain plugins, zero server-side domain projections; zero LLM loops, zero worker spawning/supervision; zero CLI collision with downstream legacy `swarm` launcher verbs), PG `with_store_initializer`, `validate_argv_url_no_password`, and data-driven schema/RBAC/ACL policy enforcement; run side-by-side PG canary | `state/http/` `[planned]`, `Cargo.toml`, `ARCHITECTURE.md`, `packages/README.md`, `state/postgres/src/server.rs`, `clients/web/src/{auth,device_auth,tailscale,sse,blobs,rev_table}.rs` (parallel until `S5`, or delegate only after dropping a replaced dep), `imp/src/{cli/mod.rs,builtins.rs,lib.rs,store_server.rs}`, `imp/Cargo.toml`, `imp/tests/settings_schema_parity_test.rs` | `imp state --listen` & stdio unchanged; `imp ui` continues serving `/api/*` in parallel; `imp state --http` runs side-by-side with zero downtime; `min_protocol_version = 1` | New `store_http` HTTP/SSE/CORS/auth/2-replica suite + `clients/web/tests/{device_auth_test,tailscale_test,offline_ops_api_test,blobs_api_test,sse_mux_presence_test}.rs`; `l2_sibling_dep_edges <= 6`; `ui_plugin_dep_count <= 11`; external crates `<= 51`; `INV-TOPO-02,07,13,14` | `0 LOC` `core/`; **scoped `imp/` gate** (`IMPROMPTU_OWNER_APPROVED_IMP=1`) |
-| **`S2`** | **Standalone `imp agent`, multi-store graph & Store leases:** add `EngineCommand::Agent` (`alias = "run"`), repeatable `--store` (loopback-only `http://` unless `--allow-insecure-http`), `--runtime`/`--kind`, `--lifecycle`, `--binding`, `--wake-mode`, `--isolation`, `--loops`; wire `HttpStoreBackend` outbound-only to `1..N` `imp state` instances (supporting bipartite `Stores <-> Actors` multi-store attachment, external bridges, & private descendant sub-swarms, §1.4) + `AgentCoordinator` for `claude`/`codex`/`acp`/OOP; `lease:actor:*`, `versioned: true` `watcher_cursors`, `lease:wake:*`, `lease:task:*`/`lease:review:*`, `lease:cron:*`, `lease:flywheel:*` (remove `is_prep_pid_alive` & `!boot_recovered` wipe; run `verify_submitted_cmd` out-of-band & remove `is_store_host()` loop auto-start); `agent_command` consumer & `WorkspaceCleaner` `--loops cleanup`; keep `SupervisorLeaseConfig` disabled for standalone; seamless `HttpStoreBackend` SSE reconnect (`Last-Event-ID` + `client_op_id`) across `imp state`/`imp ui` restarts, warm resume-first dispatch (never reaping open/resumable workers), WIP-bounded just-in-time queueing, and disjoint-scope diff-scoped verification | `packages/swarm/src/{edges,actors,wake_router,checkpoint,task_dispatch}.rs`, `packages/swarm/src/actor_bridge/`, `packages/tasks/src/engine.rs`, `packages/automations/src/{contract,lib,runner,trigger}.rs`, `packages/flywheel/src/{lib,merge_train,promote_train,cleanup}.rs`, `agent/src/coordinator.rs`, `imp/src/{cli/mod.rs,runner.rs,wiring/store_swarm.rs}` | `imp run` & `imp spawn` alias `imp agent`; `--stores` deprecated alias; existing `TaskDispatcher`/`RolePoolConfig` keep working | Multi-process `N`-agent lease race suite, two-store bridge isolation test, `packages/flywheel/tests/flywheel_test.rs`, `packages/flywheel/src/merge_train_test.rs`, `imp/tests/{cli_test,headless_test,store_skills_test}.rs`; `INV-TOPO-10,15,16,17,18,19` | `0 LOC` `core/`; **scoped `imp/` gate** (`IMPROMPTU_OWNER_APPROVED_IMP=1`) |
+| **`S2`** | **Standalone `imp agent`, multi-store graph & Store leases:** add `EngineCommand::Agent` (`alias = "run"`), repeatable `--store` (loopback-only `http://` unless `--allow-insecure-http`), `--runtime`/`--kind`, `--lifecycle`, `--binding`, `--wake-mode`, `--isolation`, `--loops`; wire `HttpStoreBackend` outbound-only to `1..N` `imp state` instances (supporting bipartite `Stores <-> Actors` multi-store attachment, external bridges, & private descendant sub-swarms, §1.4) + `AgentCoordinator` for `claude`/`codex`/`acp`/out-of-process; `lease:actor:*`, `versioned: true` `watcher_cursors`, `lease:wake:*`, `lease:task:*`/`lease:review:*`, `lease:cron:*`, `lease:flywheel:*` (remove `is_prep_pid_alive` & `!boot_recovered` wipe; run `verify_submitted_cmd` out-of-band & remove `is_store_host()` loop auto-start); `agent_command` consumer & `WorkspaceCleaner` `--loops cleanup`; keep `SupervisorLeaseConfig` disabled for standalone; seamless `HttpStoreBackend` SSE reconnect (`Last-Event-ID` + `client_op_id`) across `imp state`/`imp ui` restarts, warm resume-first dispatch (never reaping open/resumable workers), WIP-bounded just-in-time queueing, and disjoint-scope diff-scoped verification | `packages/swarm/src/{edges,actors,wake_router,checkpoint,task_dispatch}.rs`, `packages/swarm/src/actor_bridge/`, `packages/tasks/src/engine.rs`, `packages/automations/src/{contract,lib,runner,trigger}.rs`, `packages/flywheel/src/{lib,merge_train,promote_train,cleanup}.rs`, `agent/src/coordinator.rs`, `imp/src/{cli/mod.rs,runner.rs,wiring/store_swarm.rs}` | `imp run` & `imp spawn` alias `imp agent`; `--stores` deprecated alias; existing `TaskDispatcher`/`RolePoolConfig` keep working | Multi-process `N`-agent lease race suite, two-store bridge isolation test, `packages/flywheel/tests/flywheel_test.rs`, `packages/flywheel/src/merge_train_test.rs`, `imp/tests/{cli_test,headless_test,store_skills_test}.rs`; `INV-TOPO-10,15,16,17,18,19` | `0 LOC` `core/`; **scoped `imp/` gate** (`IMPROMPTU_OWNER_APPROVED_IMP=1`) |
 | **`S3`** | **Sidecars, Capability Servers & stateless `imp ui` shell:** `/api/v1/traces/*` (short-TTL `tape` schema/sibling); `/api/v1/relay/*` (UI-drive) + CLI client `imp ui {state,tools,call} --state`; `service_descriptor` schema + `POST /api/auth/exchange`; standalone `speech2text` Capability Server wrapper (`packages/speech2text/`); diff snapshot/blob + context/blame/sync `agent_command`; remove `disk_mirror.rs` `std::fs` from `views_lifecycle` (`packages/views/plugin.toml:162-167`) into optional agent/CLI sync; remove server-side domain projections so clients compute domain views directly over `/api/v1/{query,read,table_revs,commit,events}` (`If-None-Match` / `304`); add `imp ui` `--app`/`--layout`/`--bundle` (SHA-256)/`--dir`, `--allow-store-origin`, `--proxy-store` (`/stores/<id>/*`), `--enable-dev-rebuild`, `/api/ui/events`, hardened HTTP-header-CSP `POST /api/frame` (required `Sec-Fetch-Site: same-origin` + rate limit), and `plugin_bundle` frame loading | `state/http/` `[planned]`, `packages/tape/src/`, `packages/diff/src/`, `packages/views/{plugin.toml,src/disk_mirror.rs,src/lifecycle.rs}`, `packages/speech2text/src/`, `packages/swarm/src/`, `packages/flywheel/src/`, `packages/telemetry/src/`, `clients/web/src/{asset_pack,frame,server,settings}.rs`, `imp/src/{widgets.rs,ui_bridge.rs,cli/ui.rs}` | Legacy `clients/web/src/` routes stay mounted behind deprecation flag for 1-step rollback; `IMP_UI_ASSETS_ROOT` aliases `--dir` | Proxy SSRF/cookie/blob/SSE tests, trace-isolation test (`head_seq` unchanged), token-exchange replay test, `clients/web/tests/{brief_api_test,view_spec_and_frame_test,shell_http2_cache_test,usage_quota_test}.rs`; `INV-TOPO-05,06,08,13` | `0 LOC` `core/`; **scoped `imp/` gate** (`IMPROMPTU_OWNER_APPROVED_IMP=1`) |
 | **`S4`** | **Client & mobile cutover to direct `1..N` `imp state`:** origin-bound `connection_id` in `formatIdbName` & `purgeInstance`; per-store `ImpClient`/`StoreTransport`/`ReadCoalescer`/drafts/outbox; `sw.ts` `DENY_RE` adds `stores`; structured `403` `code` handling; optional Bearer `SharedWorker` mux (`OD-3`); migrate `packages/*/ui/` and `clients/web/shell/` off bespoke `/api/*` onto client-side views over `/api/v1/{query,read,table_revs,commit,events}` + `agent_command` + `service_descriptor`; update `clients/mobile/` (`DiscoveryHandshake` v2, `APP_MAX_PROTO = 2`, direct `imp state` pairing, `EmbeddedDemoServer` using `store_http`) | `clients/web/core/{idb,sw,state}.ts`, `clients/web/core/host/{client,store,sse_worker,webmcp_server}.ts`, `clients/web/shell/`, `agent/ui/`, `packages/{workbench,swarm,tasks,flywheel,models,views,diff,speech2text}/ui/`, `clients/mobile/src/{discovery,pairing,registry,controller}.ts`, `clients/mobile/ios/Sources/ImpromptuIOSCore/{DiscoveryAndAuth,PairingCoordinator}.swift`, `clients/mobile/rust/{Cargo.toml,src/runtime.rs}` | Dual-run against both `imp state` (`v2`) and legacy `imp ui` (`v1`) during canary soak; `APP_MIN_PROTO = 1` | `clients/web/tests/invariants*.test.ts`, 2-store isolation & 0-agent-online CDP suite, `clients/mobile/tests/zone_a.test.ts`, `cargo test --manifest-path clients/mobile/rust/Cargo.toml`, `specs/instant-local-ui.md` boot/304 budgets; `INV-TOPO-04,12` | `0 LOC` `core/`; `0 LOC` `imp/` |
 | **`S5`** | **Delete legacy `clients/web/src/` middleware & tighten ratchets:** delete all 26 `api_*.rs`, 2 nested `api_*/*.rs`, `api.rs`, 14 RPC/view relays, `config.rs`, `multistore.rs`, `services.rs`, `plugins.rs`, `plugin_graph.rs`, `attachments.rs`, `ui_construct.rs`, `upgrade.rs`, and Store-coupled caches from `clients/web/src/`; drop all 11 plugin deps from `clients/web/Cargo.toml`; unlink `impromptu_speech2text` from `imp/Cargo.toml:107` (per §6.1, keeping client dictation UI as a static pack/bundle); expand `check_g10_budgets` to cover nested `clients/web/src/api_*/**/*.rs`, `*_rpc.rs`, and `*_rpc/**/*.rs`; wire `imp up [--service] [--tailscale]` to the triad; remove `PluginReloadHandle` UI bridge & `required-features = ["ui"]` on `imp` bin (adding `#[cfg(feature = "ui")]` gating in `imp/src/bin/imp.rs`, delegating UI setup to `ui_bridge.rs`); retire `imp ui` `--auth-token`/`--no-auth`/`--stale-secs`, `spawn` alias, `/?token=`, and legacy `v1` `/api/*` shims | `clients/web/src/`, `clients/web/Cargo.toml`, `packages/services/src/contracts/{arch,arch_gates}.rs`, `tools/verify/{arch_ratchet.toml,doctor.sh}`, `imp/src/{bin/imp.rs,builtins.rs,default_config.rs,cli/mod.rs,cli/setup.rs,lib.rs,widgets.rs,ui_bridge.rs}`, `imp/Cargo.toml` | `imp run` stays aliased to `imp agent` (`OD-8`); `impromptu-ui` remains a thin alias for stateless `imp ui`; `HelloResponse` keeps `"none"` sentinels for v1 `server_too_new`; `.prev` binary rollback via `imp upgrade --rollback` | `tools/verify/doctor.sh --strict`, `tools/verify/compile.sh`, `tools/verify/test.sh`, `tools/verify/pre_push_audit.sh --skip-tests`, `imp inspect arch --check`: `ui_domain_api_loc = 0`, `ui_plugin_dep_count = 0`; `builtin:cycle_time_health`; `INV-TOPO-14,16,18,19` | `0 LOC` `core/`; **scoped `imp/` gate** (`IMPROMPTU_OWNER_APPROVED_IMP=1`) |

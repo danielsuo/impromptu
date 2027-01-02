@@ -5,7 +5,8 @@ description: >-
   breaking kernel boundaries—tying together `imp inspect` (*scratch* dry-runs,
   hooks, tools, schemas, trace), Command Palette (`Cmd+Shift+P`) LLM hacking,
   declarative extensions (SKILL.md, tools/*.toml, windows, ViewSpec /
-  ui_construct), sandboxed <imp-frame> widgets, and OOP plugin.toml bundles.
+  ui_construct), sandboxed <imp-frame> widgets, and out-of-process plugin.toml
+  bundles.
 tags:
   - impromptu
   - hacking
@@ -19,8 +20,8 @@ tags:
 
 Use this skill when a user (from chat, CLI, or Command Palette `Cmd+Shift+P` /
 `Ctrl+Shift+P`) asks to inspect, customize, debug, or extend Impromptu (`imp`)
-—adding tools, skills, automated workflows, OOP plugins, Store views, or custom
-UI panes/windows.
+—adding tools, skills, automated workflows, out-of-process plugins, Store views,
+or custom UI panes/windows.
 
 For full external host boundary specs, read `specs/app-host-contract.md` and
 `specs/packages.md`. Once you pick a seam and want to build a distributable or
@@ -80,7 +81,7 @@ declarative zero-Rust extensions before adding Rust crates:
 | Live Store dashboard / feed / board | `ui_construct` + Tier-2 declarative `ViewSpec` | `POST /api/ui/construct` + `~/.config/impromptu/ui/widgets/` (`clients/web/skills/construct-view/SKILL.md`) |
 | Custom window / split layout | `.layout.json` / `.json` layout or `ui_construct` | `[windows].paths` or `~/.config/impromptu/ui/layouts/` (`clients/web/skills/design-ui/SKILL.md`) |
 | Custom interactive pane (zero UI rebuild) | Tier-3 `[[ui.blocks]]` (`imp.frame@1` `<imp-frame>` / `/api/frame`, or 1P `imp.module@1`) | `[panes].paths`, `~/.config/impromptu/ui/{widgets,components}/`, or `plugin.toml` (`window.impFrame` / `@imp/*`) |
-| Stateful daemon / custom model / custom Store table | Six-slot `package.toml` (`[slots.protocol]`, `[slots.tool]`, `[slots.state]`) or OOP `plugin.toml` (`core::rpc` v1 + `[setup]`) | `~/.config/impromptu/packages/<name>/` or `packages/<name>/` (`skills/create-package/SKILL.md`, `specs/packages.md`) |
+| Stateful daemon / custom model / custom Store table | Six-slot `package.toml` (`[slots.protocol]`, `[slots.tool]`, `[slots.state]`) or out-of-process `plugin.toml` (`core::rpc` v1 + `[setup]`) | `~/.config/impromptu/packages/<name>/` or `packages/<name>/` (`skills/create-package/SKILL.md`, `specs/packages.md`) |
 | Peer external coding agent runtime (CLI REPL + session/approval/MCP/quota bridge) | `[[slots.agent]]` (`role = "runtime"`, `default_enabled = false`) or `plugin.toml` declaring `[contracts] agent_runtime = 1` + `[setup]` + internal `[config_schema]` | `~/.config/impromptu/packages/<name>/` or `packages/<name>/` (`specs/agent-runtimes.md`, `skills/create-package/SKILL.md`) |
 
 <!-- mdformat on -->
@@ -110,7 +111,7 @@ declarative zero-Rust extensions before adding Rust crates:
     `~/.config/impromptu/ui/widgets/<id>.view.json` and can be persisted in
     `~/.config/impromptu/ui/layouts/` as `.layout.json` specs.
 
-### B. Add a Custom Pane or OOP Plugin Block (`plugin.toml` + `<imp-frame>`)
+### B. Add a Custom Pane or External Plugin Block (`plugin.toml` + `<imp-frame>`)
 
 1.  Scaffold a new package directory with `imp pkg init <name> --slots ui
     --ui-tier frame` (see `skills/create-package/SKILL.md` for `package.toml`,

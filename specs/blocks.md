@@ -228,7 +228,7 @@ first-party units.
 | **`RunDriver`** (`core/src/lib.rs`; `Turn` in `packages/turn/src/lib.rs`) | `BlockHost` / `Workbench` (and client `createState` + `clients/web/core/queue.ts` rAF loop). | **Structural dual.** Neither belongs in `core/`. |
 | **`Model` / `model/complete` + `tools/*`** (`packages/turn/src/turn/model.rs`) | **UI Paradigm** (`imp.module@1`, `imp.frame@1`, `mcp.app@2026-01-26`, `imp.doc@1`, `imp.view@1`, `imp.markdown@1`, `imp.stream.{pty,bytes}@1`). | **Structural dual.** Bilateral versioned contract; `core::rpc` + JSON Schema is the "zeroth" (headless) paradigm for agents. |
 | **`Actor` & `waiting:<target>`** (`actors.rs`, `waiting.rs`, `contract.rs`) | `human:<id>` + `HumanSurfaceProfile` + host-derived `ActorInterface` (dual of `rpc/methods` / `tools/list`); `waiting:human:<id>` paired with `Inbox` and `turn.parked`. | **Same actor graph.** Zero new actor primitive. |
-| **`core::rpc` v1** (`core/src/rpc/{mod,schema}.rs`, `InprocFactory`, `HostRpcRegistrar`) | `blocks/*` control plane (1P in-proc and 3P OOP share one wire), `blocks/render` streaming (`done: false`), reverse RPCs (`blocks/state_patch`, `blocks/request_open`, `ui/prompt`), `rpc/methods`, `rpc/cancel`. | **Same protocol**, reusing `MethodSpec`, `validate_json_schema`, and `check_schema_compatible`. |
+| **`core::rpc` v1** (`core/src/rpc/{mod,schema}.rs`, `InprocFactory`, `HostRpcRegistrar`) | `blocks/*` control plane (1P in-proc and 3P out-of-process share one wire), `blocks/render` streaming (`done: false`), reverse RPCs (`blocks/state_patch`, `blocks/request_open`, `ui/prompt`), `rpc/methods`, `rpc/cancel`. | **Same protocol**, reusing `MethodSpec`, `validate_json_schema`, and `check_schema_compatible`. |
 | **Typed `Store`** (`state/store/`, [`store.md`](store.md)) | `block`, `workbench`, and `actor_profile` `TypedNode`s; `placed_in`, `opened_from`, `owns_trigger`, `follows_selection`, `aggregates`, `derived_from` `TypedEdge`s; CAS `version`; `op_dedupe`; `ProtectedWrites`; `*scratch*`. | **Same substrate.** Zero new domain files in `state/store/src/`. |
 | **`Tape`** (`packages/tape/`) | Execution traces, `block.error` / friction telemetry, repair-turn diagnostics, and replay — never mixed into `block.state` or chat nodes ([`app-host-contract.md`](app-host-contract.md) §4). | **Same separation.** |
 | **`core::stack`** (`[[stack]]`, `core/src/stack.rs`) | Layered `base -> org -> user` block manifests, layouts, themes, and opener overrides delivered server-side with zero mobile app rebuild ([`mobile-native.md`](mobile-native.md)). | **Same mechanism.** |
@@ -298,7 +298,7 @@ belong strictly in `clients/web/`, `packages/workbench/`, and `clients/mobile/`:
 |---|---|---|
 | `PluginManifest` (`core/src/plugin/manifest.rs`) | Uses `#[serde(default)]` without `deny_unknown_fields`. | Parse `[[ui.blocks]]` and `[[ui.openers]]` in `packages/services/` + `clients/web/src/` with strict `deny_unknown_fields` on those sub-structs, mirroring `[[ui.attachment_sources]]` (`clients/web/src/api_attachments.rs`). |
 | `PluginManifest.contracts` (`core/src/plugin/manifest_parse.rs`) | Rejects any entry where `*ver != CORE_PLUGIN_RPC_VERSION` (`1`). | **Never** place paradigm versions in top-level `contracts`; version paradigms (`min_version`/`max_version`) inside `[[ui.blocks.representations]]` and `blocks/catalog`. |
-| `Capability` (`core/src/plugin/protocol.rs`) | Closed enum containing `Capability::Widgets` (`"widgets"`), no `"blocks"`. | Gate OOP block registration on `Capability::Widgets` (plus `EventsEmit`, `Tables`, `ToolsInvoke` as needed); enforce fine-grained `CapabilityManifest` rules in `packages/services/` + `clients/web/src/`. |
+| `Capability` (`core/src/plugin/protocol.rs`) | Closed enum containing `Capability::Widgets` (`"widgets"`), no `"blocks"`. | Gate out-of-process block registration on `Capability::Widgets` (plus `EventsEmit`, `Tables`, `ToolsInvoke` as needed); enforce fine-grained `CapabilityManifest` rules in `packages/services/` + `clients/web/src/`. |
 | `EntityScope` (`core/src/contracts.rs`) | Closed enum `{ Agent, Store }`. | Attach server-resident block providers at `EntityScope::Store` (outliving any single turn); attach agent-facing `block_*` tools and `block://` emit routing at `EntityScope::Agent`. |
 | `is_reserved_core_table` (`core/src/plugin/validate.rs`) | Reserves `windows`, `panes`, `oop_widgets`, `oop_layouts`, `plugins` (not `blocks`). | Store `block`, `workbench`, and `actor_profile` as `TypedNode`s in `nodes` (already reserved, indexed, CAS-versioned, `PatchNode`-capable, `GraphSchemaRegistry`-validated, and IDB-synced). |
 | `PluginBuilder` / `PluginChildHandle` / `HostRpcRegistrar` (`core/src/plugin/{builder,supervisor}.rs`) | Already exposes `rpc_{method,stream_method,notify_method}`, `request_stream`, and `HostBridges.extra_rpcs`. | Wrap `request_stream` in `PluginHost::call_rpc_stream` and register `blocks/state_patch`, `blocks/request_open`, and `ui/prompt` in `packages/services/src/plugin_host/lifecycle.rs`. |
@@ -731,12 +731,13 @@ raw socket to a plugin process, and no block holds a direct handle to a sibling.
   module|frame|mcp|doc|view|md|stream)                        |  |  selection,
                                                          (1) core::rpc v1  DnD
                                                               v  |
-                                [Plugin (in-proc/OOP) | DeclarativeBlockRuntime]
+                         [Plugin (in-proc/subprocess) | DeclarativeBlockRuntime]
 ```
 
 ### 4.1 Boundary 1: `block <-> host` (`core::rpc` v1)
 
-In-process 1P (`InprocFactory`) and OOP 3P plugins speak the exact same
+In-process 1P (`InprocFactory`) and out-of-process 3P plugins speak the exact
+same
 `core::rpc` v1 contract. Zero-code declarative blocks (`imp.view@1`,
 `imp.doc@1`, `imp.markdown@1`) require **no** plugin process: a host-resident
 `DeclarativeBlockRuntime` serves them directly from `Store` + `surface_verify`.
@@ -1200,7 +1201,8 @@ preview / constructing (shell -> skeleton -> controls -> live)
     binds an instance, not merely a kind), and `soft_closed[]` (extending
     `ClosedPaneEntry`, `MAX_CLOSED_PANES = 10`). `Store`'s CAS `Node.version`
     **is** the monotonic revision (no second counter).
--   **Atomic multi-block placement:** Probe/create OOP instances first; commit
+-   **Atomic multi-block placement:** Probe/create out-of-process instances
+    first; commit
     all `block` nodes, `placed_in` `TypedEdge`s, and the `workbench` `PatchNode`
     (`Precondition::NodeVersion`) in one `Store` transaction. On any failure,
     call `blocks/close(destroy)` on every already-started instance.
@@ -1243,7 +1245,7 @@ preview / constructing (shell -> skeleton -> controls -> live)
 |---|---|---|---|---|
 | **Ring 0** | `core/`, `clients/web/{theme,core,components}`, `clients/web/src/` host | TCB | Mechanism only (no domain blocks) | Frozen substrate; owns `sealConfirmHandler`, CSP, `FrameRegistry`, `ProtectedWrites`. |
 | **Ring 1a / 1b** | Compiled-in OSS `packages/*` & distro 1P (`is_builtin && !cmd_overridden`) | `first-party` | All (`imp.module@1`, `frame`, `mcp.app`, `doc`, `view`, `markdown`, `stream.*`) | `grant_manifest = true` only from compiled bundle; reserved namespace (anti-shadowing unless Ring 3a `replace = true`); main-frame `ImpHost` in Zone B. |
-| **Ring 2** | External 3P OOP `plugin.toml`, MCP servers / MCP Apps | `sandboxed` | `imp.frame@1`, `mcp.app@2026-01-26`, `imp.doc@1`, `imp.view@1`, `imp.markdown@1`, `stream.*` *(explicit host-granted stream cap)* — **no `imp.module@1`** | `grant_manifest = false`, `allow_in_subagent = false`; browser `sandboxed` manifests forbid `agent.spawn`, `shell`, and wildcard `reads`/`writes`/`plugin.action:*`; **no `ImpHost`**. |
+| **Ring 2** | External 3P out-of-process `plugin.toml`, MCP servers / MCP Apps | `sandboxed` | `imp.frame@1`, `mcp.app@2026-01-26`, `imp.doc@1`, `imp.view@1`, `imp.markdown@1`, `stream.*` *(explicit host-granted stream cap)* — **no `imp.module@1`** | `grant_manifest = false`, `allow_in_subagent = false`; browser `sandboxed` manifests forbid `agent.spawn`, `shell`, and wildcard `reads`/`writes`/`plugin.action:*`; **no `ImpHost`**. |
 | **Ring 3a** | Operator `~/.config/impromptu/` & human-pinned `ui_construct` blocks | `sandboxed` *(OD-5)* | `imp.frame@1`, `mcp.app@2026-01-26`, `imp.doc@1`, `imp.view@1`, `imp.markdown@1`, `stream.*` *(explicit host-granted stream cap)* — **no `imp.module@1`** | Explicit per-block `granted_manifest` approved via `[Allow & Pin]` or `config.toml`; **no `ImpHost`**. |
 | **Ring 3b** | Untrusted repo-local `.impromptu/` & unpinned/tainted block previews | `sandboxed` + `tainted: true` | **Declarative only:** `imp.view@1`, `imp.doc@1`, `imp.markdown@1` *(+ optional M4 `a2ui@1`)* | Clamped to `DoorClass::Read` (`clampTaintedManifest`); executable `cmd` and `imp.frame@1` disabled until explicit `trust.json` or human `[Allow & Pin]`. |
 
@@ -1263,7 +1265,7 @@ manifests, which remain strictly declarative-only until trusted.)
     `ring` on `/api/mvp/plugins`; omit main-frame `entryUrl` whenever
     `trust !== 'first-party'` (serving declarative `[[ui.blocks]]` descriptors
     instead); enforce `allowFirstParty: false` for all non-1P registrations; and
-    require `Capability::Widgets` for OOP block exposure.
+    require `Capability::Widgets` for out-of-process block exposure.
 2.  **Cap-scoped sandboxed frame assets (G4):** Serve opaque-origin frame assets
     solely through the single-frame `<cap>` routes defined in §4.2, leaving
     authenticated `/plugin-assets/<plugin>/<sha16>/` at `CORP: same-origin`.

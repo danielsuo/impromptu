@@ -18,7 +18,8 @@ Runs over `core::rpc` (`impromptu-codemode` NDJSON binary and
     expression over `tool` with zero host bindings), `include_schema` (default
     `true`), `limit` (`1..=100`, default `20`), and `offset`.
     -   *Tag sources*: `impromptu_core`'s `ToolDecl` does not yet carry a
-        dedicated `tags` field, so OOP `tools/list` extracts tags from
+        dedicated `tags` field, so out-of-process `tools/list` extracts tags
+        from
         `parameters["x-tags"]` and `parameters["tags"]` (`descriptor_from_func`
         also collects `Func::meta["tags"]`, `tool_schema["tags"]`, and
         `Func::meta["plugin"]`).
@@ -34,7 +35,8 @@ Runs over `core::rpc` (`impromptu-codemode` NDJSON binary and
         carrying `.code`, `.tool`, and `.message`.
 
     -   When executed with a host-authoritative `CallContext` and `AgentInvoker`
-        (`CallableExecutor`, `run_tool_execute_with_callable`, or OOP
+        (`CallableExecutor`, `run_tool_execute_with_callable`, or
+        out-of-process
         `Context::trusted()["call_context"]`; see `specs/automations.md`), the
         sandbox also exposes a frozen `await agent.invoke(spec)` binding (plus a
         read-only `input` global for `Callable::Program`) backed by a bounded
@@ -68,7 +70,8 @@ Runs over `core::rpc` (`impromptu-codemode` NDJSON binary and
     `String.prototype.{repeat,padStart,padEnd}`, `Array.prototype.{fill,join}`,
     and cumulative host-bridge argument/response bytes. Because `boa_engine`
     `0.21` uses the process global allocator without a per-context GC heap
-    ceiling, apply OS-level cgroup/memory limits to the OOP `impromptu-codemode`
+    ceiling, apply OS-level cgroup/memory limits to the out-of-process
+    `impromptu-codemode`
     process when running fully untrusted code.
 -   **Bounded output**: Final JSON responses are deterministically truncated on
     UTF-8 boundaries to stay strictly `<= max_output_bytes` (including envelope

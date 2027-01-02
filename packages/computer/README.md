@@ -111,7 +111,8 @@ UI stays on WebMCP (`state/http/src/server.rs` `/api/v1/relay/*`).
         for external/untrusted observations. Note that `ToolPolicy` clamps a
         tainted turn to `DoorClass::Read` tools at runtime.
     -   Rolling screenshot pruning (`src/pruning.rs`): on `step.start`
-        (`state = "meta"` -> `compact: true` -> `context/compact` over OOP RPC,
+        (`state = "meta"` -> `compact: true` -> `context/compact` over
+        out-of-process RPC,
         or direct `StatePatch::replace_messages` in-process), replaces older
         `Part::InlineData` frames on `computer_*` tool results past
         `keep_last_screenshots` (default `3`) with compact `Part::Text`

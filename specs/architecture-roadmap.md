@@ -45,13 +45,15 @@ Cargo workspace roots (`core/`, `packages/`, `imp/`, `clients/web/`, and
     absorbing the retired `plugins/tags/` crate, directed `Edge`s, append-only
     `StoreEvent`s, content-addressed blobs, and plugin-owned typed tables via
     `TableSchema` / `StoreRecord`) behind `StoreBackend` (`MemoryBackend`,
-    `NoopBackend`, OOP `RpcStoreOpener` / HMAC-authenticated `SharedStoreServer`
+    `NoopBackend`, out-of-process `RpcStoreOpener` / HMAC-authenticated
+    `SharedStoreServer`
     in standalone `impromptu-store`, and opt-in `sqlite` feature gating
     `rusqlite` and `clap` so `default = []` stays zero-SQLite). Provides typed
     `Handle::{Human, Agent, Role, Node}`, atomic `Precondition` / `CommitOp`
     CAS, scoped `StateFn` / `StatePutFn` and `store://` adapters,
     `store.commit.before` / `store.commit.after` hook pipeline with
-    `ProtectedWrites` (running identically in-process and in OOP store daemons
+    `ProtectedWrites` (running identically in-process and in out-of-process
+    store daemons
     via `ExecPlugins`), handle/tag-filtered push pubsub, scratch commit
     simulation, multi-store `StoreAdapter` / `AttachedStore` / `StoreSlot`,
     `StoreRouter`, and `StoreWatcher` — converging to a strictly domain-free
@@ -61,7 +63,8 @@ Cargo workspace roots (`core/`, `packages/`, `imp/`, `clients/web/`, and
     `loop_breaker.escalate` escalation; `default = []`, zero `rusqlite`) plus
     opt-in `store`-feature symmetric `N`-human + `M`-agent Store coordination
     (`ActorBridge`, `ActorLiveness`, `TaskDag`, `PathLocks`, `ReviewGate`,
-    `PoolCaps`, `WakeRouter`, `AttentionCap`, `Swarm` bundle, and OOP
+    `PoolCaps`, `WakeRouter`, `AttentionCap`, `Swarm` bundle, and
+    out-of-process
     `impromptu-swarm`), absorbing multi-agent supervision and lifecycle rules
     out of `imp/`.
 -   `imp/`: Thin open-source `imp` CLI binary and runtime composer (`impromptu`)
@@ -228,7 +231,8 @@ leaks into `core/`; capabilities and policies stay decoupled in owning crates).*
 -   **`[P1]` Zero-downtime runtime live-swap**: `--standby` boot, health probe,
     `lameduck` inbox cursor flush, atomic routing-version flip with
     auto-rollback, in-flight turn drain, and in-place `execv` self-replacement.
--   **`[P1]` Remaining OOP compile-time plugin unbundling (`imp/`, `clients/web/`)**:
+-   **`[P1]` Remaining out-of-process compile-time plugin unbundling (`imp/`,
+    `clients/web/`)**:
     `imp/` and `clients/web/` are already free of `rusqlite` (`impromptu_store` with
     `default = []`) and `imp/` has dropped compile-time `telemetry`, `tape`,
     `net`, and `models` dependencies; decide how far to unbundle remaining

@@ -30,4 +30,5 @@ Filesystem tools (`read_file`, `edit_file`, `glob`, `grep`) and general
     `core::plugin::PluginBuilder` (`plugin_builder`), `builtin_plugin_spec`, and
     `impromptu-fs` stdio NDJSON binary.
 -   `tests/{fs_test,guard_tests,fs_plugin_test}.rs`: FS tool, security guard,
-    watcher debounce/`fs.changed`, and OOP `PluginHost` integration tests.
+    watcher debounce/`fs.changed`, and out-of-process `PluginHost` integration
+    tests.

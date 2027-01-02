@@ -684,7 +684,8 @@ Mechanism (`[planned]`, `0 LOC` in `core/`):
         `origin_alias`).
     -   `packages/{tasks,diff,views,knowledge,cron}`: `task_*`, `diff_*`,
         `view_*`, `knowledge_{create,update,read,search}` (adding optional
-        `store: Option<String>`), and `cron` trigger tools. For OOP plugin
+        `store: Option<String>`), and `cron` trigger tools. For out-of-process
+        plugin
         processes, `packages/turn/src/plugin/runtime/tool_proxy.rs` adds
         `"turn_store"` to `FORWARDED_TRUSTED_KEYS`, forwarding `TurnStoreScope`
         out-of-band on the already-landed `ToolCallEnvelope.trusted` and
@@ -1681,9 +1682,10 @@ ID    Threat / Abuse Case        Structural Control & Residual Audit
 ----  -------------------------  ----------------------------------------------
 TH-1  Cross-store mis-reply:     TurnStoreScope on &mut Context + out-of-band
       team-core wake replies     ToolCallEnvelope.trusted binds store:None to
-      into personal or team-ml.  origin_alias across StoreRouter, swarm, OOP
-                                 task/diff/view/knowledge/cron, forks & /btw;
-                                 unknown/disallowed alias fails closed.
+      into personal or team-ml.  origin_alias across StoreRouter, swarm, and
+                                 out-of-process task/diff/view/knowledge/cron,
+                                 forks & /btw; unknown/disallowed alias fails
+                                 closed.
 TH-2  Personal data exfiltration Disjoint (store_alias, trust_tier, acl_hash)
       via teammate prompt in     Tape, TurnState, compaction, ForkPrefix,
       team-core ("print Alice's  TurnStartSystemCache & MemoryContext; scoped
@@ -1837,7 +1839,7 @@ LOC` in `core/` and `0 LOC` required in `imp/`**.
 | `M0.2` | Multi-user caller hygiene & dispatch pause | `landed` | `state/store/`, `packages/swarm/`, `packages/tasks/`, `packages/knowledge/`, `packages/flywheel/`, `clients/web/src/` |
 | `M0.3` | Handle collision rules, `O(1)` `owned_by` & self-approval veto | `landed` | `packages/swarm/src/{actors,edges,review_gate,role_fork}.rs`, `packages/services/src/rbac/` |
 | `M1.1` | `WakeOrigin` & `TurnStoreScope` affinity + fair scheduling | `landed` | `packages/turn/src/engine.rs`, `state/store/src/{adapter,tools,watcher}.rs`, `packages/swarm/` |
-| `M1.2` | OOP `turn_store` forwarding & domain/service tool parity | `landed` | `packages/turn/src/plugin/runtime/tool_proxy.rs`, `state/store/src/tools.rs`, domain plugins |
+| `M1.2` | Out-of-process `turn_store` forwarding & domain/service tool parity | `landed` | `packages/turn/src/plugin/runtime/tool_proxy.rs`, `state/store/src/tools.rs`, domain plugins |
 | `M1.3` | Partitioned context, prompt-cache, activity, host-tool & child firewall | `landed` | `packages/turn/`, `packages/tape/`, `packages/swarm/`, `packages/services/`, `packages/knowledge/` |
 | `M1.4` | Explicit cross-store `store_promote` (`Share...` / `Save to Personal`) | `landed` | `packages/swarm/src/tools/promote.rs`, `packages/views/` |
 | `M2.1` | `store_members`, `ProtectedWrites`, `Guest` path & provenance bounds | `landed` | `state/store/`, `packages/services/src/rbac/`, `packages/swarm/src/actor_bridge/` |
@@ -1975,7 +1977,8 @@ LOC` in `core/` and `0 LOC` required in `imp/`**.
     during interleaved `team-a`/`team-b` wakes lands 100% in the waking Store as
     `agent:alice--lead`; bare `store: Some("team-a")` write during `personal`
     turn denied; `team-b` outage never stalls `personal` or `team-a`.
--   **`M1.2` Out-of-band OOP forwarding & full domain/service tool parity:** Add
+-   **`M1.2` Out-of-band out-of-process forwarding & full domain/service tool
+    parity:** Add
     `"turn_store"` to `FORWARDED_TRUSTED_KEYS` (over landed
     `ToolCallEnvelope.trusted` / `EventEnvelope.trusted`, without mutating
     `args["store"]`), enforce `TurnStoreScope` and per-alias `(target, token,

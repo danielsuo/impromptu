@@ -76,7 +76,7 @@ the Ring 0 boundary (never self-asserted by manifests or prompts):
 ```text
   Ring 3b: Workspace / Repo   (tainted/read-only unless repo-trusted; declarative only)
     └─▶ Ring 3a: User / Operator  (~/.config/impromptu/, config.toml, personal UI/skills/tools)
-          └─▶ Ring 2: 3P Plugins      (external OOP plugin.toml, MCP; default-deny capabilities)
+          └─▶ Ring 2: 3P Plugins      (external out-of-process plugin.toml, MCP; default-deny capabilities)
                 └─▶ Ring 1: 1P Plugins    (OSS packages/* + distro 1P bundle; declared [[groups]])
                       └─▶ Ring 0: Kernel (core/; pure mechanism & ABI, protected)
 ```
@@ -170,7 +170,7 @@ downstream agent CLIs, `impromptu-ui`, and `imp inspect`:
         4.  **Phase 3 (Ring 3a & 3b)**: Layer Ring 3a operator config
             (`~/.config/impromptu/config.toml` + co-located `skills/`, `clients/web/`,
             `tools/`, `hooks/`) and Ring 3b workspace-local assets (gated by
-            repo trust) into **one** resolved `AssemblyPlan` (`oop_specs`,
+            repo trust) into **one** resolved `AssemblyPlan` (`plugin_specs`,
             `skill_roots`, `pane_decls`, `window_decls`, `theme_decls`,
             `inline_tools`, `inline_hooks`, `effective_policies`,
             `diagnostics`).
@@ -178,7 +178,8 @@ downstream agent CLIs, `impromptu-ui`, and `imp inspect`:
         eliminating drift where standalone `impromptu-ui` misses built-in plugin
         widgets/skills or re-parses `config.toml` differently.
 3.  **Single `ExecPlugins` Supervision Tree**:
-    -   Every OOP plugin across Ring 1 (`fs`, `shell`, `models`, etc. +
+    -   Every out-of-process plugin across Ring 1 (`fs`, `shell`, `models`,
+        etc. +
         downstream 1P plugins) and Ring 2 (3P plugins) flows through the single
         `ExecPlugins` instance owned by `AssemblyPlan`. Downstream binaries
         never spawn secondary `ExecPlugins` inside `Agent::hook(...)`.
@@ -226,9 +227,11 @@ enforce ring boundaries continuously:
 ## 5. Tradeoffs & Open Decisions for Owner
 
 1.  **How far to unbundle compile-time Ring 1 crates in `imp/` and `clients/web/`**
-    *(links to `specs/architecture-roadmap.md`: "Remaining OOP compile-time
+    *(links to `specs/architecture-roadmap.md`: "Remaining out-of-process
+    compile-time
     plugin unbundling")*:
-    -   *Option A (Full OOP)*: Move `services`, `store`, `swarm`, `turn` in
+    -   *Option A (Full out-of-process)*: Move `services`, `store`, `swarm`,
+        `turn` in
         `imp/` and `models`, `skills`, `telemetry`, `swarm`, `services` in `clients/web/`
         onto pure `core::rpc` so `imp` & `ui` compile only `core`.
         Maximum decoupling; adds IPC hops on hot turn/store loops.

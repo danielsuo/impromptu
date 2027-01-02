@@ -26,9 +26,11 @@ Shared Layer-3 runtime services crate used by both `imp` and `ui`, keeping
 - **`services`** (`src/services.rs`): Unified headless startup initialization
   (`AgentServices::init`, `AgentServicesInitOpts`, `StartupDiagnostic`,
   `DiagnosticSeverity`, `validate_models_config_from_path`) that loads config,
-  seeds OOP plugin manifests and model tables into `Store`, and collects
+  seeds out-of-process plugin manifests and model tables into `Store`, and
+  collects
   non-fatal startup diagnostics.
-- **`plugin_bridge`** (`src/plugin_bridge.rs`): Store-backed OOP plugin
+- **`plugin_bridge`** (`src/plugin_bridge.rs`): Store-backed out-of-process
+  plugin
   registry (`PluginRecord` `"plugins"`, `"oop_widgets"`, `"oop_layouts"`),
   retired-builtin pruning (`is_retired_builtin_record`,
   `prune_retired_builtin_plugins`), `StorePluginBridge` implementing

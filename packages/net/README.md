@@ -45,6 +45,7 @@ bearer_token = "secret"
 -   Binary target: `:impromptu-net` (`src/bin/net.rs`)
 -   **Workspace Lease Locks (`src/workspace_lock.rs`):** TTL-bounded
     `WorkspaceLeaseLock` / `WorkspaceLockTable` (with lexical + local symlink
-    path normalization), exposed via OOP RPCs `net/workspace_lock` and
+    path normalization), exposed via out-of-process RPCs `net/workspace_lock`
+    and
     `net/workspace_unlock`.
 -   **Behavioral & `ExecPlugins` E2E tests**: `:net_test` (`tests/net_test.rs`)

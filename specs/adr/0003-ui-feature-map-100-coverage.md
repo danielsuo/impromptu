@@ -133,10 +133,11 @@ Auditing live `HEAD` reveals six concrete gaps behind today's passing checks:
     execute as a `Delegated` `Actor`, while `landed` promotions, deletions, and
     ratchet waivers stay `Sovereign`-only via `decision:v1`
     (`packages/services/src/decision.rs:50`) or code review.
--   **ADR 0002 (`specs/adr/0002-remove-oop-plugins.md`):** Removes OOP
-    stdio-RPC plugins while keeping `impromptu-flywheel` as a standalone dev
-    CLI (`specs/adr/0002-remove-oop-plugins.md:556`). This ADR introduces **no**
-    OOP plugin binary, runtime, or persistent stdio-RPC daemon; `packages/specs`
+-   **ADR 0002 (`specs/adr/0002-remove-oop-plugins.md`):** Keeps out-of-process
+    execution, stdio-RPC plugins, and `impromptu-flywheel` intact while retiring
+    the legacy acronym in favor of explicit out-of-process/subprocess naming.
+    This ADR still introduces **no** new out-of-process plugin binary, runtime,
+    or persistent stdio-RPC daemon; `packages/specs`
     is exposed via `imp spec`, and projections are either in-process Rust
     functions or ordinary one-shot CLI commands reading/writing `Coverage` and
     `HealthReport` v1 JSON.
@@ -1552,7 +1553,8 @@ repeated failures or skip a commit due to cooldown or rate limiting.
 
 One canonical CLI contract drives every mode against any scope (single package,
 full workspace, or external project): `imp spec` (the Rust subcommand backed by
-`packages/specs/`, no standalone OOP plugin binary) and its zero-Rust-compile
+`packages/specs/`, no standalone out-of-process plugin binary) and its
+zero-Rust-compile
 repo wrapper `tools/verify/spec.sh` (identical flags; delegates to `imp spec`
 when built or the schema-checked cold-start runner in frontend-only CI):
 
@@ -1593,7 +1595,8 @@ when built or the schema-checked cold-start runner in frontend-only CI):
     `packages/permissions/Cargo.toml:20-28`, zero production `impromptu_store`
     dep, zero L2-to-L2 cycles). `packages/flywheel/` retains
     `FeatureMapSource` intake, `HealthSuiteConfig` execution, and
-    `impromptu-flywheel` (per ADR 0002), composing with `packages/specs/` via
+    `impromptu-flywheel` (retained per ADR 0002), composing with
+    `packages/specs/` via
     `check_cmd` / `imp/` (or an explicit L1 edge in
     `tools/verify/arch_ratchet.toml` only if direct crate reuse is later
     needed) and deleting its duplicate v1 parser once migrated. The `web-ast`
@@ -1767,7 +1770,8 @@ Given changed paths from `git diff --name-only <ref>` (or `@file`),
 Each slice below is a single, independently verifiable, revertible change with
 disjoint file ownership where parallelized. `core/` and `state/store/` are
 untouched in all four phases; `imp/` receives only thin `imp spec` subcommand
-dispatch in `1A` (no verification policy and no new OOP plugin binary).
+dispatch in `1A` (no verification policy and no new out-of-process plugin
+binary).
 
 <!-- disableFinding(LINE_OVER_80) -->
 
@@ -1827,7 +1831,7 @@ fails closed on missing child files. During Phase 2, `coverage_ratchet.toml`
 | Engine home | L1-pure `packages/specs/` (`imp spec`) | Embed in `packages/flywheel/`, `packages/automations/`, or 4th daemon | `packages/flywheel/src/` is `120,463` LOC (`reqwest`/`tokio`/`nix`); `automations` requires a live Store and auto-pauses; a 4th daemon duplicates schedulers |
 | Package placement | `packages/<pkg>/spec.toml` sidecar | 7th `[slots.spec]` in `PackageSlots` | `PackageSlots` is 6-slot `deny_unknown_fields` (`core/src/pkg/manifest.rs:152-166`); sidecar keeps `core/` at `0` edits and lets external projects omit `package.toml` |
 | Receipts & gating | Reuse `HealthReport` + `VerifyProofReceipt` + `decision:v1`; split `Gate` | New `SpecRun` Store schema, `SpecProtocol`, or unified `TrustRule` engine | Adds Store node kinds and `INBOX_SUBJECT_NODE_KINDS` churn; mixes fail-closed CI with throttled/auto-pausing loops and mutable Store state |
-| Projection ABI | In-process Rust + one-shot JSON CLI | Persistent OOP stdio-RPC plugin | Contradicts ADR 0002 (`specs/adr/0002-remove-oop-plugins.md`) |
+| Projection ABI | In-process Rust + one-shot JSON CLI | Persistent out-of-process stdio-RPC plugin | Unnecessary daemon lifecycle for stateless projections; ADR 0002 (`specs/adr/0002-remove-oop-plugins.md`) retains out-of-process execution and scopes to naming only |
 
 <!-- mdformat on -->
 

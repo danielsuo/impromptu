@@ -47,7 +47,7 @@ Every installed package lives in **one self-contained directory** under
   protocol/                         # [slots.protocol]
     PROTOCOL.md                     # Markdown protocol instructions (<= 16 KiB)
     policy.overlay.json             # Optional strict <ns>-scoped policy overlay
-    coordinator/plugin.toml         # name = "<ns>_coord", OOP `trait Protocol { bind, on }`
+    coordinator/plugin.toml         # name = "<ns>_coord", out-of-process `trait Protocol { bind, on }`
   tool/<id>/plugin.toml             # [[slots.tool]] (name = "<ns>_tool_<id>")
   skill/<id>/SKILL.md               # [[slots.skill]] (no plugin.toml allowed)
   state/<id>/                       # [[slots.state]] (manifest and/or schemas/*.schema.json)

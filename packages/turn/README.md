@@ -22,7 +22,8 @@ atop `impromptu_core::kernel` (`dispatch_event`, `invoke_model_attempt`,
     `JsonSchema`), and `methods() -> Vec<MethodSpec>` verified 1:1 against both
     `plugin_builder(TurnRuntime::default()).method_specs()` and the live
     `impromptu-turn` NDJSON `rpc/methods` response.
--   **OOP server (`src/bin/turn.rs`, `plugin.toml`)**: `impromptu-turn`
+-   **Out-of-process server (`src/bin/turn.rs`, `plugin.toml`)**:
+    `impromptu-turn`
     exposing `TurnRuntime` over `core::plugin::PluginBuilder` (`turn.start`,
     `steer`, `turn.done` callbacks with `StateView::Meta` and `TurnConfig`
     `config_schema`).

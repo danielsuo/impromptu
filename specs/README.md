@@ -72,7 +72,7 @@ Backlog items inside roadmap specs use the following priority markers:
 | [`swarm-and-pm.md`](swarm-and-pm.md) | Multi-agent coordination, PM gates, pulse loop, and flywheel backlog. | 2026-12-30 |
 | [`trust.md`](trust.md) | Calibrated trust model, earned autonomy ladder, and security backlog. | 2026-12-30 |
 | [`user-docs.md`](user-docs.md) | Audiences, progressive surfaces, and structure for user-facing docs. | 2026-12-30 |
-| [`web.md`](web.md) | Replaceable OOP web plugin and swappable network-policy egress. | 2026-12-30 |
+| [`web.md`](web.md) | Replaceable out-of-process web plugin and swappable network-policy egress. | 2026-12-30 |
 
 <!-- mdformat on -->
 
@@ -112,7 +112,7 @@ Backlog items inside roadmap specs use the following priority markers:
 | [`brief.md`](brief.md) | Zero-token Brief projection, overlay actions, and narrative contract. | 2026-12-28 |
 | [`canonical-view-state.md`](canonical-view-state.md) | Read-only presents overlays, canonical protocol verbs, and bidirectional lifecycle-edge propagation across views. | 2026-12-29 |
 | [`cloud.md`](cloud.md) | One-click AWS, GCP, and Azure free-tier deployment with tuned PostgreSQL 16, zero-SSH Tailscale and one-time pairing, in-browser provider auth, zero-downtime state mirror and cutover, Workbench and demo UI launcher, and three-tier anti-staleness verification. | 2026-12-30 |
-| [`computer-use.md`](computer-use.md) | Unified OOP computer-use plugin, backends, policy, and takeover UI. | 2026-12-30 |
+| [`computer-use.md`](computer-use.md) | Unified out-of-process computer-use plugin, backends, policy, and takeover UI. | 2026-12-30 |
 | [`cos.md`](cos.md) | Landed Chief of Staff bundle, policy baseline, and remaining WIP. | 2026-12-29 |
 | [`flywheel-media.md`](flywheel-media.md) | Ingest external news, podcasts, talks, and launches into grounded, manually triaged GitHub issues. | 2026-12-30 |
 | [`flywheel.md`](flywheel.md) | Action-first desktop/mobile Flywheel UX, KPIs, controls, and audits. | 2026-12-30 |
@@ -169,7 +169,7 @@ the top-level `## Index` bijection (filenames match
 | ADR | Status | Summary | Updated |
 |---|---|---|---|
 | [`adr/0001-unified-actors-and-tenancy.md`](adr/0001-unified-actors-and-tenancy.md) | `active` | Collapse single/multi-user Store tenancy (`N=1 == N>1`) and unify humans and agents as `Actor`s while keeping `agent/` a package. | 2027-01-01 |
-| [`adr/0002-remove-oop-plugins.md`](adr/0002-remove-oop-plugins.md) | `active` | Remove out-of-process (OOP) plugin runtime, binaries, and stdio RPC. | 2027-01-01 |
+| [`adr/0002-remove-oop-plugins.md`](adr/0002-remove-oop-plugins.md) | `active` | Keep out-of-process execution; retire legacy `oop` naming. | 2027-01-01 |
 | [`adr/0003-ui-feature-map-100-coverage.md`](adr/0003-ui-feature-map-100-coverage.md) | `active` | Fractal Application Spec, 100% UI coverage ratchet, and media engine. | 2027-01-01 |
 
 <!-- mdformat on -->

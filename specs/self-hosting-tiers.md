@@ -95,7 +95,8 @@ config file, and SQLite `Store` serve both experimentation and live daily work:
     `.lkg` or `.lkg.prev` never fails to boot.
 5.  **Clean Personal Branch Layering**: Personal extensions prefer Ring 2/3a
     seams (`SKILL.md`, `[[tools]]`, `ViewSpec`, `<imp-frame>` / `/api/frame`,
-    OOP `plugin.toml`) first and carry Rust/UI patches on personal branches atop
+    out-of-process `plugin.toml`) first and carry Rust/UI patches on personal
+    branches atop
     clean upstream releases rather than mutating shared `deployed` trees.
 
 --------------------------------------------------------------------------------

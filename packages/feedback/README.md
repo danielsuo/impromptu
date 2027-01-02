@@ -1,7 +1,7 @@
 # `impromptu_feedback` (`packages/feedback/`)
 
 Self-contained, open-source-pure Store-backed Feedback plugin (`inproc` +
-`impromptu-feedback` NDJSON OOP binary) owning the UI feedback
+`impromptu-feedback` NDJSON out-of-process binary) owning the UI feedback
 submit/list/status domain. Task triage and promotion from feedback channels
 (such as `imp::flywheel`) is owned solely by `packages/flywheel`.
 

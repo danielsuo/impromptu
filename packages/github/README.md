@@ -1,7 +1,7 @@
 # `packages/github` (`impromptu_github`)
 
 Standalone OSS GitHub Issues plugin (`impromptu_github` lib,
-`impromptu-github` OOP binary, and `plugin.toml` manifest).
+`impromptu-github` out-of-process binary, and `plugin.toml` manifest).
 
 ## Capabilities
 

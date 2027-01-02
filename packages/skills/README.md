@@ -106,7 +106,7 @@ discovery, turn-matched instruction injector, and Store ORM helpers.
 ## Usage
 
 ```toml
-# Optional explicit OOP configuration (built-in by default in `imp`):
+# Optional explicit out-of-process configuration (built-in by default in `imp`):
 [plugins]
 paths = ["/path/to/impromptu/packages/skills"]
 

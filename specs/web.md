@@ -1,17 +1,18 @@
 ---
 title: Replaceable Web Plugin & Network-Policy Governance
 status: draft
-summary: Replaceable OOP web plugin and swappable network-policy egress.
+summary: Replaceable out-of-process web plugin and swappable network-policy egress.
 updated: 2026-12-30
 ---
 
 # Replaceable Web Plugin & Network-Policy Governance
 
 Architecture, wire-contract, and security specification for a first-party
-out-of-process (OOP) `packages/web` plugin (`Web`, `core::rpc` v1) and a
+out-of-process `packages/web` plugin (`Web`, `core::rpc` v1) and a
 decoupled, user-replaceable `web_policy` network-policy group. Operators can
 tune declarative egress rules live in config/Settings or swap out `web_policy`,
-`web`, or both with any OOP `plugin.toml` in any language, with **zero edits or
+`web`, or both with any out-of-process `plugin.toml` in any language, with
+**zero edits or
 baked-in policy in `core/` or `imp/`**.
 
 Status: **Draft** — design specification only. All new crates, RPC methods,
@@ -267,7 +268,8 @@ Aligned with `specs/concentric-trust-rings.md`:
     supplies default `web` and `web_policy`; `packages/shell` supplies the
     `safe_shell` egress proxy. Downstream distributions (Ring 1b) may ship
     custom `web` or `web_policy` bundles in their `BundleCatalog`.
--   **Ring 2 (3P plugins):** External drop-in OOP `plugin.toml` replacements
+-   **Ring 2 (3P plugins):** External drop-in out-of-process `plugin.toml`
+    replacements
     default to `grant_manifest = false` and `allow_in_subagent = false`. They
     gain `events.blocking` / `events.emit` (or `tools`) only via explicit Ring
     3a operator grants in `[plugins.<name>]`. They cannot bypass the Ring 1 host
@@ -307,14 +309,14 @@ reverse-RPC, `event/preflight`, via `host_rpc_registrar()` (zero `core/` or
     to avoid self-deadlock.
 
 ```text
-  web (OOP) or shell proxy (OOP / wait_race in-proc)
+  web (out-of-process) or shell proxy (out-of-process / wait_race in-proc)
     │  1. event/preflight("web.egress.before", phase="pre_dns")
     ▼
   TurnRuntimeBridge ──▶ services EventPreflightHook (priority -100)
                           ├─ overwrite caller + taint + active grants
                           ├─ check ToolPolicy / RBAC / Deny ToolGrants
                           ├─ invoke matching Funcs via event/handle
-                          │    (web_policy OR custom OOP plugin(s))
+                          │    (web_policy OR custom out-of-process plugin(s))
                           ├─ merge web.egress.decision (fail closed)
                           └─ emit redacted trace.web_egress ──▶ Tape/TraceDb
     │  2. if allow (no upstream_proxy): resolve DNS, repeat phase="post_dns"
@@ -365,7 +367,8 @@ reverse-RPC, `event/preflight`, via `host_rpc_registrar()` (zero `core/` or
         `query_bytes`, `query_sha256`, and optional `body_preview` of the query
         when `dlp_preview_bytes > 0`).
     3.  `"hook"`: Dispatches `web.search.before` via `event/preflight` to a
-        separate OOP search-provider plugin (e.g., an intranet index or custom
+        separate out-of-process search-provider plugin (e.g., an intranet index
+        or custom
         vendor SDK) that emits `web.search.results`
         (`{ request_id, results: [{ title, url, snippet, published_at }] }`).
         The provider routes any outbound HTTP it makes through
@@ -391,7 +394,7 @@ reverse-RPC, `event/preflight`, via `host_rpc_registrar()` (zero `core/` or
 
 Operators customize egress in two ways — without editing `core/`, `imp/`, or
 sibling plugins: **(a)** declarative hot-reloadable config, or **(b)** dropping
-in a replacement (or stacked) OOP `plugin.toml` in any language.
+in a replacement (or stacked) out-of-process `plugin.toml` in any language.
 
 ### 3.1 Declarative Config & Hot-Reloadable Overrides
 
@@ -1318,7 +1321,8 @@ still fails closed at runtime with `no_active_policy`):
     via `reqwest` with `PinnedOnlyResolver`), never a hand-rolled HTTP/1.1
     parser, raw `TcpStream`/`TcpListener` HTTP stack, or `curl` subprocess.
     Every request calls `web.egress.before` (`origin = "shell_proxy"`) via
-    `event/preflight` (OOP `impromptu-shell`) or directly on `Context`
+    `event/preflight` (out-of-process `impromptu-shell`) or directly on
+    `Context`
     (in-process `wait_race`).
 4.  **Honest boundaries & limitations:**
     -   **`CONNECT` tunnels (no MITM):** The proxy observes `host`, `port`,
@@ -1414,7 +1418,7 @@ Each item below is one disjoint, independently verifiable PR/CL with zero
     `requires = []`, hot-reloadable config, per-role/per-agent overrides).
     *Gate:* `imp pkg check --strict --live`, `imp pkg compat --live`,
     SSRF/rebinding/DNS-leak/gzip-bomb tests, and a conformance test swapping
-    `web_policy` for a minimal OOP script.
+    `web_policy` for a minimal out-of-process script.
 
 ### M2 — On-Demand `net` Elevation, Search & Opt-In Mutations
 

@@ -274,8 +274,9 @@ Impromptu Widgets tie this entire loop together across four concrete UX states
         precedence with fail-closed anti-shadowing of Ring 1 names, Ring 3a vs.
         Ring 3b (`trust.json`) separation, and zero hardcoded user-home paths
         inside Ring 0/1 crates.
-    -   Decide: (1) hybrid vs. full OOP unbundling for `imp/` & `clients/web/` (paired
-        with *Remaining OOP compile-time plugin unbundling* in
+    -   Decide: (1) hybrid vs. full out-of-process unbundling for `imp/` &
+        `clients/web/` (paired with *Remaining out-of-process compile-time
+        plugin unbundling* in
         [`architecture-roadmap.md`](architecture-roadmap.md)), (2) one
         declarative `bundle.toml` vs. typed `BuiltinBundle` parity checks, (3)
         strict anti-shadowing vs. `replace = true` opt-in, and (4) `doctor.sh` +

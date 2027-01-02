@@ -1,8 +1,8 @@
 # `impromptu_workspace` (`packages/workspace/`)
 
 Standalone, non-prescriptive workspace lifecycle plugin (`Workspace`
-implementing `impromptu_core::Plugin`, plus the `impromptu-workspace` NDJSON OOP
-binary).
+implementing `impromptu_core::Plugin`, plus the `impromptu-workspace` NDJSON
+out-of-process binary).
 
 ## Design
 
@@ -12,7 +12,8 @@ binary).
 -   **Pluggable backends (`WorkspaceBackend`)**: Ships `GitWorktree`
     (`"git_worktree"`) and `TempDir` (`"tempdir"`), with
     `Workspace::with_backend` prepending custom backends ahead of the defaults
-    and `Workspace::serve_on_builder` sharing OOP tool registration without
+    and `Workspace::serve_on_builder` sharing out-of-process tool registration
+    without
     handler duplication.
 -   **Sidecar registry (`WorkspaceRegistry`)**: Persists `WorkspaceInfo`
     (`uri = "workspace://<backend>/<id>"`) atomically under

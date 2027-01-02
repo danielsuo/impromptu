@@ -890,7 +890,8 @@ infrastructure**:
     (`<= 3 KiB` gz) and scheduler/lifecycle hooks are 100% generic (zero plugin
     names, route IDs, or `/api/{feed,tasks,flywheel,...}` strings in
     `clients/web/core/`); `core/` Rust crate gets `0` LOC; `DomainRevTable` keys support
-    `plugin:<name>:<scope>` so third-party/OOP plugins participate without
+    `plugin:<name>:<scope>` so third-party/out-of-process plugins participate
+    without
     modifying `clients/web/src/` core tables; a misbehaving Ring 2/3 sandboxed
     `<imp-frame>` widget stays process/frame-isolated and subject to per-plugin
     `imp.perf` violation flags.

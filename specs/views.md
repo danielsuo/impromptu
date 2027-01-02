@@ -87,7 +87,7 @@ Pair with `clients/web/SPEC.md`, [`blocks.md`](blocks.md),
         `[[ui.pages]]` + `[[ui.blocks]]` view (`chat`, `brief`, `tasks`,
         `flywheel`, `agents`, `quota`, `settings`, plus enabled secondary
         user-pinnable pages such as `drafts`, `views` itself as `views.views`,
-        `diff`, and `runtimes`, while Ring 2 OOP
+        `diff`, and `runtimes`, while Ring 2 out-of-process
         `mode = "frame"` pages with effective `Capability::Widgets` project as
         `imp.frame@1`), every enabled plugin's prebuilt declarative views
         (`[[ui.views]]` manifest-declared `imp.view@1` / `imp.doc@1` views such
@@ -1228,7 +1228,7 @@ Server provenance assigns `TrustRing` and `BrowserTrust` at load/save time
 |---|---|---|---|---|
 | **Ring 0** | `core/`, `imp/` | `first-party` | *(mechanism only — 0 domain Views)* | `allows_domain_blocks() == false`. |
 | **Ring 1a / 1b** | Compiled-in OSS (`packages/views`) & distro plugins | `first-party` | `imp.module@1`, `imp.doc@1`, `imp.view@1`, `imp.frame@1`, `imp.markdown@1` | Manifest-declared capabilities within signed `BundleCatalog`. |
-| **Ring 2** | External OOP plugins & MCP servers | `sandboxed` | `imp.view@1`, `imp.doc@1`, `imp.frame@1`, `mcp.app@2026-01-26`, `imp.markdown@1` (`0` `imp.module@1`) | `grant_manifest = false` default; requires explicit `widgets` + scoped `state.read:*` / `state.write:*` operator grant. |
+| **Ring 2** | External out-of-process plugins & MCP servers | `sandboxed` | `imp.view@1`, `imp.doc@1`, `imp.frame@1`, `mcp.app@2026-01-26`, `imp.markdown@1` (`0` `imp.module@1`) | `grant_manifest = false` default; requires explicit `widgets` + scoped `state.read:*` / `state.write:*` operator grant. |
 | **Ring 3a** | Operator `~/.config/impromptu/ui/` & user-authored Store `ViewClass`es | `sandboxed` | `imp.view@1`, `imp.doc@1`, `imp.markdown@1` (opt-in `imp.frame@1`; `0` `imp.module@1` per `blocks.md` `OD-5(A)`) | Scoped to declared sources; any `state.write:*` or `one_way` action requires explicit human approval & widening diff. |
 | **Ring 3b / Tainted** | Repo-local `.impromptu/` views or untrusted/tainted previews | `sandboxed` (`tainted: true`) | `imp.view@1`, `imp.doc@1`, `imp.markdown@1` ONLY (**`0` JS**; `imp.frame@1` stripped) | Clamped strictly to **`read`-only** via `clamp_tainted_manifest`: only `ui.read` and `state.read[:<scope>]` survive; all `two_way`/`one_way` triggers disabled/rejected (`E_TAINT_BLOCKED`). |
 

@@ -41,7 +41,7 @@ true`, and blocking callbacks on `turn.start` and `cron._fire` with
     and reconciled live via `Store::subscribe_all` + `Notify` (`src/runner.rs`)
     so schedule, filter, digest, and pause/resume updates take effect without
     restarting `impromptu-cron`.
--   OOP RPC methods (`cron/trigger_upsert`, `cron/trigger_pause`,
+-   Out-of-process RPC methods (`cron/trigger_upsert`, `cron/trigger_pause`,
     `cron/trigger_resume`, `cron/trigger_delete`, `cron/trigger_get`,
     `cron/trigger_list`, `cron/signal_ingest`) and matching `[[tools]]`
     (`cron_trigger_upsert`, `cron_trigger_pause`, `cron_trigger_resume`,

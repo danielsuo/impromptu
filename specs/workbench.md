@@ -534,7 +534,7 @@ packages/workbench/
 ├── plugin.toml                       # name = "workbench"; declares widgets, default layout, settings endpoints/commands, [config_schema]
 ├── README.md
 ├── src/
-│   ├── lib.rs                        # pub struct Workbench (0 *Plugin suffix); in-proc/OOP core::rpc entrypoint
+│   ├── lib.rs                        # pub struct Workbench (0 *Plugin suffix); in-proc/out-of-process core::rpc entrypoint
 │   └── settings.rs                   # Schema rollup + provenance + comment-preserving sparse toml_edit patcher (packages/services/src/settings_patch.rs)
 └── ui/
     ├── topbar.{ts,css}               # workbench.topbar    — top strip (inline-start `←` Back + breadcrumb + trailing actions/status/refresh/feedback)
@@ -1616,7 +1616,8 @@ export interface SettingsPatchRequest {
     scrubbed `server_update` (`null` when no update checker is configured), live
     `ui_version`, `read_only`, and bounded `plugins[]` merging manifest
     `version` with optional `plugin.toml [versioning]`, in-process
-    `PluginVersionRegistry`, and caller-bound OOP `host/plugin_version` RPC /
+    `PluginVersionRegistry`, and caller-bound out-of-process
+    `host/plugin_version` RPC /
     `plugin.version` notifications (disabled plugins suppress updates;
     `release_url` allows only public credential-free `https://`). `UI` compares
     the loaded client build against live server and staged SW/iOS builds with
@@ -1627,7 +1628,8 @@ export interface SettingsPatchRequest {
     `modifiedOnly`).
 -   **Frontend-only `ui_build_id` & persistent `Refresh` toast:**
     `compute_ui_build_fingerprint` hashes strictly frontend assets
-    (`asset_manifest.json`, `ASSETS`, overlay, and embedded/OOP plugin UI
+    (`asset_manifest.json`, `ASSETS`, overlay, and embedded/out-of-process
+    plugin UI
     assets — never backend binary/startup stamps) into a composite 16-hex
     `<non_css_8hex><css_8hex>` `ui_build_id`, so backend-only binary rebuilds
     or restarts with unchanged UI assets keep `ui_build_id` and `css_build_id`
@@ -2555,7 +2557,7 @@ union on `ChromeSlotContribution.id` with validated lowercase slugs.
 | `packages/workbench` | `settings` | `actions` · `100` (`settings`) | `1000` | `pane`: `workbench.settings` | `params = ["section", "q", "modified"]`, `filter_params = ["q", "modified"]`, `keep_inactive_filters = false`, `unwind_params = ["section"]`, `slash = "settings"`, `slash_arg_param = "section"`, `search.placeholder = "Search settings, keys, values…"`; shell also owns non-page `back` (`order = 10`), `feedback` (`order = 90`, gated on `packages/feedback`), topbar, rail/bottombar, omnibox, and calm empty-state fallback |
 | `packages/workbench` | `drafts` | `none` · `22` (`edit`, user-pinnable) | `999` *(ranked after `settings` as shell-secondary fallback)* | `pane`: `workbench.drafts` *(lazy `ui/dist/drafts.js`)* | `params = ["q"]`, `filter_params = ["q"]`, `keep_inactive_filters = false`, `slash = "drafts"`, `slash_arg_param = "q"`, `search.placeholder = "Search drafts…"`; local-first Omnibox drafts list (most-recent-first, `<= 40px` desktop / `<= 56px` mobile rows, click/`Enter` flushes active draft and resumes exact sanitized originating view/params + `chipDismissedToOmni` + text/attachments/caret, or falls back to the default view with a warning toast when unavailable; `0 ms` reversible `Discard` + `Undo`; shell-owned runtime `indicator` page hook rendering a live tabular saved-draft corner count badge capped at `99+` when pinned, hidden at `0`, hydrated on cold boot when saved drafts exist, and cleared on sign-out/principal/store switch, with no topbar or omnibox trigger; excluded from `default.layout.json` and `hasOnlySettingsPage` empty-workbench counting) |
 | `packages/speech2text` *(and other non-page plugins)* | *(none)* | — | — | `speech2text.mic` omnibox control only | Zero `[[ui.pages]]`, zero panes, zero nav slots, zero `workbench.view.*` routes |
-| OOP / 3P plugin in `plugin_roots` | `<slug>` (`1..=8` pages) | `primary` \| `actions` \| `none` at declared `nav_order` | Declared `default_priority` (default `500` / `900`) | `mode = "module"` (`<prefix>.<kind>`) or `mode = "frame"` (`ui/dist/<page>.js`), `pane` or `split` | Full page container, rail/bottombar icon, `/?view=<id>` + aliases, breadcrumb & `←` Back/`Escape` unwind, `workbench.view.<id>`, `/<slash>`, `?` layout & `/focus`, page search, and optional `offline` ranking — zero `workbench`/`ui` edits |
+| Out-of-process / 3P plugin in `plugin_roots` | `<slug>` (`1..=8` pages) | `primary` \| `actions` \| `none` at declared `nav_order` | Declared `default_priority` (default `500` / `900`) | `mode = "module"` (`<prefix>.<kind>`) or `mode = "frame"` (`ui/dist/<page>.js`), `pane` or `split` | Full page container, rail/bottombar icon, `/?view=<id>` + aliases, breadcrumb & `←` Back/`Escape` unwind, `workbench.view.<id>`, `/<slash>`, `?` layout & `/focus`, page search, and optional `offline` ranking — zero `workbench`/`ui` edits |
 
 <!-- mdformat on -->
 
@@ -2603,7 +2605,8 @@ first activation, honoring `keepAlive` up to `maxKeepAlive`) and merge their
         in the full default stack, `tasks` (`20`) when `swarm` is absent,
         `flywheel`
         (`30`) when `swarm` and `tasks` are absent, `quota` (`50`) when only
-        `models` + `workbench` are active, an OOP page (`500`) when only an OOP
+        `models` + `workbench` are active, an out-of-process page (`500`) when
+        only an out-of-process
         plugin + `workbench` are active, and `settings` (`1000`) when zero
         non-`settings` pages are enabled. When zero non-`settings` pages exist,
         `/?` renders `settings` cleanly with a calm single-line empty-workbench
@@ -2809,7 +2812,8 @@ validated `pages` array (camelCase on the wire, omitted when empty). Inline
     `/shell.html` boot, `clients/web/shell/shell_boot.ts` validates exact `ui_version` +
     `asset_manifest_hash` coherence, links cached plugin CSS, and hands the
     cached manifest to `workbench`'s `boot.js` so `mode = "module"` first-party
-    and OOP pages restore identically offline; `mode = "frame"` pages (which
+    and out-of-process pages restore identically offline; `mode = "frame"`
+    pages (which
     require online single-use `/api/frame/{cap}` minting) render a calm inline
     offline notice until connectivity returns.
 -   **Declarative `rankBootSnapshot`:**
@@ -3018,7 +3022,8 @@ templates and documented in `skills/create-plugin/SKILL.md`:
     zero cross-plugin imports.
 -   `--with-page --page-mode frame` emits `[ui]` + `[[ui.pages]]` with
     `mode = "frame"` and `frame_entry = "ui/dist/page.js"` plus a strict-TS
-    `impFrame` guest entrypoint for zero-host-realm OOP/asset plugins.
+    `impFrame` guest entrypoint for zero-host-realm out-of-process/asset
+    plugins.
 -   `scaffold.py` validates `[[ui.pages]]` offline with the §7.5 rules, keeps
     `imp pkg check --strict` exiting `0` (`0 LOC` in `core/` and `imp/`), and
     leaves dropping the compiled directory into `plugin_roots` sufficient to
@@ -3033,7 +3038,7 @@ templates and documented in `skills/create-plugin/SKILL.md`:
 | Slice | Scope (Single-Concern, `0 LOC` in `core/` & `imp/`) | Mandatory Verification Oracle |
 |---|---|---|
 | **`P1`** | **Backend `[[ui.pages]]` Discovery, Wire Schema & Open `default_view`:** Parse, validate, and collision-resolve `[[ui.pages]]` in `clients/web/src/asset_pack.rs` (`parse_mvp_plugin_toml_meta_checked`, `resolve_mvp_plugin_pages`, `MvpPluginBundle`, `bundle_from_tree` optional `entryUrl` for `mode = "frame"`, `collect_plugin_precache_urls`, `serialize_mvp_plugins_json` for `#imp-mvp-plugins` and `GET /api/mvp/plugins`); support single-use capability minting for verified `mode = "frame"` page entries in `clients/web/src/frame.rs`; preserve stateless `/guardrails` -> `/?view=guardrails` redirect in `clients/web/src/server.rs`; replace `enum WorkbenchView` with open validated `default_view: String` (`""` default) + `is_valid_page_id` in `packages/workbench/{src/lib.rs,plugin.toml}` and declare `workbench`'s `settings` `[[ui.pages]]`. | Rust unit + integration tests covering valid module/frame/split/alias/offline pages, omission when disabled/removed, fail-closed reserved/malformed IDs & path-traversal rejection, deterministic first-party > external > lexical duplicate precedence + warning (never overriding `settings`), malformed manifest isolation, inline `#imp-mvp-plugins` == `GET /api/mvp/plugins` parity, `/guardrails` redirect, and open `default_view` validation/hot-reload; `doctor.sh --strict` & `pre_push_audit.sh --fast` exit `0`. |
-| **`P2`** | **Workbench Dynamic Page Shell & First-Party Plugin Cutover:** Declare canonical `[[ui.pages]]` and delete legacy `[ui]` / sibling `[[ui.layouts]]` / duplicate `[[ui.chrome]]` keys across `packages/{swarm,tasks,flywheel,models,workbench}/plugin.toml` (retaining `flywheel` for Project Health & train telemetry); move `composer` (`swarm.message.send`), `swarm.thread.{open,close}`, `/find`, and `/model` ownership into `packages/{swarm,models}/ui/index.ts` and wire `pageHooks` in `packages/{swarm,tasks,flywheel}/ui/index.ts`; cut over `packages/workbench/ui/{layouts/default.layout.json,shell.ts,bottombar.ts,topbar.ts,omnibox.ts,offline_cache.ts,settings.ts,index.ts}` to the dynamic page registry, command-mode omnibox degradation, `snap:mvp_plugins` page persistence (with `clients/web/shell/shell_boot.ts` cold offline coherence), declarative `rankBootSnapshot`, and §7.6 headless `loadPlugins: false` compatibility. | Unit + live CDP tests verifying: (1) individual removal/disable of `tasks`, `flywheel`, `models`, and `swarm` (both `chat` + `agents` absent, command-mode omnibox, priority fallback) and all-four-disabled landing on `settings` with `0` errors; (2) stale `/?view=tasks&task=t1`, `/?view=flywheel`, `/?view=chat&thread=m1`, and `/guardrails` fallback + param strip + live Settings off/on toggle; (3) OOP module and `mode = "frame"` pages in `plugin_roots` end-to-end; (4) cold offline `snap:mvp_plugins` boot; (5) untouched `clients/web/tests/invariants*.test.ts` 100% green. |
+| **`P2`** | **Workbench Dynamic Page Shell & First-Party Plugin Cutover:** Declare canonical `[[ui.pages]]` and delete legacy `[ui]` / sibling `[[ui.layouts]]` / duplicate `[[ui.chrome]]` keys across `packages/{swarm,tasks,flywheel,models,workbench}/plugin.toml` (retaining `flywheel` for Project Health & train telemetry); move `composer` (`swarm.message.send`), `swarm.thread.{open,close}`, `/find`, and `/model` ownership into `packages/{swarm,models}/ui/index.ts` and wire `pageHooks` in `packages/{swarm,tasks,flywheel}/ui/index.ts`; cut over `packages/workbench/ui/{layouts/default.layout.json,shell.ts,bottombar.ts,topbar.ts,omnibox.ts,offline_cache.ts,settings.ts,index.ts}` to the dynamic page registry, command-mode omnibox degradation, `snap:mvp_plugins` page persistence (with `clients/web/shell/shell_boot.ts` cold offline coherence), declarative `rankBootSnapshot`, and §7.6 headless `loadPlugins: false` compatibility. | Unit + live CDP tests verifying: (1) individual removal/disable of `tasks`, `flywheel`, `models`, and `swarm` (both `chat` + `agents` absent, command-mode omnibox, priority fallback) and all-four-disabled landing on `settings` with `0` errors; (2) stale `/?view=tasks&task=t1`, `/?view=flywheel`, `/?view=chat&thread=m1`, and `/guardrails` fallback + param strip + live Settings off/on toggle; (3) out-of-process module and `mode = "frame"` pages in `plugin_roots` end-to-end; (4) cold offline `snap:mvp_plugins` boot; (5) untouched `clients/web/tests/invariants*.test.ts` 100% green. |
 | **`P3`** | **Structural `G8` / `doctor.sh` Gates, Ratchet & `skills/create-plugin` Scaffolding:** Extend `packages/services/src/contracts/arch_gates.rs` (`check_g8_ui_manifests`) with full `[[ui.pages]]` schema, ownership, legacy-key, and global-uniqueness checks; ratchet `tools/verify/arch_ratchet.toml` `ui_manifest_drift` from `10` to `0`; add `workbench-page-isolation` to `tools/verify/doctor.sh` + `tools/verify/doctor_gates_test.py`; add `--with-page` (`--page-mode module\|frame`) templates, offline validation, and docs to `skills/create-plugin/{SKILL.md,scripts/scaffold.py,templates/shared/*}`; sync `packages/flywheel/skills/flywheel/references/{ui-architecture,ui-feature-map}.md`. | `imp inspect arch --check` exits `0` with `ui_manifest_drift = 0`; negative gate tests reject duplicate page/alias/slash IDs, sibling `requires_plugin`, and sibling literals in `packages/workbench/`; `scaffold.py --flavor {asset,oop,inproc} --with-page --page-mode {module,frame}` idempotency + `imp pkg check --strict` + `doctor.sh --strict` + `pre_push_audit.sh` exit `0`. |
 
 <!-- mdformat on -->

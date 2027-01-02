@@ -13,7 +13,7 @@ single-command local supervision (`imp` / `imp up`), zero-config first-run
 bootstrap, isolated self-rebuild/artifact staging, and crash-safe
 **Pause -> Stop -> Atomic Swap -> Restart -> Rehydrate -> Rollback** across
 Impromptu's decoupled triad (`imp state`, `imp ui`,
-`imp agent`) and out-of-process (`OOP`) package children.
+`imp agent`) and out-of-process package children.
 
 **Status:** Active (`imp up` triad supervision, clean `(re)start`,
 `imp/src/supervise/`, LKG slots, and `imp upgrade` are landed; anchored to
@@ -247,7 +247,7 @@ invasiveness tier required or allows applying lower-tier updates independently):
 | Tier | Component Scope | User Disruption | Mechanism | Auth Required |
 |---|---|---|---|---|
 | **Tier 1: Seamless UI Reload** | CSS-only (`cssOnly`), Web UI JS/HTML/SW (`ui_build_id`), or iOS Zone B signed OTA bundle (`ui-bundle-manifest.json`) | **None / Minimal:** CSS swaps in-place (`0 ms`); JS/HTML reloads tab while preserving route, scroll, and unsent composer drafts; zero agent pause. | `createHotReloadController` (`shell.ts`), SW precache swap, `clients/mobile/src/ui_bundle.ts` | Any signed-in UI client (asset reload is client-local) |
-| **Tier 2: Package Slot Reload** | `imp.view@1` (`*.view.json`), `skills/` (`SKILL.md`), or OOP `package` child (`tool`, `protocol`, `agent` slot) | **Scoped:** Live views/skills patch via Store CAS (`0` restart); OOP child drains in-flight calls and restarts **only** that child PID; `imp state` & `imp ui` stay up. | `PluginReloadHandle` (`core/src/plugin/reload.rs`), `imp pkg install` | `Owner` (`DoorClass::OneWay` when `policy_overlay` or binaries change) |
+| **Tier 2: Package Slot Reload** | `imp.view@1` (`*.view.json`), `skills/` (`SKILL.md`), or out-of-process `package` child (`tool`, `protocol`, `agent` slot) | **Scoped:** Live views/skills patch via Store CAS (`0` restart); subprocess child drains in-flight calls and restarts **only** that child PID; `imp state` & `imp ui` stay up. | `PluginReloadHandle` (`core/src/plugin/reload.rs`), `imp pkg install` | `Owner` (`DoorClass::OneWay` when `policy_overlay` or binaries change) |
 | **Tier 3: Invasive Server / Triad Restart** | `imp` binary (`imp state`, `imp ui`, `imp agent`), compiled-in core/packages, or Store schema migration | **Invasive (Brief Pause):** Builds/stages candidate slot -> pauses new turns -> checkpoints active turns -> stops triad -> swaps `current` symlink -> restarts & rehydrates all processes. | `UpdateCatalog` + `upgrade.apply` (`DoorClass::OneWay`) + `SuperviseRunner` + `StoreTurnJournal` | Strictly `Owner` (`human:<owner>`) + verified `approval_ref` |
 
 <!-- mdformat on -->
@@ -548,7 +548,7 @@ sequenceDiagram
     participant Owner as Owner Browser / iOS
     participant UI as imp ui (Static Host)
     participant State as imp state (Store HTTP/SSE)
-    participant Agent as imp agent (+ OOP Pkgs)
+    participant Agent as imp agent (+ Subprocess Pkgs)
     participant Sup as imp up / OS Supervisor
 
     Owner->>State: Approve upgrade.apply (OneWay + approval_ref)
@@ -559,13 +559,13 @@ sequenceDiagram
     Sup->>Agent: SIGTERM / pause drain (drain_timeout = 15s)
     Agent->>State: Park turns (TurnPhase::Parked, clean_shutdown=true), release leases
     State-->>Owner: SSE server_restarting {retry_after_ms: 2000}
-    Sup->>Agent: Stop OOP packages & imp agent
+    Sup->>Agent: Stop subprocess packages & imp agent
     Sup->>UI: Stop imp ui
     Sup->>State: Stop imp state (SQLite WAL truncate)
     Sup->>Sup: Write update_journal.json; atomic flip current->new (keep lkg)
     Sup->>State: Start new imp state; gate /readyz == 200
     Sup->>UI: Start new imp ui; gate /readyz == 200
-    Sup->>Agent: Start new imp agent + OOP packages
+    Sup->>Agent: Start new imp agent + subprocess packages
     Agent->>State: Clear maintenance; resume Parked turns + drain turn_signal
     Owner->>State: SSE auto-reconnect (Last-Event-ID) -> hello (new build_id)
     Owner->>UI: Seamless UI reload if ui_build_id changed
@@ -611,7 +611,8 @@ sequenceDiagram
         reconnecting..."` status pill while preserving all unsent browser/mobile
         composer drafts locally.
 2.  **`Stopping` (Reverse Dependency Order):**
-    -   Stop OOP package children (`shutdown` RPC -> `SIGTERM` -> `SIGKILL`) ->
+    -   Stop out-of-process package children (`shutdown` RPC -> `SIGTERM` ->
+        `SIGKILL`) ->
         `imp agent` -> `imp ui` -> `imp state --http` (after SQLite
         `PRAGMA wal_checkpoint(TRUNCATE)` / graceful pool close).
 3.  **`Swapping` (Pre-Migration Backup, Atomic Flip & Persistent WAL):**
@@ -632,7 +633,8 @@ sequenceDiagram
     -   Start `imp state --http` -> `wait_for_readyz` (`30 s` timeout,
         `exclude_boot_id` set to pre-restart `boot_id`).
     -   Start `imp ui` -> `wait_for_readyz` (`15 s` timeout).
-    -   Start `imp agent` (+ OOP packages) -> confirm `actor` heartbeat and
+    -   Start `imp agent` (+ out-of-process packages) -> confirm `actor`
+        heartbeat and
         `boot_id` registration in Store within `15 s`.
 5.  **`Rehydrating` (Full Process & Turn Recovery):**
     -   Clear `system:maintenance` (`mode: "live"`).
