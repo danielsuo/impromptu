@@ -2259,8 +2259,8 @@ active contribution (see §5.2 for live-node deprecation handling; re-installing
 > Top-level `imp install`, `imp uninstall`, `imp store`, `imp plugin`,
 > `imp init`, and `imp doctor` are removed (`imp inspect` remains a hidden
 > diagnostic command). Use
-> `imp pkg install` / `imp pkg uninstall` (with `--state-url`, alias
-> `--store-url`), `imp pkg check` (replacing `imp pkg validate`),
+> `imp pkg install` / `imp pkg uninstall` (`--state-url` was removed: it never
+> changed a State server), `imp pkg check` (replacing `imp pkg validate`),
 > `imp pkg check --lock` (replacing `imp pkg verify`), `imp pkg setup` (for
 > `[setup]` readiness and actions), `imp up` (for workspace bootstrap), and
 > `imp status --check` (for diagnostics). The prose and table below preserve the

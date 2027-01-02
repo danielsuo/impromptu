@@ -45,8 +45,8 @@ pub struct PkgInstallArgs {
     /// Enable only a comma-separated subset of slot addresses (e.g. `protocol,tool/bench`).
     #[arg(long, value_delimiter = ',')]
     pub slots: Vec<String>,
-    /// Not connected yet: State is not seeded, and a warning says so.
-    #[arg(long = "state-url", alias = "store-url", value_name = "URL")]
+    /// Removed. Still parsed so that using it explains why.
+    #[arg(long = "state-url", alias = "store-url", value_name = "URL", hide = true)]
     pub store_url: Option<String>,
     /// Allow replacing a compiled-in `Ring1a`/`Ring1b` builtin package (downgrades ring).
     #[arg(long = "replace-builtin")]
@@ -72,8 +72,8 @@ pub struct PkgUninstallArgs {
     /// Force uninstall even if other enabled packages depend on it.
     #[arg(long)]
     pub force: bool,
-    /// Not connected yet: State is not updated, and a warning says so.
-    #[arg(long = "state-url", alias = "store-url", value_name = "URL")]
+    /// Removed. Still parsed so that using it explains why.
+    #[arg(long = "state-url", alias = "store-url", value_name = "URL", hide = true)]
     pub store_url: Option<String>,
     /// Retain read-only deprecated schema record in `deprecated_schemas.json`.
     #[arg(long = "keep-policy-readonly")]
@@ -868,11 +868,13 @@ pub async fn run_pkg_command(
     }
 }
 
-/// Says that `--state-url` has no effect instead of ignoring it silently.
-fn warn_state_url_unused(state_url: Option<&str>) {
-    if state_url.is_some() {
-        let t = super::style::Theme::stderr();
-        eprintln!("{}", t.warn_line("--state-url has no effect yet; no State server was changed"));
+/// Refuses the removed `--state-url` instead of ignoring it, without echoing the URL.
+fn reject_removed_state_url(state_url: Option<&str>) -> Result<(), String> {
+    match state_url {
+        Some(_) => Err("--state-url was removed because it never changed a State server. \
+             Packages are installed on this computer only; run the command again without it"
+            .into()),
+        None => Ok(()),
     }
 }
 
@@ -881,7 +883,7 @@ pub async fn run_install_command(
     cfg: Option<&Path>,
     fmt: OutputFormat,
 ) -> Result<(), String> {
-    warn_state_url_unused(args.store_url.as_deref());
+    reject_removed_state_url(args.store_url.as_deref())?;
     let paths = PkgPaths::resolve(cfg);
     let as_json = fmt == OutputFormat::Json;
     // Avoid animating while an interactive capability confirmation prompt may read stdin.
@@ -951,7 +953,7 @@ pub async fn run_uninstall_command(
     cfg: Option<&Path>,
     fmt: OutputFormat,
 ) -> Result<(), String> {
-    warn_state_url_unused(args.store_url.as_deref());
+    reject_removed_state_url(args.store_url.as_deref())?;
     let paths = PkgPaths::resolve(cfg);
     let as_json = fmt == OutputFormat::Json;
     let rep = uninstall_package(

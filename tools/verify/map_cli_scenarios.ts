@@ -128,7 +128,7 @@ const packages: Scenario = {
 
     await b.run(['pkg', 'install', tgz, '--yes', '--dry-run'], {out: /dry.run|would/i});
     await b.run(['pkg', 'list', '--json'], {check: (r) => !/"name": "demo"/.test(r.out) || '--dry-run installed the package'});
-    await b.run(['pkg', 'install', tgz, '--yes', '--sha256', sum, '--state-url', 'http://127.0.0.1:1'], {out: /Installed demo/, err: /--state-url has no effect/});
+    await b.run(['pkg', 'install', tgz, '--yes', '--sha256', sum], {out: /Installed demo/});
     await b.run(['pkg', 'install', tgz, '--yes', '--force', '--sha256', '0'.repeat(64)], {code: 1, err: /sha256/i});
     await b.run(['pkg', 'list'], {out: /^demo /m});
     await b.run(['pkg', 'list', '--slots', '--json'], {json: (v) => JSON.stringify(v).includes('tool/')});
@@ -147,7 +147,10 @@ const packages: Scenario = {
 
     await b.run(['pkg', 'uninstall', 'demo', '--yes', '--dry-run'], {out: /dry.run|would/i});
     await b.run(['pkg', 'list'], {out: /^demo /m});
-    await b.run(['pkg', 'uninstall', 'demo', '--yes', '--cascade', '--force', '--keep-policy-readonly', '--state-url', 'http://127.0.0.1:1'], {out: /Uninstalled demo/});
+    for (const args of [['install', tgz], ['uninstall', 'demo']]) {
+      await b.run(['pkg', ...args, '--yes', '--state-url', 'http://127.0.0.1:1'], {code: 1, err: /--state-url was removed because/});
+    }
+    await b.run(['pkg', 'uninstall', 'demo', '--yes', '--cascade', '--force', '--keep-policy-readonly'], {out: /Uninstalled demo/});
     await b.run(['pkg', 'uninstall', 'demo', '--yes', '--if-present'], {out: /not installed/});
     await b.run(['pkg', 'uninstall', 'demo', '--yes'], {code: 1, err: /not.installed/i});
 

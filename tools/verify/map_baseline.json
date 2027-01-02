@@ -12,7 +12,9 @@
       "imp state migrate --include-provider-auth": "This build has no encrypted secret transfer; the command refuses with E_SECRET_TRANSFER_UNAVAILABLE.",
       "imp serve state migrate --secrets=transfer": "This build has no encrypted secret transfer; the command refuses with E_SECRET_TRANSFER_UNAVAILABLE.",
       "imp serve state migrate --secret-keys": "This build has no encrypted secret transfer; the command refuses with E_SECRET_TRANSFER_UNAVAILABLE.",
-      "imp serve state migrate --include-provider-auth": "This build has no encrypted secret transfer; the command refuses with E_SECRET_TRANSFER_UNAVAILABLE."
+      "imp serve state migrate --include-provider-auth": "This build has no encrypted secret transfer; the command refuses with E_SECRET_TRANSFER_UNAVAILABLE.",
+      "imp pkg install --state-url": "Removed option, kept only to explain that. The packages scenario checks the error.",
+      "imp pkg uninstall --state-url": "Removed option, kept only to explain that. The packages scenario checks the error."
     },
     "accepted": {}
   }

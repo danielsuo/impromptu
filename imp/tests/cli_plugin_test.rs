@@ -1106,9 +1106,19 @@ fn pkg_dry_runs_say_so_and_change_nothing() {
     assert!(out.contains("Dry run: would install demo"), "{out}");
     assert!(!imp(&["pkg", "list"]).0.contains("demo"));
 
-    let (out, err) = imp(&["pkg", "install", demo_s, "--yes", "--state-url", "http://127.0.0.1:1"]);
-    assert!(out.contains("Installed demo"), "{out}");
-    assert!(err.contains("--state-url has no effect"), "{err}");
+    let removed = |verb: &str, what: &str| {
+        let args = ["pkg", verb, what, "--yes", "--state-url", "http://u:s3cr3t@127.0.0.1:1"];
+        let out = run_imp(&home, &data, &cfg, &args, None);
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success(), "{verb}");
+        assert!(err.contains("--state-url was removed because"), "{err}");
+        assert!(!err.contains("s3cr3t"), "{err}");
+    };
+    removed("install", demo_s);
+    assert!(!imp(&["pkg", "list"]).0.contains("demo"));
+    assert!(imp(&["pkg", "install", demo_s, "--yes"]).0.contains("Installed demo"));
+    removed("uninstall", "demo");
+    assert!(imp(&["pkg", "list"]).0.contains("(enabled"));
 
     for (verb, text) in [
         ("disable", "Dry run: would disable demo"),
