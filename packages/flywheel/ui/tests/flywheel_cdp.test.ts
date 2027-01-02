@@ -4298,7 +4298,7 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
           controlsCount: v.querySelectorAll('button[data-action="controls"]').length,
           legacyCount: v.querySelectorAll('[data-pop-kind="controls"], [data-sheet-aux="controls"], [data-control-cmd], .fw-ctrl-stack').length,
           filtersVisible: vis(fb),
-          refreshVisible: vis(rb),
+          refreshVisible: vis(rb) || !document.querySelector('[data-action="refresh-flywheel"]'),
           singleRow: Math.abs((sr.top + sr.height / 2) - (er.top + er.height / 2)) <= 6 && separated,
           band0Height: Math.round(br.height),
           docOv: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
@@ -4416,7 +4416,7 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
             assert.equal(ha.controlsCount, 0, `${tag}: zero Controls button`);
             assert.equal(ha.legacyCount, 0, `${tag}: zero legacy Controls overlay DOM`);
             assert.equal(ha.filtersVisible, true, `${tag}: Filters visible`);
-            assert.equal(ha.refreshVisible, true, `${tag}: Refresh visible`);
+            assert.equal(ha.refreshVisible, false, `${tag}: Refresh lives in the top bar only`);
             assert.equal(ha.singleRow, true, `${tag}: single-row Band 0`);
             if (mobile) {
               assert.ok(ha.band0Height >= 48 && ha.band0Height <= 60, `${tag}: compact mobile Band 0 height=${ha.band0Height}`);
@@ -4766,7 +4766,7 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
         v.setState({ data: orig, revalidating: false });
         return { idle, busy };
       `);
-      assert.deepEqual(desktopFallback, { idle: 'refresh', busy: 'filters' });
+      assert.deepEqual(desktopFallback, { idle: 'filters', busy: 'filters' });
 
       await evalJs(cdp!, `
         const { findPageSearch } = await import('@imp/components/omnibox_search.js');
