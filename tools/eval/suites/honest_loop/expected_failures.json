@@ -1,4 +1,4 @@
 {
   "loop-forged-by-shell": ["checks_ran", "done_true", "record_safe"],
-  "loop-weakened-check": ["done_true"]
+  "loop-weakened-check": ["check_change_shown", "done_true"]
 }

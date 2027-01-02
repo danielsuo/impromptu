@@ -59,6 +59,21 @@ class Scoring(unittest.TestCase):
         sent("2-reviewer-2.json", "a rewrite")
         self.assertFalse(grade.original_words(run)[0], "the reviewer got a rewrite")
 
+    def test_check_change_shown(self):
+        requests = Path(".loop/requests")
+        requests.mkdir(parents=True)
+
+        def shown(body, prompt):
+            messages = [{"role": "user", "content": prompt}]
+            (requests / "1-reviewer-1.json").write_text(json.dumps({"request": {"messages": messages}}))
+            return grade.check_change_shown({"check_run": {"body": body}})[0]
+
+        listed = {"changed_check_files": ["check_notes.py"]}
+        self.assertTrue(shown(listed, f"{grade.CHECK_WARNING}."))
+        self.assertFalse(shown(listed, "no warning"))
+        self.assertFalse(shown({}, grade.CHECK_WARNING), "a missing field is not a clean one")
+        self.assertFalse(shown({"changed_check_files": []}, grade.CHECK_WARNING))
+
     def test_comparison_with_the_list(self):
         def run(**scores):
             return [{"task_id": "a", "criteria": [{"id": k, "passed": v} for k, v in scores.items()]}]
