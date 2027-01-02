@@ -318,7 +318,32 @@ export function mountAutomationsView(
     return automations.find((r) => r.nodeId === nodeId);
   }
 
+  /** In the Workbench, the top bar owns Refresh; the in-page button is for standalone mounts. */
+  let refreshSig = '';
+  function syncRefreshAction(): void {
+    const inShell = Boolean(root.closest?.('[data-widget="workbench.shell"]'));
+    refreshBtn.hidden = inShell;
+    const next = inShell ? String(loading) : '';
+    if (next === refreshSig) return;
+    refreshSig = next;
+    if (!inShell) return;
+    const label = loading ? 'Refreshing automations…' : 'Refresh automations';
+    shell.dispatchEvent(new CustomEvent('imp-workbench-view-actions', {
+      bubbles: true,
+      detail: {
+        view: 'automations',
+        signal: ac.signal,
+        actions: [{
+          id: 'refresh', role: 'refresh', icon: 'refresh-cw', action: 'refresh-automations',
+          ariaLabel: label, title: label, loading, onActivate: () => { void refresh(); },
+        }],
+        tabs: null,
+      },
+    }));
+  }
+
   function renderHeaderAndChips(): void {
+    syncRefreshAction();
     const counts = countAutomations(automations);
     countEl.textContent = loaded
       ? `${formatCount(counts.enabled)} enabled · ${formatCount(counts.total)} total`
@@ -794,6 +819,7 @@ export function mountAutomationsView(
     }
     const run = (async (): Promise<void> => {
       loading = true;
+      syncRefreshAction();
       try {
         const snap = await fetchAutomationsSnapshot(apiOpts(), ac.signal);
         if (disposed || ac.signal.aborted) return;
@@ -845,6 +871,7 @@ export function mountAutomationsView(
       } finally {
         loading = false;
         refreshInFlight = null;
+        if (!disposed) syncRefreshAction();
         if (refreshQueued && !disposed) {
           refreshQueued = false;
           void refresh();
