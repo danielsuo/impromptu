@@ -1035,7 +1035,7 @@ async fn flywheel_handlers_fail_closed_when_store_members_table_is_read_restrict
             &backing,
             &cmd_id,
             &out,
-            &["roster lookup failed", "E_PERMISSION_DENIED"],
+            &["store_members lookup failed", "E_PERMISSION_DENIED"],
         ) {
             failures.push(err);
         }
@@ -1218,7 +1218,7 @@ async fn flywheel_handlers_fail_closed_when_store_members_table_is_read_restrict
             let expected: &[&str] = if spec.door == DoorClass::OneWay {
                 &["E_PERMISSION_DENIED"]
             } else {
-                &["roster lookup failed", "E_PERMISSION_DENIED"]
+                &["store_members lookup failed", "E_PERMISSION_DENIED"]
             };
             commit_cmd_spec(&backing, caller, spec);
             let out = exec.process_command(&cmd_id, &stop).await.expect("process stale-owner cmd");
@@ -1261,7 +1261,7 @@ async fn flywheel_handlers_fail_closed_when_store_members_table_is_read_restrict
         &backing,
         "cmd:alice-get-denied",
         &get_denied_out,
-        &["owner authorization failed", "E_PERMISSION_DENIED"],
+        &["store_members lookup failed", "E_PERMISSION_DENIED"],
     ) {
         failures.push(err);
     }
@@ -1484,7 +1484,7 @@ async fn flywheel_handlers_fail_closed_when_store_members_table_is_read_restrict
             &meta_mu,
             "cmd:meta-restricted-alice-status",
             &meta_alice_out,
-            &["roster lookup failed", "E_PERMISSION_DENIED"],
+            &["store_members lookup failed", "E_PERMISSION_DENIED"],
         ),
         None
     );
@@ -1737,7 +1737,7 @@ async fn flywheel_handlers_reject_disabled_and_raw_unnormalized_revocation_tags(
             let exec = make_executor(Store::from_backend_unhooked(backend), FlywheelConfig::default());
             let out = exec.process_command(&cmd_id, &stop).await.expect("process cmd");
             let msg = err_msg(&backing, &cmd_id);
-            let expected = format!("command owner '{owner}' is disabled/revoked");
+            let expected = format!("principal '{owner}' is disabled/revoked");
             if !matches!(out, CommandProcessOutcome::Failed { ref code, .. } if code == E_APPROVAL_REQUIRED)
                 || !msg.contains(&expected)
             {
@@ -2415,5 +2415,892 @@ async fn v1_flywheel_decision_actuator_all_nine_options_and_triage_command() {
             matches!(out, CommandProcessOutcome::Failed { ref code, .. } if code == E_APPROVAL_REQUIRED),
             "{cid}: {out:?}"
         );
+    }
+}
+
+mod provenance_regressions {
+    use super::*;
+    use impromptu_core::state::{
+        CommandContext, CommandHandler, Node, StoreEvent, StoreEventKind, POLICY_RBAC,
+    };
+    use impromptu_store::{
+        CommitError, CommitResult, OpCompletion, OpReserveResult, OpStatusRecord, StoreBackend,
+        StoreRead, StoreReadResult, StoreSubscription, TableSchema,
+    };
+    use std::sync::Mutex;
+
+    const WORKER_FW: &str = "agent:worker-fw";
+
+    type NodeMutator = Arc<dyn Fn(&mut Node) + Send + Sync>;
+    type EventMutator = Arc<dyn Fn(&mut Vec<StoreEvent>) + Send + Sync>;
+    type NodeReadCounts = Arc<Mutex<BTreeMap<String, usize>>>;
+
+    struct OverlayBackend {
+        inner: Arc<dyn StoreBackend>,
+        node_reads: NodeReadCounts,
+        node_mutator: Option<NodeMutator>,
+        event_mutator: Option<EventMutator>,
+    }
+
+    impl OverlayBackend {
+        fn wrap(
+            inner: Arc<dyn StoreBackend>,
+            node_mutator: Option<NodeMutator>,
+            event_mutator: Option<EventMutator>,
+        ) -> (Arc<dyn StoreBackend>, NodeReadCounts) {
+            let node_reads = Arc::new(Mutex::new(BTreeMap::new()));
+            let backend: Arc<dyn StoreBackend> = Arc::new(Self {
+                inner,
+                node_reads: Arc::clone(&node_reads),
+                node_mutator,
+                event_mutator,
+            });
+            (backend, node_reads)
+        }
+    }
+
+    impl StoreBackend for OverlayBackend {
+        fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+            self.inner.ensure_table(schema)
+        }
+        fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+            self.inner.ensure_table_spec(spec)
+        }
+        fn commit(
+            &self,
+            preconditions: &[Precondition],
+            ops: &[CommitOp],
+        ) -> Result<CommitResult, CommitError> {
+            self.inner.commit(preconditions, ops)
+        }
+        fn commit_with_meta(
+            &self,
+            caller: &str,
+            preconditions: &[Precondition],
+            ops: &[CommitOp],
+            meta: &CommitMeta,
+        ) -> Result<CommitResult, CommitError> {
+            self.inner.commit_with_meta(caller, preconditions, ops, meta)
+        }
+        fn lookup_commit_dedupe(
+            &self,
+            caller: &str,
+            client_op_id: &str,
+            request_hash: &str,
+        ) -> Result<Option<CommitResult>, CommitError> {
+            self.inner.lookup_commit_dedupe(caller, client_op_id, request_hash)
+        }
+        fn reserve_op(
+            &self,
+            caller: &str,
+            client_op_id: &str,
+            boot_id: &str,
+            request_hash: &str,
+        ) -> Result<OpReserveResult, CommitError> {
+            self.inner.reserve_op(caller, client_op_id, boot_id, request_hash)
+        }
+        fn renew_op(
+            &self,
+            caller: &str,
+            client_op_id: &str,
+            boot_id: &str,
+        ) -> Result<OpStatusRecord, CommitError> {
+            self.inner.renew_op(caller, client_op_id, boot_id)
+        }
+        fn complete_op(
+            &self,
+            caller: &str,
+            client_op_id: &str,
+            boot_id: &str,
+            completion: OpCompletion,
+        ) -> Result<OpStatusRecord, CommitError> {
+            self.inner.complete_op(caller, client_op_id, boot_id, completion)
+        }
+        fn fail_op_unknown(
+            &self,
+            caller: &str,
+            client_op_id: &str,
+            boot_id: &str,
+        ) -> Result<Option<OpStatusRecord>, CommitError> {
+            self.inner.fail_op_unknown(caller, client_op_id, boot_id)
+        }
+        fn op_status(
+            &self,
+            caller: &str,
+            client_op_id: &str,
+            current_boot_id: &str,
+        ) -> Result<Option<OpStatusRecord>, String> {
+            self.inner.op_status(caller, client_op_id, current_boot_id)
+        }
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            if let StoreRead::Node { ref id } = req {
+                *self.node_reads.lock().unwrap().entry(id.clone()).or_insert(0) += 1;
+            }
+            let mut res = self.inner.read(req)?;
+            match &mut res {
+                StoreReadResult::Node(Some(node)) => {
+                    if let Some(ref f) = self.node_mutator {
+                        f(node);
+                    }
+                }
+                StoreReadResult::Events(events) => {
+                    if let Some(ref f) = self.event_mutator {
+                        f(events);
+                    }
+                }
+                _ => {}
+            }
+            Ok(res)
+        }
+        fn try_read_table_spec(
+            &self,
+            spec: &TableSpec,
+            req: StoreRead,
+        ) -> Result<Option<StoreReadResult>, String> {
+            self.inner.try_read_table_spec(spec, req)
+        }
+        fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+            self.inner.subscribe(handles)
+        }
+        fn subscribe_all(&self) -> StoreSubscription {
+            self.inner.subscribe_all()
+        }
+        fn now_ms(&self) -> i64 {
+            self.inner.now_ms()
+        }
+    }
+
+    fn resolve_handler(op: &str) -> Arc<dyn CommandHandler> {
+        let mut reg = DefaultCommandHandlerRegistry::new();
+        register_flywheel_command_handlers(
+            &mut reg,
+            Arc::new(FlywheelCommandRuntime::new(FlywheelConfig::default())),
+        )
+        .expect("register flywheel handlers");
+        reg.resolve(op).expect("resolve handler")
+    }
+
+    fn make_ctx(
+        backend: Arc<dyn StoreBackend>,
+        cmd_id: &str,
+        op: &str,
+        door: DoorClass,
+    ) -> CommandContext {
+        let now_ms = backend.now_ms();
+        CommandContext {
+            store_id: "primary".into(),
+            store: backend,
+            agent_id: None,
+            agent_name: "worker-fw".into(),
+            agent_principal: WORKER_FW.into(),
+            role: Some("worker".into()),
+            boot_id: "boot-fw-prov".into(),
+            command_id: cmd_id.into(),
+            op: op.into(),
+            door,
+            fencing_token: 1,
+            client_op_id: None,
+            cancellation: CancellationToken::new(),
+            now_ms,
+        }
+    }
+
+    fn claim_cmd(store: &Store, cmd_id: &str) {
+        store
+            .backend()
+            .commit_with_meta(
+                WORKER_FW,
+                &[],
+                &[
+                    CommitOp::RemoveTags {
+                        id: cmd_id.into(),
+                        tags: vec!["status:queued".into()],
+                        actor: WORKER_FW.into(),
+                    },
+                    CommitOp::AddTags {
+                        id: cmd_id.into(),
+                        tags: vec!["status:claimed".into()],
+                        actor: WORKER_FW.into(),
+                    },
+                    CommitOp::PatchNode {
+                        id: cmd_id.into(),
+                        patch: json!({ "claimed_by": WORKER_FW, "fencing_token": 1 }),
+                        actor: WORKER_FW.into(),
+                    },
+                ],
+                &CommitMeta::default(),
+            )
+            .expect("claim command");
+    }
+
+    fn commit_approval_with_extra(
+        store: &Store,
+        approval_id: &str,
+        cmd_id: &str,
+        op: &str,
+        params: &Value,
+        extra: Value,
+    ) {
+        let mut body = json!({
+            "command_id": cmd_id,
+            "op": op,
+            "params_sha256": sha256_hex_json(params),
+            "verdict": "approve",
+            "expires_at_ms": store.now_ms() + 60_000,
+        });
+        if let Some(map) = extra.as_object() {
+            for (k, v) in map {
+                body.as_object_mut().unwrap().insert(k.clone(), v.clone());
+            }
+        }
+        store
+            .backend()
+            .commit_with_meta(
+                ALICE,
+                &[Precondition::NodeVersion {
+                    id: approval_id.into(),
+                    expected: 0,
+                }],
+                &[CommitOp::PutNode {
+                    id: Some(approval_id.into()),
+                    tags: vec!["approval".into(), "status:approved".into()],
+                    owner: ALICE.into(),
+                    body,
+                }],
+                &CommitMeta::default(),
+            )
+            .expect("commit approval node");
+    }
+
+    #[tokio::test]
+    async fn flywheel_rejects_post_claim_non_status_and_malformed_tag_deltas() {
+        let store = setup_store();
+        enable_multi_user_owner(&store, ALICE);
+        let status = resolve_handler(OP_FLYWHEEL_STATUS);
+        let mut failures = Vec::new();
+
+        // Valid post-claim status:* tag transitions succeed.
+        commit_cmd(&store, ALICE, "cmd:fw-delta-ok", OP_FLYWHEEL_STATUS, DoorClass::Read, json!({}), None);
+        claim_cmd(&store, "cmd:fw-delta-ok");
+        store
+            .backend()
+            .commit_with_meta(
+                WORKER_FW,
+                &[],
+                &[
+                    CommitOp::RemoveTags {
+                        id: "cmd:fw-delta-ok".into(),
+                        tags: vec!["status:claimed".into()],
+                        actor: WORKER_FW.into(),
+                    },
+                    CommitOp::AddTags {
+                        id: "cmd:fw-delta-ok".into(),
+                        tags: vec!["status:running".into()],
+                        actor: WORKER_FW.into(),
+                    },
+                ],
+                &CommitMeta::default(),
+            )
+            .unwrap();
+        let ok_res = status
+            .execute(
+                &make_ctx(Arc::clone(store.backend()), "cmd:fw-delta-ok", OP_FLYWHEEL_STATUS, DoorClass::Read),
+                json!({}),
+            )
+            .await;
+        if ok_res.is_err() {
+            failures.push(format!("valid status transition failed: {ok_res:?}"));
+        }
+
+        // Real executor AddTags adding a non-status:* tag after claim fails closed.
+        commit_cmd(&store, ALICE, "cmd:fw-delta-add", OP_FLYWHEEL_STATUS, DoorClass::Read, json!({}), None);
+        claim_cmd(&store, "cmd:fw-delta-add");
+        store
+            .backend()
+            .commit_with_meta(
+                WORKER_FW,
+                &[],
+                &[CommitOp::AddTags {
+                    id: "cmd:fw-delta-add".into(),
+                    tags: vec!["scope:elevated".into()],
+                    actor: WORKER_FW.into(),
+                }],
+                &CommitMeta::default(),
+            )
+            .unwrap();
+        let add_res = status
+            .execute(
+                &make_ctx(Arc::clone(store.backend()), "cmd:fw-delta-add", OP_FLYWHEEL_STATUS, DoorClass::Read),
+                json!({}),
+            )
+            .await;
+        if !matches!(&add_res, Err(e) if e.code == E_APPROVAL_REQUIRED) {
+            failures.push(format!("real post-claim AddTags allowed: {add_res:?}"));
+        }
+
+        // Real executor RemoveTags removing a non-status:* tag after claim fails closed.
+        let rm_spec = AgentCommandSpec::new(
+            "cmd:fw-delta-rm",
+            Handle::Agent("worker-fw".into()),
+            OP_FLYWHEEL_STATUS,
+            DoorClass::Read,
+        );
+        let mut rm_ops = rm_spec.to_commit_ops(ALICE).unwrap();
+        if let CommitOp::PutNode { ref mut tags, .. } = rm_ops[0] {
+            tags.push("label:keep".into());
+        }
+        store
+            .backend()
+            .commit_with_meta(ALICE, &[], &rm_ops, &CommitMeta::default())
+            .unwrap();
+        claim_cmd(&store, "cmd:fw-delta-rm");
+        store
+            .backend()
+            .commit_with_meta(
+                WORKER_FW,
+                &[],
+                &[CommitOp::RemoveTags {
+                    id: "cmd:fw-delta-rm".into(),
+                    tags: vec!["label:keep".into()],
+                    actor: WORKER_FW.into(),
+                }],
+                &CommitMeta::default(),
+            )
+            .unwrap();
+        let rm_res = status
+            .execute(
+                &make_ctx(Arc::clone(store.backend()), "cmd:fw-delta-rm", OP_FLYWHEEL_STATUS, DoorClass::Read),
+                json!({}),
+            )
+            .await;
+        if !matches!(&rm_res, Err(e) if e.code == E_APPROVAL_REQUIRED && e.message.contains("non-status tags")) {
+            failures.push(format!("real post-claim RemoveTags allowed: {rm_res:?}"));
+        }
+
+        // Synthetic NodeTagsAdded / NodeTagsRemoved with missing, non-string, or legacy-only
+        // "added"/"removed" payloads fail closed.
+        let added_kind = StoreEventKind::NodeTagsAdded.as_str();
+        let removed_kind = StoreEventKind::NodeTagsRemoved.as_str();
+        for (label, target_kind, mode) in [
+            ("added-missing", added_kind, "missing"),
+            ("removed-missing", removed_kind, "missing"),
+            ("added-non-string", added_kind, "non-string"),
+            ("removed-non-string", removed_kind, "non-string"),
+            ("added-legacy-only", added_kind, "legacy"),
+            ("removed-legacy-only", removed_kind, "legacy"),
+        ] {
+            let (backend, _) = OverlayBackend::wrap(
+                Arc::clone(store.backend()),
+                None,
+                Some(Arc::new(move |events| {
+                    if let Some(ev) = events
+                        .iter_mut()
+                        .rev()
+                        .find(|e| e.target == "cmd:fw-delta-ok" && e.kind == target_kind)
+                    {
+                        let obj = ev.payload.as_object_mut().unwrap();
+                        obj.remove("delta");
+                        match mode {
+                            "missing" => {}
+                            "non-string" => {
+                                obj.insert("delta".into(), json!([123]));
+                            }
+                            "legacy" => {
+                                let key = if target_kind == added_kind { "added" } else { "removed" };
+                                obj.insert(key.into(), json!(["status:running"]));
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                })),
+            );
+            let res = status
+                .execute(
+                    &make_ctx(backend, "cmd:fw-delta-ok", OP_FLYWHEEL_STATUS, DoorClass::Read),
+                    json!({}),
+                )
+                .await;
+            if !matches!(&res, Err(e) if e.code == E_APPROVAL_REQUIRED) {
+                failures.push(format!("synthetic {label} allowed: {res:?}"));
+            }
+        }
+
+        assert!(failures.is_empty(), "EC1 failures:\n{}", failures.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn flywheel_enforces_owner_min_approver_role_and_single_approval_node_read() {
+        let store = setup_store();
+        enable_multi_user_owner(&store, ALICE);
+        let control = resolve_handler(OP_FLYWHEEL_CONTROL);
+        let status = resolve_handler(OP_FLYWHEEL_STATUS);
+        let reset_params = json!({
+            "action": "reset_breaker",
+            "reason": "role floor check",
+            "unpark_canary_tasks": false,
+        });
+        let mut failures = Vec::new();
+
+        for (label, extra) in [
+            ("top-admin", json!({ "min_approver_role": "admin" })),
+            ("top-member", json!({ "min_approver_role": "member" })),
+            ("policy-admin", json!({ "approval_policy": { "min_approver_role": "admin" } })),
+            ("policy-member", json!({ "approval_policy": { "min_approver_role": "member" } })),
+            (
+                "shadowed-top-admin",
+                json!({
+                    "min_approver_role": "admin",
+                    "approval_policy": { "min_approver_role": "owner" }
+                }),
+            ),
+        ] {
+            let cmd_id = format!("cmd:fw-role-{label}");
+            let appr_id = format!("approval:fw-role-{label}");
+            commit_approval_with_extra(&store, &appr_id, &cmd_id, OP_FLYWHEEL_CONTROL, &reset_params, extra);
+            commit_cmd(
+                &store,
+                PEER_AGENT,
+                &cmd_id,
+                OP_FLYWHEEL_CONTROL,
+                DoorClass::OneWay,
+                reset_params.clone(),
+                Some(OneWayApproval {
+                    approval_ref: appr_id.clone(),
+                    approved_by: ALICE.into(),
+                    approved_at_ms: Some(store.now_ms()),
+                }),
+            );
+            let (backend, reads) = OverlayBackend::wrap(Arc::clone(store.backend()), None, None);
+            let res = control
+                .execute(
+                    &make_ctx(backend, &cmd_id, OP_FLYWHEEL_CONTROL, DoorClass::OneWay),
+                    reset_params.clone(),
+                )
+                .await;
+            let count = reads.lock().unwrap().get(&appr_id).copied().unwrap_or(0);
+            if !matches!(&res, Err(e) if e.code == E_APPROVAL_REQUIRED && e.message.contains("min_approver_role")) {
+                failures.push(format!("{label}: expected min_approver_role rejection, got {res:?}"));
+            }
+            if count != 1 {
+                failures.push(format!("{label}: expected 1 node_get for {appr_id}, got {count}"));
+            }
+        }
+
+        // Valid Owner-pinned approval reads lookup_id exactly once inside the handler.
+        let ok_cmd = "cmd:fw-single-read";
+        let ok_appr = "approval:fw-single-read";
+        commit_approval_with_extra(&store, ok_appr, ok_cmd, OP_FLYWHEEL_CONTROL, &reset_params, json!({}));
+        commit_cmd(
+            &store,
+            PEER_AGENT,
+            ok_cmd,
+            OP_FLYWHEEL_CONTROL,
+            DoorClass::OneWay,
+            reset_params.clone(),
+            Some(OneWayApproval {
+                approval_ref: ok_appr.into(),
+                approved_by: ALICE.into(),
+                approved_at_ms: Some(store.now_ms()),
+            }),
+        );
+        let (backend, reads) = OverlayBackend::wrap(Arc::clone(store.backend()), None, None);
+        let res = control
+            .execute(&make_ctx(backend, ok_cmd, OP_FLYWHEEL_CONTROL, DoorClass::OneWay), reset_params)
+            .await;
+        let count = reads.lock().unwrap().get(ok_appr).copied().unwrap_or(0);
+        if res.is_err() {
+            failures.push(format!("valid reset_breaker approval failed: {res:?}"));
+        }
+        if count != 1 {
+            failures.push(format!("valid reset_breaker approval expected 1 node_get, got {count}"));
+        }
+
+        // Self-executor flywheel.status elevated to OneWay requires Owner-pinned approval.
+        let self_cmd = "cmd:fw-self-oneway-downgrade";
+        let self_appr = "approval:fw-self-oneway-downgrade";
+        commit_approval_with_extra(
+            &store,
+            self_appr,
+            self_cmd,
+            OP_FLYWHEEL_STATUS,
+            &json!({}),
+            json!({ "min_approver_role": "member" }),
+        );
+        commit_cmd(
+            &store,
+            WORKER_FW,
+            self_cmd,
+            OP_FLYWHEEL_STATUS,
+            DoorClass::OneWay,
+            json!({}),
+            Some(OneWayApproval {
+                approval_ref: self_appr.into(),
+                approved_by: ALICE.into(),
+                approved_at_ms: Some(store.now_ms()),
+            }),
+        );
+        let self_res = status
+            .execute(
+                &make_ctx(Arc::clone(store.backend()), self_cmd, OP_FLYWHEEL_STATUS, DoorClass::OneWay),
+                json!({}),
+            )
+            .await;
+        if !matches!(&self_res, Err(e) if e.code == E_APPROVAL_REQUIRED && e.message.contains("min_approver_role")) {
+            failures.push(format!("self-executor OneWay flywheel.status bypassed Owner floor: {self_res:?}"));
+        }
+
+        assert!(failures.is_empty(), "EC2 failures:\n{}", failures.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn flywheel_rejects_tombstone_alias_and_provenance_tampering() {
+        let store = setup_store();
+        enable_multi_user_owner(&store, ALICE);
+        put_actor_node(&store, ALICE, &["actor", "human"]);
+        put_actor_node(&store, WORKER_FW, &["actor", "agent"]);
+        let status = resolve_handler(OP_FLYWHEEL_STATUS);
+        let mut failures = Vec::new();
+
+        commit_cmd(&store, ALICE, "cmd:fw-prov-alice", OP_FLYWHEEL_STATUS, DoorClass::Read, json!({}), None);
+        commit_cmd(&store, WORKER_FW, "cmd:fw-prov-self", OP_FLYWHEEL_STATUS, DoorClass::Read, json!({}), None);
+
+        // Deleted actor-node tombstone (deleted: true) fails closed for human and self-agent.
+        for (owner, cmd_id) in [(ALICE, "cmd:fw-prov-alice"), (WORKER_FW, "cmd:fw-prov-self")] {
+            let target = owner.to_string();
+            let (backend, _) = OverlayBackend::wrap(
+                Arc::clone(store.backend()),
+                Some(Arc::new(move |node| {
+                    if node.id == target {
+                        node.deleted = true;
+                    }
+                })),
+                None,
+            );
+            let res = status
+                .execute(&make_ctx(backend, cmd_id, OP_FLYWHEEL_STATUS, DoorClass::Read), json!({}))
+                .await;
+            if !matches!(&res, Err(e) if e.code == E_APPROVAL_REQUIRED && e.message.contains("disabled/revoked")) {
+                failures.push(format!("{owner} deleted tombstone allowed: {res:?}"));
+            }
+        }
+
+        // Revoked lowercase alias node fails closed for mixed-case owner.
+        put_store_member(&store, "human:Dana", "owner", "active");
+        put_actor_node(&store, "human:dana", &["actor", "status:revoked"]);
+        commit_cmd(&store, "human:Dana", "cmd:fw-alias-human", OP_FLYWHEEL_STATUS, DoorClass::Read, json!({}), None);
+        let alias_res = status
+            .execute(
+                &make_ctx(Arc::clone(store.backend()), "cmd:fw-alias-human", OP_FLYWHEEL_STATUS, DoorClass::Read),
+                json!({}),
+            )
+            .await;
+        if !matches!(&alias_res, Err(e) if e.code == E_APPROVAL_REQUIRED && e.message.contains("disabled/revoked")) {
+            failures.push(format!("revoked lowercase alias allowed: {alias_res:?}"));
+        }
+
+        // Post-claim client_op_id tampering fails closed.
+        let mut spec = AgentCommandSpec::new(
+            "cmd:fw-cid-tamper",
+            Handle::Agent("worker-fw".into()),
+            OP_FLYWHEEL_STATUS,
+            DoorClass::Read,
+        );
+        spec.client_op_id = Some("op-orig".into());
+        commit_cmd_spec(&store, ALICE, spec);
+        claim_cmd(&store, "cmd:fw-cid-tamper");
+        store
+            .backend()
+            .commit_with_meta(
+                WORKER_FW,
+                &[],
+                &[CommitOp::PatchNode {
+                    id: "cmd:fw-cid-tamper".into(),
+                    patch: json!({ "client_op_id": "op-tampered" }),
+                    actor: WORKER_FW.into(),
+                }],
+                &CommitMeta::default(),
+            )
+            .unwrap();
+        let cid_res = status
+            .execute(
+                &make_ctx(Arc::clone(store.backend()), "cmd:fw-cid-tamper", OP_FLYWHEEL_STATUS, DoorClass::Read),
+                json!({}),
+            )
+            .await;
+        if !matches!(&cid_res, Err(e) if e.code == E_APPROVAL_REQUIRED) {
+            failures.push(format!("client_op_id tamper allowed: {cid_res:?}"));
+        }
+
+        // cmd.door != ctx.door fails closed.
+        let door_res = status
+            .execute(
+                &make_ctx(Arc::clone(store.backend()), "cmd:fw-prov-alice", OP_FLYWHEEL_STATUS, DoorClass::TwoWay),
+                json!({}),
+            )
+            .await;
+        if !matches!(&door_res, Err(e) if e.code == E_APPROVAL_REQUIRED) {
+            failures.push(format!("cmd.door != ctx.door allowed: {door_res:?}"));
+        }
+
+        // body_omitted: true on NodePut event fails closed.
+        let (omitted_backend, _) = OverlayBackend::wrap(
+            Arc::clone(store.backend()),
+            None,
+            Some(Arc::new(|events| {
+                for ev in events.iter_mut() {
+                    if ev.target == "cmd:fw-prov-alice" && ev.kind == StoreEventKind::NodePut.as_str() {
+                        let obj = ev.payload.as_object_mut().unwrap();
+                        obj.remove("body");
+                        obj.insert("body_omitted".into(), json!(true));
+                    }
+                }
+            })),
+        );
+        let omitted_res = status
+            .execute(
+                &make_ctx(omitted_backend, "cmd:fw-prov-alice", OP_FLYWHEEL_STATUS, DoorClass::Read),
+                json!({}),
+            )
+            .await;
+        if !matches!(&omitted_res, Err(e) if e.code == E_APPROVAL_REQUIRED && e.message.contains("body_omitted")) {
+            failures.push(format!("body_omitted=true allowed: {omitted_res:?}"));
+        }
+
+        // Executed params diverging from stored cmd.params fail closed.
+        let params_res = status
+            .execute(
+                &make_ctx(Arc::clone(store.backend()), "cmd:fw-prov-alice", OP_FLYWHEEL_STATUS, DoorClass::Read),
+                json!({ "extra": true }),
+            )
+            .await;
+        if !matches!(&params_res, Err(e) if e.code == E_APPROVAL_REQUIRED) {
+            failures.push(format!("diverged params allowed: {params_res:?}"));
+        }
+
+        assert!(failures.is_empty(), "EC3 failures:\n{}", failures.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn flywheel_enforces_uniform_store_roster_and_strips_caller_principal_after_verify() {
+        let status = resolve_handler(OP_FLYWHEEL_STATUS);
+        let control = resolve_handler(OP_FLYWHEEL_CONTROL);
+        let mut failures = Vec::new();
+
+        // Empty roster (S = 0): unrostered human:owner, human:OWNER, and untagged human fail closed;
+        // non-default role:owner actor-node tag fallback succeeds.
+        let empty = setup_store();
+        put_actor_node(&empty, "human:tagged", &["actor", "role:owner"]);
+        put_actor_node(&empty, DEFAULT_HUMAN_PRINCIPAL, &["actor", "role:owner"]);
+        for (owner, cmd_id, want_ok) in [
+            (DEFAULT_HUMAN_PRINCIPAL, "cmd:fw-empty-owner", false),
+            ("human:OWNER", "cmd:fw-empty-upper", false),
+            (ALICE, "cmd:fw-empty-alice", false),
+            ("human:tagged", "cmd:fw-empty-tagged", true),
+        ] {
+            commit_cmd(&empty, owner, cmd_id, OP_FLYWHEEL_STATUS, DoorClass::Read, json!({}), None);
+            let res = status
+                .execute(
+                    &make_ctx(Arc::clone(empty.backend()), cmd_id, OP_FLYWHEEL_STATUS, DoorClass::Read),
+                    json!({}),
+                )
+                .await;
+            let ok = if want_ok {
+                res.is_ok()
+            } else {
+                matches!(&res, Err(e) if e.code == E_APPROVAL_REQUIRED)
+            };
+            if !ok {
+                failures.push(format!("empty roster {owner} want_ok={want_ok}: {res:?}"));
+            }
+        }
+
+        // Enabled policy:rbac roster is honored when store_members is empty.
+        let rbac_store = setup_store();
+        rbac_store
+            .backend()
+            .commit_with_meta(
+                "store",
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(POLICY_RBAC.into()),
+                    tags: vec!["policy".into()],
+                    owner: "store".into(),
+                    body: json!({
+                        "enabled": true,
+                        "roster": {
+                            "owners": ["human:carol"],
+                            "members": { "human:bob": "member" }
+                        }
+                    }),
+                }],
+                &CommitMeta::default(),
+            )
+            .unwrap();
+        for (owner, cmd_id, want_ok) in [
+            ("human:carol", "cmd:fw-rbac-carol", true),
+            ("human:bob", "cmd:fw-rbac-bob", false),
+            (ALICE, "cmd:fw-rbac-alice", false),
+        ] {
+            commit_cmd(&rbac_store, owner, cmd_id, OP_FLYWHEEL_STATUS, DoorClass::Read, json!({}), None);
+            let res = status
+                .execute(
+                    &make_ctx(Arc::clone(rbac_store.backend()), cmd_id, OP_FLYWHEEL_STATUS, DoorClass::Read),
+                    json!({}),
+                )
+                .await;
+            let ok = if want_ok {
+                res.is_ok()
+            } else {
+                matches!(&res, Err(e) if e.code == E_APPROVAL_REQUIRED)
+            };
+            if !ok {
+                failures.push(format!("policy:rbac {owner} want_ok={want_ok}: {res:?}"));
+            }
+        }
+
+        // Populated store_members: exact rostered human:owner succeeds (0 policy:rbac reads);
+        // human:OWNER fails closed; revoked row without actor-node tag reports
+        // "not an active Store Owner".
+        let rostered = setup_store();
+        put_store_member(&rostered, DEFAULT_HUMAN_PRINCIPAL, "owner", "active");
+        put_store_member(&rostered, "human:OWNER", "owner", "active");
+        put_store_member(&rostered, MALLORY, "owner", "revoked");
+        put_store_member(&rostered, ALICE, "owner", "active");
+        commit_cmd(&rostered, DEFAULT_HUMAN_PRINCIPAL, "cmd:fw-sm-owner", OP_FLYWHEEL_STATUS, DoorClass::Read, json!({}), None);
+        let (backend, reads) = OverlayBackend::wrap(Arc::clone(rostered.backend()), None, None);
+        let owner_res = status
+            .execute(&make_ctx(backend, "cmd:fw-sm-owner", OP_FLYWHEEL_STATUS, DoorClass::Read), json!({}))
+            .await;
+        if owner_res.is_err() {
+            failures.push(format!("rostered human:owner failed: {owner_res:?}"));
+        }
+        if reads.lock().unwrap().get(POLICY_RBAC).copied().unwrap_or(0) != 0 {
+            failures.push("rostered human:owner unexpectedly read policy:rbac".into());
+        }
+        for (owner, cmd_id) in [
+            ("human:OWNER", "cmd:fw-sm-upper"),
+            (MALLORY, "cmd:fw-sm-revoked"),
+        ] {
+            commit_cmd(&rostered, owner, cmd_id, OP_FLYWHEEL_STATUS, DoorClass::Read, json!({}), None);
+            let res = status
+                .execute(
+                    &make_ctx(Arc::clone(rostered.backend()), cmd_id, OP_FLYWHEEL_STATUS, DoorClass::Read),
+                    json!({}),
+                )
+                .await;
+            if !matches!(&res, Err(e) if e.code == E_APPROVAL_REQUIRED && e.message.contains("not an active Store Owner")) {
+                failures.push(format!("rostered {owner}: expected not an active Store Owner, got {res:?}"));
+            }
+        }
+
+        // caller_principal is verified as part of raw &params (both provenance and OneWay
+        // params_sha256) and stripped before ControlReq deserialization / caller attribution.
+        let raw_pause = json!({
+            "action": "pause_dispatch",
+            "reason": "raw-params check",
+            "caller_principal": MALLORY,
+        });
+        let stripped_pause = json!({
+            "action": "pause_dispatch",
+            "reason": "raw-params check",
+        });
+        commit_cmd(&rostered, ALICE, "cmd:fw-strip-tw", OP_FLYWHEEL_CONTROL, DoorClass::TwoWay, raw_pause.clone(), None);
+        let mismatch_res = control
+            .execute(
+                &make_ctx(Arc::clone(rostered.backend()), "cmd:fw-strip-tw", OP_FLYWHEEL_CONTROL, DoorClass::TwoWay),
+                stripped_pause.clone(),
+            )
+            .await;
+        if !matches!(&mismatch_res, Err(e) if e.code == E_APPROVAL_REQUIRED) {
+            failures.push(format!("pre-stripped params mismatch allowed: {mismatch_res:?}"));
+        }
+        let ok_pause = control
+            .execute(
+                &make_ctx(Arc::clone(rostered.backend()), "cmd:fw-strip-tw", OP_FLYWHEEL_CONTROL, DoorClass::TwoWay),
+                raw_pause.clone(),
+            )
+            .await;
+        if ok_pause.is_err() {
+            failures.push(format!("raw pause_dispatch with caller_principal failed: {ok_pause:?}"));
+        } else {
+            let pause_node = rostered.node_get("policy:swarm.task_dispatch.pause").unwrap().unwrap();
+            if pause_node.body.get("updated_by").and_then(Value::as_str) != Some(ALICE) {
+                failures.push(format!("expected updated_by={ALICE}, got {:?}", pause_node.body));
+            }
+        }
+
+        let raw_reset = json!({
+            "action": "reset_breaker",
+            "reason": "raw-sha check",
+            "unpark_canary_tasks": false,
+            "caller_principal": MALLORY,
+        });
+        let stripped_reset = json!({
+            "action": "reset_breaker",
+            "reason": "raw-sha check",
+            "unpark_canary_tasks": false,
+        });
+        commit_approval_with_extra(
+            &rostered,
+            "approval:fw-strip-bad",
+            "cmd:fw-strip-bad",
+            OP_FLYWHEEL_CONTROL,
+            &stripped_reset,
+            json!({}),
+        );
+        commit_cmd(
+            &rostered,
+            PEER_AGENT,
+            "cmd:fw-strip-bad",
+            OP_FLYWHEEL_CONTROL,
+            DoorClass::OneWay,
+            raw_reset.clone(),
+            Some(OneWayApproval {
+                approval_ref: "approval:fw-strip-bad".into(),
+                approved_by: ALICE.into(),
+                approved_at_ms: Some(rostered.now_ms()),
+            }),
+        );
+        let bad_sha = control
+            .execute(
+                &make_ctx(Arc::clone(rostered.backend()), "cmd:fw-strip-bad", OP_FLYWHEEL_CONTROL, DoorClass::OneWay),
+                raw_reset.clone(),
+            )
+            .await;
+        if !matches!(&bad_sha, Err(e) if e.code == E_APPROVAL_REQUIRED && e.message.contains("params_sha256")) {
+            failures.push(format!("approval pinned to stripped params allowed: {bad_sha:?}"));
+        }
+        commit_approval_with_extra(
+            &rostered,
+            "approval:fw-strip-ok",
+            "cmd:fw-strip-ok",
+            OP_FLYWHEEL_CONTROL,
+            &raw_reset,
+            json!({}),
+        );
+        commit_cmd(
+            &rostered,
+            PEER_AGENT,
+            "cmd:fw-strip-ok",
+            OP_FLYWHEEL_CONTROL,
+            DoorClass::OneWay,
+            raw_reset.clone(),
+            Some(OneWayApproval {
+                approval_ref: "approval:fw-strip-ok".into(),
+                approved_by: ALICE.into(),
+                approved_at_ms: Some(rostered.now_ms()),
+            }),
+        );
+        let ok_sha = control
+            .execute(
+                &make_ctx(Arc::clone(rostered.backend()), "cmd:fw-strip-ok", OP_FLYWHEEL_CONTROL, DoorClass::OneWay),
+                raw_reset,
+            )
+            .await;
+        if ok_sha.is_err() {
+            failures.push(format!("approval pinned to raw params failed: {ok_sha:?}"));
+        }
+
+        assert!(failures.is_empty(), "EC4 failures:\n{}", failures.join("\n"));
     }
 }

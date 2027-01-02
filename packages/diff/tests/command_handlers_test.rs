@@ -967,3 +967,904 @@ async fn diff_rejects_path_traversal_symlink_escape_and_disallowed_workspace_roo
     }
     assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "secret\n");
 }
+
+mod provenance_regressions {
+    use super::*;
+    use impromptu_core::state::{
+        CommandContext, CommandHandler, CommitError, CommitResult, Node, OpCompletion,
+        OpReserveResult, OpStatusRecord, StoreBackend, StoreEvent, StoreEventKind, StoreRead,
+        StoreReadResult, StoreSubscription, TableSchema, DEFAULT_HUMAN_PRINCIPAL, POLICY_RBAC,
+    };
+    use std::sync::Mutex;
+
+    type NodeMutator = Arc<dyn Fn(&mut Node) + Send + Sync>;
+    type EventMutator = Arc<dyn Fn(&mut Vec<StoreEvent>) + Send + Sync>;
+    type NodeReadCounts = Arc<Mutex<BTreeMap<String, usize>>>;
+
+    struct OverlayBackend {
+        inner: Arc<dyn StoreBackend>,
+        node_reads: NodeReadCounts,
+        node_mutator: Option<NodeMutator>,
+        event_mutator: Option<EventMutator>,
+    }
+
+    impl OverlayBackend {
+        fn wrap(
+            inner: Arc<dyn StoreBackend>,
+            node_mutator: Option<NodeMutator>,
+            event_mutator: Option<EventMutator>,
+        ) -> (Arc<dyn StoreBackend>, NodeReadCounts) {
+            let node_reads = Arc::new(Mutex::new(BTreeMap::new()));
+            let backend: Arc<dyn StoreBackend> = Arc::new(Self {
+                inner,
+                node_reads: Arc::clone(&node_reads),
+                node_mutator,
+                event_mutator,
+            });
+            (backend, node_reads)
+        }
+    }
+
+    impl StoreBackend for OverlayBackend {
+        fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+            self.inner.ensure_table(schema)
+        }
+        fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+            self.inner.ensure_table_spec(spec)
+        }
+        fn commit(
+            &self,
+            preconditions: &[Precondition],
+            ops: &[CommitOp],
+        ) -> Result<CommitResult, CommitError> {
+            self.inner.commit(preconditions, ops)
+        }
+        fn commit_with_meta(
+            &self,
+            caller: &str,
+            preconditions: &[Precondition],
+            ops: &[CommitOp],
+            meta: &CommitMeta,
+        ) -> Result<CommitResult, CommitError> {
+            self.inner.commit_with_meta(caller, preconditions, ops, meta)
+        }
+        fn lookup_commit_dedupe(
+            &self,
+            caller: &str,
+            client_op_id: &str,
+            request_hash: &str,
+        ) -> Result<Option<CommitResult>, CommitError> {
+            self.inner.lookup_commit_dedupe(caller, client_op_id, request_hash)
+        }
+        fn reserve_op(
+            &self,
+            caller: &str,
+            client_op_id: &str,
+            boot_id: &str,
+            request_hash: &str,
+        ) -> Result<OpReserveResult, CommitError> {
+            self.inner.reserve_op(caller, client_op_id, boot_id, request_hash)
+        }
+        fn renew_op(
+            &self,
+            caller: &str,
+            client_op_id: &str,
+            boot_id: &str,
+        ) -> Result<OpStatusRecord, CommitError> {
+            self.inner.renew_op(caller, client_op_id, boot_id)
+        }
+        fn complete_op(
+            &self,
+            caller: &str,
+            client_op_id: &str,
+            boot_id: &str,
+            completion: OpCompletion,
+        ) -> Result<OpStatusRecord, CommitError> {
+            self.inner.complete_op(caller, client_op_id, boot_id, completion)
+        }
+        fn fail_op_unknown(
+            &self,
+            caller: &str,
+            client_op_id: &str,
+            boot_id: &str,
+        ) -> Result<Option<OpStatusRecord>, CommitError> {
+            self.inner.fail_op_unknown(caller, client_op_id, boot_id)
+        }
+        fn op_status(
+            &self,
+            caller: &str,
+            client_op_id: &str,
+            current_boot_id: &str,
+        ) -> Result<Option<OpStatusRecord>, String> {
+            self.inner.op_status(caller, client_op_id, current_boot_id)
+        }
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            if let StoreRead::Node { ref id } = req {
+                *self.node_reads.lock().unwrap().entry(id.clone()).or_insert(0) += 1;
+            }
+            let mut res = self.inner.read(req)?;
+            match &mut res {
+                StoreReadResult::Node(Some(node)) => {
+                    if let Some(ref f) = self.node_mutator {
+                        f(node);
+                    }
+                }
+                StoreReadResult::Events(events) => {
+                    if let Some(ref f) = self.event_mutator {
+                        f(events);
+                    }
+                }
+                _ => {}
+            }
+            Ok(res)
+        }
+        fn try_read_table_spec(
+            &self,
+            spec: &TableSpec,
+            req: StoreRead,
+        ) -> Result<Option<StoreReadResult>, String> {
+            self.inner.try_read_table_spec(spec, req)
+        }
+        fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+            self.inner.subscribe(handles)
+        }
+        fn subscribe_all(&self) -> StoreSubscription {
+            self.inner.subscribe_all()
+        }
+        fn now_ms(&self) -> i64 {
+            self.inner.now_ms()
+        }
+    }
+
+    fn resolve_handler(runtime: Arc<DiffCommandRuntime>, op: &str) -> Arc<dyn CommandHandler> {
+        let mut reg = DefaultCommandHandlerRegistry::new();
+        register_diff_command_handlers(&mut reg, runtime).expect("register diff handlers");
+        reg.resolve(op).expect("resolve handler")
+    }
+
+    fn make_ctx(
+        backend: Arc<dyn StoreBackend>,
+        cmd_id: &str,
+        op: &str,
+        door: DoorClass,
+    ) -> CommandContext {
+        let now_ms = backend.now_ms();
+        CommandContext {
+            store_id: "primary".into(),
+            store: backend,
+            agent_id: None,
+            agent_name: "worker-a".into(),
+            agent_principal: WORKER_A.into(),
+            role: Some("worker".into()),
+            boot_id: "boot-diff-prov".into(),
+            command_id: cmd_id.into(),
+            op: op.into(),
+            door,
+            fencing_token: 1,
+            client_op_id: None,
+            cancellation: CancellationToken::new(),
+            now_ms,
+        }
+    }
+
+    fn put_store_member(store: &Store, principal: &str, role: &str, status: &str) {
+        store
+            .backend()
+            .ensure_table_spec(&TableSpec {
+                name: "store_members".into(),
+                primary_key: "principal".into(),
+                columns: vec![
+                    ColSpec::new("principal", ColType::Text),
+                    ColSpec::new("role", ColType::Text),
+                    ColSpec::new("status", ColType::Text),
+                ],
+                indexes: vec![],
+                versioned: true,
+            })
+            .expect("ensure store_members");
+        store
+            .backend()
+            .commit_with_meta(
+                "store",
+                &[],
+                &[CommitOp::TablePut {
+                    table: "store_members".into(),
+                    pk: SqlVal::Text(principal.into()),
+                    values: BTreeMap::from([
+                        ("principal".into(), SqlVal::Text(principal.into())),
+                        ("role".into(), SqlVal::Text(role.into())),
+                        ("status".into(), SqlVal::Text(status.into())),
+                    ]),
+                    actor: "store".into(),
+                    silent: false,
+                }],
+                &CommitMeta::default(),
+            )
+            .expect("seed store_members row");
+    }
+
+    fn put_actor_node(store: &Store, principal: &str, tags: &[&str]) {
+        store
+            .backend()
+            .commit_with_meta(
+                "store",
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(principal.into()),
+                    tags: tags.iter().map(|t| (*t).to_string()).collect(),
+                    owner: "store".into(),
+                    body: json!({}),
+                }],
+                &CommitMeta::default(),
+            )
+            .expect("seed actor node");
+    }
+
+    fn claim_cmd(store: &Store, cmd_id: &str) {
+        store
+            .backend()
+            .commit_with_meta(
+                WORKER_A,
+                &[],
+                &[
+                    CommitOp::RemoveTags {
+                        id: cmd_id.into(),
+                        tags: vec!["status:queued".into()],
+                        actor: WORKER_A.into(),
+                    },
+                    CommitOp::AddTags {
+                        id: cmd_id.into(),
+                        tags: vec!["status:claimed".into()],
+                        actor: WORKER_A.into(),
+                    },
+                    CommitOp::PatchNode {
+                        id: cmd_id.into(),
+                        patch: json!({ "claimed_by": WORKER_A, "fencing_token": 1 }),
+                        actor: WORKER_A.into(),
+                    },
+                ],
+                &CommitMeta::default(),
+            )
+            .expect("claim command");
+    }
+
+    fn commit_approval_with_extra(
+        store: &Store,
+        approval_id: &str,
+        cmd_id: &str,
+        op: &str,
+        params: &Value,
+        extra: Value,
+    ) {
+        let mut body = json!({
+            "command_id": cmd_id,
+            "op": op,
+            "params_sha256": sha256_hex_json(params),
+            "verdict": "approve",
+            "expires_at_ms": store.now_ms() + 60_000,
+        });
+        if let Some(map) = extra.as_object() {
+            for (k, v) in map {
+                body.as_object_mut().unwrap().insert(k.clone(), v.clone());
+            }
+        }
+        store
+            .backend()
+            .commit_with_meta(
+                ALICE,
+                &[Precondition::NodeVersion {
+                    id: approval_id.into(),
+                    expected: 0,
+                }],
+                &[CommitOp::PutNode {
+                    id: Some(approval_id.into()),
+                    tags: vec!["approval".into(), "status:approved".into()],
+                    owner: ALICE.into(),
+                    body,
+                }],
+                &CommitMeta::default(),
+            )
+            .expect("commit approval node");
+    }
+
+    #[tokio::test]
+    async fn diff_rejects_post_claim_non_status_and_malformed_tag_deltas() {
+        let store = setup_store();
+        enable_multi_user_owner(&store, ALICE);
+        let status = resolve_handler(Arc::new(DiffCommandRuntime::default()), OP_DIFF_STATUS);
+        let mut failures = Vec::new();
+
+        // Valid post-claim status:* tag transitions succeed.
+        commit_cmd(&store, ALICE, "cmd:diff-delta-ok", OP_DIFF_STATUS, DoorClass::Read, json!({}), None);
+        claim_cmd(&store, "cmd:diff-delta-ok");
+        store
+            .backend()
+            .commit_with_meta(
+                WORKER_A,
+                &[],
+                &[
+                    CommitOp::RemoveTags {
+                        id: "cmd:diff-delta-ok".into(),
+                        tags: vec!["status:claimed".into()],
+                        actor: WORKER_A.into(),
+                    },
+                    CommitOp::AddTags {
+                        id: "cmd:diff-delta-ok".into(),
+                        tags: vec!["status:running".into()],
+                        actor: WORKER_A.into(),
+                    },
+                ],
+                &CommitMeta::default(),
+            )
+            .unwrap();
+        let ok_res = status
+            .execute(
+                &make_ctx(Arc::clone(store.backend()), "cmd:diff-delta-ok", OP_DIFF_STATUS, DoorClass::Read),
+                json!({}),
+            )
+            .await;
+        if ok_res.is_err() {
+            failures.push(format!("valid status transition failed: {ok_res:?}"));
+        }
+
+        // Real executor AddTags adding a non-status:* tag after claim fails closed.
+        commit_cmd(&store, ALICE, "cmd:diff-delta-add", OP_DIFF_STATUS, DoorClass::Read, json!({}), None);
+        claim_cmd(&store, "cmd:diff-delta-add");
+        store
+            .backend()
+            .commit_with_meta(
+                WORKER_A,
+                &[],
+                &[CommitOp::AddTags {
+                    id: "cmd:diff-delta-add".into(),
+                    tags: vec!["scope:elevated".into()],
+                    actor: WORKER_A.into(),
+                }],
+                &CommitMeta::default(),
+            )
+            .unwrap();
+        let add_res = status
+            .execute(
+                &make_ctx(Arc::clone(store.backend()), "cmd:diff-delta-add", OP_DIFF_STATUS, DoorClass::Read),
+                json!({}),
+            )
+            .await;
+        if !matches!(&add_res, Err(e) if e.code == E_APPROVAL_REQUIRED) {
+            failures.push(format!("real post-claim AddTags allowed: {add_res:?}"));
+        }
+
+        // Real executor RemoveTags removing a non-status:* tag after claim fails closed.
+        let rm_spec = AgentCommandSpec::new(
+            "cmd:diff-delta-rm",
+            Handle::Agent("worker-a".into()),
+            OP_DIFF_STATUS,
+            DoorClass::Read,
+        );
+        let mut rm_ops = rm_spec.to_commit_ops(ALICE).unwrap();
+        if let CommitOp::PutNode { ref mut tags, .. } = rm_ops[0] {
+            tags.push("label:keep".into());
+        }
+        store
+            .backend()
+            .commit_with_meta(ALICE, &[], &rm_ops, &CommitMeta::default())
+            .unwrap();
+        claim_cmd(&store, "cmd:diff-delta-rm");
+        store
+            .backend()
+            .commit_with_meta(
+                WORKER_A,
+                &[],
+                &[CommitOp::RemoveTags {
+                    id: "cmd:diff-delta-rm".into(),
+                    tags: vec!["label:keep".into()],
+                    actor: WORKER_A.into(),
+                }],
+                &CommitMeta::default(),
+            )
+            .unwrap();
+        let rm_res = status
+            .execute(
+                &make_ctx(Arc::clone(store.backend()), "cmd:diff-delta-rm", OP_DIFF_STATUS, DoorClass::Read),
+                json!({}),
+            )
+            .await;
+        if !matches!(&rm_res, Err(e) if e.code == E_APPROVAL_REQUIRED && e.message.contains("non-status tags")) {
+            failures.push(format!("real post-claim RemoveTags allowed: {rm_res:?}"));
+        }
+
+        // Synthetic NodeTagsAdded / NodeTagsRemoved with missing, non-string, or legacy-only
+        // "added"/"removed" payloads fail closed.
+        let added_kind = StoreEventKind::NodeTagsAdded.as_str();
+        let removed_kind = StoreEventKind::NodeTagsRemoved.as_str();
+        for (label, target_kind, mode) in [
+            ("added-missing", added_kind, "missing"),
+            ("removed-missing", removed_kind, "missing"),
+            ("added-non-string", added_kind, "non-string"),
+            ("removed-non-string", removed_kind, "non-string"),
+            ("added-legacy-only", added_kind, "legacy"),
+            ("removed-legacy-only", removed_kind, "legacy"),
+        ] {
+            let (backend, _) = OverlayBackend::wrap(
+                Arc::clone(store.backend()),
+                None,
+                Some(Arc::new(move |events| {
+                    if let Some(ev) = events
+                        .iter_mut()
+                        .rev()
+                        .find(|e| e.target == "cmd:diff-delta-ok" && e.kind == target_kind)
+                    {
+                        let obj = ev.payload.as_object_mut().unwrap();
+                        obj.remove("delta");
+                        match mode {
+                            "missing" => {}
+                            "non-string" => {
+                                obj.insert("delta".into(), json!([123]));
+                            }
+                            "legacy" => {
+                                let key = if target_kind == added_kind { "added" } else { "removed" };
+                                obj.insert(key.into(), json!(["status:running"]));
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                })),
+            );
+            let res = status
+                .execute(
+                    &make_ctx(backend, "cmd:diff-delta-ok", OP_DIFF_STATUS, DoorClass::Read),
+                    json!({}),
+                )
+                .await;
+            if !matches!(&res, Err(e) if e.code == E_APPROVAL_REQUIRED) {
+                failures.push(format!("synthetic {label} allowed: {res:?}"));
+            }
+        }
+
+        assert!(failures.is_empty(), "EC1 failures:\n{}", failures.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn diff_enforces_owner_min_approver_role_and_single_approval_node_read() {
+        let store = setup_store();
+        enable_multi_user_owner(&store, ALICE);
+        let rt = Arc::new(DiffCommandRuntime::default());
+        let revert = resolve_handler(Arc::clone(&rt), OP_DIFF_REVERT);
+        let status = resolve_handler(rt, OP_DIFF_STATUS);
+        // Empty params reach E_INVALID_COMMAND immediately after approval verification (no git needed).
+        let revert_params = json!({});
+        let mut failures = Vec::new();
+
+        for (label, extra) in [
+            ("top-admin", json!({ "min_approver_role": "admin" })),
+            ("top-member", json!({ "min_approver_role": "member" })),
+            ("policy-admin", json!({ "approval_policy": { "min_approver_role": "admin" } })),
+            ("policy-member", json!({ "approval_policy": { "min_approver_role": "member" } })),
+            (
+                "shadowed-top-admin",
+                json!({
+                    "min_approver_role": "admin",
+                    "approval_policy": { "min_approver_role": "owner" }
+                }),
+            ),
+        ] {
+            let cmd_id = format!("cmd:diff-role-{label}");
+            let appr_id = format!("approval:diff-role-{label}");
+            commit_approval_with_extra(&store, &appr_id, &cmd_id, OP_DIFF_REVERT, &revert_params, extra);
+            commit_cmd(
+                &store,
+                WORKER_A,
+                &cmd_id,
+                OP_DIFF_REVERT,
+                DoorClass::OneWay,
+                revert_params.clone(),
+                Some(OneWayApproval {
+                    approval_ref: appr_id.clone(),
+                    approved_by: ALICE.into(),
+                    approved_at_ms: Some(store.now_ms()),
+                }),
+            );
+            let (backend, reads) = OverlayBackend::wrap(Arc::clone(store.backend()), None, None);
+            let res = revert
+                .execute(&make_ctx(backend, &cmd_id, OP_DIFF_REVERT, DoorClass::OneWay), revert_params.clone())
+                .await;
+            let count = reads.lock().unwrap().get(&appr_id).copied().unwrap_or(0);
+            if !matches!(&res, Err(e) if e.code == E_APPROVAL_REQUIRED && e.message.contains("min_approver_role")) {
+                failures.push(format!("{label}: expected min_approver_role rejection, got {res:?}"));
+            }
+            if count != 1 {
+                failures.push(format!("{label}: expected 1 node_get for {appr_id}, got {count}"));
+            }
+        }
+
+        // Valid Owner-pinned approval reads lookup_id exactly once inside the handler.
+        let ok_cmd = "cmd:diff-single-read";
+        let ok_appr = "approval:diff-single-read";
+        commit_approval_with_extra(&store, ok_appr, ok_cmd, OP_DIFF_REVERT, &revert_params, json!({}));
+        commit_cmd(
+            &store,
+            WORKER_A,
+            ok_cmd,
+            OP_DIFF_REVERT,
+            DoorClass::OneWay,
+            revert_params.clone(),
+            Some(OneWayApproval {
+                approval_ref: ok_appr.into(),
+                approved_by: ALICE.into(),
+                approved_at_ms: Some(store.now_ms()),
+            }),
+        );
+        let (backend, reads) = OverlayBackend::wrap(Arc::clone(store.backend()), None, None);
+        let res = revert
+            .execute(&make_ctx(backend, ok_cmd, OP_DIFF_REVERT, DoorClass::OneWay), revert_params)
+            .await;
+        let count = reads.lock().unwrap().get(ok_appr).copied().unwrap_or(0);
+        if !matches!(&res, Err(e) if e.code == E_INVALID_COMMAND && e.message.contains("repo_root")) {
+            failures.push(format!("valid revert approval did not reach param check: {res:?}"));
+        }
+        if count != 1 {
+            failures.push(format!("valid revert approval expected 1 node_get, got {count}"));
+        }
+
+        // Agent-owned non-revert command elevated to OneWay cannot bypass Owner approval pinning.
+        let elev_cmd = "cmd:diff-status-oneway-downgrade";
+        let elev_appr = "approval:diff-status-oneway-downgrade";
+        commit_approval_with_extra(
+            &store,
+            elev_appr,
+            elev_cmd,
+            OP_DIFF_STATUS,
+            &json!({}),
+            json!({ "min_approver_role": "member" }),
+        );
+        commit_cmd(
+            &store,
+            WORKER_A,
+            elev_cmd,
+            OP_DIFF_STATUS,
+            DoorClass::OneWay,
+            json!({}),
+            Some(OneWayApproval {
+                approval_ref: elev_appr.into(),
+                approved_by: ALICE.into(),
+                approved_at_ms: Some(store.now_ms()),
+            }),
+        );
+        let elev_res = status
+            .execute(
+                &make_ctx(Arc::clone(store.backend()), elev_cmd, OP_DIFF_STATUS, DoorClass::OneWay),
+                json!({}),
+            )
+            .await;
+        if !matches!(&elev_res, Err(e) if e.code == E_APPROVAL_REQUIRED && e.message.contains("min_approver_role")) {
+            failures.push(format!("elevated OneWay diff.status bypassed Owner floor: {elev_res:?}"));
+        }
+
+        assert!(failures.is_empty(), "EC2 failures:\n{}", failures.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn diff_rejects_raw_revocation_tombstone_alias_and_provenance_tampering() {
+        let store = setup_store();
+        enable_multi_user_owner(&store, ALICE);
+        put_actor_node(&store, ALICE, &["actor", "human"]);
+        put_actor_node(&store, WORKER_A, &["actor", "agent"]);
+        let status = resolve_handler(Arc::new(DiffCommandRuntime::default()), OP_DIFF_STATUS);
+        let mut failures = Vec::new();
+
+        commit_cmd(&store, ALICE, "cmd:diff-rev-alice", OP_DIFF_STATUS, DoorClass::Read, json!({}), None);
+        commit_cmd(&store, WORKER_A, "cmd:diff-rev-agent", OP_DIFF_STATUS, DoorClass::Read, json!({}), None);
+
+        for (owner, cmd_id) in [(ALICE, "cmd:diff-rev-alice"), (WORKER_A, "cmd:diff-rev-agent")] {
+            for raw_tag in [" DISABLED ", " ROLE:REVOKED ", "status:revoked", "revoked", "status:disabled"] {
+                let target = owner.to_string();
+                let tag = raw_tag.to_string();
+                let (backend, _) = OverlayBackend::wrap(
+                    Arc::clone(store.backend()),
+                    Some(Arc::new(move |node| {
+                        if node.id == target {
+                            node.tags.push(tag.clone());
+                        }
+                    })),
+                    None,
+                );
+                let res = status
+                    .execute(&make_ctx(backend, cmd_id, OP_DIFF_STATUS, DoorClass::Read), json!({}))
+                    .await;
+                if !matches!(&res, Err(e) if e.code == E_APPROVAL_REQUIRED && e.message.contains("disabled/revoked")) {
+                    failures.push(format!("{owner} tag={raw_tag:?} allowed: {res:?}"));
+                }
+            }
+
+            // Deleted actor-node tombstone (deleted: true) fails closed.
+            let target = owner.to_string();
+            let (backend, _) = OverlayBackend::wrap(
+                Arc::clone(store.backend()),
+                Some(Arc::new(move |node| {
+                    if node.id == target {
+                        node.deleted = true;
+                    }
+                })),
+                None,
+            );
+            let res = status
+                .execute(&make_ctx(backend, cmd_id, OP_DIFF_STATUS, DoorClass::Read), json!({}))
+                .await;
+            if !matches!(&res, Err(e) if e.code == E_APPROVAL_REQUIRED && e.message.contains("disabled/revoked")) {
+                failures.push(format!("{owner} deleted tombstone allowed: {res:?}"));
+            }
+        }
+
+        // Revoked lowercase alias node fails closed for mixed-case human and agent owners.
+        put_store_member(&store, "human:Dana", "owner", "active");
+        put_actor_node(&store, "human:dana", &["actor", "status:revoked"]);
+        put_actor_node(&store, "agent:worker-mixed", &["actor", "disabled"]);
+        for (owner, cmd_id) in [
+            ("human:Dana", "cmd:diff-alias-human"),
+            ("agent:Worker-Mixed", "cmd:diff-alias-agent"),
+        ] {
+            commit_cmd(&store, owner, cmd_id, OP_DIFF_STATUS, DoorClass::Read, json!({}), None);
+            let res = status
+                .execute(
+                    &make_ctx(Arc::clone(store.backend()), cmd_id, OP_DIFF_STATUS, DoorClass::Read),
+                    json!({}),
+                )
+                .await;
+            if !matches!(&res, Err(e) if e.code == E_APPROVAL_REQUIRED && e.message.contains("disabled/revoked")) {
+                failures.push(format!("{owner} revoked lowercase alias allowed: {res:?}"));
+            }
+        }
+
+        // Post-claim client_op_id tampering fails closed.
+        let mut spec = AgentCommandSpec::new(
+            "cmd:diff-cid-tamper",
+            Handle::Agent("worker-a".into()),
+            OP_DIFF_STATUS,
+            DoorClass::Read,
+        );
+        spec.client_op_id = Some("op-orig".into());
+        store
+            .backend()
+            .commit_with_meta(ALICE, &[], &spec.to_commit_ops(ALICE).unwrap(), &CommitMeta::default())
+            .unwrap();
+        claim_cmd(&store, "cmd:diff-cid-tamper");
+        store
+            .backend()
+            .commit_with_meta(
+                WORKER_A,
+                &[],
+                &[CommitOp::PatchNode {
+                    id: "cmd:diff-cid-tamper".into(),
+                    patch: json!({ "client_op_id": "op-tampered" }),
+                    actor: WORKER_A.into(),
+                }],
+                &CommitMeta::default(),
+            )
+            .unwrap();
+        let cid_res = status
+            .execute(
+                &make_ctx(Arc::clone(store.backend()), "cmd:diff-cid-tamper", OP_DIFF_STATUS, DoorClass::Read),
+                json!({}),
+            )
+            .await;
+        if !matches!(&cid_res, Err(e) if e.code == E_APPROVAL_REQUIRED) {
+            failures.push(format!("client_op_id tamper allowed: {cid_res:?}"));
+        }
+
+        // cmd.door != ctx.door fails closed.
+        let door_res = status
+            .execute(
+                &make_ctx(Arc::clone(store.backend()), "cmd:diff-rev-alice", OP_DIFF_STATUS, DoorClass::TwoWay),
+                json!({}),
+            )
+            .await;
+        if !matches!(&door_res, Err(e) if e.code == E_APPROVAL_REQUIRED) {
+            failures.push(format!("cmd.door != ctx.door allowed: {door_res:?}"));
+        }
+
+        // body_omitted: true on NodePut event fails closed.
+        let (omitted_backend, _) = OverlayBackend::wrap(
+            Arc::clone(store.backend()),
+            None,
+            Some(Arc::new(|events| {
+                for ev in events.iter_mut() {
+                    if ev.target == "cmd:diff-rev-alice" && ev.kind == StoreEventKind::NodePut.as_str() {
+                        let obj = ev.payload.as_object_mut().unwrap();
+                        obj.remove("body");
+                        obj.insert("body_omitted".into(), json!(true));
+                    }
+                }
+            })),
+        );
+        let omitted_res = status
+            .execute(
+                &make_ctx(omitted_backend, "cmd:diff-rev-alice", OP_DIFF_STATUS, DoorClass::Read),
+                json!({}),
+            )
+            .await;
+        if !matches!(&omitted_res, Err(e) if e.code == E_APPROVAL_REQUIRED && e.message.contains("body_omitted")) {
+            failures.push(format!("body_omitted=true allowed: {omitted_res:?}"));
+        }
+
+        // Executed params diverging from stored cmd.params fail closed.
+        let params_res = status
+            .execute(
+                &make_ctx(Arc::clone(store.backend()), "cmd:diff-rev-alice", OP_DIFF_STATUS, DoorClass::Read),
+                json!({ "include_changes": false }),
+            )
+            .await;
+        if !matches!(&params_res, Err(e) if e.code == E_APPROVAL_REQUIRED) {
+            failures.push(format!("diverged params allowed: {params_res:?}"));
+        }
+
+        assert!(failures.is_empty(), "EC3 failures:\n{}", failures.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn diff_enforces_uniform_store_roster_and_preserves_owner_caller() {
+        let rt = Arc::new(DiffCommandRuntime::default());
+        let status = resolve_handler(Arc::clone(&rt), OP_DIFF_STATUS);
+        let mut failures = Vec::new();
+
+        // Empty roster (S = 0): unrostered human:owner, human:OWNER, and untagged human fail closed;
+        // non-default role:owner actor-node tag fallback succeeds.
+        let empty = setup_store();
+        put_actor_node(&empty, "human:tagged", &["actor", "role:owner"]);
+        put_actor_node(&empty, DEFAULT_HUMAN_PRINCIPAL, &["actor", "role:owner"]);
+        for (owner, cmd_id, want_ok) in [
+            (DEFAULT_HUMAN_PRINCIPAL, "cmd:diff-empty-owner", false),
+            ("human:OWNER", "cmd:diff-empty-upper", false),
+            (ALICE, "cmd:diff-empty-alice", false),
+            ("human:tagged", "cmd:diff-empty-tagged", true),
+        ] {
+            commit_cmd(&empty, owner, cmd_id, OP_DIFF_STATUS, DoorClass::Read, json!({}), None);
+            let res = status
+                .execute(
+                    &make_ctx(Arc::clone(empty.backend()), cmd_id, OP_DIFF_STATUS, DoorClass::Read),
+                    json!({}),
+                )
+                .await;
+            let ok = if want_ok {
+                res.is_ok()
+            } else {
+                matches!(&res, Err(e) if e.code == E_APPROVAL_REQUIRED)
+            };
+            if !ok {
+                failures.push(format!("empty roster {owner} want_ok={want_ok}: {res:?}"));
+            }
+        }
+
+        // Enabled policy:rbac roster is honored when store_members is empty.
+        let rbac_store = setup_store();
+        rbac_store
+            .backend()
+            .commit_with_meta(
+                "store",
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(POLICY_RBAC.into()),
+                    tags: vec!["policy".into()],
+                    owner: "store".into(),
+                    body: json!({
+                        "enabled": true,
+                        "roster": {
+                            "owners": ["human:carol"],
+                            "members": { "human:bob": "member" }
+                        }
+                    }),
+                }],
+                &CommitMeta::default(),
+            )
+            .unwrap();
+        for (owner, cmd_id, want_ok) in [
+            ("human:carol", "cmd:diff-rbac-carol", true),
+            ("human:bob", "cmd:diff-rbac-bob", false),
+            (ALICE, "cmd:diff-rbac-alice", false),
+        ] {
+            commit_cmd(&rbac_store, owner, cmd_id, OP_DIFF_STATUS, DoorClass::Read, json!({}), None);
+            let res = status
+                .execute(
+                    &make_ctx(Arc::clone(rbac_store.backend()), cmd_id, OP_DIFF_STATUS, DoorClass::Read),
+                    json!({}),
+                )
+                .await;
+            let ok = if want_ok {
+                res.is_ok()
+            } else {
+                matches!(&res, Err(e) if e.code == E_APPROVAL_REQUIRED)
+            };
+            if !ok {
+                failures.push(format!("policy:rbac {owner} want_ok={want_ok}: {res:?}"));
+            }
+        }
+
+        // Populated store_members: exact rostered human:owner succeeds (0 policy:rbac reads);
+        // human:OWNER fails closed; revoked row without actor-node tag reports
+        // "not an active Store Owner".
+        let rostered = setup_store();
+        put_store_member(&rostered, DEFAULT_HUMAN_PRINCIPAL, "owner", "active");
+        put_store_member(&rostered, "human:OWNER", "owner", "active");
+        put_store_member(&rostered, MALLORY, "owner", "revoked");
+        commit_cmd(&rostered, DEFAULT_HUMAN_PRINCIPAL, "cmd:diff-sm-owner", OP_DIFF_STATUS, DoorClass::Read, json!({}), None);
+        let (backend, reads) = OverlayBackend::wrap(Arc::clone(rostered.backend()), None, None);
+        let owner_res = status
+            .execute(&make_ctx(backend, "cmd:diff-sm-owner", OP_DIFF_STATUS, DoorClass::Read), json!({}))
+            .await;
+        if owner_res.is_err() {
+            failures.push(format!("rostered human:owner failed: {owner_res:?}"));
+        }
+        if reads.lock().unwrap().get(POLICY_RBAC).copied().unwrap_or(0) != 0 {
+            failures.push("rostered human:owner unexpectedly read policy:rbac".into());
+        }
+        for (owner, cmd_id) in [
+            ("human:OWNER", "cmd:diff-sm-upper"),
+            (MALLORY, "cmd:diff-sm-revoked"),
+        ] {
+            commit_cmd(&rostered, owner, cmd_id, OP_DIFF_STATUS, DoorClass::Read, json!({}), None);
+            let res = status
+                .execute(
+                    &make_ctx(Arc::clone(rostered.backend()), cmd_id, OP_DIFF_STATUS, DoorClass::Read),
+                    json!({}),
+                )
+                .await;
+            if !matches!(&res, Err(e) if e.code == E_APPROVAL_REQUIRED && e.message.contains("not an active Store Owner")) {
+                failures.push(format!("rostered {owner}: expected not an active Store Owner, got {res:?}"));
+            }
+        }
+
+        // Caller::new(&owner) attribution is preserved (comment owned by ALICE, not WORKER_A).
+        put_store_member(&rostered, ALICE, "owner", "active");
+        let exec = make_executor(&rostered, rt);
+        let stop = CancellationToken::new();
+        let cref = "patch:prov-caller";
+        let patch = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n";
+        commit_cmd(
+            &rostered,
+            ALICE,
+            "cmd:diff-caller-cap",
+            OP_DIFF_CAPTURE_SNAPSHOT,
+            DoorClass::TwoWay,
+            json!({ "change_ref": cref, "patch": patch }),
+            None,
+        );
+        let cap_out = exec.process_command("cmd:diff-caller-cap", &stop).await.unwrap();
+        assert!(matches!(cap_out, CommandProcessOutcome::Executed { .. }), "{cap_out:?}");
+        let snap_hash = read_cmd(&rostered, "cmd:diff-caller-cap").result.unwrap()["rev"]["snapshot_hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        commit_cmd(
+            &rostered,
+            ALICE,
+            "cmd:diff-caller-cmt",
+            OP_DIFF_COMMENT,
+            DoorClass::TwoWay,
+            json!({
+                "action": "create",
+                "change_ref": cref,
+                "kind": "note",
+                "body": "caller check",
+                "anchor": {
+                    "kind": "line",
+                    "path": "a.txt",
+                    "side": "new",
+                    "line": 1,
+                    "rev_id": "r1",
+                    "snapshot_hash": snap_hash
+                }
+            }),
+            None,
+        );
+        let cmt_out = exec.process_command("cmd:diff-caller-cmt", &stop).await.unwrap();
+        assert!(matches!(cmt_out, CommandProcessOutcome::Executed { .. }), "{cmt_out:?}");
+        let cid = read_cmd(&rostered, "cmd:diff-caller-cmt").result.unwrap()["created_comment_ids"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let cmt_node = rostered.node_get(&cid).unwrap().expect("comment node");
+        if cmt_node.owner != ALICE {
+            failures.push(format!("expected comment owner {ALICE}, got {}", cmt_node.owner));
+        }
+
+        assert!(failures.is_empty(), "EC4 failures:\n{}", failures.join("\n"));
+    }
+}

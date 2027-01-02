@@ -16,7 +16,6 @@ use crate::health::{query_health_status, run_health_suites, HealthRunReq};
 use crate::promote_train::{
     plan_deduped_lead_alert, PromoteTrain, STATE_MERGE_TRAIN_KEY, STATE_PROMOTE_TRAIN_KEY,
 };
-use crate::pure_store::node_is_revoked;
 use crate::triage::{
     binding_node_id, build_triage_receipt, cancel_open_flywheel_decisions_for_target,
     executor_is_external, handle_triage_rpc_ext, is_local_store_executor, load_all_bindings,
@@ -27,19 +26,17 @@ use crate::triage::{
 };
 use crate::FlywheelConfig;
 use impromptu_core::state::{
+    format_state_node_id, is_human_principal, is_store_principal,
+    load_and_verify_command_provenance, resolve_command_backend, sha256_hex_json,
+    verify_active_human_owner, verify_pinned_one_way_approval, verify_principal_not_revoked,
     AfterCommitContext, AfterCommitHandler, AfterCommitRegistry, AgentCommandError,
-    AgentCommandNode, AgentCommandResult, CommandContext, CommandHandler, CommandHandlerRegistry,
-    E_APPROVAL_REQUIRED, E_HANDLER_FAILED, E_INVALID_COMMAND,
+    AgentCommandNode, AgentCommandResult, Caller, CommandContext, CommandHandler,
+    CommandHandlerRegistry, CommitError, CommitMeta, CommitOp, CommitProvenance, EventFilter,
+    EventQuery, Handle, Node, OneWayApproval, PolicyRole, Precondition, StoreBackend,
+    StoreBackendExt, StoreEvent, StoreEventKind, E_APPROVAL_REQUIRED, E_HANDLER_FAILED,
+    E_INVALID_COMMAND,
 };
 use impromptu_core::RefFut;
-use impromptu_core::state::{resolve_store_members_caller_auth, store_members_is_populated};
-use impromptu_core::state::{
-    format_state_node_id, is_human_principal, is_store_principal, resolve_command_backend,
-    sha256_hex_json, verify_one_way_approval_backend, Caller, CommitError, CommitMeta, CommitOp,
-    CommitPrivilege, CommitProvenance, EventFilter, EventQuery, Handle, Node, OneWayApproval,
-    Precondition, StoreBackend, StoreBackendExt, StoreEvent, StoreEventKind,
-    DEFAULT_HUMAN_PRINCIPAL,
-};
 use impromptu_core::tool::DoorClass;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
@@ -135,6 +132,11 @@ fn query_target_events_bounded(
             .map_err(|e| err_approval(format!("command provenance lookup failed: {e}")))?;
         let count = batch.len();
         if let Some(last) = batch.last() {
+            if last.seq <= since_seq {
+                return Err(err_approval(format!(
+                    "event pagination cursor for '{target_id}' did not advance past {since_seq}"
+                )));
+            }
             since_seq = last.seq;
         }
         out.extend(batch);
@@ -147,285 +149,36 @@ fn query_target_events_bounded(
     )))
 }
 
-fn verify_active_human_owner(store: &dyn StoreBackend, principal: &str) -> Result<(), AgentCommandError> {
-    let p = principal.trim();
-    if !is_human_principal(p) {
-        return Err(err_approval(format!(
-            "principal '{p}' is not a canonical human:* principal"
-        )));
-    }
-    let actor_node = store
-        .node_get(p)
-        .map_err(|e| err_approval(format!("actor lookup failed: {e}")))?
-        .filter(|n| !n.deleted);
-    if actor_node.as_ref().is_some_and(node_is_revoked) {
-        return Err(err_approval(format!("human principal '{p}' is disabled/revoked")));
-    }
-    let has_members = store_members_is_populated(store)
-        .map_err(|e| err_approval(format!("roster lookup failed: {e}")))?;
-    if let Some(auth) = resolve_store_members_caller_auth(store, p)
-        .map_err(|e| err_approval(format!("owner authorization failed: {e}")))?
-    {
-        let ok = auth.privilege == CommitPrivilege::Owner
-            && auth.provenance == Some(CommitProvenance::Directive);
-        if !ok {
-            return Err(err_approval(format!(
-                "human principal '{p}' is not an active Store Owner"
-            )));
-        }
-        return Ok(());
-    }
-    if has_members
-        || p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
-        || !actor_node.is_some_and(|n| n.has_tag("role:owner"))
-    {
-        return Err(err_approval(format!(
-            "human principal '{p}' is not an active Store Owner"
-        )));
-    }
-    Ok(())
-}
-
-/// Loads `ctx.command_id`, verifies server-stamped `StoreEvent` provenance for `cmd.owner`,
-/// and normalizes `cmd.version` to the verified pre-claim version so post-claim `CommandExecutor`
-/// runs validate inline human-owned `OneWay` commands and detect claim-time tampering.
-fn load_and_verify_command(ctx: &CommandContext) -> Result<AgentCommandNode, AgentCommandError> {
-    let ctx_store = resolve_command_backend(&ctx.store);
-    let node = ctx_store
-        .node_get(&ctx.command_id)
-        .map_err(|e| err_approval(format!("command lookup failed: {e}")))?
-        .filter(|n| !n.deleted)
-        .ok_or_else(|| err_approval(format!("command '{}' not found", ctx.command_id)))?;
-    let mut cmd = AgentCommandNode::from_node_and_edges(&node, &[]).map_err(err_approval)?;
-    let owner = cmd.owner.trim().to_string();
-    if owner.is_empty() {
-        return Err(err_approval(format!("command '{}' has empty owner", cmd.id)));
-    }
-    if let Some(actor_node) = ctx_store
-        .node_get(&owner)
-        .map_err(|e| err_approval(format!("owner lookup failed: {e}")))?
-        .filter(|n| !n.deleted)
-    {
-        if node_is_revoked(&actor_node) {
-            return Err(err_approval(format!(
-                "command owner '{owner}' is disabled/revoked"
-            )));
-        }
-    }
-
-    let events = query_target_events_bounded(ctx_store.as_ref(), &cmd.id)?;
-    let mut mutating: Vec<&StoreEvent> = events
-        .iter()
-        .filter(|ev| {
-            is_mutating_node_event(ev)
-                && ev
-                    .payload
-                    .get("version")
-                    .and_then(Value::as_u64)
-                    .is_none_or(|v| v <= cmd.version)
-        })
-        .collect();
-    if mutating.is_empty() {
-        return Err(err_approval(format!(
-            "command '{}' lacks server-stamped commit provenance",
-            cmd.id
-        )));
-    }
-    mutating.sort_by_key(|ev| {
-        (
-            ev.payload.get("version").and_then(Value::as_u64).unwrap_or(0),
-            ev.seq,
-        )
-    });
-
-    let put_events: Vec<&StoreEvent> = mutating
-        .iter()
-        .copied()
-        .filter(|ev| ev.kind == StoreEventKind::NodePut.as_str())
-        .collect();
-    let Some(create_ev) = put_events.first().copied() else {
-        return Err(err_approval(format!(
-            "command '{}' lacks NodePut creation event",
-            cmd.id
-        )));
-    };
-    if create_ev.actor != owner
-        || create_ev.payload.get("version").and_then(Value::as_u64) != Some(1)
-    {
-        return Err(err_approval(format!(
-            "command '{}' creation event actor does not match owner '{owner}'",
-            cmd.id
-        )));
-    }
-
-    let mut pre_claim_version = 1u64;
-    let mut pre_claim_pinned: Option<(Value, Value, Value, Value)> = None;
-    for ev in &put_events {
-        let ver = ev.payload.get("version").and_then(Value::as_u64).unwrap_or(0);
-        let body = ev.payload.get("body").unwrap_or(&Value::Null);
-        let has_claimed_by = body
-            .get("claimed_by")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        if !has_claimed_by {
-            pre_claim_version = pre_claim_version.max(ver);
-            pre_claim_pinned = Some((
-                body.get("op").cloned().unwrap_or(Value::Null),
-                body.get("door").cloned().unwrap_or(Value::Null),
-                body.get("params").cloned().unwrap_or(Value::Null),
-                body.get("approval").cloned().unwrap_or(Value::Null),
-            ));
-        }
-    }
-
-    let executor_actor = ctx.agent_principal.trim();
-    for ev in &mutating {
-        let ver = ev.payload.get("version").and_then(Value::as_u64).unwrap_or(0);
-        if ver <= pre_claim_version {
-            if is_human_principal(&owner) {
-                if ev.actor != owner {
-                    return Err(err_approval(format!(
-                        "human command '{}' was mutated by non-owner actor before claim",
-                        cmd.id
-                    )));
-                }
-            } else if ev.actor != owner && !is_human_principal(&ev.actor) {
-                return Err(err_approval(format!(
-                    "command '{}' was mutated by third-party agent before claim",
-                    cmd.id
-                )));
-            }
-        } else {
-            if ev.actor != executor_actor {
-                return Err(err_approval(format!(
-                    "command '{}' was mutated by non-executor actor '{}' during execution",
-                    cmd.id, ev.actor
-                )));
-            }
-            if ev.kind == StoreEventKind::NodePut.as_str() {
-                let body = ev.payload.get("body").unwrap_or(&Value::Null);
-                let pinned = (
-                    body.get("op").cloned().unwrap_or(Value::Null),
-                    body.get("door").cloned().unwrap_or(Value::Null),
-                    body.get("params").cloned().unwrap_or(Value::Null),
-                    body.get("approval").cloned().unwrap_or(Value::Null),
-                );
-                if pre_claim_pinned.as_ref() != Some(&pinned) {
-                    return Err(err_approval(format!(
-                        "command '{}' executor altered pinned command fields during claim/run",
-                        cmd.id
-                    )));
-                }
-            } else if ev.kind == StoreEventKind::NodeTagsAdded.as_str()
-                || ev.kind == StoreEventKind::NodeTagsRemoved.as_str()
-            {
-                let key = if ev.kind == StoreEventKind::NodeTagsAdded.as_str() {
-                    "added"
-                } else {
-                    "removed"
-                };
-                if let Some(arr) = ev.payload.get(key).and_then(Value::as_array) {
-                    if arr
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .any(|t| !t.starts_with("status:"))
-                    {
-                        return Err(err_approval(format!(
-                            "command '{}' executor altered non-status tags during claim/run",
-                            cmd.id
-                        )));
-                    }
-                }
-            } else {
-                return Err(err_approval(format!(
-                    "command '{}' unexpected event kind '{}' during claim/run",
-                    cmd.id, ev.kind
-                )));
-            }
-        }
-    }
-
-    cmd.version = pre_claim_version;
+/// Loads `ctx.command_id`, verifies server-stamped `StoreEvent` provenance and non-revoked status
+/// for `cmd.owner`, and normalizes `cmd.version` to the verified pre-claim version.
+fn load_and_verify_command(
+    ctx_store: &dyn StoreBackend,
+    ctx: &CommandContext,
+    expected_op: &str,
+    params: &Value,
+) -> Result<AgentCommandNode, AgentCommandError> {
+    let cmd = load_and_verify_command_provenance(ctx_store, ctx, expected_op, params)?;
+    verify_principal_not_revoked(ctx_store, &cmd.owner)?;
     Ok(cmd)
 }
 
-/// Verifies `DoorClass::OneWay` human approval (`verify_one_way_approval_backend`) PLUS mandatory `op`
-/// and `params_sha256` pinning on any referenced Store `approval:*`/`inbox:*` node, as well as
-/// active Store Owner status for `approved_by`.
-fn verify_pinned_one_way_approval(
-    ctx: &CommandContext,
-    cmd: &AgentCommandNode,
-    params: &Value,
-) -> Result<String, AgentCommandError> {
-    let ctx_store = resolve_command_backend(&ctx.store);
-    if ctx.door != DoorClass::OneWay || cmd.door != DoorClass::OneWay {
-        return Err(err_approval(format!(
-            "command '{}' op '{}' requires door='one_way'",
-            cmd.id, ctx.op
-        )));
-    }
-    verify_one_way_approval_backend(ctx_store.as_ref(), cmd, ctx.now_ms)?;
-    let appr = cmd
-        .approval
-        .as_ref()
-        .ok_or_else(|| err_approval("missing verified human approval"))?;
-    verify_active_human_owner(ctx_store.as_ref(), &appr.approved_by)?;
-
-    let raw_ref = appr.approval_ref.trim();
-    let lookup_id = raw_ref.strip_prefix("node:").unwrap_or(raw_ref);
-    let ref_is_store_node = raw_ref.starts_with("inbox:")
-        || raw_ref.starts_with("approval:")
-        || raw_ref.starts_with("node:");
-    if let Some(anode) = ctx_store
-        .node_get(lookup_id)
-        .map_err(|e| err_approval(format!("approval node lookup failed: {e}")))?
-    {
-        let op_pinned = anode
-            .body
-            .get("op")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if op_pinned != Some(ctx.op.as_str()) {
-            return Err(err_approval(format!(
-                "approval node '{lookup_id}' must pin op '{}'",
-                ctx.op
-            )));
-        }
-        let expected_sha = sha256_hex_json(params);
-        let psha = anode
-            .body
-            .get("params_sha256")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                err_approval(format!(
-                    "approval node '{lookup_id}' missing mandatory params_sha256 pin"
-                ))
-            })?;
-        if !psha.eq_ignore_ascii_case(&expected_sha) {
-            return Err(err_approval(format!(
-                "approval node '{lookup_id}' params_sha256 mismatch"
-            )));
-        }
-    } else if ref_is_store_node || !is_human_principal(&cmd.owner) {
-        return Err(err_approval(format!(
-            "missing required Store approval node '{lookup_id}'"
-        )));
-    }
-    Ok(appr.approved_by.trim().to_string())
-}
-
 fn verify_human_or_one_way_caller(
+    ctx_store: &dyn StoreBackend,
     ctx: &CommandContext,
     cmd: &AgentCommandNode,
+    expected_op: &str,
     params: &Value,
     require_one_way: bool,
 ) -> Result<Caller, AgentCommandError> {
-    let ctx_store = resolve_command_backend(&ctx.store);
-    let principal = if require_one_way || ctx.door == DoorClass::OneWay {
-        verify_pinned_one_way_approval(ctx, cmd, params)?
+    let principal = if require_one_way || ctx.door == DoorClass::OneWay || cmd.door == DoorClass::OneWay {
+        verify_pinned_one_way_approval(
+            ctx_store,
+            ctx,
+            cmd,
+            expected_op,
+            params,
+            PolicyRole::Owner,
+        )?
     } else {
         if !is_human_principal(&cmd.owner) {
             return Err(err_approval(format!(
@@ -433,7 +186,7 @@ fn verify_human_or_one_way_caller(
                 cmd.id, ctx.op, cmd.owner
             )));
         }
-        verify_active_human_owner(ctx_store.as_ref(), &cmd.owner)?;
+        verify_active_human_owner(ctx_store, &cmd.owner)?;
         cmd.owner.trim().to_string()
     };
     Caller::from_external(&principal).map_err(err_approval)
@@ -520,7 +273,7 @@ impl CommandHandler for FlywheelStatusHandler {
         Box::pin(async move {
             let ctx_store = resolve_command_backend(&ctx.store);
             let _ = parse_params_object(&params)?;
-            let cmd = load_and_verify_command(ctx)?;
+            let cmd = load_and_verify_command(ctx_store.as_ref(), ctx, OP_FLYWHEEL_STATUS, &params)?;
             if is_human_principal(&cmd.owner) {
                 verify_active_human_owner(ctx_store.as_ref(), &cmd.owner)?;
             } else if cmd.owner.trim() != ctx.agent_principal.trim() {
@@ -528,6 +281,15 @@ impl CommandHandler for FlywheelStatusHandler {
                     "peer agent '{}' is not authorized to invoke {}",
                     cmd.owner, OP_FLYWHEEL_STATUS
                 )));
+            } else if ctx.door == DoorClass::OneWay || cmd.door == DoorClass::OneWay {
+                verify_pinned_one_way_approval(
+                    ctx_store.as_ref(),
+                    ctx,
+                    &cmd,
+                    OP_FLYWHEEL_STATUS,
+                    &params,
+                    PolicyRole::Owner,
+                )?;
             }
 
             let cfg = self.runtime.config_snapshot();
@@ -651,7 +413,8 @@ impl CommandHandler for FlywheelControlHandler {
     ) -> RefFut<'a, AgentCommandResult> {
         Box::pin(async move {
             let ctx_store = resolve_command_backend(&ctx.store);
-            let cmd = load_and_verify_command(ctx)?;
+            let cmd =
+                load_and_verify_command(ctx_store.as_ref(), ctx, OP_FLYWHEEL_CONTROL, &params)?;
             let mut sanitized = sanitize_transport_params(&params)?;
             if !sanitized.contains_key("client_op_id") {
                 if let Some(ref cid) = ctx.client_op_id {
@@ -672,7 +435,14 @@ impl CommandHandler for FlywheelControlHandler {
                 || (req.action == ControlAction::UnparkAll
                     && unique_task_ids.len() > UNPARK_ALL_ONE_WAY_THRESHOLD);
 
-            let caller = verify_human_or_one_way_caller(ctx, &cmd, &params, requires_one_way)?;
+            let caller = verify_human_or_one_way_caller(
+                ctx_store.as_ref(),
+                ctx,
+                &cmd,
+                OP_FLYWHEEL_CONTROL,
+                &params,
+                requires_one_way,
+            )?;
             if requires_one_way {
                 req.confirmed = true;
             }
@@ -796,8 +566,16 @@ impl CommandHandler for FlywheelHealthRunHandler {
     ) -> RefFut<'a, AgentCommandResult> {
         Box::pin(async move {
             let ctx_store = resolve_command_backend(&ctx.store);
-            let cmd = load_and_verify_command(ctx)?;
-            let caller = verify_human_or_one_way_caller(ctx, &cmd, &params, false)?;
+            let cmd =
+                load_and_verify_command(ctx_store.as_ref(), ctx, OP_FLYWHEEL_HEALTH_RUN, &params)?;
+            let caller = verify_human_or_one_way_caller(
+                ctx_store.as_ref(),
+                ctx,
+                &cmd,
+                OP_FLYWHEEL_HEALTH_RUN,
+                &params,
+                false,
+            )?;
             let mut sanitized = sanitize_transport_params(&params)?;
             if let Some(Value::String(s)) = sanitized.get_mut("suite_id") {
                 let trimmed = s.trim().to_string();
@@ -871,7 +649,7 @@ impl CommandHandler for FlywheelTriageHandler {
     ) -> RefFut<'a, AgentCommandResult> {
         Box::pin(async move {
             let ctx_store = resolve_command_backend(&ctx.store);
-            let cmd = load_and_verify_command(ctx)?;
+            let cmd = load_and_verify_command(ctx_store.as_ref(), ctx, OP_FLYWHEEL_TRIAGE, &params)?;
             let mut sanitized = sanitize_transport_params(&params)?;
             if !sanitized.contains_key("client_op_id") {
                 if let Some(ref cid) = ctx.client_op_id {
@@ -929,7 +707,14 @@ impl CommandHandler for FlywheelTriageHandler {
                 }),
                 _ => false,
             };
-            let caller = verify_human_or_one_way_caller(ctx, &cmd, &params, requires_one_way)?;
+            let caller = verify_human_or_one_way_caller(
+                ctx_store.as_ref(),
+                ctx,
+                &cmd,
+                OP_FLYWHEEL_TRIAGE,
+                &params,
+                requires_one_way,
+            )?;
             let action = input.base.action;
             let op_id = input.client_op_id.clone();
             let opts = TriageMutationOpts {
@@ -2123,7 +1908,7 @@ mod tests {
         ensure_store_members_table, put_store_member, GuardedNodeReadBackend,
     };
     use crate::promote_train::{MergeTrainState, PromoteTrainState};
-    use impromptu_core::state::AgentCommandSpec;
+    use impromptu_core::state::{AgentCommandSpec, DEFAULT_HUMAN_PRINCIPAL};
     use impromptu_store::{in_memory_store, CommitMeta, CommitOp, Handle};
     use std::sync::atomic::Ordering;
     use tokio_util::sync::CancellationToken;
@@ -2519,7 +2304,8 @@ mod tests {
         assert_eq!(counts.members_queries.load(Ordering::SeqCst), 0);
         assert_eq!(counts.ddl_calls.load(Ordering::SeqCst), 0);
 
-        // Human caller performs 1 query in `verify_active_human_owner` + 1 in `spawn_blocking`.
+        // Rostered human caller resolves via a `TableGet` point lookup in
+        // `verify_active_human_owner` without a redundant `TableQuery`.
         counts.reset();
         let out_alice = handler
             .execute(
@@ -2531,7 +2317,8 @@ mod tests {
         assert_eq!(out_alice["merge_train"]["state_id"], store_merge_id);
         assert_eq!(out_alice["promote_train"]["state_id"], store_promote_id);
         assert_eq!(counts.human_state_reads.load(Ordering::SeqCst), 0);
-        assert_eq!(counts.members_queries.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.members_queries.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.ddl_calls.load(Ordering::SeqCst), 0);
 
         // 3. Read-restricted `store_members` fails closed when `store:meta` is unset, then
         //    short-circuits to `Ok(true)` once `store:meta` is set.
