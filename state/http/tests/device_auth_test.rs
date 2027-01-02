@@ -1109,6 +1109,323 @@ async fn cookie_csrf_rejects_scheme_downgrade_and_duplicate_sec_fetch_site() {
     handle.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn pairing_web_exchange_and_cloud_bootstrap_persist_profile_and_enforce_rbac() {
+    use impromptu_store::backend::canonical_store_members_table_spec;
+    use impromptu_store::{Caller, SqlVal, Store, StoreRead, StoreReadResult};
+    use impromptu_store_http::CloudBootstrapInput;
+    use std::collections::BTreeMap;
+
+    let read_node = |be: &dyn StoreBackend, id: &str| match be
+        .read(StoreRead::Node { id: id.to_string() })
+        .unwrap()
+    {
+        StoreReadResult::Node(n) => n,
+        other => panic!("unexpected read result for {id}: {other:?}"),
+    };
+
+    // (1) Standard pairing (/api/auth/pair/web & /api/auth/pair/exchange).
+    let (_dir, op, dev) = setup_auth_and_store();
+    let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    impromptu_store::seed_store_owner(backend.as_ref(), "human:owner").unwrap();
+    let store = Store::from_backend(Arc::clone(&backend));
+    let server = StoreHttpServer::builder(Arc::clone(&backend))
+        .auth_backend(op)
+        .device_auth(dev.clone())
+        .build()
+        .unwrap();
+    let handle = spawn(server).await;
+    let base = handle.base_url();
+    let http = client();
+    let mint = |principal: &str, scope: DeviceScope| {
+        dev.start_pairing(PairStartInput {
+            principal: principal.to_string(),
+            scope,
+            label: Some("test".into()),
+            ttl_secs: 300,
+            base_url: None,
+            instance_id: dev.instance_id().to_string(),
+        })
+        .unwrap()
+    };
+
+    let p1 = mint("human:owner", DeviceScope::Owner);
+    // Invalid profiles and unknown top-level `principal` return 400 without burning `p1`.
+    for bad_body in [
+        json!({ "code": p1.qr_code, "profile": { "display_name": "   " } }),
+        json!({ "code": p1.qr_code, "profile": { "display_name": "x".repeat(129) } }),
+        json!({ "code": p1.qr_code, "profile": { "handle": "Bad--Handle" } }),
+        json!({ "code": p1.qr_code, "profile": { "avatar": "javascript:alert(1)" } }),
+        json!({ "code": p1.qr_code, "profile": { "role": "admin" } }),
+        json!({ "code": p1.qr_code, "principal": "human:alice", "profile": { "display_name": "X" } }),
+    ] {
+        let r = http
+            .post(format!("{base}/api/auth/pair/web"))
+            .header(header::ORIGIN, &base)
+            .json(&bad_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_body}");
+    }
+
+    // Valid /api/auth/pair/web redeems `p1` and persists normalized profile on `human:owner`.
+    let ok1 = http
+        .post(format!("{base}/api/auth/pair/web"))
+        .header(header::ORIGIN, &base)
+        .json(&json!({
+            "code": p1.qr_code,
+            "device_label": "Laptop",
+            "platform": "web",
+            "profile": {
+                "display_name": "  Alex Rivera ",
+                "handle": "alex.r",
+                "title": "Engineer",
+                "bio": "Hello\nWorld",
+            },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok1.status(), StatusCode::OK, "{}", ok1.text().await.unwrap());
+    let n1 = read_node(backend.as_ref(), "human:owner").expect("human:owner created");
+    assert!(n1.tags.contains(&"actor".to_string()) && n1.tags.contains(&"human".to_string()));
+    assert_eq!(n1.body["display_name"], "Alex Rivera");
+    assert_eq!(n1.body["handle"], "alex.r");
+    assert_eq!(n1.body["title"], "Engineer");
+    assert_eq!(n1.body["bio"], "Hello\nWorld");
+
+    // Partial /api/auth/pair/exchange updates display_name and preserves omitted/null fields.
+    let p2 = mint("human:owner", DeviceScope::Owner);
+    let ok2 = http
+        .post(format!("{base}/api/auth/pair/exchange"))
+        .json(&json!({
+            "code": p2.qr_code,
+            "profile": { "display_name": "Alex R.", "bio": null },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok2.status(), StatusCode::OK);
+    let pair2: TokenPairOutput = ok2.json().await.unwrap();
+    let n2 = read_node(backend.as_ref(), "human:owner").unwrap();
+    assert_eq!(n2.body["display_name"], "Alex R.");
+    assert_eq!(n2.body["handle"], "alex.r");
+    assert_eq!(n2.body["title"], "Engineer");
+    assert_eq!(n2.body["bio"], "Hello\nWorld");
+
+    // Paired owner still cannot overwrite another user's profile (403).
+    let cross = http
+        .post(format!("{base}/api/v1/commit"))
+        .bearer_auth(&pair2.access_token)
+        .json(&json!({
+            "client_op_id": "pair-cross-403",
+            "preconditions": [],
+            "ops": [{
+                "PatchNode": {
+                    "id": "human:alice",
+                    "patch": { "display_name": "Spoof" },
+                    "actor": "human:owner"
+                }
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross.status(), StatusCode::FORBIDDEN);
+
+    // Read-only pairing code rejects profile (403) without burning the code, then pairs cleanly
+    // without profile and leaves the existing profile untouched.
+    let p_ro = mint("human:owner", DeviceScope::ReadOnly);
+    let ro_bad = http
+        .post(format!("{base}/api/auth/pair/web"))
+        .header(header::ORIGIN, &base)
+        .json(&json!({ "code": p_ro.qr_code, "profile": { "display_name": "Nope" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_bad.status(), StatusCode::FORBIDDEN);
+    let ro_ok = http
+        .post(format!("{base}/api/auth/pair/web"))
+        .header(header::ORIGIN, &base)
+        .json(&json!({ "code": p_ro.qr_code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_ok.status(), StatusCode::OK);
+    assert_eq!(
+        read_node(backend.as_ref(), "human:owner").unwrap().body["display_name"],
+        "Alex R."
+    );
+
+    // Non-human agent pairing code rejects profile (403) without burning the code.
+    let p_ag = mint("agent:w1", DeviceScope::Peer);
+    let ag_bad = http
+        .post(format!("{base}/api/auth/pair/exchange"))
+        .json(&json!({ "code": p_ag.qr_code, "profile": { "display_name": "Bot" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ag_bad.status(), StatusCode::FORBIDDEN);
+    let ag_ok = http
+        .post(format!("{base}/api/auth/pair/exchange"))
+        .json(&json!({ "code": p_ag.qr_code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ag_ok.status(), StatusCode::OK);
+
+    // Guest member pairing code rejects profile (403) without burning the code.
+    store.ensure_table_spec(&canonical_store_members_table_spec()).unwrap();
+    let now = backend.now_ms();
+    let mut g_vals = BTreeMap::new();
+    g_vals.insert("principal".into(), SqlVal::Text("human:guest1".into()));
+    g_vals.insert("role".into(), SqlVal::Text("guest".into()));
+    g_vals.insert("status".into(), SqlVal::Text("active".into()));
+    g_vals.insert("invited_by".into(), SqlVal::Text("human:owner".into()));
+    g_vals.insert("joined_at_ms".into(), SqlVal::Int(now));
+    g_vals.insert("updated_at_ms".into(), SqlVal::Int(now));
+    let mut o_vals = BTreeMap::new();
+    o_vals.insert("principal".into(), SqlVal::Text("human:owner".into()));
+    o_vals.insert("role".into(), SqlVal::Text("owner".into()));
+    o_vals.insert("status".into(), SqlVal::Text("active".into()));
+    o_vals.insert("invited_by".into(), SqlVal::Text("human:owner".into()));
+    o_vals.insert("joined_at_ms".into(), SqlVal::Int(now));
+    o_vals.insert("updated_at_ms".into(), SqlVal::Int(now));
+    store
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[
+                CommitOp::TablePut {
+                    table: "store_members".into(),
+                    pk: SqlVal::Text("human:owner".into()),
+                    values: o_vals,
+                    actor: "human:owner".into(),
+                    silent: false,
+                },
+                CommitOp::TablePut {
+                    table: "store_members".into(),
+                    pk: SqlVal::Text("human:guest1".into()),
+                    values: g_vals,
+                    actor: "human:owner".into(),
+                    silent: false,
+                },
+            ],
+        )
+        .unwrap();
+    let p_guest = mint("human:guest1", DeviceScope::Peer);
+    let g_bad = http
+        .post(format!("{base}/api/auth/pair/exchange"))
+        .json(&json!({ "code": p_guest.qr_code, "profile": { "display_name": "Guest" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(g_bad.status(), StatusCode::FORBIDDEN);
+    let g_ok = http
+        .post(format!("{base}/api/auth/pair/exchange"))
+        .json(&json!({ "code": p_guest.qr_code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(g_ok.status(), StatusCode::OK);
+    handle.shutdown().await.unwrap();
+
+    // (2) Cloud bootstrap pairing preserves pre-existing profile fields and merges new ones.
+    let (_cdir, cop, cdev) = setup_auth_and_store();
+    let cbe: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    let cstore = Store::from_backend(Arc::clone(&cbe));
+    cstore
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("human:owner".into()),
+                tags: vec!["actor".into(), "human".into()],
+                owner: "human:owner".into(),
+                body: json!({ "bio": "Keep me" }),
+            }],
+        )
+        .unwrap();
+    let cfg = StoreHttpConfig {
+        trusted_proxies: vec!["127.0.0.1/32".parse::<IpCidr>().unwrap()],
+        ..Default::default()
+    };
+    let ch = spawn(
+        StoreHttpServer::builder(Arc::clone(&cbe))
+            .config(cfg)
+            .auth_backend(cop)
+            .device_auth(cdev.clone())
+            .build()
+            .unwrap(),
+    )
+    .await;
+    let cbase = ch.base_url();
+    let https_origin = cbase.replacen("http://", "https://", 1);
+    let offer = cdev
+        .start_cloud_bootstrap(CloudBootstrapInput {
+            principal: "human:owner".into(),
+            ttl_secs: 600,
+            label: Some("cloud".into()),
+            base_url: Some(https_origin.clone()),
+            instance_id: cdev.instance_id().to_string(),
+            allow_add_device: false,
+        })
+        .unwrap();
+
+    // Non-TLS cloud bootstrap still returns E_TLS_REQUIRED even when profile is invalid.
+    let no_tls = http
+        .post(format!("{cbase}/api/auth/pair/web"))
+        .header(header::ORIGIN, &cbase)
+        .json(&json!({
+            "code": offer.token,
+            "mode": "cloud_bootstrap",
+            "profile": { "handle": "BAD" },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_tls.status(), StatusCode::BAD_REQUEST);
+    let no_tls_json: Value = no_tls.json().await.unwrap();
+    assert_eq!(no_tls_json["code"], "E_TLS_REQUIRED");
+
+    // Invalid profile over HTTPS fails 400 without burning the bootstrap offer.
+    let cb_bad = http
+        .post(format!("{cbase}/api/auth/pair/web"))
+        .header("x-forwarded-proto", "https")
+        .header(header::ORIGIN, &https_origin)
+        .json(&json!({
+            "code": offer.token,
+            "mode": "cloud_bootstrap",
+            "profile": { "handle": "BAD" },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cb_bad.status(), StatusCode::BAD_REQUEST);
+
+    // Valid profile over HTTPS persists atomically and preserves pre-existing `bio`.
+    let cb_ok = http
+        .post(format!("{cbase}/api/auth/pair/web"))
+        .header("x-forwarded-proto", "https")
+        .header(header::ORIGIN, &https_origin)
+        .json(&json!({
+            "code": offer.token,
+            "mode": "cloud_bootstrap",
+            "profile": { "display_name": "Cloud Owner", "handle": "cloud.o" },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cb_ok.status(), StatusCode::OK, "{}", cb_ok.text().await.unwrap());
+    let cn = read_node(cbe.as_ref(), "human:owner").unwrap();
+    assert_eq!(cn.body["claimed_via"], "cloud_bootstrap");
+    assert_eq!(cn.body["display_name"], "Cloud Owner");
+    assert_eq!(cn.body["handle"], "cloud.o");
+    assert_eq!(cn.body["bio"], "Keep me");
+    ch.shutdown().await.unwrap();
+}
+
 mod multi_user_refresh {
     use super::*;
     use impromptu_store::orm::{ColSpec, ColType, RowData, SqlVal, TableSpec};

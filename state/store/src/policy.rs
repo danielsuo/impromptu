@@ -1710,7 +1710,7 @@ fn deny(msg: String) -> CommitError {
 }
 
 /// Self-owned editable profile fields on canonical `human:<id>` actor nodes.
-const HUMAN_PROFILE_FIELDS: &[&str] = &["display_name", "handle", "title", "bio", "avatar"];
+pub const HUMAN_PROFILE_FIELDS: &[&str] = &["display_name", "handle", "title", "bio", "avatar"];
 const MAX_HUMAN_PROFILE_DISPLAY_NAME_CHARS: usize = 128;
 const MAX_HUMAN_PROFILE_HANDLE_BYTES: usize = 32;
 const MAX_HUMAN_PROFILE_TITLE_CHARS: usize = 128;
@@ -1808,6 +1808,70 @@ fn validate_human_profile_field(
             Ok(())
         }
         _ => Ok(()),
+    }
+}
+
+/// Validates and trims an optional JSON object of editable `human:<id>` profile fields
+/// (used at sign-up, pairing, and invite-redemption boundaries before consuming one-time
+/// credentials). Unknown keys, non-string values, control characters, empty/whitespace
+/// strings, oversized values, invalid handles, and unsafe avatar paths fail with
+/// [`CommitError::Validation`]. Explicit `null` entries are omitted so sign-up never wipes
+/// an existing field.
+pub fn normalize_human_profile_fields(
+    raw: &serde_json::Value,
+) -> Result<std::collections::BTreeMap<String, String>, CommitError> {
+    let Some(map) = raw.as_object() else {
+        return Err(CommitError::Validation(
+            "profile must be a JSON object".into(),
+        ));
+    };
+    let mut out = std::collections::BTreeMap::new();
+    for (key, val) in map {
+        if !HUMAN_PROFILE_FIELDS.contains(&key.as_str()) {
+            return Err(CommitError::Validation(format!(
+                "unknown or disallowed profile field '{key}'"
+            )));
+        }
+        if val.is_null() {
+            continue;
+        }
+        let Some(s) = val.as_str() else {
+            return Err(CommitError::Validation(format!(
+                "profile field '{key}' must be a string"
+            )));
+        };
+        let allow_newline = key == "bio";
+        if s.chars()
+            .any(|c| c.is_control() && !(allow_newline && c == '\n'))
+        {
+            return Err(CommitError::Validation(format!(
+                "profile field '{key}' must not contain control characters"
+            )));
+        }
+        let trimmed = s.trim().to_string();
+        let trimmed_val = serde_json::Value::String(trimmed.clone());
+        validate_human_profile_field(key, &trimmed_val)?;
+        out.insert(key.clone(), trimmed);
+    }
+    Ok(out)
+}
+
+/// Copies any existing [`HUMAN_PROFILE_FIELDS`] from `existing` into `target` when `target`
+/// does not already specify them, so administrative/bootstrap `PutNode` writes preserve
+/// saved user profiles verbatim.
+pub fn preserve_human_profile_fields(
+    existing: Option<&serde_json::Value>,
+    target: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    let Some(prev) = existing.and_then(serde_json::Value::as_object) else {
+        return;
+    };
+    for field in HUMAN_PROFILE_FIELDS {
+        if !target.contains_key(*field) {
+            if let Some(val) = prev.get(*field) {
+                target.insert((*field).to_string(), val.clone());
+            }
+        }
     }
 }
 

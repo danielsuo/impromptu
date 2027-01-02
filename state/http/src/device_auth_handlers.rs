@@ -34,15 +34,33 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::engine::general_purpose::STANDARD as B64_STANDARD;
 use base64::Engine as _;
-use impromptu_core::state::{Caller, CommitError, CommitOp, Precondition, SqlVal, StoreBackend};
+use impromptu_core::state::{
+    Caller, CommitError, CommitOp, Node, Precondition, SqlVal, StoreBackend,
+};
 use impromptu_store::backend::store_members_is_populated;
-use impromptu_store::policy::owned_agent_namespace_owner;
+use impromptu_store::policy::{
+    normalize_human_profile_fields, owned_agent_namespace_owner, preserve_human_profile_fields,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 pub(crate) const MAX_AUTH_BODY_BYTES: usize = 16 * 1024;
+const HUMAN_ACTOR_REQUIRED_TAGS: &[&str] = &["actor", "human"];
+const MAX_PROFILE_CAS_ATTEMPTS: usize = 3;
+
+/// Validates and trims an optional `profile` JSON object supplied during pairing or invite
+/// redemption, returning `400` via [`ApiError::from_commit_error`] before any one-time code
+/// or invite use is consumed.
+pub(crate) fn parse_optional_signup_profile(
+    raw: Option<&serde_json::Value>,
+) -> Result<BTreeMap<String, String>, ApiError> {
+    match raw {
+        None | Some(serde_json::Value::Null) => Ok(BTreeMap::new()),
+        Some(val) => normalize_human_profile_fields(val).map_err(ApiError::from_commit_error),
+    }
+}
 
 fn require_device_store(state: &AppState) -> Result<DeviceAuthStore, ApiError> {
     state
@@ -83,6 +101,8 @@ pub(crate) struct PairExchangeReq {
     platform: Option<String>,
     #[serde(default)]
     app_version: Option<String>,
+    #[serde(default)]
+    profile: Option<serde_json::Value>,
 }
 
 fn targets_cloud_bootstrap(store: &DeviceAuthStore, req: &PairExchangeReq) -> bool {
@@ -93,18 +113,108 @@ fn targets_cloud_bootstrap(store: &DeviceAuthStore, req: &PairExchangeReq) -> bo
     }
 }
 
-/// Reads a human actor node's live version before checking canonical revocation
-/// tags so a concurrent revocation either fails closed here or breaks the
-/// subsequent `NodeVersion` CAS precondition.
-fn read_unrevoked_human_node_version(
+/// Reads a human actor node before checking canonical revocation tags so a
+/// concurrent revocation either fails closed here or breaks the subsequent
+/// `NodeVersion` CAS precondition.
+fn read_unrevoked_human_node(
     backend: &dyn StoreBackend,
     principal: &Principal,
-) -> Result<Option<u64>, ApiError> {
-    let existing_ver = read_live_node(backend, principal.as_str())?.map(|n| n.version);
+) -> Result<Option<Node>, ApiError> {
+    let existing = read_live_node(backend, principal.as_str())?;
     if let Some(reason) = principal_node_revoked_reason(backend, principal)? {
         return Err(ApiError::forbidden_reason(reason));
     }
-    Ok(existing_ver)
+    Ok(existing)
+}
+
+/// Applies validated sign-up/pairing profile fields strictly onto `principal`'s own
+/// canonical `human:<id>` actor node as `Caller::new(principal)` (never `Caller::store()`),
+/// preserving existing tags and unspecified profile/non-profile body fields via CAS.
+fn apply_self_human_profile(
+    state: &AppState,
+    principal: &Principal,
+    profile: &BTreeMap<String, String>,
+) -> Result<(), ApiError> {
+    if profile.is_empty() {
+        return Ok(());
+    }
+    if state.config.read_only {
+        return Err(ApiError::forbidden_reason("store is read-only"));
+    }
+    if !principal.is_human() {
+        return Err(ApiError::forbidden_reason(
+            "only a human principal can set a user profile",
+        ));
+    }
+    let id = principal.as_str();
+    let backend = state.store.backend().as_ref();
+    let caller = Caller::new(id);
+    let mut last_conflict = None;
+    for _ in 0..MAX_PROFILE_CAS_ATTEMPTS {
+        let existing = read_unrevoked_human_node(backend, principal)?;
+        let (expected_ver, ops) = match existing {
+            None => {
+                let mut body = serde_json::Map::with_capacity(profile.len());
+                for (k, v) in profile {
+                    body.insert(k.clone(), serde_json::Value::String(v.clone()));
+                }
+                (
+                    0,
+                    vec![CommitOp::PutNode {
+                        id: Some(id.to_string()),
+                        tags: HUMAN_ACTOR_REQUIRED_TAGS
+                            .iter()
+                            .map(|t| (*t).to_string())
+                            .collect(),
+                        owner: id.to_string(),
+                        body: serde_json::Value::Object(body),
+                    }],
+                )
+            }
+            Some(node) => {
+                let mut patch = serde_json::Map::new();
+                for (k, v) in profile {
+                    if node.body.get(k).and_then(serde_json::Value::as_str) != Some(v.as_str()) {
+                        patch.insert(k.clone(), serde_json::Value::String(v.clone()));
+                    }
+                }
+                let missing: Vec<String> = HUMAN_ACTOR_REQUIRED_TAGS
+                    .iter()
+                    .filter(|want| !node.tags.iter().any(|t| t.eq_ignore_ascii_case(want)))
+                    .map(|t| (*t).to_string())
+                    .collect();
+                let mut ops = Vec::with_capacity(2);
+                if !patch.is_empty() {
+                    ops.push(CommitOp::PatchNode {
+                        id: id.to_string(),
+                        patch: serde_json::Value::Object(patch),
+                        actor: id.to_string(),
+                    });
+                }
+                if !missing.is_empty() {
+                    ops.push(CommitOp::AddTags {
+                        id: id.to_string(),
+                        tags: missing,
+                        actor: id.to_string(),
+                    });
+                }
+                if ops.is_empty() {
+                    return Ok(());
+                }
+                (node.version, ops)
+            }
+        };
+        let pre = [Precondition::NodeVersion {
+            id: id.to_string(),
+            expected: expected_ver,
+        }];
+        match state.store.commit_as(&caller, &pre, &ops) {
+            Ok(_) => return Ok(()),
+            Err(err @ CommitError::PreconditionFailed(_)) => last_conflict = Some(err),
+            Err(err) => return Err(ApiError::from_commit_error(err)),
+        }
+    }
+    Err(last_conflict.map_or_else(ApiError::internal, ApiError::from_commit_error))
 }
 
 fn accept_existing_bootstrap_owner(
@@ -157,7 +267,16 @@ fn check_populated_bootstrap_roster(
 /// Validates and records the Mode B cloud bootstrap owner in `store_members`
 /// before burning the offer (including exact `human:owner` so it receives
 /// immediate `Owner` cookie access through the unified roster, ADR 0001 §4.1).
+#[cfg(test)]
 pub(crate) fn record_cloud_bootstrap_owner(state: &AppState, principal: &str) -> Result<(), ApiError> {
+    record_cloud_bootstrap_owner_with_profile(state, principal, &BTreeMap::new())
+}
+
+fn record_cloud_bootstrap_owner_with_profile(
+    state: &AppState,
+    principal: &str,
+    profile: &BTreeMap<String, String>,
+) -> Result<(), ApiError> {
     let parsed = Principal::parse(principal)
         .ok()
         .filter(Principal::is_human)
@@ -172,12 +291,12 @@ pub(crate) fn record_cloud_bootstrap_owner(state: &AppState, principal: &str) ->
     if let Ok(canon) = canon {
         let bare = canon.strip_prefix("human:").ok_or_else(ApiError::forbidden)?;
         let canon_principal = Principal::Human(canon.clone());
-        let existing_ver =
-            read_unrevoked_human_node_version(backend, &canon_principal)?.unwrap_or(0);
+        let existing_node = read_unrevoked_human_node(backend, &canon_principal)?;
+        let existing_ver = existing_node.as_ref().map_or(0, |n| n.version);
         if accept_existing_bootstrap_owner(state, backend, &canon_principal, false)?
             || check_populated_bootstrap_roster(state, backend, &canon_principal)?
         {
-            return Ok(());
+            return apply_self_human_profile(state, &canon_principal, profile);
         }
         if state.config.read_only {
             return Err(ApiError::forbidden_reason("store is read-only"));
@@ -187,7 +306,7 @@ pub(crate) fn record_cloud_bootstrap_owner(state: &AppState, principal: &str) ->
             .ensure_table_spec(&full_store_members_table_spec())
             .map_err(|_| ApiError::internal())?;
         if check_populated_bootstrap_roster(state, backend, &canon_principal)? {
-            return Ok(());
+            return apply_self_human_profile(state, &canon_principal, profile);
         }
         let mut values = BTreeMap::new();
         values.insert("principal".into(), SqlVal::Text(canon.clone()));
@@ -213,6 +332,17 @@ pub(crate) fn record_cloud_bootstrap_owner(state: &AppState, principal: &str) ->
                 expected: existing_ver,
             },
         ];
+        let mut node_body = serde_json::Map::with_capacity(3 + profile.len());
+        node_body.insert("principal".into(), serde_json::Value::String(canon.clone()));
+        node_body.insert("role".into(), serde_json::Value::String("owner".into()));
+        node_body.insert(
+            "claimed_via".into(),
+            serde_json::Value::String("cloud_bootstrap".into()),
+        );
+        for (k, v) in profile {
+            node_body.insert(k.clone(), serde_json::Value::String(v.clone()));
+        }
+        preserve_human_profile_fields(existing_node.as_ref().map(|n| &n.body), &mut node_body);
         let ops = vec![
             CommitOp::TablePut {
                 table: "store_members".into(),
@@ -225,11 +355,7 @@ pub(crate) fn record_cloud_bootstrap_owner(state: &AppState, principal: &str) ->
                 id: Some(canon.clone()),
                 tags: vec!["actor".into(), "human".into(), "role:owner".into()],
                 owner: canon.clone(),
-                body: serde_json::json!({
-                    "principal": canon,
-                    "role": "owner",
-                    "claimed_via": "cloud_bootstrap",
-                }),
+                body: serde_json::Value::Object(node_body),
             },
         ];
         return match state.store.commit_as(&Caller::store(), &pre, &ops) {
@@ -244,7 +370,7 @@ pub(crate) fn record_cloud_bootstrap_owner(state: &AppState, principal: &str) ->
                 if accept_existing_bootstrap_owner(state, backend, &canon_principal, false)?
                     || check_populated_bootstrap_roster(state, backend, &canon_principal)?
                 {
-                    return Ok(());
+                    return apply_self_human_profile(state, &canon_principal, profile);
                 }
                 Err(ApiError::from_commit_error(err))
             }
@@ -528,6 +654,10 @@ pub(crate) async fn handle_post_pair_exchange(
             "HTTPS is required for cloud bootstrap pairing",
         ));
     }
+    let profile = parse_optional_signup_profile(req.profile.as_ref())?;
+    if !profile.is_empty() && state.config.read_only {
+        return Err(ApiError::forbidden_reason("store is read-only"));
+    }
     let client_ip = client_ip_from_request(
         connect_info.map(|Extension(ci)| ci.0.ip()),
         &headers,
@@ -551,7 +681,9 @@ pub(crate) async fn handle_post_pair_exchange(
                 client_ip,
                 &instance_id,
                 ts_login,
-                |principal| record_cloud_bootstrap_owner(&state_clone, principal),
+                |principal| {
+                    record_cloud_bootstrap_owner_with_profile(&state_clone, principal, &profile)
+                },
             )
         })
         .await?
@@ -566,13 +698,19 @@ pub(crate) async fn handle_post_pair_exchange(
     }
     let state_clone = state.clone();
     match run_blocking(move || {
-        let backend = state_clone.store.backend().as_ref();
         let outcome = store.exchange_pairing_checked(
             input,
             client_ip,
             &instance_id,
             ts_login,
-            |principal| check_active_device_principal(backend, principal),
+            |principal, scopes| {
+                check_pairing_principal_and_apply_profile(
+                    &state_clone,
+                    principal,
+                    scopes,
+                    &profile,
+                )
+            },
         );
         finish_checked_device_auth(&state_clone, &store, outcome)
     })
@@ -703,6 +841,16 @@ pub(crate) async fn handle_post_pair_web(
         .await?
     };
 
+    if is_cloud && !is_https {
+        return Err(ApiError::tls_required(
+            "HTTPS is required for cloud bootstrap pairing",
+        ));
+    }
+    let profile = parse_optional_signup_profile(req.profile.as_ref())?;
+    if !profile.is_empty() && state.config.read_only {
+        return Err(ApiError::forbidden_reason("store is read-only"));
+    }
+
     let peer_ip = connect_info.map(|Extension(ci)| ci.0.ip());
     let client_ip = client_ip_from_request(
         peer_ip,
@@ -720,18 +868,15 @@ pub(crate) async fn handle_post_pair_web(
     };
 
     if is_cloud {
-        if !is_https {
-            return Err(ApiError::tls_required(
-                "HTTPS is required for cloud bootstrap pairing",
-            ));
-        }
         let state_clone = state.clone();
         let bundle = match run_blocking(move || {
             store.exchange_cloud_bootstrap_web(
                 input,
                 client_ip,
                 tailscale_login,
-                |principal| record_cloud_bootstrap_owner(&state_clone, principal),
+                |principal| {
+                    record_cloud_bootstrap_owner_with_profile(&state_clone, principal, &profile)
+                },
             )
         })
         .await?
@@ -763,12 +908,18 @@ pub(crate) async fn handle_post_pair_web(
 
     let state_clone = state.clone();
     let out = match run_blocking(move || {
-        let backend = state_clone.store.backend().as_ref();
         let outcome = store.exchange_web_pairing_checked(
             input,
             client_ip,
             tailscale_login,
-            |principal| check_active_device_principal(backend, principal),
+            |principal, scopes| {
+                check_pairing_principal_and_apply_profile(
+                    &state_clone,
+                    principal,
+                    scopes,
+                    &profile,
+                )
+            },
         );
         finish_checked_device_auth(&state_clone, &store, outcome)
     })
@@ -878,11 +1029,51 @@ fn evaluate_device_principal_status(
     Ok(member_status)
 }
 
-fn check_active_device_principal(
-    backend: &dyn StoreBackend,
+fn check_pairing_principal_and_apply_profile(
+    state: &AppState,
     principal: &str,
+    scopes: &[DeviceScope],
+    profile: &BTreeMap<String, String>,
 ) -> Result<(), RefreshPrincipalReject> {
-    check_device_refresh_subject(backend, "", principal, false)
+    let backend = state.store.backend().as_ref();
+    check_device_refresh_subject(backend, "", principal, false)?;
+    if profile.is_empty() {
+        return Ok(());
+    }
+    let apply = || -> Result<(), ApiError> {
+        if !scopes.iter().any(|s| *s != DeviceScope::ReadOnly) {
+            return Err(ApiError::forbidden_reason(
+                "read-only pairing code cannot update a user profile",
+            ));
+        }
+        let has_members = store_members_is_populated(backend).map_err(|_| ApiError::internal())?;
+        let canon = require_principal_or_rostered_default(
+            backend,
+            has_members,
+            "device principal",
+            principal,
+        )?;
+        let parsed = Principal::parse(&canon)
+            .map_err(|_| ApiError::forbidden_reason(PRINCIPAL_NOT_PERMITTED_REASON))?;
+        let Principal::Human(ref human) = parsed else {
+            return Err(ApiError::forbidden_reason(
+                "only a human principal can set a user profile",
+            ));
+        };
+        if has_members {
+            if let Some((role, _)) =
+                lookup_store_member_row(backend, human).map_err(|_| ApiError::internal())?
+            {
+                if parse_member_role(&role).ok_or_else(ApiError::internal)? == "guest" {
+                    return Err(ApiError::forbidden_reason(
+                        "guest callers cannot modify user profiles",
+                    ));
+                }
+            }
+        }
+        apply_self_human_profile(state, &parsed, profile)
+    };
+    apply().map_err(RefreshPrincipalReject::Error)
 }
 
 fn check_device_refresh_subject(

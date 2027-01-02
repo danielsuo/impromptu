@@ -227,6 +227,307 @@ async fn auth_dir_rejects_store_nesting_symlinks_and_persists_instance_id_and_ha
 }
 
 #[tokio::test]
+async fn invite_redeem_persists_profile_atomically_validates_and_enforces_rbac() {
+    let clock = Arc::new(AtomicI64::new(epoch_now_ms()));
+    let (handle, store, owner_tok, uid) = spawn_server_with_clock(None, Arc::clone(&clock)).await;
+    let client = http_client();
+    let base = handle.base_url();
+    let sha = "a".repeat(64);
+    let avatar_path = format!("/stores/default/api/v1/blobs/{sha}");
+
+    // Seed founder's own profile so we can verify cross-user writes never touch it.
+    let founder_set = client
+        .post(format!("{base}/api/v1/commit"))
+        .bearer_auth(&owner_tok)
+        .json(&json!({
+            "client_op_id": "founder-prof-1",
+            "preconditions": [],
+            "ops": [{
+                "PatchNode": {
+                    "id": "human:founder",
+                    "patch": { "display_name": "Founder One" },
+                    "actor": "human:founder"
+                }
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    if founder_set.status() != StatusCode::OK {
+        // If `seed_owner` did not create a `human:founder` actor node yet, create it as self.
+        let put = client
+            .post(format!("{base}/api/v1/commit"))
+            .bearer_auth(&owner_tok)
+            .json(&json!({
+                "client_op_id": "founder-prof-put",
+                "preconditions": [],
+                "ops": [{
+                    "PutNode": {
+                        "id": "human:founder",
+                        "tags": ["actor", "human", "role:owner"],
+                        "owner": "human:founder",
+                        "body": { "display_name": "Founder One" }
+                    }
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK, "{}", put.text().await.unwrap());
+    }
+
+    // Create a single-use member invite bound to `human:bob`.
+    let inv: Value = client
+        .post(format!("{base}/api/v1/invites"))
+        .bearer_auth(&owner_tok)
+        .json(&json!({
+            "role": "member",
+            "ttl_secs": 600,
+            "bound_principal": "human:bob"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_tok_inv = inv["invite_token"].as_str().unwrap().to_string();
+
+    // Every invalid/oversized/malicious profile fails 400 WITHOUT consuming the invite.
+    let bad_profiles = [
+        json!("not-an-object"),
+        json!(["array"]),
+        json!({ "display_name": 42 }),
+        json!({ "display_name": "" }),
+        json!({ "display_name": "   " }),
+        json!({ "display_name": "x".repeat(129) }),
+        json!({ "display_name": "Bob\nLin" }),
+        json!({ "display_name": "\nBob" }),
+        json!({ "handle": "BobUpper" }),
+        json!({ "handle": "@bob" }),
+        json!({ "handle": "bob--lead" }),
+        json!({ "handle": "b".repeat(33) }),
+        json!({ "title": "t".repeat(129) }),
+        json!({ "title": "Eng\tLead" }),
+        json!({ "bio": "z".repeat(501) }),
+        json!({ "bio": "line1\rline2" }),
+        json!({ "avatar": "javascript:alert(1)" }),
+        json!({ "avatar": "https://evil.example/avatar.png" }),
+        json!({ "avatar": "/api/v1/blobs/not-hex" }),
+        json!({ "avatar": format!("/stores/../api/v1/blobs/{sha}") }),
+        json!({ "role": "owner" }),
+        json!({ "principal": "human:founder" }),
+        json!({ "target_principal": "human:founder" }),
+    ];
+    for bad in bad_profiles {
+        let res = client
+            .post(format!("{base}/api/v1/invites/redeem"))
+            .json(&json!({
+                "invite_token": bob_tok_inv,
+                "principal": "human:bob",
+                "profile": bad,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad}");
+    }
+
+    // Bound-principal mismatch fails 403 without consuming the invite or touching founder.
+    let mismatch = client
+        .post(format!("{base}/api/v1/invites/redeem"))
+        .json(&json!({
+            "invite_token": bob_tok_inv,
+            "principal": "human:founder",
+            "profile": { "display_name": "Spoofed" },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mismatch.status(), StatusCode::FORBIDDEN);
+
+    // Valid redemption succeeds on the very same single-use invite and persists atomically.
+    let ok = client
+        .post(format!("{base}/api/v1/invites/redeem"))
+        .json(&json!({
+            "invite_token": bob_tok_inv,
+            "principal": "human:bob",
+            "profile": {
+                "display_name": "  Bob Patel  ",
+                "handle": " bob.p ",
+                "title": "  Systems Engineer ",
+                "bio": "  Line one.\nLine two. ",
+                "avatar": format!(" {avatar_path} "),
+            },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let ok_body: Value = ok.json().await.unwrap();
+    assert_eq!(ok_body["store_uid"], uid);
+    assert_eq!(ok_body["principal"], "human:bob");
+    assert_eq!(ok_body["role"], "member");
+    assert_eq!(
+        ok_body["profile"],
+        json!({
+            "display_name": "Bob Patel",
+            "handle": "bob.p",
+            "title": "Systems Engineer",
+            "bio": "Line one.\nLine two.",
+            "avatar": avatar_path,
+        })
+    );
+    let bob_access = ok_body["access_token"].as_str().unwrap().to_string();
+
+    let bob_node = match store
+        .backend()
+        .read(impromptu_store::StoreRead::Node { id: "human:bob".into() })
+        .unwrap()
+    {
+        impromptu_store::StoreReadResult::Node(Some(n)) => n,
+        other => panic!("expected human:bob node, got {other:?}"),
+    };
+    assert_eq!(bob_node.owner, "human:bob");
+    assert!(bob_node.tags.contains(&"actor".to_string()));
+    assert!(bob_node.tags.contains(&"human".to_string()));
+    assert!(bob_node.tags.contains(&"role:member".to_string()));
+    assert_eq!(
+        bob_node.body,
+        json!({
+            "principal": "human:bob",
+            "role": "member",
+            "display_name": "Bob Patel",
+            "handle": "bob.p",
+            "title": "Systems Engineer",
+            "bio": "Line one.\nLine two.",
+            "avatar": avatar_path,
+        })
+    );
+
+    // A second invite cannot overwrite existing `human:bob` (409), and redeeming as
+    // `human:carol` without `profile` omits `profile` from response and node body.
+    let inv2: Value = client
+        .post(format!("{base}/api/v1/invites"))
+        .bearer_auth(&owner_tok)
+        .json(&json!({ "role": "member", "ttl_secs": 600 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let inv2_tok = inv2["invite_token"].as_str().unwrap().to_string();
+    let dup = client
+        .post(format!("{base}/api/v1/invites/redeem"))
+        .json(&json!({
+            "invite_token": inv2_tok,
+            "principal": "human:bob",
+            "profile": { "display_name": "Overwrite" },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup.status(), StatusCode::CONFLICT);
+    let carol: Value = client
+        .post(format!("{base}/api/v1/invites/redeem"))
+        .json(&json!({ "invite_token": inv2_tok, "principal": "human:carol" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(carol.get("profile").is_none());
+
+    // Guest invite rejects non-empty profile (403) without burning the invite,
+    // then accepts null-only/empty profile (200).
+    let guest_inv: Value = client
+        .post(format!("{base}/api/v1/invites"))
+        .bearer_auth(&owner_tok)
+        .json(&json!({ "role": "guest", "ttl_secs": 600 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let guest_tok = guest_inv["invite_token"].as_str().unwrap().to_string();
+    let guest_bad = client
+        .post(format!("{base}/api/v1/invites/redeem"))
+        .json(&json!({
+            "invite_token": guest_tok,
+            "principal": "human:guest1",
+            "profile": { "display_name": "Guest Name" },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guest_bad.status(), StatusCode::FORBIDDEN);
+    let guest_ok = client
+        .post(format!("{base}/api/v1/invites/redeem"))
+        .json(&json!({
+            "invite_token": guest_tok,
+            "principal": "human:guest1",
+            "profile": { "display_name": null },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guest_ok.status(), StatusCode::OK);
+
+    // Cross-user profile writes are rejected 403 in both directions.
+    let bob_to_founder = client
+        .post(format!("{base}/api/v1/commit"))
+        .bearer_auth(&bob_access)
+        .json(&json!({
+            "client_op_id": "bob-spoof-founder",
+            "preconditions": [],
+            "ops": [{
+                "PatchNode": {
+                    "id": "human:founder",
+                    "patch": { "display_name": "Hacked" },
+                    "actor": "human:bob"
+                }
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_to_founder.status(), StatusCode::FORBIDDEN);
+    let founder_to_bob = client
+        .post(format!("{base}/api/v1/commit"))
+        .bearer_auth(&owner_tok)
+        .json(&json!({
+            "client_op_id": "founder-spoof-bob",
+            "preconditions": [],
+            "ops": [{
+                "PatchNode": {
+                    "id": "human:bob",
+                    "patch": { "display_name": "Hacked" },
+                    "actor": "human:founder"
+                }
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(founder_to_bob.status(), StatusCode::FORBIDDEN);
+
+    let founder_node = match store
+        .backend()
+        .read(impromptu_store::StoreRead::Node { id: "human:founder".into() })
+        .unwrap()
+    {
+        impromptu_store::StoreReadResult::Node(Some(n)) => n,
+        other => panic!("expected human:founder node, got {other:?}"),
+    };
+    assert_eq!(founder_node.body["display_name"], "Founder One");
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn invites_lifecycle_concurrent_single_use_and_bare_id_collision() {
     let clock = Arc::new(AtomicI64::new(epoch_now_ms()));
     let (handle, store, owner_tok, uid) = spawn_server_with_clock(None, Arc::clone(&clock)).await;

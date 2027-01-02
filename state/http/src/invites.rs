@@ -11,6 +11,7 @@ use crate::device_auth::{
     clean_opt_meta, enforce_mode_0600, hash_domain, mint_b64url, mint_prefixed_id, open_lock_file,
     verify_auth_dir, MAX_DB_BYTES, MAX_LABEL_CHARS, OPAQUE_TOKEN_BYTES,
 };
+use crate::device_auth_handlers::parse_optional_signup_profile;
 use crate::handlers::{extract_json, json_no_store};
 use crate::scoped_tokens::{
     full_store_members_table_spec, node_has_revocation_tag, parse_member_role,
@@ -486,6 +487,8 @@ pub struct RedeemInviteOutput {
     pub refresh_token: String,
     pub refresh_expires_in: u64,
     pub refresh_expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<BTreeMap<String, String>>,
 }
 
 impl fmt::Debug for RedeemInviteOutput {
@@ -870,6 +873,7 @@ impl InviteStore {
             external_identity,
             requested_mode,
             requested_ttl_secs,
+            profile,
         } = input;
         let store_meta = state.store.sync_meta().map_err(|_| ApiError::internal())?;
         let live_uid = store_meta.store_uid.as_str();
@@ -971,6 +975,11 @@ impl InviteStore {
         let inv_role = parse_member_role(&inv_role_raw)
             .ok_or_else(ApiError::internal)?
             .to_string();
+        if inv_role == "guest" && !profile.is_empty() {
+            return Err(ApiError::forbidden_reason(
+                "guest callers cannot modify user profiles",
+            ));
+        }
 
         let backend = state.store.backend().as_ref();
         let has_members = store_members_is_populated(backend).map_err(|_| ApiError::internal())?;
@@ -1054,6 +1063,12 @@ impl InviteStore {
         values.insert("joined_at_ms".into(), SqlVal::Int(now_ms));
         values.insert("updated_at_ms".into(), SqlVal::Int(now_ms));
 
+        let mut node_body = serde_json::Map::with_capacity(2 + profile.len());
+        node_body.insert("principal".into(), serde_json::Value::String(redeeming.clone()));
+        node_body.insert("role".into(), serde_json::Value::String(inv_role.clone()));
+        for (k, v) in profile {
+            node_body.insert(k.clone(), serde_json::Value::String(v.clone()));
+        }
         let ops = vec![
             CommitOp::TablePut {
                 table: "store_members".into(),
@@ -1066,7 +1081,7 @@ impl InviteStore {
                 id: Some(redeeming.clone()),
                 tags: vec!["actor".into(), "human".into(), format!("role:{inv_role}")],
                 owner: redeeming.clone(),
-                body: json!({ "principal": redeeming, "role": inv_role }),
+                body: serde_json::Value::Object(node_body),
             },
         ];
         // Deleted tombstones evaluate to version 0 for `NodeVersion` CAS across backends.
@@ -1117,6 +1132,7 @@ impl InviteStore {
             refresh_token: pair.refresh_token,
             refresh_expires_in: pair.refresh_expires_in,
             refresh_expires_at_ms: pair.refresh_expires_at_ms,
+            profile: (!profile.is_empty()).then(|| profile.clone()),
         })
     }
 }
@@ -1129,6 +1145,7 @@ pub(crate) struct RedeemInviteInput<'a> {
     pub(crate) external_identity: Option<(&'a str, &'a str)>,
     pub(crate) requested_mode: Option<TokenAccessMode>,
     pub(crate) requested_ttl_secs: Option<u64>,
+    pub(crate) profile: &'a BTreeMap<String, String>,
 }
 
 fn require_invite_admin_role(
@@ -1280,6 +1297,8 @@ pub(crate) struct RedeemInviteReq {
     mode: Option<TokenAccessMode>,
     #[serde(default)]
     ttl_secs: Option<u64>,
+    #[serde(default)]
+    profile: Option<serde_json::Value>,
 }
 
 /// `POST /api/v1/invites/redeem` — atomic single-use `#invite=` redemption
@@ -1297,6 +1316,7 @@ pub(crate) async fn handle_redeem_invite(
         return Err(ApiError::forbidden_reason("store is read-only"));
     }
     let req = extract_json(payload)?;
+    let profile = parse_optional_signup_profile(req.profile.as_ref())?;
     let ts_verified = if state.config.auth.tailscale.identity_auth {
         if let Some(Extension(axum::extract::ConnectInfo(peer_cred))) = ts_peer {
             let identity = crate::tailscale::verify_tailscale_unix_whois(
@@ -1357,6 +1377,7 @@ pub(crate) async fn handle_redeem_invite(
                 external_identity: verified_login.as_deref().map(|sub| ("tailscale", sub)),
                 requested_mode: req.mode,
                 requested_ttl_secs: req.ttl_secs,
+                profile: &profile,
             },
         )
     })

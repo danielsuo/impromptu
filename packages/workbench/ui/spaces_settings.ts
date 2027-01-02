@@ -20,6 +20,13 @@ import {
   normalizeSpaceId,
   sanitizeLinkedWorkbenchUrl,
 } from './pages';
+import type * as ProfileSettingsModule from './profile_settings';
+import type {
+  MountedCompactProfileFields,
+  ProfileSettingsApi,
+  UserProfileData,
+  UserProfileSnapshot,
+} from './profile_settings';
 
 export type SpaceMemberRole = 'owner' | 'admin' | 'member' | 'guest';
 export type SpaceAgentAttachMode = 'off' | 'ro' | 'rw';
@@ -56,6 +63,12 @@ export interface ParsedInviteInput {
   readonly spaceHint?: string;
 }
 
+/** Parsed invite payload plus optional redeeming principal and sign-up profile fields. */
+export interface JoinSpaceInput extends ParsedInviteInput {
+  readonly principal?: string;
+  readonly profile?: UserProfileData;
+}
+
 export interface InvitePreviewInfo {
   readonly serverOrigin: string;
   readonly storeId: string;
@@ -80,6 +93,8 @@ export interface CreateSpaceResult {
 
 export interface JoinSpaceResult {
   readonly space: SpaceInfo;
+  readonly principal?: string;
+  readonly profileSaved?: boolean;
 }
 
 export interface SecretInspectionResult {
@@ -140,7 +155,7 @@ export interface SpacesSettingsApi {
   listSpaces?(signal?: AbortSignal): Promise<{ readonly spaces: readonly SpaceInfo[]; readonly linkedWorkbenches: readonly LinkedWorkbenchInfo[] }>;
   createSpace(input: CreateSpaceInput, signal?: AbortSignal): Promise<CreateSpaceResult>;
   previewInvite(input: ParsedInviteInput, signal?: AbortSignal): Promise<InvitePreviewInfo>;
-  joinSpace(input: ParsedInviteInput, signal?: AbortSignal): Promise<JoinSpaceResult>;
+  joinSpace(input: JoinSpaceInput, signal?: AbortSignal): Promise<JoinSpaceResult>;
   listMembers(spaceId: string, signal?: AbortSignal): Promise<readonly SpaceMemberInfo[]>;
   createInvite(spaceId: string, role: SpaceMemberRole, signal?: AbortSignal): Promise<{ readonly inviteUrl: string; readonly inviteCode?: string }>;
   changeMemberRole(spaceId: string, principal: string, role: SpaceMemberRole, storeUid?: string, signal?: AbortSignal): Promise<void>;
@@ -167,6 +182,10 @@ export interface SpacesSettingsOptions {
   readonly onSpacesChange?: (spaces: readonly SpaceInfo[]) => void;
   readonly onLinkedWorkbenchesChange?: (links: readonly LinkedWorkbenchInfo[]) => void;
   readonly onSelectSpace?: (spaceId: string) => void;
+  readonly getProfileApi?: (storeId?: string) => Promise<ProfileSettingsApi | null> | ProfileSettingsApi | null;
+  readonly getProfileViewer?: () => string;
+  readonly onProfileSaved?: (snap: UserProfileSnapshot) => void;
+  readonly isOffline?: () => boolean;
   readonly notify?: (opts: ToastOptions) => void;
   readonly confirmGate?: ImpConfirmGate;
   readonly signal: AbortSignal;
@@ -180,6 +199,13 @@ export interface MountedSpacesSettings {
 }
 
 const INVITE_TOKEN_RE = /^[A-Za-z0-9._:-]{4,256}$/;
+const STORE_INVITE_PREFIX = 'impi1.';
+
+function extractStoreInviteUid(token: string): string | null {
+  if (!token.startsWith(STORE_INVITE_PREFIX)) return null;
+  const parts = token.split('.');
+  return parts.length === 3 && parts[1] && parts[2] ? parts[1] : null;
+}
 const PEM_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
 const URL_CRED_RE = /\b(https?:\/\/)(?!\[REDACTED(?:_[A-Z_]+)?\]@)([^\s/@:]+:[^\s/@]+)@/gi;
 const QUERY_SECRET_RE = /([?&](?:api[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|token|secret|password|passwd|sig|session|code)=)(?!\[REDACTED(?:_[A-Z_]+)?\])([^&#\s]+)/gi;
@@ -277,6 +303,12 @@ export function parseInviteInput(raw: string): ParsedInviteInput | null {
       serverOrigin: url.origin,
       ...(spaceHint ? { spaceHint } : {}),
     };
+  }
+  if (trimmed.startsWith('#')) {
+    const hashParams = new URLSearchParams(trimmed.slice(1));
+    const tok = (hashParams.get('invite') ?? '').trim();
+    if (!INVITE_TOKEN_RE.test(tok)) return null;
+    return { inviteToken: tok };
   }
   if (!INVITE_TOKEN_RE.test(trimmed)) return null;
   return { inviteToken: trimmed };
@@ -617,6 +649,46 @@ export function createHttpSpacesSettingsApi(
     },
     async joinSpace(input, signal) {
       const targetId = input.spaceHint || 'default';
+      if (extractStoreInviteUid(input.inviteToken)) {
+        let wireProfile: Record<string, string> | null = null;
+        if (input.profile) {
+          const profMod = await import('./profile_settings.js');
+          const checked = profMod.validateProfileDraft(input.profile, { allowEmptyDisplayName: true });
+          if (!checked.ok) {
+            throw new Error(Object.values(checked.errors).find(Boolean) ?? 'Check your profile fields and try again.');
+          }
+          wireProfile = profMod.toProfileWirePayload(checked.value);
+        }
+        const principal = input.principal?.trim() ?? '';
+        const redeemed = await reqJson<Record<string, unknown>>(
+          `/stores/${encodeURIComponent(targetId)}/api/v1/invites/redeem`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              invite_token: input.inviteToken,
+              ...(principal ? { principal } : {}),
+              ...(wireProfile ? { profile: wireProfile } : {}),
+            }),
+            ...(signal ? { signal } : {}),
+          },
+        );
+        const storeUid = typeof redeemed['store_uid'] === 'string' ? redeemed['store_uid'] : undefined;
+        const redeemedPrincipal = typeof redeemed['principal'] === 'string' ? redeemed['principal'] : undefined;
+        return {
+          space: {
+            id: targetId,
+            displayName: targetId,
+            isShared: true,
+            isPrimary: false,
+            ...(storeUid ? { storeUid } : {}),
+            health: 'live',
+            waitingForMe: 0,
+            openApprovals: 0,
+          },
+          profileSaved: Boolean(wireProfile),
+          ...(redeemedPrincipal ? { principal: redeemedPrincipal } : {}),
+        };
+      }
       const tokenHash = sha256HexSync(input.inviteToken);
       await commitOps(targetId, [{
         EmitEvent: {
@@ -834,6 +906,7 @@ const SPACES_STYLES = `@layer widgets{
 .imp-wb-spaces-notice-text{overflow-wrap:anywhere}
 .imp-wb-spaces-form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--imp-space-3);min-inline-size:0;padding:var(--imp-space-3);border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-md);background:var(--imp-surface-1);box-sizing:border-box}
 .imp-wb-spaces-form-single{grid-template-columns:minmax(0,1fr)}
+.imp-wb-spaces-join-profile{min-inline-size:0}
 .imp-wb-spaces-field{grid-template-rows:auto auto;row-gap:var(--imp-space-1);inline-size:100%;min-inline-size:0}
 .imp-wb-spaces-field>[data-part='label']{font-size:var(--imp-fs-xs);font-weight:var(--imp-fw-medium);color:var(--imp-fg-muted)}
 .imp-wb-spaces-field>[data-part='hint']:empty,.imp-wb-spaces-field>[data-part='error']:empty{display:none}
@@ -894,6 +967,8 @@ const SPACES_STYLES = `@layer widgets{
 @media (any-pointer:coarse){
 .imp-wb-spaces-row-link{min-block-size:var(--imp-touch-min);min-inline-size:var(--imp-touch-min)}
 .imp-wb-spaces-preview-fp>summary{min-block-size:var(--imp-touch-min)}
+.imp-wb-spaces-form imp-button{min-block-size:var(--imp-touch-min);min-inline-size:var(--imp-touch-min)}
+.imp-wb-spaces-form imp-input input{min-block-size:var(--imp-touch-min)}
 }
 @media (forced-colors:active){
 .imp-wb-spaces-empty,.imp-wb-spaces-form,.imp-wb-spaces-invite,.imp-wb-spaces-preview,.imp-wb-spaces-list,.imp-wb-spaces-row,.imp-wb-spaces-linked{border-color:CanvasText}
@@ -966,6 +1041,10 @@ export function mountSpacesSettings(host: HTMLElement, opts: SpacesSettingsOptio
   let createdInviteSpaceName = '';
   let lastSpaceTabsSig = '';
   let statusNotice: { readonly tone: 'info' | 'warning' | 'danger'; readonly text: string } | null = null;
+  let joining = false;
+  let joinProfileMod: typeof ProfileSettingsModule | null = null;
+  let joinProfileCtrl: MountedCompactProfileFields | null = null;
+  let joinProfileLoading: Promise<void> | null = null;
   let disposed = false;
 
   const mk = <K extends keyof HTMLElementTagNameMap>(tag: K, cls: string, part?: string): HTMLElementTagNameMap[K] => {
@@ -1103,6 +1182,18 @@ export function mountSpacesSettings(host: HTMLElement, opts: SpacesSettingsOptio
   joinInp.dataset['field'] = 'join-invite-input';
   const joinField = mkField('Invite link or code', joinInp, true, 'join-invite-input');
 
+  const joinPrincipalInp = doc.createElement('imp-input') as ImpInput;
+  joinPrincipalInp.size = 'sm';
+  joinPrincipalInp.placeholder = 'e.g. human:alex';
+  joinPrincipalInp.setAttribute('aria-label', 'Account ID');
+  joinPrincipalInp.setAttribute('spellcheck', 'false');
+  joinPrincipalInp.dataset['field'] = 'join-principal-input';
+  const joinPrincipalField = mkField('Account ID', joinPrincipalInp, false, 'join-principal-input');
+  joinPrincipalField.hidden = true;
+
+  const joinProfileSlot = mk('div', 'imp-wb-spaces-join-profile', 'join-profile-slot');
+  joinProfileSlot.hidden = true;
+
   const joinPreviewBtn = mkBtn('Preview invite', 'preview-invite', 'primary');
   const joinSubmitBtn = mkBtn('Join space', 'submit-join-space', 'secondary');
   joinSubmitBtn.type = 'submit';
@@ -1112,7 +1203,7 @@ export function mountSpacesSettings(host: HTMLElement, opts: SpacesSettingsOptio
   joinActRow.append(joinPreviewBtn, joinSubmitBtn, joinCancelBtn);
   const joinPreviewCard = mk('div', 'imp-wb-spaces-preview', 'join-preview');
   joinPreviewCard.hidden = true;
-  joinForm.append(joinField, joinActRow, joinPreviewCard);
+  joinForm.append(joinField, joinPrincipalField, joinProfileSlot, joinActRow, joinPreviewCard);
 
   // Attached Shared Spaces management
   const activeSpacesWrap = mk('div', 'imp-wb-spaces-active', 'spaces-active-wrap');
@@ -1595,29 +1686,51 @@ export function mountSpacesSettings(host: HTMLElement, opts: SpacesSettingsOptio
       noticeEl.tone = statusNotice.tone;
       noticeSpan.textContent = statusNotice.text;
     }
+    const liveParsed = activePanelMode === 'join' ? parseInviteInput(joinInp.value) : null;
+    const storeInviteUid = liveParsed ? extractStoreInviteUid(liveParsed.inviteToken) : null;
+    const isStoreInvite = Boolean(storeInviteUid);
+    joinPrincipalField.hidden = !isStoreInvite;
+    joinPreviewBtn.hidden = isStoreInvite;
+    const appendFingerprint = (uid: string): void => {
+      const det = mk('details', 'imp-wb-spaces-preview-fp');
+      const sum = doc.createElement('summary');
+      sum.textContent = 'Space fingerprint';
+      const fp = doc.createElement('code');
+      fp.textContent = uid;
+      det.append(sum, fp);
+      joinPreviewCard.append(det);
+    };
     if (invitePreview) {
       joinPreviewCard.hidden = false;
       joinPreviewCard.replaceChildren();
       const info = mk('span', 'imp-wb-spaces-preview-info');
       info.textContent = `${invitePreview.displayName} \u00b7 ${invitePreview.serverOrigin} \u00b7 invited by @${invitePreview.inviter.replace(/^human:/, '')} as ${invitePreview.role}`;
       joinPreviewCard.append(info);
-      if (invitePreview.storeUid) {
-        const det = mk('details', 'imp-wb-spaces-preview-fp');
-        const sum = doc.createElement('summary');
-        sum.textContent = 'Space fingerprint';
-        const fp = doc.createElement('code');
-        fp.textContent = invitePreview.storeUid;
-        det.append(sum, fp);
-        joinPreviewCard.append(det);
-      }
+      if (invitePreview.storeUid) appendFingerprint(invitePreview.storeUid);
       joinPreviewBtn.variant = 'secondary';
       joinSubmitBtn.variant = 'primary';
-      joinSubmitBtn.disabled = false;
+      joinSubmitBtn.disabled = joining;
+    } else if (isStoreInvite && liveParsed && storeInviteUid) {
+      joinPreviewCard.hidden = false;
+      joinPreviewCard.replaceChildren();
+      const info = mk('span', 'imp-wb-spaces-preview-info');
+      info.textContent = `Store invite \u00b7 ${liveParsed.serverOrigin || liveParsed.spaceHint || 'default'}`;
+      joinPreviewCard.append(info);
+      appendFingerprint(storeInviteUid);
+      joinSubmitBtn.variant = 'primary';
+      joinSubmitBtn.disabled = joining;
     } else {
       joinPreviewCard.hidden = true;
       joinPreviewBtn.variant = 'primary';
       joinSubmitBtn.variant = 'secondary';
       joinSubmitBtn.disabled = true;
+    }
+    if (joinProfileCtrl) {
+      if (invitePreview?.role === 'guest') {
+        joinProfileCtrl.setDisabled(true, 'Guest invites are read-only and cannot set a profile.');
+      } else {
+        joinProfileCtrl.setDisabled(joining);
+      }
     }
     renderSpaceTabs();
     renderMembers();
@@ -1646,12 +1759,46 @@ export function mountSpacesSettings(host: HTMLElement, opts: SpacesSettingsOptio
     activePanelMode = next;
     render();
   }, sig);
+  const ensureJoinProfile = (): void => {
+    if (joinProfileCtrl || joinProfileLoading || disposed || ac.signal.aborted) return;
+    joinProfileLoading = import('./profile_settings.js')
+      .then(async (mod) => {
+        if (disposed || ac.signal.aborted) return;
+        joinProfileMod = mod;
+        const fallback = (opts.getProfileViewer?.() ?? opts.viewerHandle ?? '').trim();
+        const ctrl = mod.mountCompactProfileFields(joinProfileSlot, {
+          idPrefix: 'imp-wb-join-profile',
+          ...(fallback ? { fallbackName: fallback } : {}),
+          ...(opts.isOffline ? { isOffline: opts.isOffline } : {}),
+          signal: ac.signal,
+        });
+        joinProfileCtrl = ctrl;
+        joinProfileSlot.hidden = false;
+        if (invitePreview?.role === 'guest') {
+          ctrl.setDisabled(true, 'Guest invites are read-only and cannot set a profile.');
+        } else if (joining) {
+          ctrl.setDisabled(true);
+        }
+        if (opts.getProfileApi) {
+          const api = await Promise.resolve(opts.getProfileApi()).catch(() => null);
+          if (!disposed && !ac.signal.aborted && api?.uploadAvatar) {
+            ctrl.setUploadAvatar((file, s) => api.uploadAvatar!(file, s));
+          }
+        }
+      })
+      .catch(() => {
+        joinProfileLoading = null;
+      });
+  };
+
   joinBtn.addEventListener('imp-action', () => {
     clearNotice();
     const next = activePanelMode === 'join' ? 'none' : 'join';
     if (next !== 'join') {
       invitePreview = null;
       parsedInvite = null;
+    } else {
+      ensureJoinProfile();
     }
     activePanelMode = next;
     render();
@@ -1692,13 +1839,18 @@ export function mountSpacesSettings(host: HTMLElement, opts: SpacesSettingsOptio
   }, sig);
 
   createTargetSel.addEventListener('imp-change', () => render(), sig);
-  joinInp.addEventListener('imp-input', () => {
-    if (invitePreview || parsedInvite) {
+  const onJoinInviteInput = (): void => {
+    const nextParsed = parseInviteInput(joinInp.value);
+    const nextIsStore = Boolean(nextParsed && extractStoreInviteUid(nextParsed.inviteToken));
+    const wasStore = !joinPrincipalField.hidden;
+    if (invitePreview || parsedInvite || nextIsStore !== wasStore || nextIsStore) {
       invitePreview = null;
       parsedInvite = null;
       render();
     }
-  }, sig);
+  };
+  joinInp.addEventListener('imp-input', onJoinInviteInput, sig);
+  joinInp.addEventListener('input', onJoinInviteInput, sig);
 
   createForm.addEventListener('submit', (ev) => {
     ev.preventDefault();
@@ -1774,23 +1926,89 @@ export function mountSpacesSettings(host: HTMLElement, opts: SpacesSettingsOptio
 
   joinForm.addEventListener('submit', (ev) => {
     ev.preventDefault();
+    if (joining) return;
     clearNotice();
     const parsed = parsedInvite ?? parseInviteInput(joinInp.value);
     if (!parsed) {
       setNotice('warning', 'Paste a valid invite link (#invite=...) or invite code.');
       return;
     }
+    const isStoreInvite = Boolean(extractStoreInviteUid(parsed.inviteToken));
+    const principal = isStoreInvite ? joinPrincipalInp.value.trim() : '';
+    let profileToSave: UserProfileData | undefined;
+    if (joinProfileCtrl && invitePreview?.role !== 'guest') {
+      if (joinProfileCtrl.isUploading()) {
+        setNotice('warning', 'Wait for your profile photo upload to finish.');
+        return;
+      }
+      if (joinProfileCtrl.isDirty() || joinProfileCtrl.hasValue()) {
+        const checked = joinProfileCtrl.validate({ focusInvalid: true });
+        if (!checked.ok) {
+          setNotice('warning', 'Fix the highlighted profile field before joining.');
+          joinProfileCtrl.validate({ focusInvalid: true });
+          return;
+        }
+        if (joinProfileMod?.hasSavedProfile(checked.value)) {
+          profileToSave = checked.value;
+        }
+      }
+    }
+    const joinInput: JoinSpaceInput = (principal || profileToSave)
+      ? {
+          ...parsed,
+          ...(principal ? { principal } : {}),
+          ...(profileToSave ? { profile: profileToSave } : {}),
+        }
+      : parsed;
+    joining = true;
+    render();
     void (async () => {
       try {
-        const res = await opts.api.joinSpace(parsed, ac.signal);
+        const res = await opts.api.joinSpace(joinInput, ac.signal);
+        if (disposed || ac.signal.aborted) return;
         spaces = [...spaces.filter((s) => s.id !== res.space.id), res.space];
         selectedSpaceId = res.space.id;
         clearCreatedInvite();
         opts.onSpacesChange?.(spaces);
+        let profileWarn = '';
+        if (profileToSave && joinProfileMod) {
+          const viewer = opts.getProfileViewer?.()?.trim();
+          if (res.profileSaved && res.principal) {
+            const snap: UserProfileSnapshot = {
+              principal: res.principal,
+              version: 1,
+              tags: ['actor', 'human'],
+              writable: true,
+              profile: profileToSave,
+            };
+            joinProfileMod.applySavedProfileToDocument(doc, snap, viewer);
+            if (opts.viewerHandle && res.principal === opts.viewerHandle) {
+              opts.onProfileSaved?.(snap);
+            }
+          } else if (!res.profileSaved && opts.getProfileApi) {
+            try {
+              const pApi = await Promise.resolve(opts.getProfileApi(res.space.id));
+              if (pApi && !disposed && !ac.signal.aborted) {
+                const saved = await joinProfileMod.saveSignupProfile(pApi, profileToSave, {
+                  mergeOnly: true,
+                  doc,
+                  ...(viewer ? { ownerAlias: viewer } : {}),
+                  signal: ac.signal,
+                });
+                if (saved && !disposed && !ac.signal.aborted) opts.onProfileSaved?.(saved);
+              }
+            } catch (pErr) {
+              profileWarn = pErr instanceof Error ? pErr.message : 'Could not save profile.';
+            }
+          }
+        }
         invitePreview = null;
         parsedInvite = null;
         joinInp.value = '';
+        joinPrincipalInp.value = '';
+        joinProfileCtrl?.reset();
         activePanelMode = 'none';
+        joining = false;
         toasts.emit({
           title: `Joined ${res.space.displayName}`,
           description: 'Personal agents stay off until attached.',
@@ -1798,7 +2016,11 @@ export function mountSpacesSettings(host: HTMLElement, opts: SpacesSettingsOptio
           durationMs: 3200,
         });
         await loadSelectedSpaceDetails();
+        if (profileWarn && !disposed) {
+          setNotice('warning', `Joined ${res.space.displayName}, but could not save profile: ${profileWarn}`);
+        }
       } catch (err) {
+        joining = false;
         setNotice('danger', err instanceof Error ? err.message : 'Could not join shared space.');
       }
     })();

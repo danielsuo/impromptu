@@ -1855,6 +1855,7 @@ pub(crate) mod tests {
                     external_identity: None,
                     requested_mode: None,
                     requested_ttl_secs: None,
+                    profile: &std::collections::BTreeMap::new(),
                 },
             )
             .unwrap();
@@ -1879,6 +1880,22 @@ pub(crate) mod tests {
         let be = Arc::new(MemoryBackend::new());
         let rec = Arc::new(RecordingAcl::new("srv"));
         let state = make_state(Arc::clone(&be) as Arc<dyn StoreBackend>, rec.clone());
+        state
+            .store
+            .commit_as(
+                &impromptu_core::state::Caller::store(),
+                &[],
+                &[impromptu_core::state::CommitOp::PutNode {
+                    id: Some("human:alice".into()),
+                    tags: vec!["actor".into(), "human".into()],
+                    owner: "human:alice".into(),
+                    body: serde_json::json!({
+                        "display_name": "Alice Saved",
+                        "bio": "Keep me",
+                    }),
+                }],
+            )
+            .unwrap();
         rec.attach_hub(Arc::clone(&state.sse_hub));
         rec.prime_cached("n:doc", true);
         rec.set_hidden(&["n:doc"]);
@@ -1892,6 +1909,12 @@ pub(crate) mod tests {
             tags: Vec::new(),
         };
         resolve_or_claim_tailscale_owner(&state, &whois).unwrap();
+        let claimed = crate::scoped_tokens::read_live_node(be.as_ref(), "human:alice")
+            .unwrap()
+            .expect("claimed human:alice node");
+        assert_eq!(claimed.body["display_name"], "Alice Saved");
+        assert_eq!(claimed.body["bio"], "Keep me");
+        assert_eq!(claimed.body["tailscale_login"], "alice@example.com");
         assert_eq!(rec.invalidations(), vec![(1, None)]);
         assert_eq!(state.sse_hub.acl_epoch(), 2);
         assert!(!rec.check_cached("n:doc"));

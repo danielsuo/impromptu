@@ -192,23 +192,27 @@ describe('Settings -> Profile (real-server CDP)', { skip: SKIP, timeout: 120_000
     `);
   };
 
-  const measureLayout = async (checkTouch: boolean): Promise<{
+  const measureLayout = async (
+    checkTouch: boolean,
+    rootSelector = '[data-part="profile-root"]',
+    controlSelector = 'imp-button, imp-input input, imp-textarea textarea',
+  ): Promise<{
     overflowX: number;
     rootOverflowX: number;
     smallTargets: Array<{ label: string; w: number; h: number }>;
   }> => ev(`
     const docEl = document.documentElement;
-    const root = document.querySelector('[data-part="profile-root"]');
+    const root = document.querySelector(${JSON.stringify(rootSelector)});
     const smallTargets = [];
     if (${checkTouch ? 'true' : 'false'} && root) {
-      const els = root.querySelectorAll('imp-button, imp-input input, imp-textarea textarea');
+      const els = root.querySelectorAll(${JSON.stringify(controlSelector)});
       for (const el of els) {
         if (el.closest('[hidden]')) continue;
         const r = el.getBoundingClientRect();
         if (r.width === 0 && r.height === 0) continue;
         if (r.width < 43.5 || r.height < 43.5) {
           smallTargets.push({
-            label: el.getAttribute('data-action') || el.getAttribute('name') || el.getAttribute('aria-label') || el.tagName,
+            label: el.getAttribute('data-action') || el.getAttribute('id') || el.getAttribute('name') || el.getAttribute('aria-label') || el.tagName,
             w: Math.round(r.width * 10) / 10,
             h: Math.round(r.height * 10) / 10,
           });
@@ -222,6 +226,23 @@ describe('Settings -> Profile (real-server CDP)', { skip: SKIP, timeout: 120_000
     };
   `);
 
+  const setInputBySelector = async (selector: string, value: string): Promise<void> => {
+    await ev(`
+      const host = document.querySelector(${JSON.stringify(selector)});
+      if (!host) throw new Error('missing ' + ${JSON.stringify(selector)});
+      const inner = host.querySelector('input, textarea') || host;
+      const proto = inner instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) setter.call(inner, ${JSON.stringify(value)});
+      else inner.value = ${JSON.stringify(value)};
+      inner.dispatchEvent(new Event('input', { bubbles: true }));
+      if (host !== inner) {
+        host.value = ${JSON.stringify(value)};
+        host.dispatchEvent(new CustomEvent('imp-input', { bubbles: true, detail: { value: ${JSON.stringify(value)} } }));
+      }
+    `);
+  };
+
   before(async () => {
     assert.ok(CHROME && IMP_BIN, 'Chrome and IMP_BIN required');
     const srvPort = await allocPort();
@@ -229,7 +250,7 @@ describe('Settings -> Profile (real-server CDP)', { skip: SKIP, timeout: 120_000
     srvTmp = mkdtempSync(join(resolveTmpParent(), 'imp-prof-s-'));
     for (const sub of ['data', 'home', 'xdg', 'state']) mkdirSync(join(srvTmp, sub), { recursive: true });
     const srvCfg = join(srvTmp, 'xdg', 'config.toml');
-    writeFileSync(srvCfg, `[ui]\ndeveloper_mode = true\nuser_name = "tester"\n`, { mode: 0o600 });
+    writeFileSync(srvCfg, `[ui]\ndeveloper_mode = true\nuser_name = "tester"\ndevice_auth = true\n`, { mode: 0o600 });
     const srvEnv: NodeJS.ProcessEnv = { ...process.env };
     for (const k of Object.keys(srvEnv)) if (k.startsWith('IMP_STORE_') || k.startsWith('IMP_UI_')) delete srvEnv[k];
     Object.assign(srvEnv, {
@@ -249,7 +270,6 @@ describe('Settings -> Profile (real-server CDP)', { skip: SKIP, timeout: 120_000
       '--state', join(srvTmp, 'data', 'store.db'),
       '--bind', '127.0.0.1',
       '--port', String(srvPort),
-      '--no-auth',
       '--no-hot-reload',
     ], { cwd: REPO_ROOT, env: srvEnv, stdio: ['ignore', 'pipe', 'pipe'] });
     srv.stdout?.on('data', (c: Buffer) => { log += c.toString('utf8'); });
@@ -581,6 +601,294 @@ describe('Settings -> Profile (real-server CDP)', { skip: SKIP, timeout: 120_000
     await waitFor(`document.querySelector('[data-part="profile-status"]')?.textContent === 'Restored'`, 'undo restored profile');
     const restored = await readNode(principal);
     assert.equal((restored?.['body'] as Record<string, unknown>)['display_name'], 'Alex Updated');
+
+    assert.deepEqual(errors, [], `unexpected runtime/console errors: ${errors.join('\n')}`);
+    assert.deepEqual(httpErrors, [], `unexpected HTTP >= 400 errors: ${httpErrors.join('\n')}`);
+  });
+
+  it('3. sets Display Name & Profile during /pair, first-run onboarding, and invite-accept (desktop + mobile, dark + light)', async () => {
+    const prevNode = await readNode(principal);
+    const prevAvatar = String((prevNode?.['body'] as Record<string, unknown>)['avatar'] ?? '');
+    assert.ok(prevAvatar.includes('/api/v1/blobs/'), 'expected prior avatar from test 1/2');
+
+    // (a) /pair sign-up / browser pairing (real STATIC_PAIR_HTML).
+    const pairStart = await fetch(`${baseUrl}/stores/default/api/auth/pair/start`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ scope: 'owner', label: 'CDP Sign-up' }),
+    });
+    assert.equal(pairStart.ok, true, `pair/start failed: ${pairStart.status}`);
+    const pairOffer = (await pairStart.json()) as { code: string };
+
+    await setVp(1440, 900, false);
+    await cdp.send('Page.navigate', { url: `${baseUrl}/pair#code=${encodeURIComponent(pairOffer.code)}` });
+    await waitFor(`document.querySelector('#pair-form #display-name') && !document.querySelector('#code-ready').hidden`, '/pair loaded with code');
+    await setScheme('dark');
+    assert.equal(await ev<boolean>(`return document.querySelector('#profile-details').open;`), false, 'profile details collapsed by default');
+    const pairDeskDark = await measureLayout(false, '#pair-form', 'input, select, textarea, button, summary');
+    assert.ok(pairDeskDark.overflowX <= 0 && pairDeskDark.rootOverflowX <= 0, `pair 1440 dark overflow: ${JSON.stringify(pairDeskDark)}`);
+    await shot('09_pair_desktop_1440_dark');
+
+    await setInputBySelector('#display-name', 'Samira Chen');
+    await ev(`document.querySelector('#profile-details > summary').click();`);
+    await setInputBySelector('#profile-handle', '@samira.c');
+    await setInputBySelector('#profile-title', 'Design Lead');
+    await setInputBySelector('#profile-bio', 'Joined via pairing.');
+    await setScheme('light');
+    await shot('10_pair_desktop_1440_light_open');
+
+    for (const [w, h, scheme, shotName] of [
+      [390, 844, 'dark', '11_pair_mobile_390_dark_open'],
+      [390, 844, 'light', '12_pair_mobile_390_light_open'],
+      [443, 862, 'dark', ''],
+    ] as const) {
+      await setVp(w, h, true);
+      await setScheme(scheme);
+      const m = await measureLayout(true, '#pair-form', 'input, select, textarea, button, summary');
+      assert.ok(m.overflowX <= 0 && m.rootOverflowX <= 0, `pair ${w}x${h} ${scheme} overflow: ${JSON.stringify(m)}`);
+      assert.deepEqual(m.smallTargets, [], `pair ${w}x${h} ${scheme} small targets: ${JSON.stringify(m.smallTargets)}`);
+      if (shotName) await shot(shotName);
+    }
+
+    // Invalid handle returns 400 inline, auto-reopens <details>, and does NOT burn the pairing code.
+    await setInputBySelector('#profile-handle', 'Bad--Handle');
+    await ev(`document.querySelector('#profile-details').open = false;`);
+    trackHttpErrors = false;
+    await ev(`document.querySelector('#connect-btn').click();`);
+    await waitFor(`document.querySelector('#err')?.textContent?.includes('handle')`, '/pair inline 400 error');
+    trackHttpErrors = true;
+    assert.equal(await ev<boolean>(`return document.querySelector('#profile-details').open;`), true, '/pair auto-reopened details on handle error');
+
+    // Fix handle and submit -> pairs, redirects to /, preserves existing avatar, live in Chat.
+    await setVp(1440, 900, false);
+    await setScheme('dark');
+    await setInputBySelector('#profile-handle', '@samira.c');
+    await ev(`document.querySelector('#connect-btn').click();`);
+    await waitReady();
+    const afterPair = (await readNode(principal))?.['body'] as Record<string, unknown>;
+    assert.equal(afterPair['display_name'], 'Samira Chen');
+    assert.equal(afterPair['handle'], 'samira.c');
+    assert.equal(afterPair['title'], 'Design Lead');
+    assert.equal(afterPair['bio'], 'Joined via pairing.');
+    assert.equal(afterPair['avatar'], prevAvatar, 'pairing preserves existing avatar');
+    await cdp.send('Page.navigate', { url: `${baseUrl}/?view=chat` });
+    await waitReady();
+    await waitFor(`document.querySelector('[data-message-id="msg-prof-human"] [data-part="author"]')?.textContent === 'Samira Chen'`, 'paired profile live in Chat');
+
+    // (b) First-run onboarding sheet Step 3 (Settings -> Providers -> Setup guide).
+    await cdp.send('Page.navigate', { url: `${baseUrl}/?view=settings&section=providers` });
+    await waitReady();
+    await setScheme('dark');
+    await waitFor(`document.querySelector('[data-action="open-onboarding"]')`, 'Setup guide button mounted');
+    await ev(`document.querySelector('[data-action="open-onboarding"]').click();`);
+    await waitFor(`document.querySelector('[data-part="first-run-onboarding-sheet"] [data-step="3"]')`, 'onboarding sheet opened');
+    await ev(`document.querySelector('[data-part="first-run-onboarding-sheet"] [data-step="3"]').click();`);
+    await waitFor(
+      `document.querySelector('[data-part="onboarding-profile"] [data-signup-profile-input="display_name"]')?.value === 'Samira Chen'`,
+      'onboarding Step 3 profile prefilled',
+    );
+    const obPrimaries = await ev<number>(`
+      const sh = document.querySelector('[data-part="first-run-onboarding-sheet"]');
+      return [...sh.querySelectorAll('imp-button[variant="primary"]')].filter((b) => b.getBoundingClientRect().height > 0).length;
+    `);
+    assert.ok(obPrimaries <= 1, `onboarding Step 3 <= 1 primary CTA, got ${obPrimaries}`);
+    await shot('13_onboarding_step3_1440_dark');
+
+    // Symmetric open/close/reopen toggle with synced aria-expanded.
+    const toggleSel = '[data-part="onboarding-profile"] [data-action="toggle-profile-details"]';
+    const toggleStates = await ev<string[]>(`
+      const b = document.querySelector(${JSON.stringify(toggleSel)});
+      const out = [b.getAttribute('aria-expanded')];
+      b.click(); out.push(b.getAttribute('aria-expanded'));
+      b.click(); out.push(b.getAttribute('aria-expanded'));
+      b.click(); out.push(b.getAttribute('aria-expanded'));
+      return out;
+    `);
+    assert.deepEqual(toggleStates, ['false', 'true', 'false', 'true']);
+
+    // SVG avatar rejected inline; valid PNG uploads and updates preview.
+    await ev(`
+      const dt = new DataTransfer();
+      dt.items.add(new File(['<svg/>'], 'bad.svg', { type: 'image/svg+xml' }));
+      const inp = document.querySelector('[data-part="onboarding-profile"] [data-part="signup-profile-avatar-input"]');
+      inp.files = dt.files;
+      inp.dispatchEvent(new Event('change', { bubbles: true }));
+    `);
+    await waitFor(
+      `document.querySelector('[data-part="onboarding-profile"] [data-part="signup-profile-photo-msg"]')?.dataset.tone === 'danger'`,
+      'SVG rejected inline in onboarding',
+    );
+    await ev(`
+      const c = document.createElement('canvas');
+      c.width = 96; c.height = 96;
+      const g = c.getContext('2d');
+      g.fillStyle = '#4c3b78';
+      g.fillRect(0, 0, 96, 96);
+      g.fillStyle = '#ede9fe';
+      g.beginPath(); g.arc(48, 38, 15, 0, Math.PI * 2); g.fill();
+      g.beginPath(); g.arc(48, 82, 28, Math.PI, 0); g.fill();
+      const blob = await new Promise((res) => c.toBlob(res, 'image/png'));
+      const dt = new DataTransfer();
+      dt.items.add(new File([blob], 'ob-avatar.png', { type: 'image/png' }));
+      const inp = document.querySelector('[data-part="onboarding-profile"] [data-part="signup-profile-avatar-input"]');
+      inp.files = dt.files;
+      inp.dispatchEvent(new Event('change', { bubbles: true }));
+    `);
+    await waitFor(
+      `document.querySelector('[data-part="onboarding-profile"] [data-part="signup-profile-photo-msg"]')?.textContent === 'Photo ready.'`,
+      'PNG avatar uploaded in onboarding',
+    );
+
+    await setInputBySelector('[data-part="onboarding-profile"] [data-signup-profile-input="display_name"]', 'Jordan Lee');
+    await setInputBySelector('[data-part="onboarding-profile"] [data-signup-profile-input="handle"]', '@jordan.l');
+    await setInputBySelector('[data-part="onboarding-profile"] [data-signup-profile-input="title"]', 'Staff Engineer');
+    await setInputBySelector('[data-part="onboarding-profile"] [data-signup-profile-input="bio"]', 'Set during onboarding.');
+    await setScheme('light');
+    const obDeskLight = await measureLayout(false, '[data-part="onboarding-profile"]');
+    assert.ok(obDeskLight.overflowX <= 0 && obDeskLight.rootOverflowX <= 0, `onboarding 1440 light overflow: ${JSON.stringify(obDeskLight)}`);
+    await shot('14_onboarding_step3_1440_light_open');
+
+    for (const [w, h, scheme, shotName] of [
+      [390, 844, 'dark', '15_onboarding_step3_390_dark_open'],
+      [390, 844, 'light', '16_onboarding_step3_390_light_open'],
+      [443, 862, 'dark', ''],
+    ] as const) {
+      await setVp(w, h, true);
+      await setScheme(scheme);
+      const m = await measureLayout(true, '[data-part="onboarding-profile"]');
+      assert.ok(m.overflowX <= 0 && m.rootOverflowX <= 0, `onboarding ${w}x${h} ${scheme} overflow: ${JSON.stringify(m)}`);
+      assert.deepEqual(m.smallTargets, [], `onboarding ${w}x${h} ${scheme} small targets: ${JSON.stringify(m.smallTargets)}`);
+      if (shotName) await shot(shotName);
+    }
+
+    // Invalid handle in collapsed details blocks Start Chatting and auto-expands details.
+    await setInputBySelector('[data-part="onboarding-profile"] [data-signup-profile-input="handle"]', 'BAD HANDLE');
+    await ev(`document.querySelector(${JSON.stringify(toggleSel)}).click();`);
+    assert.equal(await ev<string | null>(`return document.querySelector(${JSON.stringify(toggleSel)}).getAttribute('aria-expanded');`), 'false');
+    await ev(`document.querySelector('[data-action="onboarding-finish"]').click();`);
+    await waitFor(`document.querySelector('[data-part="onboarding-notice"]')?.textContent?.includes('highlighted profile field')`, 'onboarding validation blocks finish');
+    assert.equal(await ev<string | null>(`return document.querySelector(${JSON.stringify(toggleSel)}).getAttribute('aria-expanded');`), 'true');
+
+    // Fix handle, click Start Chatting -> closes & persists live to Settings -> Profile and Chat across reload.
+    await setVp(1440, 900, false);
+    await setScheme('dark');
+    await setInputBySelector('[data-part="onboarding-profile"] [data-signup-profile-input="handle"]', '@jordan.l');
+    await ev(`document.querySelector('[data-action="onboarding-finish"]').click();`);
+    await waitFor(`!document.querySelector('[data-part="first-run-onboarding-sheet"]')?.open`, 'onboarding sheet closed after save');
+    const afterOb = (await readNode(principal))?.['body'] as Record<string, unknown>;
+    assert.equal(afterOb['display_name'], 'Jordan Lee');
+    assert.equal(afterOb['handle'], 'jordan.l');
+    assert.equal(afterOb['title'], 'Staff Engineer');
+    assert.equal(afterOb['bio'], 'Set during onboarding.');
+    assert.notEqual(afterOb['avatar'], prevAvatar, 'onboarding updated avatar blob');
+
+    await cdp.send('Page.navigate', { url: `${baseUrl}/?view=settings&section=profile` });
+    await waitReady();
+    await waitFor(`document.querySelector('[data-profile-input="display_name"]')?.value === 'Jordan Lee'`, 'onboarding profile in Settings -> Profile after reload');
+    assert.equal(await ev<string>(`return document.querySelector('[data-profile-input="handle"]').value;`), 'jordan.l');
+    assert.equal(await ev<string>(`return document.querySelector('[data-profile-input="title"]').value;`), 'Staff Engineer');
+    assert.equal(await ev<string>(`return document.querySelector('[data-profile-input="bio"]').value;`), 'Set during onboarding.');
+
+    await cdp.send('Page.navigate', { url: `${baseUrl}/?view=chat` });
+    await waitReady();
+    await waitFor(`document.querySelector('[data-message-id="msg-prof-human"] [data-part="author"]')?.textContent === 'Jordan Lee'`, 'onboarding profile in Chat after reload');
+
+    // (c) Multi-user invite-accept (Settings -> Spaces -> Join with invite) with real impi1. invite.
+    const invRes = await fetch(`${baseUrl}/stores/default/api/v1/invites`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({ role: 'owner', ttl_secs: 600, label: 'cdp-join' }),
+    });
+    assert.equal(invRes.ok, true, `create invite failed: ${invRes.status}`);
+    const invData = (await invRes.json()) as { invite_token: string };
+
+    await cdp.send('Page.navigate', { url: `${baseUrl}/?view=settings&section=spaces` });
+    await waitReady();
+    await setScheme('dark');
+    await waitFor(`document.querySelector('[data-action="open-join-space"]')`, 'Join with invite button mounted');
+    await ev(`document.querySelector('[data-action="open-join-space"]').click();`);
+    await waitFor(`document.querySelector('[data-part="join-profile-slot"] [data-signup-profile-input="display_name"]')`, 'join profile fields mounted');
+    await setInputBySelector('imp-input[data-field="join-invite-input"]', `${baseUrl}/?store=default#invite=${invData.invite_token}`);
+    await waitFor(`!document.querySelector('imp-field[data-field="join-principal-input"]')?.hidden`, 'Account ID revealed for impi1. invite');
+    await setInputBySelector('imp-input[data-field="join-principal-input"]', 'human:maya');
+    await setInputBySelector('[data-part="join-profile-slot"] [data-signup-profile-input="display_name"]', 'Maya Lin');
+    await ev(`document.querySelector('[data-part="join-profile-slot"] [data-action="toggle-profile-details"]').click();`);
+    await setInputBySelector('[data-part="join-profile-slot"] [data-signup-profile-input="handle"]', '@maya.l');
+    await setInputBySelector('[data-part="join-profile-slot"] [data-signup-profile-input="title"]', 'Researcher');
+    await setInputBySelector('[data-part="join-profile-slot"] [data-signup-profile-input="bio"]', 'Joined by invite.');
+    const joinPrimaries = await ev<number>(`
+      const f = document.querySelector('[data-part="space-join-form"]');
+      return [...f.querySelectorAll('imp-button[variant="primary"]')].filter((b) => !b.hidden && b.getBoundingClientRect().height > 0).length;
+    `);
+    assert.ok(joinPrimaries <= 1, `join form <= 1 primary CTA, got ${joinPrimaries}`);
+    const joinDesk = await measureLayout(false, '[data-part="space-join-form"]');
+    assert.ok(joinDesk.overflowX <= 0 && joinDesk.rootOverflowX <= 0, `join 1440 overflow: ${JSON.stringify(joinDesk)}`);
+    await shot('17_join_invite_1440_dark_open');
+
+    for (const [w, h, scheme, shotName] of [
+      [390, 844, 'dark', '18_join_invite_390_dark_open'],
+      [390, 844, 'light', '19_join_invite_390_light_open'],
+      [443, 862, 'dark', ''],
+    ] as const) {
+      await setVp(w, h, true);
+      await setScheme(scheme);
+      const m = await measureLayout(true, '[data-part="space-join-form"]');
+      assert.ok(m.overflowX <= 0 && m.rootOverflowX <= 0, `join ${w}x${h} ${scheme} overflow: ${JSON.stringify(m)}`);
+      assert.deepEqual(m.smallTargets, [], `join ${w}x${h} ${scheme} small targets: ${JSON.stringify(m.smallTargets)}`);
+      if (shotName) await shot(shotName);
+    }
+
+    // Invalid handle blocked client-side before sending POST /invites/redeem.
+    await setInputBySelector('[data-part="join-profile-slot"] [data-signup-profile-input="handle"]', 'Bad--Handle');
+    await ev(`document.querySelector('[data-part="space-join-form"]').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));`);
+    await waitFor(`document.querySelector('[data-part="spaces-notice"]')?.textContent?.includes('highlighted profile field')`, 'join validation blocks submit');
+
+    // Fix handle and submit -> redeems invite atomically with profile on human:maya.
+    await setInputBySelector('[data-part="join-profile-slot"] [data-signup-profile-input="handle"]', '@maya.l');
+    let redeemStatus = 0;
+    let mayaToken = '';
+    const onResp = (p: Record<string, unknown>): void => {
+      const resp = p['response'] as { url?: string; status?: number } | undefined;
+      if (resp?.url?.includes('/api/v1/invites/redeem')) redeemStatus = resp.status ?? 0;
+    };
+    cdp.on('Network.responseReceived', onResp);
+    // Capture redeem response via CDP fetch wrapper so we can read human:maya even if store_members becomes populated.
+    await ev(`
+      const orig = window.fetch.bind(window);
+      window.__mayaRedeem = null;
+      window.fetch = async (...args) => {
+        const r = await orig(...args);
+        if (String(args[0]).includes('/api/v1/invites/redeem')) {
+          window.__mayaRedeem = { status: r.status, body: await r.clone().json().catch(() => null) };
+        }
+        return r;
+      };
+    `);
+    trackHttpErrors = false;
+    await ev(`document.querySelector('[data-part="space-join-form"]').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));`);
+    await waitFor(`Boolean(window.__mayaRedeem)`, 'invite redeem response received');
+    const redeemed = await ev<{ status: number; body: Record<string, unknown> | null }>(`return window.__mayaRedeem;`);
+    await sleep(150);
+    trackHttpErrors = true;
+    assert.equal(redeemed.status, 200, `invite redeem failed: ${JSON.stringify(redeemed)}`);
+    assert.equal(redeemStatus, 200);
+    mayaToken = String(redeemed.body?.['access_token'] ?? '');
+    assert.ok(mayaToken, 'expected access_token from invite redeem');
+    const mayaRead = await fetch(`${baseUrl}/stores/default/api/v1/read`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', Authorization: `Bearer ${mayaToken}` },
+      body: JSON.stringify({ op: 'read', read: { Node: { id: 'human:maya' } } }),
+    });
+    assert.equal(mayaRead.ok, true, `read human:maya failed: ${mayaRead.status}`);
+    const mayaNode = ((await mayaRead.json()) as { result?: { Node?: Record<string, unknown> } }).result?.Node;
+    assert.deepEqual(mayaNode?.['body'], {
+      principal: 'human:maya',
+      role: 'owner',
+      display_name: 'Maya Lin',
+      handle: 'maya.l',
+      title: 'Researcher',
+      bio: 'Joined by invite.',
+    });
 
     assert.deepEqual(errors, [], `unexpected runtime/console errors: ${errors.join('\n')}`);
     assert.deepEqual(httpErrors, [], `unexpected HTTP >= 400 errors: ${httpErrors.join('\n')}`);

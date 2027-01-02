@@ -25,6 +25,7 @@ use impromptu_core::state::{
     SqlVal, StoreBackend, StoreRead, StoreReadResult,
 };
 use impromptu_store::backend::store_members_is_populated;
+use impromptu_store::policy::preserve_human_profile_fields;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -2520,14 +2521,15 @@ pub(crate) fn resolve_or_claim_tailscale_owner(
         return Err(ApiError::forbidden());
     };
     let colliding_agent = format!("agent:{bare_handle}");
-    let existing_node_ver = match backend.read(StoreRead::Node {
+    let existing_node = match backend.read(StoreRead::Node {
         id: principal_str.clone(),
     }) {
-        Ok(StoreReadResult::Node(None)) => 0,
-        Ok(StoreReadResult::Node(Some(n))) if n.deleted => 0,
-        Ok(StoreReadResult::Node(Some(n))) => n.version,
+        Ok(StoreReadResult::Node(None)) => None,
+        Ok(StoreReadResult::Node(Some(n))) if n.deleted => None,
+        Ok(StoreReadResult::Node(Some(n))) => Some(n),
         Ok(_) | Err(_) => return Err(ApiError::internal()),
     };
+    let existing_node_ver = existing_node.as_ref().map_or(0, |n| n.version);
 
     state
         .store
@@ -2579,6 +2581,17 @@ pub(crate) fn resolve_or_claim_tailscale_owner(
             expected: existing_node_ver,
         },
     ];
+    let mut owner_body = serde_json::Map::with_capacity(3);
+    owner_body.insert(
+        "principal".into(),
+        serde_json::Value::String(principal_str.clone()),
+    );
+    owner_body.insert("role".into(), serde_json::Value::String("owner".into()));
+    owner_body.insert(
+        "tailscale_login".into(),
+        serde_json::Value::String(identity.login_name.clone()),
+    );
+    preserve_human_profile_fields(existing_node.as_ref().map(|n| &n.body), &mut owner_body);
     let ops = vec![
         CommitOp::PutNode {
             id: Some(TAILSCALE_OWNER_PIN_NODE_ID.to_string()),
@@ -2601,11 +2614,7 @@ pub(crate) fn resolve_or_claim_tailscale_owner(
             id: Some(principal_str.clone()),
             tags: vec!["actor".into(), "human".into(), "role:owner".into()],
             owner: principal_str.clone(),
-            body: json!({
-                "principal": principal_str,
-                "role": "owner",
-                "tailscale_login": identity.login_name,
-            }),
+            body: serde_json::Value::Object(owner_body),
         },
     ];
 

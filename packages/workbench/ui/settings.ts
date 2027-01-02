@@ -130,7 +130,7 @@ import type {
 } from './provider_onboarding';
 import { resolveMessageAuthorProfile, watchDocumentAuthorProfiles } from '@imp/components/message_helpers';
 import type { CloudLauncherStep, CloudSettingsAction, CloudSettingsApi, MountedCloudSettings } from './cloud_launcher';
-import type { MountedProfileSettings, ProfileSettingsApi } from './profile_settings';
+import type { MountedProfileSettings, ProfileSettingsApi, UserProfileSnapshot } from './profile_settings';
 import type { MountedSpacesSettings, SpacesSettingsApi } from './spaces_settings';
 import type { MountedVersionsSection, VersionsApi, VersionsModule, WorkbenchVersionsOptions } from './versions';
 
@@ -12374,6 +12374,11 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
               renderDevices(false);
             },
           } : {}),
+          ...(hasProfile ? {
+            getProfileApi: () => resolveProfileApi(),
+            ...(profileCfg?.getViewer ? { getProfileViewer: profileCfg.getViewer } : {}),
+            onProfileSaved: handleExternalProfileSaved,
+          } : {}),
           ...opts.onboarding,
         },
         onOpenSettings: () => {
@@ -12475,6 +12480,27 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     profileDisc.setCues(name ? { status: name } : {});
   }
 
+  async function resolveProfileApi(storeId?: string): Promise<ProfileSettingsApi | null> {
+    if (!hasProfile || !profileCfg || opts.signal.aborted) return null;
+    if (profileCfg.api) return profileCfg.api;
+    if (!boundClient) return null;
+    const mod = await import('./profile_settings.js');
+    if (opts.signal.aborted) return null;
+    const fixed = storeId?.trim();
+    return mod.createDirectProfileSettingsApi(boundClient, {
+      ...(fixed ? { getStoreId: () => fixed } : profileCfg.getStoreId ? { getStoreId: profileCfg.getStoreId } : {}),
+    });
+  }
+
+  function handleExternalProfileSaved(snap: UserProfileSnapshot): void {
+    if (opts.signal.aborted) return;
+    const activePrincipal = profileCfg?.getPrincipal?.()?.trim();
+    if (activePrincipal && snap.principal !== activePrincipal) return;
+    profileCueOverride = snap.profile.displayName;
+    syncProfileCue();
+    if (profileCtrl) void profileCtrl.refresh();
+  }
+
   function ensureProfile(): Promise<MountedProfileSettings | null> {
     if (profileCtrl) return Promise.resolve(profileCtrl);
     if (!hasProfile || !profileDisc || !profileCfg || opts.signal.aborted) {
@@ -12559,6 +12585,12 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
             ...(spOpts.onSpacesChange ? { onSpacesChange: spOpts.onSpacesChange } : {}),
             ...(spOpts.onLinkedWorkbenchesChange ? { onLinkedWorkbenchesChange: spOpts.onLinkedWorkbenchesChange } : {}),
             ...(spOpts.onSelectSpace ? { onSelectSpace: spOpts.onSelectSpace } : {}),
+            ...(hasProfile ? {
+              getProfileApi: (sid?: string) => resolveProfileApi(sid),
+              ...(profileCfg?.getViewer ? { getProfileViewer: profileCfg.getViewer } : {}),
+              onProfileSaved: handleExternalProfileSaved,
+            } : {}),
+            isOffline: () => opts.offline?.peek() === true || opts.syncPhase?.peek() === 'offline',
             confirmGate,
             signal: opts.signal,
           });

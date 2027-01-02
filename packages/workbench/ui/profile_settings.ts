@@ -224,6 +224,15 @@ export function validateAvatarFile(file: Pick<File, 'type' | 'size'>): { readonl
   return { ok: true, mime: normMime };
 }
 
+/** Serializes non-empty normalized profile fields into the canonical wire JSON object, or `null` when empty. */
+export function toProfileWirePayload(profile: UserProfileData): Record<string, string> | null {
+  const out: Record<string, string> = {};
+  for (const [k, wire] of FIELD_TO_WIRE) {
+    if (profile[k]) out[wire] = profile[k];
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 /**
  * Builds the minimal Store commit ops for updating `principal`'s `human:<id>` actor node,
  * preserving existing tags, `owner`, and non-profile body fields on update.
@@ -236,11 +245,8 @@ export function buildProfileCommitOps(
   next: UserProfileData,
 ): readonly Record<string, unknown>[] | null {
   if (expectedVersion <= 0) {
-    const body: Record<string, string> = {};
-    for (const [k, wire] of FIELD_TO_WIRE) {
-      if (next[k]) body[wire] = next[k];
-    }
-    if (Object.keys(body).length === 0) return null;
+    const body = toProfileWirePayload(next);
+    if (!body) return null;
     return [{
       PutNode: {
         id: principal,
@@ -473,6 +479,17 @@ const PROFILE_STYLES = `@layer widgets{
 .imp-wb-profile-status{font-size:var(--imp-fs-xs);color:var(--imp-fg-muted);min-inline-size:0}
 .imp-wb-profile-btns{display:flex;flex-wrap:wrap;align-items:center;gap:var(--imp-space-2);margin-inline-start:auto;min-inline-size:0}
 .imp-wb-profile-notice-actions{display:flex;flex-wrap:wrap;align-items:center;gap:var(--imp-space-2)}
+.imp-wb-profile-compact{gap:var(--imp-space-2);padding-block:0}
+.imp-wb-profile-compact [hidden]:not([hidden="until-found"]){display:none}
+.imp-wb-profile-compact-title{font-size:var(--imp-fs-xs);font-weight:var(--imp-fw-semibold);color:var(--imp-fg);line-height:var(--imp-lh-tight)}
+.imp-wb-profile-compact-row{display:flex;align-items:flex-start;gap:var(--imp-space-2);min-inline-size:0}
+.imp-wb-profile-compact-row > imp-avatar{flex:0 0 auto;margin-block-start:calc(var(--imp-fs-xs) * 1.4 + var(--imp-space-1))}
+.imp-wb-profile-compact-row > imp-field{flex:1 1 auto;min-inline-size:0;max-inline-size:100%}
+.imp-wb-profile-compact-row imp-input{inline-size:100%;min-inline-size:0;max-inline-size:100%}
+.imp-wb-profile-compact-toggle{align-self:flex-start}
+.imp-wb-profile-compact-details{gap:var(--imp-space-2);padding-block-start:var(--imp-space-1)}
+.imp-wb-profile-compact-note{margin:0;font-size:var(--imp-fs-2xs);color:var(--imp-fg-muted);overflow-wrap:anywhere;min-inline-size:0}
+.imp-wb-profile-compact-note[data-tone="danger"]{color:var(--imp-danger)}
 @container imp-wb-profile (max-inline-size: 40rem){
   .imp-wb-profile-grid{grid-template-columns:minmax(0,1fr)}
   .imp-wb-profile-photo-actions{inline-size:100%}
@@ -1244,6 +1261,542 @@ export function mountProfileSettings(
       opts.signal.removeEventListener('abort', onParentAbort);
       ac.abort();
       toasts.clear();
+      host.replaceChildren();
+    },
+  };
+}
+
+/** Publishes a saved `human:<id>` profile snapshot into the document-scoped live author registry. */
+export function applySavedProfileToDocument(
+  doc: Document,
+  snap: UserProfileSnapshot,
+  ownerAlias?: string,
+): void {
+  const alias = snap.principal === 'human:owner' ? ownerAlias : undefined;
+  setDocumentAuthorProfileOverride(
+    doc,
+    snap.principal,
+    snap.version > 0 ? toAuthorProfile(snap.profile, snap.version) : undefined,
+    snap.version > 0 ? snap.version : 0,
+    alias,
+  );
+}
+
+/** Options controlling CAS base, merge behavior, and live document propagation for {@link saveSignupProfile}. */
+export interface SaveSignupProfileOptions {
+  readonly base?: UserProfileSnapshot | null;
+  readonly mergeOnly?: boolean;
+  readonly doc?: Document;
+  readonly ownerAlias?: string;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Validates and persists a sign-up, onboarding, or invite-accept profile draft onto the
+ * authenticated caller's canonical `human:<id>` actor node with CAS, `0 ms` optimistic
+ * document propagation, rollback on error, and override cleanup on abort.
+ */
+export async function saveSignupProfile(
+  api: ProfileSettingsApi,
+  draft: UserProfileData,
+  opts?: SaveSignupProfileOptions,
+): Promise<UserProfileSnapshot | null> {
+  const checked = validateProfileDraft(draft, { allowEmptyDisplayName: true });
+  if (!checked.ok) {
+    const first = Object.values(checked.errors).find(Boolean) ?? 'Check your profile fields and try again.';
+    throw makeApiError(first, 400, 'E_VALIDATION');
+  }
+  const mergeOnly = opts?.mergeOnly === true;
+  if (mergeOnly && !hasSavedProfile(checked.value)) return null;
+  const sig = opts?.signal;
+  if (sig?.aborted) return null;
+  const base = opts?.base ?? await api.load(sig);
+  if (sig?.aborted) return null;
+  const next: UserProfileData = mergeOnly
+    ? {
+        displayName: checked.value.displayName || base.profile.displayName,
+        handle: checked.value.handle || base.profile.handle,
+        title: checked.value.title || base.profile.title,
+        bio: checked.value.bio || base.profile.bio,
+        avatar: checked.value.avatar || base.profile.avatar,
+      }
+    : checked.value;
+  if (sameProfileData(base.profile, next)) return base;
+
+  const doc = opts?.doc;
+  const alias = base.principal === 'human:owner' ? opts?.ownerAlias : undefined;
+  if (doc) {
+    setDocumentAuthorProfileOverride(doc, base.principal, toAuthorProfile(next), Number.POSITIVE_INFINITY, alias);
+  }
+  try {
+    const saved = await api.save({
+      principal: base.principal,
+      expectedVersion: base.version,
+      tags: base.tags,
+      previous: base.profile,
+      profile: next,
+      allowEmptyDisplayName: true,
+    }, sig);
+    if (sig?.aborted) {
+      if (doc) setDocumentAuthorProfileOverride(doc, base.principal, undefined);
+      return null;
+    }
+    if (doc) applySavedProfileToDocument(doc, saved, alias);
+    return saved;
+  } catch (err) {
+    if (doc) {
+      if (sig?.aborted) {
+        setDocumentAuthorProfileOverride(doc, base.principal, undefined);
+      } else {
+        const status = readErrorStatus(err);
+        setDocumentAuthorProfileOverride(
+          doc,
+          base.principal,
+          status !== 409 && base.version > 0 ? toAuthorProfile(base.profile, base.version) : undefined,
+          status !== 409 && base.version > 0 ? base.version : 0,
+          alias,
+        );
+      }
+    }
+    throw err;
+  }
+}
+
+/** Configuration for mounting the compact sign-up/onboarding/invite-accept profile fields block. */
+export interface MountCompactProfileFieldsOptions {
+  readonly idPrefix?: string;
+  readonly heading?: string;
+  readonly displayNameHint?: string;
+  readonly fallbackName?: string;
+  readonly initial?: UserProfileData;
+  readonly uploadAvatar?: (file: File, signal?: AbortSignal) => Promise<string>;
+  readonly isOffline?: () => boolean;
+  readonly onChange?: (draft: UserProfileData) => void;
+  readonly onLayout?: () => void;
+  readonly signal: AbortSignal;
+}
+
+/** Handle controlling a mounted compact profile fields block returned by {@link mountCompactProfileFields}. */
+export interface MountedCompactProfileFields {
+  readonly element: HTMLElement;
+  getDraft(): UserProfileData;
+  isDirty(): boolean;
+  isUploading(): boolean;
+  hasValue(): boolean;
+  validate(opts?: { readonly focusInvalid?: boolean }): ProfileValidationResult;
+  setInitial(profile: UserProfileData, fallbackName?: string): boolean;
+  setDisabled(disabled: boolean, reason?: string): void;
+  setUploadAvatar(fn: ((file: File, signal?: AbortSignal) => Promise<string>) | undefined): void;
+  setExpanded(open: boolean): void;
+  reset(next?: UserProfileData): void;
+  dispose(): void;
+}
+
+let compactProfileSeq = 0;
+
+/**
+ * Mounts a compact, low-friction Display Name + collapsible optional profile details block
+ * (with live `<imp-avatar>` preview and zero primary CTAs) for sign-up, first-run onboarding,
+ * and invite-accept flows, reusing the exact {@link validateProfileDraft} and
+ * {@link validateAvatarFile} rules from Settings -> Profile.
+ */
+export function mountCompactProfileFields(
+  host: HTMLElement,
+  opts: MountCompactProfileFieldsOptions,
+): MountedCompactProfileFields {
+  const doc = host.ownerDocument;
+  defineAvatar();
+  defineButton();
+  defineField();
+  defineInput();
+  defineTextarea();
+  ensureProfileStyles(doc);
+
+  const ac = new AbortController();
+  const onParentAbort = (): void => ac.abort();
+  if (opts.signal.aborted) ac.abort();
+  else opts.signal.addEventListener('abort', onParentAbort, { once: true });
+  const sig = ac.signal;
+
+  const detailsId = `${opts.idPrefix?.trim() || 'imp-wb-signup-prof'}-${++compactProfileSeq}-details`;
+  let initial: UserProfileData = opts.initial ? { ...opts.initial } : { ...EMPTY_USER_PROFILE };
+  let draft: UserProfileData = { ...initial };
+  let fallback = (opts.fallbackName ?? '').trim();
+  let errors: ProfileFieldErrors = {};
+  let photoMsg = '';
+  let photoTone: 'muted' | 'danger' = 'muted';
+  let touched = false;
+  let expanded = false;
+  let disabled = false;
+  let disabledReason = '';
+  let uploading = false;
+  let uploadGen = 0;
+  let uploadFn = opts.uploadAvatar;
+
+  const root = doc.createElement('div');
+  root.className = 'imp-wb-profile imp-wb-profile-compact';
+  root.dataset['part'] = 'signup-profile-fields';
+
+  if (opts.heading) {
+    const titleEl = doc.createElement('span');
+    titleEl.className = 'imp-wb-profile-compact-title';
+    titleEl.textContent = opts.heading;
+    root.appendChild(titleEl);
+  }
+
+  const primaryRow = doc.createElement('div');
+  primaryRow.className = 'imp-wb-profile-compact-row';
+  const avatarEl = doc.createElement('imp-avatar') as ImpAvatar;
+  avatarEl.size = 'md';
+  avatarEl.dataset['part'] = 'signup-profile-avatar';
+
+  const revalidateField = (key: ProfileFieldKey): void => {
+    const res = validateProfileDraft(draft, { allowEmptyDisplayName: true });
+    if (res.ok || !res.errors[key]) delete errors[key];
+    else errors[key] = res.errors[key];
+  };
+
+  const mkInput = (
+    key: 'displayName' | 'handle' | 'title',
+    cfg: {
+      readonly label: string;
+      readonly name: string;
+      readonly placeholder: string;
+      readonly autocomplete: string;
+      readonly hint?: string;
+      readonly spellcheck?: boolean;
+    },
+  ): { readonly field: ImpField; readonly input: ImpInput } => {
+    const field = doc.createElement('imp-field') as ImpField;
+    field.label = cfg.label;
+    if (cfg.hint) field.hint = cfg.hint;
+    field.dataset['field'] = `signup-${cfg.name}`;
+    const input = doc.createElement('imp-input') as ImpInput;
+    input.size = 'sm';
+    input.type = 'text';
+    input.name = cfg.name;
+    input.placeholder = cfg.placeholder;
+    input.setAttribute('aria-label', cfg.label);
+    input.setAttribute('autocomplete', cfg.autocomplete);
+    if (cfg.spellcheck === false) input.setAttribute('spellcheck', 'false');
+    input.dataset['signupProfileInput'] = cfg.name;
+    const onInput = (): void => {
+      const nextVal = input.value;
+      if (draft[key] === nextVal) return;
+      touched = true;
+      draft = { ...draft, [key]: nextVal };
+      if (errors[key]) revalidateField(key);
+      render();
+      opts.onChange?.(draft);
+    };
+    input.addEventListener('input', onInput, { signal: sig });
+    input.addEventListener('imp-input', onInput, { signal: sig });
+    input.addEventListener('focusout', () => {
+      revalidateField(key);
+      render();
+    }, { signal: sig });
+    field.appendChild(input);
+    return { field, input };
+  };
+
+  const nameCtl = mkInput('displayName', {
+    label: 'Display name',
+    name: 'display_name',
+    placeholder: 'e.g. Alex Rivera',
+    autocomplete: 'name',
+    ...(opts.displayNameHint ? { hint: opts.displayNameHint } : {}),
+  });
+  primaryRow.append(avatarEl, nameCtl.field);
+
+  const toggleBtn = makeBtn(doc, 'Add profile details', 'ghost', 'toggle-profile-details', () => {
+    expanded = !expanded;
+    render();
+  }, sig);
+  toggleBtn.className = 'imp-wb-profile-compact-toggle';
+  toggleBtn.setAttribute('aria-expanded', 'false');
+  toggleBtn.setAttribute('aria-controls', detailsId);
+
+  const details = doc.createElement('div');
+  details.id = detailsId;
+  details.className = 'imp-wb-profile-form imp-wb-profile-compact-details';
+  details.dataset['part'] = 'signup-profile-details';
+  details.hidden = true;
+
+  const handleCtl = mkInput('handle', {
+    label: 'Username',
+    name: 'handle',
+    placeholder: 'e.g. alex.r',
+    autocomplete: 'username',
+    hint: 'Optional @handle',
+    spellcheck: false,
+  });
+  const titleCtl = mkInput('title', {
+    label: 'Role or title',
+    name: 'title',
+    placeholder: 'e.g. Engineer',
+    autocomplete: 'organization-title',
+    hint: 'Optional',
+  });
+  const grid = doc.createElement('div');
+  grid.className = 'imp-wb-profile-grid';
+  grid.append(handleCtl.field, titleCtl.field);
+
+  const bioField = doc.createElement('imp-field') as ImpField;
+  bioField.label = 'Bio';
+  bioField.hint = `Optional, up to ${MAX_PROFILE_BIO_CHARS} characters.`;
+  bioField.dataset['field'] = 'signup-bio';
+  const bioInput = doc.createElement('imp-textarea') as ImpTextarea;
+  bioInput.name = 'bio';
+  bioInput.rows = 2;
+  bioInput.placeholder = 'A short note about you';
+  bioInput.setAttribute('aria-label', 'Bio');
+  bioInput.dataset['signupProfileInput'] = 'bio';
+  const onBioInput = (): void => {
+    const nextVal = bioInput.value;
+    if (draft.bio === nextVal) return;
+    touched = true;
+    draft = { ...draft, bio: nextVal };
+    if (errors.bio) revalidateField('bio');
+    render();
+    opts.onChange?.(draft);
+  };
+  bioInput.addEventListener('input', onBioInput, { signal: sig });
+  bioInput.addEventListener('imp-input', onBioInput, { signal: sig });
+  bioInput.addEventListener('focusout', () => {
+    revalidateField('bio');
+    render();
+  }, { signal: sig });
+  bioField.appendChild(bioInput);
+
+  const photoRow = doc.createElement('div');
+  photoRow.className = 'imp-wb-profile-photo-actions';
+  photoRow.dataset['part'] = 'signup-profile-photo';
+  const fileInput = doc.createElement('input');
+  fileInput.type = 'file';
+  fileInput.accept = 'image/png,image/jpeg,image/webp,image/gif';
+  fileInput.hidden = true;
+  fileInput.tabIndex = -1;
+  fileInput.dataset['part'] = 'signup-profile-avatar-input';
+  fileInput.setAttribute('aria-label', 'Choose profile photo');
+  const uploadBtn = makeBtn(doc, 'Upload photo', 'outline', 'signup-upload-avatar', () => {
+    fileInput.value = '';
+    fileInput.click();
+  }, sig);
+  const removePhotoBtn = makeBtn(doc, 'Remove photo', 'ghost', 'signup-remove-avatar', () => {
+    touched = true;
+    draft = { ...draft, avatar: '' };
+    delete errors.avatar;
+    photoMsg = '';
+    photoTone = 'muted';
+    render();
+    opts.onChange?.(draft);
+  }, sig);
+  const photoNote = doc.createElement('p');
+  photoNote.className = 'imp-wb-profile-compact-note';
+  photoNote.dataset['part'] = 'signup-profile-photo-msg';
+  photoNote.setAttribute('role', 'status');
+  photoNote.setAttribute('aria-live', 'polite');
+  photoRow.append(uploadBtn, removePhotoBtn, fileInput, photoNote);
+
+  fileInput.addEventListener('change', () => {
+    const file = fileInput.files?.[0];
+    fileInput.value = '';
+    if (!file || !uploadFn || sig.aborted || uploading || disabled) return;
+    const check = validateAvatarFile(file);
+    if (!check.ok) {
+      photoMsg = check.error;
+      photoTone = 'danger';
+      render();
+      return;
+    }
+    if (opts.isOffline?.()) {
+      photoMsg = 'Reconnect to upload a profile photo.';
+      photoTone = 'danger';
+      render();
+      return;
+    }
+    const gen = ++uploadGen;
+    uploading = true;
+    photoMsg = 'Uploading photo\u2026';
+    photoTone = 'muted';
+    render();
+    void uploadFn(file, sig)
+      .then((path) => {
+        if (sig.aborted || gen !== uploadGen) return;
+        const clean = path.trim();
+        if (!isSafeProfileAvatarPath(clean)) {
+          photoMsg = 'Upload returned an unsafe photo path.';
+          photoTone = 'danger';
+          return;
+        }
+        touched = true;
+        draft = { ...draft, avatar: clean };
+        delete errors.avatar;
+        photoMsg = 'Photo ready.';
+        photoTone = 'muted';
+        opts.onChange?.(draft);
+      })
+      .catch((err: unknown) => {
+        if (sig.aborted || gen !== uploadGen) return;
+        photoMsg = readErrorMessage(err, 'Could not upload profile photo.');
+        photoTone = 'danger';
+      })
+      .finally(() => {
+        if (gen === uploadGen) {
+          uploading = false;
+          render();
+        }
+      });
+  }, { signal: sig });
+
+  details.append(grid, bioField, photoRow);
+
+  const noteEl = doc.createElement('p');
+  noteEl.className = 'imp-wb-profile-compact-note';
+  noteEl.dataset['part'] = 'signup-profile-note';
+  noteEl.hidden = true;
+
+  root.append(primaryRow, toggleBtn, details, noteEl);
+
+  const syncInputs = (): void => {
+    if (nameCtl.input.value !== draft.displayName) nameCtl.input.value = draft.displayName;
+    if (handleCtl.input.value !== draft.handle) handleCtl.input.value = draft.handle;
+    if (titleCtl.input.value !== draft.title) titleCtl.input.value = draft.title;
+    if (bioInput.value !== draft.bio) bioInput.value = draft.bio;
+  };
+
+  const render = (): void => {
+    if (sig.aborted) return;
+    const locked = disabled || uploading;
+    const shown = draft.displayName.trim() || barePrincipal(fallback) || 'You';
+    if (avatarEl.name !== shown) avatarEl.name = shown;
+    const safeAv = draft.avatar && isSafeProfileAvatarPath(draft.avatar) ? draft.avatar : '';
+    if (avatarEl.src !== safeAv) avatarEl.src = safeAv;
+
+    const applyField = (field: ImpField, ctl: ImpInput | ImpTextarea, err: string | undefined): void => {
+      const msg = err ?? '';
+      if (field.error !== msg) field.error = msg;
+      if (ctl.invalid !== Boolean(msg)) ctl.invalid = Boolean(msg);
+      if (ctl.disabled !== locked) ctl.disabled = locked;
+    };
+    applyField(nameCtl.field, nameCtl.input, errors.displayName);
+    applyField(handleCtl.field, handleCtl.input, errors.handle);
+    applyField(titleCtl.field, titleCtl.input, errors.title);
+    applyField(bioField, bioInput, errors.bio);
+
+    const hasExtra = Boolean(draft.handle.trim() || draft.title.trim() || draft.bio.trim() || draft.avatar);
+    const toggleLabel = expanded
+      ? 'Hide profile details'
+      : hasExtra ? 'Edit profile details' : 'Add profile details';
+    if (toggleBtn.textContent !== toggleLabel) toggleBtn.textContent = toggleLabel;
+    toggleBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+    toggleBtn.disabled = disabled;
+    details.hidden = !expanded;
+
+    photoRow.hidden = !uploadFn;
+    uploadBtn.disabled = locked || opts.isOffline?.() === true;
+    uploadBtn.loading = uploading;
+    removePhotoBtn.hidden = !draft.avatar;
+    removePhotoBtn.disabled = locked;
+    const avErr = errors.avatar ?? '';
+    const msg = avErr || photoMsg || 'PNG, JPEG, WebP, or GIF, up to 2 MiB.';
+    const tone = avErr ? 'danger' : photoTone;
+    if (photoNote.textContent !== msg) photoNote.textContent = msg;
+    photoNote.dataset['tone'] = tone;
+
+    noteEl.hidden = !disabledReason;
+    if (noteEl.textContent !== disabledReason) noteEl.textContent = disabledReason;
+    opts.onLayout?.();
+  };
+
+  syncInputs();
+  render();
+  host.replaceChildren(root);
+
+  const focusFirstInvalid = (errs: ProfileFieldErrors): void => {
+    const target: HTMLElement | null = errs.displayName
+      ? nameCtl.input
+      : errs.handle
+        ? handleCtl.input
+        : errs.title
+          ? titleCtl.input
+          : errs.bio
+            ? bioInput
+            : errs.avatar && uploadFn
+              ? uploadBtn
+              : null;
+    if (!target) return;
+    const inner = target.querySelector<HTMLElement>('input, textarea') ?? target;
+    try { inner.focus({ preventScroll: false }); } catch { /* ignore */ }
+  };
+
+  return {
+    element: root,
+    getDraft: () => ({ ...draft }),
+    isDirty: () => !sameProfileData(draft, initial),
+    isUploading: () => uploading,
+    hasValue: () => Boolean(
+      draft.displayName.trim()
+      || draft.handle.trim().replace(/^@/, '')
+      || draft.title.trim()
+      || draft.bio.trim()
+      || draft.avatar.trim(),
+    ),
+    validate(vOpts) {
+      const res = validateProfileDraft(draft, { allowEmptyDisplayName: true });
+      if (res.ok) {
+        errors = {};
+        render();
+        return res;
+      }
+      errors = { ...res.errors };
+      if (errors.handle || errors.title || errors.bio || errors.avatar) expanded = true;
+      render();
+      if (vOpts?.focusInvalid) focusFirstInvalid(errors);
+      return res;
+    },
+    setInitial(profile, nextFallback) {
+      if (nextFallback !== undefined) fallback = nextFallback.trim();
+      initial = { ...profile };
+      const applied = !touched;
+      if (applied) {
+        draft = { ...profile };
+        errors = {};
+        syncInputs();
+      }
+      render();
+      return applied;
+    },
+    setDisabled(nextDisabled, reason = '') {
+      disabled = nextDisabled;
+      disabledReason = nextDisabled ? reason : '';
+      render();
+    },
+    setUploadAvatar(fn) {
+      uploadFn = fn;
+      render();
+    },
+    setExpanded(open) {
+      expanded = open;
+      render();
+    },
+    reset(next) {
+      uploadGen += 1;
+      uploading = false;
+      touched = false;
+      expanded = false;
+      errors = {};
+      photoMsg = '';
+      photoTone = 'muted';
+      initial = next ? { ...next } : { ...EMPTY_USER_PROFILE };
+      draft = { ...initial };
+      syncInputs();
+      render();
+    },
+    dispose() {
+      uploadGen += 1;
+      opts.signal.removeEventListener('abort', onParentAbort);
+      ac.abort();
       host.replaceChildren();
     },
   };

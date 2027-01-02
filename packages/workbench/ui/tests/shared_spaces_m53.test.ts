@@ -1230,6 +1230,49 @@ describe('Multi-User M5.3 Spaces Settings, Mentions, Share Gate & Approvals', ()
     const joinBody = seen[2]!.body;
     assert.equal(joinBody.includes(inv.inviteCode!), false, 'Plaintext invite token must never be emitted over SSE');
     assert.equal(joinBody.includes('"token_hash"'), true);
+
+    // Bare #invite= fragment parsing and canonical impi1. Store invite redemption with validated profile.
+    const storeTok = 'impi1.uid_alpha_1234.secret_tok_5678';
+    assert.deepEqual(parseInviteInput(`#invite=${storeTok}`), { inviteToken: storeTok });
+    const redeemCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const redeemApi = createHttpSpacesSettingsApi(async (url, init) => {
+      redeemCalls.push({
+        url: String(url),
+        body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+      });
+      return new Response(JSON.stringify({
+        ok: true,
+        store_uid: 'uid_alpha_1234',
+        principal: 'human:maya',
+        role: 'member',
+      }), { status: 200 });
+    });
+    await assert.rejects(
+      () => redeemApi.joinSpace({
+        inviteToken: storeTok,
+        spaceHint: 'team-alpha',
+        principal: 'human:maya',
+        profile: { displayName: 'Maya', handle: 'Bad--Handle', title: '', bio: '', avatar: '' },
+      }),
+      /lowercase/i,
+    );
+    assert.equal(redeemCalls.length, 0, 'invalid profile rejected client-side before POST /invites/redeem');
+    const redeemed = await redeemApi.joinSpace({
+      inviteToken: storeTok,
+      spaceHint: 'team-alpha',
+      principal: 'human:maya',
+      profile: { displayName: '  Maya Lin ', handle: '@maya.l', title: 'Researcher', bio: '', avatar: '' },
+    });
+    assert.equal(redeemed.profileSaved, true);
+    assert.equal(redeemed.principal, 'human:maya');
+    assert.equal(redeemed.space.storeUid, 'uid_alpha_1234');
+    assert.equal(redeemCalls.length, 1);
+    assert.equal(redeemCalls[0]!.url, '/stores/team-alpha/api/v1/invites/redeem');
+    assert.deepEqual(redeemCalls[0]!.body, {
+      invite_token: storeTok,
+      principal: 'human:maya',
+      profile: { display_name: 'Maya Lin', handle: 'maya.l', title: 'Researcher' },
+    });
   });
 
   it('7. places Spaces in tailSections, preserves symmetric section=spaces toggle, avoids eager sibling loads, and guards cold-load CLS', async () => {

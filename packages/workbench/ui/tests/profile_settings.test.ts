@@ -401,4 +401,104 @@ describe('profile_settings', () => {
     const svg = new File(['<svg/>'], 'av.svg', { type: 'image/svg+xml' });
     await assert.rejects(() => api.uploadAvatar!(svg), (err: unknown) => (err as { status?: number }).status === 400);
   });
+
+  it('toProfileWirePayload and saveSignupProfile validate, merge safely, propagate, and roll back on error/abort', async () => {
+    assert.equal(profMod.toProfileWirePayload(profMod.EMPTY_USER_PROFILE), null);
+    assert.deepEqual(
+      profMod.toProfileWirePayload({
+        displayName: 'Alex Rivera',
+        handle: 'alex.r',
+        title: '',
+        bio: 'Hi',
+        avatar: '',
+      }),
+      { display_name: 'Alex Rivera', handle: 'alex.r', bio: 'Hi' },
+    );
+
+    // Invalid draft rejected 400 before touching API.
+    let loads = 0;
+    let saves = 0;
+    const base = {
+      principal: 'human:owner',
+      version: 2,
+      tags: ['actor', 'human'],
+      writable: true,
+      profile: { displayName: 'Old', handle: 'old.h', title: 'Eng', bio: 'Keep me', avatar: '' },
+    };
+    let nextMode: 'ok' | 'fail500' | 'abort' = 'ok';
+    let abortCtrl: AbortController | null = null;
+    const fakeDoc = { querySelectorAll: () => [] } as unknown as Document;
+    const api = {
+      async load() {
+        loads += 1;
+        return base;
+      },
+      async save(input: Parameters<typeof profMod.saveSignupProfile>[0] extends { save(i: infer I): unknown } ? I : never) {
+        saves += 1;
+        // 0 ms optimistic override is active while save is in flight.
+        assert.equal(msgHelpers.resolveMessageAuthorProfile(fakeDoc, 'human:owner')?.displayName, input.profile.displayName);
+        if (nextMode === 'fail500') throw Object.assign(new Error('boom'), { status: 500 });
+        if (nextMode === 'abort') {
+          abortCtrl?.abort();
+          return { ...base, version: 3, profile: input.profile };
+        }
+        return { ...base, version: 3, profile: input.profile };
+      },
+    };
+
+    await assert.rejects(
+      () => profMod.saveSignupProfile(api, { ...profMod.EMPTY_USER_PROFILE, handle: 'Bad--Handle' }),
+      (err: unknown) => (err as { status?: number }).status === 400,
+    );
+    assert.equal(loads, 0);
+    assert.equal(saves, 0);
+
+    // Blank draft with mergeOnly is a zero-RPC no-op.
+    assert.equal(await profMod.saveSignupProfile(api, profMod.EMPTY_USER_PROFILE, { mergeOnly: true }), null);
+    assert.equal(loads, 0);
+    assert.equal(saves, 0);
+
+    // Error rolls back optimistic override to base v2.
+    nextMode = 'fail500';
+    await assert.rejects(
+      () => profMod.saveSignupProfile(
+        api,
+        { ...profMod.EMPTY_USER_PROFILE, displayName: '  New Name ' },
+        { mergeOnly: true, doc: fakeDoc, ownerAlias: 'tester' },
+      ),
+      /boom/,
+    );
+    assert.equal(msgHelpers.resolveMessageAuthorProfile(fakeDoc, 'human:owner')?.displayName, 'Old');
+
+    // Abort clears optimistic override instead of pinning Infinity.
+    nextMode = 'abort';
+    abortCtrl = new AbortController();
+    const aborted = await profMod.saveSignupProfile(
+      api,
+      { ...profMod.EMPTY_USER_PROFILE, displayName: 'Aborted' },
+      { base, mergeOnly: true, doc: fakeDoc, signal: abortCtrl.signal },
+    );
+    assert.equal(aborted, null);
+    assert.equal(msgHelpers.resolveMessageAuthorProfile(fakeDoc, 'human:owner'), null);
+
+    // Successful mergeOnly trims displayName, strips leading @ on handle, and preserves bio/title.
+    nextMode = 'ok';
+    const saved = await profMod.saveSignupProfile(
+      api,
+      { ...profMod.EMPTY_USER_PROFILE, displayName: '  New Name ', handle: '@new.h' },
+      { base, mergeOnly: true, doc: fakeDoc, ownerAlias: 'tester' },
+    );
+    assert.ok(saved);
+    assert.equal(saved.version, 3);
+    assert.deepEqual(saved.profile, {
+      displayName: 'New Name',
+      handle: 'new.h',
+      title: 'Eng',
+      bio: 'Keep me',
+      avatar: '',
+    });
+    assert.equal(msgHelpers.resolveMessageAuthorProfile(fakeDoc, 'human:owner')?.displayName, 'New Name');
+    assert.equal(msgHelpers.resolveMessageAuthorProfile(fakeDoc, 'tester')?.displayName, 'New Name');
+    msgHelpers.clearDocumentAuthorProfiles(fakeDoc);
+  });
 });

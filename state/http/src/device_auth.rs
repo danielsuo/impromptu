@@ -680,7 +680,7 @@ enum RefreshStep {
 
 enum PairingGate<'a> {
     Skip,
-    Verified(Option<(&'a str, &'a str)>),
+    Verified(Option<(&'a str, &'a str, &'a [DeviceScope])>),
 }
 
 enum PairingStep<T> {
@@ -688,6 +688,7 @@ enum PairingStep<T> {
     NeedsCheck {
         pairing_id: String,
         principal: String,
+        scopes: Vec<DeviceScope>,
     },
 }
 
@@ -2058,7 +2059,7 @@ impl DeviceAuthStore {
         check_principal: F,
     ) -> Result<Result<TokenPairOutput, DeviceAuthError>, E>
     where
-        F: FnMut(&str) -> Result<(), E>,
+        F: FnMut(&str, &[DeviceScope]) -> Result<(), E>,
     {
         Ok(self
             .exchange_pairing_checked_inner(
@@ -2082,7 +2083,7 @@ impl DeviceAuthStore {
         check_principal: F,
     ) -> Result<Result<SessionOutput, DeviceAuthError>, E>
     where
-        F: FnMut(&str) -> Result<(), E>,
+        F: FnMut(&str, &[DeviceScope]) -> Result<(), E>,
     {
         Ok(self
             .exchange_pairing_checked_inner(
@@ -2102,12 +2103,17 @@ impl DeviceAuthStore {
         mut check_principal: F,
     ) -> Result<Result<T, DeviceAuthError>, E>
     where
-        S: FnMut(&mut StoreInner, Option<(&str, &str)>) -> Result<PairingStep<T>, DeviceAuthError>,
-        F: FnMut(&str) -> Result<(), E>,
+        S: FnMut(
+            &mut StoreInner,
+            Option<(&str, &str, &[DeviceScope])>,
+        ) -> Result<PairingStep<T>, DeviceAuthError>,
+        F: FnMut(&str, &[DeviceScope]) -> Result<(), E>,
     {
-        let mut verified: Option<(String, String)> = None;
+        let mut verified: Option<(String, String, Vec<DeviceScope>)> = None;
         for attempt in 0..=MAX_PRINCIPAL_CHECKS {
-            let verified_ref = verified.as_ref().map(|(id, p)| (id.as_str(), p.as_str()));
+            let verified_ref = verified
+                .as_ref()
+                .map(|(id, p, s)| (id.as_str(), p.as_str(), s.as_slice()));
             let step = step_fn(&mut inner, verified_ref);
             drop(inner);
             match step {
@@ -2116,12 +2122,13 @@ impl DeviceAuthStore {
                 Ok(PairingStep::NeedsCheck {
                     pairing_id,
                     principal,
+                    scopes,
                 }) => {
                     if attempt == MAX_PRINCIPAL_CHECKS {
                         break;
                     }
-                    check_principal(&principal)?;
-                    verified = Some((pairing_id, principal));
+                    check_principal(&principal, &scopes)?;
+                    verified = Some((pairing_id, principal, scopes));
                     inner = self.lock_inner();
                 }
             }
@@ -2140,7 +2147,7 @@ impl DeviceAuthStore {
         check_principal: F,
     ) -> Result<Result<(SessionOutput, String), DeviceAuthError>, E>
     where
-        F: FnMut(&str) -> Result<(), E>,
+        F: FnMut(&str, &[DeviceScope]) -> Result<(), E>,
     {
         let now_ms = self.now_ms();
         let mut inner = self.lock_inner();
@@ -2268,10 +2275,17 @@ impl DeviceAuthStore {
 
         if let PairingGate::Verified(verified) = gate {
             let rec = &inner.db.pairings[idx];
-            if verified != Some((rec.pairing_id.as_str(), rec.principal.as_str())) {
+            if verified
+                != Some((
+                    rec.pairing_id.as_str(),
+                    rec.principal.as_str(),
+                    rec.scopes.as_slice(),
+                ))
+            {
                 return Ok(PairingStep::NeedsCheck {
                     pairing_id: rec.pairing_id.clone(),
                     principal: rec.principal.clone(),
+                    scopes: rec.scopes.clone(),
                 });
             }
         }
@@ -2689,7 +2703,7 @@ impl DeviceAuthStore {
     fn exchange_cloud_bootstrap_inner<E, F>(
         &self,
         req: &PreparedCloudExchange<'_>,
-        check_principal: F,
+        mut check_principal: F,
     ) -> Result<Result<CloudExchangeResult, DeviceAuthError>, E>
     where
         F: FnMut(&str) -> Result<(), E>,
@@ -2697,8 +2711,14 @@ impl DeviceAuthStore {
         let inner = self.lock_inner();
         self.run_checked_pairing(
             inner,
-            |inner, verified| self.exchange_cloud_bootstrap_step(inner, req, verified),
-            check_principal,
+            |inner, verified| {
+                self.exchange_cloud_bootstrap_step(
+                    inner,
+                    req,
+                    verified.map(|(id, p, _)| (id, p)),
+                )
+            },
+            |principal, _| check_principal(principal),
         )
     }
 
@@ -2836,6 +2856,7 @@ impl DeviceAuthStore {
                 return Ok(PairingStep::NeedsCheck {
                     pairing_id: offer.pairing_id.clone(),
                     principal: offer.principal.clone(),
+                    scopes: vec![DeviceScope::Owner],
                 });
             }
         }

@@ -1577,6 +1577,16 @@ async fn pair_guardrails_version_docs_mvp_plugins_logo_and_spa_fallback_with_bas
     assert!(pair_body.contains(r#"data-base-path="/imp""#) && pair_body.contains("direct1"));
     assert!(pair_body.find("rawHash=location.hash").unwrap() < pair_body.find("history.replaceState").unwrap());
     assert!(!pair_body.contains("/api/auth/pair/exchange") && pair_body.contains("!t.sameOrigin"));
+    for needle in [
+        r#"id="display-name""#,
+        r#"id="profile-details""#,
+        r#"id="profile-handle""#,
+        r#"id="profile-title""#,
+        r#"id="profile-bio""#,
+        r#"html[data-scheme="light"]"#,
+    ] {
+        assert!(pair_body.contains(needle), "/pair missing {needle}");
+    }
     let bad_pair = client.get(format!("{base}/pair?code=SECRET-9999")).send().await.unwrap();
     assert_eq!(bad_pair.status(), StatusCode::BAD_REQUEST);
     let bad_pair_body = bad_pair.text().await.unwrap();

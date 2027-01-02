@@ -13,6 +13,12 @@ import {createWorkingToasts, toast} from '@imp/components/toast';
 import {copyText} from '@imp/core/format';
 import type {ImpClient} from '@imp/core/host/client';
 import {LOADING_DELAY_MS} from '@imp/core/motion';
+import type * as ProfileSettingsModule from './profile_settings';
+import type {
+  MountedCompactProfileFields,
+  ProfileSettingsApi,
+  UserProfileSnapshot,
+} from './profile_settings';
 
 /** Canonical Settings section ID for harness and model provider onboarding. */
 export const PROVIDERS_SECTION_ID = 'providers' as const;
@@ -637,6 +643,12 @@ export interface FirstRunOnboardingConfig {
   readonly onDismiss?: () => void;
   readonly autoOpenFirstRun?: boolean;
   readonly isReadOnly?: () => boolean;
+  /** Optional lazy resolver for the caller's canonical `human:<id>` profile API (Step 3 setup). */
+  readonly getProfileApi?: () => Promise<ProfileSettingsApi | null> | ProfileSettingsApi | null;
+  /** Optional viewer label used as the avatar fallback and solo `human:owner` alias. */
+  readonly getProfileViewer?: () => string;
+  /** Invoked after Step 3 persists the user's profile so Settings cues stay in sync. */
+  readonly onProfileSaved?: (snap: UserProfileSnapshot) => void;
 }
 
 /** Options passed to `mountFirstRunOnboardingSheet`. */
@@ -4233,6 +4245,137 @@ export function mountFirstRunOnboardingSheet(
     body.append(group);
   };
 
+  let profileMod: typeof ProfileSettingsModule | null = null;
+  let profileApi: ProfileSettingsApi | null = null;
+  let profileSnap: UserProfileSnapshot | null = null;
+  let profileCtrl: MountedCompactProfileFields | null = null;
+  let profileLoading: Promise<void> | null = null;
+  let profilePrefilled = false;
+  let profileReadOnlyReason = '';
+  const profileCard = mkEl('div', 'imp-wb-ob-card');
+  profileCard.dataset['part'] = 'onboarding-profile';
+
+  const syncProfileLock = (): void => {
+    if (!profileCtrl) return;
+    if (profileReadOnlyReason) {
+      profileCtrl.setDisabled(true, profileReadOnlyReason);
+    } else if (opts.isReadOnly?.()) {
+      profileCtrl.setDisabled(true, 'Your profile is read-only for this session.');
+    } else {
+      profileCtrl.setDisabled(busy);
+    }
+  };
+
+  const refreshOnboardingProfile = async (): Promise<void> => {
+    if (!profileApi || !profileCtrl || sig.aborted || opts.isOffline?.()) return;
+    try {
+      const snap = await profileApi.load(sig);
+      if (sig.aborted || disposed || !profileCtrl) return;
+      profileSnap = snap;
+      const viewer = opts.getProfileViewer?.()?.trim() || snap.principal;
+      if (profileCtrl.setInitial(snap.profile, viewer)) profilePrefilled = true;
+      profileReadOnlyReason = snap.writable ? '' : 'Your profile is read-only for this session.';
+      syncProfileLock();
+    } catch {
+      // Keep the optional profile form non-blocking if initial prefill fails; save retries load.
+    }
+  };
+
+  const ensureOnboardingProfile = (): void => {
+    if (!opts.getProfileApi || profileCtrl || profileLoading || sig.aborted || disposed) return;
+    profileLoading = Promise.all([
+      import('./profile_settings.js'),
+      Promise.resolve(opts.getProfileApi()),
+    ])
+      .then(async ([mod, api]) => {
+        if (sig.aborted || disposed || !api) return;
+        profileMod = mod;
+        profileApi = api;
+        const viewer = opts.getProfileViewer?.()?.trim() ?? '';
+        profileCtrl = mod.mountCompactProfileFields(profileCard, {
+          idPrefix: 'imp-wb-ob-profile',
+          heading: 'Your profile (optional)',
+          displayNameHint: 'Shown in Chat and threads. Change anytime in Settings.',
+          ...(viewer ? { fallbackName: viewer } : {}),
+          ...(api.uploadAvatar ? { uploadAvatar: (file, s) => api.uploadAvatar!(file, s) } : {}),
+          ...(opts.isOffline ? { isOffline: opts.isOffline } : {}),
+          signal: sig,
+        });
+        syncProfileLock();
+        if (step === 3 && !profileCard.isConnected) render();
+        await refreshOnboardingProfile();
+      })
+      .catch(() => {
+        profileLoading = null;
+      });
+  };
+
+  const finishOnboarding = (after?: () => void): void => {
+    if (busy || sig.aborted || disposed) return;
+    const ctrl = profileCtrl;
+    const api = profileApi;
+    const mod = profileMod;
+    if (!ctrl || !api || !mod || profileReadOnlyReason || opts.isReadOnly?.()) {
+      close('complete');
+      after?.();
+      return;
+    }
+    if (ctrl.isUploading()) {
+      statusNotice = { tone: 'warning', text: 'Wait for your profile photo upload to finish.' };
+      render();
+      return;
+    }
+    if (!ctrl.isDirty()) {
+      close('complete');
+      after?.();
+      return;
+    }
+    const checked = ctrl.validate({ focusInvalid: true });
+    if (!checked.ok) {
+      statusNotice = { tone: 'warning', text: 'Fix the highlighted profile field before continuing.' };
+      render();
+      ctrl.validate({ focusInvalid: true });
+      return;
+    }
+    if (opts.isOffline?.()) {
+      statusNotice = { tone: 'warning', text: 'Reconnect to save your profile, or clear the changes to continue.' };
+      render();
+      return;
+    }
+    busy = true;
+    statusNotice = null;
+    render();
+    void (async () => {
+      try {
+        const viewer = opts.getProfileViewer?.()?.trim();
+        const saved = await mod.saveSignupProfile(api, checked.value, {
+          base: profileSnap,
+          mergeOnly: profileSnap === null || !profilePrefilled,
+          doc,
+          ...(viewer ? { ownerAlias: viewer } : {}),
+          signal: sig,
+        });
+        if (sig.aborted || disposed) return;
+        if (saved) {
+          profileSnap = saved;
+          profilePrefilled = true;
+          ctrl.reset(saved.profile);
+          opts.onProfileSaved?.(saved);
+        }
+        busy = false;
+        syncProfileLock();
+        close('complete');
+        after?.();
+      } catch (err) {
+        if (sig.aborted || disposed) return;
+        if (isObj(err) && err['status'] === 409) profileSnap = null;
+        statusNotice = { tone: 'danger', text: errMsg(err) || 'Could not save your profile.' };
+        busy = false;
+        render();
+      }
+    })();
+  };
+
   const renderStep3 = (): void => {
     const conn = connectedProvider();
     const pol = UPDATE_POLICY_OPTIONS.find((o) => o.id === policy) ?? UPDATE_POLICY_OPTIONS[0]!;
@@ -4241,6 +4384,13 @@ export function mountFirstRunOnboardingSheet(
       mkEl('p', 'imp-wb-ob-sub', 'Your local workspace is set up. Revisit this guide anytime from Settings.'),
     );
     renderNotice();
+    if (opts.getProfileApi) {
+      ensureOnboardingProfile();
+      if (profileCtrl) {
+        syncProfileLock();
+        body.append(profileCard);
+      }
+    }
     const card = mkEl('div', 'imp-wb-ob-card');
     card.dataset['part'] = 'onboarding-summary';
     const addLine = (label: string, value: string, tone: BadgeTone): void => {
@@ -4261,15 +4411,13 @@ export function mountFirstRunOnboardingSheet(
       const links = mkEl('div', 'imp-wb-ob-row');
       if (opts.onOpenUpdates) {
         links.append(mkBtn('Open Updates', 'ghost', 'onboarding-open-updates', () => {
-          close('complete');
-          opts.onOpenUpdates?.();
-        }));
+          finishOnboarding(() => opts.onOpenUpdates?.());
+        }, busy));
       }
       if (opts.onOpenRemoteAccess) {
         links.append(mkBtn('Set up phone access', 'ghost', 'onboarding-open-remote', () => {
-          close('complete');
-          opts.onOpenRemoteAccess?.();
-        }));
+          finishOnboarding(() => opts.onOpenRemoteAccess?.());
+        }, busy));
       }
       body.append(links);
     }
@@ -4312,7 +4460,7 @@ export function mountFirstRunOnboardingSheet(
     } else if (step === 2) {
       end.append(mkBtn('Continue', 'primary', 'onboarding-next', () => { void savePolicyAndAdvance(); }, busy));
     } else {
-      end.append(mkBtn('Start Chatting', 'primary', 'onboarding-finish', () => close('complete'), busy));
+      end.append(mkBtn('Start Chatting', 'primary', 'onboarding-finish', () => finishOnboarding(), busy));
     }
     foot.append(dismissBtn, end);
   };
@@ -4351,12 +4499,15 @@ export function mountFirstRunOnboardingSheet(
     render();
     sheet.show();
     if (!loaded || !providers.length) void loadProviders();
+    if (profileCtrl && !profileCtrl.isDirty()) void refreshOnboardingProfile();
   };
 
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
     wipeSecret();
+    profileCtrl?.dispose();
+    profileCtrl = null;
     opts.signal.removeEventListener('abort', onParentAbort);
     ac.abort();
     sheet.remove();
