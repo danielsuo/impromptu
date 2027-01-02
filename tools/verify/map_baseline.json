@@ -7,7 +7,6 @@
   "accepted": {
     "dead_control|diff|packages/diff/ui/diff_dom.ts|Open": "Known defect: Open should be disabled while the ref field is empty.",
     "dead_control|settings|packages/workbench/ui/settings.ts|Refresh": "Known defect: Settings offers View TOML in Direct-Store mode, where the file cannot be read.",
-    "dead_control|settings|clients/web/components/sheet.ts|Sheet size": "The handle is a slider that is already at its largest size.",
     "failed_api|computer||POST /api/frame returned 403": "Caused by the map's own proxy, which adds the optional Computer page to a server started without it.",
     "failed_api|cos||POST /stores/default/api/v#/commit returned 403": "Seen only on the Chief of Staff page the map adds, which the default app does not serve. Cause not confirmed."
   }

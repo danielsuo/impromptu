@@ -181,7 +181,7 @@
     }
 
     :scope[data-copied]:not([loading]) > :not([data-part='overlay']) {
-      visibility: hidden;
+      opacity: 0;
     }
 
     :scope:where([loading], [data-copied]) > [data-part='overlay'] {
@@ -199,7 +199,7 @@
     }
 
     :scope[loading][data-loading-shown] > :not([data-part='overlay']) {
-      visibility: hidden;
+      opacity: 0;
     }
 
     :scope[loading][data-loading-shown] [data-part='spinner'] {

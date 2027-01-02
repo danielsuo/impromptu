@@ -1016,7 +1016,8 @@ export async function runExplore(opts: ExploreOptions): Promise<ExploreReport> {
         }
         if (s.op === 'chord' || s.op === 'command') {
           if (changed) mark(s.text!, 'exercised');
-        } else if (!changed && s.op === 'click' && !target?.current) {
+        } else if (!changed && s.op === 'click' && !target?.current && s.key.split('|')[1] !== 'slider') {
+          // A click on a slider already at its end rightly changes nothing.
           addFinding({
             code: coveredBy ? 'covered_control' : 'dead_control', ...where, path: path.map(stepText),
             detail: coveredBy ? `${s.label}: covered by ${coveredBy}` : s.label,
@@ -1169,6 +1170,8 @@ export function checkExplore(r: ExploreReport, base: ExploreBaseline): string[] 
   const min = base.min_operated[vp];
   if (min === undefined) out.push(`no reach baseline for ${vp}`);
   else if (operated < min) out.push(`operated ${operated} surfaces at ${vp}, baseline is ${min}`);
+  // Every page must open, including the optional ones that are off by default.
+  for (const i of r.items) if (i.subtype === 'page' && i.status !== 'exercised') out.push(`page not opened: ${i.label || i.id}`);
   for (const u of r.unmapped) out.push(`rendered but missing from the static map: ${u.source} ${u.tag} "${u.label}"`);
   for (const f of r.findings) {
     // A step that could not be replayed shows up as lost reach instead.

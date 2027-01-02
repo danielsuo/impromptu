@@ -364,6 +364,8 @@ describe('map', () => {
     assert.equal(checkExplore(report, {...base, accepted: {}}).length, 1);
     assert.match(checkExplore(report, {...base, min_operated: {'1280x800': 2}})[0]!, /operated 1 surfaces/);
     assert.match(checkExplore(report, {...base, min_operated: {}})[0]!, /no reach baseline/);
+    const lost = {...report, items: [...report.items, {subtype: 'page', label: 'Diff', status: 'seen'}]} as unknown as ExploreReport;
+    assert.deepEqual(checkExplore(lost, base), ['page not opened: Diff']);
   });
 
   it('answers agent commands with fixtures and fails visibly for the rest', () => {
