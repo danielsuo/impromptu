@@ -209,9 +209,11 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .fw-btn:hover:not(:disabled) {
-    background-color: var(--imp-surface-3);
-    --_fw-ring: var(--imp-border-strong);
+  @media (hover: hover) and (pointer: fine) {
+    .fw-btn:hover:not(:disabled) {
+      background-color: var(--imp-surface-3);
+      --_fw-ring: var(--imp-border-strong);
+    }
   }
 
   .fw-btn[data-active='true'] {
@@ -226,10 +228,12 @@
     --_fw-ring: color-mix(in oklab, var(--imp-accent) 40%, transparent);
   }
 
-  .fw-btn-tonal:hover:not(:disabled) {
-    background-color: color-mix(in oklab, var(--imp-accent-soft) 80%, var(--imp-accent) 20%);
-    color: var(--imp-on-accent-soft);
-    --_fw-ring: var(--imp-accent);
+  @media (hover: hover) and (pointer: fine) {
+    .fw-btn-tonal:hover:not(:disabled) {
+      background-color: color-mix(in oklab, var(--imp-accent-soft) 80%, var(--imp-accent) 20%);
+      color: var(--imp-on-accent-soft);
+      --_fw-ring: var(--imp-accent);
+    }
   }
 
   .fw-btn-primary {
@@ -238,9 +242,11 @@
     --_fw-ring: var(--imp-accent);
   }
 
-  .fw-btn-primary:hover:not(:disabled) {
-    background-color: var(--imp-accent-hover);
-    --_fw-ring: var(--imp-accent-hover);
+  @media (hover: hover) and (pointer: fine) {
+    .fw-btn-primary:hover:not(:disabled) {
+      background-color: var(--imp-accent-hover);
+      --_fw-ring: var(--imp-accent-hover);
+    }
   }
 
   .fw-btn-danger {
@@ -282,10 +288,12 @@
     flex: 0 0 auto;
   }
 
-  .fw-icon-btn:hover:not(:disabled),
-  .fw-rev-pill:hover {
-    background: var(--imp-surface-3);
-    color: var(--imp-fg);
+  @media (hover: hover) and (pointer: fine) {
+    .fw-icon-btn:hover:not(:disabled),
+    .fw-rev-pill:hover {
+      background: var(--imp-surface-3);
+      color: var(--imp-fg);
+    }
   }
 
   .fw-icon-btn[data-action='refresh']:disabled:not([aria-busy='true']) {
@@ -317,8 +325,10 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .fw-seg-btn:hover {
-    color: var(--imp-fg);
+  @media (hover: hover) and (pointer: fine) {
+    .fw-seg-btn:hover {
+      color: var(--imp-fg);
+    }
   }
 
   .fw-seg-btn[data-active='true'] {
@@ -1001,8 +1011,10 @@
     font-size: var(--imp-fs-xs);
   }
 
-  .fw-fold-toggle:hover {
-    background-image: linear-gradient(var(--imp-state-hover), var(--imp-state-hover));
+  @media (hover: hover) and (pointer: fine) {
+    .fw-fold-toggle:hover {
+      background-image: linear-gradient(var(--imp-state-hover), var(--imp-state-hover));
+    }
   }
 
   .fw-inactive-list {
@@ -1108,8 +1120,10 @@
     border-radius: var(--imp-radius-xs);
   }
 
-  .fw-suite-title:hover {
-    color: var(--imp-accent-text);
+  @media (hover: hover) and (pointer: fine) {
+    .fw-suite-title:hover {
+      color: var(--imp-accent-text);
+    }
   }
 
   .fw-gate-tag[data-gate='blocking'] {
@@ -1176,9 +1190,11 @@
     text-align: start;
   }
 
-  .fw-disclosure-btn:hover {
-    background-image: linear-gradient(var(--imp-state-hover), var(--imp-state-hover));
-    color: var(--imp-fg);
+  @media (hover: hover) and (pointer: fine) {
+    .fw-disclosure-btn:hover {
+      background-image: linear-gradient(var(--imp-state-hover), var(--imp-state-hover));
+      color: var(--imp-fg);
+    }
   }
 
   .fw-retired-toggle {
@@ -1821,8 +1837,10 @@
     text-overflow: ellipsis;
   }
 
-  .fw-drawer-tab:hover {
-    color: var(--imp-fg);
+  @media (hover: hover) and (pointer: fine) {
+    .fw-drawer-tab:hover {
+      color: var(--imp-fg);
+    }
   }
 
   .fw-drawer-tab[aria-selected='true'] {
@@ -1991,9 +2009,11 @@
     min-inline-size: 0;
   }
 
-  .fw-dag-edge:hover {
-    background: var(--imp-surface-3);
-    border-color: var(--imp-border);
+  @media (hover: hover) and (pointer: fine) {
+    .fw-dag-edge:hover {
+      background: var(--imp-surface-3);
+      border-color: var(--imp-border);
+    }
   }
 
   .fw-triage-controls {
@@ -2011,9 +2031,11 @@
     outline-offset: -2px;
   }
 
-  .fw-inactive-title:hover {
-    color: var(--imp-accent);
-    text-decoration: underline;
+  @media (hover: hover) and (pointer: fine) {
+    .fw-inactive-title:hover {
+      color: var(--imp-accent);
+      text-decoration: underline;
+    }
   }
 
   .fw-suite-row {
@@ -2776,8 +2798,10 @@
       color: var(--imp-fg-muted);
     }
 
-    .fw-suite-row > .fw-row-actions > .fw-btn:hover:not(:disabled) {
-      color: var(--imp-fg);
+    @media (hover: hover) and (pointer: fine) {
+      .fw-suite-row > .fw-row-actions > .fw-btn:hover:not(:disabled) {
+        color: var(--imp-fg);
+      }
     }
 
     .fw-finding-row > .fw-row-actions {

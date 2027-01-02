@@ -52,9 +52,11 @@
       font-size: var(--imp-fs-2xs);
       line-height: 1.2;
       white-space: nowrap;
-      &:hover {
-        border-color: var(--imp-border-strong);
-        background: var(--imp-surface-4);
+      @media (hover: hover) and (pointer: fine) {
+        &:hover {
+          border-color: var(--imp-border-strong);
+          background: var(--imp-surface-4);
+        }
       }
       &[aria-pressed='true'] {
         border-color: var(--imp-accent);
@@ -352,8 +354,10 @@
       background: none;
       color: var(--imp-fg-muted);
       font-family: Apple Color Emoji, Segoe UI Emoji, Noto Color Emoji, Twemoji Mozilla, var(--imp-font-sans);
-      &:hover {
-        background: var(--imp-state-hover);
+      @media (hover: hover) and (pointer: fine) {
+        &:hover {
+          background: var(--imp-state-hover);
+        }
       }
     }
 

@@ -709,6 +709,13 @@ export function mountCosCockpit(
       );
     }
 
+    if (!snapshot && loading && !loadError && !offline) {
+      const wait = mkEmptyLine(doc, 'Loading…');
+      wait.dataset['part'] = 'loading';
+      wait.setAttribute('aria-busy', 'true');
+      nodes.push(wait);
+    }
+
     if (snapshot && !loading && !view.hasAnyContent && !offline && !loadError) {
       const sc = mkState(
         doc,
@@ -1445,6 +1452,8 @@ export function mountCosCockpit(
 
     renderScopeBar(view);
     renderBanners(view);
+    // Before the first snapshot every count is unknown, so never claim there is nothing to do.
+    for (const b of [bandAttention, bandDrafts, bandCommitments, bandLoops, bandRoutines]) b.section.hidden = !snapshot;
     renderAttentionBand(view);
     renderDraftsBand(view);
     renderCommitmentsBand(view, nowMs);

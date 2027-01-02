@@ -470,8 +470,10 @@
       color: var(--imp-accent-fg);
     }
 
-    .ag-btn-primary:hover:not(:disabled) {
-      background-color: var(--imp-accent-hover);
+    @media (hover: hover) and (pointer: fine) {
+      .ag-btn-primary:hover:not(:disabled) {
+        background-color: var(--imp-accent-hover);
+      }
     }
 
     .ag-btn-secondary {
@@ -480,8 +482,10 @@
       border-color: var(--imp-border);
     }
 
-    .ag-btn-secondary:hover:not(:disabled) {
-      background-color: var(--imp-surface-3);
+    @media (hover: hover) and (pointer: fine) {
+      .ag-btn-secondary:hover:not(:disabled) {
+        background-color: var(--imp-surface-3);
+      }
     }
 
     .ag-btn-ghost {
@@ -490,9 +494,11 @@
       border-color: var(--imp-border-subtle);
     }
 
-    .ag-btn-ghost:hover:not(:disabled) {
-      background-color: var(--imp-surface-2);
-      color: var(--imp-fg);
+    @media (hover: hover) and (pointer: fine) {
+      .ag-btn-ghost:hover:not(:disabled) {
+        background-color: var(--imp-surface-2);
+        color: var(--imp-fg);
+      }
     }
 
     .ag-btn-danger {
@@ -739,8 +745,10 @@
       text-decoration: none;
     }
 
-    .ag-link:hover {
-      text-decoration: underline;
+    @media (hover: hover) and (pointer: fine) {
+      .ag-link:hover {
+        text-decoration: underline;
+      }
     }
 
     .ag-notice,
@@ -830,8 +838,10 @@
       cursor: pointer;
     }
 
-    .ag-session-item:hover {
-      background-color: var(--imp-surface-2);
+    @media (hover: hover) and (pointer: fine) {
+      .ag-session-item:hover {
+        background-color: var(--imp-surface-2);
+      }
     }
 
     .ag-session-item[data-selected="true"] {

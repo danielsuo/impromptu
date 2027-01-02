@@ -97,7 +97,9 @@
       border-radius: var(--imp-radius-xs);
     }
 
-    .df-ext-link:hover { text-decoration: underline; }
+    @media (hover: hover) and (pointer: fine) {
+      .df-ext-link:hover { text-decoration: underline; }
+    }
 
     .df-picker-scroll,
     .df-outline-scroll,
@@ -628,8 +630,10 @@
       background-color: var(--imp-state-selected);
     }
 
-    :is(.df-picker-row, .df-tree-dir, .df-tree-file, .df-slice-nav, .df-sym-item):hover {
-      background-color: var(--imp-state-hover);
+    @media (hover: hover) and (pointer: fine) {
+      :is(.df-picker-row, .df-tree-dir, .df-tree-file, .df-slice-nav, .df-sym-item):hover {
+        background-color: var(--imp-state-hover);
+      }
     }
 
     .df-tree-file-btn {

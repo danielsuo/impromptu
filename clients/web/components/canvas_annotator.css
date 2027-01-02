@@ -63,8 +63,10 @@
       display: none;
     }
 
-    [data-part='toolbar'] button:hover:not(:disabled):not([aria-pressed='true']) {
-      background: var(--imp-surface-3);
+    @media (hover: hover) and (pointer: fine) {
+      [data-part='toolbar'] button:hover:not(:disabled):not([aria-pressed='true']) {
+        background: var(--imp-surface-3);
+      }
     }
 
     [data-part='toolbar'] button[aria-pressed='true'] {
@@ -73,9 +75,11 @@
       color: var(--imp-accent-fg);
     }
 
-    [data-part='toolbar'] button[aria-pressed='true']:hover:not(:disabled) {
-      background: var(--imp-accent-hover);
-      border-color: var(--imp-accent-hover);
+    @media (hover: hover) and (pointer: fine) {
+      [data-part='toolbar'] button[aria-pressed='true']:hover:not(:disabled) {
+        background: var(--imp-accent-hover);
+        border-color: var(--imp-accent-hover);
+      }
     }
 
     [data-part='toolbar'] button:disabled {

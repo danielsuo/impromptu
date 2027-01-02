@@ -192,6 +192,30 @@ export const getActiveModalRoot = (doc?: Document): HTMLElement | null => topOf(
 export const isInConfirmScope = (el: Element | null): boolean => Boolean(el && scopes.some((s) => s.layer === 'confirm' && s.root.isConnected && inside(el, s.root)));
 export const hasOpenOverlay = (doc?: Document): boolean => Boolean(topOf((s) => s.rank >= 3 && (!doc || s.doc === doc)));
 
+/** Topmost open overlay (popover and above), or `null`. `modal` overlays block the page behind them. */
+export function getTopOverlay(doc = typeof document !== 'undefined' ? document : undefined): { readonly root: HTMLElement; readonly modal: boolean } | null {
+  const top = topOf((s) => s.rank >= 3 && (!doc || s.doc === doc) && !isElementInert(s.root), true);
+  return top ? { root: top.root, modal: top.modal } : null;
+}
+/** Dismisses only the topmost open overlay, as `Escape` would. Returns `false` when it cannot be dismissed. */
+export function dismissTopOverlay(doc: Document = document): boolean {
+  const top = getTopOverlay(doc);
+  const owner = top && scopes.filter((s) => s.root === top.root && s.onClose).pop();
+  owner?.onClose!();
+  return Boolean(owner);
+}
+/**
+ * For hosts whose Back gesture arrives as `popstate` rather than through `CloseWatcher` (iOS): closes the
+ * topmost overlay instead of leaving the page. `keepPage(root)` restores the page URL, or returns `false`
+ * when the overlay's own route should handle Back. On fine pointers only modal overlays take Back.
+ */
+export function dismissOverlayOnBack(doc: Document, keepPage: (root: HTMLElement) => boolean): boolean {
+  const top = getTopOverlay(doc);
+  if (!top || (!top.modal && !doc.defaultView?.matchMedia?.('(pointer: coarse)').matches) || !keepPage(top.root)) return false;
+  dismissTopOverlay(doc);
+  return true;
+}
+
 export function pushFocusScope(root: HTMLElement, opts: FocusScopeOptions): void {
   if (opts.signal.aborted) return;
   const doc = root.ownerDocument;

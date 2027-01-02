@@ -29,7 +29,7 @@ import { createDispatcher } from '../core/dist/dispatch.js';
 import { signal } from '../core/dist/reactive.js';
 import { FIRST_PARTY_MANIFEST, clampTaintedManifest, createConfirmSeal } from '../core/dist/doors.js';
 import { createDrivableRegistry } from '../core/dist/drivable.js';
-import { pushFocusScope, resetFocusState } from '../core/dist/focus.js';
+import { dismissTopOverlay, getTopOverlay, pushFocusScope, resetFocusState } from '../core/dist/focus.js';
 import { createKeyEngine } from '../core/dist/key.js';
 import {
   MAX_CLOSED_PANES,
@@ -290,6 +290,40 @@ const BASE_LAYOUT: LayoutDocument = {
 function stripCode(src: string): string {
   return src.replace(/("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, (_m, s?: string) => s ?? '');
 }
+
+describe('clients/web/core/focus.ts — Back dismissal', () => {
+  it('dismisses only the topmost overlay and ignores panes', () => {
+    resetFocusState();
+    const doc = new FakeDocument();
+    const mk = () => {
+      const el = doc.createElement('div');
+      doc.body.appendChild(el);
+      return el as unknown as HTMLElement;
+    };
+    const d = doc as unknown as Document;
+    const closed: string[] = [];
+    const open = (layer: 'pane' | 'drawer' | 'popover', modal: boolean) => {
+      const ac = new AbortController();
+      pushFocusScope(mk(), { layer, modal, trap: modal, signal: ac.signal, onDismiss: () => { closed.push(layer); ac.abort(); } });
+    };
+    try {
+      open('pane', false);
+      assert.equal(getTopOverlay(d), null);
+      assert.equal(dismissTopOverlay(d), false);
+      open('popover', false);
+      assert.equal(getTopOverlay(d)?.modal, false);
+      open('drawer', true);
+      assert.equal(getTopOverlay(d)?.modal, true);
+      assert.equal(dismissTopOverlay(d), true);
+      assert.deepEqual(closed, ['drawer']);
+      assert.equal(dismissTopOverlay(d), true);
+      assert.deepEqual(closed, ['drawer', 'popover']);
+      assert.equal(dismissTopOverlay(d), false);
+    } finally {
+      resetFocusState();
+    }
+  });
+});
 
 describe('M2b static purity, DAG, prototype hygiene & size discipline', () => {
   it('enforces 0 any/@ts-*/eval/Function/innerHTML/3P/component/domain imports & modelContext isolation', () => {

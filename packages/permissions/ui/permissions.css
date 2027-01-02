@@ -18,9 +18,11 @@
     min-block-size: 0;
     overflow-wrap: anywhere;
 
-    &:hover:not(:disabled) {
-      color: var(--imp-fg);
-      background-color: transparent;
+    @media (hover: hover) and (pointer: fine) {
+      &:hover:not(:disabled) {
+        color: var(--imp-fg);
+        background-color: transparent;
+      }
     }
 
     &:focus-visible {
