@@ -46,8 +46,8 @@ Defined in `core/src/state/backend.rs` (re-exported by
     `deleted_node_tags`, `isolate_edge_kind`, `isolated_edge_kinds`.
 -   **Metadata & lifecycle**: `path`, `now_ms`, `after_cursor`,
     `advance_after_cursor`, `advance_after_cursor_fenced`, `is_distributed`,
-    `is_remote_rpc`, `cancel_reconnect`, `mutable_tag_prefixes`,
-    `explicit_caller`.
+    `is_remote_rpc`, `is_scope_bound`, `cancel_reconnect`,
+    `mutable_tag_prefixes`, `explicit_caller`.
 -   **Scratch, files & siblings**: `simulate_scratch`,
     `simulate_scratch_empty`, `file_action`, `open_sibling`.
 
