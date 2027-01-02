@@ -969,10 +969,44 @@ pub fn commit_diff_checked(
     preconditions: &[Precondition],
     ops: &[CommitOp],
 ) -> Result<CommitResult, CommitError> {
+    commit_diff_checked_via(store, caller, caller, preconditions, ops)
+}
+
+/// [`commit_diff_checked`] for a Store session bound to `committer`: policy is evaluated for
+/// `caller`, then the ops are stamped and committed as `committer`.
+pub(crate) fn commit_diff_checked_via(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    committer: &Caller,
+    preconditions: &[Precondition],
+    ops: &[CommitOp],
+) -> Result<CommitResult, CommitError> {
     DiffPolicy::default()
         .validate_ops_on_store(store, &caller.principal, ops)
         .map_err(classify_policy_error)?;
-    store.commit_as(caller, preconditions, ops)
+    if committer.principal == caller.principal {
+        return store.commit_as(caller, preconditions, ops);
+    }
+    let mut ops = ops.to_vec();
+    for op in &mut ops {
+        let who = match op {
+            CommitOp::PutNode { owner, .. } => owner,
+            CommitOp::PatchNode { actor, .. }
+            | CommitOp::DeleteNode { actor, .. }
+            | CommitOp::AddTags { actor, .. }
+            | CommitOp::RemoveTags { actor, .. }
+            | CommitOp::PutEdge { actor, .. }
+            | CommitOp::DeleteEdge { actor, .. }
+            | CommitOp::EmitEvent { actor, .. }
+            | CommitOp::TablePut { actor, .. }
+            | CommitOp::TablePatch { actor, .. }
+            | CommitOp::TableDelete { actor, .. } => actor,
+        };
+        if *who == caller.principal {
+            who.clone_from(&committer.principal);
+        }
+    }
+    store.commit_as(committer, preconditions, &ops)
 }
 
 fn classify_policy_error(reason: String) -> CommitError {

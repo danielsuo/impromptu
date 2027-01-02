@@ -49,6 +49,34 @@ function jsonRes(body: unknown, status = 200): Response {
 }
 
 describe('diff Direct-Store adapter (Option B)', () => {
+  it('joins a large result sent as diff.result_part commands, including text split mid-character', async () => {
+    const full = { schema_version: 1, change_ref: 'git:HEAD', snapshot_hash: 'h1', title: 'é'.repeat(5), files: [] };
+    const bytes = Buffer.from(JSON.stringify(full));
+    const cut = bytes.indexOf(0xc3) + 1; // between the two bytes of the first "é"
+    const chunks = [bytes.subarray(0, cut), bytes.subarray(cut)];
+    const asked: unknown[] = [];
+    const client = createImpClient({
+      fetch: async (_input, init) => {
+        const node = JSON.parse(String(init?.body)).ops[0].PutNode;
+        let result: unknown = { result_parts: 2, result_id: 'sha-1' };
+        if (node.body.op === 'diff.result_part') {
+          asked.push(node.body.params);
+          result = { data: chunks[node.body.params.index]!.toString('base64') };
+        }
+        return jsonRes({ head_seq: 1, nodes: [{ id: node.id, tags: ['agent_command', 'status:succeeded'], body: { result }, version: 2, updated_at: 1 }] });
+      },
+    });
+    const g = globalThis as Record<string, unknown>;
+    g['__impDirectStoreConfig'] = { stores: [{ id: 'main', url: 'http://127.0.0.1:7710' }], activeStoreId: 'main' };
+    try {
+      const snap = await createDiffApi(client, () => 'main', {}).getSnapshot('git:HEAD', '', '', 'workspace', new AbortController().signal);
+      assert.equal((snap as { title: string }).title, 'ééééé');
+      assert.deepEqual(asked, [{ result_id: 'sha-1', index: 0 }, { result_id: 'sha-1', index: 1 }]);
+    } finally {
+      delete g['__impDirectStoreConfig'];
+    }
+  });
+
   it('routes createDiffApi reads/mutations via agent_command, tasks via Store Snapshot, and blobs via /api/v1/blobs', async () => {
     const calls: Array<{ url: string; raw: string; body: unknown }> = [];
     const client = createImpClient({

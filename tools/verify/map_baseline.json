@@ -4,7 +4,5 @@
     "390x844": 684,
     "1280x800": 756
   },
-  "accepted": {
-    "dead_control|diff|packages/diff/ui/diff_dom.ts|Open": "Known defect: Open should be disabled while the ref field is empty."
-  }
+  "accepted": {}
 }

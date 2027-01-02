@@ -7,7 +7,7 @@ use crate::patch::{
     load_patch_bytes_from_store, parse_patch_change, patch_provider_describe, read_verified_blob,
     slice_file_diff, ParseLimits, ParsedChange,
 };
-use crate::policy::{commit_diff_checked, DIFF_NODE_KINDS};
+use crate::policy::{commit_diff_checked_via, DIFF_NODE_KINDS};
 use crate::reanchor::{anchor_paths, reanchor_comment, validate_and_normalize_anchor};
 use crate::refs::{
     build_provider_route_table, cap_diff_line, compute_change_key, compute_snapshot_stats,
@@ -50,6 +50,7 @@ use impromptu_core::agent::Model;
 use impromptu_core::lock_or_recover;
 use impromptu_core::redact::redact_secrets;
 use impromptu_core::state::{
+    CommitResult,
     canonical_caller_principal, normalize_tag, register_known_node_kinds, Caller, CommitError,
     CommitOp, Handle, Node, NodeQuery, OpCompletion, OpReserveResult, OpStatusKind, Precondition,
     StoreBackend, StoreBackendExt, StoreFileAction, StoreFileResult, StoreRead, StoreReadResult,
@@ -210,6 +211,7 @@ pub struct DiffEngine {
     providers: Arc<Mutex<ProviderRegistry>>,
     parse_limits: ParseLimits,
     model: Option<Arc<dyn Model>>,
+    committer: Option<Caller>,
 }
 
 impl DiffEngine {
@@ -224,7 +226,35 @@ impl DiffEngine {
             providers: Arc::new(Mutex::new(ProviderRegistry::default())),
             parse_limits: ParseLimits::default(),
             model: None,
+            committer: None,
         }
+    }
+
+    /// Writes as `committer` when the Store session is bound to that principal and cannot commit as
+    /// anyone else. Policy checks and recorded authorship still use the caller of each operation,
+    /// which the host must have verified.
+    pub fn with_committer(mut self, committer: Caller) -> Self {
+        self.committer = Some(committer);
+        self
+    }
+
+    pub(crate) fn committer<'a>(&'a self, caller: &'a Caller) -> &'a Caller {
+        self.committer.as_ref().unwrap_or(caller)
+    }
+
+    pub(crate) fn commit(
+        &self,
+        caller: &Caller,
+        preconditions: &[Precondition],
+        ops: &[CommitOp],
+    ) -> Result<CommitResult, CommitError> {
+        commit_diff_checked_via(
+            self.store.as_ref(),
+            caller,
+            self.committer(caller),
+            preconditions,
+            ops,
+        )
     }
 
     pub fn with_parse_limits(mut self, limits: ParseLimits) -> Self {
@@ -1045,7 +1075,7 @@ impl DiffEngine {
             owner: OMITTED_ACTOR.into(),
             body,
         };
-        let res = commit_diff_checked(self.store.as_ref(), caller, &pre, &[op])?;
+        let res = self.commit(caller, &pre, &[op])?;
         view.version = res.nodes.first().map_or(cur_ver + 1, |n| n.version);
         Ok(view)
     }
@@ -1443,7 +1473,7 @@ impl DiffEngine {
             owner: OMITTED_ACTOR.into(),
             body: Value::Object(body_map.clone()),
         };
-        match commit_diff_checked(self.store.as_ref(), caller, &pre, &[op]) {
+        match self.commit(caller, &pre, &[op]) {
             Ok(_) => Ok(node_id),
             Err(err) => {
                 let derr = DiffError::from(err);
@@ -1525,7 +1555,7 @@ impl DiffEngine {
                 }),
             });
         }
-        commit_diff_checked(self.store.as_ref(), caller, &pre, &ops)?;
+        self.commit(caller, &pre, &ops)?;
         Ok(())
     }
 
@@ -1617,6 +1647,24 @@ impl DiffEngine {
         best.map(|(_, _, tour)| tour)
     }
 
+    /// The caller's last reviewed revision of `cref`, if any.
+    pub(crate) fn last_seen_rev(
+        &self,
+        cref: &ChangeRef,
+        principal: &str,
+    ) -> Result<Option<String>, DiffError> {
+        let key = self.resolve_change_key(cref)?;
+        Ok(self.load_progress(&key, principal)?.and_then(|p| p.last_seen_rev))
+    }
+
+    /// Hash of the stored latest snapshot, without decoding its manifest.
+    pub(crate) fn stored_snapshot_hash(&self, key: &str) -> Result<Option<String>, DiffError> {
+        let node = self.store.node_get(&snapshot_node_id(key)).map_err(DiffError::Internal)?;
+        Ok(node
+            .filter(|n| !n.deleted)
+            .and_then(|n| n.body.pointer("/rev/snapshot_hash")?.as_str().map(str::to_string)))
+    }
+
     fn load_progress(
         &self,
         change_key: &str,
@@ -1656,8 +1704,7 @@ impl DiffEngine {
         let node_id = format!("{ID_PREFIX_BLOB}{sha}");
         if self.store.node_get(&node_id).map_err(DiffError::Internal)?.is_none() {
             let now_ms = now_unix_ms();
-            let _ = commit_diff_checked(
-                self.store.as_ref(),
+            let _ = self.commit(
                 caller,
                 &[Precondition::NodeVersion { id: node_id.clone(), expected: 0 }],
                 &[CommitOp::PutNode {
