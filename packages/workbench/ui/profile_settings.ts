@@ -744,7 +744,7 @@ export function mountProfileSettings(
     label: 'Username',
     name: 'handle',
     hint: 'Optional handle shown on your profile. Does not change your principal ID.',
-    placeholder: 'e.g. alex.r',
+    placeholder: 'e.g. imp.r',
     autocomplete: 'username',
     spellcheck: false,
   });
@@ -1502,7 +1502,7 @@ export function mountCompactProfileFields(
   const nameCtl = mkInput('displayName', {
     label: 'Display name',
     name: 'display_name',
-    placeholder: 'e.g. Alex Rivera',
+    placeholder: 'e.g. Imp Romptu',
     autocomplete: 'name',
     ...(opts.displayNameHint ? { hint: opts.displayNameHint } : {}),
   });
@@ -1525,7 +1525,7 @@ export function mountCompactProfileFields(
   const handleCtl = mkInput('handle', {
     label: 'Username',
     name: 'handle',
-    placeholder: 'e.g. alex.r',
+    placeholder: 'e.g. imp.r',
     autocomplete: 'username',
     hint: 'Optional @handle',
     spellcheck: false,
