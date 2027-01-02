@@ -3171,9 +3171,14 @@ fn commit_maintenance(
     }];
     let ops = [op];
     match upd.coordinator {
-        Some(tok) => endpoint
-            .commit_coordinator(tok, upd.caller_principal, &pre, &ops)
-            .map_err(String::from),
+        Some(tok) => {
+            // A fenced SQLite file is read-only on disk. While this reader stays open, SQLite
+            // refuses the writable reopen that `commit_coordinator` makes.
+            drop(be);
+            endpoint
+                .commit_coordinator(tok, upd.caller_principal, &pre, &ops)
+                .map_err(String::from)
+        }
         None => be
             .commit_with_meta(upd.caller_principal, &pre, &ops, &CommitMeta::default())
             .map_err(String::from),
