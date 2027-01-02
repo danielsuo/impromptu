@@ -92,7 +92,9 @@
 
     .swarm-channel-item {
       border-radius: var(--imp-radius-sm);
-      &:hover { background: var(--imp-state-hover); }
+      @media (hover: hover) and (pointer: fine) {
+        &:hover { background: var(--imp-state-hover); }
+      }
       &[data-selected] { background: var(--imp-state-selected); }
     }
 
@@ -174,8 +176,10 @@
       padding-block-end: calc(var(--imp-space-1) + var(--imp-space-0h) + 2*(1.5rem + var(--imp-space-1)));
     }
 
-    :scope:hover {
-      background: var(--imp-state-hover);
+    @media (hover: hover) and (pointer: fine) {
+      :scope:hover {
+        background: var(--imp-state-hover);
+      }
     }
 
     :scope[data-pending] {
@@ -433,7 +437,9 @@
     &.swarm-audit-cluster {
       border-radius: var(--imp-radius-sm);
       cursor: pointer;
-      &:hover { background: var(--imp-state-hover); }
+      @media (hover: hover) and (pointer: fine) {
+        &:hover { background: var(--imp-state-hover); }
+      }
       &:focus-visible { outline-offset: -2px; }
     }
 

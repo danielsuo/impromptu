@@ -1664,9 +1664,11 @@
     cursor: pointer;
   }
 
-  .imp-tasks-horizon-btn:hover {
-    border-color: var(--imp-border-strong);
-    background: var(--imp-surface-2);
+  @media (hover: hover) and (pointer: fine) {
+    .imp-tasks-horizon-btn:hover {
+      border-color: var(--imp-border-strong);
+      background: var(--imp-surface-2);
+    }
   }
 
   .imp-tasks-horizon-btn[aria-expanded='true'] {
@@ -1707,8 +1709,10 @@
     cursor: pointer;
   }
 
-  .imp-tasks-horizon-opt:hover {
-    background: var(--imp-state-hover);
+  @media (hover: hover) and (pointer: fine) {
+    .imp-tasks-horizon-opt:hover {
+      background: var(--imp-state-hover);
+    }
   }
 
   .imp-tasks-horizon-opt.is-active {
@@ -2106,9 +2110,11 @@
     cursor: pointer;
   }
 
-  .imp-tasks-explore-completed-foot:hover {
-    border-color: var(--imp-border-strong);
-    color: var(--imp-fg);
+  @media (hover: hover) and (pointer: fine) {
+    .imp-tasks-explore-completed-foot:hover {
+      border-color: var(--imp-border-strong);
+      color: var(--imp-fg);
+    }
   }
 
   .imp-tasks-seg {
@@ -2718,8 +2724,10 @@
     cursor: pointer;
   }
 
-  .imp-tasks-asks-head:hover {
-    background-image: linear-gradient(var(--imp-state-hover), var(--imp-state-hover));
+  @media (hover: hover) and (pointer: fine) {
+    .imp-tasks-asks-head:hover {
+      background-image: linear-gradient(var(--imp-state-hover), var(--imp-state-hover));
+    }
   }
 
   .imp-tasks-asks-toggle {
@@ -2950,8 +2958,10 @@
     cursor: pointer;
   }
 
-  .imp-tasks-asks-change-btn:hover {
-    border-color: var(--imp-accent);
+  @media (hover: hover) and (pointer: fine) {
+    .imp-tasks-asks-change-btn:hover {
+      border-color: var(--imp-accent);
+    }
   }
 
   .imp-tasks-asks-change-code {

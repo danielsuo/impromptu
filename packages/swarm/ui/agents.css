@@ -188,8 +188,10 @@
       font-size: var(--imp-fs-xs);
       text-align: start;
       cursor: pointer;
-      &:hover {
-        text-decoration: underline;
+      @media (hover: hover) and (pointer: fine) {
+        &:hover {
+          text-decoration: underline;
+        }
       }
     }
 

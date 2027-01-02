@@ -1201,4 +1201,30 @@ describe('Unified Escape & responsive list-detail panes CDP (task-334)', { skip:
 
     assert.deepEqual(errors.slice(errStart), [], `unexpected runtime/HTTP errors: ${errors.slice(errStart).join('; ')}`);
   });
+
+  it('4. Back closes an open dialog, drawer or phone popover before leaving the page, then leaves on the next Back', async () => {
+    for (const [tag, mobile] of [['imp-dialog', true], ['imp-drawer', true], ['imp-popover', true], ['imp-dialog', false]] as const) {
+      await (mobile ? setVp(390, 844, true) : setVp(1440, 900, false));
+      await navigate('/?view=settings');
+      await waitFor(`Boolean(window.__impWorkbench)`, `${tag}: settings ready`);
+      await ev(`window.__impWorkbench.navigateView('agents');`);
+      await waitFor(`new URL(location.href).searchParams.get('view') === 'agents'`, `${tag}: agents open`);
+      if (tag === 'imp-popover') await openTempPopover('#pane-topbar');
+      else {
+        await ev(`
+          const el = document.createElement('${tag}');
+          el.id = 't334-pop';
+          el.title = 'Back check';
+          document.body.append(el);
+          el.show();
+        `);
+      }
+      await waitFor(`Boolean(document.getElementById('t334-pop')?.open)`, `${tag}: overlay open`);
+      await ev(`history.back();`);
+      await waitFor(`!document.getElementById('t334-pop')?.open`, `${tag}: first Back closes overlay`);
+      assert.equal(await ev<string>(`return window.__impWorkbench.params.peek().view;`), 'agents', `${tag}: first Back stays on page`);
+      await ev(`document.getElementById('t334-pop')?.remove(); history.back();`);
+      await waitFor(`window.__impWorkbench.params.peek().view === 'settings'`, `${tag}: second Back leaves page`);
+    }
+  });
 });

@@ -832,6 +832,7 @@ export function mountAutomationsView(
         if (disposed || ac.signal.aborted) return;
         const offline = err instanceof AutomationsApiError && err.offline;
         loadError = { message: errorMessage(err, 'Store request failed.'), offline };
+        loading = false;
         renderHeaderAndChips();
         renderList();
       } finally {

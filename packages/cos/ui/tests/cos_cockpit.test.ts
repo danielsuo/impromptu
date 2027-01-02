@@ -693,6 +693,25 @@ describe('packages/cos/ui/cos_cockpit.ts mountCosCockpit', () => {
     assert.equal(root.children.length, 0);
     ac.abort();
 
+    // A first load that fails never claims there is nothing to do.
+    const coldRoot = doc.createElement('div');
+    doc.body.appendChild(coldRoot);
+    const coldAc = new AbortController();
+    const cold = mountCosCockpit(
+      coldRoot as unknown as HTMLElement,
+      { signal: coldAc.signal, dispatch: () => {} } as unknown as Parameters<typeof mountCosCockpit>[1],
+      { now: () => NOW, loadSnapshot: async () => { throw new CosApiError('Store unreachable', 503, false); } },
+    );
+    const coldBands = () => coldRoot.querySelectorAll('.cos-band') as unknown as { hidden: boolean }[];
+    assert.ok(byPart(coldRoot, 'loading'));
+    assert.ok([...coldBands()].every((b) => b.hidden));
+    await flush();
+    assert.ok(byAction(coldRoot, 'retry-error'));
+    assert.equal(byPart(coldRoot, 'loading') ?? null, null);
+    assert.ok(coldBands().length === 5 && [...coldBands()].every((b) => b.hidden));
+    cold.dispose();
+    coldAc.abort();
+
     // Non-human viewer (read-only) blocks mutations and renders cleanly.
     const roRoot = doc.createElement('div');
     doc.body.appendChild(roRoot);

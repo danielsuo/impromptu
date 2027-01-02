@@ -128,9 +128,11 @@
     box-sizing: border-box;
   }
 
-  .imp-wb-breadcrumb-link:hover {
-    background: var(--imp-state-hover);
-    color: var(--imp-fg);
+  @media (hover: hover) and (pointer: fine) {
+    .imp-wb-breadcrumb-link:hover {
+      background: var(--imp-state-hover);
+      color: var(--imp-fg);
+    }
   }
 
   .imp-wb-breadcrumb-link:active {
@@ -455,12 +457,16 @@
     block-size: calc(var(--imp-lh-control) + 2 * var(--imp-space-1) + var(--imp-space-0h) + 2 * var(--imp-border-width));
   }
 
-  .imp-wb-topbar-tab:hover {
-    color: var(--imp-fg);
+  @media (hover: hover) and (pointer: fine) {
+    .imp-wb-topbar-tab:hover {
+      color: var(--imp-fg);
+    }
   }
 
-  .imp-wb-topbar-tab:hover::before {
-    background: var(--imp-state-hover);
+  @media (hover: hover) and (pointer: fine) {
+    .imp-wb-topbar-tab:hover::before {
+      background: var(--imp-state-hover);
+    }
   }
 
   @media (hover: hover) and (pointer: fine) {
@@ -594,9 +600,11 @@
     display: none;
   }
 
-  .imp-wb-icon-btn:hover:not(:disabled):not([aria-disabled='true']) {
-    background: var(--imp-state-hover);
-    color: var(--imp-fg);
+  @media (hover: hover) and (pointer: fine) {
+    .imp-wb-icon-btn:hover:not(:disabled):not([aria-disabled='true']) {
+      background: var(--imp-state-hover);
+      color: var(--imp-fg);
+    }
   }
 
   .imp-wb-icon-btn:active:not(:disabled):not([aria-disabled='true']) {
@@ -880,9 +888,11 @@
     border-color: var(--imp-warn);
   }
 
-  .imp-wb-sync-chip:hover {
-    background: var(--imp-state-hover);
-    color: var(--imp-fg);
+  @media (hover: hover) and (pointer: fine) {
+    .imp-wb-sync-chip:hover {
+      background: var(--imp-state-hover);
+      color: var(--imp-fg);
+    }
   }
 
   .imp-wb-sync-chip:focus-visible {
@@ -1135,9 +1145,11 @@
       color: var(--imp-warn);
     }
 
-    .imp-wb-sync-chip[data-compact-icon='true']:hover {
-      background: var(--imp-state-hover);
-      color: var(--imp-fg);
+    @media (hover: hover) and (pointer: fine) {
+      .imp-wb-sync-chip[data-compact-icon='true']:hover {
+        background: var(--imp-state-hover);
+        color: var(--imp-fg);
+      }
     }
 
     .imp-wb-sync-chip[data-compact-icon='true'][aria-expanded='true'] {

@@ -3,7 +3,7 @@ import { type EventSourceLike, type ImpClient, createImpClient, getDefaultImpCli
 import { type CommandSpec, type Dispatcher, createDispatcher } from '@imp/core/dispatch';
 import { type ConfirmIntent, type ConfirmSeal, createConfirmSeal } from '@imp/core/doors';
 import { type DrivableRegistry, createDrivableRegistry } from '@imp/core/drivable';
-import { type FocusLayer, getActiveModalRoot, getTopFocusLayer, hasOpenOverlay, isEditableElement, isElementInert, isElementVisible } from '@imp/core/focus';
+import { type FocusLayer, dismissOverlayOnBack, getActiveModalRoot, getTopFocusLayer, hasOpenOverlay, isEditableElement, isElementInert, isElementVisible } from '@imp/core/focus';
 import { type IdbStorage, createIdbStorage, createLeaderLock, formatIdbName, getIdbFactory, getWebStorage, onCrossTabPurge } from '@imp/core/idb';
 import {
   DEFAULT_CHORD_TIMEOUT_MS,
@@ -12150,6 +12150,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       : Object.freeze({ ...next, store: '' } as WorkbenchParams);
     return serializeWorkbenchParams(base, clean, pageRegistry.peek(), configuredDefaultView.peek());
   };
+  const writeUrlParams = (next: WorkbenchParams, mode: 'push' | 'replace'): void => urlDriver.write(serializeCurrentParams(urlDriver.read(), next), mode);
 
   const sameParams = sameWorkbenchParams;
 
@@ -12160,7 +12161,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     runP0(() => batch(() => {
       params.value = next;
       keyEngine.setContext('view.id', next.view);
-      urlDriver.write(serializeCurrentParams(urlDriver.read(), next), 'replace');
+      writeUrlParams(next, 'replace');
       syncMountedWidgetParams(next);
     }));
   };
@@ -12688,7 +12689,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       }
       params.value = next;
       keyEngine.setContext('view.id', next.view);
-      urlDriver.write(serializeCurrentParams(urlDriver.read(), next), mode);
+      writeUrlParams(next, mode);
       syncMountedWidgetParams(next);
     }));
   };
@@ -12799,7 +12800,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         if (sameContext) restoreEntry = top;
       }
       params.value = nextParams;
-      urlDriver.write(serializeCurrentParams(urlDriver.read(), nextParams), 'push');
+      writeUrlParams(nextParams, 'push');
       syncMountedWidgetParams(nextParams);
     }));
     if (restoreEntry) {
@@ -12843,7 +12844,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         runP0(() => batch(() => {
           navStack.value = [...navStack.peek().slice(-47), prevEntry];
           params.value = next;
-          urlDriver.write(serializeCurrentParams(urlDriver.read(), next), 'push');
+          writeUrlParams(next, 'push');
           syncMountedWidgetParams(next);
         }));
         if (opts?.focusOmnibox) {
@@ -12881,7 +12882,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         runP0(() => batch(() => {
           chipDismissed.value = false;
           params.value = nextParams;
-          urlDriver.write(serializeCurrentParams(urlDriver.read(), nextParams), 'replace');
+          writeUrlParams(nextParams, 'replace');
           syncMountedWidgetParams(nextParams);
         }));
         return true;
@@ -12924,7 +12925,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         }
         params.value = next;
         keyEngine.setContext('view.id', next.view);
-        urlDriver.write(serializeCurrentParams(urlDriver.read(), next), 'push');
+        writeUrlParams(next, 'push');
         syncMountedWidgetParams(next);
       }));
       if (closingDetail && restoreDetailOrigin(closingDetail, next, beforeFocus)) {
@@ -13015,7 +13016,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         }
         params.value = prev;
         keyEngine.setContext('view.id', prev.view);
-        urlDriver.write(serializeCurrentParams(urlDriver.read(), prev), 'push');
+        writeUrlParams(prev, 'push');
         syncMountedWidgetParams(prev);
       }));
       if (prevValid) restoreViewScroll(prev, prevEntry, cur);
@@ -13085,7 +13086,15 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     ),
   );
 
+  // Back (iOS edge swipe, app Back button) closes the topmost overlay first and keeps the page, matching
+  // Android's CloseWatcher. Detail drawers and sheets that own route params still close through the route.
   urlDriver.subscribe(() => {
+    if (dismissOverlayOnBack(doc, (root) => {
+      const cur = params.peek();
+      if (root.matches('imp-drawer, imp-sheet') && collectPageEscapeUnwindKeys(pageRegistry.peek().byId.get(cur.view), cur).length) return false;
+      writeUrlParams(cur, 'push');
+      return true;
+    })) return;
     closeServers();
     const prev = params.peek();
     const rawSearch = urlDriver.read();

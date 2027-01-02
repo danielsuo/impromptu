@@ -3457,12 +3457,14 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
     emit: boolean,
     focusInside: boolean,
   ): void {
+    const wasOpen = drawerTarget !== null;
     drawerTarget = target;
     drawerOpener = opener ?? resolveOpener(target);
     const ser = serializePipelineDrawerTarget(target);
     if (emit && route.focus !== ser) {
       route = { ...route, focus: ser };
-      opts.onNavigatePatch({ focus: ser }, true);
+      // Opening adds a history entry so Back closes the drawer; switching lanes reuses it.
+      opts.onNavigatePatch({ focus: ser }, wasOpen);
     }
     render();
     if (focusInside) {

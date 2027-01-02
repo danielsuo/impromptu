@@ -101,7 +101,9 @@
       inset-inline-start: auto;
       inset-inline-end: 0;
     }
-    :scope > [data-part='peek-edge']:hover { background: var(--imp-accent-soft); }
+    @media (hover: hover) and (pointer: fine) {
+      :scope > [data-part='peek-edge']:hover { background: var(--imp-accent-soft); }
+    }
     :scope > [data-part='peek-edge'][hidden] { display: none; }
 
     :scope > [data-part='zoom-chip'] {
@@ -124,7 +126,9 @@
       box-shadow: var(--imp-shadow-1);
       cursor: pointer;
     }
-    :scope > [data-part='zoom-chip']:hover { background: var(--imp-surface-3); }
+    @media (hover: hover) and (pointer: fine) {
+      :scope > [data-part='zoom-chip']:hover { background: var(--imp-surface-3); }
+    }
     :scope > [data-part='zoom-chip']:focus-visible { outline: 2px solid var(--imp-focus-ring); outline-offset: 2px; }
     :scope > [data-part='zoom-chip'][hidden] { display: none; }
 

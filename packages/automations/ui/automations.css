@@ -194,8 +194,10 @@
     contain: layout style;
   }
 
-  .auto-row:hover {
-    background-color: var(--imp-state-hover);
+  @media (hover: hover) and (pointer: fine) {
+    .auto-row:hover {
+      background-color: var(--imp-state-hover);
+    }
   }
 
   .auto-row.is-selected {
@@ -401,8 +403,10 @@
     user-select: none;
   }
 
-  .auto-details-summary:hover {
-    color: var(--imp-fg);
+  @media (hover: hover) and (pointer: fine) {
+    .auto-details-summary:hover {
+      color: var(--imp-fg);
+    }
   }
 
   .auto-details-body {
