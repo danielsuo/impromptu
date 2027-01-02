@@ -516,7 +516,7 @@ impl CommandHandler for TasksNudgeHandler {
                 Err(TaskNudgeError::Store(msg)) => return Err(err_failed(msg)),
             };
 
-            let graph = TaskEdgeGraph::load(ctx_store.as_ref()).map_err(err_failed)?;
+            let graph = TaskEdgeGraph::load_around(ctx_store.as_ref(), &task.id).map_err(err_failed)?;
             let wait_tuples = collect_waiting_refs_from_node(ctx_store.as_ref(), &task);
             let wait_refs: Vec<BlockerWaitRef<'_>> = wait_tuples
                 .iter()

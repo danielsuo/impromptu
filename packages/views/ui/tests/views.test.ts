@@ -3425,6 +3425,9 @@ describe('packages/views/ui — manifest, budgets, purity, domain model, and off
               };
               nodes.set(id, next);
               committedNodes.push(next);
+            } else if (op['PutEdge']) {
+              const pe = op['PutEdge'] as { src: string; dst: string; kind: string };
+              edges.push({ src: pe.src, dst: pe.dst, kind: pe.kind, created_at: Date.now() });
             } else if (op['DeleteNode']) {
               nodes.delete(String((op['DeleteNode'] as Record<string, unknown>)['id']));
             }
@@ -3585,6 +3588,7 @@ describe('packages/views/ui — manifest, budgets, purity, domain model, and off
       await new Promise((r) => setTimeout(r, 5));
       await hub.api.callWidgetAction({ clientOpId: 'op_act_1', commandId: 'act1', method: 'tasks.board.nudge', args: { id: 't1' }, door: 'two-way' }, { classId: 'vc_alpha' });
       assert.ok(nodes.get('cmd:op_act_1')?.tags.includes('agent_command'));
+      assert.ok(edges.some((e) => e.src === 'cmd:op_act_1' && e.dst === 'agent:lead' && e.kind === 'assigned_to'), 'widget action is addressed to the lead');
       const reqMsg = await hub.api.requestClass({ body: 'Create view', channel: 'design' }, ac.signal, 'op_msg_1');
       await new Promise((r) => setTimeout(r, 5));
       const reqMsg2 = await hub.api.requestClass({ body: 'Create view', channel: 'design' }, ac.signal, 'op_msg_1');

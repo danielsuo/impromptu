@@ -541,6 +541,7 @@ export async function refreshModelsViaDirectStore(
   const out = await dispatchCommand(transport, {
     storeId: opts?.storeId || 'default',
     op: 'models.refresh',
+    assignee: 'agent:lead',
     door: 'two_way',
     params: { force: Boolean(opts?.force) } as JsonObject,
     ...(opts?.clientOpId !== undefined ? { clientOpId: opts.clientOpId } : {}),

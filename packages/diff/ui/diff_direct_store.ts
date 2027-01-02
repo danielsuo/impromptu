@@ -272,6 +272,7 @@ async function runDiffAgentCommand(
     op: opts.op,
     door: opts.door,
     params: opts.params as JsonObject,
+    assignee: 'agent:lead',
     ...(opts.clientOpId !== undefined ? { clientOpId: opts.clientOpId } : {}),
     ...(opts.expiresAtMs !== undefined ? { expiresAtMs: opts.expiresAtMs } : { ttlMs: 30_000 }),
     extraTags: [`op:${opts.op}`],

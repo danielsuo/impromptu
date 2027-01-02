@@ -989,6 +989,7 @@ export class DiffPickerDom {
   private _t = false;
   private _u: ImpTabs | null = null;
   private _v: ImpInput | null = null;
+  private _o: HTMLElement | null = null;
   private _w: HTMLElement | null = null;
   private _x: HTMLElement | null = null;
   private _dx: HTMLElement | null = null;
@@ -1009,6 +1010,7 @@ export class DiffPickerDom {
       inp.setAttribute('aria-label', 'Change reference');
       inp.addEventListener('imp-input', (ev) => {
         const d = (ev as CustomEvent<{ value?: string }>).detail;
+        setBoolAttr(openBtn, 'disabled', !inp.value.trim());
         cb.onPickerInput(typeof d?.value === 'string' ? d.value : inp.value);
       });
       const openBtn = mkButton(doc, 'Open', {
@@ -1041,12 +1043,14 @@ export class DiffPickerDom {
       this._x.addEventListener('keydown', (ev) => { handleListNavKey(ev, this._x!, '.df-picker-row'); });
       this._u = tabs;
       this._v = inp;
+      this._o = openBtn;
       wrap.append(hd, tabs, this._dx, this._x);
       host.appendChild(wrap);
     }
 
     if (this._u!.value !== state.pickerScope) this._u!.value = state.pickerScope;
     if (this._v!.value !== state.pickerInput) this._v!.value = state.pickerInput;
+    setBoolAttr(this._o!, 'disabled', !state.pickerInput.trim());
     setBoolAttr(this._w!, 'loading', state.pickerLoading);
     setBoolAttr(this._w!, 'disabled', state.pickerLoading || state.offline);
 

@@ -37,7 +37,6 @@ function pi(u,i,o,t,n,s,r){if(n?.sprite){let s=n.sprite();s.setAttribute('aria-h
 const n=2,di=Object.freeze({settings:'Settings'});
 function vr(e,t=99){if(!Number.isFinite(e)||e<1)return'';let n=Math.floor(e),c=Number.isFinite(t)?Math.max(1,Math.min(999,Math.floor(t))):99;return n>c?`${c}+`:String(n)}
 const ur='before-refresh';
-export const TOPBAR_CREATE_PLACEMENTS = Object.freeze(['start','before-refresh','after-refresh']);
 let vi=0;
 const xr='imp-wb-sync-queue',mi=60000,s=v=>typeof v==='object'&&v!==null&&!Array.isArray(v),O=32,U=64,fr=a=>a.role==='create',mr=a=>a.role==='refresh'||a.icon==='refresh-cw'||a.id==='refresh',d=(a,b)=>a.length===b.length&&a.every((e,i)=>e===b[i]);
 function gi(e){return e==='start'||e==='before-refresh'||e==='after-refresh'}

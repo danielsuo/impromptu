@@ -5,9 +5,7 @@ import {createPlatformAdapter as z,isMobileNavigator as E} from '@imp/core/host/
 import {IDB_PREFIX as o,MAX_BOOT_SNAPSHOT_BYTES as mt,MAX_IDB_THUMB_BLOBS_BYTES as xt,MAX_P2_CHECKPOINT_SLICE_MS as is,formatIdbName as T,onCrossTabPurge as ro,parseDomainRevEtag,purgeInstance as N,putEdge as K,utf8ByteLength as dt,} from '@imp/core/idb.js';
 import {MAX_L1_CACHE_BYTES as jt} from '@imp/core/state.js';
 import {SW_MAX_CACHE_BYTES as vn,purgeServiceWorkerCaches as R} from '@imp/core/host/sw.js';
-const d=/^[A-Za-z0-9._-]{1,64}$/,pi=/^[0-9a-f]{64}$/;
-export const BLOB_THUMB_WIDTHS = Object.freeze([320,640]);
-const vi=/^thumb:(320|640):([0-9a-f]{64})$/,so=(e,t)=>`thumb:${t}:${e}`,ps=e=>pi.test(e)||vi.test(e),oo=e=>{let m=vi.exec(e);if(!m)return{blobId:e};return{blobId:m[2],thumbWidth:m[1]==='320'?320:640}};
+const d=/^[A-Za-z0-9._-]{1,64}$/,pi=/^[0-9a-f]{64}$/,vi=/^thumb:(320|640):([0-9a-f]{64})$/,so=(e,t)=>`thumb:${t}:${e}`,ps=e=>pi.test(e)||vi.test(e),oo=e=>{let m=vi.exec(e);if(!m)return{blobId:e};return{blobId:m[2],thumbWidth:m[1]==='320'?320:640}};
 function uo(e){if(e===void 0)return;if(typeof e!=='number'||!Number.isFinite(e)||e<1)throw new Error('Invalid thumbnail width');return Math.floor(e)<=320?320:640}
 const ds=new Set(['image/png','image/jpeg','image/webp','image/gif']),vs=16384,ao=jt,ss=128*1024*1024,os=256*1024*1024,fo=4*1024*1024,lo=vs,co=128,ms=1024,ai='pm:',mi='dt',ho=64*1024*1024,po=0.15,gs=32*1024*1024,vo=60000,mo=256,ys=64*1024*1024,us=xt,bs=xt,go=8*1024*1024,yo=64,bo=32*1024*1024,ws=60000,ks=60000,X=5000,xs=80,v=`${o}:cache-purge`,Y='imp.wb.local.v1',l='impromptu-workbench-v1',c='kv',I='workbench.drafts',A='workbench.outbox';
 export const FEEDBACK_DRAFT_KEY = 'feedback:active';

@@ -692,12 +692,6 @@ export type TopbarCreatePlacement = 'start' | 'before-refresh' | 'after-refresh'
 /** Default placement for every CRUD page's primary creation action (inline-start of refresh). */
 export const DEFAULT_CREATE_PLACEMENT: TopbarCreatePlacement = 'before-refresh';
 
-/** Ordered `role: 'create'` placements from inline-start to inline-end. */
-export const TOPBAR_CREATE_PLACEMENTS: readonly TopbarCreatePlacement[] = Object.freeze([
-  'start',
-  'before-refresh',
-  'after-refresh',
-]);
 
 /** Sparse per-view user customization for `#pane-topbar` page action placement and order. */
 export interface TopbarActionLayout {

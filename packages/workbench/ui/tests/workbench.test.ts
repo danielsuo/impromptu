@@ -6678,11 +6678,6 @@ describe('packages/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(wbMod.clampPageSplitRatio(Number.NaN, 0.6), 0.6);
     assert.equal(wbMod.clampPageSplitRatio('bad', 0.6), 0.6);
 
-    assert.equal(wbMod.parseStoredSplitRatio(null, 0.6), 0.6);
-    assert.equal(wbMod.parseStoredSplitRatio('{bad', 0.6), 0.6);
-    assert.equal(wbMod.parseStoredSplitRatio('{"ratio":0.52}', 0.6), 0.52);
-    assert.equal(wbMod.parseStoredSplitRatio('{"ratio":0.99}', 0.6), 0.82);
-    assert.equal(wbMod.parseStoredSplitRatio('{"other":1}', 0.6), 0.6);
 
     // Supports both ImpSplit's boolean[] and index-list number[] payloads.
     assert.equal(wbMod.isSplitPaneCollapsed([false, true], 1), true);

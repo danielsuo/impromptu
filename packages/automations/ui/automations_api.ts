@@ -123,7 +123,10 @@ export function resolveStoreBase(
         : typeof cfg['default_store'] === 'string'
           ? cfg['default_store'].trim()
           : '';
-    const want = opts.storeId?.trim() || active || storeId;
+    const asked = opts.storeId?.trim();
+    // Hosts pass the placeholder `default` when no store was picked; it means the active store.
+    const hasAsked = Boolean(asked) && cfg['stores'].some((e) => isRecord(e) && e['id'] === asked);
+    const want = asked && (hasAsked || asked !== DEFAULT_STORE_ID) ? asked : active || storeId;
     for (const entry of cfg['stores']) {
       if (!isRecord(entry) || entry['id'] !== want) continue;
       const url = typeof entry['url'] === 'string' ? entry['url'].trim().replace(/\/+$/, '') : '';
@@ -578,6 +581,7 @@ export async function triggerAutomationRunNow(
     {
       storeId,
       op: AUTOMATION_RUN_NOW_OP,
+      assignee: 'agent:lead',
       door: 'two_way',
       params,
       ...(req.clientOpId ? { clientOpId: req.clientOpId } : {}),

@@ -66,7 +66,6 @@ export function ensureFrameComponentDefined(): Promise<void> {
 export type PluginTrustRing = 'ring1a' | 'ring1b' | 'ring2' | 'ring3a' | 'ring3b';
 export type BlockOfflineMode = 'interactive' | 'snapshot' | 'online_only';
 
-export const PARADIGM_MODULE_V1 = 'imp.module@1';
 export const PARADIGM_FRAME_V1 = 'imp.frame@1';
 export const PARADIGM_MCP_APP = 'mcp.app@2026-01-26';
 export const PARADIGM_DOC_V1 = 'imp.doc@1';

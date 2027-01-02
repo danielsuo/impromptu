@@ -1087,6 +1087,7 @@ export function mountViewsHost(root: HTMLElement, ctx: WidgetContext, host?: Vie
       headSig = nextHeadSig;
       setText(titleEl, label);
       setAttr(titleEl, 'title', label);
+      if (!pageSlug) root.dispatchEvent(new CustomEvent('imp-workbench-detail', { bubbles: true, detail: { view: 'views', keys: [viewId], segments: [{ label }] } }));
       const bs: HTMLElement[] = [];
       if (cls) {
         const c = cls.class, ob = describeOriginBadge(c.origin), nb = describeNavBadge(c.page?.nav), ver = inst ? effectiveInstanceVersion(inst, cls) : c.lkg_version;
