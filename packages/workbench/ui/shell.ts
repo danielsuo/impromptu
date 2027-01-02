@@ -16847,6 +16847,10 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       'Refresh',
       'Refresh the active Workbench surface.',
       async () => {
+        if (serversOpen.peek()) {
+          await embedSwitcher?.action('refresh');
+          return;
+        }
         readCache?.noteSseResync(state.sync.peek().storeId || storeId);
         const cur = params.peek().view;
         if (cur === SETTINGS_PAGE_ID) {

@@ -711,17 +711,41 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
       await cdp.eval(`window.dispatchEvent(new CustomEvent('imp:zone-a', { detail: { type: 'registry_updated', registry: ${JSON.stringify(reg)}, credentialPairingIds: ['11111111-1111-4111-8111-111111111111'] } }))`);
       await cdp.eval(`document.querySelector('[data-testid="header-back"]')?.click()`);
       await checkView('switcher', 'switcher', vp);
-      const backInfo = await cdp.eval<{ exists: boolean; label: string; w: number; h: number }>(`(() => {
+      const backInfo = await cdp.eval<{ exists: boolean; label: string; text: string; w: number; h: number }>(`(() => {
         const b = document.querySelector('[data-testid="switcher-back-btn"]');
         const r = b?.getBoundingClientRect();
-        return { exists: Boolean(b), label: b?.getAttribute('aria-label') || '', w: r ? r.width : 0, h: r ? r.height : 0 };
+        return { exists: Boolean(b), label: b?.getAttribute('aria-label') || '', text: b?.textContent.trim() ?? '', w: r ? r.width : 0, h: r ? r.height : 0 };
       })()`);
       assert.equal(backInfo.exists, true, `switcher Back button visible @ ${vp.width}x${vp.height}`);
       assert.equal(backInfo.label, 'Back to Home Lab');
+      assert.equal(backInfo.text, '', 'switcher Back is icon-only');
       assert.ok(backInfo.w + 0.5 >= 44 && backInfo.h + 0.5 >= 44, `switcher Back >= 44x44 @ ${vp.width}`);
       const activeEntryBorderW = await cdp.eval<string>(
         `(() => { const e = document.querySelector('.imp-za-server-entry[data-active="true"]'); return e ? getComputedStyle(e).borderInlineStartWidth : 'missing'; })()`,
       );
+      const rows = await cdp.eval<Array<{ h: number; headH: number; cut: boolean; menuW: number; menuH: number; spill: number; address: string; text: string }>>(`[...document.querySelectorAll('.imp-za-server-entry')].map((e) => {
+        const row = e.querySelector('.imp-za-server-row');
+        const menu = e.querySelector('[data-testid^="server-menu-"]').getBoundingClientRect();
+        const right = row.getBoundingClientRect().right;
+        return {
+          h: row.getBoundingClientRect().height, headH: e.querySelector('.imp-za-server-head').getBoundingClientRect().height,
+          cut: e.querySelector('.imp-za-server-address').scrollWidth > e.querySelector('.imp-za-server-address').clientWidth + 1, menuW: menu.width, menuH: menu.height,
+          spill: Math.max(...[...row.querySelectorAll('.imp-za-server-meta > *, .imp-za-server-title-line > *')].map((c) => c.getBoundingClientRect().right - right)),
+          address: e.querySelector('.imp-za-server-address').textContent, text: row.textContent,
+        };
+      })`);
+      assert.deepEqual(rows.map((r) => r.address), ['home.example.ts.net', '192.168.1.42:7700']);
+      // Two lines on phones; on wide screens one line, at the 44px target floor this page keeps everywhere.
+      const maxRow = vp.width >= 768 ? 44 : 56;
+      for (const r of rows) {
+        assert.ok(r.h <= maxRow && r.headH <= 56, `server row must stay <= ${maxRow}px @ ${vp.width}x${vp.height}, got ${r.h} (${r.headH} with its menu button)`);
+        assert.equal(r.cut, false, `${r.address} must fit beside its badges @ ${vp.width}`);
+        assert.ok(r.spill <= 0.5, `server row content spills by ${r.spill}px @ ${vp.width}`);
+        if (vp.mobile) assert.ok(r.menuW + 0.5 >= 44 && r.menuH + 0.5 >= 44, `server menu >= 44x44 @ ${vp.width}`);
+      }
+      assert.match(rows[0]!.text, /3 queued/);
+      assert.match(rows[1]!.text, /Insecure HTTP/, 'unencrypted connections stay flagged in the row');
+      assert.doesNotMatch(rows[0]!.text, /Insecure/);
       assert.equal(activeEntryBorderW, '0px', `active server entry must not draw a duplicate left accent bar beside imp-row @ ${vp.width}`);
       if (vp.fullFlows) {
         const pid = '11111111-1111-4111-8111-111111111111';
@@ -1210,9 +1234,60 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
         'false',
       );
 
+      const openMenuItem = async (id: string, label: string): Promise<void> => {
+        await cdp!.eval(`document.querySelector('[data-testid="server-menu-${id}"]').click()`);
+        await waitFor(`Boolean(document.querySelector('imp-menu[data-testid="server-menu-list-${id}"][open]'))`, `${label} menu @ ${vp.width}`);
+        await cdp!.eval(`[...document.querySelectorAll('imp-menu[open] [role="menuitem"]')].find((e) => e.textContent.includes('${label}')).click()`);
+      };
+      const focusedTestId = (): Promise<string> =>
+        cdp!.eval<string>(`document.activeElement?.closest('[data-testid]')?.dataset.testid ?? ''`);
+
+      assert.equal(await cdp.eval<boolean>(`Boolean(document.querySelector('[data-testid^="push-mode-"]'))`), false, 'push settings live in the menu');
+      await openMenuItem(pid, 'Push notifications');
+      await waitFor(`Boolean(document.querySelector('[data-testid="push-dialog"][open]'))`, `push dialog @ ${vp.width}`);
       await cdp.eval(`document.querySelector('[data-testid="push-mode-${pid}"] .imp-select-trigger').click()`);
       await assertOverlayUnclipped(`[data-testid="push-mode-${pid}"] .imp-select-popup:popover-open`, `push-select@${vp.width}`);
+      await shoot('switcher-push-dialog', vp);
       await cdp.eval(`document.querySelector('[data-testid="push-mode-${pid}"] .imp-select-trigger').click()`);
+
+      // A refused change goes back to the mode in effect and says so in the dialog.
+      await cdp.eval(`(() => {
+        const za = window.webkit.messageHandlers.impZoneA, orig = za.postMessage.bind(za);
+        za.postMessage = async (env) => {
+          if (env.op !== 'instance.setPushMode') return orig(env);
+          za.postMessage = orig;
+          throw new Error('Relay unavailable');
+        };
+      })()`);
+      await pickSelectOption(`push-mode-${pid}`, 'off');
+      await waitFor(
+        `document.querySelector('[data-testid="push-mode-${pid}"]')?.value === 'e2ee' && Boolean(document.querySelector('[data-testid="push-dialog"] imp-field[error]'))`,
+        `refused push change rolls back @ ${vp.width}`,
+      );
+      await cdp.eval(`document.querySelector('[data-testid="push-dialog-close"]').click()`);
+      await waitFor(`!document.querySelector('imp-dialog')`, `push dialog closed @ ${vp.width}`);
+      await waitFor(`document.activeElement?.closest('[data-testid]')?.dataset.testid === 'server-menu-${pid}'`, `push dialog returns focus @ ${vp.width}`);
+
+      await openMenuItem(pid, 'Server details');
+      await waitFor(`Boolean(document.querySelector('[data-testid="server-details"][open]'))`, `server details @ ${vp.width}`);
+      await shoot('switcher-details-dialog', vp);
+      const details = await cdp.eval<Record<string, string>>(`Object.fromEntries([...document.querySelectorAll('[data-testid="server-details"] dt')].map((dt) => [dt.textContent, dt.nextElementSibling.textContent]))`);
+      assert.equal(details['Address'], 'https://home.example.ts.net');
+      assert.equal(details['Connection'], 'HTTPS · Tailscale');
+      assert.equal(details['Version'], 'protocol v1 · UI 7c3a91e4');
+      assert.equal(details['Push notifications'], 'Encrypted (E2EE)');
+      assert.equal(details['Queued offline'], '3');
+      assert.ok(details['Status'] && details['Connected'] && details['Last active']);
+      await cdp.eval(`document.querySelector('[data-testid="server-details-close"]').click()`);
+      await waitFor(`!document.querySelector('imp-dialog')`, `server details closed @ ${vp.width}`);
+      assert.equal(await focusedTestId(), `server-menu-${pid}`);
+
+      // Servers without push support do not offer it.
+      const noPush = '22222222-2222-4222-9222-222222222222';
+      await cdp.eval(`document.querySelector('[data-testid="server-menu-${noPush}"]').click()`);
+      await waitFor(`Boolean(document.querySelector('imp-menu[data-testid="server-menu-list-${noPush}"][open]'))`, `second menu @ ${vp.width}`);
+      assert.doesNotMatch(await cdp.eval<string>(`document.querySelector('imp-menu[open]').textContent`), /Push/);
+      await cdp.eval(`document.querySelector('[data-testid="server-menu-${noPush}"]').click()`);
 
       const errs = await cdp.eval<string[]>(`window.__zaErrs || []`);
       assert.deepEqual(errs, [], `runtime/CSP errors @ ${vp.width}x${vp.height}`);

@@ -408,16 +408,7 @@
   }
 
   .imp-za-back-btn {
-    inline-size: auto;
-    gap: var(--imp-space-1);
-    padding-inline: var(--imp-space-2);
     color: var(--imp-fg);
-    font-family: inherit;
-    font-size: var(--imp-fs-sm);
-    font-weight: var(--imp-fw-medium);
-    line-height: var(--imp-lh-control);
-    letter-spacing: var(--imp-track-body);
-    white-space: nowrap;
   }
 
   .imp-za-icon-btn:disabled {
@@ -733,57 +724,96 @@
   .imp-za-server-entry {
     display: flex;
     flex-direction: column;
-    gap: var(--imp-space-2);
-    padding-block: var(--imp-space-3);
     border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
     min-inline-size: 0;
   }
 
   .imp-za-server-head {
     display: flex;
-    align-items: flex-start;
+    align-items: center;
     gap: var(--imp-space-1);
     min-inline-size: 0;
   }
 
   .imp-za-server-row {
     flex: 1 1 0%;
-    align-items: flex-start;
+    align-items: center;
     gap: var(--imp-space-3);
     min-block-size: var(--imp-touch-min);
-    padding: var(--imp-space-2);
+    padding-block: var(--imp-space-1);
+    padding-inline: var(--imp-space-2);
   }
 
   .imp-za-server-row > [data-part='body'] {
     display: none;
   }
 
-  .imp-za-server-row > [data-slot='leading'] {
-    margin-block-start: var(--imp-space-0h);
-  }
-
+  /* Two lines on phones, one line where there is room. */
   .imp-za-server-main {
     order: 1;
     display: flex;
     flex-direction: column;
     flex: 1 1 0%;
-    gap: var(--imp-space-1);
+    gap: var(--imp-space-0h);
     min-inline-size: 0;
   }
 
-  .imp-za-server-title-line {
+  .imp-za-server-title-line,
+  .imp-za-server-meta {
     display: flex;
     align-items: center;
-    flex-wrap: wrap;
     gap: var(--imp-space-2);
     min-inline-size: 0;
+  }
+
+  .imp-za-server-title-line > imp-badge,
+  .imp-za-server-meta > imp-badge,
+  .imp-za-server-times {
+    flex: 0 0 auto;
+  }
+
+  .imp-za-server-name,
+  .imp-za-server-address {
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .imp-za-server-name {
     font-size: var(--imp-fs-sm);
     font-weight: var(--imp-fw-semibold);
     color: var(--imp-fg);
-    overflow-wrap: anywhere;
+  }
+
+  .imp-za-server-address {
+    font-family: var(--imp-font-mono);
+    font-size: var(--imp-fs-xs);
+    color: var(--imp-fg-muted);
+  }
+
+  .imp-za-server-times {
+    font-size: var(--imp-fs-2xs);
+    color: var(--imp-fg-muted);
+    font-variant-numeric: tabular-nums lining-nums;
+    white-space: nowrap;
+  }
+
+  /* Warnings and the address come first on phones; Server details has the time. */
+  @media (max-width: 767.98px) {
+    .imp-za-server-meta:has(> imp-badge) > .imp-za-server-times {
+      display: none;
+    }
+  }
+
+  @media (min-width: 768px) {
+    .imp-za-server-main {
+      flex-direction: row;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--imp-space-4);
+    }
   }
 
   .imp-za-server-url {
@@ -793,27 +823,10 @@
     overflow-wrap: anywhere;
   }
 
-  .imp-za-server-times {
-    font-size: var(--imp-fs-2xs);
-    color: var(--imp-fg-muted);
-    font-variant-numeric: tabular-nums lining-nums;
-    overflow-wrap: anywhere;
-  }
-
   .imp-za-server-sub {
     display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--imp-space-2);
     padding-inline: var(--imp-space-2);
-    padding-block-end: var(--imp-space-1);
-    min-inline-size: 0;
-  }
-
-  .imp-za-server-push {
-    flex: 1 1 12rem;
-    max-inline-size: 100%;
+    padding-block-end: var(--imp-space-2);
     min-inline-size: 0;
   }
 
