@@ -214,7 +214,6 @@
 
   .imp-za imp-input > [data-part='control'] {
     min-block-size: calc(var(--imp-touch-min) - 2 * var(--imp-border-width));
-    font-size: max(1rem, var(--imp-fs-md));
   }
 
   .imp-za imp-input > [data-part='control']::placeholder {
@@ -229,7 +228,6 @@
 
   .imp-za imp-textarea textarea {
     min-block-size: var(--imp-touch-min);
-    font-size: max(1rem, var(--imp-fs-md));
   }
 
   .imp-za imp-select {
@@ -578,10 +576,6 @@
     inline-size: 100%;
     max-inline-size: var(--imp-measure);
     min-inline-size: 0;
-  }
-
-  .imp-za-omnibox-host .imp-omnibox-input {
-    font-size: max(1rem, var(--imp-fs-md));
   }
 
   .imp-za-nav {

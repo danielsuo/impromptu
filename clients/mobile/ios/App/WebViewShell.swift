@@ -20,6 +20,9 @@ enum WebViewShell {
         config.websiteDataStore = dataStore
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = [.audio, .video]
+        // Match iOS Safari: keep user pinch-zoom enabled (up to 5x) while <imp-shell>
+        // appends `maximum-scale=1` to suppress WebKit's <16px input-focus auto-zoom.
+        config.ignoresViewportScaleLimits = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         let pagePrefs = WKWebpagePreferences()
         pagePrefs.allowsContentJavaScript = true

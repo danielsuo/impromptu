@@ -366,22 +366,6 @@
       }
     }
   }
-
-  /* Prevent iOS Safari/WKWebView auto-zoom (scale > 1, never restored on blur) on <16px inputs
-     in both portrait and landscape phone viewports. */
-  @media (width <= 768px), (height <= 500px) {
-    @supports (-webkit-touch-callout: none) {
-      html:root :is(
-        input:not([type='checkbox'], [type='radio'], [type='range'], [type='color'], [type='file'], [type='hidden'], [type='button'], [type='submit'], [type='reset']),
-        textarea,
-        select,
-        [contenteditable='true'],
-        .imp-omnibox-placeholder
-      ) {
-        font-size: max(1rem, var(--imp-fs-md));
-      }
-    }
-  }
 }
 
 /* Unlayered so [hidden] beats normal display rules in @layer components and @layer widgets,

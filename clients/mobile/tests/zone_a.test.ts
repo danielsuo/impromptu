@@ -2674,6 +2674,7 @@ describe('sync_web.sh determinism & clients/mobile/src token/primitive purity', 
     assert.match(shellSwift, /removeScriptMessageHandler/, 'WebViewShell.teardown must remove script message handlers');
     assert.match(shellSwift, /WKDownloadDelegate/, 'WebViewShell must provide shared WKDownloadDelegate');
     assert.match(shellSwift, /allowsInlineMediaPlayback\s*=\s*true/, 'WebViewShell must enable inline media playback');
+    assert.match(shellSwift, /ignoresViewportScaleLimits\s*=\s*true/, 'WebViewShell must preserve user pinch-zoom alongside iOS maximum-scale=1 focus-zoom suppression');
     const constantsSwift = readFileSync(resolve(MOBILE_DIR, 'ios/Sources/ImpromptuIOSCore/Constants.swift'), 'utf8');
     const demoCapsMatch = constantsSwift.match(/impHostDemoCapabilities:\s*\[String\]\s*=\s*\[([\s\S]*?)\]/);
     assert.ok(demoCapsMatch, 'Constants.swift must declare impHostDemoCapabilities');

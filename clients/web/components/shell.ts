@@ -1,24 +1,28 @@
 // <imp-shell> — 100dvh chromeless-first workspace root, skip link, F6 ring & safeWorkRect solver (clients/web/SPEC.md).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
-import {
-  type ChromeRect, type FloatAnchor, type ReservedInsets, type SafeRect, type ShellSlot, type ViewportTier,
-  computeSafeWorkRect, ensureFocusVisible, getActiveModalRoot, isEditableElement, isElementInert, isElementVisible, resolveViewportTier,
-} from '../core/focus';
+import { type ChromeRect, type FloatAnchor, type ReservedInsets, type SafeRect, type ShellSlot, type ViewportTier, computeSafeWorkRect, ensureFocusVisible, getActiveModalRoot, isEditableElement, isElementInert, isElementVisible, resolveViewportTier } from '../core/focus';
 import { type ReadonlySignal, type Signal, signal } from '../core/reactive';
 
 export const SHELL_SLOTS: readonly ShellSlot[] = Object.freeze(['topbar', 'rail', 'main', 'drawer', 'bottombar', 'float']);
 const ZERO_INSETS: ReservedInsets = Object.freeze({ top: 0, bottom: 0, start: 0, end: 0 });
-const ANCHOR_RE = /^(?:top|bottom)-(?:start|center|end)$/;
+const ANCHOR_RE = /^(?:top|bottom)-(?:start|center|end)$/, MAX_SCALE_RE = /(?:^|[\s,;])maximum-scale\s*=/i;
 const TAB_SEL = 'a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),summary,[contenteditable]:not([contenteditable="false"]),[tabindex]';
 let shellSeq = 0;
 
+// iOS WebKit only: cap author viewport scale to stop <16px focus auto-zoom; Safari & ignoresViewportScaleLimits keep pinch-zoom.
+export function syncIosViewportFocusZoom(doc: Document, win: Window | null = doc.defaultView): boolean {
+  if (!win || typeof doc.querySelector !== 'function') return false;
+  try { if (win.top !== win) return false; } catch { return false; }
+  const css = (win as Window & { CSS?: { supports?: (p: string, v: string) => boolean } }).CSS, meta = css?.supports?.('-webkit-touch-callout', 'none') === true ? doc.querySelector('meta[name="viewport"]') : null;
+  const raw = (meta?.getAttribute('content') ?? '').trim(), base = raw.replace(/[\s,]+$/, '');
+  if (!meta || MAX_SCALE_RE.test(raw)) return false;
+  meta.setAttribute('content', base ? `${base}, maximum-scale=1` : 'maximum-scale=1'); return true;
+}
 const mkRect = (x: number, y: number, w: number, h: number): DOMRectReadOnly => {
   const cw = Math.max(0, w), ch = Math.max(0, h);
-  return typeof DOMRectReadOnly === 'function' ? new DOMRectReadOnly(x, y, cw, ch)
-    : { x, y, width: cw, height: ch, top: y, right: x + cw, bottom: y + ch, left: x, toJSON: () => ({ x, y, width: cw, height: ch }) };
+  return typeof DOMRectReadOnly === 'function' ? new DOMRectReadOnly(x, y, cw, ch) : { x, y, width: cw, height: ch, top: y, right: x + cw, bottom: y + ch, left: x, toJSON: () => ({ x, y, width: cw, height: ch }) };
 };
-const sameRect = (a: DOMRectReadOnly, b: DOMRectReadOnly): boolean =>
-  Math.abs(a.x - b.x) < 0.25 && Math.abs(a.y - b.y) < 0.25 && Math.abs(a.width - b.width) < 0.25 && Math.abs(a.height - b.height) < 0.25;
+const sameRect = (a: DOMRectReadOnly, b: DOMRectReadOnly): boolean => Math.abs(a.x - b.x) < 0.25 && Math.abs(a.y - b.y) < 0.25 && Math.abs(a.width - b.width) < 0.25 && Math.abs(a.height - b.height) < 0.25;
 const sameIns = (a: ReservedInsets, b: ReservedInsets): boolean => a.top === b.top && a.bottom === b.bottom && a.start === b.start && a.end === b.end;
 const px = (v: string): number => { const n = Number.parseFloat(v); return Number.isFinite(n) && n > 0 ? n : 0; };
 
@@ -27,8 +31,7 @@ export class ImpShell extends HTMLElement {
   private readonly _uid = `imp-shell-${++shellSeq}`;
   private readonly _safeRect: Signal<DOMRectReadOnly> = signal(mkRect(0, 0, 0, 0), { equals: sameRect });
   private readonly _insets: Signal<ReservedInsets> = signal(ZERO_INSETS, { equals: sameIns });
-  private readonly _tier: Signal<ViewportTier> = signal<ViewportTier>('wide');
-  private readonly _kbOpen: Signal<boolean> = signal(false);
+  private readonly _tier: Signal<ViewportTier> = signal<ViewportTier>('wide'); private readonly _kbOpen: Signal<boolean> = signal(false);
   private _skip: HTMLAnchorElement | null = null; private _probe: HTMLDivElement | null = null;
   private _ac: AbortController | null = null; private _vvAc: AbortController | null = null; private _vvRef: VisualViewport | null = null;
   private _ro: ResizeObserver | null = null; private _mo: MutationObserver | null = null;
@@ -130,7 +133,7 @@ export class ImpShell extends HTMLElement {
       this.prepend(skip); this.appendChild(probe); this._skip = skip; this._probe = probe;
     }
     this._syncSkip(); this._ac?.abort();
-    const ac = (this._ac = new AbortController()), doc = this.ownerDocument, win = doc.defaultView;
+    const ac = (this._ac = new AbortController()), doc = this.ownerDocument, win = doc.defaultView; syncIosViewportFocusZoom(doc, win);
     this._skip.addEventListener('click', (ev: MouseEvent) => { ev.preventDefault(); this.focusMain(); }, { signal: ac.signal });
     doc.addEventListener('keydown', (ev: KeyboardEvent) => {
       if (ev.defaultPrevented || ev.key !== 'F6' || ev.ctrlKey || ev.metaKey || ev.altKey || ev.isComposing || ev.keyCode === 229 || this.inert) return;
@@ -228,7 +231,5 @@ export class ImpShell extends HTMLElement {
   }
 }
 
-export function defineShell(): void {
-  if (typeof customElements !== 'undefined' && !customElements.get('imp-shell')) customElements.define('imp-shell', ImpShell);
-}
+export function defineShell(): void { if (typeof customElements !== 'undefined' && !customElements.get('imp-shell')) customElements.define('imp-shell', ImpShell); }
 defineShell();

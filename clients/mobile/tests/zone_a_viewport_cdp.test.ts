@@ -1583,7 +1583,12 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
       assert.ok(legacyUrl.mainH >= vp.height - kb - legacyUrl.tbH - 2, `legacy main collapsed @ ${vp.width}: ${JSON.stringify(legacyUrl)}`);
       assert.equal(legacyUrl.kbOpen, true, `shell should stay data-kb-open @ ${vp.width}`);
       assert.equal(legacyUrl.scTop, 0, `tapping already-visible Server URL must not jump scroll @ ${vp.width}`);
-      assert.equal(legacyUrl.activeFs, '16px');
+      assert.equal(legacyUrl.activeFs, '14px', `Zone A input must match canonical PWA --imp-fs-base (14px) @ ${vp.width}`);
+      assert.doesNotMatch(
+        await cdp.eval<string>(`document.querySelector('meta[name="viewport"]')?.getAttribute('content') ?? ''`),
+        /maximum-scale/i,
+        `non-iOS Chromium viewport must stay uncapped @ ${vp.width}`,
+      );
 
       // Dismiss with host writing 0px BEFORE viewport restores: must not resurrect 336px padding.
       await applyInsets(vp.insetTop, vp.insetBottom, 0);
@@ -1629,7 +1634,7 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
         assert.ok(st.mainH >= vp.height - kb - st.tbH - 2, `main collapsed on ${testId} @ ${vp.width}: ${JSON.stringify(st)}`);
         assert.ok(st.activeTop >= st.mainTop && st.activeBot <= st.mainBot, `${testId} clipped inside scroller @ ${vp.width}: ${JSON.stringify(st)}`);
         assert.ok(st.visibleInputs >= 2, `expected inline form context (>=2 inputs) on ${testId} @ ${vp.width}: ${JSON.stringify(st)}`);
-        assert.equal(st.activeFs, '16px');
+        assert.equal(st.activeFs, '14px', `Zone A ${testId} must match canonical PWA --imp-fs-base (14px) @ ${vp.width}`);
       }
 
       // Sibling Paste-link input stays inline and unclipped while keyboard is open.
@@ -2260,7 +2265,7 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
     }
   });
 
-  it('audits every live iOS Workbench route, feedback modal KB-pan + 4 exits, 16px input floor & sheet/drawer round-trips @ 390x844 & 1440x900', async (t) => {
+  it('audits every live iOS Workbench route, feedback modal KB-pan + 4 exits, PWA input font-token parity & sheet/drawer round-trips @ 390x844 & 1440x900', async (t) => {
     if (!CHROME || !cdp) {
       t.skip('Chrome/Chromium unavailable');
       return;
@@ -2339,11 +2344,15 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
             const tabs = document.querySelector('.imp-wb-topbar-tabs');
             const tabOv = tabs && tabs.getBoundingClientRect().width > 0 ? Math.max(0, tabs.scrollWidth - tabs.clientWidth) : 0;
             const smallInputs = [];
+            const bodyFs = parseFloat(getComputedStyle(document.body).fontSize);
             for (const el of document.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="range"]), textarea, select, [contenteditable="true"]')) {
               const r = el.getBoundingClientRect();
               if (!r.width || !r.height) continue;
               const fs = parseFloat(getComputedStyle(el).fontSize);
-              if (fs < 15.9) smallInputs.push((el.getAttribute('aria-label') || el.tagName) + '=' + fs);
+              if (fs < 10.9) smallInputs.push((el.getAttribute('aria-label') || el.tagName) + '=' + fs);
+              if (el.classList.contains('imp-omnibox-input') && Math.abs(fs - bodyFs) > 0.1) {
+                smallInputs.push('omnibox=' + fs + '!=body=' + bodyFs);
+              }
             }
             return {
               overflow: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
@@ -2362,7 +2371,7 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
           assert.ok(check.tabOv <= 1, `wb-${rt.label}: topbar tabs unclipped @ 390x844 (ov=${check.tabOv})`);
           assert.ok(check.fbTop >= 59, `wb-${rt.label}: feedback button clears 59px safe area (top=${check.fbTop})`);
           assert.ok(check.tbH + check.bbH <= 225, `wb-${rt.label}: iOS chrome budget <= 225pt, got ${check.tbH}+${check.bbH}`);
-          assert.deepEqual(check.smallInputs, [], `wb-${rt.label}: all iOS inputs >= 16px (no auto-zoom)`);
+          assert.deepEqual(check.smallInputs, [], `wb-${rt.label}: inputs honor >= 11px floor and omnibox matches PWA body token`);
 
           if (rt.fbExit) {
             await cdp.eval(`document.activeElement?.blur(); document.getElementById('imp-wb-feedback-btn').click();`);
@@ -2383,7 +2392,11 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
                 const dr = d.getBoundingClientRect();
                 const xr = d.querySelector('.imp-dialog-close').getBoundingClientRect();
                 const smallInputs = [...d.querySelectorAll('input:not([type="checkbox"]):not([type="file"]):not([type="hidden"]), textarea')]
-                  .filter((e) => e.getBoundingClientRect().width > 0 && parseFloat(getComputedStyle(e).fontSize) < 15.9)
+                  .filter((e) => {
+                    if (e.getBoundingClientRect().width <= 0) return false;
+                    const fs = parseFloat(getComputedStyle(e).fontSize);
+                    return fs < 10.9 || fs > 14.1;
+                  })
                   .map((e) => e.tagName + '=' + getComputedStyle(e).fontSize);
                 if (realVv) Object.defineProperty(window, 'visualViewport', { configurable: true, get: () => realVv });
                 // Simulate async BridgeEnvelope insets(keyboard: 0) arriving without a window.resize event.
@@ -2397,7 +2410,7 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
               assert.ok(kbDlg.top >= 259 - 1 && kbDlg.bot <= 708 + 1, `wb-fb KB pan clears Dynamic Island: ${JSON.stringify(kbDlg)}`);
               assert.equal(kbDlg.closeIn, true, 'wb-fb close button stays inside dialog under KB pan');
               assert.equal(kbDlg.clearedNoResize, true, 'wb-fb clears --_dlg-vv-bottom on :root --imp-inset-kb=0 without resize');
-              assert.deepEqual(kbDlg.smallInputs, [], 'wb-fb inputs >= 16px on iOS');
+              assert.deepEqual(kbDlg.smallInputs, [], 'wb-fb inputs match canonical PWA font-size tokens (11-14px)');
             }
             if (rt.fbExit === 'x') {
               await cdp.eval(`document.querySelector('#workbench-feedback-dialog .imp-dialog-close').click()`);

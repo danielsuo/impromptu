@@ -273,6 +273,9 @@ private struct GeometrySnapshot: Decodable {
     let kbOpen: Bool
     let navHeight: Double
     let inputFontSize: Double
+    let placeholderFontSize: Double
+    let bodyFontSize: Double
+    let viewportContent: String
     let topbar: BoxRect
     let topbarInner: BoxRect
     let main: BoxRect
@@ -937,6 +940,12 @@ private final class WorkbenchHarness {
                 kbOpen: shell.hasAttribute('data-kb-open'),
                 navHeight: navRow.getBoundingClientRect().height,
                 inputFontSize: input ? (parseFloat(getComputedStyle(input).fontSize) || 0) : 0,
+                placeholderFontSize: (() => {
+                  const ph = omni.querySelector('.imp-omnibox-placeholder');
+                  return ph ? (parseFloat(getComputedStyle(ph).fontSize) || 0) : 0;
+                })(),
+                bodyFontSize: parseFloat(getComputedStyle(document.body).fontSize) || 0,
+                viewportContent: document.querySelector('meta[name="viewport"]')?.getAttribute('content') || '',
                 topbar: rect(document.getElementById('pane-topbar')),
                 topbarInner: rect(document.getElementById('topbar-inner')),
                 main: rect(document.getElementById('pane-main')),
@@ -1053,7 +1062,12 @@ final class WebViewKeyboardGeometryTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(snap.input.top, snap.bottombar.top - 1, "\(label): omnibox input not clipped at top")
         XCTAssertLessThanOrEqual(snap.input.bottom, expectedVisibleHeight + 1, "\(label): omnibox input above keyboard")
         XCTAssertGreaterThanOrEqual(snap.input.width, 200, "\(label): omnibox input stays full-width")
-        XCTAssertGreaterThanOrEqual(snap.inputFontSize, 16, "\(label): omnibox font-size >= 16px avoids iOS auto-zoom")
+        XCTAssertEqual(snap.bodyFontSize, 14, accuracy: 0.1, "\(label): body matches PWA --imp-fs-base (14px)")
+        XCTAssertEqual(snap.inputFontSize, snap.bodyFontSize, accuracy: 0.1, "\(label): omnibox input matches PWA --imp-fs-base (no 16px iOS override)")
+        XCTAssertEqual(snap.placeholderFontSize, snap.bodyFontSize, accuracy: 0.1, "\(label): omnibox placeholder matches PWA --imp-fs-base")
+        XCTAssertTrue(snap.viewportContent.contains("maximum-scale=1"), "\(label): iOS WebKit viewport suppresses focus auto-zoom: \(snap.viewportContent)")
+        XCTAssertTrue(webView.configuration.ignoresViewportScaleLimits, "\(label): WKWebView must preserve user pinch-zoom")
+        XCTAssertEqual(Double(webView.scrollView.zoomScale), 1.0, accuracy: 0.01, "\(label): WKScrollView stays unzoomed")
     }
 
     func testCanonicalWorkbenchKeyboardGeometryCycles() async throws {
@@ -1593,11 +1607,172 @@ final class WebViewKeyboardGeometryTests: XCTestCase {
         XCTAssertEqual(wv.frame.size, CGSize(width: 402, height: 874), "layout flush must never resize WKWebView")
     }
 
+    func testOmniboxTypographyParityAndViewportFocusZoomContract() async throws {
+        let harness = try await loadedHarness(legacyServerListener: false)
+        defer { harness.hide() }
+
+        let base = "\(BundledUISchemeHandler.scheme)://bundle"
+        let raw = try await harness.webView.callAsyncJavaScript("""
+        const raf = () => new Promise((r) => requestAnimationFrame(() => r()));
+        if (!document.querySelector('link[data-test-input-css]')) {
+          const link = document.createElement('link');
+          link.rel = 'stylesheet';
+          link.dataset.testInputCss = '1';
+          link.href = '\(base)/ui/components/input.css';
+          await new Promise((resolve, reject) => {
+            link.onload = resolve;
+            link.onerror = () => reject(new Error('failed to load input.css'));
+            document.head.appendChild(link);
+          });
+        }
+        await import('\(base)/ui/components/input.js');
+        await customElements.whenDefined('imp-input');
+
+        const feed = document.getElementById('feed');
+        const sm = document.createElement('imp-input');
+        sm.setAttribute('size', 'sm');
+        sm.setAttribute('placeholder', 'Filter settings...');
+        const md = document.createElement('imp-input');
+        md.setAttribute('size', 'md');
+        md.setAttribute('placeholder', 'Server URL');
+        feed.append(sm, md);
+        await raf(); await raf();
+
+        const omni = document.getElementById('omnibox');
+        const inp = omni.inputElement || omni.querySelector('.imp-omnibox-input');
+        const ph = omni.querySelector('.imp-omnibox-placeholder');
+        const smCtl = sm.querySelector('input');
+        const mdCtl = md.querySelector('input');
+        const fs = (el) => el ? (parseFloat(getComputedStyle(el).fontSize) || 0) : 0;
+        const root = document.documentElement;
+
+        const bodyFs = fs(document.body);
+        const omniFs = fs(inp);
+        const phFs = fs(ph);
+        const smFs = fs(smCtl);
+        const mdFs = fs(mdCtl);
+
+        root.style.setProperty('--imp-text-scale', '0.85');
+        await raf();
+        const omniScaledDown = fs(inp);
+        const bodyScaledDown = fs(document.body);
+
+        root.style.setProperty('--imp-text-scale', '1.25');
+        await raf();
+        const omniScaledUp = fs(inp);
+        const bodyScaledUp = fs(document.body);
+
+        root.style.removeProperty('--imp-text-scale');
+        await raf();
+
+        inp.focus();
+        await raf(); await raf();
+        smCtl?.focus();
+        await raf(); await raf();
+        smCtl?.blur();
+        sm.remove();
+        md.remove();
+
+        const vp = document.querySelector('meta[name="viewport"]')?.getAttribute('content') || '';
+        const maxScaleCount = (vp.match(/maximum-scale\\s*=/gi) || []).length;
+        return JSON.stringify({
+          bodyFs, omniFs, phFs, smFs, mdFs,
+          omniScaledDown, bodyScaledDown,
+          omniScaledUp, bodyScaledUp,
+          vp, maxScaleCount,
+        });
+        """, contentWorld: .page)
+        let json = try XCTUnwrap(raw as? String)
+        let rep = try JSONDecoder().decode(TypographyParityReport.self, from: Data(json.utf8))
+        XCTAssertEqual(rep.bodyFs, 14, accuracy: 0.1)
+        XCTAssertEqual(rep.omniFs, rep.bodyFs, accuracy: 0.1, "omnibox input must match --imp-fs-base (14px)")
+        XCTAssertEqual(rep.phFs, rep.bodyFs, accuracy: 0.1, "omnibox placeholder must match --imp-fs-base (14px)")
+        XCTAssertEqual(rep.smFs, 13, accuracy: 0.1, "imp-input[size=sm] must match --imp-fs-sm (13px)")
+        XCTAssertEqual(rep.mdFs, 14, accuracy: 0.1, "imp-input[size=md] must match --imp-fs-base (14px)")
+        XCTAssertEqual(rep.omniScaledDown, rep.bodyScaledDown, accuracy: 0.1, "omnibox must not clamp to 16px at textScale=0.85")
+        XCTAssertEqual(rep.omniScaledUp, rep.bodyScaledUp, accuracy: 0.1, "omnibox must track --imp-fs-base (not --imp-fs-md) at textScale=1.25")
+        XCTAssertEqual(rep.maxScaleCount, 1, "viewport must append maximum-scale=1 exactly once: \(rep.vp)")
+        XCTAssertTrue(rep.vp.contains("maximum-scale=1"), "viewport missing maximum-scale=1: \(rep.vp)")
+        XCTAssertTrue(harness.webView.configuration.ignoresViewportScaleLimits)
+        XCTAssertEqual(Double(harness.webView.scrollView.zoomScale), 1.0, accuracy: 0.01, "focusing <16px inputs must not zoom")
+        XCTAssertGreaterThanOrEqual(
+            Double(harness.webView.scrollView.maximumZoomScale),
+            4.9,
+            "ignoresViewportScaleLimits=true must keep user pinch-zoom enabled (5x)"
+        )
+
+        // Control WKWebView with ignoresViewportScaleLimits=false proves WebKit actually commits
+        // <imp-shell>'s dynamic `maximum-scale=1` into the author viewport maximumScale
+        // (maximumScaleIgnoringAlwaysScalable), which clamps _zoomToRevealFocusedElement to 1.0.
+        let root = try bundledUIRoot()
+        let scene = try await activeWindowScene()
+        let ctrlWin = UIWindow(windowScene: scene)
+        let ctrlVC = UIViewController()
+        ctrlWin.rootViewController = ctrlVC
+        ctrlWin.isHidden = false
+        let ctrlConfig = WebViewShell.makeConfiguration(
+            dataStore: .nonPersistent(),
+            userContentController: WKUserContentController()
+        )
+        ctrlConfig.ignoresViewportScaleLimits = false
+        ctrlConfig.setURLSchemeHandler(BundledUISchemeHandler(bundleRoot: root), forURLScheme: BundledUISchemeHandler.scheme)
+        let ctrlNav = NavigationTracker()
+        let ctrlPinner = PinnedWebViewScrollDelegate()
+        let ctrlWV = WebViewShell.makeWebView(
+            configuration: ctrlConfig,
+            surfaceColor: .black,
+            navigationDelegate: ctrlNav,
+            uiDelegate: ctrlNav,
+            scrollPinner: ctrlPinner
+        )
+        ctrlWV.translatesAutoresizingMaskIntoConstraints = true
+        ctrlWV.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        ctrlVC.view.addSubview(ctrlWV)
+        defer {
+            WebViewShell.teardown(ctrlWV, handlerNames: [], scrollPinner: ctrlPinner)
+            ctrlWin.isHidden = true
+        }
+        let ctrlHTML = """
+        <!doctype html><html><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+        </head><body><imp-shell id="s"><div data-slot="main">ok</div></imp-shell></body></html>
+        """
+        ctrlWV.loadHTMLString(ctrlHTML, baseURL: URL(string: "\(base)/"))
+        let preDeadline = Date().addingTimeInterval(20)
+        while Date() < preDeadline && ctrlWV.scrollView.maximumZoomScale <= 1.5 {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertGreaterThan(
+            Double(ctrlWV.scrollView.maximumZoomScale),
+            1.5,
+            "uncapped control viewport should start zoomable before <imp-shell> mounts (nav=\(ctrlNav.stateDescription))"
+        )
+        let ctrlVP = try await ctrlWV.callAsyncJavaScript("""
+        await import('\(base)/ui/components/shell.js');
+        await customElements.whenDefined('imp-shell');
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return document.querySelector('meta[name="viewport"]')?.getAttribute('content') || '';
+        """, contentWorld: .page) as? String ?? ""
+        XCTAssertTrue(ctrlVP.contains("maximum-scale=1"), "control <imp-shell> must append maximum-scale=1: \(ctrlVP)")
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline && ctrlWV.scrollView.maximumZoomScale > 1.01 {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertEqual(
+            Double(ctrlWV.scrollView.maximumZoomScale),
+            1.0,
+            accuracy: 0.01,
+            "WebKit must commit <imp-shell>'s dynamic maximum-scale=1 into author maximumScale (nav=\(ctrlNav.stateDescription))"
+        )
+    }
+
     func testRealFullWorkbenchBootTypingKeyboardAndRotation() async throws {
         let root = try bundledUIRoot()
         let shellHTML = try String(contentsOf: root.appendingPathComponent("ui/dist/shell.html"), encoding: .utf8)
         XCTAssertTrue(shellHTML.contains("viewport-fit=cover"))
         XCTAssertFalse(shellHTML.contains("interactive-widget=resizes-content"))
+        XCTAssertFalse(shellHTML.contains("maximum-scale=1"), "static shell.html must stay uncapped for non-iOS browsers")
+        XCTAssertFalse(shellHTML.contains("user-scalable=no"), "static shell.html must never set user-scalable=no")
         let manifestData = try Data(contentsOf: root.appendingPathComponent("ui/dist/asset_manifest.json"))
         let manifestObj = try XCTUnwrap(JSONSerialization.jsonObject(with: manifestData) as? [String: Any])
         let assetHash = try XCTUnwrap(manifestObj["asset_manifest_hash"] as? String)
@@ -1791,6 +1966,7 @@ final class WebViewKeyboardGeometryTests: XCTestCase {
         XCTAssertEqual(rep.typedValue, "Hello world")
         XCTAssertEqual(rep.pCount, 1)
         XCTAssertEqual([rep.staleMode, rep.landMode, rep.backMode], ["bottom", "rail", "bottom"])
+        XCTAssertEqual(Double(wv.scrollView.zoomScale), 1.0, accuracy: 0.01, "real Workbench omnibox focus/typing must not zoom")
 
         // Short landscape keyboard-open viewport (874x402, vv=110): place below the portrait
         // window's top safe area so env(safe-area-inset-top) is 0 like a real landscape iPhone.
@@ -1859,6 +2035,20 @@ private final class StubPanGestureRecognizer: UIPanGestureRecognizer {
         get { stubState }
         set { stubState = newValue }
     }
+}
+
+private struct TypographyParityReport: Decodable {
+    let bodyFs: Double
+    let omniFs: Double
+    let phFs: Double
+    let smFs: Double
+    let mdFs: Double
+    let omniScaledDown: Double
+    let bodyScaledDown: Double
+    let omniScaledUp: Double
+    let bodyScaledUp: Double
+    let vp: String
+    let maxScaleCount: Int
 }
 
 private struct FullWorkbenchReport: Decodable {

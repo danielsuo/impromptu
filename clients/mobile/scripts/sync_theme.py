@@ -39,6 +39,62 @@ RAW_CSS_COLOR_RE = re.compile(
     r"#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|oklch|oklab|lch|lab|hwb|color)\s*\(",
     re.IGNORECASE,
 )
+IOS_SUPPORTS_RE = re.compile(
+    r"@supports\b[^{;]*-webkit-touch-callout[^{;]*\{",
+    re.IGNORECASE,
+)
+CSS_TYPOGRAPHY_DECL_RE = re.compile(
+    r"(?<![-\w])(font(?:-size|-family|-weight|-style|-stretch|-variant"
+    r"|-size-adjust)?|line-height|letter-spacing|word-spacing"
+    r"|--imp-(?:fs|font|lh)-[a-z0-9-]+|--imp-text-scale)\s*:",
+    re.IGNORECASE,
+)
+OMNIBOX_RULE_RE = re.compile(
+    r"([^{}]*\.imp-omnibox-(?:input|placeholder)\b[^{}]*)\{([^{}]*)\}"
+)
+REM_BASE_PT = 16.0
+
+
+def _strip_css_comments_keep_lines(css_text: str) -> str:
+  return CSS_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), css_text)
+
+
+def _find_ios_supports_typography(css_text: str) -> list[tuple[int, str]]:
+  """Returns `(line, prop)` for typography rules inside iOS `@supports`."""
+  cleaned = _strip_css_comments_keep_lines(css_text)
+  hits: list[tuple[int, str]] = []
+  n = len(cleaned)
+  for ms in IOS_SUPPORTS_RE.finditer(cleaned):
+    start = ms.end()
+    depth = 1
+    i = start
+    quote = ""
+    while i < n and depth > 0:
+      ch = cleaned[i]
+      if quote:
+        if ch == "\\":
+          i += 2
+          continue
+        if ch == quote:
+          quote = ""
+      elif ch in ("'", '"'):
+        quote = ch
+      elif ch == "{":
+        depth += 1
+      elif ch == "}":
+        depth -= 1
+      i += 1
+    end = i - 1 if depth == 0 else n
+    for md in CSS_TYPOGRAPHY_DECL_RE.finditer(cleaned, start, end):
+      hits.append((cleaned.count("\n", 0, md.start()) + 1, md.group(1).lower()))
+  return hits
+
+
+def _parse_scale_rem_pt(scales_css: str, token: str) -> float | None:
+  m = re.search(
+      re.escape(token) + r"\s*:\s*([0-9]*\.?[0-9]+)rem\s*;", scales_css
+  )
+  return float(m.group(1)) * REM_BASE_PT if m else None
 
 
 class ThemeSyncError(RuntimeError):
@@ -813,10 +869,13 @@ def audit_parity(root: pathlib.Path, check_bundle: bool = False) -> list[str]:
   else:
     findings.append(f"{APP_ICON_META_REL}: missing")
 
-  # 3. Zone A CSS hygiene: zero raw colors, non-token fonts/radii, !important.
+  # 3. Zone A CSS hygiene: zero raw colors, non-token fonts/radii, !important,
+  #    or iOS-only / omnibox font-size overrides diverging from PWA tokens.
   for css_path in sorted((root / "clients/mobile/src").glob("*.css")):
     rel = css_path.relative_to(root).as_posix()
-    raw_css = CSS_COMMENT_RE.sub("", css_path.read_text(encoding="utf-8"))
+    raw_css = _strip_css_comments_keep_lines(
+        css_path.read_text(encoding="utf-8")
+    )
     if "@layer widgets" not in raw_css:
       findings.append(f"{rel}: must wrap all rules in `@layer widgets`")
     for idx, line in enumerate(raw_css.splitlines(), 1):
@@ -837,6 +896,16 @@ def audit_parity(root: pathlib.Path, check_bundle: bool = False) -> list[str]:
               f"{rel}:{idx}: non-token font-family `{fv}` (use"
               " `var(--imp-font-*)`)"
           )
+      fsm = re.search(r"(?<![-\w])font-size\s*:\s*([^;]+);", line)
+      if fsm:
+        fsv = fsm.group(1).strip()
+        if fsv != "inherit" and not re.fullmatch(
+            r"var\(--imp-fs-[a-z0-9-]+\)", fsv
+        ):
+          findings.append(
+              f"{rel}:{idx}: non-token font-size `{fsv}` (use"
+              " `var(--imp-fs-*)` to match PWA typography)"
+          )
       rm = re.search(r"border-radius\s*:\s*([^;]+);", line)
       if rm:
         rv = rm.group(1).strip()
@@ -847,6 +916,20 @@ def audit_parity(root: pathlib.Path, check_bundle: bool = False) -> list[str]:
               f"{rel}:{idx}: non-token border-radius `{rv}` (use"
               " `var(--imp-radius-*)`)"
           )
+    for om in OMNIBOX_RULE_RE.finditer(raw_css):
+      if re.search(r"(?<![-\w])font(?:-size)?\s*:", om.group(2), re.I):
+        sel_offset = len(om.group(1)) - len(om.group(1).lstrip())
+        ln = raw_css.count("\n", 0, om.start() + sel_offset) + 1
+        findings.append(
+            f"{rel}:{ln}: omnibox font-size override forbidden (inherit"
+            " canonical `var(--imp-fs-base)` from"
+            " `clients/web/components/omnibox.css`)"
+        )
+    for ln, prop in _find_ios_supports_typography(raw_css):
+      findings.append(
+          f"{rel}:{ln}: iOS-only `{prop}` override inside"
+          " `@supports (-webkit-touch-callout)` forbidden"
+      )
 
   # 4. Zone A TS & sync_web.sh: zero hardcoded themes/hex; logo & defaults live.
   non_generic_theme_ids = [tid for tid in builtin_ids if tid != "default"]
@@ -965,6 +1048,108 @@ def audit_parity(root: pathlib.Path, check_bundle: bool = False) -> list[str]:
             f"{swift_rel}:{idx}: bare `.systemBackground` causes dark/light"
             " flash; use LaunchBackground"
         )
+
+  # 5b. iOS <-> PWA typography parity & focus-zoom/pinch-zoom contract.
+  base_css = root / "clients/web/theme/base.css"
+  if base_css.is_file():
+    for ln, prop in _find_ios_supports_typography(
+        base_css.read_text(encoding="utf-8")
+    ):
+      findings.append(
+          f"clients/web/theme/base.css:{ln}: iOS-only `{prop}` override inside"
+          " `@supports (-webkit-touch-callout)` forbidden (keep canonical PWA"
+          " `--imp-fs-*` tokens)"
+      )
+
+  omnibox_css = root / "clients/web/components/omnibox.css"
+  if omnibox_css.is_file():
+    oc = _strip_css_comments_keep_lines(omnibox_css.read_text(encoding="utf-8"))
+    om_match = re.search(
+        r"\.imp-omnibox-input\s*,\s*\.imp-omnibox-placeholder\s*\{([^{}]*)\}",
+        oc,
+    )
+    if not om_match or not re.search(
+        r"(?<![-\w])font-size\s*:\s*var\(--imp-fs-base\)\s*;", om_match.group(1)
+    ):
+      findings.append(
+          "clients/web/components/omnibox.css: `.imp-omnibox-input,"
+          " .imp-omnibox-placeholder` must set `font-size: var(--imp-fs-base);`"
+      )
+
+  wv_shell = root / "clients/mobile/ios/App/WebViewShell.swift"
+  if wv_shell.is_file():
+    wv_code = "\n".join(
+        ln
+        for ln in wv_shell.read_text(encoding="utf-8").splitlines()
+        if not ln.lstrip().startswith("//")
+    )
+    if not re.search(
+        r"\bconfig\.ignoresViewportScaleLimits\s*=\s*true\b", wv_code
+    ):
+      findings.append(
+          "clients/mobile/ios/App/WebViewShell.swift: must set"
+          " `config.ignoresViewportScaleLimits = true` so user pinch-zoom stays"
+          " enabled alongside iOS `maximum-scale=1` focus-zoom suppression"
+      )
+
+  shell_ts = root / "clients/web/components/shell.ts"
+  if shell_ts.is_file():
+    sh_text = shell_ts.read_text(encoding="utf-8")
+    if not (
+        "syncIosViewportFocusZoom" in sh_text
+        and "-webkit-touch-callout" in sh_text
+        and "maximum-scale=1" in sh_text
+    ):
+      findings.append(
+          "clients/web/components/shell.ts: missing iOS WebKit"
+          " `syncIosViewportFocusZoom` (`maximum-scale=1` gated on"
+          " `-webkit-touch-callout`)"
+      )
+    elif "syncIosViewportFocusZoom(doc, win)" not in sh_text:
+      findings.append(
+          "clients/web/components/shell.ts: `<imp-shell>` must invoke"
+          " `syncIosViewportFocusZoom` on connect"
+      )
+
+  scales_css = root / "clients/web/theme/scales.css"
+  rvc_swift = root / "clients/mobile/ios/App/RootViewController.swift"
+  if scales_css.is_file() and rvc_swift.is_file():
+    sc_text = _strip_css_comments_keep_lines(
+        scales_css.read_text(encoding="utf-8")
+    )
+    rvc_text = rvc_swift.read_text(encoding="utf-8")
+    fs_sm = _parse_scale_rem_pt(sc_text, "--_scale-fs-sm")
+    fs_2xs = _parse_scale_rem_pt(sc_text, "--_scale-fs-2xs")
+    bm = re.search(
+        r"uiBundleBannerLabel\.font\s*=[\s\S]{0,160}?\.systemFont\(\s*ofSize:\s*([0-9]*\.?[0-9]+)",
+        rvc_text,
+    )
+    if fs_sm is None:
+      findings.append(
+          "clients/web/theme/scales.css: missing `--_scale-fs-sm` rem token"
+      )
+    elif not bm or abs(float(bm.group(1)) - fs_sm) > 0.01:
+      got = bm.group(1) if bm else "missing"
+      findings.append(
+          "clients/mobile/ios/App/RootViewController.swift:"
+          f" uiBundleBannerLabel font size ({got}pt) must match"
+          f" `--_scale-fs-sm` ({fs_sm:g}pt) in clients/web/theme/scales.css"
+      )
+    dm = re.search(
+        r"dismissConfig\.image\s*=[\s\S]{0,160}?pointSize:\s*([0-9]*\.?[0-9]+)",
+        rvc_text,
+    )
+    if fs_2xs is None:
+      findings.append(
+          "clients/web/theme/scales.css: missing `--_scale-fs-2xs` rem token"
+      )
+    elif not dm or abs(float(dm.group(1)) - fs_2xs) > 0.01:
+      got = dm.group(1) if dm else "missing"
+      findings.append(
+          "clients/mobile/ios/App/RootViewController.swift:"
+          f" uiBundleDismissButton symbol size ({got}pt) must match"
+          f" `--_scale-fs-2xs` ({fs_2xs:g}pt) in clients/web/theme/scales.css"
+      )
 
   # 6. Auto-release tethering: clients/web/{theme,components,core} triggers mobile CI.
   rm_py = root / "clients/mobile/scripts/release_meta.py"

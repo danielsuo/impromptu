@@ -119,6 +119,7 @@ make_fixture() {
   mkdir -p \
     "${dst}/clients/web/theme/themes" \
     "${dst}/clients/web/theme/dist" \
+    "${dst}/clients/web/components" \
     "${dst}/clients/web/src" \
     "${dst}/clients/web/dist" \
     "${dst}/clients/mobile/src" \
@@ -129,7 +130,11 @@ make_fixture() {
     "${dst}/clients/mobile/ios/Sources/ImpromptuIOSCore"
   cp "${REPO_ROOT}/clients/web/theme/theme.ts" "${dst}/clients/web/theme/theme.ts"
   cp "${REPO_ROOT}/clients/web/theme/tokens.css" "${dst}/clients/web/theme/tokens.css"
+  cp "${REPO_ROOT}/clients/web/theme/scales.css" "${dst}/clients/web/theme/scales.css"
+  cp "${REPO_ROOT}/clients/web/theme/base.css" "${dst}/clients/web/theme/base.css"
   cp "${REPO_ROOT}"/clients/web/theme/themes/*.css "${dst}/clients/web/theme/themes/"
+  cp "${REPO_ROOT}/clients/web/components/omnibox.css" "${dst}/clients/web/components/omnibox.css"
+  cp "${REPO_ROOT}/clients/web/components/shell.ts" "${dst}/clients/web/components/shell.ts"
   cp "${REPO_ROOT}/clients/web/src/logo.rs" "${dst}/clients/web/src/logo.rs"
   cp "${REPO_ROOT}/clients/web/src/settings.rs" "${dst}/clients/web/src/settings.rs"
   cp "${REPO_ROOT}"/clients/mobile/src/*.ts "${REPO_ROOT}"/clients/mobile/src/*.css "${dst}/clients/mobile/src/"
@@ -138,6 +143,7 @@ make_fixture() {
   cp "${REPO_ROOT}/clients/mobile/ios/App/RootViewController.swift" "${dst}/clients/mobile/ios/App/"
   cp "${REPO_ROOT}/clients/mobile/ios/App/InstanceViewManager.swift" "${dst}/clients/mobile/ios/App/"
   cp "${REPO_ROOT}/clients/mobile/ios/App/SSOAuthController.swift" "${dst}/clients/mobile/ios/App/"
+  cp "${REPO_ROOT}/clients/mobile/ios/App/WebViewShell.swift" "${dst}/clients/mobile/ios/App/"
   cp "${REPO_ROOT}/clients/mobile/ios/App/Assets.xcassets/LaunchBackground.colorset/Contents.json" \
     "${dst}/clients/mobile/ios/App/Assets.xcassets/LaunchBackground.colorset/Contents.json"
   cp "${REPO_ROOT}/clients/mobile/ios/App/Assets.xcassets/AppIcon.appiconset/Contents.json" \
@@ -240,6 +246,59 @@ assert_fails_with "rejects hardcoded theme ID literal in clients/mobile/src/*.ts
 FX="$(make_fixture)"
 printf '\n        view.backgroundColor = .systemBackground\n' >> "${FX}/clients/mobile/ios/App/RootViewController.swift"
 assert_fails_with "rejects bare .systemBackground in clients/mobile/ios/App/*.swift" "${FX}" "bare \`.systemBackground\`"
+
+# 4. iOS <-> PWA typography parity & focus-zoom/pinch-zoom contract mutations fail --check.
+FX="$(make_fixture)"
+printf '\n  .bad-input { font-size: max(1rem, var(--imp-fs-md)); }\n' >> "${FX}/clients/mobile/src/zone_a.css"
+assert_fails_with "rejects non-token font-size in clients/mobile/src/*.css" "${FX}" "non-token font-size"
+
+FX="$(make_fixture)"
+printf '\n  .imp-za-omnibox-host .imp-omnibox-input { font-size: var(--imp-fs-md); }\n' >> "${FX}/clients/mobile/src/zone_a.css"
+assert_fails_with "rejects Zone A omnibox font-size override" "${FX}" "omnibox font-size override forbidden"
+
+FX="$(make_fixture)"
+printf '\n@layer widgets { @supports (-webkit-touch-callout: none) { input { font-size: 16px; } } }\n' >> "${FX}/clients/web/theme/base.css"
+assert_fails_with "rejects iOS-only @supports font-size fork in base.css" "${FX}" "iOS-only \`font-size\` override"
+
+FX="$(make_fixture)"
+"${PYTHON_BIN}" - "${FX}" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1]) / "clients/web/components/omnibox.css"
+p.write_text(p.read_text().replace("font-size: var(--imp-fs-base);", "font-size: var(--imp-fs-md);", 1))
+PY
+assert_fails_with "rejects omnibox.css drifting from var(--imp-fs-base)" "${FX}" "must set \`font-size: var(--imp-fs-base);\`"
+
+FX="$(make_fixture)"
+"${PYTHON_BIN}" - "${FX}" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1]) / "clients/mobile/ios/App/WebViewShell.swift"
+p.write_text(p.read_text().replace("config.ignoresViewportScaleLimits = true", "// config.ignoresViewportScaleLimits = true"))
+PY
+assert_fails_with "rejects missing ignoresViewportScaleLimits in WebViewShell.swift" "${FX}" "config.ignoresViewportScaleLimits = true"
+
+FX="$(make_fixture)"
+"${PYTHON_BIN}" - "${FX}" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1]) / "clients/web/components/shell.ts"
+p.write_text(p.read_text().replace("maximum-scale=1", "initial-scale=1"))
+PY
+assert_fails_with "rejects missing iOS viewport focus-zoom guard in shell.ts" "${FX}" "syncIosViewportFocusZoom"
+
+FX="$(make_fixture)"
+"${PYTHON_BIN}" - "${FX}" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1]) / "clients/web/components/shell.ts"
+p.write_text(p.read_text().replace("syncIosViewportFocusZoom(doc, win);", ""))
+PY
+assert_fails_with "rejects missing syncIosViewportFocusZoom call in shell.ts" "${FX}" "must invoke \`syncIosViewportFocusZoom\`"
+
+FX="$(make_fixture)"
+"${PYTHON_BIN}" - "${FX}" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1]) / "clients/mobile/ios/App/RootViewController.swift"
+p.write_text(p.read_text().replace(".systemFont(ofSize: 13, weight: .medium)", ".systemFont(ofSize: 16, weight: .medium)", 1))
+PY
+assert_fails_with "rejects RootViewController banner font drifting from --_scale-fs-sm" "${FX}" "uiBundleBannerLabel font size (16pt)"
 
 printf '=== [theme_parity_test] %d passed, %d failed ===\n' "${PASS}" "${FAIL}"
 [[ "${FAIL}" -eq 0 ]]

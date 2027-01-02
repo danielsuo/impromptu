@@ -3538,6 +3538,7 @@ for needle in (
     "UIView.performWithoutAnimation",
     "bounds.origin",
     "allowsInlineMediaPlayback = true",
+    "ignoresViewportScaleLimits = true",
     "WKDownloadDelegate",
     "WebDownloadPolicy.sanitizeFilename(",
     "WebDownloadPolicy.allowsExpectedContentLength(",

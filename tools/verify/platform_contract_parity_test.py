@@ -217,6 +217,90 @@ class PlatformContractParityTest(unittest.TestCase):
         )
         fp.unlink()
 
+  def test_rejects_ios_supports_typography_forks(self) -> None:
+    # Layout-only 100dvh guard, comments, and trailing rules pass.
+    _write(
+        self.tmp / "packages/workbench/ui/shell.css",
+        (
+            "@supports (-webkit-touch-callout: none) {\n"
+            "  /* font-size: 16px stays forbidden */\n"
+            "  html, body { block-size: 100%; min-block-size: 100dvh; }\n"
+            "}\n"
+            ".after { font-size: var(--imp-fs-base); }\n"
+        ),
+    )
+    findings, _ = PG.scan_pwa_layout_locks(self.tmp)
+    self.assertEqual(findings, [])
+
+    cases = (
+        (
+            "clients/web/theme/base.css",
+            (
+                "@media (width <= 768px) {\n"
+                "  @supports (-webkit-touch-callout: none) {\n"
+                "    input { font-size: max(1rem, var(--imp-fs-md)); }\n"
+                "  }\n"
+                "}\n"
+            ),
+            3,
+            "`font-size`",
+        ),
+        (
+            "clients/web/dist/boot.css",
+            (
+                "@supports (-webkit-touch-callout:none){"
+                ".a::before{content:'}'}"
+                ".imp-omnibox-input{font-size:16px}}\n"
+            ),
+            1,
+            "`font-size`",
+        ),
+        (
+            "packages/workbench/ui/bad.ts",
+            (
+                "const css = `@supports (-webkit-touch-callout: none) {"
+                " textarea { line-height: 1.8; } }`;\n"
+            ),
+            1,
+            "`line-height`",
+        ),
+        (
+            "packages/swarm/ui/bad.css",
+            (
+                "@supports (-webkit-touch-callout: none) {\n"
+                "  :root { --imp-text-scale: 1.2; }\n"
+                "}\n"
+            ),
+            2,
+            "`--imp-text-scale`",
+        ),
+        (
+            "clients/web/gallery/bad.html",
+            (
+                "<style>@supports (-webkit-touch-callout: none) {"
+                " input { font: 16px monospace; } }</style>\n"
+            ),
+            1,
+            "`font`",
+        ),
+    )
+    for rel, body, line, prop in cases:
+      with self.subTest(rel=rel):
+        fp = self.tmp / rel
+        _write(fp, body)
+        findings, _ = PG.scan_pwa_layout_locks(self.tmp)
+        self.assertTrue(
+            any(
+                cat == PG.PLATFORM_PARITY_CAT
+                and loc == f"{rel}:{line}"
+                and prop in msg
+                and "-webkit-touch-callout" in msg
+                for cat, loc, msg in findings
+            ),
+            f"expected {prop} finding at {rel}:{line}, got {findings}",
+        )
+        fp.unlink()
+
   def test_empty_fixture_skips_unless_require_all(self) -> None:
     self.assertEqual(
         PG.scan_imp_host_contract_parity(self.tmp, require_all=False), []

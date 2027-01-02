@@ -1141,4 +1141,84 @@ describe('M4-A V0 layout & shell components — static invariants & budgets', ()
       for (const [k, v] of saved) { if (v === undefined) delete g[k]; else g[k] = v; }
     }
   });
+
+  it('syncIosViewportFocusZoom appends maximum-scale=1 idempotently only on top-level iOS WebKit', async () => {
+    const { registerHooks } = await import('node:module');
+    const { pathToFileURL } = await import('node:url');
+    const hook = registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (specifier.startsWith('../core/') && specifier.endsWith('.js') && context.parentURL?.includes('/clients/web/components/dist/')) {
+          return nextResolve(specifier.replace('../core/', '../../core/dist/'), context);
+        }
+        return nextResolve(specifier, context);
+      },
+    });
+    const g = globalThis as Record<string, unknown>;
+    const hadHtml = 'HTMLElement' in g;
+    if (!hadHtml) g['HTMLElement'] = class {};
+    try {
+      const mod = (await import(`${pathToFileURL(join(COMP_DIR, 'dist', 'shell.js')).href}?ios-vp-test=1`)) as {
+        syncIosViewportFocusZoom?: (doc: Document, win?: Window | null) => boolean;
+      };
+      assert.equal(typeof mod.syncIosViewportFocusZoom, 'function', 'shell.js must export syncIosViewportFocusZoom');
+      const sync = mod.syncIosViewportFocusZoom!;
+      const makeDoc = (initial: string | null) => {
+        let content = initial;
+        const meta = initial === null ? null : {
+          getAttribute: (k: string) => (k === 'content' ? content : null),
+          setAttribute: (k: string, v: string) => { if (k === 'content') content = v; },
+        };
+        return {
+          doc: {
+            defaultView: null,
+            querySelector: (sel: string) => (sel === 'meta[name="viewport"]' ? meta : null),
+          } as unknown as Document,
+          read: () => content,
+        };
+      };
+      const makeWin = (ios: boolean, mode: 'top' | 'subframe' | 'cross-origin' = 'top') => {
+        const w: Record<string, unknown> = {
+          CSS: { supports: (p: string, v: string) => ios && p === '-webkit-touch-callout' && v === 'none' },
+        };
+        if (mode === 'top') w['top'] = w;
+        else if (mode === 'subframe') w['top'] = {};
+        else Object.defineProperty(w, 'top', { get() { throw new Error('SecurityError'); } });
+        return w as unknown as Window;
+      };
+
+      // Top-level iOS WebKit: appends once, idempotent on repeat.
+      const ios = makeDoc('width=device-width, initial-scale=1, viewport-fit=cover');
+      assert.equal(sync(ios.doc, makeWin(true)), true);
+      assert.equal(ios.read(), 'width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1');
+      assert.equal(sync(ios.doc, makeWin(true)), false);
+      assert.equal(ios.read(), 'width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1');
+
+      // Trailing comma & empty content normalize cleanly; existing maximum-scale is preserved.
+      const trailing = makeDoc('width=device-width, ');
+      assert.equal(sync(trailing.doc, makeWin(true)), true);
+      assert.equal(trailing.read(), 'width=device-width, maximum-scale=1');
+      const empty = makeDoc('');
+      assert.equal(sync(empty.doc, makeWin(true)), true);
+      assert.equal(empty.read(), 'maximum-scale=1');
+      const existing = makeDoc('width=device-width, MAXIMUM-SCALE = 2');
+      assert.equal(sync(existing.doc, makeWin(true)), false);
+      assert.equal(existing.read(), 'width=device-width, MAXIMUM-SCALE = 2');
+
+      // Non-iOS (Android/desktop), missing meta, null window, subframes, and cross-origin frames stay untouched.
+      const desktop = makeDoc('width=device-width, initial-scale=1, viewport-fit=cover');
+      assert.equal(sync(desktop.doc, makeWin(false)), false);
+      assert.equal(sync(desktop.doc, null), false);
+      assert.equal(sync(desktop.doc, makeWin(true, 'subframe')), false);
+      assert.equal(sync(desktop.doc, makeWin(true, 'cross-origin')), false);
+      assert.equal(desktop.read(), 'width=device-width, initial-scale=1, viewport-fit=cover');
+      assert.equal(sync(makeDoc(null).doc, makeWin(true)), false);
+
+      // Static dist/shell.html stays uncapped for Android/desktop browsers.
+      const shellHtml = readFileSync(join(UI_DIR, 'dist', 'shell.html'), 'utf8');
+      assert.doesNotMatch(shellHtml, /maximum-scale\s*=|user-scalable\s*=\s*no/i);
+    } finally {
+      hook.deregister();
+      if (!hadHtml) delete g['HTMLElement'];
+    }
+  });
 });

@@ -5147,12 +5147,23 @@ _PLATFORM_BINARY_EXTS = frozenset({
     ".zip",
 })
 _PKG_SAFE_AREA_EXTS = frozenset({".css", ".ts", ".js"})
+_IOS_TYPOGRAPHY_EXTS = frozenset({".css", ".ts", ".js", ".html"})
 _DATA_IMP_HOST_RE = re.compile(r"data-imp-host", re.IGNORECASE)
 _DATASET_IMP_HOST_RE = re.compile(
     r"(?<![A-Za-z0-9_])dataset"
     r"(?:\s*(?:\?\.|\.)\s*impHost|\s*(?:\?\.)?\s*\[\s*['\"`]impHost)"
 )
 _RAW_SAFE_AREA_RE = re.compile(r"(?<![-\w])env\(\s*safe-area-inset-", re.I)
+_CSS_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_IOS_SUPPORTS_RE = re.compile(
+    r"@supports\b[^{;]*-webkit-touch-callout[^{;]*\{", re.I
+)
+_CSS_TYPOGRAPHY_DECL_RE = re.compile(
+    r"(?<![-\w])(font(?:-size|-family|-weight|-style|-stretch|-variant"
+    r"|-size-adjust)?|line-height|letter-spacing|word-spacing"
+    r"|--imp-(?:fs|font|lh)-[a-z0-9-]+|--imp-text-scale)\s*:",
+    re.I,
+)
 
 _IMP_HOST_CONSTANTS_REL = (
     "clients/mobile/ios/Sources/ImpromptuIOSCore/Constants.swift"
@@ -5261,15 +5272,51 @@ def _check_set_equal(
   ))
 
 
+def _find_ios_supports_typography_forks(text: str) -> list[tuple[int, str]]:
+  """Returns `(line, property)` for typography rules inside iOS `@supports`."""
+  cleaned = _CSS_BLOCK_COMMENT_RE.sub(
+      lambda m: "\n" * m.group(0).count("\n"), text
+  )
+  hits: list[tuple[int, str]] = []
+  n = len(cleaned)
+  for ms in _IOS_SUPPORTS_RE.finditer(cleaned):
+    body_start = ms.end()
+    depth = 1
+    i = body_start
+    quote = ""
+    while i < n and depth > 0:
+      ch = cleaned[i]
+      if quote:
+        if ch == "\\":
+          i += 2
+          continue
+        if ch == quote:
+          quote = ""
+      elif ch in ("'", '"'):
+        quote = ch
+      elif ch == "{":
+        depth += 1
+      elif ch == "}":
+        depth -= 1
+      i += 1
+    body_end = i - 1 if depth == 0 else n
+    for md in _CSS_TYPOGRAPHY_DECL_RE.finditer(cleaned, body_start, body_end):
+      ln = cleaned.count("\n", 0, md.start()) + 1
+      hits.append((ln, md.group(1).lower()))
+  return hits
+
+
 def scan_pwa_layout_locks(
     root: pathlib.Path,
 ) -> tuple[list[tuple[str, str, str]], int]:
-  """Enforces zero host layout forks and zero raw package safe-area insets.
+  """Enforces zero host layout/typography forks and zero raw safe-area insets.
 
   Scans non-test files (including ``dist/``) under ``clients/web/**`` and
   ``packages/*/ui/**`` for ``data-imp-host`` and ``dataset.impHost`` (dot,
-  optional-chain, or bracket form), and bans raw ``env(safe-area-inset-*)`` in
-  non-test ``packages/*/ui/**/*.{css,ts,js}``.
+  optional-chain, or bracket form), bans typography declarations inside
+  ``@supports (... -webkit-touch-callout ...)`` blocks in
+  ``*.{css,ts,js,html}``, and bans raw ``env(safe-area-inset-*)`` in non-test
+  ``packages/*/ui/**/*.{css,ts,js}``.
 
   Args:
     root: Repository root directory to scan.
@@ -5347,6 +5394,25 @@ def scan_pwa_layout_locks(
                 (
                     "forbidden raw `env(safe-area-inset-*)` in package UI"
                     " (max = 0; use canonical `var(--imp-inset-*)` tokens)"
+                ),
+            ))
+        if (
+            suffix in _IOS_TYPOGRAPHY_EXTS
+            and "-webkit-touch-callout" in low
+            and "@supports" in low
+        ):
+          for ln, prop in _find_ios_supports_typography_forks(text):
+            if rel is None:
+              rel = fp.relative_to(root).as_posix()
+            findings.append((
+                PLATFORM_PARITY_CAT,
+                f"{rel}:{ln}",
+                (
+                    f"forbidden iOS-only `{prop}` typography fork inside"
+                    " `@supports (-webkit-touch-callout)` (max = 0; keep"
+                    " canonical PWA `--imp-fs-*` tokens and prevent focus"
+                    " auto-zoom via `<imp-shell>` viewport +"
+                    " `ignoresViewportScaleLimits`)"
                 ),
             ))
   return findings, scanned

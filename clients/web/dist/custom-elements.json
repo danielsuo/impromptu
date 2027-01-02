@@ -12850,6 +12850,14 @@
           }
         },
         {
+          "kind": "js",
+          "name": "syncIosViewportFocusZoom",
+          "declaration": {
+            "name": "syncIosViewportFocusZoom",
+            "module": "ui/components/shell.js"
+          }
+        },
+        {
           "kind": "custom-element-definition",
           "name": "imp-shell",
           "declaration": {
