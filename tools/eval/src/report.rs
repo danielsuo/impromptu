@@ -58,7 +58,20 @@ fn agg_cand(candidate_id: &str, rows: &[&EvalRecord]) -> CandidateReport {
         mean_tokens_cached,
         mean_tokens_out,
         mean_cost_usd,
+        criteria: count_criteria(rows.iter().copied()),
     }
+}
+
+/// Passed and total trials for each named criterion, so one good score can't hide a bad one.
+pub(crate) fn count_criteria<'a>(
+    rows: impl Iterator<Item = &'a EvalRecord>,
+) -> BTreeMap<String, (usize, usize)> {
+    let mut counts = BTreeMap::<String, (usize, usize)>::new();
+    for c in rows.flat_map(|r| &r.criteria) {
+        let e = counts.entry(c.id.clone()).or_default();
+        (e.0, e.1) = (e.0 + usize::from(c.passed), e.1 + 1);
+    }
+    counts
 }
 
 pub(crate) fn summarize_records(records: &[EvalRecord]) -> Vec<CandidateReport> {
@@ -388,6 +401,14 @@ pub fn format_report(report: &EvalReport) -> String {
         let ks =
             report.by_kind.iter().map(|r| (format!("{}\t{}", r.kind, r.candidate_id), &r.report));
         cand_tbl(&mut out, &[col("KIND", false, 8), col("CANDIDATE", false, 18)], ks);
+    }
+    if report.candidates.iter().any(|r| !r.criteria.is_empty()) {
+        out.push('\n');
+        let rows = report.candidates.iter().flat_map(|r| {
+            r.criteria.iter().map(move |(id, (p, t))| format!("{id}\t{}\t{p}/{t}", r.candidate_id))
+        });
+        let cols = [col("CRITERION", false, 16), col("CANDIDATE", false, 16), col("PASS", true, 5)];
+        render_tsv(&mut out, &cols, rows);
     }
     if !report.per_task.is_empty() {
         out.push('\n');

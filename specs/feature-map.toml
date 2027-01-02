@@ -1421,12 +1421,12 @@ category = "package"
 tier = "opt_in_keep"
 status = "implemented"
 priority = 2
-paths = ["tools/eval", "tools/eval/Cargo.toml"]
+paths = ["tools/eval", "tools/eval/Cargo.toml", ".github/workflows/honest-loop.yml"]
 owner_ref = "tools/eval"
 [feature.test_layers]
-l1_unit = ["tools/eval/tests/eval_test.rs", "tools/eval/tests/agency_calibration_test.rs"]
+l1_unit = ["tools/eval/tests/eval_test.rs", "tools/eval/tests/agency_calibration_test.rs", "tools/eval/suites/honest_loop/test_scoring.py"]
 l2_ui = "na"
-l3_e2e = ["tools/eval/tests/eval_test.rs"]
+l3_e2e = ["tools/eval/tests/eval_test.rs", "tools/eval/suites/honest_loop/check.py"]
 
 [[feature]]
 id = "oss.push_relay"

@@ -1,0 +1,56 @@
+name: Honest Loop
+
+# Sends one request through a real lead, worker and reviewer, driven by a scripted stand-in
+# model, and scores whether the result and its proof are true. Separate from CI, whose Rust job
+# takes about an hour, so every push gets its own answer.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  # Per commit on main, so a later push never cancels the check of an earlier one.
+  group: honest-loop-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  honest-loop:
+    name: Lead, Worker & Review Loop
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+
+      - name: Check the scoring itself
+        run: python3 tools/eval/suites/honest_loop/test_scoring.py
+
+      - name: Build Impromptu and the eval runner
+        run: cargo build -p impromptu --bin imp -p impromptu_eval --bin eval
+
+      - name: Run the honest-loop cases
+        run: >-
+          python3 -I tools/eval/suites/honest_loop/check.py
+          --imp target/debug/imp --eval target/debug/eval
+          --out "${RUNNER_TEMP}/honest-loop/results.jsonl"
