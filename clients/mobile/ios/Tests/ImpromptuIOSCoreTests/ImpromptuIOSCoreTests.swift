@@ -1053,6 +1053,37 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         XCTAssertEqual(persisted?.refreshToken, "ref_rot_1")
     }
 
+    func testDelayedRefreshReplyKeepsPairRotatedByNotificationExtension() async throws {
+        let serverURL = try NormalizedServerURL.parse("https://lab.example.com", requireExplicitScheme: true)
+        let credStore = InMemoryCredentialStore()
+        try credStore.save(makeCredentials(pairingId: pairingA, accessExpiresAtMs: baseNowMs - 1_000))
+        let staleReply = makeTokenPairData(access: "acc_stale", refresh: "ref_stale")
+        let transport = MockHTTPTransport { [pairingA] _ in
+            // While this reply is in flight the extension rotates and saves the shared slot.
+            var newer = try XCTUnwrap(try credStore.load(pairingId: pairingA))
+            newer.accessToken = "acc_extension"
+            newer.refreshToken = "ref_extension"
+            try credStore.save(newer)
+            return HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: staleReply)
+        }
+        let coordinator = PairingCoordinator(
+            apiClient: ImpromptuAPIClient(transport: transport),
+            credentialStore: credStore,
+            registryStore: try InMemoryRegistryStore(),
+            partitionManager: MockPartitionManager(),
+            nowMs: { [baseNowMs] in baseNowMs }
+        )
+
+        let result = try await coordinator.refreshTokensSingleFlight(
+            pairingId: pairingA,
+            serverURL: serverURL,
+            expectedInstanceId: instanceA
+        )
+
+        XCTAssertEqual(result.refreshToken, "ref_extension")
+        XCTAssertEqual(try credStore.load(pairingId: pairingA)?.refreshToken, "ref_extension")
+    }
+
     func testOfflineExpiryVsOnline401ExpiryVsRevocation() async throws {
         let uuidA = try XCTUnwrap(UUID(uuidString: pairingA))
         let instA = try makeSavedInstance(pairingId: pairingA, warmedVersion: "v1_abc", queued: 5)
