@@ -17,6 +17,7 @@ use crate::edges::{is_non_post_node, is_valid_plugin_channel_name};
 use crate::store_util::{has_tag, read_node};
 use crate::task_shepherd::{is_scoped_pm_shepherd_node, ROLE_PM};
 use crate::tool_access_wait::{is_brokered_inbox_interaction_node, is_tool_access_request_node};
+use crate::edges::workflow::{is_valid_user_channel_name, strip_channel_prefix};
 use impromptu_core::StateFn;
 use impromptu_core::state::owned_agent_namespace_owner;
 use impromptu_core::state::{
@@ -155,6 +156,11 @@ pub(crate) fn actor_opt_outs(node: &Node) -> OptOutSet {
             };
             if let Some(norm) = normalize_scope(raw) {
                 out.scopes.insert(norm);
+            }
+            // `normalize_scope` folds user-created channels into `channel:main`; keep the real one too.
+            let name = strip_channel_prefix(raw.trim().trim_start_matches("node:"));
+            if is_valid_user_channel_name(&name) {
+                out.scopes.insert(format!("channel:{name}"));
             }
         }
     }

@@ -422,7 +422,7 @@ pub use role_pool::{
     is_live_detached_pool_child_pid, is_live_non_zombie_pid, is_live_pool_child_pid,
     is_role_pool_suppressed, is_scope_terminal_status, load_role_pool_control_state,
     normalize_pool_role, parse_role_pools_from_root, pool_principal_for_scope,
-    read_role_pools_snapshot, resolve_resume_target, resolve_role_pools, role_pool_resume_warning,
+    publish_role_pools, read_role_pools_snapshot, resolve_resume_target, resolve_role_pools, role_pool_resume_warning,
     role_pools_snapshot_json, role_slot_key, set_role_pool_model, set_role_pool_stopped,
     terminate_pool_child_pid, ModelTagTier, PoolSpawnRequest, ResolvedRolePool, RoleDispatchEntry,
     RolePoolConfig, RolePoolConfigError, RolePoolControlState, RolePoolDeleteUpdate,

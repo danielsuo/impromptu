@@ -4317,6 +4317,7 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
     const calls: Array<{ readonly method: string; readonly path: string; readonly body: unknown }> = [];
     let leadError = '';
     let bindingRev = 'rev-1';
+    let bindingExec = 'impromptu';
     const seenCommits = new Map<string, string>();
     const canon = (v: unknown): string => {
       if (v === null || typeof v !== 'object') return JSON.stringify(v);
@@ -4356,7 +4357,7 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
               return new Response(JSON.stringify({ result: { Node: { id, owner: 'human:alice', tags: ['agent_command', leadError ? 'status:failed' : 'status:succeeded'], body, version: 2, updated_at: 1000 } } }), { status: 200 });
             }
             if (id === 'flywheel_binding:b1') {
-              return new Response(JSON.stringify({ result: { Node: { id: 'flywheel_binding:b1', owner: 'agent:flywheel', tags: ['flywheel_binding', 'triage:pending'], body: { binding_id: 'b1', status: 'pending', title: 'Fix drift', revision: bindingRev }, version: 2, updated_at: 1000 } } }), { status: 200 });
+              return new Response(JSON.stringify({ result: { Node: { id: 'flywheel_binding:b1', owner: 'agent:flywheel', tags: ['flywheel_binding', 'triage:pending'], body: { binding_id: 'b1', status: 'pending', title: 'Fix drift', revision: bindingRev, executor: bindingExec }, version: 2, updated_at: 1000 } } }), { status: 200 });
             }
             if (id === 'task-99') {
               return new Response(JSON.stringify({ result: { Node: { id: 'task-99', owner: 'agent:tasks', tags: ['task', 'status:blocked'], body: { title: 'Blocked', status: 'blocked', priority: 1 }, version: 4, updated_at: 2000 } } }), { status: 200 });
@@ -4370,7 +4371,7 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
           assert.equal(q.include_out_edges, true);
           assert.equal(typeof q.tag, 'string');
           if (q.tag === 'flywheel_binding') {
-            return new Response(JSON.stringify({ result: { items: [{ node: { id: 'flywheel_binding:b1', owner: 'agent:flywheel', tags: ['flywheel_binding', 'triage:pending'], body: { binding_id: 'b1', status: 'pending', title: 'Fix drift', revision: bindingRev }, version: 2, updated_at: 1000 } }], exhausted: true } }), { status: 200 });
+            return new Response(JSON.stringify({ result: { items: [{ node: { id: 'flywheel_binding:b1', owner: 'agent:flywheel', tags: ['flywheel_binding', 'triage:pending'], body: { binding_id: 'b1', status: 'pending', title: 'Fix drift', revision: bindingRev, executor: bindingExec }, version: 2, updated_at: 1000 } }], exhausted: true } }), { status: 200 });
           }
           return new Response(JSON.stringify({ result: { items: [], exhausted: true } }), { status: 200 });
         }
@@ -4472,7 +4473,8 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
     assert.equal(okDefer?.status, 200);
     const deferCommit = calls.find((c) => c.path === '/stores/s1/api/v1/commit' && (c.body as { client_op_id?: string }).client_op_id === 'triage-ok-1');
     assert.equal(((deferCommit?.body as { preconditions?: Array<{ NodeVersion?: { expected?: number } }> })?.preconditions?.[0]?.NodeVersion?.expected), 2);
-    // Accept co-commits the binding write, so the handler must expect the bumped version.
+    // An external executor needs the lead's approval. Accept co-commits the binding write, so the handler must expect the bumped version.
+    bindingExec = 'jira';
     const okAccept = await fwOff.flywheelDirectFetch(dsClient, '/api/flywheel/triage/flywheel_binding%3Ab1/accept', {
       method: 'POST',
       body: JSON.stringify({ expected_revision: 'rev-2', client_op_id: 'triage-accept-1' }),
@@ -4480,7 +4482,7 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
     assert.equal(okAccept?.status, 200);
     const acceptOps = (calls.find((c) => c.path === '/stores/s1/api/v1/commit' && (c.body as { client_op_id?: string }).client_op_id === 'triage-accept-1')!.body as { ops: Array<Record<string, unknown>> }).ops;
     assert.equal(assignedTo(acceptOps), 'agent:lead');
-    const acceptCmd = acceptOps.map((o) => o['PutNode'] as { body?: Record<string, unknown> } | undefined).find((n) => n?.body?.['op'] === 'flywheel.triage');
+    const acceptCmd = acceptOps.map((o) => o['PutNode'] as { id: string; body?: Record<string, unknown> } | undefined).find((n) => n?.id.startsWith('cmd:'));
     assert.equal((acceptCmd?.body?.['params'] as Record<string, unknown>)['expected_version'], 3);
 
     // The lead refusing a committed command is a failure, and an accepted binding goes back to pending.
@@ -4495,8 +4497,8 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
     assert.deepEqual(revert.preconditions, [{ NodeVersion: { id: 'flywheel_binding:b1', expected: 3 } }]);
     assert.ok(revert.ops[0]!.PutNode.tags.includes('triage:pending'));
     for (const [path, body, want] of [
-      ['control', { action: 'pause_train', lane: 'promote', reason: 'r' }, 400],
-      ['health/findings', { action: 'accept' }, 400],
+      ['control', { action: 'sync_dag_edges', task_ids: ['task-99'] }, 400],
+      ['health/findings', { action: 'accept', suite_id: 's', fingerprints: ['f'], executor: 'jira' }, 400],
       ['health/run', {}, 400],
       // The dispatcher obeys the co-committed pause node whatever the lead says.
       ['control', { action: 'pause_dispatch', reason: 'r' }, 200],
@@ -4535,13 +4537,13 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
     assert.equal(hrCmd.body['door'], 'two_way');
     assert.deepEqual(hrCmd.body['params'], hrPayload);
 
-    const ftPayload = { fingerprint: 'fp-1', action: 'ack', reason: 'tracked', client_op_id: 'op-fw-ft-1' };
+    const ftPayload = { suite_id: 's', fingerprints: ['fp-1'], action: 'accept', executor: 'jira', reason: 'tracked', client_op_id: 'op-fw-ft-1' };
     const ftRes = await fwOff.flywheelDirectFetch(dsClient, '/api/flywheel/health/findings', {
       method: 'POST',
       body: JSON.stringify(ftPayload),
     });
     assert.equal(ftRes?.status, 200);
-    assert.deepEqual(await ftRes!.json(), { ok: true, head_seq: 88, receipt: { store_seq: 88 } });
+    assert.deepEqual(await ftRes!.json(), { ok: true, head_seq: 88, receipt: { store_seq: 88 }, deduped: false });
     const ftCommit = calls.find((c) => (c.body as { client_op_id?: string } | null)?.client_op_id === 'op-fw-ft-1')!;
     const ftCmd = ((ftCommit.body as { ops: Array<{ PutNode?: { id: string; body: Record<string, unknown> } }> }).ops)
       .map((o) => o.PutNode).find((p) => p?.id.startsWith('cmd:'))!;
@@ -4595,7 +4597,7 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
         : new Response(JSON.stringify({ ok: false, code: 'E_STORE_DOWN', error: 'down' }), { status: 503 }),
     } as unknown as Parameters<typeof fwOff.flywheelDirectFetch>[0];
     assert.equal((await fwOff.flywheelDirectFetch(failCommitClient, '/api/flywheel/health/run', { method: 'POST', body: '{}' }))?.status, 503);
-    assert.equal((await fwOff.flywheelDirectFetch(failCommitClient, '/api/flywheel/health/findings', { method: 'POST', body: '{}' }))?.status, 503);
+    assert.equal((await fwOff.flywheelDirectFetch(failCommitClient, '/api/flywheel/health/findings', { method: 'POST', body: '{"suite_id":"s","fingerprints":["f"],"action":"accept"}' }))?.status, 404);
     assert.equal((await fwOff.flywheelDirectFetch(failCommitClient, '/api/tasks/task-99/decide', { method: 'POST', body: '{"decision":"reject"}' }))?.status, 503);
 
     // 8. flywheel_glance_render.ts re-export shim preserves flywheel_render.ts entrypoint contract.
@@ -5069,6 +5071,142 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
     r1.emitParams({ view: 'chat' });
     assert.ok(r1.closed > closedBefore, 'leaving standalone Flywheel must deactivate via ctx.params');
     r1.abort();
+  });
+
+  // In-memory Direct-Store that applies CAS commits as human:alice.
+  const mkFwStore = async () => {
+    const fwOff = await import('../flywheel_offline.ts');
+    type N = { id: string; owner: string; tags: string[]; body: Record<string, unknown>; version: number; updated_at: number };
+    const nodes = new Map<string, N>();
+    const events: Array<{ kind: string; target: string; payload: Record<string, unknown> }> = [];
+    const put = (id: string, tags: string[], body: Record<string, unknown>): void => {
+      nodes.set(id, { id, owner: 'agent:flywheel', tags, body, version: (nodes.get(id)?.version ?? 0) + 1, updated_at: 1 });
+    };
+    const json = (b: unknown, status = 200): Response => new Response(JSON.stringify(b), { status });
+    const client = {
+      baseUrl: '',
+      directStore: { mode: 'direct' as const, storeBaseUrl: '/stores/s1', storeId: 's1', principal: 'human:alice' },
+      async fetch(u: string, init?: RequestInit): Promise<Response> {
+        const b = JSON.parse(String(init?.body ?? '{}')) as Record<string, never>;
+        if (u.endsWith('/read')) return json({ result: { Node: nodes.get((b['read'] as { Node: { id: string } }).Node.id) ?? null } });
+        if (u.endsWith('/query')) {
+          const q = b['query'] as { tag: string; require_tags?: string[] };
+          return json({ result: { items: [...nodes.values()].filter((n) => [q.tag, ...(q.require_tags ?? [])].every((t) => n.tags.includes(t))).map((node) => ({ node, out_edges: [] })), exhausted: true } });
+        }
+        for (const { NodeVersion: p } of b['preconditions'] as Array<{ NodeVersion: { id: string; expected: number } }>) {
+          if ((nodes.get(p.id)?.version ?? 0) !== p.expected) return json({ ok: false, error: `stale ${p.id}` }, 409);
+        }
+        for (const op of b['ops'] as Array<{ PutNode?: N; EmitEvent?: (typeof events)[number] }>) {
+          if (op.PutNode) put(op.PutNode.id, op.PutNode.tags, op.PutNode.body);
+          if (op.EmitEvent) events.push(op.EmitEvent);
+          assert.ok(!op.PutNode?.id.startsWith('cmd:'), 'nothing is handed to the lead');
+        }
+        return json({ ok: true, head_seq: 50 });
+      },
+    } as unknown as Parameters<typeof fwOff.flywheelDirectFetch>[0];
+    const call = async (path: string, body: Record<string, unknown>): Promise<{ status: number; data: Record<string, unknown> }> => {
+      const res = await fwOff.flywheelDirectFetch(client, `/api/flywheel/${path}`, { method: 'POST', body: JSON.stringify(body) });
+      return { status: res!.status, data: await res!.json() as Record<string, unknown> };
+    };
+    return { nodes, events, put, call };
+  };
+
+  it('saves triage, train, breaker and unpark changes as the signed-in human', async () => {
+    const { createHash } = await import('node:crypto');
+    const st = await mkFwStore();
+    const id = 'flywheel_binding:b1';
+    const body = {
+      binding_id: id, source_name: 'issues', source_item_id: '7', revision_fingerprint: 'rev-1', execution_phase: 'awaiting_triage',
+      triage_state: { state: 'pending' }, executor_name: 'impromptu', metadata: { missing_execution_id: 'x' }, verdict: 'deferred',
+    };
+    st.put(id, ['flywheel_binding', 'triage:pending'], body);
+    const target = `fw_target:${createHash('sha256').update(id).digest('hex').slice(0, 16)}`;
+    st.put('dec1', [target, 'inbox', 'decision:v1', 'status:pending', 'attention:now'], { target_ref: id, status: 'pending', decision_status: 'open' });
+    const triage = (action: string, extra: Record<string, unknown> = {}) =>
+      st.call(`triage/${encodeURIComponent(id)}/${action}`, { expected_revision: 'rev-1', ...extra });
+    const cur = () => st.nodes.get(id)!;
+
+    assert.equal((await triage('accept', { expected_revision: 'old' })).status, 409);
+    assert.equal((await triage('accept', { expected_revision: '' })).status, 400);
+    assert.equal(cur().version, 1);
+    assert.equal((await triage('accept', { reason: 'go' })).status, 200);
+    const accepted = cur().body['triage_state'] as Record<string, unknown>;
+    assert.deepEqual([accepted['state'], accepted['accepted_by'], accepted['accepted_revision']], ['accepted', 'human:alice', 'rev-1']);
+    assert.deepEqual(cur().tags, ['flywheel_binding', 'source:issues', 'triage:queued_for_intake', 'phase:awaiting_triage', 'executor:impromptu']);
+    assert.deepEqual(cur().body['metadata'], {});
+    assert.ok(cur().body['intake_error'] && !('verdict' in cur().body));
+    assert.deepEqual([st.nodes.get('dec1')!.body['decision_status'], st.nodes.get('dec1')!.tags.includes('status:cancelled')], ['cancelled', true]);
+    assert.deepEqual(st.events.map((e) => e.kind), ['trace.flywheel_triage', 'decision.closed']);
+    assert.equal((await triage('accept')).status, 200);
+    assert.equal(cur().version, 2, 'accepting twice changes nothing');
+
+    assert.equal((await triage('reopen')).status, 200);
+    assert.ok(cur().tags.includes('triage:pending'));
+    const until = Date.now() + 60_000;
+    assert.equal((await triage('defer', { until_ms: until })).status, 200);
+    assert.equal(cur().body['snoozed_until_ms'], until);
+    assert.equal((await triage('defer', { until_ms: Date.now() + 400 * 86_400_000 })).status, 400);
+    assert.equal((await triage('reject', { reason: 'no' })).status, 200);
+    assert.deepEqual([cur().body['execution_phase'], 'snoozed_until_ms' in cur().body], ['cancelled', false]);
+    assert.equal((cur().body['triage_audit'] as unknown[]).length, 4);
+    st.put(id, [], { ...body, triage_state: { state: 'accepted', accepted_revision: 'rev-1' }, execution_id: 'task-9' });
+    assert.equal((await triage('reopen')).status, 409, 'work already started');
+
+    const train = 'state:store:flywheel.merge_train.state';
+    st.put(train, ['state', 'flywheel'], { next_batch_seq: 9, control_seq: 4 });
+    assert.equal((await st.call('control', { action: 'pause_train', lane: 'submit', reason: 'r' })).status, 200);
+    const paused = st.nodes.get(train)!.body;
+    assert.deepEqual([paused['paused'], paused['paused_by'], paused['pause_reason'], paused['control_seq'], paused['next_batch_seq']], [true, 'human:alice', 'r', 5, 9]);
+    assert.equal((await st.call('control', { action: 'kick_train', lane: 'submit' })).status, 409);
+    assert.equal((await st.call('control', { action: 'resume_train', lane: 'both' })).status, 200);
+    assert.ok(!('paused' in st.nodes.get(train)!.body));
+    assert.equal((await st.call('control', { action: 'pause_train' })).status, 400);
+
+    assert.equal((await st.call('control', { action: 'reset_breaker' })).status, 400, 'needs confirmation');
+    assert.equal((await st.call('control', { action: 'reset_breaker', confirmed: true })).status, 200);
+    assert.equal(st.nodes.get('policy:swarm.task_dispatch.pause')!.body['reset_circuit'], true);
+
+    st.put('state:store:swarm.task_dispatch.state', [], { tasks: { t1: { parked: true, last_unpark_epoch: 4 } } });
+    st.put('state:agent:lead:swarm.task_dispatch.state', [], { tasks: { t1: { parked: true, last_unpark_epoch: 6 } } });
+    st.put('t1', ['task', 'status:blocked', 'parked', 'circuit-open'], { status: 'blocked', parked_reason: 'x', blocked_kind: 'parked', blocked_reason: 'x' });
+    st.put('t2', ['task', 'status:todo'], { status: 'todo' });
+    const un = await st.call('control', { action: 'unpark_all', task_ids: ['t1', 't2'] });
+    assert.equal(un.status, 409);
+    assert.match(String(un.data['error']), /Unparked 1 of 2 tasks.*not parked/);
+    const t1 = st.nodes.get('t1')!;
+    assert.deepEqual([t1.tags, t1.body['unpark_epoch'], t1.body['unpark_by'], 'parked_reason' in t1.body], [['task', 'status:todo'], 7, 'human:alice', false]);
+  });
+
+  it('saves health findings as the same bindings the server makes', async () => {
+    const fixture = JSON.parse(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'tests', 'fixtures', 'health_finding_bindings.json'), 'utf8')) as {
+      snapshot: Record<string, unknown>; cases: Array<{ fingerprints: string[]; binding: Record<string, unknown> }>;
+    };
+    const snapId = 'flywheel_health_snapshot:arch';
+    const mk = async () => {
+      const st = await mkFwStore();
+      st.put(snapId, ['flywheel_health_snapshot', 'suite:arch'], structuredClone(fixture.snapshot));
+      const find = (action: string, fingerprints: string[], extra: Record<string, unknown> = {}) =>
+        st.call('health/findings', { suite_id: 'arch', action, fingerprints, ...extra });
+      return { st, find };
+    };
+    for (const c of fixture.cases) {
+      const { st, find } = await mk();
+      assert.equal((await find('accept', c.fingerprints)).status, 200);
+      const made = [...st.nodes.values()].find((n) => n.tags.includes('flywheel_binding'))!;
+      const got = { ...made.body };
+      for (const k of ['created_at_ms', 'updated_at_ms', 'triage_state', 'triage_audit']) delete got[k];
+      assert.deepEqual(got, c.binding);
+      const linked = (st.nodes.get(snapId)!.body['open_violations'] as Array<Record<string, unknown>>).filter((v) => v['binding_id'] === made.id);
+      assert.deepEqual(linked.map((v) => v['fingerprint']).sort(), [...c.fingerprints].sort());
+    }
+    const { st, find } = await mk();
+    assert.equal((await find('accept', ['fp-1', 'fp-2'])).status, 200);
+    const count = st.nodes.size;
+    assert.equal((await find('reject', ['fp-1'])).status, 409, 'part of a group');
+    assert.equal((await find('defer', ['fp-1', 'fp-2'], { until_ms: Date.now() + 60_000 })).status, 200);
+    assert.equal(st.nodes.size, count, 'the existing binding is reused');
+    assert.equal((await find('accept', ['gone'])).status, 404);
+    assert.equal((await find('accept', ['fp-3'], { expected_version: 1 })).status, 409);
   });
 
   it('task-7478: flywheel.view.json attention excludes terminal phases and direct-store honors snoozed_until_ms + flywheel.triage/task.snooze', async () => {

@@ -2598,6 +2598,7 @@ impl Plugin for ActorBridge {
                             }
                         }
                         if let Some(ref td_cfg) = ab_bg.task_dispatch {
+                            ab_bg.spawn_role_pools_publisher(td_cfg, stop.clone());
                             if td_cfg.enabled {
                                 let ab_td = ab_bg.clone();
                                 let td_cfg = td_cfg.clone();

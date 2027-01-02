@@ -14,6 +14,7 @@ import {
   dsStrOf,
   v1Post,
   v1QueryNodes,
+  v1TableQuery,
 } from './swarm_direct.js';
 
 export const HOST_CMD_ASSIGNEE = 'agent:lead';
@@ -122,7 +123,8 @@ const CAS_ATTEMPTS = 4;
 /**
  * Renames a user channel (`rename` set) or deletes it into `main`, moving its messages and tasks in the
  * same commit. Runs as the signed-in human: only a Store Owner may write `user_channel` nodes.
- * Agents own their subscriptions, so those can't be moved here and are counted in `kept_subscriptions`.
+ * Agents own their subscriptions, so those stay on the old name: `previous_names` lets the wake router
+ * keep honouring them.
  */
 export async function commitChannelMove(
   client: DsClient,
@@ -194,6 +196,7 @@ export async function commitChannelMove(
       if (rename) ops.push({ PutEdge: { src: io.principal, dst: `node:${newTag}`, kind: 'subscribes' } });
       ops.push({ DeleteEdge: { src: io.principal, dst: `node:${oldTag}`, kind: 'subscribes' } });
     }
+    const prevNames = (Array.isArray(ch.body['previous_names']) ? ch.body['previous_names'] : []).filter((p) => dsIsRec(p) && p['name'] !== target);
     const nextBody = {
       ...ch.body,
       name: target,
@@ -202,12 +205,27 @@ export async function commitChannelMove(
       updated_at: io.tsMs,
       renamed_from: id,
       renamed_at: io.tsMs,
+      previous_names: [...prevNames, { name: id, until_ms: io.tsMs }],
     };
     if (rename) {
       pre.push({ NodeVersion: { id: newTag, expected: 0 } });
       ops.unshift({ PutNode: { id: newTag, tags: [...ch.tags.filter((t) => t !== oldTag), newTag], body: nextBody } });
+      // Carry the read position over, or the whole history would show as unread. Best effort: not worth failing a rename.
+      const marks = await v1TableQuery(client, ds, 'ui_read_markers', io.signal, 200);
+      const markerPk = (scope: string): string => `rm:${new TextEncoder().encode(io.principal).byteLength}:${io.principal}:${scope}`;
+      const readSeq = marks.rows.find((m) => dsStrOf(m['id']) === markerPk(oldTag))?.['last_read_seq'];
+      if (typeof readSeq === 'number') {
+        ops.push({
+          TablePut: {
+            table: 'ui_read_markers',
+            pk: { Text: markerPk(newTag) },
+            values: { id: { Text: markerPk(newTag) }, principal: { Text: io.principal }, scope_key: { Text: newTag }, last_read_seq: { Int: readSeq } },
+            silent: true,
+          },
+        });
+      }
     }
-    const subCount = mine ? 1 : 0;
+    const subCount = subscribers.length;
     ops.push({ DeleteNode: { id: oldTag } }, {
       EmitEvent: rename
         ? { kind: 'channel.renamed', target: `node:${newTag}`, payload: { from: id, channel: target, description: nextBody.description, migrated_messages: messages, migrated_tasks: tasks, migrated_subscriptions: subCount } }
@@ -222,7 +240,7 @@ export async function commitChannelMove(
     if (resp.status === 409 && attempt < CAS_ATTEMPTS) continue;
     if (!resp.ok) return auxJson(resp.status, data);
     const seq = dsNumOf(data['head_seq'], 0);
-    const common = { ok: true, seq, head_seq: seq, kept_subscriptions: subscribers.length - subCount };
+    const common = { ok: true, seq, head_seq: seq };
     return auxJson(200, rename
       ? { ...common, previous_id: id, renamed: true, changed: true, migrated_messages: messages, migrated_tasks: tasks, migrated_subscriptions: subCount, channel: { ...nextBody, id: target, source: 'user', editable: true, version: 1 } }
       : { ...common, id, deleted: true, moved_messages: messages, moved_tasks: tasks, removed_subscriptions: subCount });

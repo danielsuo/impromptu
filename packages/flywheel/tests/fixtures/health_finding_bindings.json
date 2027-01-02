@@ -1,0 +1,273 @@
+{
+  "snapshot": {
+    "suite_id": "arch",
+    "kind": "static",
+    "gate": "triage",
+    "last_status": "fail",
+    "last_revision": "abc123",
+    "open_violations": [
+      {
+        "fingerprint": "fp-2",
+        "gate_id": "G1",
+        "severity": "warning",
+        "summary": "Second – problem",
+        "path": "src/b.rs",
+        "line": 7,
+        "detail": "More",
+        "first_seen_ms": 1,
+        "last_seen_ms": 2,
+        "occurrence": 3
+      },
+      {
+        "fingerprint": "fp-1",
+        "gate_id": "G1",
+        "severity": "error",
+        "summary": " First problem ",
+        "path": "src/a.rs",
+        "first_seen_ms": 1,
+        "last_seen_ms": 2,
+        "occurrence": 1
+      },
+      {
+        "fingerprint": "fp-3",
+        "gate_id": "G2",
+        "severity": "info",
+        "summary": "Slow",
+        "path": "store.db:tasks+usage_events",
+        "line": 4,
+        "detail": "Only one",
+        "first_seen_ms": 1,
+        "last_seen_ms": 2,
+        "occurrence": 1
+      },
+      {
+        "fingerprint": "fp-4",
+        "gate_id": "G2",
+        "severity": "info",
+        "summary": "No path",
+        "first_seen_ms": 1,
+        "last_seen_ms": 2,
+        "occurrence": 1
+      }
+    ],
+    "last_run_at_ms": 2,
+    "ratchet_ok": true
+  },
+  "cases": [
+    {
+      "fingerprints": [
+        "fp-2",
+        "fp-1"
+      ],
+      "binding": {
+        "binding_id": "flywheel_binding:3314d577ccae6f08b10db81a",
+        "source_name": "health:arch",
+        "source_item_id": "arch:finding:fd5f0a491f6d2a9b:occ-3",
+        "dedup_key": "health:arch:finding:fd5f0a491f6d2a9b",
+        "item_kind": {
+          "custom": "health_finding"
+        },
+        "author": "health:arch",
+        "trusted_author": true,
+        "title": "[health:arch/G1] 2 error findings across 2 files: First problem",
+        "body": "Suite: `arch` (static)\nGate: `G1`\nSeverity: `error`\nFindings: `2` (occurrence #3)\n\n- `src/a.rs` — First problem (`fp-1`)\n- `src/b.rs:7` — Second – problem (`fp-2`)\n  Detail: More",
+        "labels": [
+          "health",
+          "suite:arch",
+          "gate:G1",
+          "severity:error"
+        ],
+        "file_scopes": [
+          "src/a.rs",
+          "src/b.rs"
+        ],
+        "priority": 1,
+        "revision_fingerprint": "sha256:36e60d87f37f5dac27acb471",
+        "head_sha": "abc123",
+        "snapshot_id": "flywheel_health_snapshot:arch",
+        "metadata": {
+          "health_suite_id": "arch",
+          "health_kind": "static",
+          "gate_id": "G1",
+          "rule_id": "G1",
+          "finding_count": 2,
+          "fingerprint": "fp-1",
+          "fingerprints": [
+            "fp-1",
+            "fp-2"
+          ],
+          "occurrence": 3,
+          "severity": "error",
+          "path": "src/a.rs",
+          "detail": null,
+          "line": null,
+          "materialized_from_findings": true
+        },
+        "pending_oss_commit": false,
+        "landed_reported": false,
+        "intake_error": "awaiting executor intake to create a linked task",
+        "execution_phase": "awaiting_triage",
+        "progress_comment_key": "fw-progress:health:arch:arch:finding:fd5f0a491f6d2a9b:occ-3"
+      }
+    },
+    {
+      "fingerprints": [
+        "fp-3"
+      ],
+      "binding": {
+        "binding_id": "flywheel_binding:595cb9aa2b8970b2e8279de1",
+        "source_name": "health:arch",
+        "source_item_id": "arch:finding:eed3ba855043012f:occ-1",
+        "dedup_key": "health:arch:finding:eed3ba855043012f",
+        "item_kind": {
+          "custom": "health_finding"
+        },
+        "author": "health:arch",
+        "trusted_author": true,
+        "title": "[health:arch/G2] Slow (Store · tasks & usage:4)",
+        "body": "Suite: `arch` (static)\nGate: `G2`\nSeverity: `info`\nFindings: `1` (occurrence #1)\n\n- `store.db:tasks+usage_events:4` — Slow (`fp-3`)\n  Detail: Only one",
+        "labels": [
+          "health",
+          "suite:arch",
+          "gate:G2",
+          "severity:info"
+        ],
+        "file_scopes": [
+          "store.db:tasks+usage_events"
+        ],
+        "priority": 3,
+        "revision_fingerprint": "sha256:4e095ae360d04a4cea446153",
+        "head_sha": "abc123",
+        "snapshot_id": "flywheel_health_snapshot:arch",
+        "metadata": {
+          "health_suite_id": "arch",
+          "health_kind": "static",
+          "gate_id": "G2",
+          "rule_id": "G2",
+          "finding_count": 1,
+          "fingerprint": "fp-3",
+          "fingerprints": [
+            "fp-3"
+          ],
+          "occurrence": 1,
+          "severity": "info",
+          "path": "store.db:tasks+usage_events",
+          "detail": "Only one",
+          "line": 4,
+          "materialized_from_findings": true
+        },
+        "pending_oss_commit": false,
+        "landed_reported": false,
+        "intake_error": "awaiting executor intake to create a linked task",
+        "execution_phase": "awaiting_triage",
+        "progress_comment_key": "fw-progress:health:arch:arch:finding:eed3ba855043012f:occ-1"
+      }
+    },
+    {
+      "fingerprints": [
+        "fp-4"
+      ],
+      "binding": {
+        "binding_id": "flywheel_binding:bdc4061bf8e66f82d79f3d12",
+        "source_name": "health:arch",
+        "source_item_id": "arch:finding:d32d069e15eef8d1:occ-1",
+        "dedup_key": "health:arch:finding:d32d069e15eef8d1",
+        "item_kind": {
+          "custom": "health_finding"
+        },
+        "author": "health:arch",
+        "trusted_author": true,
+        "title": "[health:arch/G2] No path",
+        "body": "Suite: `arch` (static)\nGate: `G2`\nSeverity: `info`\nFindings: `1` (occurrence #1)\n\n- No path (`fp-4`)",
+        "labels": [
+          "health",
+          "suite:arch",
+          "gate:G2",
+          "severity:info"
+        ],
+        "priority": 3,
+        "revision_fingerprint": "sha256:b903e7a922d87e90bd0f7675",
+        "head_sha": "abc123",
+        "snapshot_id": "flywheel_health_snapshot:arch",
+        "metadata": {
+          "health_suite_id": "arch",
+          "health_kind": "static",
+          "gate_id": "G2",
+          "rule_id": "G2",
+          "finding_count": 1,
+          "fingerprint": "fp-4",
+          "fingerprints": [
+            "fp-4"
+          ],
+          "occurrence": 1,
+          "severity": "info",
+          "path": "",
+          "detail": null,
+          "line": null,
+          "materialized_from_findings": true
+        },
+        "pending_oss_commit": false,
+        "landed_reported": false,
+        "intake_error": "awaiting executor intake to create a linked task",
+        "execution_phase": "awaiting_triage",
+        "progress_comment_key": "fw-progress:health:arch:arch:finding:d32d069e15eef8d1:occ-1"
+      }
+    },
+    {
+      "fingerprints": [
+        "fp-1",
+        "fp-3"
+      ],
+      "binding": {
+        "binding_id": "flywheel_binding:991ee165a30d603b68e3ddff",
+        "source_name": "health:arch",
+        "source_item_id": "arch:finding:7df2c0b9ab69eff0:occ-1",
+        "dedup_key": "health:arch:finding:7df2c0b9ab69eff0",
+        "item_kind": {
+          "custom": "health_finding"
+        },
+        "author": "health:arch",
+        "trusted_author": true,
+        "title": "[health:arch/finding] 2 error findings across 2 files: First problem",
+        "body": "Suite: `arch` (static)\nGate: `finding`\nSeverity: `error`\nFindings: `2` (occurrence #1)\n\n- `src/a.rs` — First problem (`fp-1`)\n- `store.db:tasks+usage_events:4` — Slow (`fp-3`)\n  Detail: Only one",
+        "labels": [
+          "health",
+          "suite:arch",
+          "gate:finding",
+          "severity:error"
+        ],
+        "file_scopes": [
+          "src/a.rs",
+          "store.db:tasks+usage_events"
+        ],
+        "priority": 1,
+        "revision_fingerprint": "sha256:d6f60bf9764364f9568e5fd9",
+        "head_sha": "abc123",
+        "snapshot_id": "flywheel_health_snapshot:arch",
+        "metadata": {
+          "health_suite_id": "arch",
+          "health_kind": "static",
+          "gate_id": "finding",
+          "rule_id": "finding",
+          "finding_count": 2,
+          "fingerprint": "fp-1",
+          "fingerprints": [
+            "fp-1",
+            "fp-3"
+          ],
+          "occurrence": 1,
+          "severity": "error",
+          "path": "src/a.rs",
+          "detail": null,
+          "line": null,
+          "materialized_from_findings": true
+        },
+        "pending_oss_commit": false,
+        "landed_reported": false,
+        "intake_error": "awaiting executor intake to create a linked task",
+        "execution_phase": "awaiting_triage",
+        "progress_comment_key": "fw-progress:health:arch:arch:finding:7df2c0b9ab69eff0:occ-1"
+      }
+    }
+  ]
+}

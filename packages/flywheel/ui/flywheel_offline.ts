@@ -2,6 +2,7 @@ import { type CommandCommitTransport, type ProtocolVerbTransport, awaitCommandRe
 import type { ImpClient } from '@imp/core/host/client';
 import type { CommitOp, JsonObject, OutboxEntry, Precondition } from '@imp/core/idb';
 import type { TransportCommitResult } from '@imp/core/state';
+import type { FwWriteIo, FwWriteResult } from './flywheel_writes.js';
 import {
   resolveFlywheelVerdict,
   summarizeHealthOverview,
@@ -1068,6 +1069,53 @@ export async function flywheelDirectGet(
   return { status: 404, ok: false, etag: null, sentEtag: null, body: { ok: false, code: 'E_DIRECT_STORE_UNSUPPORTED_ROUTE', error: `Unsupported Direct-Store GET ${path}` }, fallback: null };
 }
 
+/** Runs one of the Store-only changes in `flywheel_writes.ts` as the signed-in human. */
+async function runFwWrite(
+  client: Pick<ImpClient, 'fetch'> & { readonly baseUrl?: string },
+  ds: FlywheelResolvedDirectStore,
+  clientOpId: string,
+  sig: AbortSignal | undefined,
+  write: (mod: typeof import('./flywheel_writes.js'), io: FwWriteIo) => Promise<FwWriteResult | null>,
+): Promise<FwCallOutcome | null> {
+  const mod = await import('./flywheel_writes.js');
+  const pr = await resolveFwPrincipal(client, ds, sig);
+  if (!pr.principal) return { resp: pr.errResp!, data: pr.errData! };
+  const checked = <T extends { readonly resp: Response; readonly data: Record<string, unknown> }>(r: T): T => {
+    if (!r.resp.ok) throw new mod.FwWriteError(r.resp.status, strOf(r.data['code'], 'E_READ'), strOf(r.data['error'], `HTTP ${r.resp.status}`));
+    return r;
+  };
+  try {
+    const out = await write(mod, {
+      principal: pr.principal,
+      nowMs: (await opMetaFor(clientOpId)).tsMs,
+      clientOpId,
+      readNode: async (id) => checked(await v1ReadNode(client, ds, id, sig)).node,
+      queryNodes: async (tags) => checked(await v1QueryNodes(client, ds, tags, sig)).nodes,
+      commit: async (preconditions, ops, suffix = '') => {
+        const { resp, data } = await v1Call(client, ds, 'commit', { preconditions, ops, client_op_id: `${clientOpId}${suffix}` }, sig);
+        return { status: resp.status, data };
+      },
+    });
+    return out && { resp: jsonResp(out.status, out.data), data: out.data };
+  } catch (err: unknown) {
+    if (!(err instanceof mod.FwWriteError)) throw err;
+    return { resp: jsonResp(err.status, err.data), data: err.data };
+  }
+}
+
+const fwReceipt = ({ resp, data }: FwCallOutcome): Response => {
+  const headSeq = numOf(data['head_seq'], 0);
+  return resp.ok
+    ? jsonResp(200, { ok: true, head_seq: headSeq, receipt: { store_seq: headSeq }, deduped: data['deduped'] === true })
+    : jsonResp(resp.status, data);
+};
+
+/** An external executor spends outside Impromptu, so those go through the lead's one-way approval. */
+const isExternalBinding = (b: Record<string, unknown>): boolean => {
+  const exec = (strOf(b['executor']) || strOf(b['executor_name'])).trim().toLowerCase();
+  return Boolean(b['external']) || (exec !== '' && exec !== 'impromptu');
+};
+
 async function commitTriageNode(
   client: Pick<ImpClient, 'fetch'> & { readonly baseUrl?: string },
   ds: FlywheelResolvedDirectStore,
@@ -1080,6 +1128,12 @@ async function commitTriageNode(
   const rd = await v1ReadNode(client, ds, bindingId, sig);
   if (!rd.resp.ok) return { resp: rd.resp, data: rd.data };
   if (!rd.node) return { resp: jsonResp(404, { error: `Binding '${bindingId}' not found` }), data: { error: `Binding '${bindingId}' not found` } };
+  const isExternal = isExternalBinding(rd.node.body);
+  const needsCmd = (action === 'accept' || action === 'reject') && isExternal;
+  const node = rd.node;
+  if (!needsCmd && !payload['executor'] && isRec(node.body['triage_state'])) {
+    return (await runFwWrite(client, ds, clientOpId, sig, (mod, io) => mod.writeTriage(io, node, action, payload)))!;
+  }
   const expRev = strOf(payload['expected_revision']).trim();
   const curRev = bindingRevFromNode(rd.node).trim();
   if (expRev && curRev && expRev !== curRev) {
@@ -1103,9 +1157,7 @@ async function commitTriageNode(
     ...(action === 'reopen' ? { snoozed_until_ms: null, deferred_until_ms: null } : {}),
   };
   const putOp = { PutNode: { id: rd.node.id, tags: nextTags, body: nextBody } };
-  const isExternal = Boolean(rd.node.body['external']) || (strOf(rd.node.body['executor']) && strOf(rd.node.body['executor']) !== 'impromptu');
-  const needsCmd = action === 'accept' || (action === 'reject' && isExternal);
-  const door: 'two_way' | 'one_way' = needsCmd && isExternal ? 'one_way' : 'two_way';
+  const door: 'two_way' | 'one_way' = needsCmd ? 'one_way' : 'two_way';
   let normPrincipal = '';
   if (door === 'one_way') {
     const pr = await resolveFwPrincipal(client, ds, sig);
@@ -1163,6 +1215,8 @@ export async function flywheelDirectMutate(
 
   if (path === '/api/flywheel/control') {
     const action = strOf(payload['action']).trim();
+    const written = await runFwWrite(client, ds, clientOpId, sig, (mod, io) => mod.writeControl(io, payload));
+    if (written) return fwReceipt(written);
     const door = action === 'kick_train' || action === 'archive_retired_suite' ? 'one_way' : 'two_way';
     const extraOps: Record<string, unknown>[] = [];
     // The dispatcher reads this node directly, so committing it is the pause itself.
@@ -1220,9 +1274,11 @@ export async function flywheelDirectMutate(
   }
 
   if (path === '/api/flywheel/health/findings') {
-    const { resp, data } = await dispatchFwCommand(client, ds, 'flywheel.health.finding_triage', 'two_way', payload, clientOpId, [], [], sig);
-    const headSeq = numOf(data['head_seq'], 0);
-    return resp.ok ? jsonResp(200, { ok: true, head_seq: headSeq, receipt: { store_seq: headSeq } }) : jsonResp(resp.status, data);
+    const written = await runFwWrite(client, ds, clientOpId, sig, async (mod, io) => {
+      const out = await mod.writeHealthFindings(io, payload, isExternalBinding);
+      return out === 'external' ? null : out;
+    });
+    return fwReceipt(written ?? await dispatchFwCommand(client, ds, 'flywheel.health.finding_triage', 'two_way', payload, clientOpId, [], [], sig));
   }
 
   if (path.startsWith('/api/flywheel/triage/')) {

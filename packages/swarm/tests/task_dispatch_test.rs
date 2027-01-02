@@ -5678,6 +5678,49 @@ fn seed_ledger(store: &Store, principal: &str, ledger: &DispatchLedger) {
 
 
 
+#[test]
+fn published_role_pools_follow_the_config_and_hide_command_arguments() {
+    use impromptu_swarm::publish_role_pools;
+    let root = TempDir::new().unwrap();
+    let cfg = root.path().join("swarm.toml");
+    let write = |enabled: bool, pools: &str| {
+        std::fs::write(&cfg, format!("[swarm.task_dispatch]\nenabled = {enabled}\n{pools}")).unwrap()
+    };
+    let auditor = "[swarm.pools.auditor]\nlifecycle = \"oneshot\"\nscope = \"thread\"\ncommand = [\"/bin/audit\", \"--token\", \"s3cret\"]\n";
+    let store = open_memory_store_with_swarm();
+    let lead = Caller::new("agent:lead");
+    let publish = || publish_role_pools(&store, &lead, Some(&cfg), Some("agent:lead"), 20_000).unwrap();
+    let read = || store.node_get("state:agent:lead:swarm.role_pools").unwrap();
+    let roles = || -> Vec<String> {
+        let node = read().unwrap();
+        let pools = node.body["pools"].as_array().unwrap().clone();
+        pools.iter().map(|p| p["role"].as_str().unwrap().to_string()).collect()
+    };
+
+    write(false, auditor);
+    assert!(!publish(), "nothing to publish while dispatch is off");
+    assert!(read().is_none());
+
+    write(true, auditor);
+    assert!(publish());
+    assert!(!publish(), "an unchanged snapshot is not written again");
+    assert!(roles().contains(&"auditor".to_string()));
+    let node = read().unwrap();
+    assert_eq!(node.body["enabled"], json!(true));
+    assert!(node.tags.contains(&"role_pools".to_string()));
+    let text = node.body.to_string();
+    assert!(text.contains("/bin/audit") && !text.contains("s3cret"), "{text}");
+
+    write(true, "[swarm.pools.worker]\nlifecycle = \"scoped\"\n");
+    assert!(publish());
+    assert!(!roles().contains(&"auditor".to_string()), "a removed pool leaves no row");
+
+    write(false, auditor);
+    assert!(publish(), "turning dispatch off clears the earlier pools");
+    assert_eq!(read().unwrap().body["enabled"], json!(false));
+    assert!(roles().is_empty());
+}
+
 #[tokio::test]
 async fn external_pause_hard_stops_all_lanes_including_layered_over_canary_circuit_and_snapshot() {
     use impromptu_swarm::{read_role_pools_snapshot, RolePoolsSnapshot};

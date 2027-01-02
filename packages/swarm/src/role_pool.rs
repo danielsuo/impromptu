@@ -63,6 +63,10 @@ pub const EVENT_ROLE_POOL_RESUMED: &str = "role_pool.resumed";
 /// deleted-synthesized-default pool suppressions (ADR 0001 §5.4, tagged `kind:policy`, writable
 /// by Store `Owner`/`Admin` or `store`, avoiding new TOML keys).
 pub const STATE_ROLE_POOL_STOPPED_NODE_ID: &str = "policy:swarm.pool.stopped";
+/// State key and tag of the node [`publish_role_pools`] keeps for the Agents page.
+pub const STATE_ROLE_POOLS: &str = "swarm.role_pools";
+pub const TAG_ROLE_POOLS: &str = "role_pools";
+const ROLE_POOLS_ACTOR_STALE_SECS: u64 = 120;
 const ROLE_POOL_CONTROL_CAS_RETRIES: usize = 4;
 
 static NEXT_TRACE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -3099,6 +3103,160 @@ pub fn role_pools_snapshot_json(store_id: &str, snap: RolePoolsSnapshot) -> Valu
         "config_writable": snap.config_writable,
         "config_writable_reason": snap.config_writable_reason,
     })
+}
+
+/// Publishes the [`RolePoolsSnapshot`] the Agents page lists, as one state node owned by
+/// `caller`, so a pool that is removed or renamed leaves nothing behind. Returns whether it wrote.
+///
+/// Command lines are cut to the program name: arguments can carry credentials, and everyone who
+/// can read the Store can read this node. While dispatch is off it only corrects an earlier node.
+pub fn publish_role_pools(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    config_path: Option<&Path>,
+    dispatcher_principal: Option<&str>,
+    now_ms: i64,
+) -> Result<bool, String> {
+    let mut snap = read_role_pools_snapshot(
+        store,
+        config_path,
+        &[],
+        dispatcher_principal,
+        ROLE_POOLS_ACTOR_STALE_SECS,
+        now_ms,
+    )?;
+    for pool in snap.pools.values_mut() {
+        pool.command = pool
+            .command
+            .take()
+            .and_then(|c| c.split_whitespace().next().map(str::to_string));
+    }
+    let id = format_state_node_id(&caller.principal, STATE_ROLE_POOLS)?;
+    let prior = store.node_get(&id)?.filter(|n| !n.deleted);
+    if !snap.enabled && prior.is_none() {
+        return Ok(false);
+    }
+    let mut body = role_pools_snapshot_json("", snap);
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("store_id");
+    }
+    if prior.is_some_and(|n| n.body == body) {
+        return Ok(false);
+    }
+    store
+        .commit_as(
+            caller,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some(id),
+                tags: vec!["state".into(), TAG_ROLE_POOLS.into()],
+                owner: caller.principal.clone(),
+                body,
+            }],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// True for events that can change what [`publish_role_pools`] writes.
+fn affects_role_pools(ev: &impromptu_core::state::StoreEvent) -> bool {
+    ev.kind.starts_with("role_pool.")
+        || ev.target.ends_with(STATE_TASK_DISPATCH_STATE)
+        || crate::dag_reconcile::is_relevant_dispatch_event(ev)
+}
+
+/// Keeps the published snapshot current until `stop`. With `enabled` false it publishes at most
+/// once, to clear pools left by an earlier run with dispatch on.
+pub(crate) fn spawn_role_pools_publisher(
+    store: std::sync::Arc<dyn StoreBackend>,
+    caller: Caller,
+    config_path: Option<PathBuf>,
+    dispatcher_principal: Option<String>,
+    enabled: bool,
+    stop: tokio_util::sync::CancellationToken,
+) {
+    const TICK: std::time::Duration = std::time::Duration::from_secs(1);
+    const REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
+    const BATCH: usize = 256;
+    tokio::spawn(async move {
+        let mut cursor = store.head_seq().unwrap_or(0);
+        let mut config_mtime: Option<SystemTime> = None;
+        let mut published_at: Option<tokio::time::Instant> = None;
+        let mut last_err = String::new();
+        loop {
+            let (st, who, cfg, disp) =
+                (store.clone(), caller.clone(), config_path.clone(), dispatcher_principal.clone());
+            let (since, seen_mtime) = (cursor, config_mtime);
+            let due = published_at.is_none_or(|t| t.elapsed() >= REFRESH);
+            let step = tokio::task::spawn_blocking(move || {
+                let batch = st.events_since(since, Some(BATCH)).unwrap_or_default();
+                let next = batch.iter().map(|e| e.seq).max().unwrap_or(since).max(since);
+                let mtime = cfg
+                    .as_deref()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .and_then(|m| m.modified().ok());
+                let run = due || mtime != seen_mtime || batch.iter().any(affects_role_pools);
+                let res = run.then(|| {
+                    publish_role_pools(
+                        st.as_ref(),
+                        &who,
+                        cfg.as_deref(),
+                        disp.as_deref(),
+                        impromptu_core::state::epoch_now_ms(),
+                    )
+                });
+                (next, mtime, res)
+            })
+            .await;
+            if let Ok((next, mtime, res)) = step {
+                cursor = next;
+                config_mtime = mtime;
+                match res {
+                    Some(Ok(_)) => {
+                        published_at = Some(tokio::time::Instant::now());
+                        last_err.clear();
+                    }
+                    Some(Err(err)) => {
+                        // Retried on the refresh interval, and logged once per distinct error.
+                        published_at = Some(tokio::time::Instant::now());
+                        if err != last_err {
+                            eprintln!("[role_pool] could not publish role pools: {err}");
+                            last_err = err;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if !enabled {
+                return;
+            }
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = tokio::time::sleep(TICK) => {}
+            }
+        }
+    });
+}
+
+impl crate::actor_bridge::ActorBridge {
+    pub(crate) fn spawn_role_pools_publisher(
+        &self,
+        td_cfg: &TaskDispatchConfig,
+        stop: tokio_util::sync::CancellationToken,
+    ) {
+        let spawn_cfg = self.cfg.spawn.config();
+        let me = opt_trimmed_str(td_cfg.dispatcher_principal.as_deref())
+            .map(str::to_string)
+            .unwrap_or(spawn_cfg.self_principal);
+        spawn_role_pools_publisher(
+            self.cfg.store.clone(),
+            Caller::new(&me),
+            self.cfg.config_path.clone().or(spawn_cfg.config_path),
+            Some(me),
+            td_cfg.enabled,
+            stop,
+        );
+    }
 }
 
 /// Read-only mirror of `TaskDispatcher::apply_external_pause_override` so pause, resume, and fresh

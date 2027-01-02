@@ -436,7 +436,8 @@ pub fn handle_control_rpc(
 /// `unpark_epoch` strictly above any prior consumed watermark.
 pub fn load_ledger_park_snapshots(store: &dyn StoreBackend) -> BTreeMap<String, LedgerParkSnapshot> {
     let mut out: BTreeMap<String, LedgerParkSnapshot> = BTreeMap::new();
-    for owner in [STORE_PRINCIPAL] {
+    // The lead runs the dispatcher and owns its ledger; older ledgers belong to the Store.
+    for owner in ["agent:lead", STORE_PRINCIPAL] {
         let Ok(sid) = format_state_node_id(owner, DEFAULT_DISPATCH_STATE_KEY) else {
             continue;
         };

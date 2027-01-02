@@ -568,6 +568,62 @@ async fn escalated_and_explicit_role_lead_wakes_all_lead_actors_and_merges_clean
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renamed_channel_keeps_waking_agents_that_followed_its_old_name() {
+    let st = immediate_store();
+    register_human(&st, "alice", &[], None);
+    register_agent(&st, "w1", &["worker"], Some(json!({ "wake_mode": "hybrid" })));
+    register_agent(&st, "w2", &["worker"], Some(json!({ "wake_mode": "hybrid" })));
+    let alice = human("alice");
+    let follow = |who: &str, channel: &str| {
+        st.edge_put_kind(
+            &agent(who),
+            &format!("agent:{who}"),
+            &Handle::Node(format!("channel:{channel}")),
+            EDGE_SUBSCRIBES,
+        )
+        .unwrap();
+    };
+    let post = |id: &str, channel: &str| {
+        let before = st.head_seq().unwrap();
+        let tag = format!("channel:{channel}");
+        put_node(&st, &alice, id, &["message", tag.as_str()], json!({"text": "hi", "channel": channel}));
+        delivered_targets(&st.events_since(before, None).unwrap())
+    };
+    follow("w1", "design");
+
+    let renamed_at = st.now_ms();
+    put_node(
+        &st,
+        &alice,
+        "channel:design-v2",
+        &["channel", "user_channel", "channel:design-v2"],
+        json!({"name": "design-v2", "source": "user", "previous_names": [{"name": "design", "until_ms": renamed_at}]}),
+    );
+    assert_eq!(post("r-1", "design-v2"), vec!["agent:w1"]);
+    let before = st.head_seq().unwrap();
+    put_node(&st, &alice, "r-1", &["message", "channel:design-v2"], json!({"text": "moved", "channel": "design-v2"}));
+    assert!(
+        delivered_targets(&st.events_since(before, None).unwrap()).is_empty(),
+        "rewriting a message, as a rename does, wakes nobody"
+    );
+
+    // Someone starts a new channel under the old name: its later followers stay out of the renamed one.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    put_node(&st, &alice, "channel:design", &["channel", "user_channel", "channel:design"], json!({"name": "design", "source": "user"}));
+    follow("w2", "design");
+    assert_eq!(post("r-2", "design-v2"), vec!["agent:w1"]);
+
+    // Leaving the renamed channel under its new name works even though the edge is on the old one.
+    channel_unsubscribe(
+        &st,
+        &agent("w1"),
+        ChannelSubReq { channel: Some("design-v2".into()), ..Default::default() },
+    )
+    .unwrap();
+    assert!(post("r-3", "design-v2").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn human_post_routes_to_channel_leads_responder_and_primary_fallback() {
     let st = immediate_store();
     register_human(&st, "alice", &[], None);

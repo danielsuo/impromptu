@@ -170,8 +170,8 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
           if (q.tag === 'actor') {
             return new Response(JSON.stringify({ result: { items: [{ node: { id: 'actor:worker1', owner: 'agent:swarm', tags: ['actor', 'role:worker', 'type:codex'], body: { id: 'worker1', role: 'worker', agent_type: 'codex', model: 'gpt-5' }, version: 1, updated_at: 1000 }, out_edges: [] }], exhausted: true } }), { status: 200 });
           }
-          if (q.tag === 'role_pool') {
-            return new Response(JSON.stringify({ result: { items: [{ node: { id: 'pool:reviewer', owner: 'agent:swarm', tags: ['role_pool'], body: { role: 'reviewer', lifecycle: 'scoped', effective_model: 'gpt-5', config_writable: true }, version: 1, updated_at: 1000 }, out_edges: [] }], exhausted: true } }), { status: 200 });
+          if (q.tag === 'role_pools') {
+            return new Response(JSON.stringify({ result: { items: [{ node: { id: 'state:agent:lead:swarm.role_pools', owner: 'agent:lead', tags: ['role_pools', 'state'], body: { enabled: true, pools: [{ role: 'reviewer', lifecycle: 'scoped', effective_model: 'gpt-5', config_writable: true }] }, version: 1, updated_at: 1000 }, out_edges: [] }], exhausted: true } }), { status: 200 });
           }
           if (q.tag === 'agent_runtime') {
             return new Response(JSON.stringify({ result: { items: [{ node: { id: 'agent_runtime:codex', owner: 'agent:agents', tags: ['agent_runtime'], body: { runtime_id: 'codex', plugin_id: 'codex', display_name: 'Codex', models: ['gpt-5'] }, version: 1, updated_at: 1000 }, out_edges: [] }], exhausted: true } }), { status: 200 });
@@ -681,8 +681,8 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
               : mkHdrs(page2Etag, { seq: '44' });
             return new Response(JSON.stringify({ result: { items: [], exhausted: true } }), { status: 200, headers: p2Hdrs });
           }
-          if (q['tag'] === 'role_pool') {
-            return new Response(JSON.stringify({ result: { items: [{ node: { id: 'pool:rev', owner: 'agent:s', tags: ['role_pool'], body: { role: 'reviewer' }, version: 1, updated_at: 10 }, out_edges: [] }], exhausted: true } }), { status: 200, headers: mkHdrs('W/"q:pool:1"', { seq: '33' }) });
+          if (q['tag'] === 'role_pools') {
+            return new Response(JSON.stringify({ result: { items: [{ node: { id: 'state:agent:lead:swarm.role_pools', owner: 'agent:lead', tags: ['role_pools', 'state'], body: { enabled: true, pools: [{ role: 'reviewer', lifecycle: 'scoped' }] }, version: 1, updated_at: 10 }, out_edges: [] }], exhausted: true } }), { status: 200, headers: mkHdrs('W/"q:pool:1"', { seq: '33' }) });
           }
           return new Response(JSON.stringify({ result: { items: [], exhausted: true } }), { status: 200, headers: mkHdrs(`W/"q:${String(q['tag'])}:1"`, { seq: '29' }) });
         }
@@ -3592,12 +3592,14 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
     const ren = await st.call('PATCH', '/api/channels/design', { name: ' #Design-V2 ', description: 'New' });
     assert.equal(ren.status, 200, 'a version conflict is retried');
     assert.deepEqual(
-      [ren.data['migrated_messages'], ren.data['migrated_tasks'], ren.data['migrated_subscriptions'], ren.data['kept_subscriptions']],
-      [1, 1, 1, 1],
+      [ren.data['migrated_messages'], ren.data['migrated_tasks'], ren.data['migrated_subscriptions']],
+      [1, 1, 2],
     );
     assert.equal((ren.data['channel'] as Record<string, unknown>)['id'], 'design-v2');
     assert.equal(st.nodes.has('channel:design'), false);
     assert.equal(st.nodes.get('channel:design-v2')?.body['renamed_from'], 'design');
+    const names = (id: string): unknown[] => (st.nodes.get(id)?.body['previous_names'] as Array<Record<string, unknown>>).map((p) => p['name']);
+    assert.deepEqual(names('channel:design-v2'), ['design'], 'agents that followed the old name are still found');
     const m1 = st.nodes.get('m1')!;
     assert.deepEqual([m1.tags, m1.body['channel'], m1.body['created_at']], [['message', 'channel:design-v2'], 'design-v2', 5]);
     assert.equal(st.nodes.get('t1')!.body['created_at'], 100, 'keeps its place in history');
@@ -3614,11 +3616,15 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
     assert.deepEqual([desc.status, desc.data['renamed']], [200, false]);
     assert.equal((await st.call('PATCH', '/api/channels/gone', { description: 'x' })).status, 404);
 
+    assert.equal((await st.call('PATCH', '/api/channels/design-v2', { name: 'design' })).status, 200);
+    assert.deepEqual(names('channel:design'), ['design-v2'], 'renaming back drops the name now in use');
+    assert.equal((await st.call('PATCH', '/api/channels/design', { name: 'design-v2' })).status, 200);
+
     const del = await st.call('DELETE', '/api/channels/design-v2');
     assert.deepEqual([del.status, del.data['moved_messages'], del.data['moved_tasks']], [200, 1, 1]);
     assert.deepEqual(st.nodes.get('m1')!.tags, ['message', 'channel:main']);
     assert.equal((await st.call('DELETE', '/api/channels/design-v2')).status, 404);
-    assert.deepEqual(st.events.map((e) => e['kind']), ['channel.renamed', 'channel.deleted']);
+    assert.deepEqual(st.events.map((e) => e['kind']), ['channel.renamed', 'channel.renamed', 'channel.renamed', 'channel.deleted']);
   });
 
   it('stops and resumes agents and pools, and reports failure when nothing acts on the request', async () => {
@@ -3660,6 +3666,7 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
   it('merges actor, agent, and active lease:actor:* nodes in GET /api/agents and degrades 403 on swarm.pool.stopped in /api/roles/pools', async () => {
     const now = Date.now();
     let poolStopStatus = 403;
+    let poolStops: Record<string, unknown> = {};
     let leaseStatus = 200;
     const byTag: Record<string, Array<Record<string, unknown>>> = {
       actor: [
@@ -3743,8 +3750,8 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
       agent_runtime: [
         { id: 'rt:acp', owner: 'store', tags: ['agent_runtime'], body: { runtime_id: 'acp', display_name: 'ACP', ui_order: 1 }, version: 1, updated_at: now },
       ],
-      role_pool: [
-        { id: 'pool:rev', owner: 'agent:s', tags: ['role_pool'], body: { role: 'reviewer' }, version: 1, updated_at: 10 },
+      role_pools: [
+        { id: 'state:agent:lead:swarm.role_pools', owner: 'agent:lead', tags: ['role_pools', 'state'], body: { enabled: true, pools: [{ role: 'reviewer', lifecycle: 'scoped' }] }, version: 1, updated_at: 10 },
       ],
     };
     const dsClient = {
@@ -3767,6 +3774,9 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
           const rd = body['read'] as Record<string, unknown>;
           const id = (rd['Node'] as { id?: string } | undefined)?.id;
           if (id === 'policy:swarm.pool.stopped') {
+            if (poolStopStatus === 200) {
+              return new Response(JSON.stringify({ result: { Node: { id, owner: 'human:alice', tags: ['kind:policy'], body: { stopped: poolStops }, version: 1, updated_at: 5 } } }), { status: 200 });
+            }
             return new Response(JSON.stringify({ ok: false, code: 'E_PERMISSION_DENIED', error: 'permission denied' }), { status: poolStopStatus });
           }
         }
@@ -3813,10 +3823,23 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
     assert.equal(pools403?.status, 200);
     assert.equal(pools403!.headers.get('etag'), null);
     assert.match(pools403!.headers.get('cache-control') ?? '', /no-store/);
-    const poolsJson = await pools403!.json() as { ok: boolean; pools: Array<{ role: string }>; stopped: Record<string, unknown> };
+    const poolsJson = await pools403!.json() as { ok: boolean; enabled: boolean; pools: Array<{ role: string }>; stopped: Record<string, unknown> };
     assert.equal(poolsJson.ok, true);
     assert.deepEqual(poolsJson.pools.map((p) => p.role), ['reviewer']);
     assert.deepEqual(poolsJson.stopped, {});
+    // `enabled` comes from the lead's snapshot: without it the Agents page lists no pools.
+    assert.equal(poolsJson.enabled, true);
+    // A stop or resume shows before the lead republishes.
+    const row = async (): Promise<unknown> => {
+      const r = await (await directMod.swarmDirectFetch(dsClient, '/api/roles/pools'))!.json() as { pools: Array<Record<string, unknown>> };
+      return [r.pools[0]!['stopped'], r.pools[0]!['paused']];
+    };
+    poolStopStatus = 200;
+    poolStops = { reviewer: { reason: 'busy' } };
+    assert.deepEqual(await row(), [true, true]);
+    poolStops = {};
+    (byTag['role_pools']![0]!['body'] as { pools: Array<Record<string, unknown>> }).pools[0]!['stopped'] = true;
+    assert.deepEqual(await row(), [false, false]);
     poolStopStatus = 500;
     assert.equal((await directMod.swarmDirectFetch(dsClient, '/api/roles/pools'))?.status, 500);
   });
