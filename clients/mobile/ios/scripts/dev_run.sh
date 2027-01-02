@@ -4,7 +4,7 @@
 # skipping TestFlight and App Store Connect completely.
 #
 # Reuses warm `clients/mobile/ios/DerivedData` and `clients/mobile/rust/target` for fast
-# incremental deploys (~15-45s; ~10-15s Swift-only with `--skip-rust --skip-web`).
+# incremental deploys (~15-45s; ~10-15s Swift-only with `--skip-web`).
 # Compatible with stock macOS Bash 3.2+ and Linux Bash.
 #
 # Configuration (environment variables; never pass secrets in argv):
@@ -23,7 +23,6 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 
 DEVICE_QUERY=""
 USE_SIMULATOR=0
-SKIP_RUST=0
 SKIP_WEB=0
 CONFIGURATION="Debug"
 DERIVED_DATA_OVERRIDE=""
@@ -44,7 +43,6 @@ Options:
                          or CoreDevice identifier (default: auto-detect)
   --simulator            Build and launch unsigned on an iOS Simulator instead
                          of a physical iPhone
-  --skip-rust            Reuse warm libimpromptu_mobile.a (skip cargo build)
   --skip-web             Reuse staged clients/mobile/www/ (skip web/Zone A sync)
   --live-url <URL>       Debug-only: launch straight into a live Impromptu host
                          (http:// LAN/loopback or https://, forwarded as
@@ -84,10 +82,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --simulator)
       USE_SIMULATOR=1
-      shift
-      ;;
-    --skip-rust)
-      SKIP_RUST=1
       shift
       ;;
     --skip-web)
@@ -631,27 +625,14 @@ fi
 
 if [[ "${USE_SIMULATOR}" == "1" ]]; then
   SDK="iphonesimulator"
-  HOST_ARCH="$(uname -m)"
-  if [[ "${HOST_ARCH}" == "arm64" || "${HOST_ARCH}" == "aarch64" ]]; then
-    RUST_TRIPLE="aarch64-apple-ios-sim"
-  else
-    RUST_TRIPLE="x86_64-apple-ios"
-  fi
   DESTINATION="platform=iOS Simulator,id=${TARGET_UDID}"
   printf '[dev-run] Target simulator: %s (%s, %s, udid=%s)\n' \
     "${TARGET_NAME}" "${TARGET_DETAIL}" "${SIM_STATE}" "${TARGET_UDID}"
 else
   SDK="iphoneos"
-  RUST_TRIPLE="aarch64-apple-ios"
   DESTINATION="platform=iOS,id=${TARGET_UDID}"
   printf '[dev-run] Target device: %s (%s, udid=%s)\n' \
     "${TARGET_NAME}" "${TARGET_DETAIL}" "${TARGET_UDID}"
-fi
-
-if [[ "${CONFIGURATION}" == "Debug" ]]; then
-  RUST_PROFILE="debug"
-else
-  RUST_PROFILE="release"
 fi
 
 BUILT_PRODUCTS_DIR="${DERIVED_DATA}/Build/Products/${CONFIGURATION}-${SDK}"
@@ -681,28 +662,6 @@ fi
 export CARGO_TARGET_DIR="${CARGO_DIR}"
 export IMP_SKIP_WEB_SYNC=1
 BUILD_SETTINGS+=("IMP_SKIP_WEB_SYNC=1")
-
-if [[ "${SKIP_RUST}" == "1" ]]; then
-  BUILT_LIB="${BUILT_PRODUCTS_DIR}/libimpromptu_mobile.a"
-  WARM_LIB="${CARGO_DIR}/${RUST_TRIPLE}/${RUST_PROFILE}/libimpromptu_mobile.a"
-  if [[ "${DRY_RUN}" == "0" ]]; then
-    if [[ -s "${WARM_LIB}" && ( ! -s "${BUILT_LIB}" || "${WARM_LIB}" -nt "${BUILT_LIB}" ) ]]; then
-      mkdir -p "${BUILT_PRODUCTS_DIR}"
-      cp -f "${WARM_LIB}" "${BUILT_LIB}"
-      printf '[dev-run] Staged warm %s -> %s\n' "${WARM_LIB}" "${BUILT_LIB}"
-    elif [[ ! -s "${BUILT_LIB}" ]]; then
-      printf 'error: --skip-rust set, but no warm libimpromptu_mobile.a found at %s or %s. Run once without --skip-rust.\n' \
-        "${BUILT_LIB}" "${WARM_LIB}" >&2
-      exit 1
-    else
-      printf '[dev-run] Reusing warm %s (--skip-rust)\n' "${BUILT_LIB}"
-    fi
-  else
-    printf '[dev-run] Skipping Rust build (--skip-rust); expecting warm %s\n' "${WARM_LIB}"
-  fi
-  export IMP_SKIP_RUST_BUILD=1
-  BUILD_SETTINGS+=("IMP_SKIP_RUST_BUILD=1")
-fi
 
 if [[ -s "${BUNDLE_MANIFEST}" ]]; then
   export IMP_SKIP_BUNDLE_SYNC=1

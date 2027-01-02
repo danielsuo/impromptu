@@ -4216,7 +4216,6 @@ const SETTINGS_EDITOR_CSS = `@layer widgets {
     overflow-y: auto;
     overscroll-behavior-x: contain;
     overscroll-behavior-y: auto;
-    -webkit-overflow-scrolling: touch;
   }
 
   .imp-wb-pair-hint {

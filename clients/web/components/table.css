@@ -27,7 +27,6 @@
       max-inline-size: 100%;
       min-block-size: 0;
       overflow: auto;
-      -webkit-overflow-scrolling: touch;
       overscroll-behavior-x: contain;
       overscroll-behavior-y: auto;
       scrollbar-gutter: stable;

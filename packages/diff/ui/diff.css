@@ -108,7 +108,6 @@
       overflow-y: auto;
       overflow-x: hidden;
       overscroll-behavior: contain;
-      -webkit-overflow-scrolling: touch;
     }
 
     .df-picker-scroll,
@@ -256,7 +255,6 @@
       min-inline-size: 0;
       overflow-x: auto;
       overscroll-behavior-x: contain;
-      -webkit-overflow-scrolling: touch;
       scrollbar-width: none;
     }
 
@@ -421,7 +419,6 @@
       min-inline-size: 0;
       overflow-x: auto;
       overscroll-behavior-x: contain;
-      -webkit-overflow-scrolling: touch;
       scrollbar-width: none;
     }
 
@@ -984,7 +981,6 @@
       overflow-y: auto;
       overscroll-behavior-x: contain;
       overscroll-behavior-y: auto;
-      -webkit-overflow-scrolling: touch;
     }
 
     .df-sym-item {
@@ -1146,7 +1142,6 @@
       overflow-x: auto;
       overscroll-behavior-x: contain;
       overscroll-behavior-y: auto;
-      -webkit-overflow-scrolling: touch;
     }
 
     .df-task-chip,
@@ -1239,7 +1234,6 @@
       overflow-x: hidden;
       scroll-padding-block-start: calc(var(--_sticky-stack-h, 0px) + var(--imp-space-1));
       overscroll-behavior: contain;
-      -webkit-overflow-scrolling: touch;
       touch-action: pan-y;
     }
 

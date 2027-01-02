@@ -51,9 +51,9 @@ SHARED_MOBILE_PREFIXES = (
     "clients/mobile/rust/",
 )
 SHARED_MOBILE_FILES: frozenset[str] = frozenset()
-# Embedded Rust library paths compiled into `libimpromptu_mobile.a` (`core`)
-# and its opt-in `demo` seeder/runtime verified in `ios.yml`, requiring a full
-# iOS TestFlight rebuild + matching OTA bundle. Scoped strictly to `src/`
+# Rust library paths compiled into `clients/mobile/rust/` (`imp-mobile-demo`
+# bundle signer/verifier and its opt-in `demo` seeder/runtime verified in
+# `ios.yml`; not linked into `Impromptu.app`). Scoped strictly to `src/`
 # (excluding standalone `src/bin/` CLIs and docs/tests) plus explicit crate
 # manifests so package metadata, agent configs, and plugin UI assets stay off
 # the TestFlight track.
@@ -490,9 +490,9 @@ def classify_paths_detail(
 def _advances_ota_min_app_version(rel: str) -> bool:
   """Return whether `rel` changes the native iOS host/bundle contract for OTA.
 
-  Excludes `IOS_EMBEDDED_RUST_PREFIXES` (unused by the iOS app at runtime;
-  still kept in `classify_path_detail` for `ios.yml` CI while
-  `libimpromptu_mobile.a` stays linked), iOS test-only files, and
+  Excludes `IOS_EMBEDDED_RUST_PREFIXES` (not linked into `Impromptu.app`;
+  still kept in `classify_path_detail` for `ios.yml` `clients/mobile/rust` CI),
+  iOS test-only files, and
   `.github/workflows/ios.yml` so unrelated commits do not lock out installed
   TestFlight builds from signed Zone A OTA updates.
 

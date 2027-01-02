@@ -48,7 +48,6 @@
       overflow-y: hidden;
       overscroll-behavior-x: contain;
       overscroll-behavior-y: auto;
-      -webkit-overflow-scrolling: touch;
       scrollbar-width: none;
       outline: none;
     }

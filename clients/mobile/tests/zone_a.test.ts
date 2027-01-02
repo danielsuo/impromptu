@@ -2682,7 +2682,7 @@ describe('sync_web.sh determinism & clients/mobile/src token/primitive purity', 
     const constantsSwift = readFileSync(resolve(MOBILE_DIR, 'ios/Sources/ImpromptuIOSCore/Constants.swift'), 'utf8');
     const demoCapsMatch = constantsSwift.match(/impHostDemoCapabilities:\s*\[String\]\s*=\s*\[([\s\S]*?)\]/);
     assert.ok(demoCapsMatch, 'Constants.swift must declare impHostDemoCapabilities');
-    assert.match(demoCapsMatch[1], /"insets\.v1"/);
+    assert.equal(/insets\.v1|haptics\.v1/.test(demoCapsMatch[1]), false, 'retired insets.v1/haptics.v1 must stay absent');
     assert.match(demoCapsMatch[1], /"status_bar\.v1"/);
     assert.match(demoCapsMatch[1], /"switcher\.v1"/);
     assert.equal(/auth\.session_v1|offline\.shell_warm_v1/.test(demoCapsMatch[1]), false);
@@ -2700,7 +2700,7 @@ describe('sync_web.sh determinism & clients/mobile/src token/primitive purity', 
     }
     const instanceSwift = readFileSync(resolve(MOBILE_DIR, 'ios/App/InstanceViewManager.swift'), 'utf8');
     assert.match(instanceSwift, /case let \.statusBarSetStyle\(appearance\):/);
-    assert.match(instanceSwift, /slot\.updateInsets\(insets\)/, 'Zone B must refresh bootstrap script insets on rotation');
+    assert.equal(instanceSwift.includes('updateInsets('), false, 'Zone B must let CSS env(safe-area-inset-*) own insets without native updateInsets');
     assert.match(instanceSwift, /if activePairingId == slot\.pairingId\s*\{\s*delegate\?\.instanceViewManager\(self, didUpdateStatusBar:/);
     assert.match(instanceSwift, /impHostDemoCapabilities/, 'Debug live-host slot must scope ImpHost to demo capabilities');
     assert.match(rootVc, /override func viewWillTransition\(to size: CGSize/);
@@ -4053,10 +4053,14 @@ describe('instance.wipeSpacePartition and isValidWorkbenchSpaceId', () => {
       'data-imp-host-height',
       'window.scrollTo(',
       "new Event('resize')",
+      'normalizeInsets',
+      'insets: freeze(',
+      'haptics: freeze(',
+      'captureEditableCaret',
+      'window.SharedWorker',
     ]) {
       assert.equal(bridgeSrc.includes(forbidden), false, `BridgeEnvelope must stay thin-PWA (found ${forbidden})`);
     }
-    assert.match(bridgeSrc, /keyboard:\s*0,/, 'ImpHost.insets must report passive keyboard: 0');
 
     // Hyphenated short-code /pair#code= QR scan populates both server URL and pairing code and pauses on confirm_origin.
     const qrParsed = parsePairingUri('https://box.tail1234.ts.net/pair#code=K7M4-P9Q2');

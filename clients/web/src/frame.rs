@@ -1993,7 +1993,7 @@ const matchChord=(e)=>{{
 const readyP=new Promise((r)=>{{resReady=r;}});
 const q=[],rpcP=new Map(),mcpP=new Map(),tools=new Map(),thSubs=new Set(),sySubs=new Set(),prSubs=new Set(),avSubs=new Set(),msgSubs=new Set(),mcpSubs=new Set();
 const TOK_RE=/^--imp-[a-z0-9-]+$/,ID_RE=/^[a-z][a-z0-9-]{{0,31}}$/,BAD_CSS=/[;{{}}\r\n\\]|url\s*\(|@import|expression\s*\(/i;
-const BASE_CSS='@layer base{{html,body{{margin:0;box-sizing:border-box;min-inline-size:0;max-inline-size:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;touch-action:pan-x pan-y;}}html{{inline-size:100%;}}pre{{box-sizing:border-box;min-inline-size:0;max-inline-size:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;touch-action:pan-x pan-y;}}:where(div,section,article,figure,main,aside){{min-inline-size:0;}}:where(div,section,article,figure):has(>table),:where([style*="overflow-x:auto" i],[style*="overflow-x: auto" i],[style*="overflow-x:scroll" i],[style*="overflow-x: scroll" i],[style*="overflow:auto" i],[style*="overflow: auto" i],[style*="overflow:scroll" i],[style*="overflow: scroll" i]){{box-sizing:border-box;max-inline-size:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;touch-action:pan-x pan-y;}}}}';
+const BASE_CSS='@layer base{{html,body{{margin:0;box-sizing:border-box;min-inline-size:0;max-inline-size:100%;overflow-x:auto;overscroll-behavior-x:contain;touch-action:pan-x pan-y;}}html{{inline-size:100%;}}pre{{box-sizing:border-box;min-inline-size:0;max-inline-size:100%;overflow-x:auto;overscroll-behavior-x:contain;touch-action:pan-x pan-y;}}:where(div,section,article,figure,main,aside){{min-inline-size:0;}}:where(div,section,article,figure):has(>table),:where([style*="overflow-x:auto" i],[style*="overflow-x: auto" i],[style*="overflow-x:scroll" i],[style*="overflow-x: scroll" i],[style*="overflow:auto" i],[style*="overflow: auto" i],[style*="overflow:scroll" i],[style*="overflow: scroll" i]){{box-sizing:border-box;max-inline-size:100%;overflow-x:auto;overscroll-behavior-x:contain;touch-action:pan-x pan-y;}}}}';
 let sheet=null;
 try{{sheet=new CSSStyleSheet();sheet.replaceSync(BASE_CSS);doc.adoptedStyleSheets=[sheet];}}catch{{}}
 const keepSheet=()=>{{if(!sheet)return;try{{const a=doc.adoptedStyleSheets;if(a[0]!==sheet)doc.adoptedStyleSheets=[sheet,...a.filter((x)=>x!==sheet)];}}catch{{}}}};
@@ -4003,7 +4003,6 @@ mod tests {
         assert!(html.contains("Demo &lt;frame&gt;"));
         assert!(html.contains("html,body{margin:0;"));
         assert!(html.contains("overscroll-behavior-x:contain;touch-action:pan-x pan-y"));
-        assert!(html.contains("-webkit-overflow-scrolling:touch"));
         assert!(html.contains(":has(>table)"));
         assert!(html.contains("BASE_CSS+':root{color-scheme:'"));
 

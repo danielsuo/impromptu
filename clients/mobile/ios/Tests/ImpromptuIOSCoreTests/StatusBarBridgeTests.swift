@@ -89,7 +89,6 @@ final class StatusBarBridgeTests: XCTestCase {
             pairedServer: demoServer,
             eventChannel: "__demo_ch",
             eventToken: "demo_tok",
-            initialInsets: SafeInsets(top: 59, right: 0, bottom: 34, left: 0, keyboard: 0),
             enableOfflineBootGuard: false,
             capabilities: ImpromptuConstants.impHostDemoCapabilities
         )

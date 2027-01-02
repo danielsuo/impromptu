@@ -877,8 +877,8 @@ final class LiveActivityTests: XCTestCase {
         XCTAssertTrue(ImpromptuConstants.impHostCapabilities.contains("live_activity.v1"))
         XCTAssertTrue(ImpromptuConstants.impHostDemoCapabilities.contains("live_activity.v1"))
         XCTAssertEqual(
-            LiveActivityBridgeContract.capabilities(base: ["haptics.v1"], isSupported: false),
-            ["haptics.v1"]
+            LiveActivityBridgeContract.capabilities(base: ["switcher.v1"], isSupported: false),
+            ["switcher.v1"]
         )
         XCTAssertEqual(
             LiveActivityBridgeContract.capabilities(
@@ -888,8 +888,8 @@ final class LiveActivityTests: XCTestCase {
             false
         )
         XCTAssertEqual(
-            LiveActivityBridgeContract.capabilities(base: ["haptics.v1"], isSupported: true),
-            ["haptics.v1", "live_activity.v1"]
+            LiveActivityBridgeContract.capabilities(base: ["switcher.v1"], isSupported: true),
+            ["switcher.v1", "live_activity.v1"]
         )
         XCTAssertEqual(
             LiveActivityBridgeContract.capabilities(
@@ -918,7 +918,6 @@ final class LiveActivityTests: XCTestCase {
             pairedServer: pairedURL,
             eventChannel: "impHostEvent",
             eventToken: "evt_fixture_token",
-            initialInsets: .zero,
             enableOfflineBootGuard: false,
             capabilities: disabledCaps
         )
@@ -934,7 +933,6 @@ final class LiveActivityTests: XCTestCase {
                 pairedServer: pairedURL,
                 eventChannel: "impHostEvent",
                 eventToken: "evt_fixture_token",
-                initialInsets: .zero,
                 enableOfflineBootGuard: false,
                 capabilities: caps,
                 isDemoContext: isDemo
@@ -1698,7 +1696,6 @@ final class LiveActivityTests: XCTestCase {
             pairedServer: server,
             eventChannel: channel,
             eventToken: token,
-            initialInsets: SafeInsets(top: 59, right: 0, bottom: 34, left: 0, keyboard: 0),
             enableOfflineBootGuard: false,
             capabilities: ImpromptuConstants.impHostCapabilities,
             isDemoContext: false
@@ -1825,54 +1822,47 @@ final class LiveActivityTests: XCTestCase {
         _ = ctx.evaluateScript(script)
         XCTAssertNil(ctx.exception, "Bootstrap threw: \(String(describing: ctx.exception))")
 
-        // 1. SharedWorker chrome_summary auto-forwards, deduplicates identical counts, ignores secondary stores,
-        //    and tears down on auth_required.
+        // 1. SharedWorker stays unwrapped (native hosts disable SharedWorker); EventSource
+        //    chrome_summary auto-forwards, deduplicates identical counts, and ignores secondary stores.
+        XCTAssertTrue(ctx.evaluateScript("window.SharedWorker === SharedWorker")?.toBool() == true)
         _ = ctx.evaluateScript("""
         var sw = new window.SharedWorker('/imp/dist/sse_worker.abc123.js');
-        sw.port.dispatchEvent({ type: 'message', data: {
-          type: 'chrome_summary',
-          summary: {
-            store_id: 'default',
-            rev: 10,
-            waiting_for_me_count: 0,
-            waiting_count: 0,
-            open_approvals: 0,
-            active_tasks: 2,
-            tasks: { total: 4, stage_counts: { done: 1, in_progress: 2 } },
-            extras: {}
-          }
-        } });
+        sw.port.dispatchEvent({ type: 'message', data: { type: 'chrome_summary', summary: { store_id: 'default', active_tasks: 99 } } });
+        var es = new window.EventSource('/imp/api/events?since=0');
+        es.dispatchEvent({ type: 'chrome_summary', data: JSON.stringify({
+          store_id: 'default',
+          rev: 10,
+          waiting_for_me_count: 0,
+          waiting_count: 0,
+          open_approvals: 0,
+          active_tasks: 2,
+          tasks: { total: 4, stage_counts: { done: 1, in_progress: 2 } },
+          extras: {}
+        }) });
         // Identical counts with higher rev must deduplicate.
-        sw.port.dispatchEvent({ type: 'message', data: {
-          type: 'chrome_summary',
-          summary: {
-            store_id: 'default',
-            rev: 11,
-            waiting_for_me_count: 0,
-            waiting_count: 0,
-            open_approvals: 0,
-            active_tasks: 2,
-            tasks: { total: 4, stage_counts: { done: 1, in_progress: 2 } },
-            extras: {}
-          }
-        } });
+        es.dispatchEvent({ type: 'chrome_summary', data: JSON.stringify({
+          store_id: 'default',
+          rev: 11,
+          waiting_for_me_count: 0,
+          waiting_count: 0,
+          open_approvals: 0,
+          active_tasks: 2,
+          tasks: { total: 4, stage_counts: { done: 1, in_progress: 2 } },
+          extras: {}
+        }) });
         // Non-default secondary store (`DEFAULT_STORE_ID = "default"`) must not clobber default's Live Activity.
-        sw.port.dispatchEvent({ type: 'message', data: {
-          type: 'chrome_summary',
-          summary: { store_id: 'aux', rev: 1, waiting_for_me_count: 0, active_tasks: 0 }
-        } });
+        es.dispatchEvent({ type: 'chrome_summary', data: JSON.stringify({
+          store_id: 'aux', rev: 1, waiting_for_me_count: 0, active_tasks: 0
+        }) });
         // Needs-you bump forwards immediately.
-        sw.port.dispatchEvent({ type: 'message', data: {
-          type: 'chrome_summary',
-          summary: {
-            store_id: 'default',
-            rev: 12,
-            waiting_for_me_count: 1,
-            open_approvals: 0,
-            active_tasks: 2,
-            tasks: { total: 4, stage_counts: { done: 2 } }
-          }
-        } });
+        es.dispatchEvent({ type: 'chrome_summary', data: JSON.stringify({
+          store_id: 'default',
+          rev: 12,
+          waiting_for_me_count: 1,
+          open_approvals: 0,
+          active_tasks: 2,
+          tasks: { total: 4, stage_counts: { done: 2 } }
+        }) });
         """)
         XCTAssertNil(ctx.exception)
         XCTAssertEqual(ctx.evaluateScript("__posted.length")?.toInt32(), 2)
@@ -1924,16 +1914,8 @@ final class LiveActivityTests: XCTestCase {
         XCTAssertEqual(st1.needsYouCount, 1)
         XCTAssertEqual(driver.lastDeliveredState()?.progressPermille, 500)
 
-        // auth_required ends the active Live Activity immediately with reason=disconnect.
-        _ = ctx.evaluateScript("sw.port.dispatchEvent({ type: 'message', data: { type: 'status', state: 'auth_required' } });")
-        XCTAssertEqual(ctx.evaluateScript("__posted.length")?.toInt32(), 3)
-        XCTAssertEqual(ctx.evaluateScript("__posted[2].op")?.toString(), "liveActivity.end")
-        XCTAssertEqual(ctx.evaluateScript("__posted[2].args.reason")?.toString(), "disconnect")
-        XCTAssertEqual(ctx.evaluateScript("__posted[2].args.immediate")?.toBool(), true)
-
-        // 2. EventSource fallback (/imp/api/events) forwards; off-origin & outside-basePath are ignored.
+        // 2. Subsequent EventSource (/imp/api/events) update forwards; off-origin & outside-basePath are ignored.
         _ = ctx.evaluateScript("""
-        var es = new window.EventSource('/imp/api/events?since=0');
         es.dispatchEvent({ type: 'chrome_summary', data: JSON.stringify({ store_id: 'default', active_tasks: 1, waiting_for_me_count: 0 }) });
         var esOffOrigin = new window.EventSource('https://evil.example/imp/api/events');
         esOffOrigin.dispatchEvent({ type: 'chrome_summary', data: JSON.stringify({ store_id: 'default', active_tasks: 9 }) });
@@ -1941,23 +1923,23 @@ final class LiveActivityTests: XCTestCase {
         esOutsideBase.dispatchEvent({ type: 'chrome_summary', data: JSON.stringify({ store_id: 'default', active_tasks: 8 }) });
         """)
         XCTAssertNil(ctx.exception)
-        XCTAssertEqual(ctx.evaluateScript("__posted.length")?.toInt32(), 4)
-        XCTAssertEqual(ctx.evaluateScript("__posted[3].args.chromeSummary.active_tasks")?.toInt32(), 1)
+        XCTAssertEqual(ctx.evaluateScript("__posted.length")?.toInt32(), 3)
+        XCTAssertEqual(ctx.evaluateScript("__posted[2].args.chromeSummary.active_tasks")?.toInt32(), 1)
 
         // Native resume resets dedupe so returning to a warm slot immediately re-syncs.
         _ = ctx.evaluateScript("""
         window.dispatchEvent(new CustomEvent('\(channel)', { detail: { token: '\(token)', kind: 'resume', payload: { hiddenMs: 500 } } }));
         es.dispatchEvent({ type: 'chrome_summary', data: JSON.stringify({ store_id: 'default', active_tasks: 1, waiting_for_me_count: 0 }) });
         """)
-        XCTAssertEqual(ctx.evaluateScript("__posted.length")?.toInt32(), 5)
+        XCTAssertEqual(ctx.evaluateScript("__posted.length")?.toInt32(), 4)
 
         // Idle chrome_summary ends the active Live Activity via endWhenIdle=true.
         _ = ctx.evaluateScript("""
         es.dispatchEvent({ type: 'chrome_summary', data: JSON.stringify({ store_id: 'default', active_tasks: 0, waiting_for_me_count: 0, open_approvals: 0 }) });
         """)
-        XCTAssertEqual(ctx.evaluateScript("__posted.length")?.toInt32(), 6)
+        XCTAssertEqual(ctx.evaluateScript("__posted.length")?.toInt32(), 5)
         clock.advance(3.0)
-        let rawIdle = try XCTUnwrap(ctx.evaluateScript("__posted[5]")?.toDictionary())
+        let rawIdle = try XCTUnwrap(ctx.evaluateScript("__posted[4]")?.toDictionary())
         let idleReq = try gate.authorize(frame: mainFrame, body: rawIdle, now: 7.0, isOnline: true)
         guard case let .liveActivity(liveIdleReq) = idleReq else {
             return XCTFail("Expected liveActivity.sync idle teardown")
@@ -2061,7 +2043,7 @@ final class LiveActivityTests: XCTestCase {
         XCTAssertEqual(ctx.evaluateScript("__popCount")?.toInt32(), 2)
 
         // 4. Secondary store -> canonical `default` store promotion, explicit `liveActivity.sync`
-        //    override, and in-flight `sync` + immediate `auth_required` race hardening.
+        //    override, and stale-generation rejection dedupe hardening over EventSource.
         let raceCtx = try XCTUnwrap(JSContext())
         _ = raceCtx.evaluateScript("""
         var __racePosts = [];
@@ -2081,18 +2063,20 @@ final class LiveActivityTests: XCTestCase {
           this.origin = bm[1];
           this.pathname = str.charAt(0) === '/' ? str.split(/[?#]/)[0] : ((bm[2] || '/').replace(/[^/]*$/, '') + str).split(/[?#]/)[0];
         }
-        function SharedWorker() { this.port = new EventTarget(); }
+        function EventSource(url) { this.url = url; }
+        EventSource.prototype = Object.create(EventTarget.prototype);
+        EventSource.prototype.constructor = EventSource;
         var document = { addEventListener: function() {} };
         var window = new EventTarget();
         window.location = { origin: 'https://box.example.ts.net', pathname: '/imp/', href: 'https://box.example.ts.net/imp/' };
-        window.SharedWorker = SharedWorker;
+        window.EventSource = EventSource;
         window.webkit = {
           messageHandlers: {
             impHost: {
               postMessage: function(msg) {
                 __racePosts.push(msg);
-                return new Promise(function(resolve) {
-                  __pendingResolvers.push({ op: msg.op, resolve: resolve });
+                return new Promise(function(resolve, reject) {
+                  __pendingResolvers.push({ op: msg.op, resolve: resolve, reject: reject });
                 });
               }
             }
@@ -2103,45 +2087,36 @@ final class LiveActivityTests: XCTestCase {
         """)
         _ = raceCtx.evaluateScript(script)
         _ = raceCtx.evaluateScript("""
-        var rsw = new window.SharedWorker('/imp/dist/sse_worker.js');
+        var res = new window.EventSource('/imp/api/v1/events');
         // Auxiliary store arrives first, then canonical `default` arrives with identical counts
         // and promotes primaryStoreId to `default`; subsequent `aux` frames are ignored.
-        rsw.port.dispatchEvent({ type: 'message', data: { type: 'chrome_summary', summary: { store_id: 'aux', active_tasks: 2 } } });
-        rsw.port.dispatchEvent({ type: 'message', data: { type: 'chrome_summary', summary: { store_id: 'default', active_tasks: 2 } } });
-        rsw.port.dispatchEvent({ type: 'message', data: { type: 'chrome_summary', summary: { store_id: 'aux', active_tasks: 9 } } });
-        // auth_required arrives BEFORE either liveActivity.sync reply resolves -> must still end immediately.
-        rsw.port.dispatchEvent({ type: 'message', data: { type: 'status', state: 'auth_required' } });
+        res.dispatchEvent({ type: 'chrome_summary', data: JSON.stringify({ store_id: 'aux', active_tasks: 2 }) });
+        res.dispatchEvent({ type: 'chrome_summary', data: JSON.stringify({ store_id: 'default', active_tasks: 2 }) });
+        res.dispatchEvent({ type: 'chrome_summary', data: JSON.stringify({ store_id: 'aux', active_tasks: 9 }) });
         """)
-        // All 3 envelopes are now in-flight in `__pendingResolvers`; resolve late `sync` replies `{ active: true }`.
+        // Rejecting the stale first `aux` sync must not clear `default`'s identical dedupe key.
         _ = raceCtx.evaluateScript("""
-        while (__pendingResolvers.length > 0) {
-          var item = __pendingResolvers.shift();
-          item.resolve(item.op === 'liveActivity.sync' ? { active: true } : { active: false });
-        }
+        (__pendingResolvers.shift()).reject(new Error('stale'));
+        (__pendingResolvers.shift()).resolve({ active: true });
         """)
-        // Microtasks from the late `sync` replies have now drained; a second `auth_required` must NOT
-        // emit a spurious duplicate `liveActivity.end` because `liveSyncGen` invalidated them.
         _ = raceCtx.evaluateScript("""
-        rsw.port.dispatchEvent({ type: 'message', data: { type: 'status', state: 'auth_required' } });
+        res.dispatchEvent({ type: 'chrome_summary', data: JSON.stringify({ store_id: 'default', active_tasks: 2 }) });
         // Explicit caller sync pauses passive SSE overrides until explicit end; camelCase
         // WireChromeSummary keys also map cleanly once passive auto-sync resumes.
         window.ImpHost.liveActivity.sync({ chromeSummary: { runningAgents: 4, activeTasks: 4, headline: 'Pinned run' } });
-        rsw.port.dispatchEvent({ type: 'message', data: { type: 'chrome_summary', summary: { storeId: 'default', activeTasks: 0 } } });
+        res.dispatchEvent({ type: 'chrome_summary', data: JSON.stringify({ storeId: 'default', activeTasks: 0 }) });
         window.ImpHost.liveActivity.end({ reason: 'completed' });
-        rsw.port.dispatchEvent({ type: 'message', data: {
-          type: 'chrome_summary',
-          summary: {
-            storeId: 'default',
-            waitingForMeCount: 1,
-            openApprovals: 2,
-            activeTasks: 3,
-            flywheelNeedsYou: 1,
-            diffAttention: 2,
-            agentsCounts: { working: 2 },
-            tasks: { total: 5, stageCounts: { done: 2 } },
-            activeForm: 'Verifying host wiring'
-          }
-        } });
+        res.dispatchEvent({ type: 'chrome_summary', data: JSON.stringify({
+          storeId: 'default',
+          waitingForMeCount: 1,
+          openApprovals: 2,
+          activeTasks: 3,
+          flywheelNeedsYou: 1,
+          diffAttention: 2,
+          agentsCounts: { working: 2 },
+          tasks: { total: 5, stageCounts: { done: 2 } },
+          activeForm: 'Verifying host wiring'
+        }) });
         // Pre-ready `needs_you` followed solely by `diff` before `reportShellState('ready')` must NOT
         // trigger a delayed `needs_you` navigation after `ready` settles.
         function CustomEvent(type, init) { this.type = type; this.detail = init && init.detail; }
@@ -2163,30 +2138,30 @@ final class LiveActivityTests: XCTestCase {
         XCTAssertNil(raceCtx.exception)
         XCTAssertEqual(
             raceCtx.evaluateScript("__racePosts.map(function(m) { return m.op; }).join(',')")?.toString(),
-            "liveActivity.sync,liveActivity.sync,liveActivity.end,liveActivity.sync,liveActivity.end,liveActivity.sync,offline.reportShellState"
+            "liveActivity.sync,liveActivity.sync,liveActivity.sync,liveActivity.end,liveActivity.sync,offline.reportShellState"
         )
         XCTAssertEqual(
-            raceCtx.evaluateScript("__racePosts[5].args.chromeSummary.active_tasks")?.toInt32(),
+            raceCtx.evaluateScript("__racePosts[4].args.chromeSummary.active_tasks")?.toInt32(),
             3
         )
         XCTAssertEqual(
-            raceCtx.evaluateScript("__racePosts[5].args.chromeSummary.waiting_for_me_count")?.toInt32(),
+            raceCtx.evaluateScript("__racePosts[4].args.chromeSummary.waiting_for_me_count")?.toInt32(),
             1
         )
         XCTAssertEqual(
-            raceCtx.evaluateScript("__racePosts[5].args.chromeSummary.open_approvals")?.toInt32(),
+            raceCtx.evaluateScript("__racePosts[4].args.chromeSummary.open_approvals")?.toInt32(),
             2
         )
         XCTAssertEqual(
-            raceCtx.evaluateScript("__racePosts[5].args.chromeSummary.agents_counts.working")?.toInt32(),
+            raceCtx.evaluateScript("__racePosts[4].args.chromeSummary.agents_counts.working")?.toInt32(),
             2
         )
         XCTAssertEqual(
-            raceCtx.evaluateScript("__racePosts[5].args.chromeSummary.tasks.stage_counts.done")?.toInt32(),
+            raceCtx.evaluateScript("__racePosts[4].args.chromeSummary.tasks.stage_counts.done")?.toInt32(),
             2
         )
         XCTAssertEqual(
-            raceCtx.evaluateScript("__racePosts[5].args.chromeSummary.active_form")?.toString(),
+            raceCtx.evaluateScript("__racePosts[4].args.chromeSummary.active_form")?.toString(),
             "Verifying host wiring"
         )
         XCTAssertEqual(raceCtx.evaluateScript("__racePops")?.toInt32(), 0)
@@ -2196,7 +2171,6 @@ final class LiveActivityTests: XCTestCase {
             pairedServer: server,
             eventChannel: channel,
             eventToken: token,
-            initialInsets: .zero,
             enableOfflineBootGuard: false,
             capabilities: ImpromptuConstants.impHostCapabilities,
             isDemoContext: true
@@ -2220,22 +2194,27 @@ final class LiveActivityTests: XCTestCase {
           this.pathname = str.charAt(0) === '/' ? str.split(/[?#]/)[0] : ((bm[2] || '/').replace(/[^/]*$/, '') + str).split(/[?#]/)[0];
         }
         function SharedWorker() { this.port = new EventTarget(); }
+        function EventSource(url) { this.url = url; }
+        EventSource.prototype = Object.create(EventTarget.prototype);
+        EventSource.prototype.constructor = EventSource;
         var document = { addEventListener: function() {} };
         var window = new EventTarget();
         window.location = { origin: 'https://box.example.ts.net', pathname: '/imp/', href: 'https://box.example.ts.net/imp/' };
         window.SharedWorker = SharedWorker;
+        window.EventSource = EventSource;
         window.webkit = { messageHandlers: { impHost: { postMessage: function(m) { __demoPosts.push(m); return Promise.resolve({}); } } } };
         window.top = window;
         window.self = window;
         """)
         _ = demoCtx.evaluateScript(demoScript)
         _ = demoCtx.evaluateScript("""
-        var dsw = new window.SharedWorker('/imp/dist/sse_worker.js');
-        dsw.port.dispatchEvent({ type: 'message', data: { type: 'chrome_summary', summary: { store_id: 'default', active_tasks: 3 } } });
+        var des = new window.EventSource('/imp/api/events');
+        des.dispatchEvent({ type: 'chrome_summary', data: JSON.stringify({ store_id: 'default', active_tasks: 3 }) });
         """)
         XCTAssertNil(demoCtx.exception)
         XCTAssertEqual(demoCtx.evaluateScript("__demoPosts.length")?.toInt32(), 0)
         XCTAssertTrue(demoCtx.evaluateScript("window.SharedWorker === SharedWorker")?.toBool() == true)
+        XCTAssertTrue(demoCtx.evaluateScript("window.EventSource === EventSource")?.toBool() == true)
     }
     #endif
 

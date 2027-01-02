@@ -584,8 +584,7 @@ for path, build_job, rel_job, touched in specs:
                 proc = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
                 assert proc.returncode == 0, f"{path}:{jname}[{idx}] bash -n: {proc.stderr}"
     if rel_job == "testflight":
-        assert "aarch64-apple-ios-sim" in raw_text, "ios.yml must install simulator Rust target"
-        assert "aarch64-apple-ios" in raw_text, "ios.yml must install device Rust target"
+        assert "aarch64-apple-ios" not in raw_text, "ios.yml must not install unused iOS Rust cross-targets"
         assert "IMP_UI_BUNDLE_MANIFEST_URL" in raw_text
         assert "IMP_UI_BUNDLE_PUBLIC_KEY_HEX" in raw_text
         assert "IMP_REQUIRE_BUNDLE_SIGNATURE=1" in raw_text

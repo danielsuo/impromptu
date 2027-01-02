@@ -1206,7 +1206,6 @@ final class BackgroundEngineTests: XCTestCase {
             pairedServer: paired,
             eventChannel: "ch",
             eventToken: "tok",
-            initialInsets: .zero,
             enableOfflineBootGuard: false
         )
         XCTAssertTrue(liveScript.contains("drainStagedDeltas:"))
@@ -1220,7 +1219,6 @@ final class BackgroundEngineTests: XCTestCase {
             pairedServer: paired,
             eventChannel: "ch",
             eventToken: "tok",
-            initialInsets: .zero,
             enableOfflineBootGuard: false,
             capabilities: ImpromptuConstants.impHostDemoCapabilities,
             isDemoContext: true
@@ -4601,7 +4599,6 @@ final class BackgroundEngineTests: XCTestCase {
             pairedServer: paired,
             eventChannel: "ch",
             eventToken: "tok",
-            initialInsets: .zero,
             enableOfflineBootGuard: false
         )
 

@@ -136,7 +136,6 @@
     overflow-y: auto;
     overflow-x: hidden;
     overscroll-behavior-y: contain;
-    -webkit-overflow-scrolling: touch;
     scrollbar-width: thin;
   }
 
@@ -432,7 +431,6 @@
     overflow-x: auto;
     overflow-y: hidden;
     overscroll-behavior-x: contain;
-    -webkit-overflow-scrolling: touch;
     touch-action: pan-x pan-y;
     scrollbar-width: none;
   }
@@ -827,7 +825,6 @@
     overflow-y: auto;
     overflow-x: hidden;
     overscroll-behavior-y: contain;
-    -webkit-overflow-scrolling: touch;
   }
 
   .imp-wb-attach-list[hidden] {
@@ -1099,7 +1096,6 @@
     overflow-x: auto;
     overflow-y: hidden;
     overscroll-behavior-x: contain;
-    -webkit-overflow-scrolling: touch;
     touch-action: pan-x pan-y;
     scrollbar-width: none;
   }

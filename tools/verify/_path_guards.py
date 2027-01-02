@@ -5425,14 +5425,17 @@ _IOS_HOOK_RULES: tuple[
         _IOS_TYPOGRAPHY_EXTS,
         re.compile(
             r"-webkit-fill-available"
+            r"|-webkit-overflow-scrolling"
+            r"|interactive-widget\s*=\s*resizes-content"
             r"|\b(?:webkitAudioContext|webkitConnection|mozConnection)\b"
             r"|data-imp-glass",
             re.I,
         ),
         True,
         (
-            "forbidden legacy WebKit/glass shim (max = 0; use standard APIs,"
-            " 100dvh, and canonical opaque PWA surfaces)"
+            "forbidden legacy WebKit/glass/viewport shim (max = 0; use"
+            " standard APIs, 100dvh, visualViewport, and canonical opaque PWA"
+            " surfaces)"
         ),
     ),
 )
@@ -5456,12 +5459,13 @@ IMP_HOST_CONTRACT_FILES = (
     _IMP_HOST_AUTH_REL,
 )
 
-# Legacy umbrella alias accepted by both BridgeEnvelope.swift and platform.ts
-# without being advertised in Constants.swift impHostCapabilities.
-_IMP_HOST_LEGACY_COMPAT_CAPS = frozenset({"background.v1"})
+# Legacy umbrella aliases accepted by both BridgeEnvelope.swift and platform.ts
+# without being advertised in Constants.swift impHostCapabilities (empty: all
+# legacy aliases such as `background.v1` have been retired).
+_IMP_HOST_LEGACY_COMPAT_CAPS: frozenset[str] = frozenset()
 # Capabilities wired exclusively inside the native-injected BridgeEnvelope.swift
 # bootstrap script rather than exposed on PlatformAdapter.
-_IMP_HOST_BOOTSTRAP_ONLY_CAPS = frozenset({"live_activity.v1"})
+_IMP_HOST_BOOTSTRAP_ONLY_CAPS = frozenset({"live_activity.v1", "status_bar.v1"})
 _REQUIRED_AUTH_COOKIE_KEYS = frozenset({
     "imp_ui_session",
     "imp_ui_device",
@@ -6528,11 +6532,17 @@ _IOS_PURITY_WEB_EXTS = frozenset(
 )
 _IOS_PURITY_SKIP_DIRS = SKIP_DIRS | {"tests", "Tests"}
 _IOS_PURITY_FORBIDDEN_RE = re.compile(
-    r"(?i:data-imp-host-kb|data-imp-host-height)"
+    r"(?i:data-imp-host-kb|data-imp-host-height"
+    r"|-webkit-overflow-scrolling"
+    r"|interactive-widget\s*=\s*resizes-content)"
     r"|obscuredContentInsets"
     r"|UIResponder\.keyboard[A-Za-z0-9_]*"
 )
-_IOS_PURITY_SWIFT_INSET_RE = re.compile(r"--imp-inset-[A-Za-z0-9_-]*")
+_IOS_PURITY_SWIFT_INSET_RE = re.compile(
+    r"--imp-inset-[A-Za-z0-9_-]*"
+    r"|\bcaptureEditableCaret\b"
+    r"|window\.SharedWorker\s*="
+)
 
 
 def scan_ios_purity(
@@ -6560,6 +6570,7 @@ def scan_ios_purity(
       root_res / "clients" / "web",
       root_res / "agent" / "ui",
       root_res / "clients" / "mobile" / "src",
+      root_res / "imp" / "src",
   ]
   pkgs_dir = root_res / "packages"
   if pkgs_dir.is_dir():
@@ -6614,8 +6625,10 @@ def scan_ios_purity(
               findings.append((
                   IOS_PURITY_CAT,
                   f"{rel}:{lineno}",
-                  f"forbidden Swift-to-JS `{mi.group(0)}` CSS write/reference"
-                  " (native shell must not mutate web `--imp-inset-*` vars)",
+                  f"forbidden Swift-to-JS `{mi.group(0)}` shim/reference"
+                  " (native shell must not mutate web `--imp-inset-*` vars,"
+                  " inject legacy caret guards, or proxy"
+                  " `window.SharedWorker`)",
               ))
 
   for wr in sorted(web_roots):

@@ -295,9 +295,7 @@ function assertBalancedSwiftDelimiters(relPath: string): string {
 
 const DEFAULT_IOS_CAPS = [
   'auth.session_v1',
-  'haptics.v1',
   'lifecycle.v1',
-  'insets.v1',
   'constraints.v1',
   'status_bar.v1',
   'offline.shell_warm_v1',
@@ -346,10 +344,6 @@ function extractSwiftBootstrapScript(vars: {
     .replaceAll(
       '\\(isDemoContext ? "true" : "false")',
       vars.isDemoContext ? 'true' : 'false',
-    )
-    .replaceAll(
-      '\\(insetsJSON)',
-      JSON.stringify({top: 59, right: 0, bottom: 34, left: 0, keyboard: 0}),
     )
     .replaceAll(
       slot,

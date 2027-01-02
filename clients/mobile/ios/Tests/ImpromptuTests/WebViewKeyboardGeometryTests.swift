@@ -375,19 +375,10 @@ private final class WorkbenchHarness {
     ) -> MountedWebView {
         let ucc = WKUserContentController()
         ucc.addScriptMessageHandler(handler, contentWorld: .page, name: ImpromptuConstants.impHostHandlerName)
-        let sa = vc.view.safeAreaInsets
-        let initial = SafeInsets(
-            top: Double(sa.top),
-            right: Double(sa.right),
-            bottom: Double(sa.bottom),
-            left: Double(sa.left),
-            keyboard: 0
-        )
         let bootstrap = ImpHostScripts.makeBootstrapScript(
             pairedServer: pairedServer,
             eventChannel: eventChannel,
             eventToken: eventToken,
-            initialInsets: initial,
             enableOfflineBootGuard: false
         )
         ucc.addUserScript(WKUserScript(source: bootstrap, injectionTime: .atDocumentStart, forMainFrameOnly: true))
@@ -597,19 +588,15 @@ private final class WorkbenchHarness {
         throw URLError(.timedOut)
     }
 
-    func rawInsets(keyboard: Double) -> SafeInsets {
-        let sa = safeArea
-        return SafeInsets(
-            top: Double(sa.top),
-            right: Double(sa.right),
-            bottom: Double(sa.bottom),
-            left: Double(sa.left),
-            keyboard: keyboard
-        )
-    }
-
     func emitInsets(keyboard: Double = 0) async throws {
-        let payload = rawInsets(keyboard: keyboard).toJSONValue().toFoundation()
+        let sa = safeArea
+        let payload: [String: Double] = [
+            "top": Double(sa.top),
+            "right": Double(sa.right),
+            "bottom": Double(sa.bottom),
+            "left": Double(sa.left),
+            "keyboard": keyboard,
+        ]
         let script = """
         window.dispatchEvent(new CustomEvent(channel, { detail: { token: token, kind: 'insets', payload: payload } }));
         """
@@ -922,7 +909,7 @@ private final class WorkbenchHarness {
               return {
                 loadToken: \(loadToken),
                 ready: Boolean(input),
-                hasImpHost: Boolean(window.ImpHost && window.ImpHost.insets),
+                hasImpHost: Boolean(window.ImpHost && window.ImpHost.insets === undefined),
                 errors: window.__errs.slice(),
                 innerHeight: window.innerHeight,
                 dvh: document.getElementById('dvh-probe').getBoundingClientRect().height,
@@ -1369,7 +1356,7 @@ final class WebViewKeyboardGeometryTests: XCTestCase {
         try await harness.emitInsets(keyboard: 396)
         try await harness.waitFrames()
         let resizeCount = try await harness.decodeJS(Int.self, expression: "String(window.__resizeCount)")
-        XCTAssertEqual(resizeCount, 0, "passive ImpHost.insets must never dispatch synthetic window resize events")
+        XCTAssertEqual(resizeCount, 0, "retired insets events must never dispatch synthetic window resize events")
 
         for cycle in 1...2 {
             try await harness.emitInsets(keyboard: 396)
@@ -1378,7 +1365,7 @@ final class WebViewKeyboardGeometryTests: XCTestCase {
             let open = try await harness.waitForSnapshot(description: "legacy c\(cycle) open") {
                 abs($0.bottombar.bottom - (hostH - 396)) <= 1
             }
-            XCTAssertEqual(open.rootInsetKb, "0px", "legacy listener must always receive passive keyboard=0")
+            XCTAssertEqual(open.rootInsetKb, "", "retired ImpHost.insets must stay absent so :root --imp-inset-kb stays unset")
             assertGeometry(
                 open,
                 baselineTopbarHeight: base.topbar.height,
@@ -1396,7 +1383,7 @@ final class WebViewKeyboardGeometryTests: XCTestCase {
             let closed = try await harness.waitForSnapshot(description: "legacy c\(cycle) closed") {
                 abs($0.bottombar.bottom - hostH) <= 1
             }
-            XCTAssertEqual(closed.rootInsetKb, "0px")
+            XCTAssertEqual(closed.rootInsetKb, "")
             assertGeometry(
                 closed,
                 baselineTopbarHeight: base.topbar.height,
@@ -1796,7 +1783,6 @@ final class WebViewKeyboardGeometryTests: XCTestCase {
             pairedServer: paired,
             eventChannel: "imp-test-full-wb",
             eventToken: "tok-full-wb",
-            initialInsets: SafeInsets(top: 62, right: 0, bottom: 34, left: 0, keyboard: 0),
             enableOfflineBootGuard: false
         )
         ucc.addUserScript(WKUserScript(source: bootstrap, injectionTime: .atDocumentStart, forMainFrameOnly: true))

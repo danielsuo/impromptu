@@ -6,8 +6,6 @@ import { describe, it } from 'node:test';
 import {
   type BackgroundCapabilities,
   type DeepLinkRoute,
-  type SafeInsets,
-  type SharedPayload,
   type StagedDeltaRecord,
   createPlatformAdapter,
   detectBackgroundCapabilities,
@@ -23,9 +21,7 @@ import { reportNativeShellFailed } from '../dist/shell_boot.js';
 
 function makeFakeHost(caps: readonly string[] = [
   'auth.session_v1',
-  'haptics.v1',
   'lifecycle.v1',
-  'insets.v1',
   'status_bar.v1',
   'offline.shell_warm_v1',
   'switcher.v1',
@@ -47,12 +43,9 @@ function makeFakeHost(caps: readonly string[] = [
     network: new Set<(x: unknown) => void>(),
     deepLink: new Set<(x: unknown) => void>(),
     memoryWarning: new Set<(x?: unknown) => void>(),
-    insets: new Set<(x: unknown) => void>(),
-    share: new Set<(x: unknown) => void>(),
   };
   const pendingDeepLinks: unknown[] = [];
   let refreshImpl: () => Promise<boolean> = async () => true;
-  let currentInsets: SafeInsets = { top: 47, right: 0, bottom: 34, left: 0, keyboard: 0 };
   const sub = <T>(set: Set<(x: T) => void>, fn: (x: T) => void, replay = false) => {
     set.add(fn);
     if (replay && pendingDeepLinks.length) {
@@ -82,26 +75,12 @@ function makeFakeHost(caps: readonly string[] = [
       enable: async (mode: string) => { calls.push({ op: 'push.enable', args: [mode] }); return false; },
       disable: async () => { calls.push({ op: 'push.disable', args: [] }); },
     },
-    share: {
-      out: async (item: unknown) => { calls.push({ op: 'share.out', args: [item] }); return true; },
-      onIncoming: (fn: (x: unknown) => void) => sub(listeners.share, fn),
-    },
-    haptics: {
-      trigger: (kind: string) => { calls.push({ op: 'haptics.trigger', args: [kind] }); },
-    },
-    statusBar: {
-      setStyle: (appearance: unknown) => { calls.push({ op: 'statusBar.setStyle', args: [appearance] }); },
-    },
     lifecycle: {
       onResume: (fn: (x: unknown) => void) => sub(listeners.resume, fn),
       onPause: (fn: () => void) => sub(listeners.pause, fn),
       onNetworkChange: (fn: (x: unknown) => void) => sub(listeners.network, fn),
       onDeepLink: (fn: (x: unknown) => void) => sub(listeners.deepLink, fn, true),
       onMemoryWarning: (fn: () => void) => sub(listeners.memoryWarning, fn),
-    },
-    insets: {
-      get: () => currentInsets,
-      onChange: (fn: (x: unknown) => void) => sub(listeners.insets, fn),
     },
     offline: {
       getWarmPolicy: async () => {
@@ -130,7 +109,6 @@ function makeFakeHost(caps: readonly string[] = [
     listeners,
     pendingDeepLinks,
     setRefresh: (fn: () => Promise<boolean>) => { refreshImpl = fn; },
-    setInsets: (ins: SafeInsets) => { currentInsets = ins; },
   };
 }
 
@@ -204,28 +182,25 @@ describe('PlatformAdapter (clients/web/core/host/platform.ts)', () => {
     });
     await p.offline.clearShellCache();
     p.offline.reportQueuedCount(5);
-    p.haptics.trigger('light');
     p.openInstanceSwitcher();
+    for (const retired of ['share', 'haptics', 'statusBar', 'insets']) {
+      assert.equal(retired in p, false, `retired PlatformAdapter.${retired} must stay absent`);
+    }
 
-    // Gesture-gated openExternal & share.out.
+    // Gesture-gated openExternal.
     assert.equal(await p.openExternal('https://example.org/ok'), true);
     assert.deepEqual(opened, [['https://example.org/ok', '_blank', 'noopener,noreferrer']]);
     assert.equal(await p.openExternal('javascript:alert(1)'), false);
-    assert.equal(await p.share.out({ title: 'Hi', url: 'https://example.org' }), true);
-    assert.equal(shared.length, 1);
     active = false;
     assert.equal(await p.openExternal('https://example.org/blocked'), false);
-    assert.equal(await p.share.out({ text: 'blocked' }), false);
 
-    // Lifecycle & insets.
+    // Lifecycle.
     let pauses = 0;
     const resumes: number[] = [];
     const nets: boolean[] = [];
-    const ins: SafeInsets[] = [];
     const u1 = p.lifecycle.onPause(() => { pauses += 1; });
     const u2 = p.lifecycle.onResume((i) => resumes.push(i.hiddenMs));
     const u3 = p.lifecycle.onNetworkChange((o) => nets.push(o));
-    const u4 = p.insets.onChange((i) => ins.push(i));
     let webMemWarnings = 0;
     const u5 = p.lifecycle.onMemoryWarning(() => { webMemWarnings += 1; });
     vis = 'hidden';
@@ -235,20 +210,18 @@ describe('PlatformAdapter (clients/web/core/host/platform.ts)', () => {
     docTarget.dispatchEvent(new Event('visibilitychange'));
     winTarget.dispatchEvent(new Event('offline'));
     winTarget.dispatchEvent(new Event('online'));
-    insetVars['--imp-inset-kb'] = '280px';
-    vvTarget.dispatchEvent(new Event('resize'));
     assert.equal(pauses, 1);
     assert.deepEqual(resumes, [3_500]);
     assert.deepEqual(nets, [false, true]);
-    assert.deepEqual(ins, [{ top: 12, right: 0, bottom: 0, left: 0, keyboard: 280 }]);
     assert.equal(webMemWarnings, 0);
-    u1(); u2(); u3(); u4(); u5();
+    u1(); u2(); u3(); u5();
 
     // Subframe ignores window.ImpHost even if present.
     const { host } = makeFakeHost();
     const subWin = { top: {}, ImpHost: host } as unknown as Window;
     assert.equal(createPlatformAdapter({ window: subWin, document: null, navigator: null }).kind, 'web');
-    // Wrong protocol/version falls back to web.
+    // Wrong kind/protocol/version falls back to web.
+    assert.equal(createPlatformAdapter({ host: { ...host, kind: 'android' } }).kind, 'web');
     assert.equal(createPlatformAdapter({ host: { ...host, bridgeVersion: 2 } }).kind, 'web');
     assert.equal(createPlatformAdapter({ host: { ...host, protocol: 'imp-host-v2' } }).kind, 'web');
   });
@@ -307,23 +280,6 @@ describe('PlatformAdapter (clients/web/core/host/platform.ts)', () => {
     assert.equal(denied.status, 401);
     assert.equal(authRequiredCount, 1);
 
-    // status_bar.v1 validates style + strict #rrggbb hex and normalizes lowercase.
-    p.statusBar.setStyle({ style: 'light-content', backgroundColor: '#282C34' });
-    p.statusBar.setStyle({ style: 'dark-content', backgroundColor: '#f3f4f6' });
-    p.statusBar.setStyle({ style: 'auto' });
-    p.statusBar.setStyle({ style: 'dark' as 'dark-content', backgroundColor: '#282c34' });
-    p.statusBar.setStyle({ style: 'light-content', backgroundColor: '#fff' });
-    p.statusBar.setStyle({ style: 'light-content', backgroundColor: '#282c34ff' });
-    p.statusBar.setStyle({ style: 'light-content', backgroundColor: 'rgb(0,0,0)' });
-    assert.deepEqual(
-      fake.calls.filter((c) => c.op === 'statusBar.setStyle').map((c) => c.args[0]),
-      [
-        { style: 'light-content', backgroundColor: '#282c34' },
-        { style: 'dark-content', backgroundColor: '#f3f4f6' },
-        { style: 'auto' },
-      ],
-    );
-
     // Offline warm validation & clamping.
     await p.offline.reportWarm({
       uiVersion: 'abc123',
@@ -365,7 +321,7 @@ describe('PlatformAdapter (clients/web/core/host/platform.ts)', () => {
     await p.offline.clearShellCache();
     assert.equal(fake.calls.some((c) => c.op === 'offline.clearShellCache'), true);
 
-    // Buffered deep links, memory warnings, incoming share sanitization, haptics, insets, switcher.
+    // Buffered deep links, memory warnings, and switcher.
     const routes: DeepLinkRoute[] = [];
     p.lifecycle.onDeepLink((r) => routes.push(r));
     assert.deepEqual(routes, [{ view: 'chat', channel: 'imp::flywheel', thread: 'msg-1' }]);
@@ -383,14 +339,6 @@ describe('PlatformAdapter (clients/web/core/host/platform.ts)', () => {
     assert.equal(await olderHost.push.getStatus(), 'unsupported');
     await assert.rejects(() => p.offline.reportShellState({ status: 42 } as unknown as { status: 'ready' }));
     await assert.rejects(() => p.offline.reportShellState({ status: 'failed', reason: 42 } as unknown as { status: 'failed' }));
-    const shares: SharedPayload[] = [];
-    p.share.onIncoming((s) => shares.push(s));
-    for (const fn of fake.listeners.share) {
-      fn({ text: 'note', url: 'javascript:bad', files: [{ name: 'a.png', mimeType: 'image/png', sizeBytes: 12, blobId: 'b1' }] });
-    }
-    assert.deepEqual(shares, [{ text: 'note', files: [{ name: 'a.png', mimeType: 'image/png', sizeBytes: 12, blobId: 'b1' }] }]);
-    assert.deepEqual(p.insets.get(), { top: 47, right: 0, bottom: 34, left: 0, keyboard: 0 });
-    p.haptics.trigger('success');
     p.openInstanceSwitcher();
     assert.equal(fake.calls.some((c) => c.op === 'openInstanceSwitcher'), true);
 
@@ -418,32 +366,9 @@ describe('PlatformAdapter (clients/web/core/host/platform.ts)', () => {
     } as unknown as Window;
     const lp = createPlatformAdapter({ host: limited.host, navigator: nav, document: demoDoc, window: demoWin });
     lp.openInstanceSwitcher();
-    lp.statusBar.setStyle({ style: 'light-content', backgroundColor: '#282c34' });
     await lp.offline.reportShellState({ status: 'ready', uiVersion: 'v1' });
-    assert.deepEqual(lp.insets.get(), { top: 0, right: 0, bottom: 0, left: 0, keyboard: 0 });
     assert.equal(limited.calls.length, 0);
 
-    // Native hosts without ImpHost.share fall back to gesture-gated navigator.share; legacy hosts still use ImpHost.share.out.
-    const { share: _legacyShare, ...hostWithoutShare } = fake.host;
-    const webShared: unknown[] = [];
-    let shareActive = true;
-    const shareNav = {
-      get userActivation() { return { isActive: shareActive }; },
-      share: async (item: unknown) => { webShared.push(item); },
-    } as unknown as Navigator;
-    const noShareAdapter = createPlatformAdapter({ host: Object.freeze(hostWithoutShare), navigator: shareNav });
-    assert.equal(await noShareAdapter.share.out({ title: 'Doc', url: 'https://example.org/doc' }), true);
-    assert.deepEqual(webShared, [{ title: 'Doc', url: 'https://example.org/doc' }]);
-    assert.equal(await noShareAdapter.share.out({ url: 'javascript:alert(1)' }), false);
-    shareActive = false;
-    assert.equal(await noShareAdapter.share.out({ text: 'blocked' }), false);
-    assert.equal(webShared.length, 1);
-    const noNavShare = createPlatformAdapter({ host: Object.freeze(hostWithoutShare), navigator: { userActivation: { isActive: true } } as unknown as Navigator });
-    assert.equal(await noNavShare.share.out({ text: 'none' }), false);
-    shareActive = true;
-    const legacyShareAdapter = createPlatformAdapter({ host: fake.host, navigator: shareNav });
-    assert.equal(await legacyShareAdapter.share.out({ text: 'via-host' }), true);
-    assert.equal(webShared.length, 1);
     let paused = 0;
     let resumed = 0;
     const netStates: boolean[] = [];
@@ -499,7 +424,8 @@ describe('PlatformAdapter (clients/web/core/host/platform.ts)', () => {
       'auth.session_v1',
       'push.relay_e2ee_v1',
       'push.relay_wake_v1',
-      'background.v1',
+      'background.delta_v1',
+      'background.outbox_v1',
     ]);
     const nativeHost = Object.freeze({
       ...fake.host,
@@ -967,7 +893,7 @@ describe('PlatformAdapter (clients/web/core/host/platform.ts)', () => {
     }
     assert.deepEqual(clearCalls, [[], [], ['team-core'], ['default'], ['a.b_c-1']]);
 
-    // Missing background.delta_v1 / background.v1 makes 0 host calls.
+    // Missing background.delta_v1 makes 0 host calls.
     const noCapCalls: unknown[][] = [];
     const noCap = createPlatformAdapter({
       host: Object.freeze({

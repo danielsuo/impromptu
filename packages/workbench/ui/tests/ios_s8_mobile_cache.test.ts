@@ -118,11 +118,11 @@ describe('S8 mobile blob budget, memory-warning revocation & iOS warm scheduling
     assert.equal(ocMod.MAX_CACHED_PAGES_BYTES, 256 * MIB);
 
     const iosHost = { kind: 'ios', protocol: 'imp-host-v1', version: 1, bridgeVersion: 1 };
-    const androidHost = { kind: 'android', bridgeVersion: 1 };
+    const unsupportedAndroidHost = { kind: 'android', bridgeVersion: 1 };
     assert.equal(ocMod.resolveDefaultMaxPagesBytes({ host: iosHost, window: null, navigator: null }), 128 * MIB);
     assert.equal(ocMod.resolveDefaultMaxPagesBytes({ window: null, navigator: { userAgent: 'Mozilla/5.0 (X11; Linux x86_64)', maxTouchPoints: 0 } }), 256 * MIB);
     assert.equal(ocMod.resolveDefaultMaxBlobsBytes({ host: iosHost, window: null, navigator: null }), 32 * MIB);
-    assert.equal(ocMod.resolveDefaultMaxBlobsBytes({ host: androidHost, window: null, navigator: null }), 32 * MIB);
+    assert.equal(ocMod.resolveDefaultMaxBlobsBytes({ host: unsupportedAndroidHost, window: null, navigator: null }), 64 * MIB);
     assert.equal(
       ocMod.resolveDefaultMaxBlobsBytes({
         window: null,

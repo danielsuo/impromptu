@@ -89,7 +89,6 @@
       resize: none;
       overflow-y: hidden;
       overscroll-behavior-y: contain;
-      -webkit-overflow-scrolling: touch;
       scrollbar-width: none;
       outline: none;
     }
@@ -254,7 +253,6 @@
       max-block-size: min(16rem, 45dvh);
       overflow-y: auto;
       overscroll-behavior: contain;
-      -webkit-overflow-scrolling: touch;
       touch-action: pan-y;
       border: var(--imp-border-width) solid var(--imp-border-strong);
       border-radius: var(--imp-radius-lg);

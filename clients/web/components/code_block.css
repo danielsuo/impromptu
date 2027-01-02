@@ -101,7 +101,6 @@
       min-inline-size: 0;
       max-inline-size: 100%;
       overflow: auto;
-      -webkit-overflow-scrolling: touch;
       overscroll-behavior-x: contain;
       overscroll-behavior-y: auto;
       touch-action: pan-x pan-y;

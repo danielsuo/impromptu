@@ -292,7 +292,7 @@ public enum ExternalLinkActivationPolicy {
     }
 }
 
-/// Token-bucket rate limiter (30 calls/s burst 60; haptics 10/s, §4.4).
+/// Token-bucket rate limiter (30 calls/s burst 60, §4.4).
 public struct TokenBucket: Equatable, Sendable {
     public let ratePerSecond: Double
     public let burst: Double
@@ -727,14 +727,6 @@ public enum ZoneANativeEvent: Equatable, Sendable {
     }
 }
 
-public enum HapticKind: String, Equatable, Sendable {
-    case selection
-    case light
-    case medium
-    case success
-    case error
-}
-
 /// Foreground status-bar icon/text style requested by the active page theme (`status_bar.v1`).
 public enum StatusBarStyle: String, Equatable, Sendable {
     /// Light status-bar icons/text for dark page surfaces.
@@ -836,23 +828,9 @@ public struct StatusBarAppearance: Equatable, Sendable {
     }
 }
 
-public struct SafeInsets: Equatable, Sendable {
-    public let top: Double
-    public let right: Double
-    public let bottom: Double
-    public let left: Double
-    public let keyboard: Double
-
-    public static let zero = SafeInsets(top: 0, right: 0, bottom: 0, left: 0, keyboard: 0)
-
-    public init(top: Double, right: Double, bottom: Double, left: Double, keyboard: Double) {
-        self.top = top.isFinite ? max(0, top) : 0
-        self.right = right.isFinite ? max(0, right) : 0
-        self.bottom = bottom.isFinite ? max(0, bottom) : 0
-        self.left = left.isFinite ? max(0, left) : 0
-        self.keyboard = keyboard.isFinite ? max(0, keyboard) : 0
-    }
-
+/// Outer `WKScrollView` pinch-zoom/pinning predicates (safe-area insets are owned solely by CSS
+/// `env(safe-area-inset-*)` and `visualViewport`).
+public enum SafeInsets {
     /// Returns `true` when a pinned-shell `WKWebView` outer scroll view is neither actively
     /// zooming nor settled at a pinch-zoom scale above `1.01`.
     public static func isOuterScrollUnzoomed(
@@ -880,16 +858,6 @@ public struct SafeInsets: Equatable, Sendable {
             isZoomBouncing: isZoomBouncing,
             zoomScale: zoomScale
         ) && (offsetX != 0 || offsetY != 0)
-    }
-
-    public func toJSONValue() -> JSONValue {
-        .object([
-            "top": .double(top),
-            "right": .double(right),
-            "bottom": .double(bottom),
-            "left": .double(left),
-            "keyboard": .double(keyboard),
-        ])
     }
 }
 
@@ -927,7 +895,6 @@ public enum ImpHostRequest: Equatable, Sendable {
     case pushGetStatus
     case pushEnable(mode: PushMode)
     case pushDisable
-    case hapticsTrigger(kind: HapticKind)
     case statusBarSetStyle(StatusBarAppearance)
     case liveActivity(LiveActivityBridgeRequest)
     case offlineGetWarmPolicy
@@ -997,11 +964,6 @@ public enum ImpHostRequest: Equatable, Sendable {
             return .pushEnable(mode: mode)
         case "push.disable":
             return .pushDisable
-        case "haptics.trigger":
-            guard let raw = args["kind"]?.stringValue, let kind = HapticKind(rawValue: raw) else {
-                throw BridgeError.invalidArguments("haptics.trigger kind is invalid")
-            }
-            return .hapticsTrigger(kind: kind)
         case "statusBar.setStyle":
             guard let raw = args["style"]?.stringValue, let style = StatusBarStyle(rawValue: raw) else {
                 throw BridgeError.invalidArguments("statusBar.setStyle style is invalid")
@@ -1093,13 +1055,13 @@ public enum ImpHostRequest: Equatable, Sendable {
             return .backgroundClearBadge
         case "background.drainStagedDeltas":
             guard !isDemoContext,
-                  capabilities.contains("background.delta_v1") || capabilities.contains("background.v1") else {
+                  capabilities.contains("background.delta_v1") else {
                 throw BridgeError.unknownOp(envelope.op)
             }
             return .backgroundDrainStagedDeltas
         case "background.clearStagedDeltas":
             guard !isDemoContext,
-                  capabilities.contains("background.delta_v1") || capabilities.contains("background.v1") else {
+                  capabilities.contains("background.delta_v1") else {
                 throw BridgeError.unknownOp(envelope.op)
             }
             let storeId = try optionalString(args, key: "storeId", maxChars: 64)
@@ -1109,7 +1071,7 @@ public enum ImpHostRequest: Equatable, Sendable {
             return .backgroundClearStagedDeltas(storeId: storeId)
         case "background.handoffOutbox":
             guard !isDemoContext,
-                  capabilities.contains("background.outbox_v1") || capabilities.contains("background.v1") else {
+                  capabilities.contains("background.outbox_v1") else {
                 throw BridgeError.unknownOp(envelope.op)
             }
             guard let rawItems = args["items"]?.arrayValue,
@@ -1120,7 +1082,7 @@ public enum ImpHostRequest: Equatable, Sendable {
             return .backgroundHandoffOutbox(items: parsed)
         case "background.drainOutboxReceipts":
             guard !isDemoContext,
-                  capabilities.contains("background.outbox_v1") || capabilities.contains("background.v1") else {
+                  capabilities.contains("background.outbox_v1") else {
                 throw BridgeError.unknownOp(envelope.op)
             }
             return .backgroundDrainOutboxReceipts
@@ -1149,8 +1111,7 @@ public enum ImpHostRequest: Equatable, Sendable {
 
     static func hasAnyBackgroundCapability(_ capabilities: [String], isDemoContext: Bool) -> Bool {
         !isDemoContext && (
-            capabilities.contains("background.v1")
-                || capabilities.contains("background.delta_v1")
+            capabilities.contains("background.delta_v1")
                 || capabilities.contains("background.outbox_v1")
         )
     }
@@ -1173,7 +1134,6 @@ public struct ImpHostGate: Sendable {
     public var capabilities: [String]
     public let isDemoContext: Bool
     public var callBucket: TokenBucket
-    public var hapticsBucket: TokenBucket
     public var activationGate: UserActivationGate
 
     public init(
@@ -1187,10 +1147,6 @@ public struct ImpHostGate: Sendable {
         self.callBucket = TokenBucket(
             ratePerSecond: ImpromptuConstants.bridgeRatePerSecond,
             burst: ImpromptuConstants.bridgeRateBurst
-        )
-        self.hapticsBucket = TokenBucket(
-            ratePerSecond: ImpromptuConstants.hapticsRatePerSecond,
-            burst: ImpromptuConstants.hapticsRateBurst
         )
         self.activationGate = UserActivationGate()
     }
@@ -1215,9 +1171,6 @@ public struct ImpHostGate: Sendable {
             capabilities: capabilities,
             isDemoContext: isDemoContext
         )
-        if case .hapticsTrigger = request, !hapticsBucket.consume(now: now) {
-            throw BridgeError.rateLimited
-        }
         if request.requiresOnline && !isOnline {
             throw BridgeError.onlineRequired
         }
@@ -1239,7 +1192,6 @@ public enum ImpHostScripts {
         pairedServer: NormalizedServerURL,
         eventChannel: String,
         eventToken: String,
-        initialInsets: SafeInsets,
         enableOfflineBootGuard: Bool,
         bootGeneration: UInt64? = nil,
         capabilities: [String] = ImpromptuConstants.impHostCapabilities,
@@ -1250,7 +1202,6 @@ public enum ImpHostScripts {
             pairedServer: pairedServer,
             eventChannel: eventChannel,
             eventToken: eventToken,
-            initialInsets: initialInsets,
             enableOfflineBootGuard: enableOfflineBootGuard,
             bootGeneration: bootGeneration,
             capabilities: capabilities,
@@ -1286,22 +1237,22 @@ public enum ImpHostScripts {
               },
               clearBadge: () => call('background.clearBadge', {}).then((r) => Boolean(r && r.ok)),
               drainStagedDeltas: () => {
-                if (!capSet.has('background.delta_v1') && !capSet.has('background.v1')) return Promise.resolve(freeze([]));
+                if (!capSet.has('background.delta_v1')) return Promise.resolve(freeze([]));
                 return call('background.drainStagedDeltas', {}).then((r) => (r && Array.isArray(r.deltas) ? freeze(r.deltas) : freeze([])));
               },
               onStagedDelta: (fn) => subscribe(listeners.stagedDelta, fn, false),
               handoffOutbox: (items) => {
-                if (!capSet.has('background.outbox_v1') && !capSet.has('background.v1')) return Promise.resolve(false);
+                if (!capSet.has('background.outbox_v1')) return Promise.resolve(false);
                 if (!Array.isArray(items) || items.length === 0) return Promise.resolve(false);
                 return call('background.handoffOutbox', { items: items.slice(0, 100) }).then((r) => Boolean(r && r.accepted));
               },
               drainOutboxReceipts: () => {
-                if (!capSet.has('background.outbox_v1') && !capSet.has('background.v1')) return Promise.resolve(freeze([]));
+                if (!capSet.has('background.outbox_v1')) return Promise.resolve(freeze([]));
                 return call('background.drainOutboxReceipts', {}).then((r) => (r && Array.isArray(r.receipts) ? freeze(r.receipts) : freeze([])));
               },
               onOutboxReceipts: (fn) => subscribe(listeners.outboxReceipts, fn, false),
               clearStagedDeltas: (storeId) => {
-                if (!capSet.has('background.delta_v1') && !capSet.has('background.v1')) return Promise.resolve();
+                if (!capSet.has('background.delta_v1')) return Promise.resolve();
                 const args = storeId === undefined || storeId === null ? {} : { storeId };
                 return call('background.clearStagedDeltas', args).then(() => undefined);
               },
@@ -1313,7 +1264,6 @@ public enum ImpHostScripts {
         pairedServer: NormalizedServerURL,
         eventChannel: String,
         eventToken: String,
-        initialInsets: SafeInsets,
         enableOfflineBootGuard: Bool,
         bootGeneration: UInt64?,
         capabilities: [String],
@@ -1324,7 +1274,6 @@ public enum ImpHostScripts {
         let channelJSON = jsonLiteral(.string(eventChannel))
         let tokenJSON = jsonLiteral(.string(eventToken))
         let capsJSON = jsonLiteral(.array(capabilities.map(JSONValue.string)))
-        let insetsJSON = jsonLiteral(initialInsets.toJSONValue())
         let guardFlag = enableOfflineBootGuard ? "true" : "false"
         let bootGenJSON = bootGeneration.flatMap {
             $0 > 0 && $0 <= UInt64(ImpromptuConstants.maxSafeJSInteger) ? String($0) : nil
@@ -1496,7 +1445,6 @@ public enum ImpHostScripts {
             network: new Set(),
             deepLink: new Set(),
             memoryWarning: new Set(),
-            insets: new Set(),
             constraints: new Set(),
             stagedDelta: new Set(),
             outboxReceipts: new Set(),
@@ -1585,20 +1533,6 @@ public enum ImpHostScripts {
             }
           }
 
-          function normalizeInsets(raw) {
-            const n = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
-            return freeze({
-              top: n(raw && raw.top),
-              right: n(raw && raw.right),
-              bottom: n(raw && raw.bottom),
-              left: n(raw && raw.left),
-              // Passive safe-area edges only: the PWA owns keyboard sizing via visualViewport,
-              // so older servers reading ImpHost.insets never double-shrink <imp-shell>.
-              keyboard: 0,
-            });
-          }
-
-          let currentInsets = normalizeInsets(\(insetsJSON));
           const HEX6 = /^#[0-9a-fA-F]{6}$/;
           let lastStatusBarKey = '';
           function sendStatusBar(appearance) {
@@ -1737,84 +1671,6 @@ public enum ImpHostScripts {
               attachThemeObserver();
               syncStatusBarFromDom();
             }, { once: true });
-
-            // Preserve a collapsed caret when a pre-v0.0.2690 paired server's contenteditable
-            // sanitizer reparents a live Text node (e.g. bare Text or <div> -> <p>) without
-            // restoring Selection, which otherwise makes WebKit eject the caret to (root, N)
-            // and insert a new <p> on every keystroke. Strict no-op when the page restores or
-            // moves Selection itself (all servers >= v0.0.2690); remove once appMinProtocolVersion
-            // excludes pre-v0.0.2690 servers.
-            // Note: never use queueMicrotask from capture here — on trusted events (empty JS
-            // stack), WebKit drains microtasks between the capture and target listeners, before
-            // the editor's input handler runs.
-            const topChildOf = (root, node) => {
-              let cur = node;
-              while (cur && cur.parentNode && cur.parentNode !== root) cur = cur.parentNode;
-              return cur && cur.parentNode === root ? cur : null;
-            };
-            const captureEditableCaret = (ev) => {
-              if (!ev || ev.isComposing) return;
-              const target = ev.target;
-              if (!target || target.nodeType !== 1 || !target.isContentEditable) return;
-              if (typeof window.getSelection !== 'function' || typeof document.createRange !== 'function') return;
-              const sel = window.getSelection();
-              if (!sel || sel.rangeCount === 0) return;
-              const r = sel.getRangeAt(0);
-              if (!r.collapsed) return;
-              let node = null;
-              let offset = 0;
-              const sc = r.startContainer;
-              if (sc && sc.nodeType === 3 && target.contains(sc)) {
-                node = sc;
-                offset = r.startOffset;
-              } else if (sc === target && r.startOffset > 0) {
-                const prev = target.childNodes[r.startOffset - 1];
-                if (prev && prev.nodeType === 3) {
-                  node = prev;
-                  offset = typeof prev.data === 'string' ? prev.data.length : 0;
-                }
-              }
-              if (!node) return;
-              const parent = node.parentNode;
-              // Fast path: steady-state typing inside a direct <p> child is never wrapped.
-              if (parent && parent !== target && parent.parentNode === target && parent.tagName === 'P') return;
-              const topChild = topChildOf(target, node);
-              const type = ev.type;
-              let done = false;
-              let timer = null;
-              const tryRestore = () => {
-                if (done || !node.isConnected || !target.contains(node)) return false;
-                if (node.parentNode === parent && topChildOf(target, node) === topChild) return false;
-                const curSel = window.getSelection();
-                if (!curSel || curSel.rangeCount === 0) return false;
-                const curRange = curSel.getRangeAt(0);
-                if (!curRange.collapsed || curRange.startContainer !== target) return false;
-                const nr = document.createRange();
-                const len = typeof node.data === 'string' ? node.data.length : 0;
-                nr.setStart(node, Math.max(0, Math.min(offset, len)));
-                nr.collapse(true);
-                curSel.removeAllRanges();
-                curSel.addRange(nr);
-                return true;
-              };
-              const finish = () => {
-                if (done) return;
-                done = true;
-                if (timer !== null && typeof clearTimeout === 'function') {
-                  clearTimeout(timer);
-                  timer = null;
-                }
-                removeListener.call(target, type, onTarget, false);
-                removeListener.call(document, type, onFinish, false);
-              };
-              const onTarget = () => { if (tryRestore()) finish(); };
-              const onFinish = () => { tryRestore(); finish(); };
-              addListener.call(target, type, onTarget, { once: true });
-              addListener.call(document, type, onFinish, { once: true });
-              if (typeof setTimeout === 'function') timer = setTimeout(onFinish, 0);
-            };
-            addListener.call(document, 'input', captureEditableCaret, true);
-            addListener.call(document, 'compositionend', captureEditableCaret, true);
           }
 
           function callShellState(state) {
@@ -1935,16 +1791,13 @@ public enum ImpHostScripts {
                   emit(listeners.deepLink, frozen, true);
                 }
               }
-            } else if (kind === 'insets') {
-              currentInsets = normalizeInsets(payload);
-              emit(listeners.insets, currentInsets, true);
             } else if (kind === 'constraints' && capSet.has('constraints.v1') && payload && typeof payload === 'object') {
               currentConstraints = normalizeConstraints(payload);
               applyConstraintState(currentConstraints);
               emit(listeners.constraints, currentConstraints, true);
-            } else if (kind === 'stagedDelta' && !IS_DEMO_CONTEXT && (capSet.has('background.delta_v1') || capSet.has('background.v1')) && payload && typeof payload === 'object' && !Array.isArray(payload)) {
+            } else if (kind === 'stagedDelta' && !IS_DEMO_CONTEXT && capSet.has('background.delta_v1') && payload && typeof payload === 'object' && !Array.isArray(payload)) {
               emit(listeners.stagedDelta, freeze(Object.assign({}, payload)), true);
-            } else if (kind === 'outboxReceipts' && !IS_DEMO_CONTEXT && (capSet.has('background.outbox_v1') || capSet.has('background.v1')) && Array.isArray(payload)) {
+            } else if (kind === 'outboxReceipts' && !IS_DEMO_CONTEXT && capSet.has('background.outbox_v1') && Array.isArray(payload)) {
               emit(listeners.outboxReceipts, freeze(payload.slice()), true);
             } else if (kind === 'memoryWarning') {
               emit(listeners.memoryWarning, undefined, false);
@@ -1956,44 +1809,21 @@ public enum ImpHostScripts {
           if (!IS_DEMO_CONTEXT && capSet.has('live_activity.v1') && capSet.has('auth.session_v1') && typeof Proxy === 'function' && reflectConstruct) {
             let primaryStoreId = '';
             let lastLiveSummaryKey = '';
-            let liveSummaryActive = false;
-            let liveSummaryInFlight = false;
             let liveSyncGen = 0;
             let explicitLiveOverride = false;
 
             onLiveActivityResume = () => {
               lastLiveSummaryKey = '';
             };
-            onLiveActivityCall = (op, p) => {
+            onLiveActivityCall = (op) => {
               liveSyncGen += 1;
-              const gen = liveSyncGen;
-              liveSummaryInFlight = false;
               if (op === 'liveActivity.sync') {
-                // Yield passive SSE auto-sync to the explicit caller until `liveActivity.end` or `auth_required`.
+                // Yield passive SSE auto-sync to the explicit caller until `liveActivity.end`.
                 explicitLiveOverride = true;
                 lastLiveSummaryKey = '';
-                liveSummaryInFlight = true;
-                p.then(
-                  (res) => {
-                    if (gen !== liveSyncGen) return;
-                    liveSummaryInFlight = false;
-                    liveSummaryActive = Boolean(res && res.active);
-                  },
-                  () => {
-                    if (gen !== liveSyncGen) return;
-                    liveSummaryInFlight = false;
-                  },
-                );
               } else if (op === 'liveActivity.end') {
                 explicitLiveOverride = false;
                 lastLiveSummaryKey = '';
-                p.then(
-                  () => {
-                    if (gen !== liveSyncGen) return;
-                    liveSummaryActive = false;
-                  },
-                  () => {},
-                );
               }
             };
 
@@ -2106,59 +1936,11 @@ public enum ImpHostScripts {
               lastLiveSummaryKey = key;
               liveSyncGen += 1;
               const gen = liveSyncGen;
-              liveSummaryInFlight = true;
-
-              call('liveActivity.sync', payload, true).then((res) => {
+              call('liveActivity.sync', payload, true).catch(() => {
                 if (gen !== liveSyncGen) return;
-                liveSummaryInFlight = false;
-                liveSummaryActive = Boolean(res && res.active);
-              }).catch(() => {
-                if (gen !== liveSyncGen) return;
-                liveSummaryInFlight = false;
                 if (lastLiveSummaryKey === key) lastLiveSummaryKey = '';
               });
             };
-            const handleTransportStatus = (state) => {
-              if (state === 'live') {
-                lastLiveSummaryKey = '';
-              } else if (state === 'auth_required') {
-                liveSyncGen += 1;
-                explicitLiveOverride = false;
-                lastLiveSummaryKey = '';
-                const shouldEnd = liveSummaryActive || liveSummaryInFlight;
-                liveSummaryActive = false;
-                liveSummaryInFlight = false;
-                if (shouldEnd) {
-                  call('liveActivity.end', { reason: 'disconnect', immediate: true }, true).catch(() => {});
-                }
-              }
-            };
-
-            if (typeof window.SharedWorker === 'function') {
-              try {
-                window.SharedWorker = new Proxy(window.SharedWorker, {
-                  construct(Target, argList, newTarget) {
-                    const worker = reflectConstruct(Target, argList, newTarget);
-                    try {
-                      const rel = argList.length > 0 ? sameOriginRelPath(argList[0]) : null;
-                      if (rel !== null && worker && worker.port) {
-                        listenSafe(worker.port, 'message', (ev) => {
-                          let msg;
-                          try { msg = getMsgData(ev); } catch (_) { return; }
-                          if (!isPlainObj(msg)) return;
-                          if (msg.type === 'chrome_summary' && isPlainObj(msg.summary)) {
-                            forwardChromeSummary(msg.summary);
-                          } else if (msg.type === 'status' && typeof msg.state === 'string') {
-                            handleTransportStatus(msg.state);
-                          }
-                        });
-                      }
-                    } catch (_) {}
-                    return worker;
-                  },
-                });
-              } catch (_) {}
-            }
 
             if (typeof window.EventSource === 'function') {
               try {
@@ -2211,12 +1993,6 @@ public enum ImpHostScripts {
               enable: (mode) => call('push.enable', { mode }).then((r) => Boolean(r && r.enabled)),
               disable: () => call('push.disable', {}).then(() => undefined),
             }),
-            haptics: freeze({
-              trigger: (kind) => { call('haptics.trigger', { kind }).catch(() => {}); },
-            }),
-            statusBar: freeze({
-              setStyle: (appearance) => { sendStatusBar(appearance); },
-            }),
             /* __IMP_HOST_LIVE_ACTIVITY__ */
             lifecycle: freeze({
               onResume: (fn) => subscribe(listeners.resume, fn, false),
@@ -2224,10 +2000,6 @@ public enum ImpHostScripts {
               onNetworkChange: (fn) => subscribe(listeners.network, fn, false),
               onDeepLink: (fn) => subscribe(listeners.deepLink, fn, true),
               onMemoryWarning: (fn) => subscribe(listeners.memoryWarning, fn, false),
-            }),
-            insets: freeze({
-              get: () => currentInsets,
-              onChange: (fn) => subscribe(listeners.insets, fn, false),
             }),
             constraints: freeze({
               get: () => currentConstraints,

@@ -8,7 +8,7 @@ import CoreFoundation
 public enum ImpromptuConstants {
     public static let defaultBundleIdentifier = "is.suo.impromptu"
     public static let defaultAppGroupIdentifier = "group.is.suo.impromptu"
-    public static let defaultAppVersion = "0.0.2755"
+    public static let defaultAppVersion = "0.0.2756"
     public static let platformName = "ios"
     public static let serviceName = "impromptu"
     public static let urlScheme = "impromptu"
@@ -103,9 +103,7 @@ public enum ImpromptuConstants {
         "push.relay_wake_v1",
         "background.delta_v1",
         "background.outbox_v1",
-        "haptics.v1",
         "lifecycle.v1",
-        "insets.v1",
         "constraints.v1",
         "status_bar.v1",
         "live_activity.v1",
@@ -113,12 +111,10 @@ public enum ImpromptuConstants {
         "switcher.v1",
     ]
     /// Capabilities exposed in isolated, unpaired demo/Debug-host contexts:
-    /// activates inline Workbench `Switch server`, safe-area insets, live low-data/low-power
-    /// host constraints, live status-bar theme sync, local Dynamic Island Live Activities,
-    /// and haptics, while omitting remote session auth, push, background, and offline warming.
+    /// activates inline Workbench `Switch server`, live low-data/low-power host constraints,
+    /// live status-bar theme sync, and local Dynamic Island Live Activities, while omitting
+    /// remote session auth, push, background, and offline warming.
     public static let impHostDemoCapabilities: [String] = [
-        "haptics.v1",
-        "insets.v1",
         "constraints.v1",
         "status_bar.v1",
         "live_activity.v1",
@@ -132,8 +128,6 @@ public enum ImpromptuConstants {
     public static let maxEnvelopeIdLength = 128
     public static let bridgeRatePerSecond: Double = 30
     public static let bridgeRateBurst: Double = 60
-    public static let hapticsRatePerSecond: Double = 10
-    public static let hapticsRateBurst: Double = 10
     public static let userActivationWindowSeconds: TimeInterval = 5.0
 
     /// Network & watchdog timeouts (§2.4, §3.3, §6.3).

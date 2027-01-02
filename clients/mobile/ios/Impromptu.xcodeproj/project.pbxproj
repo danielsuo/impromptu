@@ -403,7 +403,6 @@
       isa = PBXNativeTarget;
       buildConfigurationList = F20000000000000000000003 /* Build configuration list for PBXNativeTarget "Impromptu" */;
       buildPhases = (
-        D50000000000000000000002 /* Build Embedded Rust Runtime */,
         D30000000000000000000002 /* Sources */,
         D10000000000000000000002 /* Frameworks */,
         D40000000000000000000001 /* Resources */,
@@ -608,25 +607,6 @@
       runOnlyForDeploymentPostprocessing = 0;
       shellPath = /bin/bash;
       shellScript = "set -euo pipefail\nbash \"${SRCROOT}/scripts/sync_web_phase.sh\"\n";
-    };
-    D50000000000000000000002 /* Build Embedded Rust Runtime */ = {
-      isa = PBXShellScriptBuildPhase;
-      alwaysOutOfDate = 1;
-      buildActionMask = 2147483647;
-      files = (
-      );
-      inputFileListPaths = (
-      );
-      inputPaths = (
-      );
-      name = "Build Embedded Rust Runtime";
-      outputFileListPaths = (
-      );
-      outputPaths = (
-      );
-      runOnlyForDeploymentPostprocessing = 0;
-      shellPath = /bin/bash;
-      shellScript = "set -euo pipefail\nbash \"${SRCROOT}/scripts/build_rust_phase.sh\"\n";
     };
     D50000000000000000000003 /* Stage Visual Matrix Test Fixtures */ = {
       isa = PBXShellScriptBuildPhase;
@@ -893,7 +873,6 @@
         );
         OTHER_LDFLAGS = (
           "$(inherited)",
-          "-limpromptu_mobile",
           "-framework",
           Security,
           "-framework",
@@ -903,7 +882,6 @@
         PRODUCT_MODULE_NAME = Impromptu;
         PRODUCT_NAME = Impromptu;
         SWIFT_EMIT_LOC_STRINGS = NO;
-        SWIFT_OBJC_BRIDGING_HEADER = "../rust/include/impromptu_mobile.h";
         SWIFT_VERSION = 5.0;
       };
       name = Debug;
@@ -926,7 +904,6 @@
         );
         OTHER_LDFLAGS = (
           "$(inherited)",
-          "-limpromptu_mobile",
           "-framework",
           Security,
           "-framework",
@@ -936,7 +913,6 @@
         PRODUCT_MODULE_NAME = Impromptu;
         PRODUCT_NAME = Impromptu;
         SWIFT_EMIT_LOC_STRINGS = NO;
-        SWIFT_OBJC_BRIDGING_HEADER = "../rust/include/impromptu_mobile.h";
         SWIFT_VERSION = 5.0;
       };
       name = Release;

@@ -556,7 +556,7 @@ describe('BG-2 Adaptive UI Background Updates & Settings Notifications (CDP)', {
           protocol: 'imp-host-v1',
           version: 1,
           bridgeVersion: 1,
-          capabilities: new Set(['push.relay_e2ee_v1', 'push.relay_wake_v1', 'background.v1']),
+          capabilities: new Set(['push.relay_e2ee_v1', 'push.relay_wake_v1', 'background.delta_v1', 'background.outbox_v1']),
           push: {
             getStatus: async () => nativeEnabled ? 'granted' : 'prompt',
             enable: async () => { nativeEnabled = true; return true; },

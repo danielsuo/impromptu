@@ -329,11 +329,11 @@ R1="$(make_fake_root basic)"
 
 # --dry-run works without xcrun/xcodebuild on Linux.
 run_case "${NO_XCODE_BIN}" env DEVELOPMENT_TEAM=ABCDE12345 bash "${DEV_RUN}" \
-  --root "${R1}" --dry-run --skip-rust --skip-web --live-url "http://MacBook.local:7700/"
+  --root "${R1}" --dry-run --skip-web --live-url "http://MacBook.local:7700/"
 assert_eq "--dry-run without xcrun exits 0" "0" "${LAST_RC}"
 assert_contains "--dry-run normalizes live URL and uses DEVICECTL_CHILD" \
   "DEVICECTL_CHILD_IMP_DEV_LIVE_URL=http://macbook.local:7700" "${LAST_OUT}"
-assert_contains "--dry-run passes IMP_SKIP_RUST_BUILD=1" "IMP_SKIP_RUST_BUILD=1" "${LAST_OUT}"
+assert_not_contains "--dry-run omits retired IMP_SKIP_RUST_BUILD" "IMP_SKIP_RUST_BUILD" "${LAST_OUT}"
 assert_contains "--dry-run passes IMP_SKIP_WEB_SYNC=1" "IMP_SKIP_WEB_SYNC=1" "${LAST_OUT}"
 assert_eq "--dry-run without xcrun executes nothing" "" "${LAST_LOG}"
 
@@ -386,30 +386,13 @@ assert_contains "reads DEVELOPMENT_TEAM from Local.xcconfig" "DEVELOPMENT_TEAM=Z
 assert_contains "forwards IMP_DEV_LIVE_URL env and Local.xcconfig bundle ID" \
   "xcrun [env:DEV_LIVE=http://192.168.1.42:7700 SIM_LIVE=] devicectl device process launch --terminate-existing --device WIFI-CORE-1 com.example.impromptu.dev" "${LAST_LOG}"
 
-echo "=== [ios_dev_run_test] --skip-rust & --skip-web warm artifacts ==="
+echo "=== [ios_dev_run_test] --skip-web warm artifacts ==="
 
-# --skip-rust fails closed when no warm staticlib exists.
-run_case "${STUB_PATH}" bash "${DEV_RUN}" --root "${R1}" --skip-rust --skip-web
-assert_eq "--skip-rust without warm lib exits 1" "1" "${LAST_RC}"
-assert_contains "--skip-rust error explains missing lib" "no warm libimpromptu_mobile.a" "${LAST_OUT}"
-
-# Stage warm lib in clients/mobile/rust/target; --skip-rust copies it into BUILT_PRODUCTS_DIR.
-WARM_DIR="${R1}/clients/mobile/rust/target/aarch64-apple-ios/debug"
-BUILT_LIB="${R1}/clients/mobile/ios/DerivedData/Build/Products/Debug-iphoneos/libimpromptu_mobile.a"
-mkdir -p "${WARM_DIR}"
-printf 'rust-lib-v1' > "${WARM_DIR}/libimpromptu_mobile.a"
-run_case "${STUB_PATH}" bash "${DEV_RUN}" --root "${R1}" --skip-rust --skip-web --device WIFI-CORE-1
-assert_eq "--skip-rust with warm cargo lib exits 0" "0" "${LAST_RC}"
-assert_eq "--skip-rust copies warm lib to BUILT_PRODUCTS_DIR" "rust-lib-v1" "$(cat "${BUILT_LIB}")"
-assert_contains "--skip-rust sets env and build setting" "RUST=1 WEB=1 BUNDLE=1" "${LAST_LOG}"
-assert_contains "--skip-rust passes IMP_SKIP_RUST_BUILD=1 arg" "IMP_SKIP_RUST_BUILD=1" "${LAST_LOG}"
-
-# --skip-rust refreshes BUILT_LIB when cargo's warm lib is newer.
-touch -d "2020-01-01T00:00:00Z" "${BUILT_LIB}" 2>/dev/null || touch -t 202001010000 "${BUILT_LIB}"
-printf 'rust-lib-v2' > "${WARM_DIR}/libimpromptu_mobile.a"
-run_case "${STUB_PATH}" bash "${DEV_RUN}" --root "${R1}" --skip-rust --skip-web
-assert_eq "--skip-rust refresh exits 0" "0" "${LAST_RC}"
-assert_eq "--skip-rust refreshes newer cargo lib" "rust-lib-v2" "$(cat "${BUILT_LIB}")"
+# --skip-web succeeds with zero libimpromptu_mobile.a staticlib (unlinked from Impromptu.app).
+run_case "${STUB_PATH}" bash "${DEV_RUN}" --root "${R1}" --skip-web --device WIFI-CORE-1
+assert_eq "--skip-web without staticlib exits 0" "0" "${LAST_RC}"
+assert_contains "--skip-web sets web and bundle skip flags" "RUST= WEB=1 BUNDLE=1" "${LAST_LOG}"
+assert_not_contains "--skip-web omits IMP_SKIP_RUST_BUILD" "IMP_SKIP_RUST_BUILD" "${LAST_LOG}"
 
 # --skip-web fails closed when clients/mobile/www/index.html is missing.
 R_EMPTY="$(make_fake_root empty)"

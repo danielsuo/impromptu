@@ -59,6 +59,9 @@ OVERSCROLL_NONE_RE = re.compile(
     r"(?<![-\w])overscroll-behavior(?:-[xy]|-block|-inline)?\s*:\s*none\b",
     re.IGNORECASE,
 )
+LEGACY_OVERFLOW_SCROLLING_RE = re.compile(
+    r"-webkit-overflow-scrolling", re.IGNORECASE
+)
 # Mirrors tools/verify/_path_guards.py IOS_HOOK_ALLOWLIST (kept stdlib-only and
 # self-contained for hermetic sync_theme_test runfiles).
 IOS_SUPPORTS_CSS_ALLOWLIST: dict[str, str] = {
@@ -946,6 +949,11 @@ def audit_parity(root: pathlib.Path, check_bundle: bool = False) -> list[str]:
             f"{rel}:{idx}: `overscroll-behavior: none` forbidden in Zone A"
             " (use `contain` to match PWA)"
         )
+      if LEGACY_OVERFLOW_SCROLLING_RE.search(line):
+        findings.append(
+            f"{rel}:{idx}: deprecated `-webkit-overflow-scrolling` forbidden"
+            " (native momentum scrolling since iOS 13)"
+        )
       if "data-imp-host" in line.lower():
         findings.append(
             f"{rel}:{idx}: `data-imp-host` host-layout fork forbidden"
@@ -1124,9 +1132,21 @@ def audit_parity(root: pathlib.Path, check_bundle: bool = False) -> list[str]:
         continue
       css_rel = css_file.relative_to(root).as_posix()
       css_text = css_file.read_text(encoding="utf-8")
-      if "-webkit-touch-callout" not in css_text.lower():
+      css_low = css_text.lower()
+      has_callout = "-webkit-touch-callout" in css_low
+      has_overflow_scroll = "-webkit-overflow-scrolling" in css_low
+      if not has_callout and not has_overflow_scroll:
         continue
       cleaned_css = _strip_css_comments_keep_lines(css_text)
+      if has_overflow_scroll:
+        for mo in LEGACY_OVERFLOW_SCROLLING_RE.finditer(cleaned_css):
+          ln = cleaned_css.count("\n", 0, mo.start()) + 1
+          findings.append(
+              f"{css_rel}:{ln}: deprecated `-webkit-overflow-scrolling`"
+              " forbidden (native momentum scrolling since iOS 13)"
+          )
+      if not has_callout:
+        continue
       if css_rel not in IOS_SUPPORTS_CSS_ALLOWLIST:
         for ms in IOS_SUPPORTS_RE.finditer(cleaned_css):
           ln = cleaned_css.count("\n", 0, ms.start()) + 1
@@ -1230,6 +1250,32 @@ def audit_parity(root: pathlib.Path, check_bundle: bool = False) -> list[str]:
           f" uiBundleDismissButton symbol size ({got}pt) must match"
           f" `--_scale-fs-2xs` ({fs_2xs:g}pt) in clients/web/theme/scales.css"
       )
+    if re.search(r"\bUIVisualEffectView\b|systemChromeMaterial", rvc_text):
+      findings.append(
+          "clients/mobile/ios/App/RootViewController.swift:"
+          " uiBundleBannerView must use an opaque LaunchBackground UIView"
+          " matching `<imp-toast>` (no frosted UIVisualEffectView)"
+      )
+    tokens_css = root / "clients/web/theme/tokens.css"
+    if tokens_css.is_file():
+      tk_text = _strip_css_comments_keep_lines(
+          tokens_css.read_text(encoding="utf-8")
+      )
+      rlg = re.search(r"--imp-radius-lg\s*:\s*([0-9]*\.?[0-9]+)px\b", tk_text)
+      rm_rad = re.search(
+          r"uiBundleBannerView\.layer\.cornerRadius\s*=\s*([0-9]*\.?[0-9]+)",
+          rvc_text,
+      )
+      if rlg is not None and (
+          not rm_rad or abs(float(rm_rad.group(1)) - float(rlg.group(1))) > 0.01
+      ):
+        got = rm_rad.group(1) if rm_rad else "missing"
+        want = float(rlg.group(1))
+        findings.append(
+            "clients/mobile/ios/App/RootViewController.swift:"
+            f" uiBundleBannerView cornerRadius ({got}pt) must match"
+            f" `--imp-radius-lg` ({want:g}pt) in clients/web/theme/tokens.css"
+        )
 
   # 6. Auto-release tethering: clients/web/{theme,components,core} triggers mobile CI.
   rm_py = root / "clients/mobile/scripts/release_meta.py"

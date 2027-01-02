@@ -1055,7 +1055,7 @@ describe('packages/tasks/ui M2.2 board & detail', () => {
     assert.match(detailRule, /min-block-size:\s*0\b/);
     assert.match(detailRule, /max-block-size:\s*100%/);
     assert.match(detailRule, /overscroll-behavior:\s*contain\b/);
-    assert.match(detailRule, /-webkit-overflow-scrolling:\s*touch\b/);
+    assert.doesNotMatch(detailRule, /-webkit-overflow-scrolling\b/i);
     assert.match(detailRule, /touch-action:\s*pan-y\b/);
     assert.match(detailRule, /--imp-reserve-bottom/);
     const drawerRule = /\.imp-tasks-inline-drawer\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';

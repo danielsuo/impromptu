@@ -810,7 +810,7 @@ function classifyScriptTag(attrs: string): 'classic-js' | 'module-js' | 'data' {
 
 const HOIST_HSCROLL_RE = /\boverflow(?:-x)?\s*:\s*(?:auto|scroll)\b/i;
 const HOIST_HSCROLL_DEFAULTS =
-  'min-inline-size:0;max-inline-size:100%;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;touch-action:pan-x pan-y';
+  'min-inline-size:0;max-inline-size:100%;overscroll-behavior-x:contain;touch-action:pan-x pan-y';
 
 /** Hoists inline `style="..."` and strips `on*=` attributes so strict zero-`unsafe-inline` `protocol: 'imp'` CSP has 0 violations. */
 function hoistTagStyles(html: string, hoisted: string[]): string {
@@ -884,15 +884,15 @@ export function buildSandboxFramePayload(
 
   const baseCss = [
     ':root{--sd-bg:var(--imp-surface-2);--sd-card:var(--imp-surface-1);--sd-soft:var(--imp-surface-3);--sd-fg:var(--imp-fg);--sd-muted:var(--imp-fg-muted);--sd-accent:var(--imp-accent-text);--sd-working:var(--imp-ok);--sd-waiting:var(--imp-warn);--sd-bad:var(--imp-danger);--sd-code:var(--imp-accent-text);--sd-bd:var(--imp-border);--sd-card-bd:var(--imp-border);}',
-    'html,body{margin:0;padding:0;box-sizing:border-box;min-inline-size:0;inline-size:100%;max-inline-size:100%;background:transparent;color:var(--imp-fg);font-family:var(--imp-font-sans);font-size:13px;line-height:1.5;overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;touch-action:pan-x pan-y;}',
+    'html,body{margin:0;padding:0;box-sizing:border-box;min-inline-size:0;inline-size:100%;max-inline-size:100%;background:transparent;color:var(--imp-fg);font-family:var(--imp-font-sans);font-size:13px;line-height:1.5;overflow-x:auto;overscroll-behavior-x:contain;touch-action:pan-x pan-y;}',
     'body{padding:8px 10px;overflow-y:hidden;}',
-    ':where(div,section,article,figure):has(>table){box-sizing:border-box;min-inline-size:0;max-inline-size:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;touch-action:pan-x pan-y;}',
+    ':where(div,section,article,figure):has(>table){box-sizing:border-box;min-inline-size:0;max-inline-size:100%;overflow-x:auto;overscroll-behavior-x:contain;touch-action:pan-x pan-y;}',
     'table{border-collapse:collapse;inline-size:100%;font-variant-numeric:tabular-nums lining-nums;}',
     'th,td{padding:6px 8px;border-block-end:var(--imp-border-width) solid var(--imp-border);text-align:start;}',
     'th{color:var(--imp-fg-muted);font-weight:600;font-size:12px;}',
     'code,pre{font-family:var(--imp-font-mono);font-size:12px;}',
     'code{color:var(--sd-code);background:var(--imp-surface-3);padding:1px 5px;border-radius:var(--imp-radius-sm);}',
-    'pre{box-sizing:border-box;min-inline-size:0;max-inline-size:100%;background:var(--imp-surface-1);border:var(--imp-border-width) solid var(--imp-border);border-radius:var(--imp-radius-md);padding:8px 10px;overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;touch-action:pan-x pan-y;}',
+    'pre{box-sizing:border-box;min-inline-size:0;max-inline-size:100%;background:var(--imp-surface-1);border:var(--imp-border-width) solid var(--imp-border);border-radius:var(--imp-radius-md);padding:8px 10px;overflow-x:auto;overscroll-behavior-x:contain;touch-action:pan-x pan-y;}',
     'pre code{background:transparent;padding:0;color:inherit;}',
     'a{color:var(--imp-accent-text);}',
     ...styles,

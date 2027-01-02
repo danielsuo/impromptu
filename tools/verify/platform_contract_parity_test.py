@@ -336,16 +336,23 @@ class PlatformContractParityTest(unittest.TestCase):
         (
             "ts_type_missing_cap",
             platform,
-            "  | 'haptics.v1'\n",
+            "  | 'constraints.v1'\n",
             "",
-            "haptics.v1",
+            "constraints.v1",
         ),
         (
             "ts_runtime_unknown_cap",
             platform,
-            "has('haptics.v1')",
-            "has('haptics.v1') && has('share.out_v1')",
+            "has('constraints.v1')",
+            "has('constraints.v1') && has('share.out_v1')",
             "share.out_v1",
+        ),
+        (
+            "ts_runtime_retired_background_alias",
+            platform,
+            "has('background.delta_v1')",
+            "has('background.delta_v1') || has('background.v1')",
+            "background.v1",
         ),
         (
             "bridge_unknown_cap",
@@ -510,7 +517,7 @@ class PlatformContractParityTest(unittest.TestCase):
         (
             "packages/demo/ui/b.css",
             "[data-imp-glass] { background: var(--imp-surface-1); }\n",
-            "legacy WebKit/glass shim",
+            "legacy WebKit/glass/viewport shim",
         ),
         (
             "packages/demo/ui/c.css",
@@ -525,7 +532,7 @@ class PlatformContractParityTest(unittest.TestCase):
         (
             "packages/demo/ui/e.ts",
             "const C = (window as any).webkitAudioContext;\n",
-            "legacy WebKit/glass shim",
+            "legacy WebKit/glass/viewport shim",
         ),
         (
             "packages/demo/ui/f.ts",
@@ -540,7 +547,7 @@ class PlatformContractParityTest(unittest.TestCase):
         (
             "packages/demo/ui/h.css",
             ".x { height: -webkit-fill-available; }\n",
-            "legacy WebKit/glass shim",
+            "legacy WebKit/glass/viewport shim",
         ),
         (
             "packages/demo/ui/i.ts",
@@ -588,6 +595,24 @@ class PlatformContractParityTest(unittest.TestCase):
             ),
             "--imp-lh-base",
         ),
+        (
+            "packages/demo/ui/scroll.css",
+            ".s { overflow-y: auto; -webkit-overflow-scrolling: touch; }\n",
+            "legacy WebKit/glass/viewport shim",
+        ),
+        (
+            "clients/web/dist/scroll.css",
+            ".s{-webkit-overflow-scrolling:touch}\n",
+            "legacy WebKit/glass/viewport shim",
+        ),
+        (
+            "clients/web/dist/shell.html",
+            (
+                '<meta name="viewport" content="width=device-width,'
+                ' viewport-fit=cover, interactive-widget=resizes-content">\n'
+            ),
+            "legacy WebKit/glass/viewport shim",
+        ),
     ]
     for rel, body, needle in cases:
       with self.subTest(rel=rel), tempfile.TemporaryDirectory() as td:
@@ -628,17 +653,47 @@ class PlatformContractParityTest(unittest.TestCase):
             cleaned, pat, f"stale IOS_HOOK_ALLOWLIST entry: {(hook_id, rel)}"
         )
 
-  def test_ios_purity_scans_mobile_src(self) -> None:
-    with tempfile.TemporaryDirectory() as td:
-      root = pathlib.Path(td)
-      p = root / "clients/mobile/src/app.ts"
-      p.parent.mkdir(parents=True, exist_ok=True)
-      p.write_text("el.getAttribute('data-imp-host-kb');\n", encoding="utf-8")
-      findings = PG.scan_ios_purity(root)
-      self.assertTrue(
-          any("data-imp-host-kb" in msg for _, _, msg in findings),
-          f"expected ios-purity finding for clients/mobile/src, got {findings}",
-      )
+  def test_ios_purity_scans_mobile_src_imp_src_and_retired_swift_shims(
+      self,
+  ) -> None:
+    cases = (
+        (
+            "clients/mobile/src/app.ts",
+            "el.getAttribute('data-imp-host-kb');\n",
+            "data-imp-host-kb",
+        ),
+        (
+            "imp/src/ui_bridge.rs",
+            'const M: &str = "interactive-widget=resizes-content";\n',
+            "interactive-widget=resizes-content",
+        ),
+        (
+            "clients/web/src/frame.rs",
+            'const C: &str = "-webkit-overflow-scrolling:touch;";\n',
+            "-webkit-overflow-scrolling",
+        ),
+        (
+            "clients/mobile/ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift",
+            "const captureEditableCaret = () => {};\n",
+            "captureEditableCaret",
+        ),
+        (
+            "clients/mobile/ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift",
+            "window.SharedWorker = new Proxy(window.SharedWorker, {});\n",
+            "window.SharedWorker",
+        ),
+    )
+    for rel, body, needle in cases:
+      with self.subTest(needle=needle), tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+        findings = PG.scan_ios_purity(root)
+        self.assertTrue(
+            any(needle in msg for _, _, msg in findings),
+            f"expected ios-purity finding {needle!r} for {rel}, got {findings}",
+        )
 
 
 if __name__ == "__main__":

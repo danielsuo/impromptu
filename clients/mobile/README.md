@@ -126,10 +126,10 @@ physical devices; `--simulator` builds unsigned with zero signing secrets.
 ./clients/mobile/ios/scripts/dev_run.sh
 
 # Fast Swift-only rebuild to a named iPhone or UDID
-./clients/mobile/ios/scripts/dev_run.sh --device "My iPhone" --skip-rust --skip-web
+./clients/mobile/ios/scripts/dev_run.sh --device "My iPhone" --skip-web
 
 # Debug-only live-host reload (< 1s UI iteration inside the real native shell)
-./clients/mobile/ios/scripts/dev_run.sh --skip-rust --skip-web --live-url http://macbook.local:7700
+./clients/mobile/ios/scripts/dev_run.sh --skip-web --live-url http://macbook.local:7700
 
 # Unsigned iOS Simulator fallback or preview planned commands without building
 ./clients/mobile/ios/scripts/dev_run.sh --simulator --live-url http://127.0.0.1:7700
@@ -145,7 +145,7 @@ physical devices; `--simulator` builds unsigned with zero signing secrets.
   matches a paired server in `InstanceRegistry`, it opens that paired instance
   online (preserving Keychain session and APNs, honoring biometric lock);
   otherwise it loads inside an isolated non-persistent Zone B `WKWebView` with
-  safe-area insets, haptics, status bar sync, Live Activities, Share/native
+  host constraints, status bar sync, Live Activities, Share/native
   intake, and a **Reload Live Host** / **Exit to Servers** sheet without
   touching OTA bundle state.
 
@@ -257,7 +257,8 @@ physical devices; `--simulator` builds unsigned with zero signing secrets.
 - **Native / Store / server pushes (`clients/mobile/ios/**`, `clients/mobile/rust/**`,
   `clients/mobile/src/**`, `store/**`, `state/store/src/**`,
   `clients/web/src/**`):**
-  `.github/workflows/ios.yml` cross-compiles `libimpromptu_mobile.a`, embeds the
+  `.github/workflows/ios.yml` builds the pure-Swift app (after `cargo test` on
+  `impromptu_mobile`), embeds the
   fresh `ui-bundle/` + Sudoku `demo.sqlite`, archives, and uploads to
   TestFlight, while `.github/workflows/ui-bundle.yml` advances `min_app_version`
   and publishes the matching signed OTA bundle.

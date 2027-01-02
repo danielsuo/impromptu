@@ -41,7 +41,7 @@
   .vw-scroll,.vw-pane,.vw-stack,.vw-dashboard,.vw-dialog-body,.vw-impact,.vw-surface,.vw-dialog-actions,.vw-form-grid,.vw-row-main,.vw-row-text{gap:var(--imp-space-2)}
   .vw-banners{gap:var(--imp-space-1)}
   .vw-field{gap:var(--imp-space-0h)}
-  .vw-scroll{min-block-size:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;padding:var(--imp-space-2) var(--imp-space-2) calc(var(--imp-space-4) + var(--imp-reserve-bottom, 0px));scroll-padding-block-start:calc(var(--_sticky-base,0px) + var(--_sticky-stack-h,0px) + var(--imp-space-1))}
+  .vw-scroll{min-block-size:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;padding:var(--imp-space-2) var(--imp-space-2) calc(var(--imp-space-4) + var(--imp-reserve-bottom, 0px));scroll-padding-block-start:calc(var(--_sticky-base,0px) + var(--_sticky-stack-h,0px) + var(--imp-space-1))}
   .vw-root :is(.imp-section-sticky-head,imp-section[sticky][open]>[data-part='header']){--_sticky-bg:var(--imp-surface-1)}
   .vw-host :is(.imp-section-sticky-head,imp-section[sticky][open]>[data-part='header']){--_sticky-bg:var(--imp-surface-2)}
   .vw-subhead.imp-section-sticky-head{margin-block:0;padding-block:var(--imp-space-1)}
@@ -82,7 +82,7 @@
   .vw-doc-mount imp-toolbar{display:flex;flex-wrap:wrap;gap:var(--imp-space-1)}
   .vw-doc-mount imp-toolbar>imp-filter-box{flex:1 1 10rem;min-inline-size:0}
   .vw-doc-mount imp-toolbar>imp-select{flex:0 1 8rem;min-inline-size:0}
-  .vw-doc-mount imp-tabs [role='tablist']{overflow-x:auto;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch;max-inline-size:100%}
+  .vw-doc-mount imp-tabs [role='tablist']{overflow-x:auto;overscroll-behavior-x:contain;max-inline-size:100%}
   .vw-doc-mount imp-table{max-block-size:320px}
   .vw-doc-mount>imp-split{block-size:auto;gap:var(--imp-space-2)}
 
@@ -100,7 +100,7 @@
   .vw-details{border-block-start:var(--imp-border-width) solid var(--imp-border-subtle)}
   .vw-details>summary{cursor:pointer;align-content:center;border-radius:var(--imp-radius-sm)}
   .vw-details[open]>:not(summary){margin-block-start:var(--imp-space-1)}
-  .vw-code{margin:0;padding:var(--imp-space-2);background:var(--imp-surface-1);max-block-size:240px;overflow:auto;overscroll-behavior-x:contain;overscroll-behavior-y:auto;-webkit-overflow-scrolling:touch;white-space:pre}
+  .vw-code{margin:0;padding:var(--imp-space-2);background:var(--imp-surface-1);max-block-size:240px;overflow:auto;overscroll-behavior-x:contain;overscroll-behavior-y:auto;white-space:pre}
 
   @container (inline-size < 760px){
     .vw-doc-mount>imp-split{display:flex;flex-direction:column}

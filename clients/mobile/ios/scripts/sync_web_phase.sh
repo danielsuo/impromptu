@@ -94,19 +94,28 @@ if [[ "${SKIP_SYNC}" != "1" ]]; then
   if [[ -f "${SYNC_THEME}" ]]; then
     python3 "${SYNC_THEME}" --root "${REPO_ROOT}" --check --check-bundle
   fi
-  if [[ -f "${SYNC_BUNDLE}" ]]; then
-    BUNDLE_EXTRA_ARGS=()
-    if [[ -n "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX:-}" ]]; then
-      if [[ "${IMP_REQUIRE_BUNDLE_SIGNATURE:-0}" == "1" || -n "${IMP_UI_BUNDLE_ED25519_PRIVATE_KEY:-}" ]]; then
-        BUNDLE_EXTRA_ARGS+=(--expected-public-key-hex "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX}")
-      fi
-    fi
-    if [[ "${IMP_REQUIRE_BUNDLE_SIGNATURE:-0}" == "1" ]]; then
-      BUNDLE_EXTRA_ARGS+=(--require-signature)
-    fi
-    echo "[ios-sync] Syncing bundled Impromptu Web UI pack..."
-    (cd "${REPO_ROOT}" && bash "${SYNC_BUNDLE}" --root "${REPO_ROOT}" --out "${BUNDLE_DIR}" --skip-frontend-build --skip-zone-a --skip-store ${BUNDLE_EXTRA_ARGS[@]+"${BUNDLE_EXTRA_ARGS[@]}"}) || exit $?
+fi
+
+if [[ "${IMP_SKIP_BUNDLE_SYNC:-0}" == "1" ]]; then
+  if [[ ! -s "${BUNDLE_UI_MANIFEST}" ]]; then
+    echo "error: IMP_SKIP_BUNDLE_SYNC=1 set, but ${BUNDLE_UI_MANIFEST} is missing." >&2
+    exit 1
   fi
+  echo "[ios-sync] Reusing pre-verified ${BUNDLE_UI}"
+elif [[ -f "${SYNC_BUNDLE}" && ( "${SKIP_SYNC}" != "1" || ! -s "${BUNDLE_UI_MANIFEST}" ) ]]; then
+  BUNDLE_EXTRA_ARGS=()
+  if [[ -n "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX:-}" ]]; then
+    if [[ "${IMP_REQUIRE_BUNDLE_SIGNATURE:-0}" == "1" || -n "${IMP_UI_BUNDLE_ED25519_PRIVATE_KEY:-}" ]]; then
+      BUNDLE_EXTRA_ARGS+=(--expected-public-key-hex "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX}")
+    fi
+  fi
+  if [[ "${IMP_REQUIRE_BUNDLE_SIGNATURE:-0}" == "1" ]]; then
+    BUNDLE_EXTRA_ARGS+=(--require-signature)
+  fi
+  echo "[ios-sync] Syncing bundled Impromptu Web UI pack..."
+  # Xcode exports SDKROOT pointing at the iOS/Simulator SDK in Run Script phases;
+  # unset it so host cargo builds invoked by sync_bundle.sh target the host OS.
+  (cd "${REPO_ROOT}" && env -u SDKROOT CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/clients/mobile/rust/target}" bash "${SYNC_BUNDLE}" --root "${REPO_ROOT}" --out "${BUNDLE_DIR}" --skip-frontend-build --skip-zone-a --skip-store ${BUNDLE_EXTRA_ARGS[@]+"${BUNDLE_EXTRA_ARGS[@]}"}) || exit $?
 fi
 
 if [[ ! -f "${WWW_INDEX}" || ! -s "${WWW_INDEX}" ]]; then

@@ -273,7 +273,6 @@
     overflow-y: auto;
     overflow-x: hidden;
     overscroll-behavior: contain;
-    -webkit-overflow-scrolling: touch;
     touch-action: pan-y;
   }
 
@@ -522,7 +521,6 @@
     overflow-x: hidden;
     overscroll-behavior-x: contain;
     overscroll-behavior-y: auto;
-    -webkit-overflow-scrolling: touch;
     touch-action: pan-y;
   }
 
@@ -747,7 +745,6 @@
     overflow-y: hidden;
     overscroll-behavior-x: contain;
     overscroll-behavior-y: auto;
-    -webkit-overflow-scrolling: touch;
   }
 
   .imp-wb-construct-tab {
@@ -921,7 +918,6 @@
     overflow-y: auto;
     overflow-x: hidden;
     overscroll-behavior: contain;
-    -webkit-overflow-scrolling: touch;
     touch-action: pan-y;
   }
 

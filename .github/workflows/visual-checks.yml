@@ -191,10 +191,8 @@ jobs:
           mkdir -p "${RUNNER_TEMP}/tsc"
           npm --prefix "${RUNNER_TEMP}/tsc" install --no-save --no-audit --no-fund typescript@6.0.3
 
-      - name: Setup Rust stable toolchain (iOS Simulator target)
+      - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          targets: aarch64-apple-ios-sim
 
       - name: Compute Xcode & Rust cache keys
         id: cache_keys

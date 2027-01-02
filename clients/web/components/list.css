@@ -18,7 +18,6 @@
       overflow-x: hidden;
       overflow-y: auto;
       overscroll-behavior: contain;
-      -webkit-overflow-scrolling: touch;
       touch-action: pan-y;
       scrollbar-gutter: stable;
       scroll-padding-block-end: var(--imp-reserve-bottom, 0px);

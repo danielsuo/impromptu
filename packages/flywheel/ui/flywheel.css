@@ -27,7 +27,6 @@
     overflow-y: auto;
     overflow-x: hidden;
     overscroll-behavior: contain;
-    -webkit-overflow-scrolling: touch;
     touch-action: pan-y;
     scrollbar-gutter: stable;
     scroll-padding-block-start: calc(var(--_sticky-base, 0px) + var(--_sticky-stack-h, 0px) + var(--imp-space-1));
@@ -1673,7 +1672,6 @@
     padding-block-start: var(--imp-space-2);
     padding-block-end: calc(var(--imp-space-6) + var(--imp-reserve-bottom, 0px));
     padding-inline: var(--imp-space-3);
-    -webkit-overflow-scrolling: touch;
     overscroll-behavior: contain;
     border-inline-start: var(--imp-border-width) solid var(--imp-border);
     overflow-y: auto;
@@ -1773,7 +1771,6 @@
     color: var(--imp-fg);
     white-space: pre-wrap;
     overflow-wrap: anywhere;
-    -webkit-overflow-scrolling: touch;
     overscroll-behavior-x: contain;
     overscroll-behavior-y: auto;
     max-block-size: 14rem;
@@ -2461,7 +2458,6 @@
     overflow-y: auto;
     overflow-x: hidden;
     overscroll-behavior: contain;
-    -webkit-overflow-scrolling: touch;
     touch-action: pan-y;
     margin-inline: calc(-1 * var(--imp-space-4));
     padding: var(--imp-space-2) var(--imp-space-4) var(--imp-space-4);

@@ -1345,13 +1345,9 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         XCTAssertThrowsError(try gate.authorize(frame: okFrame, body: clearBody, now: 20.1, isOnline: false))
         XCTAssertNoThrow(try gate.authorize(frame: okFrame, body: clearBody, now: 20.2, isOnline: true))
 
-        // Haptics capped at 10/s burst.
+        // Retired haptics.trigger op is rejected as unknown.
         let hapticBody: [String: Any] = ["v": 1, "id": "3", "op": "haptics.trigger", "args": ["kind": "light"]]
-        for _ in 0..<10 {
-            XCTAssertNoThrow(try gate.authorize(frame: okFrame, body: hapticBody, now: 30, isOnline: true))
-        }
         XCTAssertThrowsError(try gate.authorize(frame: okFrame, body: hapticBody, now: 30, isOnline: true))
-        XCTAssertNoThrow(try gate.authorize(frame: okFrame, body: hapticBody, now: 31, isOnline: true))
 
         // Zone A op decoding & external URL guard.
         let zaBad = try BridgeEnvelope.parse(data: Data("{\"v\":1,\"id\":\"4\",\"op\":\"system.openExternal\",\"args\":{\"url\":\"javascript:alert(1)\"}}".utf8))
@@ -3737,7 +3733,6 @@ final class ImpromptuIOSCoreTests: XCTestCase {
             pairedServer: paired,
             eventChannel: "__ch",
             eventToken: "tok",
-            initialInsets: .zero,
             enableOfflineBootGuard: true,
             bootGeneration: 7
         )
@@ -3748,14 +3743,16 @@ final class ImpromptuIOSCoreTests: XCTestCase {
             pairedServer: demoServer,
             eventChannel: "__demo_ch",
             eventToken: "demo_tok",
-            initialInsets: SafeInsets(top: 59, right: 0, bottom: 34, left: 0, keyboard: 0),
             enableOfflineBootGuard: false,
             capabilities: ImpromptuConstants.impHostDemoCapabilities
         )
         XCTAssertTrue(demoScript.contains("\"http://127.0.0.1:45123\""))
-        XCTAssertTrue(demoScript.contains("\"insets.v1\""))
         XCTAssertTrue(demoScript.contains("\"switcher.v1\""))
-        XCTAssertTrue(demoScript.contains("\"haptics.v1\""))
+        XCTAssertTrue(demoScript.contains("\"constraints.v1\""))
+        XCTAssertTrue(demoScript.contains("\"status_bar.v1\""))
+        XCTAssertFalse(demoScript.contains("\"insets.v1\""))
+        XCTAssertFalse(demoScript.contains("\"haptics.v1\""))
+        XCTAssertFalse(demoScript.contains("haptics.trigger"))
         XCTAssertFalse(demoScript.contains("\"share.out_v1\""))
         XCTAssertFalse(demoScript.contains("share.out"))
         XCTAssertFalse(demoScript.contains("onIncoming"))
@@ -4760,17 +4757,22 @@ final class ImpromptuIOSCoreTests: XCTestCase {
             pairedServer: paired,
             eventChannel: "__ch",
             eventToken: "tok",
-            initialInsets: SafeInsets(top: 59, right: 0, bottom: 34, left: 0, keyboard: 0),
             enableOfflineBootGuard: false
         )
-        // Thin-PWA contract: ImpHost.insets is strictly passive (keyboard: 0) and never injects
-        // CSS inset variables, host-layout attributes, scroll resets, or synthetic resize events.
-        XCTAssertTrue(script.contains("keyboard: 0,"))
+        // Thin-PWA contract: ImpHost omits retired insets/haptics/caret/SharedWorker shims and
+        // never injects CSS inset variables, host-layout attributes, scroll resets, or resize events.
         for forbidden in [
             "setAttribute('data-imp-host",
             "data-imp-host-kb",
             "data-imp-host-height",
             "--imp-inset-",
+            "normalizeInsets",
+            "insets: freeze(",
+            "haptics: freeze(",
+            "statusBar: freeze(",
+            "captureEditableCaret",
+            "window.SharedWorker",
+            "background.v1",
             "applyInsetVars",
             "computeEffectiveKb",
             "makeEffectiveInsets",
@@ -4783,19 +4785,6 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         ] {
             XCTAssertFalse(script.contains(forbidden), "Bootstrap script must stay thin-PWA (found \(forbidden))")
         }
-
-        // Public toJSONValue() stays strictly 5-key and clamps non-finite/negative edges to 0.
-        let sample = SafeInsets(top: 59, right: -4, bottom: 34, left: .nan, keyboard: 0)
-        XCTAssertEqual(
-            sample.toJSONValue(),
-            .object([
-                "top": .double(59),
-                "right": .double(0),
-                "bottom": .double(34),
-                "left": .double(0),
-                "keyboard": .double(0),
-            ])
-        )
 
         // Outer WKScrollView pinning resets drifted unzoomed offsets while preserving pinch-zoom.
         XCTAssertTrue(SafeInsets.isOuterScrollUnzoomed(isZooming: false, isZoomBouncing: false, zoomScale: 1.0))

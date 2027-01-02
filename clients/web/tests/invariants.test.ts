@@ -142,19 +142,7 @@ function readTs(rel: string): string {
 }
 
 // Frozen legacy exceptions for compact nested sub-scrollers that predate this suite
-// (do NOT add new entries here; give new scrollers overscroll-behavior + -webkit-overflow-scrolling).
-const LEGACY_SCROLLER_MISSING_TOUCH = new Set([
-  'packages/swarm/ui/activity_preview.css::.swarm-activity-details',
-  'packages/swarm/ui/feed.css::.swarm-aux-pre',
-  'packages/swarm/ui/reactions.css::.swarm-rx-tabs',
-  'packages/workbench/ui/feedback.css::.imp-wb-fb-tools',
-  'clients/web/components/error_boundary.css::.imp-eb-stack',
-  'clients/web/components/omnibox.css::.imp-omnibox-input > pre',
-  'clients/web/components/omnibox.css::.imp-omnibox-list',
-  'clients/web/components/plot.css::.tw',
-  "clients/web/components/textarea.css:::scope[auto-resize='false'] [data-part='control']",
-]);
-
+// (do NOT add new entries here; give new scrollers overscroll-behavior*: contain).
 const LEGACY_SCROLLER_MISSING_OVERSCROLL = new Set([
   'packages/swarm/ui/activity_preview.css::.swarm-activity-details',
   'packages/swarm/ui/feed.css::.swarm-aux-pre',
@@ -164,7 +152,7 @@ const LEGACY_SCROLLER_MISSING_OVERSCROLL = new Set([
   "clients/web/components/textarea.css:::scope[auto-resize='false'] [data-part='control']",
 ]);
 
-// Axis modifiers inherit overscroll-behavior and -webkit-overflow-scrolling from imp-scroll :scope.
+// Axis modifiers inherit overscroll-behavior from imp-scroll :scope.
 const INHERITING_SCROLLER_MODIFIERS = new Set([
   "clients/web/components/scroll.css:::scope[axis='x']",
   "clients/web/components/scroll.css:::scope[axis='both']",
@@ -261,7 +249,7 @@ describe('UI static & pure-Node invariants (write-protected)', () => {
     const scrollScope = scrollRules.find((r) => r.selector === ':scope');
     assert.ok(scrollScope, 'clients/web/components/scroll.css missing :scope rule');
     assert.match(scrollScope.body, /overscroll-behavior\s*:\s*contain\b/);
-    assert.match(scrollScope.body, /-webkit-overflow-scrolling\s*:\s*touch\b/);
+    assert.doesNotMatch(scrollScope.body, /-webkit-overflow-scrolling\b/);
     assert.match(scrollScope.body, /touch-action\s*:\s*pan-y\b/);
     assert.ok(
       scrollRules.some((r) => r.selector === ":scope[bounce='false']" && /overscroll-behavior\s*:\s*none\b/.test(r.body)),
@@ -277,7 +265,7 @@ describe('UI static & pure-Node invariants (write-protected)', () => {
     );
 
     const obNoneViolations: string[] = [];
-    const missingTouch: string[] = [];
+    const legacyOverflowScrolling: string[] = [];
     const missingOverscroll: string[] = [];
     for (const [rel, css] of CSS_CACHE) {
       for (const rule of extractCssRules(css)) {
@@ -290,11 +278,11 @@ describe('UI static & pure-Node invariants (write-protected)', () => {
               rule.selector === ":root:is([data-motion='reduce'], [data-motion='reduced']) :scope");
           if (!allowedOptOut) obNoneViolations.push(key);
         }
+        if (/-webkit-overflow-scrolling\b/i.test(rule.body)) {
+          legacyOverflowScrolling.push(key);
+        }
         if (/overflow(?:-[xy]|-block|-inline)?\s*:\s*[^;]*\b(?:auto|scroll)\b/.test(rule.body)) {
           if (INHERITING_SCROLLER_MODIFIERS.has(key)) continue;
-          if (!/-webkit-overflow-scrolling\s*:\s*touch\b/.test(rule.body) && !LEGACY_SCROLLER_MISSING_TOUCH.has(key)) {
-            missingTouch.push(key);
-          }
           if (!/overscroll-behavior(?:-[xy]|-block|-inline)?\s*:\s*contain\b/.test(rule.body) && !LEGACY_SCROLLER_MISSING_OVERSCROLL.has(key)) {
             missingOverscroll.push(key);
           }
@@ -302,10 +290,11 @@ describe('UI static & pure-Node invariants (write-protected)', () => {
       }
     }
     assert.deepEqual(obNoneViolations, [], 'unexpected overscroll-behavior: none outside <imp-scroll> opt-outs');
-    assert.deepEqual(missingTouch, [], 'scrollable CSS rules missing -webkit-overflow-scrolling: touch');
+    assert.deepEqual(legacyOverflowScrolling, [], 'deprecated -webkit-overflow-scrolling is forbidden (native since iOS 13)');
     assert.deepEqual(missingOverscroll, [], 'scrollable CSS rules missing overscroll-behavior*: contain');
 
-    // Ensure copied/built plugin UI dist/*.css files stay in sync with source touch/overscroll rules.
+    // Ensure copied/built plugin UI dist/*.css files stay in sync with source overscroll rules.
+    const overscrollContainRe = /overscroll-behavior(?:-[xy]|-block|-inline)?\s*:\s*contain\b/g;
     for (const pui of PLUGIN_UI_DIRS) {
       const distDir = join(pui, 'dist');
       if (!existsSync(distDir)) continue;
@@ -314,12 +303,13 @@ describe('UI static & pure-Node invariants (write-protected)', () => {
         const distCss = stripCssComments(readFileSync(join(distDir, ent.name), 'utf8'));
         const distRel = relPath(join(distDir, ent.name));
         assert.doesNotMatch(distCss, /overscroll-behavior(?:-[xy]|-block|-inline)?\s*:\s*none\b/, `${distRel} contains overscroll-behavior: none`);
+        assert.doesNotMatch(distCss, /-webkit-overflow-scrolling\b/i, `${distRel} contains deprecated -webkit-overflow-scrolling`);
         const srcRel = relPath(join(pui, ent.name));
         const srcCss = CSS_CACHE.get(srcRel);
         if (srcCss !== undefined) {
-          const srcTouch = (srcCss.match(/-webkit-overflow-scrolling\s*:\s*touch\b/g) ?? []).length;
-          const distTouch = (distCss.match(/-webkit-overflow-scrolling\s*:\s*touch\b/g) ?? []).length;
-          assert.equal(distTouch, srcTouch, `${distRel} is stale relative to ${srcRel} (-webkit-overflow-scrolling: touch count mismatch)`);
+          const srcContain = (srcCss.match(overscrollContainRe) ?? []).length;
+          const distContain = (distCss.match(overscrollContainRe) ?? []).length;
+          assert.equal(distContain, srcContain, `${distRel} is stale relative to ${srcRel} (overscroll-behavior*: contain count mismatch)`);
         }
       }
     }

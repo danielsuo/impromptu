@@ -500,7 +500,7 @@ describe('BG-2 push_client adaptive tier selection, VAPID subscribe/unsubscribe,
       protocol: 'imp-host-v1',
       version: 1,
       bridgeVersion: 1,
-      capabilities: new Set(['push.relay_e2ee_v1', 'push.relay_wake_v1', 'background.v1']),
+      capabilities: new Set(['push.relay_e2ee_v1', 'push.relay_wake_v1', 'background.delta_v1', 'background.outbox_v1']),
       push: {
         getStatus: async () => nativeStatus,
         enable: async (mode: string) => { nativeCalls.push(`enable:${mode}`); nativeStatus = 'granted'; return true; },

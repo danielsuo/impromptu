@@ -1628,9 +1628,8 @@ new PerformanceObserver((l) => {
           .replaceAll('\\(tokenJSON)', '"imp_kb_cdp_tok"')
           .replaceAll('\\(guardFlag)', 'false')
           .replaceAll('\\(bootGenJSON)', 'null')
-          .replaceAll('\\(capsJSON)', JSON.stringify(['insets.v1', 'lifecycle.v1', 'haptics.v1', 'switcher.v1']))
+          .replaceAll('\\(capsJSON)', JSON.stringify(['lifecycle.v1', 'switcher.v1']))
           .replaceAll('\\(isDemoContext ? "true" : "false")', 'false')
-          .replaceAll('\\(insetsJSON)', JSON.stringify({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0 }))
           .replace(/\\\\/g, '\\');
         const injected = await c.send('Page.addScriptToEvaluateOnNewDocument', {
           source: `window.webkit={messageHandlers:{impHost:{postMessage:()=>Promise.resolve({ok:true})}}};${iosBootstrap}`,
@@ -1773,9 +1772,9 @@ new PerformanceObserver((l) => {
               assert.equal(partial.header.y, 0, `resizes-content c${cycle} partial header y=0`);
               assert.equal(partial.rootKb, '', `resizes-content c${cycle} partial: :root --imp-inset-kb stays unset`);
               assert.equal(
-                await evalJs<number>(c, `window.ImpHost.insets.get().keyboard`),
-                0,
-                `resizes-content c${cycle} partial: passive ImpHost.insets reports keyboard=0`,
+                await evalJs<boolean>(c, `window.ImpHost.insets === undefined`),
+                true,
+                `resizes-content c${cycle} partial: retired ImpHost.insets is absent`,
               );
               assert.equal(Math.round(partial.bottombar.bottom), 608, `resizes-content c${cycle} partial bottombar tracks 100dvh (608)`);
               await setVp(390, 508, true);
@@ -1795,7 +1794,7 @@ new PerformanceObserver((l) => {
             // Emoji keyboard resize (336 -> 380): passive ImpHost stays keyboard=0,
             // and layout viewport shrink to 464 keeps bottombar flush at 464 (legacy-host compat).
             await emitIos(380, 844);
-            assert.equal(await evalJs<number>(c, `window.ImpHost.insets.get().keyboard`), 0);
+            assert.equal(await evalJs<boolean>(c, `window.ImpHost.insets === undefined`), true);
             await setVp(390, 464, true);
             await raf2();
             const emoji = await snapIos();

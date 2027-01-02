@@ -8853,7 +8853,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         lastReloadTriggered = true;
         if (win && !options.url) {
           try {
-            if (hasShellWarm) win.location.replace(`${basePath}/`);
+            if (hasShellWarm && win.location.pathname === `${basePath}/shell.html`) win.location.replace(`${basePath}/`);
             else win.location.reload();
           } catch {
             /* ignore non-navigable harnesses */
@@ -17250,20 +17250,17 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         const dl = anchor.hasAttribute('download');
         const orig = win.location?.origin ?? '';
         const trusted = ev.isTrusted;
-        if (iosWarmMod) {
-          const decision = iosWarmMod.classifyNativeLinkClick(href, tgt, dl, orig, basePath);
-          if (decision.action === 'allow') return;
-          ev.preventDefault();
-          if (decision.action === 'open' && trusted) void platformAdapter.openExternal(decision.url);
+        if (!iosWarmMod) {
+          // Native WKNavigationDelegate (decidePolicyFor) enforces download, same-origin,
+          // and external-link policy before ios_shell_warm.js finishes loading; only block
+          // javascript: URLs here so download and same-origin clicks are never swallowed.
+          if (anchor.protocol === 'javascript:') ev.preventDefault();
           return;
         }
-        if (href.startsWith('#')) return;
+        const decision = iosWarmMod.classifyNativeLinkClick(href, tgt, dl, orig, basePath);
+        if (decision.action === 'allow') return;
         ev.preventDefault();
-        void loadIosShellWarmModule().then((m) => {
-          if (ac.signal.aborted) return;
-          const decision = m.classifyNativeLinkClick(href, tgt, dl, orig, basePath);
-          if (decision.action === 'open' && trusted) void platformAdapter.openExternal(decision.url);
-        }).catch(() => undefined);
+        if (decision.action === 'open' && trusted) void platformAdapter.openExternal(decision.url);
       }, { signal: ac.signal });
     }
   }
@@ -18633,7 +18630,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     } else navigateView(targetView);
   };
   const hasNativeBg = (cap: string): boolean =>
-    isNativeHost && (platformAdapter.capabilities.has('background.v1') || platformAdapter.capabilities.has(cap));
+    isNativeHost && platformAdapter.capabilities.has(cap);
   const hasNativeBgDelta = hasNativeBg('background.delta_v1');
   const hasNativeBgOutbox = hasNativeBg('background.outbox_v1');
   const SW_TREE_QUERY = fr({ edge_kinds: fr(['replies_to']), exclusion: fr({ exclude_tags: fr(['superseded']) }), limit: 75 });

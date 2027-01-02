@@ -77,7 +77,7 @@ export interface WorkbenchDraftsOptions {
 }
 
 const CSS = `@layer widgets{
-.imp-wb-dr{display:flex;flex-direction:column;block-size:100%;inline-size:100%;padding-block:var(--imp-space-3) calc(var(--imp-space-4) + var(--imp-reserve-bottom,0px));padding-inline:var(--imp-space-4);gap:var(--imp-space-2);overflow-y:auto;overflow-x:clip;overscroll-behavior-y:contain;-webkit-overflow-scrolling:touch;background:var(--imp-surface-2);box-sizing:border-box;min-inline-size:0;min-block-size:0}
+.imp-wb-dr{display:flex;flex-direction:column;block-size:100%;inline-size:100%;padding-block:var(--imp-space-3) calc(var(--imp-space-4) + var(--imp-reserve-bottom,0px));padding-inline:var(--imp-space-4);gap:var(--imp-space-2);overflow-y:auto;overflow-x:clip;overscroll-behavior-y:contain;background:var(--imp-surface-2);box-sizing:border-box;min-inline-size:0;min-block-size:0}
 .imp-wb-dr-head{display:flex;align-items:center;gap:var(--imp-space-2);flex:none;min-inline-size:0}
 .imp-wb-dr-q{flex:1 1 auto;min-inline-size:0;block-size:var(--imp-control-sm);padding-inline:var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border);border-radius:var(--imp-radius-sm);background:var(--imp-surface-1);color:var(--imp-fg);font:inherit;font-size:var(--imp-fs-sm);box-sizing:border-box}
 .imp-wb-dr-q:focus-visible,.imp-wb-dr-open:focus-visible,.imp-wb-dr-del:focus-visible,.imp-wb-dr-clr:focus-visible{outline:2px solid var(--imp-focus-ring);outline-offset:-2px}

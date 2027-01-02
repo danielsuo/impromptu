@@ -534,6 +534,10 @@ describe('M4-C pure behavioral contracts (markdown, code-block, icon, avatar, kb
       assert.ok(ICON_GLYPHS[name].length >= 1 && ICON_GLYPHS[name].every((d) => /^[Mm]/.test(d)), `invalid path in ${name}`);
     }
     assert.ok(listIcons().length >= required.length);
+    for (const ell of ['more-horizontal', 'more-vertical'] as const) {
+      assert.equal(ICON_GLYPHS[ell].length, 3);
+      assert.ok(ICON_GLYPHS[ell].every((d) => /a\.75\.75 .*Z$/.test(d) && !d.includes('h.01')), `${ell} must use crisp closed r=0.75 circle dots`);
+    }
     for (const dir of ['arrow-left', 'arrow-right', 'chevron-left', 'chevron-right']) assert.ok(RTL_FLIP_ICONS.has(dir));
     for (const sym of ['settings', 'message-circle', 'message-square-warning', 'cat', 'bot', 'gauge', 'alert-triangle', 'check-square', 'menu', 'hourglass', 'at-sign', 'mail', 'play', 'pause', 'shield-alert']) {
       assert.equal(RTL_FLIP_ICONS.has(sym), false, `${sym} must stay upright in RTL`);

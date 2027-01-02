@@ -8,8 +8,16 @@ import { dirname, extname, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
-import type { SafeInsets, SessionState, ShellStateReport, WarmPolicy, WarmReport } from '@imp/core/host/platform';
+import type { SessionState, ShellStateReport, WarmPolicy, WarmReport } from '@imp/core/host/platform';
 import type { DeepLinkPatch, TimerHandle, WarmManifest } from '../ios_shell_warm';
+
+interface LegacySafeInsets {
+  readonly top: number;
+  readonly right: number;
+  readonly bottom: number;
+  readonly left: number;
+  readonly keyboard: number;
+}
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WB_UI = resolve(HERE, '..');
@@ -116,7 +124,7 @@ function makeFakeNative(initialPolicy?: Partial<WarmPolicy>) {
     ...initialPolicy,
   };
   let session: SessionState = { authenticated: true, expiresAtMs: 9_000_000, deviceId: 'dev_1' };
-  let insets: SafeInsets = { top: 44, right: 0, bottom: 34, left: 0, keyboard: 0 };
+  let insets: LegacySafeInsets = { top: 44, right: 0, bottom: 34, left: 0, keyboard: 0 };
   let refreshFn: () => Promise<boolean> = async () => true;
   let reportWarmFail: Error | null = null;
   let onReportWarm: ((r: WarmReport) => void) | null = null;
@@ -128,7 +136,7 @@ function makeFakeNative(initialPolicy?: Partial<WarmPolicy>) {
     resume: new Set<(x: { hiddenMs: number }) => void>(),
     network: new Set<(o: boolean) => void>(),
     deepLink: new Set<(r: unknown) => void>(),
-    insets: new Set<(i: SafeInsets) => void>(),
+    insets: new Set<(i: LegacySafeInsets) => void>(),
   };
   let signOuts = 0;
   const host = {
@@ -138,9 +146,7 @@ function makeFakeNative(initialPolicy?: Partial<WarmPolicy>) {
     bridgeVersion: 1,
     capabilities: new Set([
       'auth.session_v1',
-      'haptics.v1',
       'lifecycle.v1',
-      'insets.v1',
       'offline.shell_warm_v1',
       'switcher.v1',
     ]),
@@ -157,7 +163,7 @@ function makeFakeNative(initialPolicy?: Partial<WarmPolicy>) {
     },
     insets: {
       get: () => insets,
-      onChange: (fn: (i: SafeInsets) => void) => { events.insets.add(fn); return () => events.insets.delete(fn); },
+      onChange: (fn: (i: LegacySafeInsets) => void) => { events.insets.add(fn); return () => events.insets.delete(fn); },
     },
     offline: {
       getWarmPolicy: async () => ({ ...policy }),
@@ -208,7 +214,7 @@ function makeFakeNative(initialPolicy?: Partial<WarmPolicy>) {
     emitResume: (hiddenMs = 1000) => { for (const f of events.resume) f({ hiddenMs }); },
     emitNetwork: (online: boolean) => { for (const f of events.network) f(online); },
     emitDeepLink: (r: unknown) => { for (const f of events.deepLink) f(r); },
-    emitInsets: (i: SafeInsets) => { insets = i; for (const f of events.insets) f(i); },
+    emitInsets: (i: LegacySafeInsets) => { insets = i; for (const f of events.insets) f(i); },
   };
 }
 
@@ -333,9 +339,7 @@ function extractSwiftBootstrapScript(vars: {
   assert.ok(start >= 0 && end > start, 'expected makeBootstrapScript literal in BridgeEnvelope.swift');
   const caps = vars.capabilities ?? [
     'auth.session_v1',
-    'haptics.v1',
     'lifecycle.v1',
-    'insets.v1',
     'offline.shell_warm_v1',
     'switcher.v1',
   ];
@@ -352,8 +356,7 @@ function extractSwiftBootstrapScript(vars: {
     .replaceAll('\\(guardFlag)', vars.guard ? 'true' : 'false')
     .replaceAll('\\(bootGenJSON)', vars.bootGeneration === null ? 'null' : String(vars.bootGeneration))
     .replaceAll('\\(capsJSON)', JSON.stringify(caps))
-    .replaceAll('\\(isDemoContext ? "true" : "false")', isDemoContext ? 'true' : 'false')
-    .replaceAll('\\(insetsJSON)', JSON.stringify({ top: 44, right: 0, bottom: 34, left: 0, keyboard: 0 }));
+    .replaceAll('\\(isDemoContext ? "true" : "false")', isDemoContext ? 'true' : 'false');
   assertNoUnexpandedSwiftInterpolations(substituted);
   return substituted.replace(/\\\\/g, '\\');
 }
@@ -881,6 +884,10 @@ describe('iOS WKWebsiteDataStore offline shell warmer & Zone B bridge', () => {
     const shellSrc = readFileSync(resolve(WB_UI, 'shell.ts'), 'utf8');
     assert.doesNotMatch(shellSrc, /platformAdapter\.auth\.refreshSession\(\)\)\.catch\(/);
     assert.match(shellSrc, /isNativeHost \? \{ useSharedWorker: false \}/);
+    // Reload exits cached /shell.html only, preserving query params on live / (incl. static-shell hosts).
+    assert.match(shellSrc, /if \(hasShellWarm && win\.location\.pathname === `\$\{basePath\}\/shell\.html`\) win\.location\.replace\(`\$\{basePath\}\/`\);/);
+    // Pre-load link clicks defer to native decidePolicyFor (blocking only javascript:) without swallowing downloads/same-origin.
+    assert.match(shellSrc, /if \(anchor\.protocol === 'javascript:'\) ev\.preventDefault\(\);/);
 
     // Reply send treats native refreshSession network_error as retryable (keeps outbox entry queued).
     const backend = shellMod.createHttpWorkbenchBackend(cl);
@@ -1383,18 +1390,17 @@ describe('iOS WKWebsiteDataStore offline shell warmer & Zone B bridge', () => {
       token,
       guard: false,
       bootGeneration: null,
-      capabilities: ['insets.v1', 'lifecycle.v1'],
+      capabilities: ['lifecycle.v1'],
     });
     vm.compileFunction(source, ['window', 'document'])(win, doc);
     const emitNativeInsets = (payload: Record<string, unknown>): void => {
       win.dispatchEvent(new CustomEvent(channel, { detail: { token, kind: 'insets', payload } }));
     };
 
-    const rawHost = win['ImpHost'] as {
-      insets: { get(): SafeInsets; onChange(fn: (i: SafeInsets) => void): () => void };
-    };
-    const emittedToOldServer: number[] = [];
-    rawHost.insets.onChange((ins) => emittedToOldServer.push(ins.keyboard));
+    const rawHost = win['ImpHost'] as Record<string, unknown>;
+    assert.equal(rawHost['insets'], undefined, 'retired ImpHost.insets must be absent');
+    assert.equal(rawHost['haptics'], undefined, 'retired ImpHost.haptics must be absent');
+    assert.equal(rawHost['statusBar'], undefined, 'retired ImpHost.statusBar must be absent');
 
     const clock = makeClock();
     const platform = platformMod.createPlatformAdapter({ host: rawHost });
@@ -1415,46 +1421,41 @@ describe('iOS WKWebsiteDataStore offline shell warmer & Zone B bridge', () => {
       setTimer: clock.setTimer,
       clearTimer: clock.clearTimer,
     });
-    const kbSeenOnBubbleResize: number[] = [];
-    win.addEventListener('resize', () => kbSeenOnBubbleResize.push(rawHost.insets.get().keyboard));
+    let bubbleResizeCount = 0;
+    win.addEventListener('resize', () => { bubbleResizeCount += 1; });
 
     // Thin-PWA contract: neither BridgeEnvelope nor ios_shell_warm writes :root --imp-inset-*,
     // stamps data-imp-host-*, calls window.scrollTo, schedules settle rAFs, or fires synthetic
-    // resize events. ImpHost.insets stays passive and read-only with keyboard pinned to 0 so
-    // older servers never double-shrink <imp-shell>.
+    // resize events, and retired `insets` events are ignored.
     assert.equal(css.size, 0, 'bootstrap must not write inline :root CSS properties');
     assert.equal(attrs.get('data-imp-host'), undefined);
     assert.equal(attrs.get('data-imp-host-kb'), undefined);
     assert.equal(attrs.get('data-imp-host-height'), undefined);
 
     emitNativeInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0 });
-    assert.deepEqual(rawHost.insets.get(), { top: 59, right: 0, bottom: 34, left: 0, keyboard: 0 });
     assert.equal(css.size, 0);
     assert.equal(attrs.size, 0);
     assert.deepEqual(scrolls, []);
-    assert.deepEqual(kbSeenOnBubbleResize, []);
+    assert.equal(bubbleResizeCount, 0);
 
-    // Even if a payload carries non-zero keyboard + hostHeight, or viewport shrinks/pans,
-    // ImpHost.insets reports keyboard: 0 and never mutates DOM, scroll, or resize.
+    // Even if a stale payload carries non-zero keyboard + hostHeight, or viewport shrinks/pans,
+    // ImpHost never mutates DOM, scroll, or resize.
     vp.activeTag = 'TEXTAREA';
     vp.innerHeight = 508;
     vp.vvHeight = 508;
     vp.vvOffsetTop = 200;
     vp.scrollY = 180;
     emitNativeInsets({ top: 62, right: 0, bottom: 34, left: 0, keyboard: 396, hostHeight: 874 });
-    assert.deepEqual(rawHost.insets.get(), { top: 62, right: 0, bottom: 34, left: 0, keyboard: 0 });
-    assert.deepEqual(emittedToOldServer, [0, 0]);
     assert.equal(css.size, 0);
     assert.equal(attrs.size, 0);
     assert.deepEqual(scrolls, []);
-    assert.deepEqual(kbSeenOnBubbleResize, []);
+    assert.equal(bubbleResizeCount, 0);
     vv.dispatchEvent(new Event('resize'));
     win.dispatchEvent(new Event('scroll'));
     flushRafs();
     await clock.advance(400);
-    assert.deepEqual(emittedToOldServer, [0, 0], 'visualViewport.resize must not emit native insets');
     assert.deepEqual(scrolls, [], 'JS bridge must not call window.scrollTo');
-    assert.deepEqual(kbSeenOnBubbleResize, [], 'JS bridge must not dispatch synthetic resize');
+    assert.equal(bubbleResizeCount, 0, 'JS bridge must not dispatch synthetic resize');
 
     // Manual --imp-inset-kb is never clobbered on resize.
     css.set('--imp-inset-kb', '220px');

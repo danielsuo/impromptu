@@ -358,7 +358,7 @@ fn build_static_shell_html(hash: &str, has_shell_boot: bool, base_path: &str) ->
 <html lang=\"en\" data-theme=\"terminal-one-dark\" data-scheme=\"dark\">\n\
 <head>\n\
   <meta charset=\"utf-8\">\n\
-  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content\">\n\
+  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n\
   <meta name=\"imp-asset-manifest\" content=\"{hash}\">\n\
   <meta name=\"imp-static-shell\" content=\"1\">\n\
   <title>Impromptu</title>\n\

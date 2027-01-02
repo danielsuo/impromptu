@@ -44,7 +44,6 @@ import {
   THEME_STORAGE_KEY,
   getResolvedTheme,
   listThemes,
-  onThemeChange,
   setTheme,
 } from '@imp/theme';
 
@@ -528,25 +527,13 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
   let suppressRender = false;
   let showQrPaste = false;
 
-  function syncThemeColorMeta(schemePref?: ThemePref): void {
-    const scheme = schemePref ?? appliedScheme ?? controller.state.registry.prefs.theme;
-    const csMeta = doc.querySelector('meta[name="color-scheme"]');
-    if (csMeta) {
-      csMeta.setAttribute('content', scheme === 'light' || scheme === 'dark' ? scheme : 'light dark');
-    }
-    const meta = doc.querySelector('meta[name="theme-color"]');
-    if (!meta || !win) return;
-    const bg = win.getComputedStyle(topbarSlot).backgroundColor.trim();
-    if (bg && bg !== 'transparent') meta.setAttribute('content', bg);
-  }
-
   function syncTheme(pref: ThemePref): void {
     if (appliedScheme === pref) return;
     appliedScheme = pref;
     // persist: false keeps Zone A boot free of localStorage writes;
     // Tier 2 InstanceRegistry.prefs.theme is the single source of truth for color scheme.
+    // @imp/theme updates meta[name="color-scheme"] and meta[name="theme-color"] directly.
     setTheme({ scheme: pref }, { persist: false });
-    syncThemeColorMeta(pref);
   }
 
   function mutateDraftQuietly(fn: () => void): void {
@@ -1884,7 +1871,6 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       onChange: (v) => {
         if ((BUILTIN_THEME_IDS as readonly string[]).includes(v)) {
           setTheme({ theme: v, scheme: prefs.theme }, { persist: true });
-          syncThemeColorMeta(prefs.theme);
           render(controller.state);
         }
       },
@@ -2239,14 +2225,11 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
   mainResizeObs?.observe(mainSlot);
   ac.signal.addEventListener('abort', () => mainResizeObs?.disconnect(), { once: true });
 
-  const unsubTheme = onThemeChange(() => syncThemeColorMeta());
-
   const unsub = controller.subscribe(render);
   render(controller.state);
 
   return () => {
     unsub();
-    unsubTheme();
     ac.abort();
     closeOverlays();
     setFocusRestoreGuard(null);

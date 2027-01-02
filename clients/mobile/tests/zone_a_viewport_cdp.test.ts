@@ -2034,7 +2034,7 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
       assert.ok(bootStart >= 0 && bootEnd > bootStart, 'expected ImpHost bootstrap literal in BridgeEnvelope.swift');
       const iosCh = '__imp_cdp_ev';
       const iosTok = 'imp_cdp_tok';
-      const iosCaps = ['haptics.v1', 'insets.v1', 'status_bar.v1', 'switcher.v1'];
+      const iosCaps = ['constraints.v1', 'status_bar.v1', 'switcher.v1'];
       const iosBootstrap = bridgeSwift
         .slice(bootStart + bootStartMarker.length, bootEnd)
         .split('\n')
@@ -2047,7 +2047,6 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
         .replace('\\(guardFlag)', 'false')
         .replace('\\(bootGenJSON)', 'null')
         .replace('\\(capsJSON)', JSON.stringify(iosCaps))
-        .replace('\\(insetsJSON)', JSON.stringify({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0 }))
         .replace(/\\\\/g, '\\');
       const injected = await cdp.send<{ identifier: string }>('Page.addScriptToEvaluateOnNewDocument', {
         source: `
@@ -2203,12 +2202,12 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
             window.dispatchEvent(new Event('resize'));
           })()`);
         await emitIosInsets({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 336 });
-        const passiveKb = await cdp.eval<{ hostKb: number; rootKb: string; rootB: string }>(`(() => ({
-          hostKb: window.ImpHost.insets.get().keyboard,
+        const passiveKb = await cdp.eval<{ hasInsets: boolean; rootKb: string; rootB: string }>(`(() => ({
+          hasInsets: 'insets' in window.ImpHost,
           rootKb: document.documentElement.style.getPropertyValue('--imp-inset-kb'),
           rootB: document.documentElement.style.getPropertyValue('--imp-inset-bottom'),
         }))()`);
-        assert.deepEqual(passiveKb, { hostKb: 0, rootKb: '0px', rootB: '34px' });
+        assert.deepEqual(passiveKb, { hasInsets: false, rootKb: '0px', rootB: '34px' });
         await setVvKeyboard(336);
         await new Promise((r) => setTimeout(r, 250));
         const kbAudit = await cdp.eval<{ bbB: number; bbPadB: string; navDisplay: string; mainB: number }>(`(() => {
@@ -2330,9 +2329,8 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
         .replaceAll('\\(tokenJSON)', '"imp_cdp_tok"')
         .replaceAll('\\(guardFlag)', 'false')
         .replaceAll('\\(bootGenJSON)', 'null')
-        .replaceAll('\\(capsJSON)', JSON.stringify(['haptics.v1', 'insets.v1', 'status_bar.v1', 'switcher.v1']))
+        .replaceAll('\\(capsJSON)', JSON.stringify(['constraints.v1', 'status_bar.v1', 'switcher.v1']))
         .replaceAll('\\(isDemoContext ? "true" : "false")', 'true')
-        .replaceAll('\\(insetsJSON)', JSON.stringify({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0 }))
         .replace(/\\\\/g, '\\');
       const injected = await cdp.send<{ identifier: string }>('Page.addScriptToEvaluateOnNewDocument', {
         source: `window.webkit={messageHandlers:{impHost:{postMessage:()=>Promise.resolve({ok:true})}}};${iosBootstrap}`,

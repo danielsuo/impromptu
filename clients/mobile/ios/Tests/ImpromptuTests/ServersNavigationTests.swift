@@ -621,7 +621,6 @@ final class ServersNavigationTests: XCTestCase {
             vc.additionalSafeAreaInsets = UIEdgeInsets(top: 59, left: 0, bottom: 34, right: 0)
             vc.view.layoutIfNeeded()
         }
-        let sa = vc.view.safeAreaInsets
         Self.retainedWindows.append(window)
 
         // Mount Zone A (real bundled capacitor://localhost/index.html) underneath Zone B.
@@ -667,10 +666,6 @@ final class ServersNavigationTests: XCTestCase {
             pairedServer: paired,
             eventChannel: "__imp_servers_nav_ev",
             eventToken: "imp_servers_nav_tok",
-            initialInsets: SafeInsets(
-                top: Double(sa.top), right: Double(sa.right),
-                bottom: Double(sa.bottom), left: Double(sa.left), keyboard: 0
-            ),
             enableOfflineBootGuard: false
         )
         zbUCC.addUserScript(WKUserScript(source: bootstrap, injectionTime: .atDocumentStart, forMainFrameOnly: true))

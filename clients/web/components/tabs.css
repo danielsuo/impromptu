@@ -27,7 +27,6 @@
       overflow-x: auto;
       overflow-y: hidden;
       overscroll-behavior-x: contain;
-      -webkit-overflow-scrolling: touch;
       touch-action: pan-x pan-y;
       scrollbar-width: none;
       border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
@@ -60,7 +59,6 @@
       overflow-x: hidden;
       overflow-y: auto;
       overscroll-behavior-y: contain;
-      -webkit-overflow-scrolling: touch;
       touch-action: pan-y;
       border-block-end: 0;
       border-inline-end: var(--imp-border-width) solid var(--imp-border-subtle);

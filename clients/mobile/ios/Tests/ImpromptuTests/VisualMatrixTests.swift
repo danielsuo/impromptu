@@ -667,15 +667,10 @@ final class VisualMatrixTests: XCTestCase {
         let ucc = WKUserContentController()
         ucc.addScriptMessageHandler(MatrixImpHostHandler(), contentWorld: .page, name: ImpromptuConstants.impHostHandlerName)
         ucc.addScriptMessageHandler(MatrixFrameBridgeHandler(server: server), contentWorld: .page, name: Self.frameHandlerName)
-        let sa = vc.view.safeAreaInsets
         let bootstrap = ImpHostScripts.makeBootstrapScript(
             pairedServer: paired,
             eventChannel: "__imp_matrix_ev",
             eventToken: "imp_matrix_tok",
-            initialInsets: SafeInsets(
-                top: Double(sa.top), right: Double(sa.right),
-                bottom: Double(sa.bottom), left: Double(sa.left), keyboard: 0
-            ),
             enableOfflineBootGuard: false
         )
         ucc.addUserScript(WKUserScript(source: clockScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))

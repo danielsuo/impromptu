@@ -212,7 +212,6 @@ final class WebKitPartitionManager: WebDataPartitionManaging, @unchecked Sendabl
 @MainActor
 protocol InstanceViewManagerDelegate: AnyObject {
     func instanceViewManager(_ manager: InstanceViewManager, openExternal url: URL) async -> Bool
-    func instanceViewManager(_ manager: InstanceViewManager, triggerHaptic kind: HapticKind)
     func instanceViewManager(_ manager: InstanceViewManager, didUpdateStatusBar appearance: StatusBarAppearance?)
     func instanceViewManagerDidRequestSwitcher(_ manager: InstanceViewManager)
     func instanceViewManager(_ manager: InstanceViewManager, didDetachActiveSlot pairingId: String)
@@ -220,7 +219,6 @@ protocol InstanceViewManagerDelegate: AnyObject {
     func instanceViewManager(_ manager: InstanceViewManager, didUpdateRegistry registry: InstanceRegistry)
     func instanceViewManager(_ manager: InstanceViewManager, didSignOut pairingId: String, result: DisconnectResult)
     func instanceViewManagerCurrentEnvironment(_ manager: InstanceViewManager) -> NetworkEnvironment
-    func instanceViewManagerCurrentInsets(_ manager: InstanceViewManager) -> SafeInsets
 }
 
 /// Outcome returned when a masked cached-shell boot attempt (`openOffline` / `beginOptimisticOpen`) settles.
@@ -262,7 +260,6 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     private(set) var bootGeneration: UInt64?
     private(set) var scriptBootGeneration: UInt64?
     private(set) var statusBarAppearance: StatusBarAppearance?
-    private var latestInsets: SafeInsets
     private var latestConstraints: HostConstraints
     private var scriptOfflineGuardEnabled = false
     private(set) var loadedFromCachedShell = false
@@ -283,7 +280,6 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         workspaceLabel: String,
         serverURL: NormalizedServerURL,
         capabilities: [String],
-        initialInsets: SafeInsets,
         initialConstraints: HostConstraints = .none,
         dataStore: WKWebsiteDataStore? = nil,
         isDemoContext: Bool = false,
@@ -302,7 +298,6 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         )
         self.eventChannel = "__imp_host_ev_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
         self.eventToken = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-        self.latestInsets = initialInsets
         self.latestConstraints = initialConstraints
         self.owner = owner
 
@@ -351,7 +346,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         wv.addGestureRecognizer(touchRecognizer)
 
         self.webView = wv
-        installBootstrapScript(initialInsets: initialInsets, enableOfflineBootGuard: false)
+        installBootstrapScript(enableOfflineBootGuard: false)
 
         containerView.addSubview(wv)
         containerView.addSubview(loadingMask)
@@ -473,7 +468,6 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     func loadOnline(
         entryURL: URL,
         proxyHeaders: [String: String],
-        insets: SafeInsets,
         route: InstanceRoute?,
         reuseIfWarm: Bool,
         cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
@@ -513,7 +507,6 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         completedOfflineOutcome = nil
         gate.activationGate.reset()
         installBootstrapScript(
-            initialInsets: insets,
             enableOfflineBootGuard: false,
             bootGeneration: nil,
             initialConstraints: owner?.currentEnvironment().hostConstraints
@@ -543,14 +536,12 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     func loadOffline(
         shellURL: URL,
         timeoutSeconds: TimeInterval,
-        insets: SafeInsets,
         generation: UInt64?,
         uiVersion: String? = nil
     ) async -> OfflineOpenOutcome {
         beginOfflineLoad(
             shellURL: shellURL,
             timeoutSeconds: timeoutSeconds,
-            insets: insets,
             generation: generation,
             optimistic: false,
             uiVersion: uiVersion
@@ -561,7 +552,6 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     func beginOfflineLoad(
         shellURL: URL,
         timeoutSeconds: TimeInterval,
-        insets: SafeInsets,
         generation: UInt64?,
         optimistic: Bool,
         uiVersion: String? = nil
@@ -572,7 +562,6 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         startOfflineRequest(
             shellURL: shellURL,
             timeoutSeconds: timeoutSeconds,
-            insets: insets,
             generation: generation,
             uiVersion: uiVersion
         )
@@ -614,7 +603,6 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     func promoteToOnline(
         generation: UInt64,
         bufferedRoutes: [InstanceRoute],
-        insets: SafeInsets,
         uiVersion: String? = nil
     ) -> Bool {
         guard webView != nil,
@@ -633,14 +621,12 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         // Disarm the offline guard in the live document and for any future in-page reload while
         // preserving the live document's eventChannel/eventToken (zero reload).
         installBootstrapScript(
-            initialInsets: insets,
             enableOfflineBootGuard: false,
             bootGeneration: scriptBootGeneration,
             rotateEventChannel: false,
             initialConstraints: owner?.currentEnvironment().hostConstraints
         )
         emitEvent(kind: "disarmOfflineGuard", payload: nil)
-        emitInsets(insets)
         emitEvent(kind: "constraints", payload: latestConstraints.toJSONValue())
         for route in bufferedRoutes {
             emitEvent(kind: "deepLink", payload: route.toJSONValue())
@@ -697,7 +683,6 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     private func startOfflineRequest(
         shellURL: URL,
         timeoutSeconds: TimeInterval,
-        insets: SafeInsets,
         generation: UInt64?,
         uiVersion: String? = nil
     ) {
@@ -713,7 +698,6 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         scriptBootGeneration = generation
         gate.activationGate.reset()
         installBootstrapScript(
-            initialInsets: insets,
             enableOfflineBootGuard: true,
             bootGeneration: generation,
             initialConstraints: owner?.currentEnvironment().hostConstraints
@@ -814,34 +798,6 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         containerView.removeFromSuperview()
     }
 
-    private static func passiveSafeInsets(_ insets: SafeInsets) -> SafeInsets {
-        SafeInsets(
-            top: insets.top,
-            right: insets.right,
-            bottom: insets.bottom,
-            left: insets.left,
-            keyboard: 0
-        )
-    }
-
-    func updateInsets(_ insets: SafeInsets) {
-        resetKeyboardScrollOffsetIfUnzoomed()
-        let passive = Self.passiveSafeInsets(insets)
-        if passive != latestInsets {
-            installBootstrapScript(
-                initialInsets: passive,
-                enableOfflineBootGuard: scriptOfflineGuardEnabled,
-                bootGeneration: scriptBootGeneration,
-                rotateEventChannel: false
-            )
-        }
-        emitInsets(passive)
-    }
-
-    private func emitInsets(_ insets: SafeInsets) {
-        emitEvent(kind: "insets", payload: Self.passiveSafeInsets(insets).toJSONValue())
-    }
-
     func resetKeyboardScrollOffsetIfUnzoomed() {
         webView?.resetKeyboardScrollOffsetIfUnzoomed()
     }
@@ -849,7 +805,6 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     func updateConstraints(_ constraints: HostConstraints) {
         if constraints != latestConstraints {
             installBootstrapScript(
-                initialInsets: latestInsets,
                 enableOfflineBootGuard: scriptOfflineGuardEnabled,
                 bootGeneration: scriptBootGeneration,
                 rotateEventChannel: false,
@@ -870,14 +825,11 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     }
 
     private func installBootstrapScript(
-        initialInsets: SafeInsets,
         enableOfflineBootGuard: Bool,
         bootGeneration: UInt64? = nil,
         rotateEventChannel: Bool = true,
         initialConstraints: HostConstraints? = nil
     ) {
-        let passiveInsets = Self.passiveSafeInsets(initialInsets)
-        latestInsets = passiveInsets
         if let initialConstraints {
             latestConstraints = initialConstraints
         }
@@ -892,7 +844,6 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             pairedServer: serverURL,
             eventChannel: eventChannel,
             eventToken: eventToken,
-            initialInsets: passiveInsets,
             enableOfflineBootGuard: enableOfflineBootGuard,
             bootGeneration: bootGeneration,
             capabilities: gate.capabilities,
@@ -951,7 +902,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         }
     }
 
-    func applyTransition(_ transition: OfflineBootTransition, registry: InstanceRegistry, insets: SafeInsets) -> Bool {
+    func applyTransition(_ transition: OfflineBootTransition, registry: InstanceRegistry) -> Bool {
         switch transition {
         case .none, .markNeedsRewarm, .clearOfflineShellOnly:
             return false
@@ -974,7 +925,6 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             startOfflineRequest(
                 shellURL: url,
                 timeoutSeconds: timeoutSeconds,
-                insets: insets,
                 generation: bootGeneration
             )
             return false
@@ -1174,7 +1124,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         if let owner {
             let constraints = owner.currentEnvironment().hostConstraints
             updateConstraints(constraints)
-            updateInsets(owner.currentInsets())
+            resetKeyboardScrollOffsetIfUnzoomed()
         }
     }
 
@@ -1182,7 +1132,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         if let owner {
             let constraints = owner.currentEnvironment().hostConstraints
             updateConstraints(constraints)
-            updateInsets(owner.currentInsets())
+            resetKeyboardScrollOffsetIfUnzoomed()
         }
         if isOfflineBootActive {
             let gen = bootGeneration
@@ -1462,10 +1412,6 @@ final class InstanceViewManager {
         delegate?.instanceViewManagerCurrentEnvironment(self) ?? NetworkEnvironment(isSatisfied: false)
     }
 
-    func currentInsets() -> SafeInsets {
-        delegate?.instanceViewManagerCurrentInsets(self) ?? .zero
-    }
-
     static func onlineLoadPolicy(
         forceReload: Bool,
         needsRewarm: Bool = false,
@@ -1538,7 +1484,6 @@ final class InstanceViewManager {
         slot.loadOnline(
             entryURL: resolvedEntryURL,
             proxyHeaders: proxy,
-            insets: currentInsets(),
             route: route,
             reuseIfWarm: policy.reuseIfWarm,
             cachePolicy: policy.cachePolicy,
@@ -1562,7 +1507,6 @@ final class InstanceViewManager {
         let outcome = await slot.loadOffline(
             shellURL: shellURL,
             timeoutSeconds: timeoutSeconds,
-            insets: currentInsets(),
             generation: generation,
             uiVersion: instance.offlineShell?.warmedUIVersion
         )
@@ -1602,7 +1546,6 @@ final class InstanceViewManager {
         slot.beginOfflineLoad(
             shellURL: shellURL,
             timeoutSeconds: timeoutSeconds,
-            insets: currentInsets(),
             generation: generation,
             optimistic: true,
             uiVersion: instance.offlineShell?.warmedUIVersion
@@ -1642,7 +1585,6 @@ final class InstanceViewManager {
         let promoted = slot.promoteToOnline(
             generation: generation,
             bufferedRoutes: bufferedRoutes,
-            insets: currentInsets(),
             uiVersion: uiVersion
         )
         if promoted {
@@ -1680,7 +1622,6 @@ final class InstanceViewManager {
             workspaceLabel: ImpromptuLiveActivityLimits.defaultDemoWorkspaceLabel,
             serverURL: serverURL,
             capabilities: capabilities,
-            initialInsets: currentInsets(),
             initialConstraints: currentEnvironment().hostConstraints,
             dataStore: .nonPersistent(),
             isDemoContext: true,
@@ -1699,7 +1640,6 @@ final class InstanceViewManager {
         slot.loadOnline(
             entryURL: entryURL,
             proxyHeaders: [:],
-            insets: currentInsets(),
             route: nil,
             reuseIfWarm: false,
             cachePolicy: .reloadIgnoringLocalCacheData
@@ -1811,14 +1751,6 @@ final class InstanceViewManager {
         guard let id = activePairingId, let slot = slots[id] else { return }
         slot.cancelInFlightWarm()
         slot.emitEvent(kind: "memoryWarning", payload: nil)
-    }
-
-    func updateInsets(_ insets: SafeInsets) {
-        #if DEBUG
-        debugLiveSlot?.updateInsets(insets)
-        #endif
-        guard let id = activePairingId, let slot = slots[id] else { return }
-        slot.updateInsets(insets)
     }
 
     func resetKeyboardScrollOffsetIfUnzoomed() {
@@ -1975,7 +1907,6 @@ final class InstanceViewManager {
         slot.loadOnline(
             entryURL: reloadURL,
             proxyHeaders: proxy,
-            insets: currentInsets(),
             route: nil,
             reuseIfWarm: false,
             cachePolicy: .reloadIgnoringLocalCacheData,
@@ -2012,7 +1943,7 @@ final class InstanceViewManager {
         } else {
             registry = .empty
         }
-        let handledByPendingOpen = slot.applyTransition(transition, registry: registry, insets: currentInsets())
+        let handledByPendingOpen = slot.applyTransition(transition, registry: registry)
         switch transition {
         case let .fallbackAndClearShell(reason):
             if !handledByPendingOpen {
@@ -2040,7 +1971,6 @@ final class InstanceViewManager {
         slot.loadOnline(
             entryURL: entryURL,
             proxyHeaders: proxy,
-            insets: currentInsets(),
             route: nil,
             reuseIfWarm: false
         )
@@ -2049,7 +1979,7 @@ final class InstanceViewManager {
     fileprivate func handleOnlineLoadFinished(for slot: InstanceWebViewSlot, intakeGeneration: UInt64) async {
         #if DEBUG
         if debugLiveSlot === slot, !slot.isBootCancelled {
-            slot.updateInsets(currentInsets())
+            slot.resetKeyboardScrollOffsetIfUnzoomed()
             slot.updateConstraints(currentEnvironment().hostConstraints)
             if slot.markNativeIntakeReady(forGeneration: intakeGeneration) {
                 nativeIntakeController?.scheduleFlush()
@@ -2060,7 +1990,7 @@ final class InstanceViewManager {
         guard slots[slot.pairingId] === slot, !slot.isBootCancelled else { return }
         let buffered = await coordinator.markOnlineLoadSucceeded(pairingId: slot.pairingId)
         guard slots[slot.pairingId] === slot, !slot.isBootCancelled else { return }
-        slot.updateInsets(currentInsets())
+        slot.resetKeyboardScrollOffsetIfUnzoomed()
         slot.updateConstraints(currentEnvironment().hostConstraints)
         for route in buffered {
             slot.emitEvent(kind: "deepLink", payload: route.toJSONValue())
@@ -2139,9 +2069,6 @@ final class InstanceViewManager {
             case let .openExternal(url):
                 let opened = await delegate?.instanceViewManager(self, openExternal: url) ?? false
                 return .object(["opened": .bool(opened)])
-            case let .hapticsTrigger(kind):
-                delegate?.instanceViewManager(self, triggerHaptic: kind)
-                return .object(["ok": .bool(true)])
             case let .statusBarSetStyle(appearance):
                 slot.applyStatusBarAppearance(appearance)
                 delegate?.instanceViewManager(self, didUpdateStatusBar: appearance)
@@ -2210,10 +2137,6 @@ final class InstanceViewManager {
             if let backgroundEngine {
                 _ = await backgroundEngine.setPushMode(pairingId: slot.pairingId, mode: nil)
             }
-            return .object(["ok": .bool(true)])
-
-        case let .hapticsTrigger(kind):
-            delegate?.instanceViewManager(self, triggerHaptic: kind)
             return .object(["ok": .bool(true)])
 
         case let .statusBarSetStyle(appearance):
@@ -2387,7 +2310,6 @@ final class InstanceViewManager {
             workspaceLabel: label,
             serverURL: serverURL,
             capabilities: capabilities,
-            initialInsets: currentInsets(),
             initialConstraints: currentEnvironment().hostConstraints,
             owner: self
         )
@@ -2442,7 +2364,7 @@ final class InstanceViewManager {
         }
         slot.containerView.isHidden = false
         hostContainer.bringSubviewToFront(slot.containerView)
-        slot.updateInsets(currentInsets())
+        slot.resetKeyboardScrollOffsetIfUnzoomed()
         slot.updateConstraints(currentEnvironment().hostConstraints)
         delegate?.instanceViewManager(self, didUpdateStatusBar: slot.statusBarAppearance)
     }

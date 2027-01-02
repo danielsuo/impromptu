@@ -68,7 +68,6 @@
     overflow-x: hidden;
     scrollbar-gutter: stable;
     overscroll-behavior: contain;
-    -webkit-overflow-scrolling: touch;
     touch-action: pan-y;
     scroll-padding-block-start: calc(var(--_sticky-stack-h, 0px) + var(--imp-space-1));
     scroll-padding-block-end: calc(var(--imp-space-4) + var(--imp-reserve-bottom, 0px));
@@ -581,7 +580,6 @@
     overflow-x: hidden;
     scrollbar-gutter: stable;
     overscroll-behavior: contain;
-    -webkit-overflow-scrolling: touch;
     touch-action: pan-y;
     scroll-padding-block-start: calc(var(--_sticky-stack-h, 0px) + var(--imp-space-1));
     scroll-padding-block-end: calc(var(--imp-space-4) + var(--imp-reserve-bottom, 0px));
@@ -971,7 +969,6 @@
     overflow: auto;
     overscroll-behavior-x: contain;
     overscroll-behavior-y: auto;
-    -webkit-overflow-scrolling: touch;
     border-radius: var(--imp-radius-sm);
     border: var(--imp-border-width) solid var(--imp-border-subtle);
     background: var(--imp-surface-1);
@@ -3388,7 +3385,7 @@
       scroll-padding-inline: var(--imp-space-5);
       border: 0; border-radius: 0; background: transparent;
       overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; overscroll-behavior-y: auto;
-      -webkit-overflow-scrolling: touch; touch-action: pan-x pan-y; scrollbar-width: none;
+      touch-action: pan-x pan-y; scrollbar-width: none;
     }
     .tp-items-tabs:dir(rtl) { --_fade-s: 270deg; --_fade-e: 90deg; }
     .tp-items-tabs[data-fade-start]:not([data-fade-end]) {

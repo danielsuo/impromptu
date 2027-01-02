@@ -59,7 +59,6 @@ final class HostConstraintsBridgeTests: XCTestCase {
             pairedServer: server,
             eventChannel: "__imp_ch",
             eventToken: "imp_tok",
-            initialInsets: .zero,
             enableOfflineBootGuard: false,
             capabilities: ImpromptuConstants.impHostCapabilities,
             isDemoContext: false,

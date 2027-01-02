@@ -174,7 +174,6 @@
       overflow-y: auto;
       scrollbar-gutter: stable;
       overscroll-behavior-y: contain;
-      -webkit-overflow-scrolling: touch;
       touch-action: pan-y;
     }
 
@@ -388,7 +387,6 @@
     [data-part='slot-history-dims'] > [role='tablist'] {
       max-inline-size: 100%;
       overflow-x: auto;
-      -webkit-overflow-scrolling: touch;
       overscroll-behavior-x: contain;
       touch-action: pan-x pan-y;
       scrollbar-width: none;
@@ -627,7 +625,6 @@
       min-inline-size: 0;
       max-inline-size: 100%;
       overflow-x: auto;
-      -webkit-overflow-scrolling: touch;
       overscroll-behavior-x: contain;
       touch-action: pan-x pan-y;
       scrollbar-width: none;
@@ -1516,7 +1513,6 @@
       overflow-x: hidden;
       overflow-y: auto;
       overscroll-behavior: contain;
-      -webkit-overflow-scrolling: touch;
       touch-action: pan-y;
     }
 
@@ -1802,7 +1798,6 @@
       min-inline-size: 0;
       max-inline-size: 100%;
       overflow-x: auto;
-      -webkit-overflow-scrolling: touch;
       overscroll-behavior-x: contain;
       touch-action: pan-x pan-y;
     }

@@ -288,7 +288,6 @@ jobs:
           set -euo pipefail
           bash -n clients/mobile/ios/scripts/select_xcode.sh
           bash -n clients/mobile/ios/scripts/sync_web_phase.sh
-          bash -n clients/mobile/ios/scripts/build_rust_phase.sh
           bash -n clients/mobile/ios/scripts/archive_testflight.sh
           bash -n clients/mobile/ios/scripts/bootstrap_testflight.sh
           bash -n clients/mobile/ios/scripts/dev_run.sh
@@ -360,10 +359,8 @@ jobs:
           set -euo pipefail
           ./clients/mobile/ios/scripts/select_xcode.sh --xcode-select --github-env "${GITHUB_ENV}"
 
-      - name: Setup Rust stable toolchain (iOS Simulator target)
+      - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          targets: aarch64-apple-ios-sim
 
       - name: Compute Xcode & Rust cache keys
         id: cache_keys
@@ -615,11 +612,9 @@ jobs:
           set -euo pipefail
           ./clients/mobile/ios/scripts/select_xcode.sh --xcode-select --github-env "${GITHUB_ENV}"
 
-      - name: Setup Rust stable toolchain (iOS Simulator & device targets)
+      - name: Setup Rust stable toolchain
         if: steps.supersede.outputs.superseded != 'true'
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          targets: aarch64-apple-ios-sim, aarch64-apple-ios
 
       - name: Compute Xcode & Rust cache keys
         if: steps.supersede.outputs.superseded != 'true'

@@ -260,7 +260,7 @@ describe('M4-A V0 layout & shell components — static invariants & budgets', ()
           );
         }
       }
-      assert.match(css, /-webkit-overflow-scrolling\s*:\s*touch\s*;/, `${rel} missing -webkit-overflow-scrolling: touch`);
+      assert.doesNotMatch(css, /-webkit-overflow-scrolling\b/i, `${rel} must omit deprecated -webkit-overflow-scrolling`);
       assert.match(css, /overscroll-behavior(?:-[xy])?\s*:\s*contain\s*;/, `${rel} missing overscroll-behavior(-y/-x): contain`);
       assert.match(css, /touch-action\s*:\s*pan-(?:y|x|x\s+pan-y)\s*;/, `${rel} missing clean pan-* touch-action`);
     }

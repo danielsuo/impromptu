@@ -766,6 +766,74 @@ class SyncThemeAppIconParityTest(unittest.TestCase):
         chk = _run_cli(["--root", str(self.repo), "--check"])
         self.assertEqual(chk.returncode, 0, chk.stderr)
 
+  def test_rejects_legacy_overflow_scrolling_and_frosted_banner(self) -> None:
+    for rel in (
+        "clients/mobile/src/zone_a.css",
+        "packages/demo/ui/demo.css",
+    ):
+      with self.subTest(rel=rel):
+        target = self.repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        prior = target.read_text(encoding="utf-8") if target.is_file() else None
+        try:
+          target.write_text(
+              ".s { overflow-y: auto; -webkit-overflow-scrolling: touch; }\n",
+              encoding="utf-8",
+          )
+          chk = _run_cli(["--root", str(self.repo), "--check"])
+          self.assertNotEqual(chk.returncode, 0)
+          self.assertIn("-webkit-overflow-scrolling", chk.stdout + chk.stderr)
+        finally:
+          if prior is None:
+            target.unlink()
+          else:
+            target.write_text(prior, encoding="utf-8")
+
+    scales = self.repo / "clients/web/theme/scales.css"
+    scales.write_text(
+        ":root { --_scale-fs-sm: 0.8125rem; --_scale-fs-2xs: 0.6875rem; }\n",
+        encoding="utf-8",
+    )
+    tokens = self.repo / "clients/web/theme/tokens.css"
+    prior_tokens = (
+        tokens.read_text(encoding="utf-8") if tokens.is_file() else ""
+    )
+    tokens.write_text(
+        prior_tokens + "\n:root { --imp-radius-lg: 12px; }\n",
+        encoding="utf-8",
+    )
+    rvc = self.repo / "clients/mobile/ios/App/RootViewController.swift"
+    rvc.parent.mkdir(parents=True, exist_ok=True)
+    rvc.write_text(
+        'let bg = UIColor(named: "LaunchBackground")\n'
+        "let uiBundleBannerView = UIVisualEffectView("
+        "effect: UIBlurEffect(style: .systemChromeMaterial))\n"
+        "uiBundleBannerView.layer.cornerRadius = 18\n"
+        "uiBundleBannerLabel.font = .systemFont(ofSize: 13, weight: .medium)\n"
+        "dismissConfig.image = UIImage(systemName: \"xmark\", "
+        "withConfiguration: .init(pointSize: 11))\n",
+        encoding="utf-8",
+    )
+    chk = _run_cli(["--root", str(self.repo), "--check"])
+    self.assertNotEqual(chk.returncode, 0)
+    out = chk.stdout + chk.stderr
+    self.assertIn("UIVisualEffectView", out)
+    self.assertIn(
+        "cornerRadius (18pt) must match `--imp-radius-lg` (12pt)", out
+    )
+
+    rvc.write_text(
+        'let bg = UIColor(named: "LaunchBackground")\n'
+        "let uiBundleBannerView = UIView(frame: .zero)\n"
+        "uiBundleBannerView.layer.cornerRadius = 12\n"
+        "uiBundleBannerLabel.font = .systemFont(ofSize: 13, weight: .medium)\n"
+        "dismissConfig.image = UIImage(systemName: \"xmark\", "
+        "withConfiguration: .init(pointSize: 11))\n",
+        encoding="utf-8",
+    )
+    chk_ok = _run_cli(["--root", str(self.repo), "--check"])
+    self.assertEqual(chk_ok.returncode, 0, chk_ok.stdout + chk_ok.stderr)
+
 
 if __name__ == "__main__":
   unittest.main()

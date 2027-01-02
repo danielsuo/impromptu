@@ -20,7 +20,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private let nativeIntakeController: NativeIntakeController
     private let networkMonitor = NetworkEnvironmentMonitor()
     private let zoneBContainer = UIView()
-    private let uiBundleBannerView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+    private let uiBundleBannerView = UIView(frame: .zero)
     private let uiBundleBannerLabel = UILabel()
     private let uiBundleReloadButton = UIButton(type: .system)
     private let uiBundleDismissButton = UIButton(type: .system)
@@ -223,17 +223,17 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
-        syncInsets()
+        instanceManager.resetKeyboardScrollOffsetIfUnzoomed()
     }
 
     override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
         super.viewWillTransition(to: size, with: coordinator)
         coordinator.animate(
             alongsideTransition: { [weak self] _ in
-                self?.syncInsets()
+                self?.instanceManager.resetKeyboardScrollOffsetIfUnzoomed()
             },
             completion: { [weak self] _ in
-                self?.syncInsets()
+                self?.instanceManager.resetKeyboardScrollOffsetIfUnzoomed()
             }
         )
     }
@@ -242,7 +242,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         super.viewDidAppear(animated)
         view.window?.overrideUserInterfaceStyle = HostAppearancePolicy.windowThemeOverride.uiUserInterfaceStyle
         syncHostSurfaceAppearance()
-        syncInsets()
+        instanceManager.resetKeyboardScrollOffsetIfUnzoomed()
         if !networkMonitor.hasReceivedInitialPath {
             awaitingInitialPathForColdLaunch = true
         }
@@ -347,15 +347,19 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     private func setupUIBundleBanner() {
-        // Quiet, non-blocking, dismissible pill shown only when a verified OTA UI bundle is
-        // ready to apply (or briefly during a manual update check). Anchored below
-        // the Workbench topbar so it stays clear of both topbar buttons and the bottom composer.
+        // Quiet, non-blocking, dismissible opaque toast shown only when a verified OTA UI bundle
+        // is ready to apply (or when a paired server is outdated). Styled to match `<imp-toast>`
+        // (`--imp-surface-1` LaunchBackground, `--imp-radius-lg` 12pt, `--imp-border-width` 1pt,
+        // `--imp-radius-sm` 6pt bordered action button) and anchored below the Workbench topbar.
         uiBundleBannerView.translatesAutoresizingMaskIntoConstraints = false
         uiBundleBannerView.isHidden = true
         uiBundleBannerView.alpha = 0
-        uiBundleBannerView.clipsToBounds = true
-        uiBundleBannerView.layer.cornerRadius = 18
+        uiBundleBannerView.isOpaque = true
+        uiBundleBannerView.layer.cornerRadius = 12
         uiBundleBannerView.layer.cornerCurve = .continuous
+        uiBundleBannerView.layer.shadowColor = UIColor.black.cgColor
+        uiBundleBannerView.layer.shadowOffset = CGSize(width: 0, height: 6)
+        uiBundleBannerView.layer.shadowRadius = 14
         uiBundleBannerView.accessibilityIdentifier = "imp-ui-bundle-banner"
         syncUIBundleBannerAppearance()
 
@@ -367,11 +371,15 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         uiBundleBannerLabel.lineBreakMode = .byTruncatingTail
         uiBundleBannerLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        var reloadConfig = UIButton.Configuration.borderedProminent()
+        var reloadConfig = UIButton.Configuration.bordered()
         reloadConfig.title = "Reload"
         reloadConfig.buttonSize = .mini
-        reloadConfig.cornerStyle = .capsule
-        reloadConfig.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
+        reloadConfig.cornerStyle = .fixed
+        reloadConfig.baseForegroundColor = .label
+        reloadConfig.background.cornerRadius = 6
+        reloadConfig.background.strokeWidth = 1
+        reloadConfig.background.strokeColor = .separator
+        reloadConfig.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8)
         uiBundleReloadButton.configuration = reloadConfig
         uiBundleReloadButton.accessibilityLabel = "Reload UI update"
         uiBundleReloadButton.accessibilityIdentifier = "imp-ui-bundle-reload"
@@ -403,16 +411,16 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         stack.alignment = .center
         stack.spacing = 8
         stack.isLayoutMarginsRelativeArrangement = true
-        stack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 8)
+        stack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 8)
 
-        uiBundleBannerView.contentView.addSubview(stack)
+        uiBundleBannerView.addSubview(stack)
         view.addSubview(uiBundleBannerView)
 
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: uiBundleBannerView.contentView.topAnchor),
-            stack.leadingAnchor.constraint(equalTo: uiBundleBannerView.contentView.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: uiBundleBannerView.contentView.trailingAnchor),
-            stack.bottomAnchor.constraint(equalTo: uiBundleBannerView.contentView.bottomAnchor),
+            stack.topAnchor.constraint(equalTo: uiBundleBannerView.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: uiBundleBannerView.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: uiBundleBannerView.trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: uiBundleBannerView.bottomAnchor),
 
             uiBundleBannerView.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
             uiBundleBannerView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 56),
@@ -641,24 +649,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         instanceManager.resetKeyboardScrollOffsetIfUnzoomed()
     }
 
-    /// Passive safe-area edges exposed via `ImpHost.insets` for wire compatibility only.
-    /// Both Zone A and Zone B stay pinned full-bleed and let the PWA own 100% of safe-area
-    /// (`env(safe-area-inset-*)`) and keyboard (`visualViewport`) layout.
-    private func currentSafeInsets() -> SafeInsets {
-        let sa = view.safeAreaInsets
-        return SafeInsets(
-            top: Double(sa.top),
-            right: Double(sa.right),
-            bottom: Double(sa.bottom),
-            left: Double(sa.left),
-            keyboard: 0
-        )
-    }
-
-    private func syncInsets() {
-        instanceManager.updateInsets(currentSafeInsets())
-    }
-
     private func syncHostConstraints(_ constraints: HostConstraints) {
         instanceManager.updateConstraints(constraints)
         updateZoneAConstraints(constraints)
@@ -696,7 +686,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         view.bringSubviewToFront(zoneBContainer)
         zoneAWebView.isAccessibilityElement = false
         zoneAWebView.accessibilityElementsHidden = true
-        syncInsets()
+        instanceManager.resetKeyboardScrollOffsetIfUnzoomed()
         syncHostSurfaceAppearance()
         dismissTransientUIBundleFeedback()
         syncUIBundleBanner()
@@ -1162,21 +1152,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         }
     }
 
-    private func performManualUIBundleCheck(
-        showBannerFeedback: Bool
-    ) async -> UIBundleCheckResult {
-        if showBannerFeedback {
-            uiBundleBannerHideTask?.cancel()
-            uiBundleBannerHideTask = nil
-            showingManualUIBundleFeedback = true
-            if canShowUIBundleBanner {
-                presentUIBundleBanner(
-                    text: "Checking…",
-                    actionTitle: nil,
-                    actionAccessibilityLabel: nil
-                )
-            }
-        }
+    private func performManualUIBundleCheck() async -> UIBundleCheckResult {
         let decision = await uiBundleUpdateCoordinator.triggerCheck(
             .manual,
             isOnline: networkMonitor.snapshot().isSatisfied,
@@ -1188,16 +1164,10 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             if !deduplicated {
                 emitZoneAEvent(.uiBundleUpdated(status: result.status))
             }
-            if showBannerFeedback {
-                scheduleTransientUIBundleBannerDismissIfNeeded()
-            }
-            // Never force-reload a live WKWebView mid-session; surface the quiet reload pill.
+            // Never force-reload a live WKWebView mid-session; surface the quiet reload toast.
             syncUIBundleBanner()
             return result
         case .skipped:
-            if showBannerFeedback {
-                showingManualUIBundleFeedback = false
-            }
             syncUIBundleBanner()
             return UIBundleCheckResult(outcome: .upToDate, status: await uiBundleManager.status())
         }
@@ -1365,8 +1335,10 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         ).uiUserInterfaceStyle
         uiBundleBannerView.overrideUserInterfaceStyle = style
         let traits = uiBundleBannerView.traitCollection
-        uiBundleBannerView.layer.borderWidth = 1.0 / max(1.0, traits.displayScale)
+        uiBundleBannerView.backgroundColor = WebViewShell.launchSurfaceColor.resolvedColor(with: traits)
+        uiBundleBannerView.layer.borderWidth = 1
         uiBundleBannerView.layer.borderColor = UIColor.separator.resolvedColor(with: traits).cgColor
+        uiBundleBannerView.layer.shadowOpacity = traits.userInterfaceStyle == .dark ? 0.36 : 0.14
     }
 
     private func syncUIBundleBanner() {
@@ -1633,7 +1605,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             return (await uiBundleManager.status()).toJSONValue()
 
         case .uiBundleCheck:
-            return (await performManualUIBundleCheck(showBannerFeedback: false)).toJSONValue()
+            return (await performManualUIBundleCheck()).toJSONValue()
 
         case .uiBundleApply:
             let updated = try await applyPendingUIBundleUpdate(
@@ -2423,27 +2395,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         await presentExternalURL(url)
     }
 
-    func instanceViewManager(_ manager: InstanceViewManager, triggerHaptic kind: HapticKind) {
-        triggerNativeHaptic(kind)
-    }
-
     func instanceViewManager(_ manager: InstanceViewManager, didUpdateStatusBar appearance: StatusBarAppearance?) {
         applyZoneBStatusBar(appearance)
-    }
-
-    private func triggerNativeHaptic(_ kind: HapticKind) {
-        switch kind {
-        case .selection:
-            UISelectionFeedbackGenerator().selectionChanged()
-        case .light:
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        case .medium:
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        case .success:
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
-        case .error:
-            UINotificationFeedbackGenerator().notificationOccurred(.error)
-        }
     }
 
     func instanceViewManagerDidRequestSwitcher(_ manager: InstanceViewManager) {
@@ -2511,10 +2464,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     func instanceViewManagerCurrentEnvironment(_ manager: InstanceViewManager) -> NetworkEnvironment {
         networkMonitor.snapshot()
-    }
-
-    func instanceViewManagerCurrentInsets(_ manager: InstanceViewManager) -> SafeInsets {
-        currentSafeInsets()
     }
 
     // MARK: - BackgroundEngineHostDelegate

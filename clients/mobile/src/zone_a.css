@@ -84,7 +84,6 @@
     overflow-y: auto;
     overflow-x: clip;
     overscroll-behavior-y: contain;
-    -webkit-overflow-scrolling: touch;
     touch-action: pan-y;
     scrollbar-gutter: stable;
     box-sizing: border-box;
@@ -954,7 +953,6 @@
     padding-inline: var(--imp-space-4);
     overflow-y: auto;
     overscroll-behavior: contain;
-    -webkit-overflow-scrolling: touch;
     touch-action: pan-y;
   }
 

@@ -10,7 +10,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 SELECT_XCODE="${REPO_ROOT}/clients/mobile/ios/scripts/select_xcode.sh"
 ARCHIVE_SCRIPT="${REPO_ROOT}/clients/mobile/ios/scripts/archive_testflight.sh"
-BUILD_RUST_SCRIPT="${REPO_ROOT}/clients/mobile/ios/scripts/build_rust_phase.sh"
 SYNC_WEB_PHASE_SCRIPT="${REPO_ROOT}/clients/mobile/ios/scripts/sync_web_phase.sh"
 IOS_WORKFLOW="${REPO_ROOT}/.github/workflows/ios.yml"
 
@@ -563,7 +562,7 @@ assert_contains "archive pinned OTA proceeds to exportArchive" "xcodebuild -expo
 
 # 7c. Xcode PhaseScriptExecution contract: IMP_SKIP_BUNDLE_SYNC=1 passed as a
 # build setting (not only caller env), simulator ARCHS=arm64, and SDKROOT unset
-# when invoking cargo / sync_bundle.sh from build_rust_phase.sh.
+# when invoking sync_bundle.sh from sync_web_phase.sh.
 fake_repo="${WORK_DIR}/fake_repo"
 mkdir -p "${fake_repo}/clients/mobile/ios/scripts" "${fake_repo}/clients/mobile/scripts" "${fake_repo}/clients/mobile/rust"
 cp "${ARCHIVE_SCRIPT}" "${fake_repo}/clients/mobile/ios/scripts/archive_testflight.sh"
@@ -622,91 +621,58 @@ assert_contains "ios.yml simulator build passes IMP_SKIP_BUNDLE_SYNC=1 build set
 assert_contains "ios.yml simulator build pins ARCHS=arm64" \
   " ARCHS=arm64 " " ${sim_args} "
 
-RUST_STUB_BIN="${WORK_DIR}/rust_stub_bin"
-mkdir -p "${RUST_STUB_BIN}" "${WORK_DIR}/empty_home"
-cat > "${RUST_STUB_BIN}/rustup" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == "target" && "${2:-}" == "list" ]]; then
-  printf 'aarch64-apple-ios-sim\n'
-  exit 0
+if [[ ! -e "${REPO_ROOT}/clients/mobile/ios/scripts/build_rust_phase.sh" ]]; then
+  pass "retired build_rust_phase.sh is deleted (libimpromptu_mobile.a unlinked)"
+else
+  fail "retired build_rust_phase.sh is deleted" "still present"
 fi
-printf 'rustup %s\n' "$*" >> "${STUB_RUST_LOG}"
-EOF
-cat > "${RUST_STUB_BIN}/cargo" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-printf 'cargo SDKROOT_SET=%s DEPLOY=%s ARGS=%s\n' \
-  "${SDKROOT+yes}" "${IPHONEOS_DEPLOYMENT_TARGET:-}" "$*" >> "${STUB_RUST_LOG}"
-target=""
-target_dir=""
-profile="debug"
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --target) target="$2"; shift 2 ;;
-    --target-dir) target_dir="$2"; shift 2 ;;
-    --release) profile="release"; shift ;;
-    *) shift ;;
-  esac
-done
-mkdir -p "${target_dir}/${target}/${profile}"
-printf 'fake-staticlib\n' > "${target_dir}/${target}/${profile}/libimpromptu_mobile.a"
-EOF
+
+mkdir -p "${fake_repo}/clients/mobile/www" "${WORK_DIR}/empty_home"
+printf '<!doctype html><title>Zone A</title>\n' > "${fake_repo}/clients/mobile/www/index.html"
 cat > "${fake_repo}/clients/mobile/scripts/sync_bundle.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-printf 'sync_bundle SDKROOT_SET=%s\n' "${SDKROOT+yes}" >> "${STUB_RUST_LOG}"
+printf 'sync_bundle SDKROOT_SET=%s\n' "${SDKROOT+yes}" >> "${STUB_BUNDLE_LOG}"
 EOF
-chmod 0755 "${RUST_STUB_BIN}/rustup" "${RUST_STUB_BIN}/cargo" "${fake_repo}/clients/mobile/scripts/sync_bundle.sh"
-# Keep /opt/homebrew/bin and /usr/local/bin trailing so build_rust_phase.sh does
-# not prepend them ahead of RUST_STUB_BIN on macOS or Linux.
-RUST_STUB_PATH="${RUST_STUB_BIN}:${NO_XCODE_BIN}:/opt/homebrew/bin:/usr/local/bin"
+chmod 0755 "${fake_repo}/clients/mobile/scripts/sync_bundle.sh"
 
-rust_log="${WORK_DIR}/rust_skip.log"
-: > "${rust_log}"
+bundle_log="${WORK_DIR}/bundle_skip.log"
+: > "${bundle_log}"
 rc=0
 out="$(env -u CARGO_TARGET_DIR \
   HOME="${WORK_DIR}/empty_home" \
-  PATH="${RUST_STUB_PATH}" \
-  STUB_RUST_LOG="${rust_log}" \
+  STUB_BUNDLE_LOG="${bundle_log}" \
   SDKROOT="/fake/iPhoneSimulator27.2.sdk" \
-  PLATFORM_NAME="iphonesimulator" \
-  ARCHS="arm64" \
-  CONFIGURATION="Debug" \
+  IMP_SKIP_WEB_SYNC="1" \
   IMP_SKIP_BUNDLE_SYNC="1" \
-  bash "${BUILD_RUST_SCRIPT}" --root "${fake_repo}" --out "${WORK_DIR}/rust_out" 2>&1)" || rc=$?
-assert_eq "build_rust_phase arm64 sim exits 0" "0" "${rc}"
-rust_log_txt="$(cat "${rust_log}")"
-assert_contains "build_rust_phase unsets SDKROOT and keeps deployment target for cargo" \
-  "cargo SDKROOT_SET= DEPLOY=17.5 " "${rust_log_txt}"
-assert_contains "build_rust_phase builds aarch64-apple-ios-sim" \
-  "--target aarch64-apple-ios-sim" "${rust_log_txt}"
-assert_not_contains "build_rust_phase skips x86_64-apple-ios when ARCHS=arm64" \
-  "x86_64-apple-ios" "${rust_log_txt}"
-assert_not_contains "build_rust_phase skips sync_bundle when IMP_SKIP_BUNDLE_SYNC=1" \
-  "sync_bundle " "${rust_log_txt}"
-if [[ -s "${WORK_DIR}/rust_out/libimpromptu_mobile.a" ]]; then
-  pass "build_rust_phase stages libimpromptu_mobile.a"
-else
-  fail "build_rust_phase stages libimpromptu_mobile.a" "missing output archive"
-fi
+  bash "${SYNC_WEB_PHASE_SCRIPT}" --sync-only --root "${fake_repo}" 2>&1)" || rc=$?
+assert_eq "sync_web_phase with pre-staged bundle and IMP_SKIP_BUNDLE_SYNC=1 exits 0" "0" "${rc}"
+assert_not_contains "sync_web_phase skips sync_bundle when IMP_SKIP_BUNDLE_SYNC=1" \
+  "sync_bundle " "$(cat "${bundle_log}")"
 
-rust_log_sync="${WORK_DIR}/rust_sync.log"
-: > "${rust_log_sync}"
+rm -f "${fake_repo}/clients/mobile/bundle/ui-bundle/ui-bundle-manifest.json"
+rc=0
+out="$(env -u CARGO_TARGET_DIR \
+  HOME="${WORK_DIR}/empty_home" \
+  STUB_BUNDLE_LOG="${bundle_log}" \
+  IMP_SKIP_WEB_SYNC="1" \
+  IMP_SKIP_BUNDLE_SYNC="1" \
+  bash "${SYNC_WEB_PHASE_SCRIPT}" --sync-only --root "${fake_repo}" 2>&1)" || rc=$?
+assert_eq "sync_web_phase fails closed when IMP_SKIP_BUNDLE_SYNC=1 and manifest missing" "1" "${rc}"
+assert_contains "sync_web_phase reports missing manifest" "ui-bundle-manifest.json is missing" "${out}"
+
+bundle_log_sync="${WORK_DIR}/bundle_sync.log"
+: > "${bundle_log_sync}"
 rc=0
 out="$(env -u CARGO_TARGET_DIR -u IMP_SKIP_BUNDLE_SYNC \
   HOME="${WORK_DIR}/empty_home" \
-  PATH="${RUST_STUB_PATH}" \
-  STUB_RUST_LOG="${rust_log_sync}" \
+  STUB_BUNDLE_LOG="${bundle_log_sync}" \
   SDKROOT="/fake/iPhoneOS27.2.sdk" \
-  PLATFORM_NAME="iphoneos" \
-  ARCHS="arm64" \
-  CONFIGURATION="Release" \
-  IMP_SKIP_RUST_BUILD="1" \
-  bash "${BUILD_RUST_SCRIPT}" --root "${fake_repo}" --out "${WORK_DIR}/rust_out_sync" 2>&1)" || rc=$?
-assert_eq "build_rust_phase sync fallback exits 0" "0" "${rc}"
-assert_eq "build_rust_phase unsets SDKROOT for sync_bundle fallback" \
-  "sync_bundle SDKROOT_SET=" "$(cat "${rust_log_sync}")"
+  IMP_SKIP_WEB_SYNC="1" \
+  bash "${SYNC_WEB_PHASE_SCRIPT}" --sync-only --root "${fake_repo}" 2>&1)" || rc=$?
+assert_eq "sync_web_phase bundle fallback exits 0" "0" "${rc}"
+assert_eq "sync_web_phase unsets SDKROOT for sync_bundle fallback" \
+  "sync_bundle SDKROOT_SET=" "$(cat "${bundle_log_sync}")"
 
 echo "=== [ios_toolchain_test] select_xcode.sh ==="
 
@@ -1257,7 +1223,9 @@ for sub in ("Sources/ImpromptuIOSCore", "App", "NotificationService", "Share"):
 # Ensure NSE does not link the heavy embedded Rust demo staticlib (24 MB memory cap).
 nse_cfgs = re.findall(r"PRODUCT_MODULE_NAME = ImpromptuNotificationService;[^}]*", pbx)
 assert len(nse_cfgs) == 2, f"expected 2 NSE build configs, got {len(nse_cfgs)}"
-assert pbx.count("-limpromptu_mobile") == 2, "only host app Debug/Release may link -limpromptu_mobile"
+assert pbx.count("-limpromptu_mobile") == 0, "no iOS target may link unused -limpromptu_mobile"
+assert "SWIFT_OBJC_BRIDGING_HEADER" not in pbx, "project.pbxproj must omit unused impromptu_mobile.h bridging header"
+assert "build_rust_phase.sh" not in pbx, "project.pbxproj must omit retired build_rust_phase.sh"
 
 constants = (ios / "Sources/ImpromptuIOSCore/Constants.swift").read_text(encoding="utf-8")
 assert 'defaultAppGroupIdentifier = "group.is.suo.impromptu"' in constants
@@ -1641,7 +1609,7 @@ for must_have in (
     assert must_have in pbx, f"project.pbxproj missing: {must_have}"
 share_cfgs = re.findall(r"PRODUCT_MODULE_NAME = ImpromptuShare;[^}]*", pbx)
 assert len(share_cfgs) == 2, f"expected 2 ImpromptuShare build configs, got {len(share_cfgs)}"
-assert pbx.count("-limpromptu_mobile") == 2, "ImpromptuShare must not link -limpromptu_mobile"
+assert pbx.count("-limpromptu_mobile") == 0, "ImpromptuShare must not link -limpromptu_mobile"
 
 share_src = (ios / "Share" / "ShareViewController.swift").read_text(encoding="utf-8")
 assert "loadFileRepresentation" in share_src, "ShareViewController must stream via loadFileRepresentation"
@@ -3611,7 +3579,6 @@ for needle in (
     "public enum WebDownloadPolicy",
     "public enum ExternalLinkActivationPolicy",
     "public enum HostAppearancePolicy",
-    "keyboard: 0,",
 ):
     assert needle in bridge, f"BridgeEnvelope.swift missing thin-PWA shell guard: {needle}"
 for forbidden in (
@@ -3620,6 +3587,10 @@ for forbidden in (
     "data-imp-host-height",
     "--imp-inset-",
     "zoneASafeAreaSyncScript",
+    "insets: freeze(",
+    "haptics: freeze(",
+    "captureEditableCaret",
+    "window.SharedWorker",
     "applyInsetVars",
     "computeEffectiveKb",
     "resetOuterScroll",
@@ -3635,6 +3606,7 @@ for forbidden in (
 ):
     assert forbidden not in bridge, f"BridgeEnvelope must not inject layout/keyboard DOM overrides (found {forbidden})"
 assert "share.out" not in bridge and "onIncoming" not in bridge, "BridgeEnvelope must drop dead share bridge ops"
+assert "haptics.trigger" not in bridge and "background.v1" not in bridge, "BridgeEnvelope must drop retired haptics/background.v1 ops"
 
 ivm = (ios_app / "InstanceViewManager.swift").read_text(encoding="utf-8")
 for needle in (

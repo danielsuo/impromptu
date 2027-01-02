@@ -27,7 +27,6 @@
       box-shadow: var(--imp-shadow-3);
       overflow-y: auto;
       overscroll-behavior: contain;
-      -webkit-overflow-scrolling: touch;
       touch-action: pan-y;
       scrollbar-gutter: auto;
       transform-origin: center;

@@ -94,7 +94,6 @@
     padding-inline: var(--imp-space-4);
     overflow-y: auto;
     overscroll-behavior: contain;
-    -webkit-overflow-scrolling: touch;
     touch-action: pan-y;
   }
 
