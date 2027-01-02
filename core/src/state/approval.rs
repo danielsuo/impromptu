@@ -1345,7 +1345,7 @@ fn err_req(msg: impl Into<String>) -> AgentCommandError {
     AgentCommandError::new(E_APPROVAL_REQUIRED, msg.into())
 }
 
-fn is_mutating_node_event(ev: &StoreEvent) -> bool {
+pub(super) fn is_mutating_node_event(ev: &StoreEvent) -> bool {
     ev.kind == StoreEventKind::NodePut.as_str()
         || ev.kind == StoreEventKind::NodeDeleted.as_str()
         || ev.kind == StoreEventKind::NodeTagsAdded.as_str()
@@ -1400,7 +1400,7 @@ fn node_is_deleted_or_revoked(node: &Node, extra_revoked: &[String]) -> bool {
         || extra_revoked.iter().any(|t| node_has_tag_ci(node, t))
 }
 
-fn load_voter_nodes(
+pub(super) fn load_voter_nodes(
     backend: &dyn StoreBackend,
     clean: &str,
 ) -> Result<(Option<Node>, Option<Node>), AgentCommandError> {
@@ -1416,7 +1416,7 @@ fn load_voter_nodes(
     Ok((exact, lower))
 }
 
-fn any_voter_node_revoked(
+pub(super) fn any_voter_node_revoked(
     exact: Option<&Node>,
     lower: Option<&Node>,
     extra_revoked: &[String],
@@ -1442,29 +1442,37 @@ fn load_enabled_policy_rbac(
     Ok(rbac.enabled.then_some(rbac))
 }
 
-fn resolve_voter_role_and_active(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VoterStatus {
+    Active(PolicyRole),
+    Revoked,
+    Inactive,
+}
+
+pub(super) fn resolve_voter_status(
     backend: &dyn StoreBackend,
     voter: &str,
-) -> Result<(PolicyRole, bool), AgentCommandError> {
+) -> Result<VoterStatus, AgentCommandError> {
     let clean = voter.trim();
     let is_def = clean.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL);
     if !is_human_principal(clean) || (is_def && clean != DEFAULT_HUMAN_PRINCIPAL) {
-        return Ok((PolicyRole::Guest, false));
+        return Ok(VoterStatus::Inactive);
     }
     let (voter_node, lower_node) = load_voter_nodes(backend, clean)?;
     if any_voter_node_revoked(voter_node.as_ref(), lower_node.as_ref(), &[]) {
-        return Ok((PolicyRole::Guest, false));
+        return Ok(VoterStatus::Revoked);
     }
     if let Some(auth) = resolve_store_members_caller_auth(backend, clean)
         .map_err(|e| err_req(format!("store_members lookup failed: {e}")))?
     {
-        return Ok(role_and_active_from_tier(auth.privilege, auth.provenance));
+        let (role, active) = role_and_active_from_tier(auth.privilege, auth.provenance);
+        return Ok(if active { VoterStatus::Active(role) } else { VoterStatus::Inactive });
     }
     if let Some(rbac) = load_enabled_policy_rbac(backend)? {
         if !rbac.revoked_tags.is_empty()
             && any_voter_node_revoked(voter_node.as_ref(), lower_node.as_ref(), &rbac.revoked_tags)
         {
-            return Ok((PolicyRole::Guest, false));
+            return Ok(VoterStatus::Revoked);
         }
         if let Some(roster) = rbac.roster.as_ref() {
             let matches_p = |raw: &str| {
@@ -1472,7 +1480,7 @@ fn resolve_voter_role_and_active(
                 if is_def { t == DEFAULT_HUMAN_PRINCIPAL } else { t.eq_ignore_ascii_case(clean) }
             };
             return Ok(if roster.owners.iter().any(|o| matches_p(o)) {
-                (PolicyRole::Owner, true)
+                VoterStatus::Active(PolicyRole::Owner)
             } else if let Some(role) = roster
                 .members
                 .iter()
@@ -1481,32 +1489,42 @@ fn resolve_voter_role_and_active(
                 .min()
             {
                 if is_active_human_role(role) {
-                    (role, true)
+                    VoterStatus::Active(role)
                 } else {
-                    (PolicyRole::Guest, false)
+                    VoterStatus::Inactive
                 }
             } else {
-                (PolicyRole::Guest, false)
+                VoterStatus::Inactive
             });
         }
     }
     if !is_def {
         if let Some(n) = voter_node.as_ref() {
             if n.has_tag("role:owner") {
-                return Ok((PolicyRole::Owner, true));
+                return Ok(VoterStatus::Active(PolicyRole::Owner));
             }
             if n.has_tag("role:admin") {
-                return Ok((PolicyRole::Admin, true));
+                return Ok(VoterStatus::Active(PolicyRole::Admin));
             }
             if node_has_tag_ci(n, "role:guest") {
-                return Ok((PolicyRole::Guest, false));
+                return Ok(VoterStatus::Inactive);
             }
             if n.has_tag("role:member") {
-                return Ok((PolicyRole::Member, true));
+                return Ok(VoterStatus::Active(PolicyRole::Member));
             }
         }
     }
-    Ok((PolicyRole::Guest, false))
+    Ok(VoterStatus::Inactive)
+}
+
+fn resolve_voter_role_and_active(
+    backend: &dyn StoreBackend,
+    voter: &str,
+) -> Result<(PolicyRole, bool), AgentCommandError> {
+    Ok(match resolve_voter_status(backend, voter)? {
+        VoterStatus::Active(role) => (role, true),
+        VoterStatus::Revoked | VoterStatus::Inactive => (PolicyRole::Guest, false),
+    })
 }
 
 fn push_active_candidate(
@@ -1645,7 +1663,7 @@ fn collect_default_candidates(
     Ok(out)
 }
 
-fn query_all_target_events(
+pub(super) fn query_all_target_events(
     backend: &dyn StoreBackend,
     target_id: &str,
 ) -> Result<Vec<StoreEvent>, AgentCommandError> {
@@ -1671,6 +1689,11 @@ fn query_all_target_events(
         })?;
         let count = batch.len();
         if let Some(last) = batch.last() {
+            if last.seq <= since_seq {
+                return Err(err_req(format!(
+                    "approval event pagination cursor for '{target_id}' did not advance past {since_seq}"
+                )));
+            }
             since_seq = last.seq;
         }
         out.extend(batch);
@@ -1768,6 +1791,55 @@ fn verify_command_pre_claim_provenance(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PinnedApprovalChecks {
+    pub(super) min_role_floor: PolicyRole,
+}
+
+fn require_min_approver_role_floor(
+    lookup_id: &str,
+    body: &Value,
+    policy: &ApprovalPolicy,
+    floor: PolicyRole,
+) -> Result<(), AgentCommandError> {
+    if policy.min_approver_role < floor {
+        return Err(err_req(format!(
+            "approval node '{lookup_id}' min_approver_role '{}' must be at least '{}'",
+            policy.min_approver_role.as_str(),
+            floor.as_str()
+        )));
+    }
+    // Check both raw fields because `ApprovalPolicy::from_node_body` lets
+    // `approval_policy.min_approver_role` shadow a top-level `min_approver_role`.
+    for raw in [
+        body.get("min_approver_role"),
+        body.pointer("/approval_policy/min_approver_role"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|v| !v.is_null())
+    {
+        let role_str = raw.as_str().ok_or_else(|| {
+            err_req(format!(
+                "approval node '{lookup_id}' min_approver_role must be a string"
+            ))
+        })?;
+        let role = PolicyRole::parse(role_str).map_err(|e| {
+            err_req(format!(
+                "approval node '{lookup_id}' invalid min_approver_role: {e}"
+            ))
+        })?;
+        if role < floor {
+            return Err(err_req(format!(
+                "approval node '{lookup_id}' min_approver_role '{}' must be at least '{}'",
+                role.as_str(),
+                floor.as_str()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Fail-closed verification of server-stamped human approval and pre-claim provenance for
 /// `door == one_way` [`AgentCommandNode`] execution over any [`StoreBackend`].
 pub fn verify_one_way_approval_backend(
@@ -1775,6 +1847,17 @@ pub fn verify_one_way_approval_backend(
     cmd: &AgentCommandNode,
     server_now_ms: i64,
 ) -> Result<(), AgentCommandError> {
+    verify_one_way_approval_inner(backend, cmd, server_now_ms, None).map(|_| ())
+}
+
+/// Shared single-read implementation for [`verify_one_way_approval_backend`] and
+/// `verify_pinned_one_way_approval`. Returns the trimmed `approved_by` principal.
+pub(super) fn verify_one_way_approval_inner(
+    backend: &dyn StoreBackend,
+    cmd: &AgentCommandNode,
+    server_now_ms: i64,
+    pinned: Option<PinnedApprovalChecks>,
+) -> Result<String, AgentCommandError> {
     let Some(ref appr) = cmd.approval else {
         return Err(AgentCommandError::new(
             E_APPROVAL_REQUIRED,
@@ -1848,14 +1931,17 @@ pub fn verify_one_way_approval_backend(
                 ),
             ));
         }
+        let required_role =
+            pinned.map_or(PolicyRole::Owner, |p| p.min_role_floor.max(PolicyRole::Owner));
         let (voter_role, voter_active) = resolve_voter_role_and_active(backend, approved_by)?;
-        if !voter_active || voter_role < PolicyRole::Owner {
+        if !voter_active || voter_role < required_role {
             return Err(err_req(format!(
                 "approver '{approved_by}' is revoked or lacks role {}",
-                PolicyRole::Owner.as_str()
+                required_role.as_str()
             )));
         }
-        return verify_command_pre_claim_provenance(backend, cmd, Some(approved_by));
+        verify_command_pre_claim_provenance(backend, cmd, Some(approved_by))?;
+        return Ok(approved_by.to_string());
     };
 
     if anode.deleted {
@@ -1937,12 +2023,23 @@ pub fn verify_one_way_approval_backend(
                 format!("approval node '{lookup_id}' has non-string op"),
             ));
         };
+        if pinned.is_some() && op_s.is_empty() {
+            return Err(err_req(format!(
+                "approval node '{lookup_id}' must pin op '{}'",
+                cmd.op
+            )));
+        }
         if op_s != cmd.op {
             return Err(AgentCommandError::new(
                 E_APPROVAL_REQUIRED,
                 format!("approval node '{lookup_id}' op '{op_s}' != '{}'", cmd.op),
             ));
         }
+    } else if pinned.is_some() {
+        return Err(err_req(format!(
+            "approval node '{lookup_id}' must pin op '{}'",
+            cmd.op
+        )));
     }
 
     if let Some(exp_val) = anode.body.get("expires_at_ms") {
@@ -1968,16 +2065,28 @@ pub fn verify_one_way_approval_backend(
                 format!("approval node '{lookup_id}' has non-string params_sha256"),
             ));
         };
+        if pinned.is_some() && psha.is_empty() {
+            return Err(err_req(format!(
+                "approval node '{lookup_id}' missing mandatory params_sha256 pin"
+            )));
+        }
         if !psha.eq_ignore_ascii_case(&actual_sha) {
             return Err(AgentCommandError::new(
                 E_APPROVAL_REQUIRED,
                 format!("approval node '{lookup_id}' params_sha256 mismatch"),
             ));
         }
+    } else if pinned.is_some() {
+        return Err(err_req(format!(
+            "approval node '{lookup_id}' missing mandatory params_sha256 pin"
+        )));
     }
 
     let (policy, _) = ApprovalPolicy::from_node_body(&anode.body, PolicyRole::Owner)
         .map_err(|e| err_req(format!("approval node '{lookup_id}' invalid approval_policy: {e}")))?;
+    if let Some(checks) = pinned {
+        require_min_approver_role_floor(lookup_id, &anode.body, &policy, checks.min_role_floor)?;
+    }
     if let Some(ref pol_op) = policy.op {
         if pol_op.trim() != cmd.op {
             return Err(err_req(format!(
@@ -2057,14 +2166,17 @@ pub fn verify_one_way_approval_backend(
             cmd,
             anode: &anode,
             lookup_id,
+            approved_by,
             actual_sha: &actual_sha,
             policy: &policy,
             effective_eligible: &effective_eligible,
             proposed_ctrl: proposed_ctrl.as_deref(),
             is_shared,
             req_non_empty,
+            verify_approved_by_role: pinned.is_some(),
         })?;
-        return verify_command_pre_claim_provenance(backend, cmd, None);
+        verify_command_pre_claim_provenance(backend, cmd, None)?;
+        return Ok(approved_by.to_string());
     }
 
     let req_quorum = policy.quorum_count.unwrap_or(1).max(1);
@@ -2135,7 +2247,13 @@ pub fn verify_one_way_approval_backend(
                 verified_voters.len()
             )));
         }
-        return verify_command_pre_claim_provenance(backend, cmd, None);
+        if !verified_voters.contains(&approved_by.to_ascii_lowercase()) {
+            return Err(err_req(format!(
+                "approval node '{lookup_id}' has no server-stamped event authored by '{approved_by}'"
+            )));
+        }
+        verify_command_pre_claim_provenance(backend, cmd, None)?;
+        return Ok(approved_by.to_string());
     }
 
     let Some(last_human_seq) = mutating
@@ -2162,7 +2280,8 @@ pub fn verify_one_way_approval_backend(
         )));
     }
 
-    verify_command_pre_claim_provenance(backend, cmd, None)
+    verify_command_pre_claim_provenance(backend, cmd, None)?;
+    Ok(approved_by.to_string())
 }
 
 struct QuorumVoteCheckCtx<'a> {
@@ -2170,12 +2289,14 @@ struct QuorumVoteCheckCtx<'a> {
     cmd: &'a AgentCommandNode,
     anode: &'a Node,
     lookup_id: &'a str,
+    approved_by: &'a str,
     actual_sha: &'a str,
     policy: &'a ApprovalPolicy,
     effective_eligible: &'a [String],
     proposed_ctrl: Option<&'a str>,
     is_shared: bool,
     req_non_empty: bool,
+    verify_approved_by_role: bool,
 }
 
 fn verify_quorum_vote_nodes(q: QuorumVoteCheckCtx<'_>) -> Result<(), AgentCommandError> {
@@ -2184,12 +2305,14 @@ fn verify_quorum_vote_nodes(q: QuorumVoteCheckCtx<'_>) -> Result<(), AgentComman
         cmd,
         anode,
         lookup_id,
+        approved_by,
         actual_sha,
         policy,
         effective_eligible,
         proposed_ctrl,
         is_shared,
         req_non_empty,
+        verify_approved_by_role,
     } = q;
     if !is_human_principal(&anode.owner) && !anode.has_tag("inbox") {
         return Err(err_req(format!(
@@ -2216,6 +2339,7 @@ fn verify_quorum_vote_nodes(q: QuorumVoteCheckCtx<'_>) -> Result<(), AgentComman
     let edge_events = query_all_target_events(backend, &dst_str)?;
     let mut approves = Vec::new();
     let mut rejects = Vec::new();
+    let mut approved_by_exact_owner_verified = false;
 
     for voter in voters {
         if is_shared && proposed_ctrl.is_some_and(|c| c.eq_ignore_ascii_case(&voter)) {
@@ -2305,7 +2429,12 @@ fn verify_quorum_vote_nodes(q: QuorumVoteCheckCtx<'_>) -> Result<(), AgentComman
             )));
         }
         match verdict {
-            ApprovalVerdict::Approve => approves.push(voter),
+            ApprovalVerdict::Approve => {
+                if vn.owner.trim() == approved_by {
+                    approved_by_exact_owner_verified = true;
+                }
+                approves.push(voter);
+            }
             ApprovalVerdict::Reject => rejects.push(voter),
         }
     }
@@ -2313,7 +2442,28 @@ fn verify_quorum_vote_nodes(q: QuorumVoteCheckCtx<'_>) -> Result<(), AgentComman
     match evaluate_approval_tally(policy, effective_eligible, &approves, &rejects, req_non_empty)
         .map_err(err_req)?
     {
-        ApprovalTallyOutcome::Approved { .. } => Ok(()),
+        ApprovalTallyOutcome::Approved { .. } => {
+            let is_non_canonical_default =
+                approved_by.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+                    && approved_by != DEFAULT_HUMAN_PRINCIPAL;
+            if is_non_canonical_default
+                || !approves.iter().any(|v| v.eq_ignore_ascii_case(approved_by))
+            {
+                return Err(err_req(format!(
+                    "approval node '{lookup_id}' has no verified approve vote by '{approved_by}'"
+                )));
+            }
+            if verify_approved_by_role && !approved_by_exact_owner_verified {
+                let (role, active) = resolve_voter_role_and_active(backend, approved_by)?;
+                if !active || role < policy.min_approver_role {
+                    return Err(err_req(format!(
+                        "approver '{approved_by}' is revoked or lacks role {}",
+                        policy.min_approver_role.as_str()
+                    )));
+                }
+            }
+            Ok(())
+        }
         ApprovalTallyOutcome::Pending { approves, required, .. } => Err(err_req(format!(
             "approval node '{lookup_id}' has {approves}/{required} verified votes"
         ))),

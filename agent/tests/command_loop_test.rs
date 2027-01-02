@@ -2145,13 +2145,14 @@ mod approval_hardening_helpers {
         approval_vote_node_id, ApprovalVerdict, ApprovalVoteBody, POLICY_RBAC, STORE_META_NODE_ID,
     };
     use impromptu_store::{
-        ColSpec, ColType, CommitError, CommitResult, FilterOp, Node, OpReserveResult,
+        ColSpec, ColType, CommitError, CommitResult, EventQuery, FilterOp, Node, OpReserveResult,
         OpStatusRecord, RowData, SqlVal, StoreBackend, StoreRead, StoreReadResult,
         StoreSubscription, TableQuery, TableSchema, TableSpec, STORE_PRINCIPAL,
     };
 
     pub const OP: &str = "test.one_way_harden";
     pub const BOB: &str = "human:bob";
+    pub const CAROL: &str = "human:carol";
 
     pub fn members_spec() -> TableSpec {
         TableSpec {
@@ -2362,14 +2363,26 @@ mod approval_hardening_helpers {
         },
     }
 
+    pub struct ScriptedEventPages {
+        pub pages: Vec<Vec<StoreEvent>>,
+        pub repeat_last: bool,
+        next_idx: usize,
+    }
+
+    type NodeReadSeq = Vec<Result<Option<Node>, String>>;
+
     pub struct OverrideBackend {
         inner: Arc<dyn StoreBackend>,
         pub node_overrides: Mutex<BTreeMap<String, Option<Node>>>,
+        pub node_sequences: Mutex<BTreeMap<String, NodeReadSeq>>,
         pub members: Mutex<MembersOverride>,
+        pub event_overrides: Mutex<BTreeMap<String, ScriptedEventPages>>,
+        pub event_queries: Mutex<Vec<EventQuery>>,
         pub node_reads: Mutex<BTreeMap<String, usize>>,
         pub try_read_gets: AtomicUsize,
         pub try_read_queries: Mutex<Vec<TableQuery>>,
         pub raw_member_reads: AtomicUsize,
+        pub ddl_calls: AtomicUsize,
         page_idx: AtomicUsize,
     }
 
@@ -2378,11 +2391,15 @@ mod approval_hardening_helpers {
             let backend = Arc::new(Self {
                 inner: Arc::clone(store.backend()),
                 node_overrides: Mutex::new(BTreeMap::new()),
+                node_sequences: Mutex::new(BTreeMap::new()),
                 members: Mutex::new(MembersOverride::Passthrough),
+                event_overrides: Mutex::new(BTreeMap::new()),
+                event_queries: Mutex::new(Vec::new()),
                 node_reads: Mutex::new(BTreeMap::new()),
                 try_read_gets: AtomicUsize::new(0),
                 try_read_queries: Mutex::new(Vec::new()),
                 raw_member_reads: AtomicUsize::new(0),
+                ddl_calls: AtomicUsize::new(0),
                 page_idx: AtomicUsize::new(0),
             });
             let dyn_be: Arc<dyn StoreBackend> = Arc::clone(&backend) as Arc<dyn StoreBackend>;
@@ -2391,9 +2408,11 @@ mod approval_hardening_helpers {
 
         pub fn reset_counts(&self) {
             self.node_reads.lock().unwrap().clear();
+            self.event_queries.lock().unwrap().clear();
             self.try_read_gets.store(0, Ordering::SeqCst);
             self.try_read_queries.lock().unwrap().clear();
             self.raw_member_reads.store(0, Ordering::SeqCst);
+            self.ddl_calls.store(0, Ordering::SeqCst);
             self.page_idx.store(0, Ordering::SeqCst);
         }
 
@@ -2405,13 +2424,49 @@ mod approval_hardening_helpers {
             self.node_overrides.lock().unwrap().insert(id.into(), node);
         }
 
+        pub fn set_node_sequence(&self, id: &str, seq: Vec<Result<Option<Node>, String>>) {
+            self.node_sequences.lock().unwrap().insert(id.into(), seq);
+        }
+
         pub fn clear_nodes(&self) {
             self.node_overrides.lock().unwrap().clear();
+            self.node_sequences.lock().unwrap().clear();
         }
 
         pub fn set_members(&self, mode: MembersOverride) {
             *self.members.lock().unwrap() = mode;
             self.page_idx.store(0, Ordering::SeqCst);
+        }
+
+        pub fn set_event_pages(
+            &self,
+            target: &str,
+            pages: Vec<Vec<StoreEvent>>,
+            repeat_last: bool,
+        ) {
+            self.event_overrides.lock().unwrap().insert(
+                target.into(),
+                ScriptedEventPages { pages, repeat_last, next_idx: 0 },
+            );
+        }
+
+        pub fn clear_events(&self) {
+            self.event_overrides.lock().unwrap().clear();
+        }
+
+        pub fn event_queries_for(&self, target: &str) -> Vec<EventQuery> {
+            self.event_queries
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|q| {
+                    q.any_of
+                        .first()
+                        .and_then(|f| f.targets.first())
+                        .is_some_and(|t| t == target)
+                })
+                .cloned()
+                .collect()
         }
 
         fn find_row(rows: &[RowData], pk: &SqlVal) -> Option<RowData> {
@@ -2439,10 +2494,12 @@ mod approval_hardening_helpers {
 
     impl StoreBackend for OverrideBackend {
         fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+            self.ddl_calls.fetch_add(1, Ordering::SeqCst);
             self.inner.ensure_table(schema)
         }
 
         fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+            self.ddl_calls.fetch_add(1, Ordering::SeqCst);
             self.inner.ensure_table_spec(spec)
         }
 
@@ -2514,8 +2571,30 @@ mod approval_hardening_helpers {
         fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
             if let StoreRead::Node { ref id } = req {
                 *self.node_reads.lock().unwrap().entry(id.clone()).or_insert(0) += 1;
+                if let Some(seq) = self.node_sequences.lock().unwrap().get_mut(id) {
+                    if !seq.is_empty() {
+                        return seq.remove(0).map(StoreReadResult::Node);
+                    }
+                }
                 if let Some(ov) = self.node_overrides.lock().unwrap().get(id) {
                     return Ok(StoreReadResult::Node(ov.clone()));
+                }
+            }
+            if let StoreRead::EventsQuery { ref query } = req {
+                self.event_queries.lock().unwrap().push(query.clone());
+                if let Some(target) = query.any_of.first().and_then(|f| f.targets.first()) {
+                    let mut overrides = self.event_overrides.lock().unwrap();
+                    if let Some(script) = overrides.get_mut(target) {
+                        let idx = script.next_idx;
+                        script.next_idx += 1;
+                        let batch = script
+                            .pages
+                            .get(idx)
+                            .or_else(|| script.repeat_last.then(|| script.pages.last()).flatten())
+                            .cloned()
+                            .unwrap_or_default();
+                        return Ok(StoreReadResult::Events(batch));
+                    }
                 }
             }
             match &req {
@@ -2948,7 +3027,7 @@ fn m2_2a11_dynamic_multi_user_veto_strict_member_rows_and_o1_lookup() {
     let q_msg = assert_denied(&base, &q_self_cmd, "legacy quorum co-voter veto without store:meta");
     assert!(q_msg.contains("self-approval veto"), "unexpected msg: {q_msg}");
 
-    // Quorum vote node veto without store:meta (alice vote excluded; bob vote approves).
+    // Quorum vote node veto without store:meta (alice vote excluded; approved_by must be bob).
     put_node(
         &base,
         BOB,
@@ -2964,7 +3043,35 @@ fn m2_2a11_dynamic_multi_user_veto_strict_member_rows_and_o1_lookup() {
     commit_vote(&base, "approval:ec3-v-self", ALICE, &v_cmd, ApprovalVerdict::Approve);
     assert_denied(&base, &v_cmd, "quorum vote self-approval veto without store:meta");
     commit_vote(&base, "approval:ec3-v-self", BOB, &v_cmd, ApprovalVerdict::Approve);
-    assert_allowed(&base, &v_cmd, "quorum vote independent owner bob without store:meta");
+    let v_self_after = assert_denied(
+        &base,
+        &v_cmd,
+        "quorum vote naming vetoed controller alice stays denied after bob votes",
+    );
+    assert!(v_self_after.contains(ALICE), "expected {ALICE} in '{v_self_after}'");
+
+    put_node(
+        &base,
+        BOB,
+        "approval:ec3-v-indep",
+        &["approval", "status:approved"],
+        json!({
+            "command_id": "cmd:ec3-v-indep",
+            "op": OP,
+            "approval_policy": { "rule": "first" },
+        }),
+    );
+    let v_bob_cmd =
+        commit_one_way(&base, "cmd:ec3-v-indep", alice_agent, "approval:ec3-v-indep", BOB);
+    commit_vote(&base, "approval:ec3-v-indep", ALICE, &v_bob_cmd, ApprovalVerdict::Approve);
+    let v_bob_before = assert_denied(
+        &base,
+        &v_bob_cmd,
+        "quorum vote naming bob fails while only vetoed alice voted",
+    );
+    assert!(v_bob_before.contains("0/1"), "expected 0/1 pending, got: {v_bob_before}");
+    commit_vote(&base, "approval:ec3-v-indep", BOB, &v_bob_cmd, ApprovalVerdict::Approve);
+    assert_allowed(&base, &v_bob_cmd, "quorum vote independent owner bob without store:meta");
 
     // 2. Strict store_members role/status validation & role mapping (Owner/Admin/Member/Guest).
     let strict_base = in_memory_store();
@@ -3590,4 +3697,1492 @@ fn m2_2a11_default_candidates_paginate_strictly_without_rbac_fallback() {
         text_row("human:guest", "guest", "active"),
     ]));
     assert_allowed(&q_store, &guest_cmd, "guest excluded from everyone denominator");
+}
+
+#[test]
+fn m2_2a30_vote_node_quorum_requires_verified_approved_by() {
+    use approval_hardening_helpers::*;
+    use impromptu_store::policy::ApprovalVerdict;
+
+    let base = in_memory_store();
+    seed_members(
+        &base,
+        &[
+            (ALICE, "owner", "active"),
+            (BOB, "member", "active"),
+            (CAROL, "member", "active"),
+            ("human:rev", "owner", "revoked"),
+        ],
+    );
+
+    // 1. rule=first, min_approver_role=member: Member bob votes Approve; spoofing non-voting
+    // Owner alice fails until alice casts a verified Approve vote, while bob passes immediately.
+    let first_policy = json!({
+        "rule": "first",
+        "min_approver_role": "member",
+        "candidate_approvers": [BOB, ALICE],
+    });
+    put_node(
+        &base,
+        BOB,
+        "approval:a30-v-spoof",
+        &["approval", "status:approved"],
+        json!({
+            "command_id": "cmd:a30-v-spoof",
+            "op": OP,
+            "approval_policy": first_policy,
+        }),
+    );
+    let spoof_cmd = commit_one_way(&base, "cmd:a30-v-spoof", BOB, "approval:a30-v-spoof", ALICE);
+    commit_vote(&base, "approval:a30-v-spoof", BOB, &spoof_cmd, ApprovalVerdict::Approve);
+    let spoof_err = assert_denied(&base, &spoof_cmd, "non-voting owner alice spoofed on first");
+    assert!(spoof_err.contains(ALICE), "expected {ALICE} in '{spoof_err}'");
+    commit_vote(&base, "approval:a30-v-spoof", ALICE, &spoof_cmd, ApprovalVerdict::Approve);
+    assert_allowed(&base, &spoof_cmd, "alice allowed once she casts verified Approve vote");
+
+    put_node(
+        &base,
+        BOB,
+        "approval:a30-v-bob",
+        &["approval", "status:approved"],
+        json!({
+            "command_id": "cmd:a30-v-bob",
+            "op": OP,
+            "approval_policy": first_policy,
+        }),
+    );
+    let bob_cmd = commit_one_way(&base, "cmd:a30-v-bob", BOB, "approval:a30-v-bob", BOB);
+    commit_vote(&base, "approval:a30-v-bob", BOB, &bob_cmd, ApprovalVerdict::Approve);
+    assert_allowed(&base, &bob_cmd, "voting member bob allowed on first");
+
+    // 2. Passing 2/3 majority where alice cast Reject: Pending (1/2) fires before approved_by,
+    // duplicate vote from bob stays 1/2, and once bob + carol approve, approved_by=alice is
+    // still denied while approved_by=bob passes.
+    let maj_policy = json!({
+        "rule": "majority",
+        "min_approver_role": "member",
+        "candidate_approvers": [ALICE, BOB, CAROL],
+    });
+    put_node(
+        &base,
+        BOB,
+        "approval:a30-v-maj-rej",
+        &["approval", "status:approved"],
+        json!({
+            "command_id": "cmd:a30-v-maj-rej",
+            "op": OP,
+            "approval_policy": maj_policy,
+        }),
+    );
+    let maj_alice =
+        commit_one_way(&base, "cmd:a30-v-maj-rej", BOB, "approval:a30-v-maj-rej", ALICE);
+    commit_vote(&base, "approval:a30-v-maj-rej", BOB, &maj_alice, ApprovalVerdict::Approve);
+    commit_vote(&base, "approval:a30-v-maj-rej", BOB, &maj_alice, ApprovalVerdict::Approve);
+    let pending_maj = assert_denied(&base, &maj_alice, "majority duplicate bob stays 1/2");
+    assert!(pending_maj.contains("1/2"), "expected 1/2, got: {pending_maj}");
+    commit_vote(&base, "approval:a30-v-maj-rej", ALICE, &maj_alice, ApprovalVerdict::Reject);
+    commit_vote(&base, "approval:a30-v-maj-rej", CAROL, &maj_alice, ApprovalVerdict::Approve);
+    let rej_voter_err = assert_denied(
+        &base,
+        &maj_alice,
+        "rejecting owner alice denied on passing 2/3 majority",
+    );
+    assert!(rej_voter_err.contains(ALICE), "expected {ALICE} in '{rej_voter_err}'");
+
+    put_node(
+        &base,
+        BOB,
+        "approval:a30-v-maj-ok",
+        &["approval", "status:approved"],
+        json!({
+            "command_id": "cmd:a30-v-maj-ok",
+            "op": OP,
+            "approval_policy": maj_policy,
+        }),
+    );
+    let maj_bob = commit_one_way(&base, "cmd:a30-v-maj-ok", BOB, "approval:a30-v-maj-ok", BOB);
+    commit_vote(&base, "approval:a30-v-maj-ok", BOB, &maj_bob, ApprovalVerdict::Approve);
+    commit_vote(&base, "approval:a30-v-maj-ok", ALICE, &maj_bob, ApprovalVerdict::Reject);
+    commit_vote(&base, "approval:a30-v-maj-ok", CAROL, &maj_bob, ApprovalVerdict::Approve);
+    assert_allowed(&base, &maj_bob, "approving member bob passes 2/3 majority");
+
+    // 3. Unrostered and revoked voters cannot satisfy a 2-of-2 vote-node quorum.
+    for (tag, bad_voter) in [("unrostered", "human:eve"), ("revoked", "human:rev")] {
+        let aid = format!("approval:a30-v-{tag}");
+        let cid = format!("cmd:a30-v-{tag}");
+        put_node(
+            &base,
+            BOB,
+            &aid,
+            &["approval", "status:approved"],
+            json!({
+                "command_id": cid,
+                "op": OP,
+                "approval_policy": {
+                    "rule": "quorum",
+                    "quorum_count": 2,
+                    "min_approver_role": "member",
+                    "candidate_approvers": [BOB, bad_voter],
+                },
+            }),
+        );
+        let cmd = commit_one_way(&base, &cid, WORKER_A, &aid, BOB);
+        commit_vote(&base, &aid, BOB, &cmd, ApprovalVerdict::Approve);
+        commit_vote(&base, &aid, bad_voter, &cmd, ApprovalVerdict::Approve);
+        let err = assert_denied(&base, &cmd, &format!("vote-node quorum rejects {tag} voter"));
+        assert!(err.contains("inactive or lacks role"), "{tag}: got '{err}'");
+    }
+
+    // 4. Pending (1/3) and Rejected tally diagnostics fire before approved_by check.
+    put_node(
+        &base,
+        BOB,
+        "approval:a30-v-all",
+        &["approval", "status:approved"],
+        json!({
+            "command_id": "cmd:a30-v-all",
+            "op": OP,
+            "approval_policy": {
+                "rule": "everyone",
+                "min_approver_role": "member",
+                "candidate_approvers": [ALICE, BOB, CAROL],
+            },
+        }),
+    );
+    let all_alice = commit_one_way(&base, "cmd:a30-v-all", BOB, "approval:a30-v-all", ALICE);
+    commit_vote(&base, "approval:a30-v-all", BOB, &all_alice, ApprovalVerdict::Approve);
+    let pending_all = assert_denied(&base, &all_alice, "everyone 1/3 pending fires first");
+    assert!(pending_all.contains("1/3"), "expected 1/3, got: {pending_all}");
+    commit_vote(&base, "approval:a30-v-all", CAROL, &all_alice, ApprovalVerdict::Reject);
+    let rejected_all = assert_denied(&base, &all_alice, "everyone rejected fires first");
+    assert!(rejected_all.contains("rejected:"), "expected rejected:, got: {rejected_all}");
+
+    // 5. Mixed-case approved_by matches verified lowercase non-default voter after voting.
+    put_node(
+        &base,
+        BOB,
+        "approval:a30-v-case",
+        &["approval", "status:approved"],
+        json!({
+            "command_id": "cmd:a30-v-case",
+            "op": OP,
+            "approval_policy": first_policy,
+        }),
+    );
+    let case_cmd =
+        commit_one_way(&base, "cmd:a30-v-case", WORKER_A, "approval:a30-v-case", "human:ALICE");
+    commit_vote(&base, "approval:a30-v-case", BOB, &case_cmd, ApprovalVerdict::Approve);
+    assert_denied(&base, &case_cmd, "mixed-case non-voting human:ALICE denied");
+    commit_vote(&base, "approval:a30-v-case", ALICE, &case_cmd, ApprovalVerdict::Approve);
+    assert_allowed(&base, &case_cmd, "mixed-case human:ALICE matches verified alice vote");
+
+    // 6. Exact rostered human:owner passes; non-canonical human:OWNER stays denied even after
+    // exact human:owner casts a verified Approve vote.
+    let def_base = in_memory_store();
+    seed_members(&def_base, &[("human:owner", "owner", "active")]);
+    for (tag, approved_by, want_ok) in [
+        ("exact", "human:owner", true),
+        ("upper", "human:OWNER", false),
+    ] {
+        let aid = format!("approval:a30-v-def-{tag}");
+        let cid = format!("cmd:a30-v-def-{tag}");
+        put_node(
+            &def_base,
+            "human:owner",
+            &aid,
+            &["approval", "status:approved"],
+            json!({
+                "command_id": cid,
+                "op": OP,
+                "approval_policy": {
+                    "rule": "first",
+                    "candidate_approvers": ["human:owner"],
+                },
+            }),
+        );
+        let cmd = commit_one_way(&def_base, &cid, WORKER_A, &aid, approved_by);
+        commit_vote(&def_base, &aid, "human:owner", &cmd, ApprovalVerdict::Approve);
+        if want_ok {
+            assert_allowed(&def_base, &cmd, "exact rostered human:owner vote-node passes");
+        } else {
+            let err = assert_denied(&def_base, &cmd, "non-canonical human:OWNER denied");
+            assert!(err.contains("human:OWNER"), "got '{err}'");
+        }
+    }
+}
+
+#[test]
+fn m2_2a30_legacy_quorum_requires_verified_approved_by() {
+    use approval_hardening_helpers::*;
+
+    let base = in_memory_store();
+    seed_members(
+        &base,
+        &[
+            (ALICE, "owner", "active"),
+            (BOB, "member", "active"),
+            (CAROL, "member", "active"),
+            ("human:rev", "owner", "revoked"),
+        ],
+    );
+
+    // 1. Duplicate events from bob stay at 1/2 (count error fires first); with bob + carol,
+    // spoofing non-voting owner alice fails; once alice also commits, alice passes.
+    let body_spoof = json!({
+        "command_id": "cmd:a30-lq-spoof",
+        "op": OP,
+        "required_approvals": 2,
+        "min_approver_role": "member",
+        "approvals": [BOB, CAROL],
+    });
+    put_node(
+        &base,
+        BOB,
+        "approval:a30-lq-spoof",
+        &["approval", "status:approved"],
+        body_spoof.clone(),
+    );
+    put_node(
+        &base,
+        BOB,
+        "approval:a30-lq-spoof",
+        &["approval", "status:approved"],
+        body_spoof.clone(),
+    );
+    let spoof_cmd = commit_one_way(&base, "cmd:a30-lq-spoof", BOB, "approval:a30-lq-spoof", ALICE);
+    let count_err = assert_denied(&base, &spoof_cmd, "legacy quorum duplicate bob stays 1/2");
+    assert!(count_err.contains("1/2"), "expected 1/2, got: {count_err}");
+
+    put_node(
+        &base,
+        CAROL,
+        "approval:a30-lq-spoof",
+        &["approval", "status:approved"],
+        body_spoof.clone(),
+    );
+    let spoof_err =
+        assert_denied(&base, &spoof_cmd, "legacy quorum non-voting owner alice denied");
+    assert!(spoof_err.contains(ALICE), "expected {ALICE} in '{spoof_err}'");
+
+    put_node(&base, ALICE, "approval:a30-lq-spoof", &["approval", "status:approved"], body_spoof);
+    assert_allowed(&base, &spoof_cmd, "legacy quorum alice passes once she commits");
+
+    // 2. approved_by=bob passes with bob + carol events; unrostered/revoked co-voters fail closed.
+    let body_bob = json!({
+        "command_id": "cmd:a30-lq-bob",
+        "op": OP,
+        "required_approvals": 2,
+        "min_approver_role": "member",
+        "approvals": [BOB, CAROL],
+    });
+    put_node(&base, BOB, "approval:a30-lq-bob", &["approval", "status:approved"], body_bob.clone());
+    put_node(&base, CAROL, "approval:a30-lq-bob", &["approval", "status:approved"], body_bob);
+    let bob_cmd = commit_one_way(&base, "cmd:a30-lq-bob", BOB, "approval:a30-lq-bob", BOB);
+    assert_allowed(&base, &bob_cmd, "legacy quorum voting member bob passes");
+
+    for (tag, bad_voter) in [("unrostered", "human:eve"), ("revoked", "human:rev")] {
+        let aid = format!("approval:a30-lq-{tag}");
+        let cid = format!("cmd:a30-lq-{tag}");
+        let body = json!({
+            "command_id": cid,
+            "op": OP,
+            "required_approvals": 2,
+            "min_approver_role": "member",
+            "approvals": [BOB, bad_voter],
+        });
+        put_node(&base, BOB, &aid, &["approval", "status:approved"], body.clone());
+        put_node(&base, bad_voter, &aid, &["approval", "status:approved"], body);
+        let cmd = commit_one_way(&base, &cid, WORKER_A, &aid, BOB);
+        let err = assert_denied(&base, &cmd, &format!("legacy quorum rejects {tag} co-voter"));
+        assert!(err.contains("revoked or lacks role"), "{tag}: got '{err}'");
+    }
+
+    // 3. Mixed-case approved_by="human:ALICE" fails before alice commits and passes once alice
+    // commits (exact-PK store_members row, and cross-case via policy:rbac StoreRoster).
+    let case_base = in_memory_store();
+    seed_members(
+        &case_base,
+        &[
+            ("human:ALICE", "owner", "active"),
+            (BOB, "member", "active"),
+            (CAROL, "member", "active"),
+        ],
+    );
+    let body_case = json!({
+        "command_id": "cmd:a30-lq-case",
+        "op": OP,
+        "required_approvals": 2,
+        "min_approver_role": "member",
+        "approvals": [BOB, CAROL],
+    });
+    put_node(
+        &case_base,
+        BOB,
+        "approval:a30-lq-case",
+        &["approval", "status:approved"],
+        body_case.clone(),
+    );
+    put_node(
+        &case_base,
+        CAROL,
+        "approval:a30-lq-case",
+        &["approval", "status:approved"],
+        body_case.clone(),
+    );
+    let case_cmd =
+        commit_one_way(&case_base, "cmd:a30-lq-case", BOB, "approval:a30-lq-case", "human:ALICE");
+    assert_denied(&case_base, &case_cmd, "legacy quorum mixed-case non-voting human:ALICE denied");
+    put_node(
+        &case_base,
+        "human:ALICE",
+        "approval:a30-lq-case",
+        &["approval", "status:approved"],
+        body_case,
+    );
+    assert_allowed(&case_base, &case_cmd, "legacy quorum mixed-case human:ALICE passes");
+
+    let roster_case = in_memory_store();
+    put_rbac(
+        &roster_case,
+        json!({
+            "enabled": true,
+            "roster": {
+                "owners": [ALICE, "human:owner"],
+                "members": { BOB: "member", CAROL: "member" },
+            },
+        }),
+    );
+    let body_cross = json!({
+        "command_id": "cmd:a30-lq-cross",
+        "op": OP,
+        "required_approvals": 2,
+        "min_approver_role": "member",
+        "approvals": [BOB, CAROL],
+    });
+    put_node(
+        &roster_case,
+        BOB,
+        "approval:a30-lq-cross",
+        &["approval", "status:approved"],
+        body_cross.clone(),
+    );
+    put_node(
+        &roster_case,
+        CAROL,
+        "approval:a30-lq-cross",
+        &["approval", "status:approved"],
+        body_cross.clone(),
+    );
+    let cross_cmd =
+        commit_one_way(&roster_case, "cmd:a30-lq-cross", BOB, "approval:a30-lq-cross", "human:ALICE");
+    assert_denied(&roster_case, &cross_cmd, "legacy quorum cross-case non-voting denied");
+    put_node(
+        &roster_case,
+        ALICE,
+        "approval:a30-lq-cross",
+        &["approval", "status:approved"],
+        body_cross,
+    );
+    assert_allowed(&roster_case, &cross_cmd, "legacy quorum human:ALICE matches alice commit");
+
+    // Duplicate cross-case commits from the same principal still count as 1/2.
+    let body_dup = json!({
+        "command_id": "cmd:a30-lq-dup",
+        "op": OP,
+        "required_approvals": 2,
+        "min_approver_role": "member",
+        "approvals": [ALICE, "human:ALICE", BOB],
+    });
+    put_node(
+        &roster_case,
+        ALICE,
+        "approval:a30-lq-dup",
+        &["approval", "status:approved"],
+        body_dup.clone(),
+    );
+    put_node(
+        &roster_case,
+        "human:ALICE",
+        "approval:a30-lq-dup",
+        &["approval", "status:approved"],
+        body_dup,
+    );
+    let dup_cmd = commit_one_way(&roster_case, "cmd:a30-lq-dup", WORKER_A, "approval:a30-lq-dup", ALICE);
+    let dup_err = assert_denied(&roster_case, &dup_cmd, "cross-case duplicate stays 1/2");
+    assert!(dup_err.contains("1/2"), "expected 1/2, got: {dup_err}");
+
+    // Exact rostered human:owner passes legacy quorum; non-canonical human:OWNER fails closed.
+    for (tag, approved_by, want_ok) in [
+        ("exact", "human:owner", true),
+        ("upper", "human:OWNER", false),
+    ] {
+        let aid = format!("approval:a30-lq-def-{tag}");
+        let cid = format!("cmd:a30-lq-def-{tag}");
+        let body = json!({
+            "command_id": cid,
+            "op": OP,
+            "required_approvals": 2,
+            "approvals": [ALICE, "human:owner"],
+        });
+        put_node(&roster_case, ALICE, &aid, &["approval", "status:approved"], body.clone());
+        put_node(&roster_case, "human:owner", &aid, &["approval", "status:approved"], body);
+        let cmd = commit_one_way(&roster_case, &cid, WORKER_A, &aid, approved_by);
+        if want_ok {
+            assert_allowed(&roster_case, &cmd, "legacy quorum exact human:owner passes");
+        } else {
+            assert_denied(&roster_case, &cmd, "legacy quorum non-canonical human:OWNER denied");
+        }
+    }
+}
+
+#[test]
+fn m2_2a30_event_pagination_cursor_must_strictly_advance() {
+    use approval_hardening_helpers::*;
+    use impromptu_store::StoreEventKind;
+
+    let base = in_memory_store();
+    seed_members(&base, &[(ALICE, "owner", "active")]);
+    let aid = "approval:a30-ev";
+    put_node(
+        &base,
+        ALICE,
+        aid,
+        &["approval", "status:approved"],
+        json!({ "command_id": "cmd:a30-ev", "op": OP }),
+    );
+    let cmd = commit_one_way(&base, "cmd:a30-ev", WORKER_A, aid, ALICE);
+    let (ov, store) = OverrideBackend::wrap(&base);
+
+    let make_ev = |seq: u64, kind: &str, actor: &str| StoreEvent {
+        seq,
+        kind: kind.into(),
+        actor: actor.into(),
+        target: aid.into(),
+        payload: json!({ "version": 1 }),
+        created_at: 1_000,
+        client_op_id: None,
+    };
+    let node_put = StoreEventKind::NodePut.as_str();
+
+    // 0. Empty page 1 stops immediately without advancing and reports missing commit events.
+    ov.set_event_pages(aid, vec![Vec::new()], true);
+    ov.reset_counts();
+    let empty_err = assert_denied(&store, &cmd, "empty page 1");
+    assert!(empty_err.contains("lacks server-stamped commit events"), "got '{empty_err}'");
+    assert_eq!(ov.event_queries_for(aid).len(), 1);
+
+    // 1. Page 1 ending at seq == 0 (== initial since_seq) fails immediately on page 1,
+    // for both a short batch and a full repeating 500-event batch.
+    for (label, len) in [("page1 short seq=0", 1usize), ("page1 full seq=0", 500usize)] {
+        let page1: Vec<StoreEvent> = (0..len).map(|_| make_ev(0, node_put, ALICE)).collect();
+        ov.set_event_pages(aid, vec![page1], true);
+        ov.reset_counts();
+        let err = assert_denied(&store, &cmd, label);
+        assert!(err.contains("did not advance past 0"), "{label}: got '{err}'");
+        let qs = ov.event_queries_for(aid);
+        assert_eq!(qs.len(), 1, "{label}: must stop on page 1, got {}", qs.len());
+        assert_eq!(qs[0].since_seq, 0);
+    }
+
+    // 2. Page 2 ending at last.seq == since_seq (500) or last.seq < since_seq (499) fails
+    // immediately on page 2 without spinning to MAX_PAGES (20).
+    let valid_page1: Vec<StoreEvent> =
+        (1..=500).map(|seq| make_ev(seq, "custom.note", ALICE)).collect();
+    for (label, len, last_seq) in [
+        ("page2 full equal seq=500", 500usize, 500u64),
+        ("page2 short equal seq=500", 1usize, 500u64),
+        ("page2 full backward seq=499", 500usize, 499u64),
+        ("page2 short backward seq=499", 1usize, 499u64),
+    ] {
+        let mut page2: Vec<StoreEvent> =
+            (0..len.saturating_sub(1)).map(|i| make_ev(i as u64 + 1, "custom.note", ALICE)).collect();
+        page2.push(make_ev(last_seq, node_put, ALICE));
+        ov.set_event_pages(aid, vec![valid_page1.clone(), page2], true);
+        ov.reset_counts();
+        let err = assert_denied(&store, &cmd, label);
+        assert!(err.contains("did not advance past 500"), "{label}: got '{err}'");
+        let qs = ov.event_queries_for(aid);
+        assert_eq!(qs.len(), 2, "{label}: must stop on page 2, got {}", qs.len());
+        assert_eq!(qs[0].since_seq, 0);
+        assert_eq!(qs[1].since_seq, 500);
+    }
+
+    // 3. Valid full 500-event page 1 followed by empty page 2 terminates cleanly and passes.
+    let mut exact_page1 = valid_page1.clone();
+    exact_page1[499] = make_ev(500, node_put, ALICE);
+    ov.set_event_pages(aid, vec![exact_page1, Vec::new()], false);
+    ov.reset_counts();
+    assert_allowed(&store, &cmd, "exact 500-event page 1 + empty page 2 passes");
+    let qs = ov.event_queries_for(aid);
+    assert_eq!(qs.len(), 2);
+    assert_eq!((qs[0].since_seq, qs[1].since_seq), (0, 500));
+
+    // 4. Valid multi-page (> 500 events) strictly advancing history passes and finds the
+    // server-stamped NodePut on page 2.
+    let valid_page2 = vec![make_ev(501, "custom.note", ALICE), make_ev(502, node_put, ALICE)];
+    ov.set_event_pages(aid, vec![valid_page1, valid_page2], false);
+    ov.reset_counts();
+    assert_allowed(&store, &cmd, "strictly advancing >500-event history passes");
+    let qs = ov.event_queries_for(aid);
+    assert_eq!(qs.len(), 2, "expected 2 event pages, got {}", qs.len());
+    assert_eq!((qs[0].since_seq, qs[1].since_seq), (0, 500));
+}
+
+fn make_prov_ctx(
+    store: &Store,
+    command_id: &str,
+    op: &str,
+    door: DoorClass,
+    agent_principal: &str,
+) -> CommandContext {
+    CommandContext {
+        store_id: "test-store".into(),
+        store: Arc::clone(store.backend()),
+        agent_id: None,
+        agent_name: "worker-a".into(),
+        agent_principal: agent_principal.into(),
+        role: Some("worker".into()),
+        boot_id: "boot-prov".into(),
+        command_id: command_id.into(),
+        op: op.into(),
+        door,
+        fencing_token: 1,
+        client_op_id: None,
+        cancellation: CancellationToken::new(),
+        now_ms: store.now_ms(),
+    }
+}
+
+#[test]
+fn m2_2a33a_verify_principal_not_revoked_and_active_human_owner() {
+    use approval_hardening_helpers::*;
+    use impromptu_core::redact::REDACTED;
+    use impromptu_core::state::{
+        verify_active_human_owner, verify_principal_not_revoked, POLICY_RBAC, STORE_PRINCIPAL,
+    };
+
+    const ALL_REVOKED: [&str; 7] = [
+        "status:suspended",
+        "role:revoked",
+        "rbac:denied",
+        "status:revoked",
+        "revoked",
+        "disabled",
+        "status:disabled",
+    ];
+
+    let secret = format!("pw_{}", "q".repeat(16));
+    let secret_err = format!("E_PERMISSION_DENIED postgres://u:{secret}@localhost/db");
+
+    // 1. verify_principal_not_revoked: empty, clean, all 7 CI tags + tombstone on exact & alias.
+    let base = in_memory_store();
+    let (ov, store) = OverrideBackend::wrap(&base);
+    let be = store.backend().as_ref();
+
+    for empty in ["", "   "] {
+        let err = verify_principal_not_revoked(be, empty).unwrap_err();
+        assert_eq!(err.code, E_APPROVAL_REQUIRED);
+    }
+    ov.reset_counts();
+    verify_principal_not_revoked(be, ALICE).expect("absent lowercase node ok");
+    assert_eq!(ov.node_read_count(ALICE), 1);
+
+    ov.reset_counts();
+    verify_principal_not_revoked(be, " human:ALICE ").expect("absent mixed-case node ok");
+    assert_eq!(ov.node_read_count("human:ALICE"), 1);
+    assert_eq!(ov.node_read_count(ALICE), 1);
+
+    for tag in ALL_REVOKED {
+        let padded_upper = format!(" {} ", tag.to_ascii_uppercase());
+        for variant in [tag.to_string(), padded_upper] {
+            for (target_node, query_p) in [
+                (ALICE, ALICE),
+                (ALICE, "human:ALICE"),
+                ("human:ALICE", "human:ALICE"),
+            ] {
+                ov.clear_nodes();
+                ov.set_node(target_node, Some(raw_node(target_node, &[&variant], false)));
+                let err = verify_principal_not_revoked(be, query_p)
+                    .expect_err(&format!("tag={variant:?} node={target_node} q={query_p}"));
+                assert_eq!(err.code, E_APPROVAL_REQUIRED);
+                assert!(err.message.contains("disabled/revoked"), "{}", err.message);
+            }
+        }
+    }
+    for (target_node, query_p) in [
+        (ALICE, ALICE),
+        (ALICE, "human:ALICE"),
+        ("human:ALICE", "human:ALICE"),
+    ] {
+        ov.clear_nodes();
+        ov.set_node(target_node, Some(raw_node(target_node, &["human"], true)));
+        let err = verify_principal_not_revoked(be, query_p).unwrap_err();
+        assert_eq!(err.code, E_APPROVAL_REQUIRED);
+        assert!(err.message.contains("disabled/revoked"), "{}", err.message);
+    }
+    ov.clear_nodes();
+    ov.set_node_sequence(ALICE, vec![Err(secret_err.clone())]);
+    let err = verify_principal_not_revoked(be, ALICE).unwrap_err();
+    assert_eq!(err.code, E_APPROVAL_REQUIRED);
+    assert!(err.message.contains("E_PERMISSION_DENIED"), "{}", err.message);
+    assert!(err.message.contains(REDACTED) && !err.message.contains(&secret), "{}", err.message);
+
+    // 2. verify_active_human_owner: S = 0 (absent and empty store_members) fails closed, 0 DDL.
+    ov.clear_nodes();
+    put_node(&base, STORE_PRINCIPAL, "human:owner", &["human", "role:owner"], json!({}));
+    put_node(&base, STORE_PRINCIPAL, "human:OWNER", &["human", "role:owner"], json!({}));
+    for mode in [MembersOverride::Passthrough, MembersOverride::Rows(Vec::new())] {
+        ov.set_members(mode);
+        ov.reset_counts();
+        for p in ["", "human", WORKER_A, STORE_PRINCIPAL, ALICE, "human:owner", "human:OWNER"] {
+            let err = verify_active_human_owner(be, p).expect_err(&format!("S=0 must deny {p}"));
+            assert_eq!(err.code, E_APPROVAL_REQUIRED);
+        }
+        assert_eq!(ov.ddl_calls.load(Ordering::SeqCst), 0);
+    }
+
+    // 3. Populated store_members: exact rostered human:owner & alice accepted; non-canonical
+    // casing, non-owners, suspended/revoked, unrostered denied; 0 policy:rbac reads, 0 DDL.
+    ov.set_members(MembersOverride::Rows(vec![
+        text_row(ALICE, "owner", "active"),
+        text_row("human:owner", "owner", "active"),
+        text_row("human:OWNER", "owner", "active"),
+        text_row("human:admin", "admin", "active"),
+        text_row(BOB, "member", "active"),
+        text_row("human:guest", "guest", "active"),
+        text_row("human:susp", "owner", "suspended"),
+        text_row("human:rev", "owner", "revoked"),
+    ]));
+    ov.reset_counts();
+    verify_active_human_owner(be, ALICE).expect("rostered active owner alice");
+    verify_active_human_owner(be, "human:owner").expect("exact rostered human:owner");
+    for denied in [
+        "human:OWNER",
+        "human:Owner",
+        "human:ALICE",
+        "human:admin",
+        BOB,
+        "human:guest",
+        "human:susp",
+        "human:rev",
+        "human:eve",
+    ] {
+        let err = verify_active_human_owner(be, denied).expect_err(&format!("deny {denied}"));
+        assert_eq!(err.code, E_APPROVAL_REQUIRED);
+        assert!(err.message.contains("not an active Store Owner"), "{denied}: {}", err.message);
+    }
+    assert_eq!(ov.node_read_count(POLICY_RBAC), 0, "0 policy:rbac reads when populated");
+    assert_eq!(ov.ddl_calls.load(Ordering::SeqCst), 0);
+
+    // Revoked actor node overrides active store_members owner row with disabled/revoked.
+    ov.set_node(ALICE, Some(raw_node(ALICE, &["STATUS:SUSPENDED"], false)));
+    let rev_err = verify_active_human_owner(be, ALICE).unwrap_err();
+    assert!(rev_err.message.contains("disabled/revoked"), "{}", rev_err.message);
+    ov.clear_nodes();
+
+    // Even when store_members holds only revoked rows, policy:rbac is never read.
+    put_rbac(&base, json!({ "enabled": true, "roster": { "owners": [ALICE] } }));
+    ov.set_members(MembersOverride::Rows(vec![text_row("human:rev", "owner", "revoked")]));
+    ov.reset_counts();
+    assert!(verify_active_human_owner(be, ALICE).is_err());
+    assert_eq!(ov.node_read_count(POLICY_RBAC), 0);
+
+    // 4. policy:rbac StoreRoster when store_members is absent: empty roster fails closed even
+    // with role:owner tag; populated roster enforces exact human:owner and revoked_tags.
+    ov.set_members(MembersOverride::Passthrough);
+    put_node(&base, STORE_PRINCIPAL, ALICE, &["human", "role:owner"], json!({}));
+    put_rbac(&base, json!({ "enabled": true, "roster": { "owners": [], "members": {} } }));
+    assert!(verify_active_human_owner(be, ALICE).is_err(), "empty StoreRoster fails closed");
+    assert!(verify_active_human_owner(be, "human:owner").is_err());
+
+    put_rbac(
+        &base,
+        json!({
+            "enabled": true,
+            "revoked_tags": ["custom:hold"],
+            "roster": {
+                "owners": [ALICE, "human:owner", "human:OWNER", "human:held"],
+                "members": { BOB: "member", "human:admin": "admin" },
+            },
+        }),
+    );
+    put_node(&base, STORE_PRINCIPAL, "human:held", &["human", "custom:hold"], json!({}));
+    verify_active_human_owner(be, ALICE).expect("roster owner alice");
+    verify_active_human_owner(be, "human:owner").expect("roster exact human:owner");
+    for denied in ["human:OWNER", "human:Owner", BOB, "human:admin", "human:eve"] {
+        assert!(verify_active_human_owner(be, denied).is_err(), "roster deny {denied}");
+    }
+    let held_err = verify_active_human_owner(be, "human:held").unwrap_err();
+    assert!(held_err.message.contains("disabled/revoked"), "{}", held_err.message);
+
+    // 5. Backend error preserves E_PERMISSION_DENIED and scrubs secrets.
+    ov.set_members(MembersOverride::FailTryRead(secret_err));
+    let err = verify_active_human_owner(be, ALICE).unwrap_err();
+    assert_eq!(err.code, E_APPROVAL_REQUIRED);
+    assert!(err.message.contains("E_PERMISSION_DENIED"), "{}", err.message);
+    assert!(err.message.contains(REDACTED) && !err.message.contains(&secret), "{}", err.message);
+}
+
+#[test]
+fn m2_2a33a_load_and_verify_command_provenance_enforces_contract() {
+    use approval_hardening_helpers::*;
+    use impromptu_core::redact::REDACTED;
+    use impromptu_core::state::{
+        load_and_verify_command_provenance, StoreBackendExt, STORE_PRINCIPAL,
+    };
+    use impromptu_store::StoreEventKind;
+
+    let base = in_memory_store();
+    let (ov, store) = OverrideBackend::wrap(&base);
+    let be = store.backend().as_ref();
+    let put_k = StoreEventKind::NodePut.as_str();
+    let add_k = StoreEventKind::NodeTagsAdded.as_str();
+    let rem_k = StoreEventKind::NodeTagsRemoved.as_str();
+    let del_k = StoreEventKind::NodeDeleted.as_str();
+
+    let mk_ev = |seq: u64, kind: &str, actor: &str, target: &str, payload: Value| StoreEvent {
+        seq,
+        kind: kind.into(),
+        actor: actor.into(),
+        target: target.into(),
+        payload,
+        created_at: 1_000,
+        client_op_id: None,
+    };
+
+    // 1. Valid unclaimed command performs 0 node_get reads on cmd.owner (even if revoked).
+    let cid = "cmd:prov-1";
+    let params = json!({ "k": "v" });
+    let mut spec =
+        AgentCommandSpec::new(cid, Handle::Agent("worker-a".into()), OP, DoorClass::TwoWay);
+    spec.params = params.clone();
+    spec.client_op_id = Some("op-1".into());
+    commit_command(&base, ALICE, spec);
+    ov.set_node(ALICE, Some(raw_node(ALICE, &["role:revoked"], false)));
+    let ctx = make_prov_ctx(&store, cid, OP, DoorClass::TwoWay, WORKER_A);
+    ov.reset_counts();
+    let loaded = load_and_verify_command_provenance(be, &ctx, OP, &params).expect("valid v1");
+    assert_eq!(loaded.version, 1);
+    assert_eq!(ov.node_read_count(ALICE), 0, "must not read cmd.owner node");
+
+    // Door, op, params, missing/deleted checks.
+    let bad_door = make_prov_ctx(&store, cid, OP, DoorClass::OneWay, WORKER_A);
+    let err = load_and_verify_command_provenance(be, &bad_door, OP, &params).unwrap_err();
+    assert!(err.message.contains("does not match context door"), "{}", err.message);
+    assert!(load_and_verify_command_provenance(be, &ctx, "other.op", &params).is_err());
+    assert!(load_and_verify_command_provenance(be, &ctx, OP, &json!({ "k": "x" })).is_err());
+    let missing_ctx = make_prov_ctx(&store, "cmd:missing", OP, DoorClass::TwoWay, WORKER_A);
+    assert!(load_and_verify_command_provenance(be, &missing_ctx, OP, &params).is_err());
+
+    let v1_node = base.backend().node_get(cid).unwrap().unwrap();
+    let mut del_node = v1_node.clone();
+    del_node.deleted = true;
+    ov.set_node(cid, Some(del_node));
+    assert!(load_and_verify_command_provenance(be, &ctx, OP, &params).is_err());
+
+    // 2. Valid claimed history (v1 put -> v2 claim put -> v3 status tag remove -> v4 status tag add)
+    // normalizes cmd.version back to pre_claim_version = 1 and keeps 0 owner reads.
+    let base_tags = v1_node.tags.clone();
+    let mut claim_body = v1_node.body.clone();
+    claim_body["claimed_by"] = json!(WORKER_A);
+    let mut running_tags: Vec<String> =
+        base_tags.iter().filter(|t| !t.starts_with("status:")).cloned().collect();
+    running_tags.push("status:running".into());
+    let mut live_v4 = v1_node.clone();
+    live_v4.version = 4;
+    live_v4.body = claim_body.clone();
+    live_v4.tags = running_tags.clone();
+
+    let ev1 = mk_ev(
+        1,
+        put_k,
+        ALICE,
+        cid,
+        json!({ "version": 1, "owner": ALICE, "tags": base_tags, "body": v1_node.body }),
+    );
+    let ev2 = mk_ev(
+        2,
+        put_k,
+        WORKER_A,
+        cid,
+        json!({ "version": 2, "owner": ALICE, "tags": base_tags, "body": claim_body }),
+    );
+    let ev3 = mk_ev(
+        3,
+        rem_k,
+        WORKER_A,
+        cid,
+        json!({ "version": 3, "delta": ["status:queued"], "tags": running_tags }),
+    );
+    let ev4 = mk_ev(
+        4,
+        add_k,
+        WORKER_A,
+        cid,
+        json!({ "version": 4, "delta": ["status:running"], "tags": running_tags }),
+    );
+    ov.set_node(cid, Some(live_v4.clone()));
+    ov.set_event_pages(cid, vec![vec![ev1.clone(), ev2.clone(), ev3.clone(), ev4.clone()]], false);
+    ov.reset_counts();
+    let claimed = load_and_verify_command_provenance(be, &ctx, OP, &params).expect("valid v4");
+    assert_eq!(claimed.version, 1);
+    assert_eq!(ov.node_read_count(ALICE), 0);
+
+    // 3. Post-claim tag delta rejections (legacy added/removed, empty, non-status, lying tags).
+    let mut extra_tags = running_tags.clone();
+    extra_tags.push("tampered".into());
+    for (label, bad_payload) in [
+        ("legacy added", json!({ "version": 4, "added": ["status:running"], "tags": running_tags })),
+        ("legacy removed", json!({ "version": 4, "removed": ["status:queued"], "tags": running_tags })),
+        ("empty delta", json!({ "version": 4, "delta": [], "tags": running_tags })),
+        ("non-status delta", json!({ "version": 4, "delta": ["status:running", "x"], "tags": running_tags })),
+        ("lying tags", json!({ "version": 4, "delta": ["status:running"], "tags": extra_tags })),
+    ] {
+        let bad_ev4 = mk_ev(4, add_k, WORKER_A, cid, bad_payload);
+        ov.set_event_pages(cid, vec![vec![ev1.clone(), ev2.clone(), ev3.clone(), bad_ev4]], false);
+        assert!(
+            load_and_verify_command_provenance(be, &ctx, OP, &params).is_err(),
+            "must reject {label}"
+        );
+    }
+
+    // Executor status tag without claim NodePut is rejected.
+    let mut live_v2_tag = v1_node.clone();
+    live_v2_tag.version = 2;
+    live_v2_tag.tags = running_tags.clone();
+    ov.set_node(cid, Some(live_v2_tag));
+    let tag_only = mk_ev(
+        2,
+        add_k,
+        WORKER_A,
+        cid,
+        json!({ "version": 2, "delta": ["status:running"], "tags": running_tags }),
+    );
+    ov.set_event_pages(cid, vec![vec![ev1.clone(), tag_only]], false);
+    assert!(load_and_verify_command_provenance(be, &ctx, OP, &params).is_err());
+
+    // 4. Pinned fields (including client_op_id), body_omitted, tags, owner, claimed_by,
+    // whitespace-padded actors, NodeDeleted, unversioned, gap, and past-version events.
+    let mut live_v2 = v1_node.clone();
+    live_v2.version = 2;
+    live_v2.body = claim_body.clone();
+    ov.set_node(cid, Some(live_v2.clone()));
+
+    for (field, val) in [
+        ("op", json!("other.op")),
+        ("door", json!("one_way")),
+        ("params", json!({ "k": "tampered" })),
+        ("approval", json!({ "approval_ref": "x", "approved_by": ALICE })),
+        ("client_op_id", json!("op-2")),
+        ("client_op_id", Value::Null),
+    ] {
+        let mut b = claim_body.clone();
+        b[field] = val;
+        let bad_ev2 = mk_ev(
+            2,
+            put_k,
+            WORKER_A,
+            cid,
+            json!({ "version": 2, "owner": ALICE, "tags": base_tags, "body": b }),
+        );
+        ov.set_event_pages(cid, vec![vec![ev1.clone(), bad_ev2]], false);
+        let err = load_and_verify_command_provenance(be, &ctx, OP, &params)
+            .expect_err(&format!("must reject altered {field}"));
+        assert!(err.message.contains("pinned command fields"), "{field}: {}", err.message);
+    }
+
+    let mut wrong_claim = claim_body.clone();
+    wrong_claim["claimed_by"] = json!(WORKER_B);
+    let bad_histories: Vec<(&str, Vec<StoreEvent>)> = vec![
+        (
+            "v1 body_omitted",
+            vec![
+                mk_ev(
+                    1,
+                    put_k,
+                    ALICE,
+                    cid,
+                    json!({ "version": 1, "owner": ALICE, "tags": base_tags, "body_omitted": true }),
+                ),
+                ev2.clone(),
+            ],
+        ),
+        (
+            "v2 body_omitted",
+            vec![
+                ev1.clone(),
+                mk_ev(
+                    2,
+                    put_k,
+                    WORKER_A,
+                    cid,
+                    json!({ "version": 2, "owner": ALICE, "tags": base_tags, "body_omitted": true, "body": claim_body }),
+                ),
+            ],
+        ),
+        (
+            "v1 pre-claimed",
+            vec![
+                mk_ev(
+                    1,
+                    put_k,
+                    ALICE,
+                    cid,
+                    json!({ "version": 1, "owner": ALICE, "tags": base_tags, "body": claim_body }),
+                ),
+                ev2.clone(),
+            ],
+        ),
+        (
+            "v2 missing tags",
+            vec![
+                ev1.clone(),
+                mk_ev(2, put_k, WORKER_A, cid, json!({ "version": 2, "owner": ALICE, "body": claim_body })),
+            ],
+        ),
+        (
+            "v2 altered tags",
+            vec![
+                ev1.clone(),
+                mk_ev(
+                    2,
+                    put_k,
+                    WORKER_A,
+                    cid,
+                    json!({ "version": 2, "owner": ALICE, "tags": extra_tags, "body": claim_body }),
+                ),
+            ],
+        ),
+        (
+            "v2 altered owner",
+            vec![
+                ev1.clone(),
+                mk_ev(
+                    2,
+                    put_k,
+                    WORKER_A,
+                    cid,
+                    json!({ "version": 2, "owner": BOB, "tags": base_tags, "body": claim_body }),
+                ),
+            ],
+        ),
+        (
+            "v2 altered claimed_by",
+            vec![
+                ev1.clone(),
+                mk_ev(
+                    2,
+                    put_k,
+                    WORKER_A,
+                    cid,
+                    json!({ "version": 2, "owner": ALICE, "tags": base_tags, "body": wrong_claim }),
+                ),
+            ],
+        ),
+        ("v1 padded actor", vec![mk_ev(1, put_k, " human:alice ", cid, ev1.payload.clone()), ev2.clone()]),
+        ("v2 padded actor", vec![ev1.clone(), mk_ev(2, put_k, "agent:worker-a ", cid, ev2.payload.clone())]),
+        ("NodeDeleted", vec![ev1.clone(), mk_ev(2, del_k, ALICE, cid, json!({ "version": 2 }))]),
+        ("unversioned", vec![ev1.clone(), mk_ev(2, put_k, WORKER_A, cid, json!({}))]),
+        ("duplicate v1", vec![ev1.clone(), ev1.clone()]),
+        ("past loaded version", vec![ev1.clone(), ev2.clone(), ev3.clone()]),
+    ];
+    for (label, hist) in bad_histories {
+        ov.set_event_pages(cid, vec![hist], false);
+        assert!(
+            load_and_verify_command_provenance(be, &ctx, OP, &params).is_err(),
+            "must reject {label}"
+        );
+    }
+
+    // 5. Live body/tags/claimed_by drift rejected.
+    let mut drift_body = live_v2.clone();
+    drift_body.body["client_op_id"] = json!("op-drift");
+    let mut drift_tags = live_v2.clone();
+    drift_tags.tags.push("drift".into());
+    let mut drift_claim = live_v2.clone();
+    drift_claim.body["claimed_by"] = Value::Null;
+    for (label, node) in [
+        ("live body", drift_body),
+        ("live tags", drift_tags),
+        ("live claimed_by", drift_claim),
+    ] {
+        ov.set_node(cid, Some(node));
+        ov.set_event_pages(cid, vec![vec![ev1.clone(), ev2.clone()]], false);
+        assert!(
+            load_and_verify_command_provenance(be, &ctx, OP, &params).is_err(),
+            "must reject {label}"
+        );
+    }
+
+    // 6. Tightened pre-claim actor rule: non-owner human:* allowed ONLY for non-human,
+    // non-store owner with DoorClass::OneWay (and never whitespace-padded).
+    for (idx, (owner, door, actor, want_ok)) in [
+        (WORKER_B, DoorClass::OneWay, ALICE, true),
+        (WORKER_B, DoorClass::OneWay, " human:alice ", false),
+        (WORKER_B, DoorClass::TwoWay, ALICE, false),
+        (WORKER_B, DoorClass::OneWay, "agent:other", false),
+        (STORE_PRINCIPAL, DoorClass::OneWay, ALICE, false),
+        (ALICE, DoorClass::OneWay, BOB, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pcid = format!("cmd:prov-pre-{idx}");
+        let mut pspec = AgentCommandSpec::new(&pcid, Handle::Agent("worker-a".into()), OP, door);
+        pspec.params = params.clone();
+        commit_command(&base, owner, pspec);
+        let pnode = base.backend().node_get(&pcid).unwrap().unwrap();
+        let mut pnode_v2 = pnode.clone();
+        pnode_v2.version = 2;
+        let pe1 = mk_ev(
+            1,
+            put_k,
+            owner,
+            &pcid,
+            json!({ "version": 1, "owner": owner, "tags": pnode.tags, "body": pnode.body }),
+        );
+        let pe2 = mk_ev(
+            2,
+            put_k,
+            actor,
+            &pcid,
+            json!({ "version": 2, "owner": owner, "tags": pnode.tags, "body": pnode.body }),
+        );
+        ov.set_node(&pcid, Some(pnode_v2));
+        ov.set_event_pages(&pcid, vec![vec![pe1, pe2]], false);
+        let pctx = make_prov_ctx(&store, &pcid, OP, door, WORKER_A);
+        let res = load_and_verify_command_provenance(be, &pctx, OP, &params);
+        if want_ok {
+            assert_eq!(res.expect("allowed pre-claim").version, 2);
+        } else {
+            assert!(res.is_err(), "must reject owner={owner} door={door:?} actor={actor:?}");
+        }
+    }
+
+    // 7. Pagination (>500 events ok; stalled cursor fails closed) and secret redaction.
+    ov.set_node(cid, Some(live_v2));
+    let mut page1: Vec<StoreEvent> =
+        (1..=500).map(|s| mk_ev(s, "custom.note", ALICE, cid, json!({}))).collect();
+    page1[0] = ev1;
+    let ev2_501 = mk_ev(501, put_k, WORKER_A, cid, ev2.payload.clone());
+    ov.set_event_pages(cid, vec![page1.clone(), vec![ev2_501]], false);
+    assert_eq!(load_and_verify_command_provenance(be, &ctx, OP, &params).unwrap().version, 1);
+
+    let ev2_stall = mk_ev(500, put_k, WORKER_A, cid, ev2.payload);
+    ov.set_event_pages(cid, vec![page1, vec![ev2_stall]], true);
+    let stall_err = load_and_verify_command_provenance(be, &ctx, OP, &params).unwrap_err();
+    assert!(stall_err.message.contains("did not advance past 500"), "{}", stall_err.message);
+
+    ov.clear_events();
+    let secret = format!("pw_{}", "r".repeat(16));
+    ov.set_node_sequence(
+        cid,
+        vec![Err(format!("E_PERMISSION_DENIED postgres://u:{secret}@localhost/db"))],
+    );
+    let red_err = load_and_verify_command_provenance(be, &ctx, OP, &params).unwrap_err();
+    assert!(red_err.message.contains("E_PERMISSION_DENIED"), "{}", red_err.message);
+    assert!(red_err.message.contains(REDACTED) && !red_err.message.contains(&secret));
+}
+
+#[test]
+fn m2_2a33a_verify_pinned_one_way_approval_single_read_and_floor() {
+    use approval_hardening_helpers::*;
+    use impromptu_core::redact::REDACTED;
+    use impromptu_core::state::{
+        verify_pinned_one_way_approval, PolicyRole, StoreBackendExt,
+    };
+    use impromptu_store::policy::ApprovalVerdict;
+
+    let base = in_memory_store();
+    seed_members(
+        &base,
+        &[
+            (ALICE, "owner", "active"),
+            ("human:owner", "owner", "active"),
+            ("human:admin", "admin", "active"),
+            (BOB, "member", "active"),
+        ],
+    );
+
+    let cid = "cmd:pin-1";
+    let aid = "approval:pin-1";
+    let cmd = commit_one_way(&base, cid, WORKER_B, &format!("node:{aid}"), " human:alice ");
+    let sha = sha256_hex_json(&cmd.params);
+    put_node(
+        &base,
+        ALICE,
+        aid,
+        &["approval", "status:approved"],
+        json!({
+            "command_id": cid,
+            "op": OP,
+            "params_sha256": sha,
+        }),
+    );
+    let valid_anode = base.backend().node_get(aid).unwrap().unwrap();
+    let (ov, store) = OverrideBackend::wrap(&base);
+    let be = store.backend().as_ref();
+    let ctx = make_prov_ctx(&store, cid, &format!(" {OP} "), DoorClass::OneWay, WORKER_A);
+
+    // 1. Single-read TOCTOU: read #1 valid + read #2 error -> passes with exactly 1 node_get,
+    // returning trimmed approved_by. Read #1 unpinned + read #2 valid -> fails with 1 node_get.
+    ov.set_node_sequence(
+        aid,
+        vec![Ok(Some(valid_anode.clone())), Err("second read forbidden".into())],
+    );
+    ov.reset_counts();
+    let who = verify_pinned_one_way_approval(be, &ctx, &cmd, OP, &cmd.params, PolicyRole::Owner)
+        .expect("single-read valid");
+    assert_eq!(who, ALICE);
+    assert_eq!(ov.node_read_count(aid), 1, "approval node must be read exactly once");
+
+    let mut unpinned = valid_anode.clone();
+    unpinned.body.as_object_mut().unwrap().remove("params_sha256");
+    ov.set_node_sequence(aid, vec![Ok(Some(unpinned)), Ok(Some(valid_anode.clone()))]);
+    ov.reset_counts();
+    let err = verify_pinned_one_way_approval(be, &ctx, &cmd, OP, &cmd.params, PolicyRole::Owner)
+        .unwrap_err();
+    assert!(err.message.contains("missing mandatory params_sha256"), "{}", err.message);
+    assert_eq!(ov.node_read_count(aid), 1, "must not re-read approval node");
+    ov.clear_nodes();
+
+    // 2. Context/command door, id, op, and params checks.
+    assert!(verify_pinned_one_way_approval(
+        be,
+        &make_prov_ctx(&store, cid, OP, DoorClass::TwoWay, WORKER_A),
+        &cmd,
+        OP,
+        &cmd.params,
+        PolicyRole::Owner,
+    )
+    .is_err());
+    let mut tw_cmd = cmd.clone();
+    tw_cmd.door = DoorClass::TwoWay;
+    assert!(
+        verify_pinned_one_way_approval(be, &ctx, &tw_cmd, OP, &cmd.params, PolicyRole::Owner)
+            .is_err()
+    );
+    assert!(verify_pinned_one_way_approval(
+        be,
+        &make_prov_ctx(&store, "cmd:other", OP, DoorClass::OneWay, WORKER_A),
+        &cmd,
+        OP,
+        &cmd.params,
+        PolicyRole::Owner,
+    )
+    .is_err());
+    assert!(verify_pinned_one_way_approval(
+        be,
+        &make_prov_ctx(&store, cid, "other.op", DoorClass::OneWay, WORKER_A),
+        &cmd,
+        OP,
+        &cmd.params,
+        PolicyRole::Owner,
+    )
+    .is_err());
+    assert!(
+        verify_pinned_one_way_approval(be, &ctx, &cmd, "other.op", &cmd.params, PolicyRole::Owner)
+            .is_err()
+    );
+    assert!(
+        verify_pinned_one_way_approval(be, &ctx, &cmd, OP, &json!({}), PolicyRole::Owner).is_err()
+    );
+
+    // 3. Mandatory command_id/cmd_id, non-empty op, non-empty params_sha256, and min_role_floor
+    // (including shadowed raw body.min_approver_role and null handling).
+    let mut cmd_id_alias = valid_anode.clone();
+    cmd_id_alias.body = json!({
+        "cmd_id": cid,
+        "op": OP,
+        "params_sha256": sha,
+        "min_approver_role": null,
+        "approval_policy": null,
+    });
+    ov.set_node(aid, Some(cmd_id_alias));
+    assert_eq!(
+        verify_pinned_one_way_approval(be, &ctx, &cmd, OP, &cmd.params, PolicyRole::Owner).unwrap(),
+        ALICE
+    );
+
+    for (label, body) in [
+        ("missing cmd_id", json!({ "op": OP, "params_sha256": sha })),
+        ("wrong cmd_id", json!({ "cmd_id": "cmd:other", "op": OP, "params_sha256": sha })),
+        ("missing op", json!({ "command_id": cid, "params_sha256": sha })),
+        ("empty op", json!({ "command_id": cid, "op": "  ", "params_sha256": sha })),
+        ("non-string op", json!({ "command_id": cid, "op": 9, "params_sha256": sha })),
+        ("wrong op", json!({ "command_id": cid, "op": "other.op", "params_sha256": sha })),
+        ("empty sha", json!({ "command_id": cid, "op": OP, "params_sha256": " " })),
+        ("non-string sha", json!({ "command_id": cid, "op": OP, "params_sha256": true })),
+        ("wrong sha", json!({ "command_id": cid, "op": OP, "params_sha256": "00" })),
+        (
+            "top admin < owner",
+            json!({ "command_id": cid, "op": OP, "params_sha256": sha, "min_approver_role": "admin" }),
+        ),
+        (
+            "top non-string",
+            json!({ "command_id": cid, "op": OP, "params_sha256": sha, "min_approver_role": 123 }),
+        ),
+        (
+            "top invalid",
+            json!({ "command_id": cid, "op": OP, "params_sha256": sha, "min_approver_role": "bogus" }),
+        ),
+        (
+            "nested member < owner",
+            json!({ "command_id": cid, "op": OP, "params_sha256": sha, "approval_policy": { "min_approver_role": "member" } }),
+        ),
+        (
+            "shadowed top member",
+            json!({ "command_id": cid, "op": OP, "params_sha256": sha, "min_approver_role": "member", "approval_policy": { "min_approver_role": "owner" } }),
+        ),
+        (
+            "shadowed top non-string",
+            json!({ "command_id": cid, "op": OP, "params_sha256": sha, "min_approver_role": 123, "approval_policy": { "min_approver_role": "owner" } }),
+        ),
+        (
+            "shadowed top invalid",
+            json!({ "command_id": cid, "op": OP, "params_sha256": sha, "min_approver_role": "bogus", "approval_policy": { "min_approver_role": "owner" } }),
+        ),
+    ] {
+        let mut n = valid_anode.clone();
+        n.body = body;
+        ov.set_node(aid, Some(n));
+        ov.reset_counts();
+        let err = verify_pinned_one_way_approval(be, &ctx, &cmd, OP, &cmd.params, PolicyRole::Owner)
+            .expect_err(&format!("must reject {label}"));
+        assert_eq!(err.code, E_APPROVAL_REQUIRED, "{label}");
+        if label.starts_with("top ") || label.starts_with("nested ") || label.starts_with("shadowed ") {
+            assert!(
+                err.message.contains("min_approver_role")
+                    || err.message.contains("invalid policy role"),
+                "{label}: expected min_approver_role error, got '{}'",
+                err.message
+            );
+        }
+        assert_eq!(ov.node_read_count(aid), 1, "{label}: single read");
+    }
+    ov.clear_nodes();
+
+    // 4. Lower floor (Admin): accepts active Admin on pinned node with min_approver_role=admin,
+    // rejects Member and min_approver_role=member, and STILL requires Owner on inline approval.
+    let adm_cmd =
+        commit_one_way(&base, "cmd:pin-adm", WORKER_B, "approval:pin-adm", "human:admin");
+    put_node(
+        &base,
+        "human:admin",
+        "approval:pin-adm",
+        &["approval", "status:approved"],
+        json!({
+            "command_id": "cmd:pin-adm",
+            "op": OP,
+            "params_sha256": sha256_hex_json(&adm_cmd.params),
+            "min_approver_role": "admin",
+        }),
+    );
+    let adm_ctx = make_prov_ctx(&store, "cmd:pin-adm", OP, DoorClass::OneWay, WORKER_A);
+    assert_eq!(
+        verify_pinned_one_way_approval(
+            be,
+            &adm_ctx,
+            &adm_cmd,
+            OP,
+            &adm_cmd.params,
+            PolicyRole::Admin,
+        )
+        .unwrap(),
+        "human:admin"
+    );
+    assert!(verify_pinned_one_way_approval(
+        be,
+        &adm_ctx,
+        &adm_cmd,
+        OP,
+        &adm_cmd.params,
+        PolicyRole::Owner,
+    )
+    .is_err());
+
+    let mem_cmd = commit_one_way(&base, "cmd:pin-mem", WORKER_B, "approval:pin-mem", BOB);
+    put_node(
+        &base,
+        BOB,
+        "approval:pin-mem",
+        &["approval", "status:approved"],
+        json!({
+            "command_id": "cmd:pin-mem",
+            "op": OP,
+            "params_sha256": sha256_hex_json(&mem_cmd.params),
+            "min_approver_role": "member",
+        }),
+    );
+    let mem_ctx = make_prov_ctx(&store, "cmd:pin-mem", OP, DoorClass::OneWay, WORKER_A);
+    assert!(verify_pinned_one_way_approval(
+        be,
+        &mem_ctx,
+        &mem_cmd,
+        OP,
+        &mem_cmd.params,
+        PolicyRole::Admin,
+    )
+    .is_err());
+
+    let inline_adm =
+        commit_one_way(&base, "cmd:pin-in-adm", "human:admin", "inline-ok", "human:admin");
+    let inline_adm_ctx = make_prov_ctx(&store, "cmd:pin-in-adm", OP, DoorClass::OneWay, WORKER_A);
+    let in_err = verify_pinned_one_way_approval(
+        be,
+        &inline_adm_ctx,
+        &inline_adm,
+        OP,
+        &inline_adm.params,
+        PolicyRole::Admin,
+    )
+    .unwrap_err();
+    assert!(in_err.message.contains("lacks role owner"), "{}", in_err.message);
+
+    let inline_own = commit_one_way(&base, "cmd:pin-in-own", ALICE, "inline-ok", ALICE);
+    let inline_own_ctx = make_prov_ctx(&store, "cmd:pin-in-own", OP, DoorClass::OneWay, WORKER_A);
+    ov.reset_counts();
+    assert_eq!(
+        verify_pinned_one_way_approval(
+            be,
+            &inline_own_ctx,
+            &inline_own,
+            OP,
+            &inline_own.params,
+            PolicyRole::Admin,
+        )
+        .unwrap(),
+        ALICE
+    );
+    assert_eq!(ov.node_read_count("inline-ok"), 1);
+
+    // 5. Vote-node pinned path: exact approved_by passes (1 read); non-canonical casing
+    // (human:ALICE unrostered in exact-PK store_members, and human:OWNER) fails closed.
+    for (tag, voter, approved_by, want_ok) in [
+        ("alice-ok", ALICE, ALICE, true),
+        ("alice-upper", ALICE, "human:ALICE", false),
+        ("owner-ok", "human:owner", "human:owner", true),
+        ("owner-upper", "human:owner", "human:OWNER", false),
+    ] {
+        let vcid = format!("cmd:pin-v-{tag}");
+        let vaid = format!("approval:pin-v-{tag}");
+        let vcmd = commit_one_way(&base, &vcid, WORKER_B, &vaid, approved_by);
+        put_node(
+            &base,
+            voter,
+            &vaid,
+            &["approval", "status:approved"],
+            json!({
+                "command_id": vcid,
+                "op": OP,
+                "params_sha256": sha256_hex_json(&vcmd.params),
+                "approval_policy": {
+                    "rule": "first",
+                    "min_approver_role": "owner",
+                    "candidate_approvers": [voter],
+                },
+            }),
+        );
+        commit_vote(&base, &vaid, voter, &vcmd, ApprovalVerdict::Approve);
+        let vctx = make_prov_ctx(&store, &vcid, OP, DoorClass::OneWay, WORKER_A);
+        ov.reset_counts();
+        let res =
+            verify_pinned_one_way_approval(be, &vctx, &vcmd, OP, &vcmd.params, PolicyRole::Owner);
+        assert_eq!(ov.node_read_count(&vaid), 1, "{tag}: single read");
+        if want_ok {
+            assert_eq!(res.expect(tag), approved_by);
+        } else {
+            assert!(res.is_err(), "must reject {tag}");
+        }
+    }
+
+    // 6. Error redaction preserves E_PERMISSION_DENIED and scrubs secrets.
+    let secret = format!("pw_{}", "s".repeat(16));
+    ov.set_node_sequence(
+        aid,
+        vec![Err(format!("E_PERMISSION_DENIED postgres://u:{secret}@localhost/db"))],
+    );
+    let red_err =
+        verify_pinned_one_way_approval(be, &ctx, &cmd, OP, &cmd.params, PolicyRole::Owner)
+            .unwrap_err();
+    assert!(red_err.message.contains("E_PERMISSION_DENIED"), "{}", red_err.message);
+    assert!(red_err.message.contains(REDACTED) && !red_err.message.contains(&secret));
+}
+
+#[tokio::test]
+async fn m2_2a33a_command_executor_e2e_provenance_and_pinned_approval() {
+    use approval_hardening_helpers::*;
+    use impromptu_core::state::{
+        load_and_verify_command_provenance, resolve_command_backend,
+        verify_pinned_one_way_approval, verify_principal_not_revoked, PolicyRole,
+    };
+
+    struct VerifiedHandler {
+        seen: Arc<Mutex<Option<(u64, String)>>>,
+    }
+
+    impl CommandHandler for VerifiedHandler {
+        fn op(&self) -> &str {
+            OP
+        }
+        fn min_door(&self) -> DoorClass {
+            DoorClass::OneWay
+        }
+        fn execute<'a>(
+            &'a self,
+            ctx: &'a CommandContext,
+            params: Value,
+        ) -> RefFut<'a, Result<Value, AgentCommandError>> {
+            Box::pin(async move {
+                let be = resolve_command_backend(&ctx.store);
+                let cmd = load_and_verify_command_provenance(be.as_ref(), ctx, OP, &params)?;
+                verify_principal_not_revoked(be.as_ref(), &cmd.owner)?;
+                let approved_by = verify_pinned_one_way_approval(
+                    be.as_ref(),
+                    ctx,
+                    &cmd,
+                    OP,
+                    &params,
+                    PolicyRole::Owner,
+                )?;
+                *self.seen.lock().unwrap() = Some((cmd.version, approved_by.clone()));
+                Ok(json!({ "approved_by": approved_by }))
+            })
+        }
+    }
+
+    let store = in_memory_store();
+    seed_members(&store, &[("human:owner", "owner", "active")]);
+    let cmd = commit_one_way(
+        &store,
+        "cmd:pin-e2e",
+        "human:owner",
+        "approval:pin-e2e",
+        " human:owner ",
+    );
+    put_node(
+        &store,
+        "human:owner",
+        "approval:pin-e2e",
+        &["approval", "status:approved"],
+        json!({
+            "command_id": "cmd:pin-e2e",
+            "op": OP,
+            "params_sha256": sha256_hex_json(&cmd.params),
+        }),
+    );
+
+    let seen = Arc::new(Mutex::new(None));
+    let mut reg = DefaultCommandHandlerRegistry::new();
+    reg.register(Arc::new(VerifiedHandler { seen: Arc::clone(&seen) })).unwrap();
+    let exec = make_executor(&store, "worker-a", WORKER_A, Some("worker"), "boot-e2e", Arc::new(reg));
+    let stop = CancellationToken::new();
+    let out = exec.process_command("cmd:pin-e2e", &stop).await.unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        Some((1, "human:owner".to_string())),
+        "outcome={out:?}"
+    );
+    let done = read_command(&store, "cmd:pin-e2e");
+    assert_eq!(done.status, AgentCommandStatus::Succeeded);
 }

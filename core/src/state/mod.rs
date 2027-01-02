@@ -2,6 +2,7 @@
 
 pub mod approval;
 pub mod backend;
+pub mod command_provenance;
 pub mod events;
 pub mod ext;
 pub mod helpers;
@@ -46,6 +47,10 @@ pub use backend::{
     validate_snapshot_reads, validate_store_relative_path, validate_table_revs_request,
     verify_lease_fence, CommitAuthResolveFn, CommitAuthResolver, ScratchSimulatorFn, StoreBackend,
     StoreBackendClient, StoreClient,
+};
+pub use command_provenance::{
+    load_and_verify_command_provenance, verify_active_human_owner, verify_pinned_one_way_approval,
+    verify_principal_not_revoked,
 };
 pub use events::{
     command_lease_key, extract_candidate_command_id, format_agent_command_id,
