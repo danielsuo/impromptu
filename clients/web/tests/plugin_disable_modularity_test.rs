@@ -468,11 +468,12 @@ async fn centralized_ui_assets_plugin_packs_parity_disk_first_and_external_only_
     // 1. Shift-left parity for every pack in `impromptu_ui_assets::PLUGIN_UI_PACKS`: sorted/unique
     //    keys, byte-for-byte disk match (including `plugin.toml` + non-`dist/` CSS/specs), complete
     //    `ui/dist/*.{js,css}` + manifest-declared UI paths + relative ESM imports, and exact lookup.
-    assert_eq!(impromptu_ui_assets::plugin_pack_count(), 12);
+    assert_eq!(impromptu_ui_assets::plugin_pack_count(), 13);
     let expected_packs = [
         "agents",
         "automations",
         "computer",
+        "cos",
         "diff",
         "flywheel",
         "models",
@@ -550,7 +551,11 @@ async fn centralized_ui_assets_plugin_packs_parity_disk_first_and_external_only_
             plugins_dir.join(plugin)
         };
         for &(rel, bytes) in assets {
-            let disk_path = pdir.join(rel);
+            let disk_path = if plugin == "cos" && rel == "plugin.toml" {
+                pdir.join("ui/plugin.toml") // v2 package: the manifest is its `[slots.ui]` sub-manifest
+            } else {
+                pdir.join(rel)
+            };
             let disk_bytes = std::fs::read(&disk_path)
                 .unwrap_or_else(|e| panic!("{plugin}: read {}: {e}", disk_path.display()));
             assert_eq!(

@@ -76,6 +76,17 @@ to run as an OS user background service):
 -   `imp pkg` — install, remove, and manage packages (including `install`,
     `uninstall`, `list`, `enable`, `disable`, and `setup`).
 
+### Optional pages
+
+Views, Diff, Computer, and Chief of Staff ship with Impromptu but are off by
+default. Turn a page on or off, then restart:
+
+```sh
+imp pkg enable views    # or: diff, computer, cos
+imp pkg disable views
+imp up --detach
+```
+
 ### Examples
 
 ```sh

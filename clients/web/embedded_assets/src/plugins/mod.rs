@@ -3,6 +3,7 @@
 mod agents;
 mod automations;
 mod computer;
+mod cos;
 mod diff;
 mod flywheel;
 mod models;
@@ -27,6 +28,10 @@ pub const PLUGIN_UI_PACKS: &[EmbeddedPluginUiPack] = &[
     EmbeddedPluginUiPack {
         plugin: "computer",
         assets: computer::ASSETS,
+    },
+    EmbeddedPluginUiPack {
+        plugin: "cos",
+        assets: cos::ASSETS,
     },
     EmbeddedPluginUiPack {
         plugin: "diff",

@@ -2362,17 +2362,38 @@ async fn oss_speech2text_ring1a_ui_pack_serves_and_disables_on_imp_ui_and_static
     // 1. In-memory table & unlinked-server invariant: `speech2text` has 0 `BuiltinEntry` (0 child
     //    spawn), migrated `agents`/`flywheel`/`models`/`speech2text`/`swarm`/`tasks`/`workbench`
     //    expose manifest-only `["plugin.toml"]` entries in `oss_embedded_plugin_ui_assets()` while
-    //    the binary host hydrates full compiled UI packs from `impromptu_ui_assets`, and
-    //    `external-only` `diff`/`views` stay omitted.
+    //    the binary host hydrates full compiled UI packs from `impromptu_ui_assets`, and opt-in
+    //    `computer`/`cos`/`diff`/`views` ship but stay disabled until explicitly enabled.
     register_oss_builtins();
     assert!(!OSS_BUILTIN_PLUGIN_NAMES.contains(&"speech2text"));
     assert!(lookup_builtin_plugin("speech2text").is_none());
-    for external_only in ["diff", "views"] {
-        assert!(
-            !oss_embedded_plugin_ui_assets().iter().any(|(name, _)| *name == external_only),
-            "external-only {external_only} must remain omitted from oss_embedded_plugin_ui_assets",
-        );
+    let opt_in = ["computer", "cos", "diff", "views"];
+    let opt_in_dir = tempfile::tempdir().unwrap();
+    let opt_in_cfg = opt_in_dir.path().join("config.toml");
+    let enabled_opt_in = |raw: &str| -> Vec<&'static str> {
+        fs::write(&opt_in_cfg, raw).unwrap();
+        let (on, off) = resolve_oss_static_plugin_packs(Some(&opt_in_cfg)).unwrap();
+        for name in opt_in {
+            assert_ne!(
+                on.iter().any(|(n, _)| *n == name),
+                off.iter().any(|n| n == name),
+                "{name} must be exactly one of enabled or disabled for {raw:?}",
+            );
+        }
+        on.iter().map(|(n, _)| *n).filter(|n| opt_in.contains(n)).collect()
+    };
+    assert!(enabled_opt_in("").is_empty(), "opt-in pages must be off by default");
+    assert!(enabled_opt_in("[plugins.diff]\ngrant_manifest = true\n").is_empty());
+    for name in ["computer", "diff", "views"] {
+        assert_eq!(enabled_opt_in(&format!("[plugins.{name}]\nenabled = true\n")), vec![name]);
     }
+    assert!(enabled_opt_in("[plugins]\ndisabled = [\"views\"]\n").is_empty());
+    assert_eq!(enabled_opt_in("[packages.cos]\nenabled = true\n"), vec!["cos"]);
+    assert!(
+        enabled_opt_in("[plugins.cos]\nenabled = true\n").is_empty(),
+        "the cos page needs its package, which also starts its engine",
+    );
+    assert!(enabled_opt_in("[packages.cos]\nenabled = true\nslots = { ui = false }\n").is_empty());
 
     for migrated in [
         "agents",

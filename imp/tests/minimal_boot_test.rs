@@ -186,7 +186,18 @@ fn imp_cli_boots_cleanly_with_empty_config_and_pkg_lifecycle() {
     let list_out = run_ok(&home, &state, &["pkg", "list", "--json"]);
     let list: Value = serde_json::from_slice(&list_out.stdout).expect("pkg list json");
     let pkgs = list["packages"].as_array().expect("packages array");
-    assert_eq!(pkgs.len(), OSS_BUILTIN_PLUGIN_NAMES.len(), "{list}");
+    let listed: BTreeSet<&str> = pkgs.iter().filter_map(|p| p["name"].as_str()).collect();
+    let expected: BTreeSet<&str> = OSS_BUILTIN_PLUGIN_NAMES
+        .iter()
+        .chain(impromptu::builtins::OPT_IN_UI_PACKS)
+        .copied()
+        .collect();
+    assert_eq!(listed, expected, "{list}");
+    assert_eq!(pkgs.len(), expected.len(), "no package may be listed twice: {list}");
+    for &name in impromptu::builtins::OPT_IN_UI_PACKS {
+        let page = pkgs.iter().find(|p| p["name"] == name).unwrap();
+        assert_eq!(page["enabled"], false, "{name} must be off by default: {page}");
+    }
     assert!(pkgs.iter().all(|p| p["builtin"] == true), "{list}");
 
     let inspect_out = run_ok(&home, &state, &["inspect", "--json"]);
