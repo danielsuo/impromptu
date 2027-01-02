@@ -2,8 +2,8 @@
 
 Powerful primitives, effortless composition.
 
-Impromptu is a minimal runtime where actors coordinate through scoped state and
-protocols:
+Impromptu is a minimal runtime where actors coordinate through scoped state,
+protocols, and permissions:
 
 -   **Actors** — humans and agents acting with explicit identity and
     capabilities.
@@ -11,6 +11,9 @@ protocols:
     events, bounded by scopes.
 -   **Protocols** — self-contained packages defining which events an actor
     subscribes to and how it responds within a scope.
+-   **Scoped Permissions** — explicit, auditable grants governing **what** an
+    actor may access (protocols, tools, resources), **when** it applies (once,
+    always, or time-bounded), and **where** it holds (a scope or set of scopes).
 
 ## Getting started
 

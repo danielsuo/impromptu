@@ -109,6 +109,7 @@ public enum ImpromptuConstants {
         "live_activity.v1",
         "offline.shell_warm_v1",
         "switcher.v1",
+        "switcher.embed_v1",
     ]
     /// Capabilities exposed in isolated, unpaired demo/Debug-host contexts:
     /// activates inline Workbench `Switch server`, live low-data/low-power host constraints,

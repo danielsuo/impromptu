@@ -450,6 +450,7 @@ public enum ZoneARequest: Equatable, Sendable {
     case uiBundleApply
     case uiBundleSetPinned(pinned: Bool)
     case uiBundleReset
+    case switcherSetFullscreen(fullscreen: Bool)
 
     public static func decode(_ envelope: BridgeEnvelope) throws -> ZoneARequest {
         let args = envelope.args
@@ -657,6 +658,12 @@ public enum ZoneARequest: Equatable, Sendable {
         case "uiBundle.reset":
             return .uiBundleReset
 
+        case "switcher.setFullscreen":
+            guard let fullscreen = args["fullscreen"]?.boolValue else {
+                throw BridgeError.invalidArguments("switcher.setFullscreen requires boolean fullscreen")
+            }
+            return .switcherSetFullscreen(fullscreen: fullscreen)
+
         default:
             throw BridgeError.unknownOp(envelope.op)
         }
@@ -673,6 +680,14 @@ public enum ZoneANativeEvent: Equatable, Sendable {
     case uiBundleUpdated(status: UIBundleStatus)
     case hostConstraints(HostConstraints)
     case switcherOpened(activePairingId: String?)
+    case switcherPresentation(
+        embedded: Bool,
+        activePairingId: String?,
+        theme: String?,
+        scheme: String?,
+        backgroundColor: String?
+    )
+    case switcherAction(action: String)
 
     public func toJSONValue() -> JSONValue {
         switch self {
@@ -722,6 +737,20 @@ public enum ZoneANativeEvent: Equatable, Sendable {
             return .object([
                 "type": .string("switcher_opened"),
                 "activePairingId": activePairingId.map { .string($0.lowercased()) } ?? .null,
+            ])
+        case let .switcherPresentation(embedded, activePairingId, theme, scheme, backgroundColor):
+            return .object([
+                "type": .string("switcher_presentation"),
+                "embedded": .bool(embedded),
+                "activePairingId": activePairingId.map { .string($0.lowercased()) } ?? .null,
+                "theme": theme.map(JSONValue.string) ?? .null,
+                "scheme": scheme.map(JSONValue.string) ?? .null,
+                "backgroundColor": backgroundColor.map(JSONValue.string) ?? .null,
+            ])
+        case let .switcherAction(action):
+            return .object([
+                "type": .string("switcher_action"),
+                "action": .string(action),
             ])
         }
     }
@@ -887,6 +916,91 @@ public struct WarmReport: Equatable, Sendable {
     }
 }
 
+/// Validated viewport frame + theme sync for hosting Zone A Servers inside Workbench (`switcher.embed_v1`).
+/// Carries strictly local viewport geometry and visual theme tokens — never cross-instance identifiers.
+public struct SwitcherFrameSpec: Equatable, Sendable {
+    public let visible: Bool
+    public let x: Double
+    public let y: Double
+    public let width: Double
+    public let height: Double
+    public let theme: String?
+    public let scheme: String?
+    public let backgroundColor: String?
+    public let rgb: StatusBarRGB?
+
+    public init(
+        visible: Bool,
+        x: Double = 0,
+        y: Double = 0,
+        width: Double = 0,
+        height: Double = 0,
+        theme: String? = nil,
+        scheme: String? = nil,
+        backgroundColor: String? = nil
+    ) throws {
+        self.visible = visible
+        if visible {
+            guard x.isFinite, y.isFinite, width.isFinite, height.isFinite,
+                  x >= 0, y >= 0, width >= 1, height >= 1,
+                  x <= 16_384, y <= 16_384, width <= 16_384, height <= 16_384 else {
+                throw BridgeError.invalidArguments("switcher.setFrame requires finite viewport coordinates")
+            }
+            self.x = x
+            self.y = y
+            self.width = width
+            self.height = height
+        } else {
+            self.x = 0
+            self.y = 0
+            self.width = 0
+            self.height = 0
+        }
+        if let theme, !theme.isEmpty {
+            let trimmed = theme.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let valid = !trimmed.isEmpty
+                && trimmed.count <= 64
+                && trimmed.unicodeScalars.allSatisfy { s in
+                    (s.value >= 0x61 && s.value <= 0x7A)
+                        || (s.value >= 0x30 && s.value <= 0x39)
+                        || s.value == 0x2D
+                        || s.value == 0x5F
+                }
+            guard valid else {
+                throw BridgeError.invalidArguments("switcher.setFrame theme is invalid")
+            }
+            self.theme = trimmed
+        } else {
+            self.theme = nil
+        }
+        if let scheme, !scheme.isEmpty {
+            guard scheme == "light" || scheme == "dark" else {
+                throw BridgeError.invalidArguments("switcher.setFrame scheme must be 'light' or 'dark'")
+            }
+            self.scheme = scheme
+        } else {
+            self.scheme = nil
+        }
+        if let rawBg = backgroundColor, !rawBg.isEmpty {
+            guard let parsed = StatusBarAppearance.parseHexRGB(rawBg) else {
+                throw BridgeError.invalidArguments("switcher.setFrame backgroundColor must be #rrggbb")
+            }
+            self.backgroundColor = rawBg.lowercased()
+            self.rgb = parsed
+        } else {
+            self.backgroundColor = nil
+            self.rgb = nil
+        }
+    }
+}
+
+/// Topbar actions forwarded from Workbench's hosted Servers view into Zone A (`switcher.embed_v1`).
+public enum SwitcherHostAction: String, Equatable, Sendable {
+    case add
+    case settings
+    case refresh
+}
+
 /// Typed Zone B `imp-host-v1` request (§4.4).
 public enum ImpHostRequest: Equatable, Sendable {
     case authGetSessionState
@@ -910,6 +1024,8 @@ public enum ImpHostRequest: Equatable, Sendable {
     case backgroundDrainOutboxReceipts
     case openExternal(url: URL)
     case openInstanceSwitcher
+    case switcherSetFrame(SwitcherFrameSpec)
+    case switcherAction(SwitcherHostAction)
 
     private static let forbiddenCrossInstanceKeys: Set<String> = [
         "pairing_id",
@@ -1094,6 +1210,44 @@ public enum ImpHostRequest: Equatable, Sendable {
             return .openExternal(url: url)
         case "openInstanceSwitcher":
             return .openInstanceSwitcher
+        case "switcher.setFrame":
+            guard !isDemoContext, capabilities.contains("switcher.embed_v1") else {
+                throw BridgeError.unknownOp(envelope.op)
+            }
+            guard let visible = args["visible"]?.boolValue else {
+                throw BridgeError.invalidArguments("switcher.setFrame requires boolean visible")
+            }
+            if !visible {
+                return .switcherSetFrame(try SwitcherFrameSpec(visible: false))
+            }
+            guard let x = args["x"]?.finiteDoubleValue,
+                  let y = args["y"]?.finiteDoubleValue,
+                  let width = args["width"]?.finiteDoubleValue,
+                  let height = args["height"]?.finiteDoubleValue else {
+                throw BridgeError.invalidArguments("switcher.setFrame requires numeric x, y, width, height")
+            }
+            let theme = try optionalString(args, key: "theme", maxChars: 64)
+            let scheme = try optionalString(args, key: "scheme", maxChars: 8)
+            let bg = try optionalString(args, key: "backgroundColor", maxChars: 7)
+            return .switcherSetFrame(try SwitcherFrameSpec(
+                visible: true,
+                x: x,
+                y: y,
+                width: width,
+                height: height,
+                theme: theme,
+                scheme: scheme,
+                backgroundColor: bg
+            ))
+        case "switcher.action":
+            guard !isDemoContext, capabilities.contains("switcher.embed_v1") else {
+                throw BridgeError.unknownOp(envelope.op)
+            }
+            guard let rawAction = args["action"]?.stringValue,
+                  let action = SwitcherHostAction(rawValue: rawAction) else {
+                throw BridgeError.invalidArguments("switcher.action must be 'add', 'settings', or 'refresh'")
+            }
+            return .switcherAction(action)
         default:
             if LiveActivityBridgeRequest.handles(envelope) {
                 let enabled = capabilities.contains(LiveActivityBridgeContract.capability)
@@ -1186,6 +1340,7 @@ public struct ImpHostGate: Sendable {
 public enum ImpHostScripts {
     private static let liveActivityHostSlot = "/* __IMP_HOST_LIVE_ACTIVITY__ */"
     private static let backgroundHostSlot = "/* __IMP_HOST_BACKGROUND__ */"
+    private static let switcherHostSlot = "/* __IMP_HOST_SWITCHER__ */"
     private static let initialConstraintsSlot = "/* __IMP_HOST_INITIAL_CONSTRAINTS__ */ null"
 
     public static func makeBootstrapScript(
@@ -1213,6 +1368,9 @@ public enum ImpHostScripts {
         if ImpHostRequest.hasAnyBackgroundCapability(capabilities, isDemoContext: isDemoContext) {
             base = base.replacingOccurrences(of: backgroundHostSlot, with: makeBackgroundPropertySnippet())
         }
+        if !isDemoContext && capabilities.contains("switcher.embed_v1") {
+            base = base.replacingOccurrences(of: switcherHostSlot, with: makeSwitcherPropertySnippet())
+        }
         guard capabilities.contains(LiveActivityBridgeContract.capability) else {
             return base
         }
@@ -1225,6 +1383,32 @@ public enum ImpHostScripts {
             .map { idx, line in idx == 0 ? String(line) : "    " + line }
             .joined(separator: "\n")
         return base.replacingOccurrences(of: liveActivityHostSlot, with: indented)
+    }
+
+    private static func makeSwitcherPropertySnippet() -> String {
+        """
+        switcher: freeze({
+              setFrame: (spec) => {
+                if (!spec || typeof spec !== 'object') return Promise.resolve(false);
+                if (spec.visible !== true) {
+                  return call('switcher.setFrame', { visible: false }).then((r) => Boolean(r && r.ok));
+                }
+                const args = {
+                  visible: true,
+                  x: spec.x,
+                  y: spec.y,
+                  width: spec.width,
+                  height: spec.height,
+                };
+                if (typeof spec.theme === 'string' && spec.theme) args.theme = spec.theme;
+                if (typeof spec.scheme === 'string' && spec.scheme) args.scheme = spec.scheme;
+                if (typeof spec.backgroundColor === 'string' && spec.backgroundColor) args.backgroundColor = spec.backgroundColor;
+                return call('switcher.setFrame', args).then((r) => Boolean(r && r.ok));
+              },
+              action: (action) => call('switcher.action', { action }).then((r) => Boolean(r && r.ok)),
+              onDismiss: (fn) => subscribe(listeners.switcherDismiss, fn, false),
+            }),
+        """
     }
 
     private static func makeBackgroundPropertySnippet() -> String {
@@ -1448,6 +1632,7 @@ public enum ImpHostScripts {
             constraints: new Set(),
             stagedDelta: new Set(),
             outboxReceipts: new Set(),
+            switcherDismiss: new Set(),
           };
           const pendingDeepLinks = [];
           const IS_DEMO_CONTEXT = \(isDemoContext ? "true" : "false");
@@ -1801,6 +1986,8 @@ public enum ImpHostScripts {
               emit(listeners.outboxReceipts, freeze(payload.slice()), true);
             } else if (kind === 'memoryWarning') {
               emit(listeners.memoryWarning, undefined, false);
+            } else if (kind === 'switcherDismissed') {
+              emit(listeners.switcherDismiss, undefined, false);
             } else if (kind === 'disarmOfflineGuard') {
               disarmOfflineGuard();
             }
@@ -2030,6 +2217,7 @@ public enum ImpHostScripts {
               clearShellCache: () => call('offline.clearShellCache', {}).then(() => undefined),
             }),
             /* __IMP_HOST_BACKGROUND__ */
+            /* __IMP_HOST_SWITCHER__ */
             openExternal: (url) => call('openExternal', { url }).then((r) => Boolean(r && r.opened)),
             openInstanceSwitcher: () => { call('openInstanceSwitcher', {}).catch(() => {}); },
           });
