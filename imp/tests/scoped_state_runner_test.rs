@@ -2514,3 +2514,152 @@ async fn seeded_multi_user_events_page_and_rpc_child_rbac_e2e() {
     .await
     .unwrap();
 }
+
+/// Runs `imp run` once with a scripted model that makes `calls` on its first step, and returns
+/// each tool's output as JSON text.
+#[cfg(unix)]
+fn run_scripted_tool_calls(dir: &Path, db: &Path, scope: Option<&str>, calls: &Value) -> Vec<String> {
+    let run = tempfile::tempdir_in(dir).expect("run dir");
+    let at = |name: &str| run.path().join(name);
+    let steps: Vec<Value> = calls
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(i, c)| json!({ "id": format!("c{i}"), "name": c[0], "args": c[1] }))
+        .collect();
+    fs::write(at("step0"), format!("{}\n", json!({ "calls": steps }))).unwrap();
+    fs::write(at("step1"), "{\"text\":\"done\"}\n").unwrap();
+    fs::write(
+        at("model.sh"),
+        "cd \"$(dirname \"$0\")\" || exit 1\n\
+         if [ -e request0 ]; then cat >request1; cat step1; else cat >request0; cat step0; fi\n",
+    )
+    .unwrap();
+    let cfg = at("config.toml");
+    fs::write(
+        &cfg,
+        format!("[models]\ncmd = \"/bin/sh {}\"\ntimeout_secs = 30\n", at("model.sh").display()),
+    )
+    .unwrap();
+
+    let (cfg_s, db_s) = (cfg.to_str().unwrap(), db.to_str().unwrap());
+    let sec_hex = hex::encode(TEST_SECRET);
+    let mut args = vec!["--config", cfg_s, "run", "-p", "go", "--state", db_s];
+    let mut envs = vec![(STORE_ADMIN_TOKEN_ENV, sec_hex.as_str())];
+    if let Some(tok) = scope {
+        args.extend(["--scope-id", "proj-a", "--scope-token-env", "TURN_SCOPE_TOKEN"]);
+        envs.push(("TURN_SCOPE_TOKEN", tok));
+    }
+    run_imp_ok(&dir.join("home"), &dir.join("state"), &args, &envs);
+
+    let req: Value = serde_json::from_str(&fs::read_to_string(at("request1")).unwrap()).unwrap();
+    let outputs: Vec<String> = req["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter_map(|m| m["results"].as_array())
+        .flatten()
+        .map(|r| r["output"].to_string())
+        .collect();
+    assert_eq!(outputs.len(), steps.len(), "one result per call: {outputs:?}");
+    outputs
+}
+
+/// A scope-bound `imp run` starts with every default package on, and neither the packages' tools
+/// nor telemetry reach anything outside its Scope.
+#[cfg(unix)]
+#[test]
+fn scoped_run_keeps_default_packages_inside_the_scope() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
+    let (home, state) = (dir.join("home"), dir.join("state"));
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let sec_hex = hex::encode(TEST_SECRET);
+    let setup = |db: &Path| -> String {
+        let db_s = db.to_str().unwrap();
+        run_imp_ok(&home, &state, &["state", "seed", "--state", db_s, "--owner", "human:owner"], &[]);
+        run_imp_ok(&home, &state, &["state", "scope", "create", "proj-a", "--state", db_s], &[]);
+        let minted = run_imp_ok(
+            &home,
+            &state,
+            &[
+                "state", "scope", "mint", "--actor", "agent:agent", "--read", "proj-a", "--write",
+                "proj-a", "--state", db_s, "--secret-env", "SIGN", "--json",
+            ],
+            &[("SIGN", &sec_hex)],
+        );
+        serde_json::from_str::<ScopeTokenResponse>(&minted).expect("minted token").token
+    };
+    let create = json!([
+        ["task_create", { "title": "OUTSIDE" }],
+        ["knowledge_create", { "title": "OUTSIDE", "body": "OUTSIDE" }],
+        ["feedback_submit", { "title": "OUTSIDE", "body": "OUTSIDE" }],
+        ["automation.create", {
+            "title": "OUTSIDE",
+            "source": { "kind": "manual" },
+            "when": { "kind": "program", "code": "return { fire: true };" },
+            "do": { "kind": "program", "code": "return 1;" }
+        }],
+    ]);
+
+    // An ordinary run fills the unscoped part of the Store through the same tools.
+    let db = dir.join("store.db");
+    let token = setup(&db);
+    for out in run_scripted_tool_calls(dir, &db, None, &create) {
+        assert!(out.starts_with("{\"Ok\"") && out.contains("OUTSIDE"), "{out}");
+    }
+    let snapshot = || -> Vec<(String, u64, String)> {
+        let store = open_sqlite_via_imp_stdio(&home, &state, &db, true);
+        let mut rows: Vec<_> = store
+            .node_query(Default::default())
+            .expect("query nodes")
+            .into_iter()
+            .filter(|n| n.body.to_string().contains("OUTSIDE"))
+            .map(|n| (n.id, n.version, n.body.to_string()))
+            .collect();
+        rows.sort();
+        rows
+    };
+    let before = snapshot();
+    assert!(before.len() >= 4, "{before:?}");
+    let task_id = before.iter().find(|r| r.0.starts_with("task-")).expect("task node").0.clone();
+
+    // The scoped agent cannot see, change, or add to any of it.
+    let reads = json!([
+        ["task_list", { "view": "all" }],
+        ["task_get", { "task_id": task_id }],
+        ["knowledge_search", { "query": "OUTSIDE" }],
+        ["feedback_list", {}],
+        ["automation.list", {}],
+        ["node_get", { "id": task_id }],
+        ["node_query", { "tags": ["task"] }],
+        ["task_list", { "store": db }],
+    ]);
+    for (call, out) in
+        reads.as_array().unwrap().iter().zip(run_scripted_tool_calls(dir, &db, Some(&token), &reads))
+    {
+        assert!(!out.contains("OUTSIDE"), "{call} leaked: {out}");
+    }
+    let mut writes = create.as_array().unwrap().clone();
+    writes.push(json!(["task_update", { "task_id": task_id, "title": "CHANGED" }]));
+    writes.push(json!(["node_put", { "id": task_id, "tags": ["task"], "body": { "title": "CHANGED" } }]));
+    // A run is stopped after three refusals in a row, so try two at a time.
+    for batch in writes.chunks(2) {
+        let outs = run_scripted_tool_calls(dir, &db, Some(&token), &json!(batch));
+        for (call, out) in batch.iter().zip(outs) {
+            assert!(out.starts_with("{\"Err\""), "{call} was accepted: {out}");
+        }
+    }
+    assert_eq!(snapshot(), before);
+
+    // Usage telemetry lives in a sibling database with no scopes, so a scoped run never makes one.
+    let usage = |db: &Path| db.with_file_name("telemetry.db").exists();
+    assert!(usage(&db), "the ordinary run records usage");
+    fs::create_dir(dir.join("fresh")).unwrap();
+    let fresh = dir.join("fresh/store.db");
+    let token = setup(&fresh);
+    run_scripted_tool_calls(dir, &fresh, Some(&token), &reads);
+    assert!(!usage(&fresh), "a scoped run opened telemetry.db");
+}

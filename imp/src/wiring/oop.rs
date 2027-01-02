@@ -33,6 +33,7 @@ pub(crate) struct PluginHelloOpts<'a> {
     pub(crate) bin_name: &'a str,
     pub(crate) cfg_path: Option<&'a Path>,
     pub(crate) store_path: Option<&'a Path>,
+    pub(crate) scope_bound: bool,
     pub(crate) store_socket: Option<&'a Path>,
     pub(crate) state_dir_path: &'a Path,
     pub(crate) session: &'a str,
@@ -62,7 +63,11 @@ pub(crate) fn build_plugin_bootstrap_and_hello(
         env.insert("IMP_CONFIG_PATH".into(), p.to_string_lossy().into_owned());
     }
     env.insert("IMP_STATE_DIR".into(), opts.state_dir_path.to_string_lossy().into_owned());
-    if let Some(sock) = opts.store_socket {
+    if opts.scope_bound {
+        // The shared Store socket serves the whole Store, so a scope-bound turn's plugins reach
+        // it only through the host's scope-checked Store RPC.
+        env.insert(crate::scope_binding::SCOPE_BOUND_TURN_ENV.into(), "1".into());
+    } else if let Some(sock) = opts.store_socket {
         env.insert(impromptu_store::STORE_SOCKET_ENV.into(), sock.to_string_lossy().into_owned());
     }
 

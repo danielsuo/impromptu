@@ -1007,6 +1007,10 @@ pub trait StoreBackend: Send + Sync {
     fn is_remote_rpc(&self) -> bool {
         false
     }
+    /// True for a handle bound to a `ScopeToken`, which refuses `open_sibling`, among others.
+    fn is_scope_bound(&self) -> bool {
+        false
+    }
     fn simulate_scratch(
         &self,
         known_tables: &[TableSpec],
