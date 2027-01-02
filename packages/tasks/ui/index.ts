@@ -14508,6 +14508,12 @@ export function mountTasksDetail(
     onClick: closeDetail,
   });
   closeBtn.dataset['action'] = 'close-detail';
+  const closeIcon = doc.createElement('imp-icon');
+  closeIcon.setAttribute('name', 'x');
+  closeIcon.setAttribute('size', 'sm');
+  closeIcon.setAttribute('aria-hidden', 'true');
+  closeBtn.replaceChildren(closeIcon);
+  closeBtn.setAttribute('aria-label', 'Close detail');
   headTopEl.append(idEl, badgesEl, closeBtn);
   const controlsEl = mkEl('div', 'imp-tasks-detail-controls');
   const isMobileViewport = (): boolean => Boolean(doc.defaultView && doc.defaultView.innerWidth < MOBILE_TASK_BP_PX);

@@ -1816,4 +1816,19 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
     assert.equal(unBadge.getAttribute('data-filter-merged'), null);
     assert.equal(bar.dataset['hasFilters'], undefined);
   });
+
+  it('15. late async rows join the group under the cursor, so a heading never repeats', () => {
+    const row = (id: string, category: string, score: number, groupStart = false) =>
+      ({ item: { id, label: id, category }, score, spans: [], groupLabel: category, ...(groupStart ? { groupStart } : {}) });
+    const cur = [row('v1', 'Views', 90, true), row('v2', 'Views', 80), row('c1', 'Channels', 70, true)];
+    const arr = [row('c2', 'Channels', 95, true), row('v3', 'Views', 60, true)];
+    const { rows } = helpers.mergeAsyncOmniboxRows(cur, arr, 0, (it) => it.id, {});
+    assert.deepEqual(rows.map((r) => r.item.id).sort(), ['c1', 'c2', 'v1', 'v2', 'v3']);
+    assert.deepEqual(rows.filter((r) => r.groupStart).map((r) => r.groupLabel), ['Views', 'Channels']);
+  });
+
+  it('16. searchPlainText drops Markdown but keeps prose, paths and lone symbols', () => {
+    assert.equal(helpers.searchPlainText('## Gate\n- [x] **Ship** `a_b.ts`\n| a | b |\n|---|---|\n[docs](https://x.test/y)'), 'Gate Ship a_b.ts a b docs');
+    assert.equal(helpers.searchPlainText('2 * 3 in snake_case_name > 5'), '2 * 3 in snake_case_name > 5');
+  });
 });

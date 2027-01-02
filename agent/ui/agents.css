@@ -69,6 +69,25 @@
       color: var(--imp-fg);
     }
 
+    .ag-sr-only {
+      position: absolute;
+      inline-size: 1px;
+      block-size: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+
+    .ag-loading {
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-3);
+
+      imp-skeleton {
+        block-size: 7rem;
+      }
+    }
+
     .ag-subtitle {
       margin: 0;
       font-size: var(--imp-fs-xs);

@@ -2002,7 +2002,7 @@ export function describePipelineLane(
   if (id === 'breaker') {
     const cb = d.lane_health.circuit_breaker;
     if (!cb || !cb.configured) {
-      return mk('neutral', 'Not set', 'Task dispatcher is not configured (\u2014).', NOT_CFG, NOT_CFG, false);
+      return mk('neutral', 'Not set', 'Task dispatcher is not configured.', NOT_CFG, NOT_CFG, false);
     }
     const { open, paused, parked } = readBreakerFlags(cb);
     const pk = parked > 0 ? `; ${plural(parked, 'task')} parked` : '';
@@ -2969,6 +2969,7 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
   let itemsLimit = ITEMS_PAGE_SIZE;
   let lastActiveItemsTab: PipelineItemsTabId = 'all';
   let drawerTarget: PipelineDrawerTarget | null = null;
+  let lastCrumbSig = '';
   let drawerOpener: HTMLElement | null = null;
   let focusOverrideNext = false;
   let overrideDraft = '';
@@ -3489,6 +3490,7 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
     const prev = drawerTarget;
     const opener = drawerOpener ?? resolveOpener(prev);
     drawerTarget = null;
+    lastCrumbSig = '';
     drawerOpener = null;
     focusOverrideNext = false;
     overrideDraft = '';
@@ -3826,6 +3828,15 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
     const overlay = mobile ? sheet : drawer;
     const setOverlayTitle = (next: string): void => {
       if (overlay.title !== next) overlay.title = next;
+      const focus = serializePipelineDrawerTarget(target);
+      const sig = `${focus}\0${next}`;
+      if (sig === lastCrumbSig) return;
+      lastCrumbSig = sig;
+      // Name the breadcrumb after the open panel instead of its raw `lane:`/`kpi:` id.
+      root.dispatchEvent(new CustomEvent('imp-workbench-detail', {
+        bubbles: true,
+        detail: { view: 'tasks', keys: [focus], segments: [{ label: next }] },
+      }));
     };
     const activeEl = doc.activeElement;
     if (
@@ -4233,7 +4244,11 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
     card.kind = variant;
     card.title = heading;
     card.description = desc;
-    stateSlot.replaceChildren(...(extra ? [card, extra] : [card]));
+    if (extra) {
+      extra.dataset['slot'] = 'actions';
+      card.append(extra);
+    }
+    stateSlot.replaceChildren(card);
   }
 
   function render(): void {
@@ -4492,7 +4507,7 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
       if (it.external_hold) metaParts.push(it.external_hold.target);
       if (it.change_ref) metaParts.push(it.change_ref);
       if (it.blocks_count > 0) metaParts.push(`blocks ${it.blocks_count}`);
-      if (it.age_ms > 0) metaParts.push(fmtDur(it.age_ms));
+      if (it.age_ms > 0) metaParts.push(fmtDur(it.age_ms, true));
       setTxt(ref.meta, metaParts.join(' \u00b7 '));
       rowEls.push(ref.row);
     }
@@ -4894,6 +4909,7 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
       itemsLimit = ITEMS_PAGE_SIZE;
       lastActiveItemsTab = 'all';
       drawerTarget = null;
+      lastCrumbSig = '';
       drawerOpener = null;
       overrideDraft = '';
       lastPlotKey = '';

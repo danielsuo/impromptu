@@ -48,7 +48,7 @@
     .tw { max-block-size: 200px; overflow: auto; }
     table { inline-size: 100%; border-collapse: collapse; }
     th, td { padding: var(--imp-space-1); border-block-start: var(--imp-border-width) solid var(--imp-border-subtle); text-align: start; }
-    td:last-child { text-align: end; }
+    :is(th, td):last-child { text-align: end; }
     :scope[data-embedded] { position: relative; gap: var(--imp-space-1); padding: 0; border: 0; border-radius: 0; background: transparent; min-inline-size: 0; }
     :scope[data-embedded] > .st { order: -1; flex: 0 0 auto; }
     :scope[data-embedded] > .tw { order: 1; min-inline-size: 0; overscroll-behavior-x: contain; overscroll-behavior-y: auto; }

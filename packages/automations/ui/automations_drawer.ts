@@ -562,7 +562,7 @@ export function renderHistoryDrawer(
       doc,
       'p',
       'auto-run-backoff',
-      `Next check ${formatRelativeTime(b.next_check_at_ms, { now: nowMs })} (${formatDate(b.next_check_at_ms, { style: 'iso' })})`,
+      `Next check ${formatRelativeTime(b.next_check_at_ms, { now: nowMs })} (${formatDate(b.next_check_at_ms)})`,
     );
     nc.dataset['field'] = 'next-check-at';
     summary.append(nc);
