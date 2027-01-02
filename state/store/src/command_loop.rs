@@ -40,6 +40,7 @@ pub use impromptu_core::state::{
     LOCK_NODE_KIND, MAX_COMMAND_ERROR_BYTES, MAX_COMMAND_SCAN_LIMIT, MAX_COMMAND_TIMEOUT_MS,
 };
 
+const MAX_TRANSITION_ATTEMPTS: u32 = 6;
 pub(crate) const SYSTEM_MAINTENANCE_NODE_ID: &str = "system:maintenance";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -1238,6 +1239,10 @@ impl CommandExecutor {
         }
     }
 
+    /// Commits one status transition, guarded by the command's own version.
+    ///
+    /// Commit hooks add the nodes they read (such as the agent's own node) to the preconditions,
+    /// so an unrelated write can fail the commit. Retries while the command itself is unchanged.
     async fn cas_transition(
         &self,
         cmd_id: &str,
@@ -1248,33 +1253,43 @@ impl CommandExecutor {
         client_op_id: &str,
     ) -> Result<u64, CommitError> {
         let actor = self.config.agent_principal.clone();
-        let res = self
-            .backend
-            .commit_with_retry(
-                &[Precondition::NodeVersion {
-                    id: cmd_id.to_string(),
-                    expected: expected_version,
-                }],
-                &[
-                    CommitOp::RemoveTags {
-                        id: cmd_id.to_string(),
-                        tags: vec![from.status_tag().to_string()],
-                        actor: actor.clone(),
-                    },
-                    CommitOp::AddTags {
-                        id: cmd_id.to_string(),
-                        tags: vec![to.status_tag().to_string()],
-                        actor: actor.clone(),
-                    },
-                    CommitOp::PatchNode {
-                        id: cmd_id.to_string(),
-                        patch,
-                        actor,
-                    },
-                ],
-                &CommitMeta::with_client_op_id(client_op_id),
-            )
-            .await?;
+        let pre = [Precondition::NodeVersion {
+            id: cmd_id.to_string(),
+            expected: expected_version,
+        }];
+        let ops = [
+            CommitOp::RemoveTags {
+                id: cmd_id.to_string(),
+                tags: vec![from.status_tag().to_string()],
+                actor: actor.clone(),
+            },
+            CommitOp::AddTags {
+                id: cmd_id.to_string(),
+                tags: vec![to.status_tag().to_string()],
+                actor: actor.clone(),
+            },
+            CommitOp::PatchNode {
+                id: cmd_id.to_string(),
+                patch,
+                actor,
+            },
+        ];
+        let meta = CommitMeta::with_client_op_id(client_op_id);
+        let mut delay = Duration::from_millis(20);
+        let mut attempt = 1;
+        let res = loop {
+            match self.backend.commit_with_retry(&pre, &ops, &meta).await {
+                Err(CommitError::PreconditionFailed(_))
+                    if attempt < MAX_TRANSITION_ATTEMPTS
+                        && self.command_version(cmd_id).await == Some(expected_version) =>
+                {
+                    attempt += 1;
+                    tokio::time::sleep(delay).await;
+                    delay *= 2;
+                }
+                res => break res?,
+            }
+        };
         let next_ver = res
             .nodes
             .iter()
@@ -1283,6 +1298,13 @@ impl CommandExecutor {
             .max()
             .unwrap_or(expected_version + 1);
         Ok(next_ver)
+    }
+
+    async fn command_version(&self, cmd_id: &str) -> Option<u64> {
+        let store = self.read_store();
+        let id = cmd_id.to_string();
+        let node = tokio::task::spawn_blocking(move || store.node_get(&id)).await.ok()?.ok()??;
+        (!node.deleted).then_some(node.version)
     }
 
     async fn finish_terminal(&self, req: TerminalTransition<'_>) -> Result<(), String> {

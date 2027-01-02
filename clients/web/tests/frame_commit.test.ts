@@ -850,10 +850,18 @@ describe('Packages W3.5a — scoped frame.state(commit) & host <imp-confirm-gate
       assert.equal(dispatched, 1);
 
       // two_way commit rate cap (burst 30 -> 31st returns E_BUSY).
-      const burst = await Promise.all(Array.from({ length: 32 }, (_, i) => f.transport.commit({
-        storeId: 'default', clientOpId: `tw-${i}`, preconditions: [],
-        ops: [{ PutNode: { id: `race:summary:${i}`, tags: ['race:summary'], body: { i } } }],
-      }, ac.signal)));
+      // Freeze the limiter's clock so a slow (e.g. coverage-instrumented) run cannot refill tokens mid-burst.
+      const realNow = performance.now, frozenAt = realNow.call(performance);
+      performance.now = () => frozenAt;
+      let burst;
+      try {
+        burst = await Promise.all(Array.from({ length: 32 }, (_, i) => f.transport.commit({
+          storeId: 'default', clientOpId: `tw-${i}`, preconditions: [],
+          ops: [{ PutNode: { id: `race:summary:${i}`, tags: ['race:summary'], body: { i } } }],
+        }, ac.signal)));
+      } finally {
+        performance.now = realNow;
+      }
       assert.ok(burst.some((r) => !r.ok && r.code === 'E_BUSY'), 'two_way burst must cap with E_BUSY');
     } finally {
       f.dispose();

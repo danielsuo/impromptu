@@ -32,7 +32,7 @@ use impromptu_core::state::{
     OMITTED_ACTOR,
 };
 use impromptu_store::{
-    Caller, CommitAuthResolver, CommitMeta, GraphSchemaRegistry, SessionReadPolicy, Store,
+    Caller, CommitAuthResolver, CommitError, CommitMeta, CommitResult, GraphSchemaRegistry, SessionReadPolicy, Store,
     StoreBackend,
 };
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,9 @@ pub const MAX_LEASE_TTL_MS: i64 = 300_000;
 /// Default lease TTL in milliseconds (60 s).
 pub const DEFAULT_LEASE_TTL_MS: i64 = 60_000;
 
+/// Commit hooks add the nodes they read to the preconditions, so an unrelated write can fail a
+/// lease commit. It is retried up to this many attempts while the lease node is unchanged.
+const MAX_LEASE_COMMIT_ATTEMPTS: u32 = 5;
 const LEASE_TAG: &str = "lease";
 const LEASE_COMPLETED_TAG: &str = "status:completed";
 const RESERVED_LEASE_NAMESPACE: &str = "store";
@@ -478,9 +481,18 @@ fn commit_lease_on_store(
         id: id.to_string(),
         expected,
     }];
-    let res = store
-        .commit_with_meta(&caller, &pre, ops, CommitMeta::default())
-        .map_err(ApiError::from_commit_error)?;
+    let mut attempt = 1;
+    let res = loop {
+        match store.commit_with_meta(&caller, &pre, ops, CommitMeta::default()) {
+            Err(CommitError::PreconditionFailed(_))
+                if attempt < MAX_LEASE_COMMIT_ATTEMPTS
+                    && read_active_lease_node(store, id)?.map_or(0, |n| n.version) == expected =>
+            {
+                attempt += 1;
+            }
+            res => break res.map_err(ApiError::from_commit_error)?,
+        }
+    };
     let updated = res
         .nodes
         .iter()
@@ -556,6 +568,40 @@ pub fn release_lease_on_store(
     .map_err(api_error_to_http_store_error)
 }
 
+/// Commits a planned lease change for an authorized request; see [`MAX_LEASE_COMMIT_ATTEMPTS`].
+async fn commit_lease(
+    state: &AppState,
+    auth: &AuthContext,
+    id: &str,
+    expected: u64,
+    ops: &[CommitOp],
+) -> Result<CommitResult, ApiError> {
+    let mut attempt = 1;
+    loop {
+        let req = CommitRequest {
+            preconditions: vec![Precondition::NodeVersion {
+                id: id.to_string(),
+                expected,
+            }],
+            ops: ops.to_vec(),
+            ..Default::default()
+        };
+        match execute_authorized_commit(state, auth, req).await {
+            Err(err)
+                if err.code == ErrorCode::PreconditionFailed
+                    && attempt < MAX_LEASE_COMMIT_ATTEMPTS =>
+            {
+                let current = read_visible_node(state, auth, id.to_string()).await?;
+                if current.map_or(0, |n| n.version) != expected {
+                    return Err(err);
+                }
+                attempt += 1;
+            }
+            res => return res,
+        }
+    }
+}
+
 /// `POST /api/v1/leases/acquire` — acquires a new lease or steals an expired
 /// lease via CAS with a strictly monotonic `fencing_token`.
 pub(crate) async fn handle_lease_acquire(
@@ -574,19 +620,7 @@ pub(crate) async fn handle_lease_acquire(
     let (expected, ops) =
         plan_lease_acquire(&id, caller, boot_id, ttl_ms, existing.as_ref(), now_ms)?;
 
-    let res = execute_authorized_commit(
-        &state,
-        &auth,
-        CommitRequest {
-            preconditions: vec![Precondition::NodeVersion {
-                id: id.clone(),
-                expected,
-            }],
-            ops,
-            ..Default::default()
-        },
-    )
-    .await?;
+    let res = commit_lease(&state, &auth, &id, expected, &ops).await?;
     let node = res
         .nodes
         .iter()
@@ -615,19 +649,7 @@ pub(crate) async fn handle_lease_renew(
         .ok_or_else(|| ApiError::not_found("lease not found"))?;
     let now_ms = state.store.backend().now_ms();
     let (expected, ops) = plan_lease_renew(&id, caller, &boot_id, &req, &node, now_ms)?;
-    let res = execute_authorized_commit(
-        &state,
-        &auth,
-        CommitRequest {
-            preconditions: vec![Precondition::NodeVersion {
-                id: id.clone(),
-                expected,
-            }],
-            ops,
-            ..Default::default()
-        },
-    )
-    .await?;
+    let res = commit_lease(&state, &auth, &id, expected, &ops).await?;
     let updated = res
         .nodes
         .iter()
@@ -657,19 +679,7 @@ pub(crate) async fn handle_lease_release(
         .ok_or_else(|| ApiError::not_found("lease not found"))?;
     let now_ms = state.store.backend().now_ms();
     let (expected, ops) = plan_lease_release(&id, caller, &boot_id, &req, &node, now_ms)?;
-    let res = execute_authorized_commit(
-        &state,
-        &auth,
-        CommitRequest {
-            preconditions: vec![Precondition::NodeVersion {
-                id: id.clone(),
-                expected,
-            }],
-            ops,
-            ..Default::default()
-        },
-    )
-    .await?;
+    let res = commit_lease(&state, &auth, &id, expected, &ops).await?;
     let updated = res
         .nodes
         .iter()

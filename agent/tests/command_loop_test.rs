@@ -1057,6 +1057,8 @@ async fn one_way_approval_rejects_forged_nodes_arbitrary_human_nodes_replay_and_
 struct ContendedRenewBackend {
     inner: StoreCommandLeaseBackend,
     renew_calls: AtomicUsize,
+    /// Commits left to fail as if a node read by a commit hook had changed.
+    unrelated_conflicts: AtomicUsize,
 }
 
 impl CommandLeaseBackend for ContendedRenewBackend {
@@ -1111,6 +1113,17 @@ impl CommandLeaseBackend for ContendedRenewBackend {
         ops: &'a [impromptu_store::CommitOp],
         meta: &'a impromptu_store::CommitMeta,
     ) -> RefFut<'a, Result<impromptu_store::CommitResult, impromptu_store::CommitError>> {
+        let conflict = self
+            .unrelated_conflicts
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if conflict {
+            return Box::pin(async {
+                Err(impromptu_store::CommitError::PreconditionFailed(
+                    "hook-read node changed in test".into(),
+                ))
+            });
+        }
         self.inner.commit_with_retry(preconditions, ops, meta)
     }
 }
@@ -1161,6 +1174,58 @@ impl CommandHandler for CancelAwareSlowHandler {
 }
 
 #[tokio::test]
+async fn status_transition_retries_conflict_on_unrelated_node() {
+    let store = strict_command_store();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut reg = DefaultCommandHandlerRegistry::new();
+    reg.register(Arc::new(CountingHandler {
+        op: "test.count",
+        min_door: DoorClass::TwoWay,
+        delay: Duration::ZERO,
+        payload: json!({"ok": true}),
+        calls: Arc::clone(&calls),
+    }))
+    .unwrap();
+    let backend = Arc::new(ContendedRenewBackend {
+        inner: StoreCommandLeaseBackend::new(store.clone(), WORKER_A),
+        renew_calls: AtomicUsize::new(0),
+        unrelated_conflicts: AtomicUsize::new(2),
+    });
+    let cfg = CommandExecutorConfig::new("primary", "worker-a", WORKER_A, None, "boot_conflict");
+    let exec = CommandExecutor::new(cfg, Arc::clone(&backend) as _, Arc::new(reg));
+    let spec = |id: &str| {
+        AgentCommandSpec::new(
+            id,
+            Handle::Agent("worker-a".into()),
+            "test.count",
+            DoorClass::TwoWay,
+        )
+    };
+    commit_command(&store, ALICE, spec("cmd:conflict-1"));
+
+    let stop = CancellationToken::new();
+    let out = exec.process_command("cmd:conflict-1", &stop).await.unwrap();
+    assert!(matches!(out, CommandProcessOutcome::Executed { .. }), "{out:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        read_command(&store, "cmd:conflict-1").status,
+        AgentCommandStatus::Succeeded
+    );
+
+    // Retries are bounded: a conflict that never clears leaves the command queued.
+    commit_command(&store, ALICE, spec("cmd:conflict-2"));
+    backend.unrelated_conflicts.store(usize::MAX, Ordering::SeqCst);
+    let out = exec.process_command("cmd:conflict-2", &stop).await.unwrap();
+    assert!(matches!(out, CommandProcessOutcome::Contended { .. }), "{out:?}");
+    assert_eq!(usize::MAX - backend.unrelated_conflicts.load(Ordering::SeqCst), 6);
+    assert_eq!(
+        read_command(&store, "cmd:conflict-2").status,
+        AgentCommandStatus::Queued
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn fenced_lease_loss_cancels_handler_and_marks_op_dedupe_unknown() {
     let store = strict_command_store();
     let observed_cancel = Arc::new(AtomicBool::new(false));
@@ -1172,6 +1237,7 @@ async fn fenced_lease_loss_cancels_handler_and_marks_op_dedupe_unknown() {
     let backend = Arc::new(ContendedRenewBackend {
         inner: StoreCommandLeaseBackend::new(store.clone(), WORKER_A),
         renew_calls: AtomicUsize::new(0),
+        unrelated_conflicts: AtomicUsize::new(0),
     });
     let mut cfg = CommandExecutorConfig::new(
         "primary",

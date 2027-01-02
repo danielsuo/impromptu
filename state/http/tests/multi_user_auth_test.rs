@@ -8905,6 +8905,96 @@ mod oidc_subject_binding {
             handle.shutdown().await.unwrap();
         }
     }
+
+    /// A commit can lose a race on a node that only a commit hook read. Lease calls retry it while
+    /// the lease itself is unchanged, and report a conflict at once when the lease changed.
+    #[tokio::test]
+    async fn lease_commits_retry_unrelated_conflicts_only() {
+        let spy = SpyMemberBackend::new();
+        let handle = spawn_server(ServerOpts {
+            backend: Arc::clone(&spy) as Arc<dyn StoreBackend>,
+            oidc: OidcAuthConfig::default(),
+            read_only: false,
+            dev: None,
+            owner_token: Some(("tok-alice", "human:alice")),
+        })
+        .await;
+        let base = handle.base_url();
+        let http = no_redirect_client();
+        let unrelated = || {
+            spy.reset_counts();
+            for _ in 0..2 {
+                spy.push_interceptor(|_| {
+                    Some(CommitError::PreconditionFailed("hook-read node changed".into()))
+                });
+            }
+        };
+        let lease_req = |key: &str| {
+            json!({ "namespace": "work", "key": key, "holder_boot_id": "boot_1", "ttl_ms": 30_000, "fencing_token": 1 })
+        };
+
+        for action in ["acquire", "renew", "release"] {
+            unrelated();
+            let mut body = lease_req("retry");
+            if action == "acquire" {
+                body.as_object_mut().unwrap().remove("fencing_token");
+            } else if action == "release" {
+                body.as_object_mut().unwrap().remove("ttl_ms");
+            }
+            let resp = http
+                .post(format!("{base}/api/v1/leases/{action}"))
+                .bearer_auth("tok-alice")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let text = resp.text().await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{action}: {text}");
+            assert_eq!(spy.commit_count(), 3, "{action}");
+        }
+
+        // Another holder takes the lease between the read and the commit.
+        spy.reset_counts();
+        spy.push_interceptor(|inner| {
+            inner
+                .commit(
+                    &[],
+                    &[CommitOp::PutNode {
+                        id: Some("lease:work:taken".into()),
+                        tags: vec!["lease".into()],
+                        owner: "agent:other".into(),
+                        body: json!({}),
+                    }],
+                )
+                .unwrap();
+            None
+        });
+        let mut body = lease_req("taken");
+        body.as_object_mut().unwrap().remove("fencing_token");
+        let resp = http
+            .post(format!("{base}/api/v1/leases/acquire"))
+            .bearer_auth("tok-alice")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(spy.commit_count(), 1);
+        handle.shutdown().await.unwrap();
+
+        // The direct-store variant follows the same rule.
+        unrelated();
+        let store = Store::from_backend(Arc::clone(&spy) as Arc<dyn StoreBackend>);
+        let req = LeaseAcquireRequest {
+            namespace: "work".into(),
+            key: "direct".into(),
+            holder_boot_id: "boot_1".into(),
+            ttl_ms: Some(30_000),
+        };
+        impromptu_store_http::acquire_lease_on_store(&store, "agent:w1", &req).unwrap();
+        assert_eq!(spy.commit_count(), 3);
+    }
 }
 
 mod ambient_sso_liveness_and_acl_epoch_sse {
