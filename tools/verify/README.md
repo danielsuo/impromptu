@@ -171,7 +171,10 @@ imp test --agentic --out <DIR> [--affected [REF]] [--visual] [--rubric <PATH>] [
      `cargo mutants` (`--in-diff` when pending Git or Jujutsu `.jj` Rust changes
      exist — stripping any ancestor `.jj` subdirectory prefix — `--list` when
      clean, or `--workspace`/passed target args otherwise; covered by
-     `tools/verify/test_mutants.sh`).
+     `tools/verify/test_mutants.sh`). Prebuilds `--workspace --bins` into a
+     private target dir shared with the mutated copy, so tests that run sibling
+     binaries (`impromptu-fs`, `impromptu-store`) find them; one job only, use
+     `--shard` to split work.
 
 - **Installer & release workflow test — `tools/verify/test_install.sh`**:
   Hermetic end-to-end checks for root `install.sh` (POSIX syntax, partial-pipe

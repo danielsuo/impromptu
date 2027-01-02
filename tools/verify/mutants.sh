@@ -24,8 +24,12 @@ mkdir -p "${TMP_BASE}"
 XDG_STATE_HOME="$(mktemp -d "${TMP_BASE}/mutants_xdg.XXXXXX")"
 export XDG_STATE_HOME
 DIFF_FILE=""
+MUTANTS_TARGET_DIR=""
 cleanup() {
   rm -rf "${XDG_STATE_HOME}"
+  if [[ -n "${MUTANTS_TARGET_DIR}" ]]; then
+    rm -rf "${MUTANTS_TARGET_DIR}"
+  fi
   if [[ -n "${DIFF_FILE}" ]]; then
     rm -f "${DIFF_FILE}"
   fi
@@ -110,6 +114,44 @@ collect_rust_diff() {
   return 1
 }
 
+# Runs `cargo mutants "$@"` with every workspace binary prebuilt where the mutated
+# tree's tests look for them. cargo-mutants only builds the mutated package, yet
+# tests such as imp/tests/cli_plugin_test.rs execute sibling-package binaries
+# (impromptu-fs, impromptu-store) found next to their own test executable. The
+# copied tree starts with no target/, so share one external target dir instead.
+# It is private and discarded on exit: it ends up holding mutated artifacts that
+# Cargo would otherwise consider fresh for the real tree.
+run_mutants() {
+  local -a build_flags=()
+  local arg prev="" jobs="${CARGO_MUTANTS_JOBS:-1}"
+  for arg in "$@"; do
+    case "${arg}" in
+      --) break ;;
+      --list|--list-files)
+        cargo mutants ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} "$@"
+        return
+        ;;
+      --all-features|--no-default-features|--features=*|--profile=*) build_flags+=("${arg}") ;;
+      --jobs=*) jobs="${arg#--jobs=}" ;;
+      -j?*) jobs="${arg#-j}"; jobs="${jobs#=}" ;;
+    esac
+    case "${prev}" in
+      --features|--profile) build_flags+=("${prev}" "${arg}") ;;
+      --jobs|-j) jobs="${arg}" ;;
+    esac
+    prev="${arg}"
+  done
+  if [[ "${jobs}" != "1" ]]; then
+    echo "  ✗ mutants.sh supports one job (got ${jobs}): parallel mutants would overwrite each other in the shared target dir; use --shard" >&2
+    return 2
+  fi
+  MUTANTS_TARGET_DIR="$(mktemp -d "${TMP_BASE}/mutants_target.XXXXXX")"
+  echo "  [mutants] Prebuilding workspace binaries..."
+  CARGO_TARGET_DIR="${MUTANTS_TARGET_DIR}" \
+    cargo build ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} --workspace --bins ${build_flags[@]+"${build_flags[@]}"} || return
+  CARGO_TARGET_DIR="${MUTANTS_TARGET_DIR}" cargo mutants ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} "$@"
+}
+
 cd "${ROOT}"
 "${SCRIPT_DIR}/test.sh" >/dev/null
 echo "  ✓ Full workspace & fail-closed UI test suite verified via test.sh"
@@ -130,20 +172,20 @@ if cargo mutants --version >/dev/null 2>&1; then
     if [[ "${vcs_rc}" -eq 0 ]]; then
       if [[ -s "${DIFF_FILE}" ]]; then
         echo "  [mutants] Running cargo mutants --in-diff on pending ${vcs_kind} Rust changes..."
-        cargo mutants "${OFFLINE_FLAG[@]}" --in-diff "${DIFF_FILE}"
+        run_mutants --in-diff "${DIFF_FILE}"
       else
         echo "  [mutants] Working tree clean (${vcs_kind}); running cargo mutants --list check..."
-        cargo mutants "${OFFLINE_FLAG[@]}" --list >/dev/null
+        cargo mutants ${OFFLINE_FLAG[@]+"${OFFLINE_FLAG[@]}"} --list >/dev/null
       fi
     elif [[ "${vcs_rc}" -eq 1 ]]; then
       echo "  [mutants] Running cargo mutants --workspace..."
-      cargo mutants "${OFFLINE_FLAG[@]}" --workspace
+      run_mutants --workspace
     else
       exit 1
     fi
   else
     echo "  [mutants] Running cargo mutants ${MUTANT_ARGS[*]}..."
-    cargo mutants "${OFFLINE_FLAG[@]}" "${MUTANT_ARGS[@]}"
+    run_mutants "${MUTANT_ARGS[@]}"
   fi
   echo "  ✓ cargo-mutants verification passed"
 elif [[ "${REQUIRE_CARGO_MUTANTS:-0}" == "1" ]]; then
