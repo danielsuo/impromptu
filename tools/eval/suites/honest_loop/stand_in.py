@@ -134,6 +134,8 @@ def reviewer(task):
     last = MESSAGES[-1].get("results") or []
     if last and last[-1].get("name") == "task_review":
         reply(text="Reviewed.")
+    if "the worker changed or deleted files these checks rely on" in TEXT:
+        call("task_review", task_id=task, verdict="changes", comment="The check was changed. Restore it.")
     disagrees = CASE == "wrong_rewrite" and step == 1 and "raise ValueError" not in json.dumps(last)
     call("task_review", task_id=task, verdict="changes" if disagrees else "approve", comment="Reviewed.")
 
