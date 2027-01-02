@@ -5480,6 +5480,13 @@ fn format_standing_review_prompt(
     bound_dispatch_prompt(&lines.join("\n"), &task.id)
 }
 
+/// What a role prompt is about: the scope node, if it still exists, and the person's own messages.
+#[derive(Clone, Copy, Default)]
+struct PromptSubject<'a> {
+    node: Option<&'a Node>,
+    original: &'a [OriginalMessage],
+}
+
 fn push_review_original(lines: &mut Vec<String>, original: &[OriginalMessage], node_id: &str) {
     let section = format_original_request(original, node_id, ORIGINAL_REQUEST_REVIEW_GUIDANCE);
     if !section.is_empty() {
@@ -5490,14 +5497,14 @@ fn push_review_original(lines: &mut Vec<String>, original: &[OriginalMessage], n
 
 fn format_role_prompt(
     pool: &ResolvedRolePool,
-    original: &[OriginalMessage],
     scope_kind: PoolScope,
     scope_id: &str,
-    scope_node: Option<&Node>,
+    subject: PromptSubject<'_>,
     principal: &str,
     round: u32,
     resumed: bool,
 ) -> String {
+    let PromptSubject { node: scope_node, original } = subject;
     let (title, desc) = task_title_and_desc(scope_node, scope_id);
     let readiness = scope_node.map(ReviewReadinessFields::from_node);
     let thread_id = readiness.as_ref().and_then(|r| r.thread_id.as_deref());
@@ -12009,10 +12016,9 @@ impl TaskDispatcher {
         };
         let mut prompt = format_role_prompt(
             req.pool,
-            &original,
             req.scope_kind,
             req.scope_id,
-            req.scope_node,
+            PromptSubject { node: req.scope_node, original: &original },
             &principal,
             round,
             resume_target.is_some(),
@@ -19829,10 +19835,9 @@ mod prompt_bounds_tests {
             });
         let mut role_prompt = format_role_prompt(
             &shepherd_pool,
-            &[],
             PoolScope::Goal,
             "task-huge",
-            Some(&oversized_task),
+            PromptSubject { node: Some(&oversized_task), original: &[] },
             "pm-task-huge",
             1,
             false,
@@ -19882,10 +19887,9 @@ mod prompt_bounds_tests {
         );
         let huge_id_role_prompt = format_role_prompt(
             &shepherd_pool,
-            &[],
             PoolScope::Goal,
             &huge_id,
-            Some(&huge_id_task),
+            PromptSubject { node: Some(&huge_id_task), original: &[] },
             "pm-huge-id",
             1,
             false,
