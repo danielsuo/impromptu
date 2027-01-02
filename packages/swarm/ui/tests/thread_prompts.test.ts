@@ -1036,21 +1036,19 @@ describe('thread_prompts: inline permission matching, timers, RPCs, and 90s stal
     });
     assert.deepEqual(nestedInThread.map((p: { id: string; kind: string }) => [p.id, p.kind]), [['p-dec-nested', 'decision']]);
 
-    // Resolved/expired approval projection (Allowed, Allowed for session, Denied, Expired, Cancelled; Store overrides optimistic).
+    // Answered and cancelled approvals clear from the thread; only the newest expired one stays.
     const ab = await import('../approval_bar.ts');
-    const resolved = ab.matchResolvedThreadApprovals({
+    const resolved = ab.matchExpiredThreadApprovals({
       rootId: 'th-1',
       extractCommand: (b: Record<string, unknown>, p: Record<string, unknown> | null) => {
         const pv = p?.['input_preview'] as Record<string, unknown> | undefined;
         return String(pv?.['command'] ?? b['command'] ?? '');
       },
-      optimistic: new Map([
-        ['r-exp', { id: 'r-exp', rootId: 'th-1', agent: 'lead', command: 'sleep 99', tool: 'Bash', createdMs: NOW - 2000, state: 'allowed', label: 'Allowed', tone: 'ok', icon: 'check-circle' }],
-      ]),
       nodes: [
         mkAcpPerm('r-ok', { thread_id: 'th-1', status: 'responded', decision_status: 'answered', chosen_option_id: 'allow_once', created_at_ms: NOW - 5000 }, { tags: ['inbox', 'decision:v1', 'status:responded', 'thread:th-1'] }),
         mkAcpPerm('r-sess', { thread_id: 'th-1', status: 'responded', decision_status: 'answered', chosen_option_id: 'always_allow', created_at_ms: NOW - 4000 }, { tags: ['inbox', 'decision:v1', 'status:responded', 'thread:th-1'] }),
         mkAcpPerm('r-deny', { thread_id: 'th-1', status: 'responded', decision_status: 'answered', chosen_option_id: 'deny', created_at_ms: NOW - 3000 }, { tags: ['inbox', 'decision:v1', 'status:responded', 'thread:th-1'] }),
+        mkAcpPerm('r-exp-old', { thread_id: 'th-1', status: 'cancelled', decision_status: 'cancelled', timed_out: true, created_at_ms: NOW - 9000 }, { tags: ['inbox', 'decision:v1', 'status:cancelled', 'thread:th-1'] }),
         mkAcpPerm('r-exp', { thread_id: 'th-1', status: 'cancelled', decision_status: 'cancelled', timed_out: true, created_at_ms: NOW - 2000 }, { tags: ['inbox', 'decision:v1', 'status:cancelled', 'thread:th-1'] }),
         mkAcpPerm('r-can', { thread_id: 'th-1', status: 'cancelled', decision_status: 'cancelled', close_reason: 'user cancelled', created_at_ms: NOW - 1000 }, { tags: ['inbox', 'decision:v1', 'status:cancelled', 'thread:th-1'] }),
         mkAcpPerm('r-other', { thread_id: 'TH-1', status: 'cancelled', decision_status: 'cancelled', timed_out: true }, { tags: ['inbox', 'decision:v1', 'status:cancelled', 'thread:th-1'] }),
@@ -1058,13 +1056,7 @@ describe('thread_prompts: inline permission matching, timers, RPCs, and 90s stal
     });
     assert.deepEqual(
       resolved.map((r: { id: string; state: string; label: string }) => [r.id, r.state, r.label]),
-      [
-        ['r-ok', 'allowed', 'Allowed'],
-        ['r-sess', 'allowed_session', 'Allowed for session'],
-        ['r-deny', 'denied', 'Denied'],
-        ['r-exp', 'expired', 'Expired'],
-        ['r-can', 'cancelled', 'Cancelled'],
-      ],
+      [['r-exp', 'expired', 'Expired']],
     );
 
     // Brief badge coordinator yields to active Brief pane and restores floor when Brief releases.
