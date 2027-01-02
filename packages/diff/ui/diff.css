@@ -557,6 +557,10 @@
       min-inline-size: 0;
     }
 
+    .df-cov-box [data-part='label'] {
+      white-space: normal;
+    }
+
     .df-cov-sub {
       font-size: var(--imp-fs-2xs);
       color: var(--imp-fg-muted);

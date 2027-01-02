@@ -58,7 +58,7 @@ pkg-codex = ["dep:impromptu_codex"]
 pkg-compaction = ["dep:impromptu_compaction"]
 pkg-computer = ["dep:impromptu_computer"]
 pkg-cos = ["dep:impromptu_cos"]
-pkg-diff = ["dep:impromptu_diff"]
+pkg-diff = ["dep:impromptu_diff", "dep:impromptu_git"]
 pkg-feedback = ["dep:impromptu_feedback"]
 pkg-flywheel = ["dep:impromptu_flywheel"]
 pkg-fs = ["dep:impromptu_fs"]
@@ -294,6 +294,7 @@ impromptu_feedback = { workspace = true, optional = true }
 impromptu_flywheel = { workspace = true, optional = true }
 impromptu_fs = { workspace = true, optional = true }
 impromptu_gemini = { workspace = true, optional = true }
+impromptu_git = { path = "../packages/git", optional = true }
 impromptu_github = { workspace = true, optional = true }
 impromptu_grok = { workspace = true, optional = true }
 impromptu_insights = { workspace = true, features = ["store"], optional = true }

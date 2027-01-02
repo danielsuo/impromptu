@@ -9,6 +9,7 @@
 //! `DiffPolicy` transition checks (zero `store.commit.before` hooks), and `client_op_id`-idempotent
 //! comment-to-task RPCs and tools.
 
+mod browse;
 mod command_handlers;
 pub mod engine;
 pub mod jj;
@@ -25,6 +26,11 @@ pub use command_handlers::{
     register_diff_command_handlers, DiffCommandRuntime, OP_DIFF_CAPTURE_SNAPSHOT,
     OP_DIFF_COMMENT, OP_DIFF_REVIEW_SUBMIT, OP_DIFF_REVERT, OP_DIFF_SHOW, OP_DIFF_STAGE,
     OP_DIFF_STATUS,
+};
+pub use browse::{
+    OP_DIFF_CHANGES, OP_DIFF_COMMENT_REPLY, OP_DIFF_COMMENT_RESOLVE, OP_DIFF_FILE, OP_DIFF_PROGRESS,
+    OP_DIFF_RESULT_PART, OP_DIFF_REVIEW, OP_DIFF_REVIEWS, OP_DIFF_SNAPSHOT, OP_DIFF_SNAPSHOT_CAPTURE, OP_DIFF_SYNC,
+    OP_DIFF_TOUR, RESULT_PARTS_KEY,
 };
 pub use engine::{sanitize_await_targets, DiffEngine, DiffError};
 pub use jj::{jj_provider_caps, jj_provider_describe, JjAdapter};

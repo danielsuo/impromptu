@@ -306,7 +306,7 @@ function extraNodes(now: number, src: SeedSource): SeedNode[] {
 
 /** Writes the demo workspace through the public Store API of `origin`. */
 export async function seedExploreStore(origin: string, src: SeedSource, now: number): Promise<Map<string, string>> {
-  await dsEnsureTables(origin, [MODELS_TABLE_SPEC, QUOTA_PROFILES_TABLE_SPEC, QUOTA_SNAPSHOTS_TABLE_SPEC, ROLLUP]);
+  await dsEnsureTables(origin, [MODELS_TABLE_SPEC, QUOTA_PROFILES_TABLE_SPEC, QUOTA_SNAPSHOTS_TABLE_SPEC, ROLLUP, PLUGINS]);
   const owners = new Map<string, string>();
   const shared = src.handle('/api/v1/query', 'POST', {query: {}}, new URLSearchParams())?.payload as
     | {result?: {items?: Array<{node: SeedNode}>}}
@@ -315,6 +315,14 @@ export async function seedExploreStore(origin: string, src: SeedSource, now: num
   for (const n of nodes) if (n.owner) owners.set(n.id, n.owner);
   const ops = nodes.map((n) => ({PutNode: {id: n.id, tags: n.tags, body: n.body}}));
   ops.push(...(quotaOps(now) as typeof ops));
+  for (const n of nodes) {
+    if (!n.tags.includes('plugin_setup')) continue;
+    ops.push(put(PLUGINS, {
+      name: n.body['plugin'], path: `packages/${String(n.body['plugin'])}`, enabled: n.body['enabled'] !== false, removed: false,
+      source: 'builtin', description: String(n.body['summary'] ?? ''), capabilities: [],
+      widgets_count: 0, layouts_count: 0, tools_count: 0, skills_count: 0,
+    }) as (typeof ops)[number]);
+  }
   for (let i = 0; i < ops.length; i += 40) await dsCommit(origin, ops.slice(i, i + 40));
 
   const api = (path: string): Json => {
@@ -386,6 +394,23 @@ const DIFF_HUNKS: Readonly<Record<string, readonly Json[]>> = {
     hunk('h2', 40, [{kind: 'add', new_line: 40, text: 'const MAX_WAIT_MS = 30_000;'}]),
   ],
   'src/jitter.ts': [hunk('h3', 1, [{kind: 'add', new_line: 1, text: 'export const jitter = (ms: number): number => ms * 0.5;'}])],
+};
+
+/** The registry the real host fills at startup, one row per plugin it finds. */
+const PLUGINS: TableSpec = {
+  name: 'plugins',
+  primary_key: 'name',
+  versioned: true,
+  columns: [
+    ...['name', 'path'].map((name) => ({name, ty: 'Text' as const, nullable: false})),
+    ...['enabled', 'removed'].map((name) => ({name, ty: 'Bool' as const, nullable: false})),
+    {name: 'source', ty: 'Text', nullable: false},
+    TEXT('plugin_version'),
+    {name: 'description', ty: 'Text', nullable: false},
+    {name: 'capabilities', ty: 'Json', nullable: false},
+    ...['widgets_count', 'layouts_count', 'tools_count', 'skills_count'].map(INT),
+    TEXT('manifest_error'),
+  ],
 };
 
 /**

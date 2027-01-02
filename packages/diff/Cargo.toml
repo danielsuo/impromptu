@@ -32,6 +32,7 @@ name = "diff_host_bin"
 path = "tests/diff_host_bin.rs"
 
 [dependencies]
+base64.workspace = true
 hex.workspace = true
 impromptu_core.workspace = true
 nix.workspace = true
