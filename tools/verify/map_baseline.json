@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "min_operated": {
+    "390x844": 684,
+    "1280x800": 756
+  },
+  "accepted": {},
+  "cli": {
+    "not_run": {
+      "imp state migrate --secrets=transfer": "This build has no encrypted secret transfer; the command refuses with E_SECRET_TRANSFER_UNAVAILABLE.",
+      "imp state migrate --secret-keys": "This build has no encrypted secret transfer; the command refuses with E_SECRET_TRANSFER_UNAVAILABLE.",
+      "imp state migrate --include-provider-auth": "This build has no encrypted secret transfer; the command refuses with E_SECRET_TRANSFER_UNAVAILABLE.",
+      "imp serve state migrate --secrets=transfer": "This build has no encrypted secret transfer; the command refuses with E_SECRET_TRANSFER_UNAVAILABLE.",
+      "imp serve state migrate --secret-keys": "This build has no encrypted secret transfer; the command refuses with E_SECRET_TRANSFER_UNAVAILABLE.",
+      "imp serve state migrate --include-provider-auth": "This build has no encrypted secret transfer; the command refuses with E_SECRET_TRANSFER_UNAVAILABLE.",
+      "imp mcp --scope-id": "Known defect: an MCP server bound to a scope cannot register its own agent record, which lives outside that scope.",
+      "imp mcp --scope-token-env": "Known defect: an MCP server bound to a scope cannot register its own agent record, which lives outside that scope."
+    },
+    "accepted": {
+      "wrong_result|run: imp run -p hi --state ~/work/scoped.db --scope-id proj --scope-token-env ST": "Known defect: the telemetry package needs telemetry.db beside the Store, which a scope-bound Store refuses. Works with telemetry disabled.",
+      "wrong_result|run (serve): imp run -p hi --state ~/work/scoped.db --scope-id proj --scope-token-env ST": "Known defect: the telemetry package needs telemetry.db beside the Store, which a scope-bound Store refuses. Works with telemetry disabled.",
+      "wrong_result|mcp: imp mcp --stdio --name map --endpoint http://127.0.0.1:# --state-token-env PEER_TOK --static-agent --scope-id proj --scope-token-env ST": "Known defect: an MCP server bound to a scope cannot register its own agent record, which lives outside that scope.",
+      "wrong_result|mcp (mcp): imp mcp --stdio --name map --endpoint http://127.0.0.1:# --state-token-env PEER_TOK --static-agent --scope-id proj --scope-token-env ST": "Known defect: an MCP server bound to a scope cannot register its own agent record, which lives outside that scope.",
+      "wrong_result|mcp (serve): imp mcp --stdio --name map --endpoint http://127.0.0.1:# --state-token-env PEER_TOK --static-agent --scope-id proj --scope-token-env ST": "Known defect: an MCP server bound to a scope cannot register its own agent record, which lives outside that scope."
+    }
+  }
+}

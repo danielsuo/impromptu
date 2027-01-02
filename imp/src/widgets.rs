@@ -45,10 +45,6 @@ const UI_PEER_READY_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(clap::Args, Clone, PartialEq, Eq)]
 pub struct UiCliArgs {
-    #[arg(long, hide = true)]
-    pub watch_exe: Option<PathBuf>,
-    #[arg(long, hide = true)]
-    pub reexec_args_json: Option<String>,
     #[command(subcommand)]
     pub command: Option<crate::cli::UiCommand>,
     #[arg(long, default_value = "127.0.0.1", help = "Bind address")]
@@ -152,8 +148,6 @@ impl fmt::Debug for UiCliArgs {
             })
             .collect();
         f.debug_struct("UiCliArgs")
-            .field("watch_exe", &self.watch_exe)
-            .field("reexec_args_json", &self.reexec_args_json)
             .field("command", &self.command)
             .field("bind", &self.bind)
             .field("port", &self.port)
@@ -253,8 +247,6 @@ impl UiCliArgs {
 impl Default for UiCliArgs {
     fn default() -> Self {
         Self {
-            watch_exe: None,
-            reexec_args_json: None,
             command: None,
             bind: "127.0.0.1".into(),
             port: 7700,

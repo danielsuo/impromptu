@@ -78,6 +78,9 @@ pub struct ArmSummary {
     pub mean_flake_index: Option<f64>,
     pub cost_sources: Vec<UsageCostSource>,
     pub metering_sources: Vec<MeteringSource>,
+    /// Trials passed and graded per criterion id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub criteria: BTreeMap<String, (usize, usize)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -356,6 +359,7 @@ fn summarize_arm(
         mean_flake_index: mean_opt(task_map.values().filter_map(|s| s.flake_index)),
         cost_sources,
         metering_sources,
+        criteria: crate::report::count_criteria(valid.iter().map(|t| &t.rec)),
     }
 }
 
@@ -683,6 +687,9 @@ pub fn format_paired_compare_report(rep: &PairedCompareReport) -> String {
             a.metering_sources,
             a.cost_sources,
         );
+        for (id, (p, t)) in &a.criteria {
+            let _ = writeln!(out, "    {id}: {p}/{t}");
+        }
     }
     out.push_str("\nPaired Deltas:\n");
     for c in &rep.comparisons {

@@ -54,6 +54,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use crate::edges::workflow::{is_valid_user_channel_name, parse_user_channel_node, strip_channel_prefix};
 use crate::wake_router_mode::{
     actor_opt_outs, body_str, extract_text, filter_role_candidates,
     is_human_originated_promoted_task, is_human_post_node, is_people_only_message,
@@ -662,6 +663,23 @@ impl WakeRouter {
         for sub in subscribers {
             for target in resolve_actor_ref(&sub, sf).await? {
                 out.push(ctx.wake(target, "subscription", CandidateOrigin::Subscription));
+            }
+        }
+        // Only for new posts and tasks: a rename rewrites every message in the channel.
+        if event_version <= 1
+            && !has_tag(&node.tags, "channel")
+            && scopes.iter().any(|s| s.starts_with("channel:"))
+        {
+            if let Some(channel) = resolve_user_channel(&node, sf).await? {
+                let mut own_scopes: Vec<String> =
+                    scopes.iter().filter(|s| !s.starts_with("channel:")).cloned().collect();
+                own_scopes.push(channel.id.clone());
+                let own = CandidateCtx { scopes: &own_scopes, ..ctx };
+                for sub in user_channel_followers(&channel, sf).await? {
+                    for target in resolve_actor_ref(&sub, sf).await? {
+                        out.push(own.wake(target, "subscription", CandidateOrigin::Subscription));
+                    }
+                }
             }
         }
 
@@ -1966,6 +1984,66 @@ fn parse_channel_routing(channel_node: &Node) -> Result<ChannelRoutingConfig, St
         }
     }
     Ok(cfg)
+}
+
+/// Body key listing a renamed channel's earlier names as `{ "name", "until_ms" }`, newest last.
+pub const CHANNEL_PREVIOUS_NAMES: &str = "previous_names";
+
+/// Returns the live user-created channel `node` was posted in, inheriting from its thread root or
+/// parent. `scopes` can't tell: it folds every user-created channel into `channel:main`.
+async fn resolve_user_channel(node: &Node, sf: &StateFn) -> Result<Option<Node>, String> {
+    let named = |n: &Node| {
+        body_str(&n.body, "channel")
+            .into_iter()
+            .chain(n.tags.iter().filter_map(|t| strip_prefix_ci(t, "channel:")))
+            .map(strip_channel_prefix)
+            .next()
+    };
+    let mut name = named(node);
+    for key in ["thread_id", "parent_id"] {
+        if name.is_some() {
+            break;
+        }
+        if let Some(id) = body_str(&node.body, key).and_then(normalize_scope) {
+            name = read_node(sf, &id).await?.filter(|n| !n.deleted).and_then(|n| named(&n));
+        }
+    }
+    let Some(name) = name.filter(|n| is_valid_user_channel_name(n)) else {
+        return Ok(None);
+    };
+    let channel = read_node(sf, &format!("channel:{name}")).await?;
+    Ok(channel.filter(|n| parse_user_channel_node(n).is_some()))
+}
+
+/// Returns who follows the user-created `channel`, including under its earlier names: only an agent
+/// may move its own `subscribes` edge, so a rename leaves it on the old name. If an earlier name is
+/// in use again, edges made after the rename belong to that newer channel.
+async fn user_channel_followers(
+    channel: &Node,
+    sf: &StateFn,
+) -> Result<BTreeSet<String>, String> {
+    let current =
+        read_edges(sf, &format!("edges?dst=node:{}&kind={EDGE_SUBSCRIBES}", channel.id)).await?;
+    let mut followers: BTreeSet<String> = current.into_iter().map(|e| e.src).collect();
+    let previous = channel.body.get(CHANNEL_PREVIOUS_NAMES).and_then(Value::as_array);
+    for prev in previous.into_iter().flatten() {
+        let Some(name) = prev
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| is_valid_user_channel_name(n))
+        else {
+            continue;
+        };
+        let old = format!("channel:{name}");
+        let until = prev.get("until_ms").and_then(Value::as_i64).unwrap_or(0);
+        let reused = read_node(sf, &old).await?.is_some_and(|n| !n.deleted);
+        for e in read_edges(sf, &format!("edges?dst=node:{old}&kind={EDGE_SUBSCRIBES}")).await? {
+            if !reused || e.created_at <= until {
+                followers.insert(e.src);
+            }
+        }
+    }
+    Ok(followers)
 }
 
 async fn resolve_channel_human_post_targets(

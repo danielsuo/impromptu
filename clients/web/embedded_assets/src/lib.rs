@@ -237,6 +237,7 @@ mod tests {
                 "ui/dist/flywheel_multi_space.js",
                 "ui/dist/flywheel_offline.js",
                 "ui/dist/flywheel_render.js",
+                "ui/dist/flywheel_writes.js",
                 "ui/dist/index.js",
                 "ui/flywheel.css",
                 "ui/glance.view.json",
@@ -267,7 +268,7 @@ mod tests {
         );
 
         let swarm_keys: Vec<&str> = SWARM_PACK.iter().map(|(k, _)| *k).collect();
-        assert_eq!(swarm_keys.len(), 54, "expected plugin.toml + 53 swarm UI assets");
+        assert_eq!(swarm_keys.len(), 56, "expected plugin.toml + 55 swarm UI assets");
         for required in [
             "plugin.toml",
             "ui/dist/activity_preview.css",

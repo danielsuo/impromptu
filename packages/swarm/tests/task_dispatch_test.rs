@@ -5678,6 +5678,49 @@ fn seed_ledger(store: &Store, principal: &str, ledger: &DispatchLedger) {
 
 
 
+#[test]
+fn published_role_pools_follow_the_config_and_hide_command_arguments() {
+    use impromptu_swarm::publish_role_pools;
+    let root = TempDir::new().unwrap();
+    let cfg = root.path().join("swarm.toml");
+    let write = |enabled: bool, pools: &str| {
+        std::fs::write(&cfg, format!("[swarm.task_dispatch]\nenabled = {enabled}\n{pools}")).unwrap()
+    };
+    let auditor = "[swarm.pools.auditor]\nlifecycle = \"oneshot\"\nscope = \"thread\"\ncommand = [\"/bin/audit\", \"--token\", \"s3cret\"]\n";
+    let store = open_memory_store_with_swarm();
+    let lead = Caller::new("agent:lead");
+    let publish = || publish_role_pools(&store, &lead, Some(&cfg), Some("agent:lead"), 20_000).unwrap();
+    let read = || store.node_get("state:agent:lead:swarm.role_pools").unwrap();
+    let roles = || -> Vec<String> {
+        let node = read().unwrap();
+        let pools = node.body["pools"].as_array().unwrap().clone();
+        pools.iter().map(|p| p["role"].as_str().unwrap().to_string()).collect()
+    };
+
+    write(false, auditor);
+    assert!(!publish(), "nothing to publish while dispatch is off");
+    assert!(read().is_none());
+
+    write(true, auditor);
+    assert!(publish());
+    assert!(!publish(), "an unchanged snapshot is not written again");
+    assert!(roles().contains(&"auditor".to_string()));
+    let node = read().unwrap();
+    assert_eq!(node.body["enabled"], json!(true));
+    assert!(node.tags.contains(&"role_pools".to_string()));
+    let text = node.body.to_string();
+    assert!(text.contains("/bin/audit") && !text.contains("s3cret"), "{text}");
+
+    write(true, "[swarm.pools.worker]\nlifecycle = \"scoped\"\n");
+    assert!(publish());
+    assert!(!roles().contains(&"auditor".to_string()), "a removed pool leaves no row");
+
+    write(false, auditor);
+    assert!(publish(), "turning dispatch off clears the earlier pools");
+    assert_eq!(read().unwrap().body["enabled"], json!(false));
+    assert!(roles().is_empty());
+}
+
 #[tokio::test]
 async fn external_pause_hard_stops_all_lanes_including_layered_over_canary_circuit_and_snapshot() {
     use impromptu_swarm::{read_role_pools_snapshot, RolePoolsSnapshot};
@@ -16120,4 +16163,102 @@ async fn store_and_human_owned_tasks_dispatch_park_unblock_stop_resume_and_close
     assert_eq!(base_store.node_get("t-store-lease").unwrap().unwrap().owner, STORE_PRINCIPAL);
 
     spawn.handle().shutdown_all().await;
+}
+
+fn put_message(store: &Store, author: &str, id: &str, body: Value) {
+    store
+        .node_put(
+            &Caller::new(author),
+            NodePutReq {
+                id: Some(id.into()),
+                tags: vec!["message".into()],
+                body,
+                expected_version: None,
+            },
+        )
+        .unwrap();
+}
+
+fn move_task(store: &Store, caller: &str, id: &str, status: &str) {
+    let n = store.node_get(id).unwrap().unwrap();
+    let mut tags: Vec<String> =
+        n.tags.iter().filter(|t| !t.starts_with("status:")).cloned().collect();
+    tags.push(format!("status:{status}"));
+    let mut body = n.body.clone();
+    body["status"] = json!(status);
+    store
+        .node_put(
+            &Caller::new(caller),
+            NodePutReq { id: Some(id.into()), tags, body, expected_version: None },
+        )
+        .unwrap();
+}
+
+fn honest_loop_cfg(workspace: Option<SpawnWorkspace>) -> TaskDispatchConfig {
+    let mut cfg = TaskDispatchConfig {
+        enabled: true,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: workspace,
+        ..TaskDispatchConfig::default()
+    };
+    cfg.pools.insert(
+        "reviewer".into(),
+        impromptu_swarm::RolePoolConfig {
+            binding: impromptu_swarm::PoolBinding::TaskReview,
+            target_scheme: Some("mock".into()),
+            ..Default::default()
+        },
+    );
+    cfg
+}
+
+/// The worker and the reviewer both see what the person wrote, unedited and in full, and never
+/// another agent's message passed off as the person's.
+#[tokio::test]
+async fn original_request_reaches_worker_and_reviewer_verbatim() {
+    let root = TempDir::new().unwrap();
+    let store = open_memory_store_with_swarm();
+    let (spawn, _bridge, remote, _ctx) = build_supervisor(store.clone(), &root, false);
+    let ask = "the login thing  feels slow\n  on my phone, not the laptop";
+    put_message(&store, "human:owner", "msg-root", json!({ "body": ask }));
+    put_message(
+        &store,
+        "human:owner",
+        "msg-yes",
+        json!({ "body": "yes, do that", "thread_id": "msg-root", "parent_id": "msg-root" }),
+    );
+    put_message(
+        &store,
+        "agent:lead",
+        "msg-agent",
+        json!({ "body": "AGENT_TEXT", "author": "human:owner" }),
+    );
+    put_task(&store, "t-a", "todo", 1, &[], json!({ "origin_message_id": "msg-yes", "file_scopes": ["a/**"] }));
+    put_task(&store, "t-b", "todo", 2, &[], json!({ "origin_message_id": "msg-agent", "file_scopes": ["b/**"] }));
+
+    let dispatcher =
+        TaskDispatcher::new(store.clone(), spawn.handle(), honest_loop_cfg(None)).unwrap();
+    let rep = dispatcher.run_once().await.unwrap();
+    assert!(!rep.dispatched.is_empty(), "{rep:?}");
+    let prompt_for = |needle: &str| {
+        remote
+            .spawned
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s.prompt.clone())
+            .find(|p| p.contains(needle))
+    };
+    let worker = prompt_for("Execute Impromptu task `t-a`").expect("t-a worker");
+    assert!(worker.contains(ask), "{worker}");
+    assert!(worker.contains("yes, do that"), "{worker}");
+    assert!(worker.find(ask) < worker.find("Execute t-a"), "the person's words come first");
+
+    move_task(&store, "lead", "t-a", "in_review");
+    dispatcher.run_once().await.unwrap();
+    let review = prompt_for("for task `t-a`").expect("t-a reviewer");
+    assert!(review.contains(ask) && review.contains("yes, do that"), "{review}");
+
+    let other = prompt_for("Execute Impromptu task `t-b`").expect("t-b worker");
+    assert!(!other.contains("AGENT_TEXT"), "an agent's message is not the person's: {other}");
 }

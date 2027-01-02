@@ -1206,7 +1206,7 @@ export async function swarmDirectFetch(
     }
     if (path === '/api/roles/pools') {
       const [pRes, sRes] = await Promise.all([
-        v1QueryNodes(client, ds, ['role_pool'], sig, 200, fx),
+        v1QueryNodes(client, ds, ['role_pools'], sig, 20, fx),
         v1ReadNode(client, ds, 'policy:swarm.pool.stopped', sig, fx),
       ]);
       if (!pRes.resp.ok) return jsonResp(pRes.resp.status, pRes.data);
@@ -1215,15 +1215,21 @@ export async function swarmDirectFetch(
       const meta: SwarmCompositeEtagMeta = stopDenied
         ? { etag: null, headers: { 'cache-control': 'private, no-store' } }
         : await deriveSwarmCompositeMeta('roles/pools', {}, ds.storeId, [pRes.resps, [sRes.resp]]);
-      return respondWithCompositeEtag(inm, meta, () => ({
-        ok: true,
-        pools: pRes.nodes.map((n) => ({
-          role: dsStrOf(n.body['role'], n.id),
-          lifecycle: dsStrOf(n.body['lifecycle'], 'scoped'),
-          ...n.body,
-        })),
-        stopped: stopDenied ? {} : (sRes.node?.body ?? {}),
-      }));
+      return respondWithCompositeEtag(inm, meta, () => {
+        // The lead publishes one snapshot; a stop or resume shows at once, before it republishes.
+        const snap = pRes.nodes.filter((n) => Array.isArray(n.body['pools'])).sort((a, b) => b.updated_at - a.updated_at)[0]?.body;
+        const stops = dsIsRec(sRes.node?.body['stopped']) ? sRes.node.body['stopped'] : {};
+        return {
+          enabled: false,
+          ...snap,
+          ok: true,
+          stopped: stops,
+          pools: (Array.isArray(snap?.['pools']) ? snap['pools'] : []).filter(dsIsRec).map((p) => {
+            const off = dsStrOf(p['role'], '') in stops;
+            return stopDenied || off === (p['stopped'] === true) ? p : { ...p, stopped: off, paused: off || snap?.['paused'] === true };
+          }),
+        };
+      });
     }
     if (path === '/api/models/catalog') {
       const [mRes, rRes, sRes] = await Promise.all([

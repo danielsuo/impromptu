@@ -181,7 +181,7 @@
     }
 
     :scope[data-copied]:not([loading]) > :not([data-part='overlay']) {
-      visibility: hidden;
+      opacity: 0;
     }
 
     :scope:where([loading], [data-copied]) > [data-part='overlay'] {
@@ -199,7 +199,7 @@
     }
 
     :scope[loading][data-loading-shown] > :not([data-part='overlay']) {
-      visibility: hidden;
+      opacity: 0;
     }
 
     :scope[loading][data-loading-shown] [data-part='spinner'] {
@@ -227,12 +227,12 @@
 
     @media (prefers-reduced-motion: reduce) {
       :root:not([data-motion='full']) :scope[loading] { color: transparent; }
-      :root:not([data-motion='full']) :scope[loading] > :not([data-part='overlay']) { visibility: hidden; }
+      :root:not([data-motion='full']) :scope[loading] > :not([data-part='overlay']) { opacity: 0; }
       :root:not([data-motion='full']) :scope[loading] [data-part='spinner'] { animation: none; opacity: 1; }
     }
 
     :root:is([data-motion='reduce'], [data-motion='reduced']) :scope[loading] { color: transparent; }
-    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope[loading] > :not([data-part='overlay']) { visibility: hidden; }
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope[loading] > :not([data-part='overlay']) { opacity: 0; }
     :root:is([data-motion='reduce'], [data-motion='reduced']) :scope[loading] [data-part='spinner'] { animation: none; opacity: 1; }
 
     @media (any-pointer: coarse) {

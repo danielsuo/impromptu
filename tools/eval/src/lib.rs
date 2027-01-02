@@ -394,6 +394,9 @@ pub struct CandidateReport {
     pub mean_tokens_cached: Option<f64>,
     pub mean_tokens_out: Option<f64>,
     pub mean_cost_usd: Option<f64>,
+    /// Trials passed and graded per criterion id, for graders that report named criteria.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub criteria: BTreeMap<String, (usize, usize)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -1236,7 +1236,8 @@ async fn run_candidate_and_grade(
         for (k, v) in &task.verifier_env {
             g_env.insert(k.clone(), v.clone());
         }
-        g_env.insert("TEST_DIR".into(), task.task_dir.join("tests").display().to_string());
+        let tests_dir = abs_path(&task.task_dir)?.join("tests");
+        g_env.insert("TEST_DIR".into(), tests_dir.display().to_string());
         g_env.insert("LOGS_DIR".into(), logs_dir.clone());
         g_env.insert("HARBOR_LOGS_DIR".into(), logs_dir);
         g_env.insert("VERIFIER_LOGS_DIR".into(), vdir_str.clone());
@@ -1342,6 +1343,10 @@ async fn run_trial(
     run_trial_with_driver(ctx, task, cand, trial, &TrialDriver::Shell, TrialMeta::default()).await
 }
 
+fn abs_path(p: &Path) -> Result<PathBuf, String> {
+    std::path::absolute(p).map_err(|e| format!("resolve {}: {e}", p.display()))
+}
+
 async fn run_trial_with_driver(
     ctx: &TrialCtx,
     task: &Task,
@@ -1351,8 +1356,10 @@ async fn run_trial_with_driver(
     meta: TrialMeta,
 ) -> Result<EvalRecord, String> {
     let wd_guard = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
-    let (wd, dir) =
-        (wd_guard.path(), ctx.artifacts_root.join(&task.id).join(format!("{}_t{trial}", cand.id)));
+    let wd = wd_guard.path();
+    let rec_dir = ctx.artifacts_root.join(&task.id).join(format!("{}_t{trial}", cand.id));
+    // Stages run with `cwd = wd`, so every path handed to them must be absolute.
+    let (dir, task_dir) = (abs_path(&rec_dir)?, abs_path(&task.task_dir)?);
     fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     fs::write(dir.join("prompt.txt"), &task.prompt)
         .map_err(|e| format!("write prompt.txt: {e}"))?;
@@ -1366,7 +1373,7 @@ async fn run_trial_with_driver(
     for (k, v) in [
         ("EVAL_RUN_ID", ctx.run_id.as_str()),
         ("EVAL_WORKDIR", &wd.display().to_string()),
-        ("EVAL_TASK_DIR", &task.task_dir.display().to_string()),
+        ("EVAL_TASK_DIR", &task_dir.display().to_string()),
         ("EVAL_TASK_ID", &task.id),
         ("EVAL_TASK_KIND", task.kind.as_str()),
         ("EVAL_CANDIDATE_ID", &cand.id),
@@ -1383,7 +1390,7 @@ async fn run_trial_with_driver(
         candidate_id: cand.id.clone(),
         trial,
         setup_ok: true,
-        artifact_dir: dirs,
+        artifact_dir: rec_dir.display().to_string(),
         task_hash: meta.task_hash.or_else(|| task.task_hash.clone()),
         split: meta.split.or(task.split),
         model_id: meta.model_id,

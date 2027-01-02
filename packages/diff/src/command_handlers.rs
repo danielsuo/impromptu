@@ -9,6 +9,7 @@
 //! - Verify server-stamped `StoreEvent` provenance for `cmd.owner` and active Store Owner
 //!   + `DoorClass::OneWay` + `op` + `params_sha256` human approval pinning on `diff.revert`.
 
+use crate::browse::{self, PendingResults, RecentSnapshots};
 use crate::engine::{DiffEngine, DiffError};
 use crate::local_io::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
 use crate::patch::{parse_unified_diff_with_meta, ParseLimits, UnifiedDiffMeta};
@@ -26,7 +27,7 @@ use impromptu_core::state::{
     E_HANDLER_FAILED, E_INVALID_COMMAND,
 };
 use impromptu_core::tool::DoorClass;
-use impromptu_core::RefFut;
+use impromptu_core::{Func, RefFut};
 use serde_json::{json, Map, Value};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -46,7 +47,7 @@ const MAX_PORCELAIN_ENTRIES: usize = 2000;
 const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Host runtime configuration for `diff.*` [`CommandHandler`]s.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DiffCommandRuntime {
     pub config: DiffConfig,
     /// Optional allow-list of workspace root directories. When non-empty, any
@@ -54,6 +55,10 @@ pub struct DiffCommandRuntime {
     pub allowed_workspace_roots: Vec<PathBuf>,
     pub git_bin: PathBuf,
     pub command_timeout: Duration,
+    /// In-process `diff_provider/*` functions serving `git:` refs (empty when none is linked).
+    pub provider_funcs: Vec<Func>,
+    pub(crate) recent: Arc<RecentSnapshots>,
+    pub(crate) pending: Arc<PendingResults>,
 }
 
 impl Default for DiffCommandRuntime {
@@ -63,6 +68,9 @@ impl Default for DiffCommandRuntime {
             allowed_workspace_roots: Vec::new(),
             git_bin: PathBuf::from("git"),
             command_timeout: DEFAULT_GIT_TIMEOUT,
+            provider_funcs: Vec::new(),
+            recent: Arc::default(),
+            pending: Arc::default(),
         }
     }
 }
@@ -79,13 +87,18 @@ impl DiffCommandRuntime {
         self.allowed_workspace_roots = roots;
         self
     }
+
+    pub fn with_provider_funcs(mut self, funcs: Vec<Func>) -> Self {
+        self.provider_funcs = funcs;
+        self
+    }
 }
 
-fn err_invalid(msg: impl Into<String>) -> AgentCommandError {
+pub(crate) fn err_invalid(msg: impl Into<String>) -> AgentCommandError {
     AgentCommandError::new(E_INVALID_COMMAND, msg)
 }
 
-fn err_failed(msg: impl Into<String>) -> AgentCommandError {
+pub(crate) fn err_failed(msg: impl Into<String>) -> AgentCommandError {
     AgentCommandError::new(E_HANDLER_FAILED, msg)
 }
 
@@ -93,7 +106,7 @@ fn err_approval(msg: impl Into<String>) -> AgentCommandError {
     AgentCommandError::new(E_APPROVAL_REQUIRED, msg)
 }
 
-fn map_diff_err(err: DiffError) -> AgentCommandError {
+pub(crate) fn map_diff_err(err: DiffError) -> AgentCommandError {
     match err {
         DiffError::Invalid(m) => err_invalid(m),
         DiffError::Forbidden(m) => err_approval(m),
@@ -101,7 +114,7 @@ fn map_diff_err(err: DiffError) -> AgentCommandError {
     }
 }
 
-async fn run_cmd_blocking<T, F>(f: F) -> Result<T, AgentCommandError>
+pub(crate) async fn run_cmd_blocking<T, F>(f: F) -> Result<T, AgentCommandError>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, AgentCommandError> + Send + 'static,
@@ -111,7 +124,18 @@ where
         .map_err(|e| err_failed(format!("diff command worker join: {e}")))?
 }
 
-fn parse_params_object(params: &Value) -> Result<&Map<String, Value>, AgentCommandError> {
+/// Engine for one command. An agent's Store session may only commit as that agent, so writes asked
+/// for by a (verified) person go through it while authorship stays with the person.
+pub(crate) fn command_engine(ctx: &CommandContext, store: &Arc<dyn StoreBackend>) -> DiffEngine {
+    let engine = DiffEngine::new(Arc::clone(store));
+    if store.is_remote_rpc() {
+        engine.with_committer(Caller::new(&ctx.agent_principal))
+    } else {
+        engine
+    }
+}
+
+pub(crate) fn parse_params_object(params: &Value) -> Result<&Map<String, Value>, AgentCommandError> {
     params
         .as_object()
         .ok_or_else(|| err_invalid("command params must be a JSON object"))
@@ -167,7 +191,7 @@ fn req_rel_paths(
 /// (preventing peer `agent:*` spoofing or claim-time tampering), enforces principal revocation
 /// and active Store Owner authorization (plus Owner-pinned approval whenever `door == one_way`),
 /// and returns `(cmd, Caller)` with `cmd.version` normalized to the verified pre-claim version.
-async fn load_and_verify_command_async(
+pub(crate) async fn load_and_verify_command_async(
     ctx: &CommandContext,
     expected_op: &'static str,
     params: &Value,
@@ -211,7 +235,7 @@ fn load_and_verify_command(
 
 /// Validates and canonicalizes `raw_root`, enforcing optional `allowed_workspace_roots`
 /// containment and rejecting relative `..`, `-`-prefixed paths, or control characters.
-fn resolve_workspace_root(
+pub(crate) fn resolve_workspace_root(
     runtime: &DiffCommandRuntime,
     raw_root: &str,
 ) -> Result<PathBuf, AgentCommandError> {
@@ -507,7 +531,7 @@ impl CommandHandler for DiffStatusHandler {
                         .map(|v| usize::try_from(v).unwrap_or(usize::MAX)),
                     cursor: opt_str(obj, "cursor"),
                 };
-                let engine = DiffEngine::new(Arc::clone(&ctx_store));
+                let engine = command_engine(ctx, &ctx_store);
                 let resp = run_cmd_blocking(move || {
                     engine.list(&caller, &list_req).map_err(map_diff_err)
                 })
@@ -626,7 +650,7 @@ impl CommandHandler for DiffShowHandler {
 
             let change_ref = raw_ref.expect("is_live_git_ref checked None");
             let root_str = canon_root.as_ref().map(|p| p.to_string_lossy().into_owned());
-            let engine = DiffEngine::new(Arc::clone(&ctx_store));
+            let engine = command_engine(ctx, &ctx_store);
             if let Some(path) = clean_path {
                 let req = DiffFileReq {
                     store: None,
@@ -723,7 +747,7 @@ impl CommandHandler for DiffCaptureSnapshotHandler {
                 }
             }
 
-            let engine = DiffEngine::new(Arc::clone(&ctx_store));
+            let engine = command_engine(ctx, &ctx_store);
             let req = DiffCaptureReq {
                 store: None,
                 change_ref,
@@ -768,7 +792,7 @@ impl CommandHandler for DiffCommentHandler {
             let (cmd, caller) =
                 load_and_verify_command_async(ctx, OP_DIFF_COMMENT, &params).await?;
             let obj = parse_params_object(&params)?;
-            let engine = DiffEngine::new(Arc::clone(&ctx_store));
+            let engine = command_engine(ctx, &ctx_store);
 
             let action = opt_str(obj, "action").unwrap_or_else(|| {
                 if obj.get("resolved").is_some_and(|v| !v.is_null()) {
@@ -977,7 +1001,7 @@ impl CommandHandler for DiffReviewSubmitHandler {
             }
             let req: DiffSubmitReviewReq = serde_json::from_value(Value::Object(obj))
                 .map_err(|e| err_invalid(format!("invalid diff.review.submit params: {e}")))?;
-            let engine = DiffEngine::new(Arc::clone(&ctx_store));
+            let engine = command_engine(ctx, &ctx_store);
             let cfg = self.runtime.config.clone();
             let resp = run_cmd_blocking(move || {
                 engine.submit_review(&caller, &cfg, &req).map_err(map_diff_err)
@@ -1187,12 +1211,13 @@ impl CommandHandler for DiffRevertHandler {
 }
 
 /// Registers all `diff.*` `CommandHandler`s (`diff.status`, `diff.show`,
-/// `diff.capture_snapshot`, `diff.comment`, `diff.review.submit`, `diff.stage`, `diff.revert`)
-/// on `registry`.
+/// `diff.capture_snapshot`, `diff.comment`, `diff.review.submit`, `diff.stage`, `diff.revert`, and
+/// the Diff page's own commands in `browse`) on `registry`.
 pub fn register_diff_command_handlers(
     registry: &mut dyn CommandHandlerRegistry,
     runtime: Arc<DiffCommandRuntime>,
 ) -> Result<(), String> {
+    browse::register(registry, &runtime)?;
     registry.register(Arc::new(DiffStatusHandler {
         runtime: Arc::clone(&runtime),
     }))?;

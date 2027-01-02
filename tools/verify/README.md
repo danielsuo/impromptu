@@ -244,6 +244,8 @@ Two different numbers come out of it, and they answer different questions:
   control with real input events, and follows menus, dialogs, and panes up to
   `--max-depth`. Each rendered control is traced back to the source line that
   created it, so a control the extractor missed is listed rather than ignored.
+  Computer, Chief of Staff, Diff, Flywheel, and Views are switched on for the
+  run, after checking that a default config leaves them off.
 
 ```sh
 ./tools/verify/map.sh extract --explore --filter tasks --out /tmp/map   # one page
@@ -258,6 +260,27 @@ is missing from the map, or when a finding is not in `accepted`. Findings cover
 dead or covered controls, failed requests, console errors, missing accessible
 names, leaked `undefined`/`NaN`, sideways overflow, and dialogs that ignore
 Escape. Fix a finding before accepting it; an accepted entry needs a reason.
+The `App Map` workflow runs the gate for desktop and phone on every push to
+`main`, every pull request, and nightly.
+
+`--cli` does the same for the command line. The `imp` binary lists its own
+commands (`imp inspect cli --json`), including hidden ones, so a new option is
+in the map as soon as it compiles. Each one is then run for real by the
+scenarios in `map_cli_scenarios.ts`, in throwaway homes with stand-ins for host
+tools such as `systemctl` and `tailscale`, and counts only when the command gave
+the expected result. Every command is also probed with `--help`, an unknown
+option, missing arguments, and bad values.
+
+```sh
+./tools/verify/map.sh --cli --filter pkg --out /tmp/map        # some scenarios
+./tools/verify/map.sh --cli --check --out /tmp/map             # full gate, no browser
+```
+
+It needs `cargo build -p impromptu --bin imp` and `cargo build -p
+impromptu_store --features sqlite --bin impromptu-store`. `cli.md` lists
+findings and anything not run. The gate fails on any item that was never run and
+on any finding, unless `map_baseline.json` names it under `cli.not_run` or
+`cli.accepted` with a reason; entries that no longer apply fail too.
 
 Limits: the run has no agent host, microphone, or native shell, and it cannot
 look inside the sandboxed Computer frame. Agent replies come from fixtures in

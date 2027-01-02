@@ -28,6 +28,10 @@ pub const ASSETS: EmbeddedPluginAssetSlice = &[
         include_bytes!("../../../../../packages/flywheel/ui/dist/flywheel_render.js"),
     ),
     (
+        "ui/dist/flywheel_writes.js",
+        include_bytes!("../../../../../packages/flywheel/ui/dist/flywheel_writes.js"),
+    ),
+    (
         "ui/dist/index.js",
         include_bytes!("../../../../../packages/flywheel/ui/dist/index.js"),
     ),

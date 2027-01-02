@@ -1421,12 +1421,12 @@ category = "package"
 tier = "opt_in_keep"
 status = "implemented"
 priority = 2
-paths = ["tools/eval", "tools/eval/Cargo.toml"]
+paths = ["tools/eval", "tools/eval/Cargo.toml", ".github/workflows/honest-loop.yml"]
 owner_ref = "tools/eval"
 [feature.test_layers]
-l1_unit = ["tools/eval/tests/eval_test.rs", "tools/eval/tests/agency_calibration_test.rs"]
+l1_unit = ["tools/eval/tests/eval_test.rs", "tools/eval/tests/agency_calibration_test.rs", "tools/eval/suites/honest_loop/test_scoring.py"]
 l2_ui = "na"
-l3_e2e = ["tools/eval/tests/eval_test.rs"]
+l3_e2e = ["tools/eval/tests/eval_test.rs", "tools/eval/suites/honest_loop/check.py"]
 
 [[feature]]
 id = "oss.push_relay"
@@ -1552,6 +1552,22 @@ notes = "Runs all frontend and server-backed TS CDP/Chrome suites plus real iOS 
 l1_unit = ["tools/verify/visual_checks_test.py"]
 l2_ui = ["clients/web/tests/surface_crawler_cdp.test.ts", "packages/workbench/ui/tests/omnibox_keyboard_cdp.test.ts", "clients/mobile/tests/zone_a_viewport_cdp.test.ts"]
 l3_e2e = [".github/workflows/visual-checks.yml"]
+
+[[feature]]
+id = "oss.app_map"
+title = "App map that operates every control and gates lost reach"
+surface = "web"
+category = "tool"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [".github/workflows/map.yml", "tools/verify/map.ts", "tools/verify/map_extract.ts", "tools/verify/map_coverage.ts", "tools/verify/map_cdp.ts", "tools/verify/map_explore.ts", "tools/verify/map_store_host.ts", "tools/verify/map_store_seed.ts", "tools/verify/map_cli.ts", "tools/verify/map_cli_scenarios.ts", "tools/verify/map_baseline.json", "imp/src/cli/inspect/tree.rs"]
+owner_ref = "tools/verify"
+notes = "Extracts every view, modal, endpoint, and action, operates the rendered ones against the real server on a throwaway seeded Store, and fails on lost reach, unmapped controls, or new findings. Also lists every imp command and option from the binary, runs each in a throwaway home, and fails on any that was not run."
+[feature.test_layers]
+l1_unit = ["tools/verify/map.test.ts", "tools/verify/map_cli.test.ts"]
+l2_ui = "na"
+l3_e2e = [".github/workflows/map.yml"]
 
 [[feature]]
 id = "oss.agents_skills_specs"

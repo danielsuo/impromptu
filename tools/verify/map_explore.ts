@@ -142,7 +142,11 @@ interface RawElement {
   readonly label: string;
   readonly action: string;
   readonly stacks: readonly string[];
+  /** The form component a rendered part belongs to, e.g. the `<imp-input>` of an `<input>`. */
+  readonly host: {readonly tag: string; readonly stack: string; readonly action: string} | null;
   readonly typable: boolean;
+  readonly expands: boolean;
+  readonly hidden: boolean;
   readonly multiline: boolean;
   readonly disabled: boolean;
   readonly current: boolean;
@@ -181,7 +185,7 @@ export const SEEDED_DETAIL_ROUTES: Readonly<Record<string, readonly string[]>> =
   agents: ['agent=worker-1'],
   brief: ['item=decision:inbox:inb-dec-1'],
   chat: ['channel=main&thread=msg-1'],
-  diff: ['ref=git:HEAD~0'],
+  diff: ['change=git:HEAD~0'],
   quota: ['focus=openai:slot:codex'],
   tasks: ['task=task-1', 'task=task-21', 'tab=explore'],
   views: ['view_id=release-board', 'tab=dashboard'],
@@ -268,6 +272,7 @@ export const EXPLORE_PRELUDE = `(() => {
   const oClick = HTMLElement.prototype.click;
   HTMLInputElement.prototype.click = function() { if (this.type === 'file') { bump(); return; } return oClick.call(this); };
   HTMLInputElement.prototype.showPicker = bump;
+  for (const m of ['showOpenFilePicker', 'showSaveFilePicker', 'showDirectoryPicker']) if (m in window) window[m] = () => { bump(); return Promise.reject(new DOMException('Canceled', 'AbortError')); };
   if (navigator.clipboard) {
     navigator.clipboard.writeText = () => { bump(); return Promise.resolve(); };
     navigator.clipboard.write = () => { bump(); return Promise.resolve(); };
@@ -300,9 +305,11 @@ export const EXPLORE_LIB = `(() => {
     const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0;
   };
   const txt = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
+  // innerText is empty while an offscreen content-visibility block is skipped.
+  const skipped = (el) => Boolean(el.checkVisibility) && !el.checkVisibility({contentVisibilityAuto: true});
   X.label = (el) => {
     const by = txt((el.getAttribute('aria-labelledby') || '').split(/\\s+/).map((i) => i && document.getElementById(i) ? document.getElementById(i).textContent : '').join(' '));
-    return txt(el.getAttribute('aria-label') || by || el.getAttribute('label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('title') ||
+    return txt(el.getAttribute('aria-label') || by || el.getAttribute('label') || el.innerText || (skipped(el) ? el.textContent : '') || el.getAttribute('placeholder') || el.getAttribute('title') ||
       (el.labels && el.labels[0] && el.labels[0].textContent)).slice(0, 80);
   };
   const isCtl = (el, tag, role) => (TAGS.has(tag) && !(tag === 'a' && !el.hasAttribute('href') && !role) && !(tag === 'input' && el.type === 'hidden')) || ROLES.has(role) || (Boolean(el.dataset.action) && !el.querySelector('[data-action]'));
@@ -321,12 +328,13 @@ export const EXPLORE_LIB = `(() => {
       if (host) continue;
       const label = X.label(el);
       const norm = label.replace(/\\d+/g, '#');
-      const key = [tag, role, el.dataset.action || '', el.dataset.part || '', el.id || '', norm].join('|');
+      const key = [tag, role, el.dataset.action || '', el.dataset.part || '', el.dataset.testid || (norm ? '' : (el.id || '').replace(/[a-z0-9]*\\d[a-z0-9]*/gi, '#')), norm].join('|');
       const nth = count.get(key) || 0; count.set(key, nth + 1);
       out.push({el, key, nth, tag, role, label, modal});
     }
     return out;
   };
+  const HOSTS = new Set(['imp-input','imp-textarea','imp-select','imp-switch','imp-checkbox','imp-disclosure','details','imp-tabs','imp-chip','imp-filter-box','imp-composer','imp-omnibox','imp-voice-recorder']);
   const stackOf = (el) => { const e = X.made.get(el); return e ? e.stack : ''; };
   X.capture = () => {
     const errors = X.errors.splice(0), fired = [...X.fired]; X.fired.clear();
@@ -345,18 +353,21 @@ export const EXPLORE_LIB = `(() => {
       const kind = field && field.tagName === 'INPUT' ? field.type : '';
       const disabled = el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true' || Boolean(el.closest('[inert]')) || Boolean(field && field.readOnly);
       let ctx = false; for (let q = el, i = 0; q && i < 8; i++, q = up(q)) if (X.listeners.get(q)?.has('contextmenu')) { ctx = true; break; }
-      return {key, nth, tag, role, label, modal, action: el.dataset.action || '', stacks,
+      let host = null;
+      for (let q = up(el), i = 0; q && i < 8 && !modal; i++, q = up(q)) if (HOSTS.has(q.tagName.toLowerCase())) { host = {tag: q.tagName.toLowerCase(), stack: stackOf(q), action: q.dataset.action || ''}; break; }
+      return {key, nth, tag, role, label, modal, action: el.dataset.action || '', stacks, host,
+        expands: el.hasAttribute('aria-expanded'), hidden: Boolean(el.closest('[aria-hidden="true"]')),
         typable: Boolean(field) && !/^(checkbox|radio|range|file|button|submit|color)$/.test(kind),
         multiline: Boolean(field && field.tagName === 'TEXTAREA'),
         disabled, context: ctx && !field,
-        current: el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-pressed') === 'true' || el.getAttribute('aria-current') !== null && el.getAttribute('aria-current') !== 'false' || (role === 'radio' && el.getAttribute('aria-checked') === 'true') || (el.type === 'radio' && el.checked),
+        current: el.getAttribute('aria-selected') === 'true' || (el.dataset.active ?? 'false') !== 'false' || el.getAttribute('aria-pressed') === 'true' || el.getAttribute('aria-current') !== null && el.getAttribute('aria-current') !== 'false' || (role === 'radio' && el.getAttribute('aria-checked') === 'true') || (el.type === 'radio' && el.checked),
         named: Boolean(label || el.getAttribute('title') || el.closest('[aria-hidden="true"]')), external: tag === 'a' && Boolean(el.href) && new URL(el.href, location.href).origin !== location.origin};
     });
     const st = X.fingerprint();
     return {url: location.search, hash: st, overlays: [...document.querySelectorAll(OVER)].filter((e) => e.matches(':modal,:popover-open') || /fixed|absolute/.test(getComputedStyle(e).position)).length, elements: els, errors, fired,
       widgets: [...new Set(all.filter((e) => e.dataset && (e.dataset.widget || e.dataset.blockKind) && X.vis(e)).map((e) => e.dataset.widget || e.dataset.blockKind))],
       aux: [...new Set(all.filter((e) => e.dataset && e.dataset.auxPage && X.vis(e)).map((e) => e.dataset.auxPage))],
-      bars: all.filter((e) => e.getAttribute('role') === 'tablist' && X.vis(e)).map(stackOf).filter(Boolean),
+      bars: all.filter((e) => e.getAttribute('role') === 'tablist' && X.vis(e)).flatMap((e) => { const out = [stackOf(e)]; for (let q = up(e), i = 0; q && i < 4; i++, q = up(q)) if (q.tagName === 'IMP-TABS') out.push(stackOf(q)); return out; }).filter(Boolean),
       tabs: [...new Set(all.filter((e) => e.getAttribute('role') === 'tab' && X.vis(e)).flatMap((e) => [e.dataset.tabId || '', e.dataset.tab || '', e.dataset.id || '', txt(e.textContent)]).filter(Boolean))],
       leaks: [...leaks], overflow: Math.max(0, document.documentElement.scrollWidth - innerWidth), effects: X.effects};
   };
@@ -376,7 +387,12 @@ export const EXPLORE_LIB = `(() => {
       if ('checked' in el) add(String(el.checked));
       for (const c of el.childNodes) if (c.nodeType === 3) add(c.data);
     }
-    const a = document.activeElement; if (!loose && a && a.matches('input,textarea')) add('F' + (a.id || a.className));
+    let a = document.activeElement; while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+    if (!loose && a && (a.isContentEditable || a.matches('input,textarea'))) add('F' + (a.id || a.className));
+    // A skip link's whole effect is to move focus into the region it names.
+    const skip = loose ? null : document.querySelector('[data-part="skip-link"][href^="#"]');
+    const to = skip && document.getElementById(skip.getAttribute('href').slice(1));
+    if (to && to.contains(document.activeElement)) add('M');
     return String(h);
   };
   X.locate = async (key, nth) => {
@@ -404,7 +420,8 @@ export const EXPLORE_LIB = `(() => {
       if (n && (owns(n) || el.labels && [...el.labels].some((l) => l.contains(n)))) return {x, y, cover: ''};
       if (n && !cover) cover = n.tagName.toLowerCase() + '.' + [...n.classList].join('.');
     }
-    return {x: -1, y: -1, cover: cover || 'outside the viewport'};
+    const inside = pts.find(([x, y]) => x >= 0 && y >= 0 && x < innerWidth && y < innerHeight);
+    return {x: inside ? inside[0] : -1, y: inside ? inside[1] : -1, cover: cover || 'outside the viewport'};
   };
   X.settle = async (max) => {
     let last = performance.now(); const t0 = last;
@@ -638,21 +655,25 @@ export async function runExplore(opts: ExploreOptions): Promise<ExploreReport> {
     const own = opts.map.views.filter((v) => v.subtype === 'page' && v.package === a.package);
     const page = own.find((v) => a.action_name?.includes(v.name)) ?? own[0];
     const name = page?.name ?? 'tasks';
-    return `view=${name}${a.package === 'diff' ? '&ref=git:HEAD~0' : ''}`;
+    return `view=${name}${a.package === 'diff' ? '&change=git:HEAD~0' : ''}`;
   };
   for (const a of opts.map.actions) {
-    const route = pageOf(a);
     const vp = opts.viewports[0];
-    if (!vp || vp.mobile || (filterTerms.length > 0 && !filterTerms.some((t) => route.includes(t)))) continue;
-    if (a.subtype === 'shortcut' && a.chord) {
-      queue.push({route, vp, path: [], step: {op: 'chord', key: '', nth: 0, label: a.chord, text: a.id}});
-    } else if (a.subtype === 'command') {
-      queue.push({route, vp, path: [], step: {op: 'command', key: '', nth: 0, label: a.action_name ?? a.label, text: a.id}});
+    if (!vp || vp.mobile) continue;
+    // Opening a page has no effect from that page, so try each from another too.
+    const own = pageOf(a);
+    for (const route of [own, own === 'view=settings' ? 'view=tasks' : 'view=settings']) {
+      if (filterTerms.length > 0 && !filterTerms.some((t) => route.includes(t))) continue;
+      if (a.subtype === 'shortcut' && a.chord) {
+        queue.push({route, vp, path: [], step: {op: 'chord', key: '', nth: 0, label: a.chord, text: a.id}});
+      } else if (a.subtype === 'command') {
+        queue.push({route, vp, path: [], step: {op: 'command', key: '', nth: 0, label: a.action_name ?? a.label, text: a.id}});
+      }
     }
   }
 
   const resolveEl = (el: RawElement): {ids: string[]; site: string} => {
-    const cacheKey = `${el.tag}|${el.action}|${el.stacks.join('\n')}`;
+    const cacheKey = `${el.tag}|${el.action}|${el.stacks.join('\n')}|${el.host?.stack ?? ''}`;
     const hit = attributed.get(cacheKey);
     if (hit) return hit;
     const ids = new Set<string>();
@@ -662,6 +683,7 @@ export async function runExplore(opts: ExploreOptions): Promise<ExploreReport> {
       if (!site && fr[0]) site = fr[0];
       for (const id of attributeFrames(fr, el, sites, opts.map.actions)) ids.add(id);
     }
+    if (el.host) for (const id of attributeFrames(tracer.frames(el.host.stack), {tag: el.host.tag, action: el.host.action, modal: false}, sites, opts.map.actions)) ids.add(id);
     const res = {ids: [...ids], site};
     attributed.set(cacheKey, res);
     return res;
@@ -705,19 +727,20 @@ export async function runExplore(opts: ExploreOptions): Promise<ExploreReport> {
     for (const el of st.elements) {
       const {ids, site} = resolveEl(el);
       for (const id of ids) mark(id, 'seen');
-      if (ids.length === 0 && site && !el.modal && !/\/components\//.test(site)) {
-        const k = `${site}|${el.tag}`;
-        if (!unmapped.has(k)) unmapped.set(k, {source: site, tag: el.tag, label: el.label, route: task.route, frames: el.stacks.flatMap((x) => tracer.frames(x)).slice(0, 4)});
+      // A control without any source line would otherwise vanish from the report.
+      if (ids.length === 0 && !el.modal && !/\/components\//.test(site)) {
+        const k = `${site || `untraced ${el.key}`}|${el.tag}`;
+        if (!unmapped.has(k)) unmapped.set(k, {source: site || 'untraced', tag: el.tag, label: el.label, route: task.route, frames: el.stacks.flatMap((x) => tracer.frames(x)).slice(0, 4)});
       }
       if (!el.modal && !el.named) {
         addFinding({code: 'missing_name', ...where, detail: `${el.tag} ${el.action || el.role}`, source: site});
       }
-      if (el.modal || el.disabled) continue;
+      if (el.modal || el.disabled || el.hidden) continue;
       const base = `${task.vp.name}|${ids.join(',') || el.key}|${el.tag}|${el.role}|${el.action}`;
       const sig = `${base}|${el.key}`;
       if (scheduled.has(sig)) continue;
       // List rows repeat one behavior; menus and tabs differ by label.
-      const cap = el.action || el.role === 'option' ? 3 : 10;
+      const cap = el.expands || el.role === 'tab' ? 16 : el.action || el.role === 'option' ? 3 : 10;
       const n = perBase.get(base) ?? 0;
       if (n >= cap) continue;
       if (path.length >= maxDepth) {
@@ -852,6 +875,7 @@ export async function runExplore(opts: ExploreOptions): Promise<ExploreReport> {
         await c.eval(`(async () => { const X = window.__impExplore; for (const end = performance.now() + 3000; performance.now() < end;) { if (![...document.querySelectorAll('imp-skeleton,imp-spinner,[aria-busy="true"],[data-state="skeleton"],[data-load-state="skeleton"]')].some(X.vis)) break; await new Promise((r) => setTimeout(r, 60)); } await X.settle(600); })()`);
         spent.load += performance.now() - t1;
       };
+      let coveredBy = '';
       const perform = async (s: ExploreStep, mobile: boolean): Promise<string> => {
         if (s.op === 'chord') {
           await c.eval('document.activeElement?.blur?.()');
@@ -868,19 +892,29 @@ export async function runExplore(opts: ExploreOptions): Promise<ExploreReport> {
           `window.__impExplore.locate(${JSON.stringify(s.key)}, ${s.nth})`,
         );
         if (!at) return 'missing';
-        const {x, y} = at;
         if (at.cover && /^skip to/i.test(s.label)) {
           // Skip links only surface on focus, for keyboard users.
           await c.eval(`(() => { const X = window.__impExplore; (X.controls().find((n) => n.key === ${JSON.stringify(s.key)}))?.el.focus(); })()`);
           await pressChord(c, 'Enter');
           return '';
         }
-        if (at.cover) return `covered by ${at.cover}`;
+        coveredBy = '';
+        let hit = at;
+        if (at.cover && at.x >= 0 && !mobile) {
+          // Row actions may only surface while the pointer is over the row.
+          await c.send('Input.dispatchMouseEvent', {type: 'mouseMoved', x: at.x, y: at.y});
+          await settle(500);
+          hit = (await c.eval<typeof at>(`window.__impExplore.locate(${JSON.stringify(s.key)}, ${s.nth})`)) ?? at;
+        }
+        if (hit.cover && hit.x < 0) return `covered by ${hit.cover}`;
+        // Press anyway, as a person would: a cover that forwards the press is fine.
+        coveredBy = hit.cover;
         if (s.key.split('|')[1] === 'slider') {
           await c.eval(`(() => { const X = window.__impExplore; (X.controls().find((n) => n.key === ${JSON.stringify(s.key)}))?.el.focus(); })()`);
           await pressChord(c, 'ArrowUp');
           return '';
         }
+        const {x, y} = hit;
         if (mobile && s.op !== 'context') {
           await c.send('Input.dispatchTouchEvent', {type: 'touchStart', touchPoints: [{x, y}]});
           await c.send('Input.dispatchTouchEvent', {type: 'touchEnd', touchPoints: []});
@@ -947,6 +981,7 @@ export async function runExplore(opts: ExploreOptions): Promise<ExploreReport> {
         }
         const before = await capture();
         const beforeUrl = await c.eval<string>('location.href');
+        const beforeLen = await c.eval<number>('history.length');
         const target = before.elements.find((e) => e.key === s.key && e.nth === s.nth);
         absorb(task, task.path, {...before, elements: before.elements.filter((e) => e.modal)});
         const err = await perform(s, task.vp.mobile);
@@ -977,12 +1012,19 @@ export async function runExplore(opts: ExploreOptions): Promise<ExploreReport> {
             }
           }
         }
-        const changed = navigated || after.hash !== before.hash || after.effects !== before.effects;
+        let changed = navigated || after.hash !== before.hash || after.effects !== before.effects;
+        if (!changed && s.op === 'click') {
+          // Some effects, such as a toast, only show after a slow read.
+          await new Promise((r) => setTimeout(r, 1200));
+          changed = (await c.eval<string>('window.__impExplore.fingerprint()').catch(() => '')) !== before.hash;
+        }
         if (s.op === 'chord' || s.op === 'command') {
           if (changed) mark(s.text!, 'exercised');
-        } else if (!changed && s.op === 'click' && !target?.current) {
+        } else if (!changed && s.op === 'click' && !target?.current && s.key.split('|')[1] !== 'slider') {
+          // A click on a slider already at its end rightly changes nothing.
           addFinding({
-            code: 'dead_control', ...where, path: path.map(stepText), detail: s.label,
+            code: coveredBy ? 'covered_control' : 'dead_control', ...where, path: path.map(stepText),
+            detail: coveredBy ? `${s.label}: covered by ${coveredBy}` : s.label,
             ...(task.source ? {source: task.source} : {}),
           });
         }
@@ -990,8 +1032,9 @@ export async function runExplore(opts: ExploreOptions): Promise<ExploreReport> {
         drainApi(path);
         const opened = after.overlays > before.overlays;
         if (fresh > 2 || opened || after.leaks.length > before.leaks.length) await shoot(task, path);
+        const had = new Set(before.elements.filter((e) => e.modal).map((e) => e.key));
+        for (const m of after.elements) if (m.modal && !had.has(m.key)) for (const id of resolveEl(m).ids) mark(id, 'exercised');
         if (opened) {
-          for (const m of after.elements) if (m.modal) for (const id of resolveEl(m).ids) mark(id, 'exercised');
           await pressChord(c, 'Escape');
           await settle(900);
           const left = await c.eval<number>('window.__impExplore.capture().overlays').catch(() => 0);
@@ -1006,7 +1049,8 @@ export async function runExplore(opts: ExploreOptions): Promise<ExploreReport> {
         let back = await print();
         // Undo in place when that restores the exact state: a reload is slower.
         if (back !== baseHash && !navigated && !h.dirty()) {
-          if (await c.eval<boolean>(`location.href !== ${JSON.stringify(beforeUrl)}`)) await c.eval('history.back()');
+          if ((await c.eval<number>('history.length')) > beforeLen) await c.eval('history.back()');
+          else if (await c.eval<boolean>(`location.href !== ${JSON.stringify(beforeUrl)}`)) back = '';
           else if (s.op === 'click') await perform(s, task.vp.mobile).catch(() => '');
           else await c.eval('document.activeElement?.blur?.()');
           await settle(900);
@@ -1119,7 +1163,7 @@ export interface ExploreBaseline {
 export function findingKey(f: ExploreFinding): string {
   const page = /^view=([^&]+)/.exec(f.route)?.[1] ?? f.route;
   const file = (f.source ?? '').replace(/:\d+$/, '');
-  return `${f.code}|${page}|${file}|${f.detail.split('\n')[0]!.replace(/\d+/g, '#').slice(0, 120)}`;
+  return `${f.code}|${page}|${file}|${f.detail.split('\n')[0]!.replace(/(returned )?\d+/g, (m, status?: string) => (status ? m : '#')).slice(0, 120)}`;
 }
 
 /** Lists every way a run falls short of the committed baseline. */
@@ -1130,6 +1174,8 @@ export function checkExplore(r: ExploreReport, base: ExploreBaseline): string[] 
   const min = base.min_operated[vp];
   if (min === undefined) out.push(`no reach baseline for ${vp}`);
   else if (operated < min) out.push(`operated ${operated} surfaces at ${vp}, baseline is ${min}`);
+  // Every page must open, including the optional ones that are off by default.
+  for (const i of r.items) if (i.subtype === 'page' && i.status !== 'exercised') out.push(`page not opened: ${i.label || i.id}`);
   for (const u of r.unmapped) out.push(`rendered but missing from the static map: ${u.source} ${u.tag} "${u.label}"`);
   for (const f of r.findings) {
     // A step that could not be replayed shows up as lost reach instead.

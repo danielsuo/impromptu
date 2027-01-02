@@ -16079,6 +16079,7 @@ fn embedded_ui_assets_include_offline_bundle_and_glanceable_view_spec() {
         "ui/dist/flywheel_multi_space.js",
         "ui/dist/flywheel_offline.js",
         "ui/dist/flywheel_render.js",
+        "ui/dist/flywheel_writes.js",
         "ui/dist/index.js",
         "ui/flywheel.css",
         "ui/glance.view.json",
@@ -25740,3 +25741,65 @@ async fn flywheel_delegates_media_rpcs_and_tools_to_packages_media_over_core_rpc
 
 
 
+
+/// The app creates the same bindings in `ui/flywheel_writes.ts`; its test reads this fixture too, so
+/// a finding triaged there and one triaged here can't end up as two bindings.
+#[test]
+fn health_finding_bindings_match_the_fixture_shared_with_the_app() {
+    use impromptu_flywheel::{handle_health_findings_triage, HealthFindingsTriageReq, TriageAction};
+    use impromptu_store::in_memory_store;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/health_finding_bindings.json");
+    let fixture: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let cases = fixture["cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    let mut actual = Vec::new();
+    for case in cases {
+        let store = in_memory_store();
+        store.seed_owner("human:owner").unwrap();
+        let owner = Caller::new("human:owner");
+        store
+            .node_put(
+                &owner,
+                NodePutReq {
+                    id: Some("flywheel_health_snapshot:arch".into()),
+                    tags: vec!["flywheel_health_snapshot".into(), "suite:arch".into()],
+                    body: fixture["snapshot"].clone(),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        let out = handle_health_findings_triage(
+            &store,
+            &owner,
+            false,
+            &FlywheelConfig::default(),
+            &HealthFindingsTriageReq {
+                suite_id: "arch".into(),
+                action: TriageAction::Accept,
+                fingerprints: serde_json::from_value(case["fingerprints"].clone()).unwrap(),
+                gate_id: None,
+                executor: None,
+                priority: None,
+                until_ms: None,
+                reason: None,
+                note: None,
+                expected_version: None,
+                client_op_id: None,
+                caller_principal: None,
+                store_path: None,
+                http_envelope: false,
+            },
+        )
+        .unwrap();
+        let node = store.node_get(&out.binding.binding_id).unwrap().unwrap();
+        let mut body = node.body;
+        // Times and the display-only context differ per run and per side.
+        for key in ["created_at_ms", "updated_at_ms", "triage_state", "triage_audit", "executor_name"] {
+            body.as_object_mut().unwrap().remove(key);
+        }
+        body["metadata"].as_object_mut().unwrap().remove("triage_context");
+        actual.push(json!({ "fingerprints": case["fingerprints"], "binding": body }));
+    }
+    assert_eq!(&actual, cases, "actual: {}", serde_json::to_string(&actual).unwrap());
+}

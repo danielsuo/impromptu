@@ -267,8 +267,10 @@ pub(crate) async fn cmd_sync_manifest(
     target: Option<&str>,
     all: bool,
     cfg: Option<&Path>,
+    as_json: bool,
 ) -> Result<(), String> {
     let dirs = collect_manifest_dirs(target, all, cfg)?;
+    let mut synced = Vec::new();
     for dir in dirs {
         let spec = validate_and_load_plugin_path(&dir.to_string_lossy(), None)?;
         if spec.cmd.is_empty() || is_store_backend_plugin(&spec.name) {
@@ -276,7 +278,11 @@ pub(crate) async fn cmd_sync_manifest(
         }
         let live_tools = probe_live_tools(&spec).await?;
         if live_tools.is_empty() && spec.tools.is_empty() {
-            println!("= {} (0 tools)", spec.name);
+            if as_json {
+                synced.push(json!({"name": spec.name, "tools": 0, "changed": false}));
+            } else {
+                println!("= {} (0 tools)", spec.name);
+            }
             continue;
         }
 
@@ -302,6 +308,15 @@ pub(crate) async fn cmd_sync_manifest(
             .parse()
             .map_err(|e| format!("rendered invalid TOML for {}: {e}", manifest_path.display()))?;
         write_file_atomic(&manifest_path, rendered.as_bytes())?;
+        if as_json {
+            synced.push(json!({
+                "name": spec.name,
+                "tools": live_tools.len(),
+                "changed": rendered != raw,
+                "manifest": manifest_path,
+            }));
+            continue;
+        }
         let t = crate::cli::style::Theme::stdout();
         println!(
             "{} synced {} ({} tool(s)) -> {}",
@@ -310,6 +325,9 @@ pub(crate) async fn cmd_sync_manifest(
             live_tools.len(),
             t.accent(&manifest_path.display().to_string())
         );
+    }
+    if as_json {
+        crate::cli::style::print_json(&json!({"ok": true, "plugins": synced}))?;
     }
     Ok(())
 }

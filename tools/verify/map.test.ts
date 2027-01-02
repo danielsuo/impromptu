@@ -44,6 +44,8 @@ import {
   type ExploreReport,
   findingKey,
 } from './map_explore.ts';
+import './map_cli.test.ts';
+import {pageServingProblems} from './map_store_host.ts';
 import {replyToCommand} from './map_store_seed.ts';
 import {
   DOM_CRAWL_SCRIPT,
@@ -355,6 +357,7 @@ describe('map', () => {
     const finding = {code: 'dead_control', route: 'view=tasks&task=task-1', viewport: '1280x800', path: [], detail: 'Row 12', source: 'p/ui/a.ts:7'} as const;
     const key = findingKey(finding);
     assert.equal(key, 'dead_control|tasks|p/ui/a.ts|Row #');
+    assert.match(findingKey({...finding, code: 'failed_api', detail: 'POST /api/v1/commit returned 409'}), /v#\/commit returned 409$/);
     const report = {
       viewports: ['1280x800'], items: [{status: 'exercised'}, {status: 'seen'}], unmapped: [], findings: [finding],
     } as unknown as ExploreReport;
@@ -363,6 +366,16 @@ describe('map', () => {
     assert.equal(checkExplore(report, {...base, accepted: {}}).length, 1);
     assert.match(checkExplore(report, {...base, min_operated: {'1280x800': 2}})[0]!, /operated 1 surfaces/);
     assert.match(checkExplore(report, {...base, min_operated: {}})[0]!, /no reach baseline/);
+    const lost = {...report, items: [...report.items, {subtype: 'page', label: 'Diff', status: 'seen'}]} as unknown as ExploreReport;
+    assert.deepEqual(checkExplore(lost, base), ['page not opened: Diff']);
+  });
+
+  it('keeps optional pages off by default and every page available when enabled', () => {
+    const all = ['computer', 'cos', 'diff', 'tasks', 'views'];
+    assert.deepEqual(pageServingProblems(all, new Set(['tasks']), new Set(all)), []);
+    assert.match(pageServingProblems(all, new Set(['tasks', 'diff']), new Set(all))[0]!, /diff must be off/);
+    assert.match(pageServingProblems(all, new Set(), new Set(all))[0]!, /tasks is missing/);
+    assert.match(pageServingProblems(all, new Set(['tasks']), new Set(['tasks', 'cos', 'diff', 'views']))[0]!, /computer is not served/);
   });
 
   it('answers agent commands with fixtures and fails visibly for the rest', () => {

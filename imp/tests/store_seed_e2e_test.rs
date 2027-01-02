@@ -356,6 +356,13 @@ fn seed_idempotency_dry_run_and_overlay_validation() {
     assert_eq!(j1["unchanged"], 0);
     assert_eq!(j1["owner_seeded"], ALICE);
 
+    // A freshly seeded Store passes the strict schema audit, untyped `policy:*` documents included.
+    let audit = isolated_imp_cmd(&home, &state)
+        .args(["inspect", "graph-schema", "--check", "--state", db_path.to_str().unwrap()])
+        .output()
+        .expect("run graph-schema audit");
+    assert!(audit.status.success(), "{}", String::from_utf8_lossy(&audit.stdout));
+
     // 3. Second real seed is 100% idempotent (0 created, 0 updated, 8 unchanged).
     let seed2 = isolated_imp_cmd(&home, &state)
         .args([
